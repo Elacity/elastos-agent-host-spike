@@ -16,7 +16,7 @@ pub(super) enum AuditArch {
 /// and the child's fixed failure record. The other names are the root-read and
 /// launch calls every provider already had. They live here so dropping a row,
 /// including `storage`, cannot drop the reply channel.
-const BASELINE: &str = concat!(
+pub(super) const BASELINE: &str = concat!(
     "read readv write writev ",
     "faccessat fstat getdents64 lseek newfstatat openat openat2 pread64 readlinkat statx ",
     "uname sysinfo ",
@@ -27,7 +27,7 @@ const BASELINE: &str = concat!(
 // this model list: the model program admits it only for AF_UNIX, in the
 // argument rules. `connect`, `sendto` and `bind` stay, because the probe
 // measured them and they do not carry an address family.
-const MODEL: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rename renameat rseq accept4 bind connect dup2 getpgrp getpid getsockopt listen pipe2 readlink recvfrom rt_sigprocmask sendto setpgid waitid";
+pub(super) const ENGINE_MODEL: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rename renameat rseq accept4 bind connect dup2 getpgrp getpid getsockopt listen pipe2 readlink recvfrom rt_sigprocmask sendto setpgid waitid";
 
 /// Names the provider declares, before an unlisted name is dropped.
 ///
@@ -52,7 +52,12 @@ pub(super) fn declared_linux_names(
         | RuntimeProviderId::Object
         | RuntimeProviderId::Chain => {}
         RuntimeProviderId::Wallet => names.extend(["rename", "renameat"]),
-        RuntimeProviderId::Model => names.extend(MODEL.split_whitespace()),
+        RuntimeProviderId::Model => names.extend(ENGINE_MODEL.split_whitespace().filter(|name| {
+            !matches!(
+                *name,
+                "bind" | "listen" | "accept4" | "setpgid" | "waitid" | "getpgrp" | "dup2" | "pipe2"
+            )
+        })),
     }
     names
 }

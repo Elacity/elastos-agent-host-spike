@@ -234,7 +234,10 @@ impl ProviderCoordinator {
                     provider.confirm_history_recovery(&refresh, execution_owned, &workers)?;
                     provider
                         .adapters()
-                        .update_local_model_sockets(runtime_sockets.runtime_local_sockets)
+                        .update_local_model_sockets(
+                            runtime_sockets.runtime_local_sockets,
+                            runtime_sockets.runtime_local_aliases,
+                        )
                         .await;
                     provider.apply_refresh(refresh);
                     return self.status_response();
@@ -248,6 +251,7 @@ impl ProviderCoordinator {
                     self.handle.clone(),
                     self.update_tx.clone(),
                     runtime_sockets.runtime_local_sockets,
+                    runtime_sockets.runtime_local_aliases,
                     runtime_sockets.runtime_hosted_socket,
                 );
                 let mut provider = ModelProviderState::from_init(init.config, adapter)?;
@@ -1019,6 +1023,13 @@ mod tests {
     }
 
     fn init_request(root: &str, offers: Vec<ConfiguredOffer>) -> ProviderEnvelope {
+        #[cfg(unix)]
+        let (sockets, aliases) = crate::local_llama::runtime_fixture_maps(&offers);
+        #[cfg(not(unix))]
+        let (sockets, aliases) = (
+            std::collections::BTreeMap::<String, String>::new(),
+            std::collections::BTreeMap::<String, String>::new(),
+        );
         ProviderEnvelope {
             operation: ProviderOperation::Init,
             value: json!({
@@ -1027,6 +1038,8 @@ mod tests {
                     "base_path": root,
                     "extra": {
                         "provider_id": "model-provider",
+                        "runtime_local_sockets": sockets,
+                        "runtime_local_aliases": aliases,
                         "offers": offers,
                     }
                 }
@@ -4486,6 +4499,10 @@ mod tests {
                 enable_thinking: false,
             },
         };
+        let runtime_socket = std::env::var("ELASTOS_MODEL_EVAL_SOCKET")
+            .expect("set the admitted Runtime broker socket for this isolated evaluation offer");
+        let runtime_alias = std::env::var("ELASTOS_MODEL_EVAL_ALIAS")
+            .expect("set the Runtime-generated alias for this isolated evaluation offer");
         let mut provider = ProviderCoordinatorHandle::start();
         let init = provider
             .request(ProviderEnvelope {
@@ -4496,6 +4513,8 @@ mod tests {
                         "base_path": evaluation_root,
                         "extra": {
                             "provider_id": "model-provider",
+                            "runtime_local_sockets": {offer.id.clone(): runtime_socket},
+                            "runtime_local_aliases": {offer.id.clone(): runtime_alias},
                             "journal_dir": journal,
                             "offers": [offer.clone()],
                         }

@@ -209,16 +209,49 @@ static LAUNCHER: std::sync::OnceLock<Result<std::sync::mpsc::Sender<Job>, String
     std::sync::OnceLock::new();
 
 pub(super) fn start_generic(
-    provider: RuntimeProviderId,
-    admitted: &AdmittedRights,
-    checked: super::CheckedDirectory<'_>,
-    executable: CheckedExecutable,
-    args: Vec<CString>,
-    stdin: OwnedFd,
-    stdout: OwnedFd,
-) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
+    spec: super::super::child::ChildSpec<'_>,
+) -> Result<super::super::child::Started, LaunchError> {
+    let super::super::child::ChildSpec {
+        provider,
+        admitted,
+        engine,
+        model,
+        root: checked,
+        executable,
+        args,
+        stdio,
+    } = spec;
     let executable = executable.require_private_copy();
-    let (prepared, verified) = prepare(provider, admitted, checked, &executable)?;
+    let (prepared, verified) = match engine {
+        Some((authority, inputs)) => {
+            let verified = executable
+                .verify_at_spawn()
+                .map_err(LaunchError::BeforeFork)?;
+            let binary = std::fs::canonicalize(verified.exec_path())
+                .map_err(|error| LaunchError::BeforeFork(error.to_string()))?;
+            let inputs = super::super::engine_plan::with_copy(inputs, &binary)
+                .map_err(LaunchError::BeforeFork)?;
+            let prepared = landlock_plan::with_interpreter_fd(verified.fd(), || {
+                preexec_installer::prepare_engine(authority, &inputs)
+            })
+            .map_err(LaunchError::BeforeFork)?;
+            (prepared, verified)
+        }
+        None => match model {
+            Some(inputs) => {
+                inputs.check().map_err(LaunchError::BeforeFork)?;
+                let verified = executable
+                    .verify_at_spawn()
+                    .map_err(LaunchError::BeforeFork)?;
+                let prepared = landlock_plan::with_interpreter_fd(verified.fd(), || {
+                    preexec_installer::prepare_model(&admitted, inputs, verified.exec_path())
+                })
+                .map_err(LaunchError::BeforeFork)?;
+                (prepared, verified)
+            }
+            None => prepare(provider, &admitted, checked, &executable)?,
+        },
+    };
     let launcher = LAUNCHER
         .get_or_init(|| {
             let (sender, jobs) = std::sync::mpsc::channel();
@@ -237,8 +270,8 @@ pub(super) fn start_generic(
             verified,
             executable,
             args,
-            stdin,
-            stdout,
+            stdin: stdio.stdin,
+            stdout: stdio.stdout,
             reply,
             probe: LaunchProbe::default(),
         })
@@ -246,6 +279,15 @@ pub(super) fn start_generic(
     result
         .recv()
         .map_err(|_| LaunchError::BeforeFork("child launcher refused: reply closed".into()))?
+        .map(|(pid, prepared)| super::super::child::Started {
+            launched: super::Launched {
+                pid,
+                prepared,
+                to_child: stdio.to_child,
+                from_child: stdio.from_child,
+                omitted_libraries: landlock_plan::take_omitted_libraries(),
+            },
+        })
 }
 
 fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
@@ -1041,15 +1083,8 @@ mod tests {
         let canary = spec.root.path.with_file_name("canary");
         std::fs::create_dir(&canary).unwrap();
         set_pre_fork_storage_swap(Some(canary));
-        let result = start_generic(
-            spec.provider,
-            &spec.admitted,
-            spec.root,
-            spec.executable,
-            spec.args,
-            spec.stdio.stdin,
-            spec.stdio.stdout,
-        );
+        let result =
+            start_generic(spec).map(|started| (started.launched.pid, started.launched.prepared));
         let (pid, reason) = expect_child_refusal(result);
         assert!(
             reason.contains("STORAGE_ROOT") || reason.contains("storage root"),

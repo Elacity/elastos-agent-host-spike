@@ -9,8 +9,13 @@ use elastos_provider_fence::ForkChild;
 use std::{ffi::CString, os::fd::OwnedFd};
 
 /// Runtime constructs this only after admission and directory checks.
-/// This seam has no model or engine caller in this slice.
+/// Runtime may supply an engine plan in place of the provider storage renderer.
 pub struct ChildSpec<'a> {
+    pub(super) model: Option<&'a super::model_plan::ModelInputs>,
+    pub(super) engine: Option<(
+        &'a elastos_common::ProviderAuthority,
+        &'a super::engine_plan::EngineInputs,
+    )>,
     pub(super) root: CheckedDirectory<'a>,
     pub(super) provider: RuntimeProviderId,
     pub(super) admitted: AdmittedRights,
@@ -27,15 +32,49 @@ pub(super) struct Started {
 
 /// The process handle owns termination; its background task owns waitpid.
 pub struct Child {
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    stop_channel: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
     pub process: ForkChild,
+    pub payload_generation: (u32, u64),
     pub to_child: OwnedFd,
     pub from_child: OwnedFd,
+}
+
+impl Child {
+    /// The watcher retains its one reap on macOS; Linux signals its owned child.
+    pub(super) fn request_stop(&self) {
+        #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+        self.stop_channel
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        #[cfg(not(all(target_os = "macos", not(elastos_unsupported_os_check))))]
+        self.process.force_kill();
+    }
 }
 
 pub fn start(spec: ChildSpec<'_>) -> Result<Child, String> {
     tokio::runtime::Handle::try_current()
         .map_err(|_| "child start refused: a Runtime reaper is required")?;
     let started = os_entry::start_generic_child(spec)?;
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    let payload_generation = (started.owner.pid, started.owner.birth);
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    let stop_channel = started.owner.pipe.clone();
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux"),
+        not(all(target_os = "macos", not(elastos_unsupported_os_check)))
+    ))]
+    let payload_generation = {
+        let pid = started.launched.pid as u32;
+        let Some(birth) = super::local_model_broker::process_birth(pid) else {
+            drop(ForkChild::start_with_guard(started.launched.pid, started));
+            return Err("child start refused: payload generation unavailable".into());
+        };
+        (pid, birth)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let payload_generation = (0, 0);
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(target_os = "linux", target_os = "macos")
@@ -51,7 +90,10 @@ pub fn start(spec: ChildSpec<'_>) -> Result<Child, String> {
     let process = ForkChild::start_with_guard(started.launched.pid, guard)
         .map_err(|error| error.to_string())?;
     Ok(Child {
+        #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+        stop_channel,
         process,
+        payload_generation,
         to_child: started.launched.to_child,
         from_child: started.launched.from_child,
     })
@@ -233,6 +275,8 @@ int main(int argc, char **argv) {
                 Sha256::digest(std::fs::read(&self.executable).unwrap())
             );
             ChildSpec {
+                model: None,
+                engine: None,
                 root: CheckedDirectory {
                     path: &self.root,
                     dev: meta.dev(),

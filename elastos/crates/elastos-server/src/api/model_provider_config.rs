@@ -410,6 +410,86 @@ pub fn model_provider_bridge_config(
     })
 }
 
+/// Provider metadata has its own read-only root, separate from admitted payloads.
+#[cfg(unix)]
+fn publish_model_offer_projection(
+    data_dir: &Path,
+    offers: &[serde_json::Value],
+) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::DirBuilderExt;
+    let mut root = data_dir.canonicalize()?;
+    for part in ["providers", "model-provider", "admitted"] {
+        root.push(part);
+        match fs::DirBuilder::new().mode(0o700).create(&root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let meta = fs::symlink_metadata(&root)?;
+        anyhow::ensure!(
+            meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && meta.uid() == unsafe { libc::geteuid() }
+                && meta.mode() & 0o077 == 0
+                && root.canonicalize()? == root,
+            "model projection root is unsafe"
+        );
+    }
+    for offer in offers {
+        let id = offer["id"]
+            .as_str()
+            .context("model projection ID unavailable")?;
+        let metadata = serde_json::json!({"schema":"elastos.model-offer-projection/v1", "offer_id":id, "engine_sha256":offer["adapter"]["engine"]["sha256"], "weight_sha256":offer["adapter"]["model"]["sha256"]});
+        let path = root.join(format!("{:x}.json", Sha256::digest(id.as_bytes())));
+        let mut file = tempfile::NamedTempFile::new_in(&root)?;
+        file.write_all(&serde_json::to_vec(&metadata)?)?;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o400))?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+    }
+    fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+/// Runtime receives the server's verified receipt identity for every local offer.
+#[cfg(unix)]
+pub(crate) fn pin_model_engine_receipts(
+    data_dir: &Path,
+    config: &mut provider::BridgeProviderConfig,
+) -> anyhow::Result<()> {
+    let offers = config.extra["offers"]
+        .as_array()
+        .context("model offers unavailable")?;
+    publish_model_offer_projection(data_dir, offers)?;
+    let locals: Vec<_> = offers
+        .iter()
+        .filter(|offer| offer["adapter"]["kind"] == "local_llama_cpp_text")
+        .collect();
+    let mut pins = serde_json::Map::new();
+    if !locals.is_empty() {
+        let bytes = super::capsule_inventory::read_model_catalog_file(
+            data_dir,
+            "components.json",
+            4 * 1024 * 1024,
+        )?;
+        let manifest = serde_json::from_slice(&bytes)?;
+        let engine = crate::setup::verified_local_model_engine(data_dir, &manifest)?;
+        for offer in locals {
+            anyhow::ensure!(
+                offer["adapter"]["engine"]["path"].as_str() == engine.path.to_str()
+                    && offer["adapter"]["engine"]["sha256"] == engine.sha256,
+                "model engine differs from verified installed engine"
+            );
+            let id = offer["id"].as_str().context("model offer ID unavailable")?;
+            pins.insert(id.into(), serde_json::json!(engine.receipt_sha256));
+        }
+    }
+    config.extra["runtime_engine_receipts"] = serde_json::Value::Object(pins);
+    Ok(())
+}
+
 /// Return verified Init config with the existing inventory worker guard.
 /// Startup retains the guard through provider spawn, Init and registration.
 pub async fn model_provider_config(
@@ -425,6 +505,7 @@ pub async fn model_provider_config(
         let mut config = config;
         let worker =
             super::append_admitted_model_startup_offers(data_dir, registry, &mut config).await?;
+        pin_model_engine_receipts(data_dir, &mut config)?;
         Ok((config, worker))
     }
     #[cfg(not(unix))]

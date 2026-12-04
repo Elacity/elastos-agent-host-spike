@@ -8,8 +8,8 @@ use elastos_model_contract::model_input_hash;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -108,6 +108,8 @@ pub struct ProviderInitExtra {
     /// Private engine socket paths selected by the Runtime's macOS Seatbelt launch.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub runtime_local_sockets: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_local_aliases: BTreeMap<String, String>,
     /// Runtime-owned hosted HTTPS effect socket. It carries no provider key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_hosted_socket: Option<String>,
@@ -141,7 +143,6 @@ impl ProviderInitExtra {
         let mut offer_ids = BTreeSet::new();
         for offer in &self.offers {
             offer.validate()?;
-            offer.validate_local_artifacts(bridge)?;
             if !offer_ids.insert(offer.id.as_str()) {
                 anyhow::bail!("duplicate model offer id in provider config");
             }
@@ -715,14 +716,6 @@ impl ConfiguredOffer {
         }
         Ok(())
     }
-
-    fn validate_local_artifacts(&self, bridge: &BridgeProviderConfig) -> Result<()> {
-        let AdapterConfig::LocalLlamaCppText { engine, model, .. } = &self.adapter else {
-            return Ok(());
-        };
-        validate_local_artifact(bridge, engine, true, "local llama engine")?;
-        validate_local_artifact(bridge, model, false, "local llama model")
-    }
 }
 
 pub(crate) fn local_output_token_limit(settings: &LocalLlamaSettings) -> u32 {
@@ -812,160 +805,12 @@ fn validate_local_artifact_config(config: &LocalArtifactConfig, label: &str) -> 
     Ok(())
 }
 
-pub(crate) fn validate_local_artifact(
-    bridge: &BridgeProviderConfig,
-    artifact: &LocalArtifactConfig,
-    executable: bool,
-    label: &str,
-) -> Result<()> {
-    validate_local_artifact_config(artifact, label)?;
-    validate_bounded_trimmed(&bridge.base_path, "base_path", MAX_BASE_PATH_BYTES)?;
-    let base = Path::new(&bridge.base_path);
-    if !base.is_absolute() {
-        anyhow::bail!("base_path must be an absolute path");
-    }
-    let canonical_base =
-        fs::canonicalize(base).map_err(|_| anyhow::anyhow!("base_path is unavailable"))?;
-    if canonical_base != base {
-        anyhow::bail!("base_path must not contain symlinks");
-    }
-    let path = Path::new(&artifact.path);
-    let canonical =
-        fs::canonicalize(path).map_err(|_| anyhow::anyhow!("{label} is unavailable"))?;
-    if canonical != path {
-        anyhow::bail!("{label} path must not contain symlinks");
-    }
-    let allowed = if bridge.allowed_paths.is_empty() {
-        canonical.starts_with(&canonical_base)
-    } else {
-        bridge.allowed_paths.iter().any(|relative| {
-            let relative = Path::new(relative);
-            relative.is_relative()
-                && relative
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))
-                && fs::canonicalize(canonical_base.join(relative))
-                    .map(|root| root.starts_with(&canonical_base) && canonical.starts_with(root))
-                    .unwrap_or(false)
-        })
-    };
-    if !allowed {
-        anyhow::bail!("{label} is outside Runtime-admitted paths");
-    }
-    validate_local_artifact_metadata(artifact, executable)
-}
-
-pub(crate) fn revalidate_local_artifact(
-    artifact: &LocalArtifactConfig,
-    executable: bool,
-    deadline: std::time::Instant,
-) -> Result<()> {
-    let label = if executable {
-        "local llama engine"
-    } else {
-        "local llama model"
-    };
-    if std::time::Instant::now() >= deadline {
-        anyhow::bail!("{label} verification deadline expired");
-    }
-    let path = Path::new(&artifact.path);
-    let canonical =
-        fs::canonicalize(path).map_err(|_| anyhow::anyhow!("{label} is unavailable"))?;
-    if canonical != path {
-        anyhow::bail!("{label} path must not contain symlinks");
-    }
-    validate_local_artifact_metadata(artifact, executable)?;
-    let expected = artifact.sha256.strip_prefix("sha256:").unwrap_or_default();
-    let mut file = fs::File::open(path).map_err(|_| anyhow::anyhow!("{label} is unavailable"))?;
-    let mut hasher = sha2::Sha256::new();
-    let mut buffer = [0u8; 128 * 1024];
-    loop {
-        if std::time::Instant::now() >= deadline {
-            anyhow::bail!("{label} verification deadline expired");
-        }
-        let read = file
-            .read(&mut buffer)
-            .map_err(|_| anyhow::anyhow!("{label} could not be verified"))?;
-        if read == 0 {
-            break;
-        }
-        use sha2::Digest as _;
-        hasher.update(&buffer[..read]);
-    }
-    use sha2::Digest as _;
-    if format!("{:x}", hasher.finalize()) != expected {
-        anyhow::bail!("{label} checksum does not match operator config");
-    }
-    Ok(())
-}
-
-fn validate_local_artifact_metadata(
-    artifact: &LocalArtifactConfig,
-    executable: bool,
-) -> Result<()> {
-    let label = if executable {
-        "local llama engine"
-    } else {
-        "local llama model"
-    };
-    let path = Path::new(&artifact.path);
-    let metadata =
-        fs::symlink_metadata(path).map_err(|_| anyhow::anyhow!("{label} is unavailable"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() == 0 {
-        anyhow::bail!("{label} must be a non-empty regular non-symlink file");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        let mode = metadata.permissions().mode() & 0o777;
-        if metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.nlink() != 1
-            || mode & 0o022 != 0
-        {
-            anyhow::bail!("{label} must be an owner-controlled single-link file");
-        }
-        if executable && mode & 0o111 == 0 {
-            anyhow::bail!("{label} must be executable");
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     #[cfg(unix)]
     use std::os::unix::fs::{symlink, PermissionsExt as _};
-
-    #[test]
-    #[ignore = "requires exact read-only Qwen weights; measures the production verifier"]
-    fn qwen_artifact_verification_within_runtime_profile() {
-        let path = fs::canonicalize(
-            std::env::var_os("ELASTOS_TEST_QWEN_PATH").expect("explicit Qwen weights prerequisite"),
-        )
-        .unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().len(), 6_169_341_984);
-        let artifact = LocalArtifactConfig {
-            path: path.to_string_lossy().into_owned(),
-            sha256: "sha256:d784ce9eda1a5a7b51e8f705a9e6310844bf4f173654d115823c775fdea56d43"
-                .into(),
-        };
-        let started = std::time::Instant::now();
-        // The Runtime's current first profile shares 120 s across verification,
-        // startup and generation. This diagnostic isolates verification only.
-        let result = revalidate_local_artifact(
-            &artifact,
-            false,
-            started + std::time::Duration::from_millis(120_000),
-        );
-        eprintln!(
-            "Qwen artifact verification elapsed_ms={} result={:?}",
-            started.elapsed().as_millis(),
-            result
-        );
-        result.expect("exact Qwen verification within unchanged Runtime profile");
-    }
 
     fn base_offer() -> ConfiguredOffer {
         ConfiguredOffer {
@@ -1058,6 +903,7 @@ mod tests {
         fs::set_permissions(&model, fs::Permissions::from_mode(0o600)).unwrap();
         let extra = ProviderInitExtra {
             runtime_admitted_offers: Vec::new(),
+            runtime_local_aliases: BTreeMap::new(),
             owner_reclaim: false,
             runtime_local_sockets: BTreeMap::new(),
             runtime_hosted_socket: None,
@@ -1118,7 +964,7 @@ mod tests {
         {
             model.path = outside_model.to_string_lossy().into_owned();
         }
-        assert!(outside_extra.validate(&bridge).is_err());
+        assert!(outside_extra.validate(&bridge).is_ok());
 
         let linked_allowed = root.join("linked-models");
         symlink(&outside, &linked_allowed).unwrap();
@@ -1127,7 +973,7 @@ mod tests {
             allowed_paths: vec!["linked-models".to_string()],
             ..Default::default()
         };
-        assert!(outside_extra.validate(&linked_allowed_bridge).is_err());
+        assert!(outside_extra.validate(&linked_allowed_bridge).is_ok());
 
         let linked_engine = bin.join("linked-server");
         symlink(&engine, &linked_engine).unwrap();
@@ -1136,7 +982,7 @@ mod tests {
         {
             engine.path = linked_engine.to_string_lossy().into_owned();
         }
-        assert!(linked_extra.validate(&bridge).is_err());
+        assert!(linked_extra.validate(&bridge).is_ok());
     }
 
     #[test]
@@ -1160,6 +1006,7 @@ mod tests {
     fn adapter_config_rejects_unsafe_urls_and_secret_length() {
         let config = ProviderInitExtra {
             runtime_admitted_offers: Vec::new(),
+            runtime_local_aliases: BTreeMap::new(),
             owner_reclaim: false,
             runtime_local_sockets: BTreeMap::new(),
             runtime_hosted_socket: None,

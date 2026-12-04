@@ -1,0 +1,647 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
+fn authority() -> ProviderAuthority {
+    let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../capsules/model-provider/capsule.json"
+    )))
+    .unwrap();
+    manifest.authority.unwrap()
+}
+fn digest(path: &std::path::Path) -> String {
+    format!("sha256:{:x}", Sha256::digest(fs::read(path).unwrap()))
+}
+fn weight() -> Vec<u8> {
+    fn string(out: &mut Vec<u8>, value: &str) {
+        out.extend((value.len() as u64).to_le_bytes());
+        out.extend(value.as_bytes());
+    }
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend(0u64.to_le_bytes());
+    out.extend(7u64.to_le_bytes());
+    string(&mut out, "general.architecture");
+    out.extend(8u32.to_le_bytes());
+    string(&mut out, "llama");
+    for (key, value) in [
+        ("block_count", 1u32),
+        ("embedding_length", 64),
+        ("attention.head_count", 1),
+        ("attention.head_count_kv", 1),
+        ("feed_forward_length", 64),
+    ] {
+        string(&mut out, &format!("llama.{key}"));
+        out.extend(4u32.to_le_bytes());
+        out.extend(value.to_le_bytes());
+    }
+    string(&mut out, "tokenizer.ggml.tokens");
+    out.extend(9u32.to_le_bytes());
+    out.extend(8u32.to_le_bytes());
+    out.extend(1u64.to_le_bytes());
+    string(&mut out, "t");
+    out
+}
+struct Fixture {
+    _root: tempfile::TempDir,
+    config: ProviderConfig,
+}
+impl Fixture {
+    fn new() -> Self {
+        let root = match std::env::var_os("ELASTOS_S3_OWNER_RECEIPT") {
+            Some(receipt) => {
+                tempfile::tempdir_in(std::path::Path::new(&receipt).parent().unwrap()).unwrap()
+            }
+            None => tempfile::tempdir_in("/private/tmp")
+                .or_else(|_| tempfile::tempdir_in("/tmp"))
+                .unwrap(),
+        };
+        let base = fs::canonicalize(root.path()).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let bundle = base.join("bundle");
+        fs::create_dir(&bundle).unwrap();
+        let source = bundle.join("engine.c");
+        #[cfg(target_os = "linux")]
+        let probe = include_str!("engine_owner_probe_linux.c");
+        #[cfg(not(target_os = "linux"))]
+        let probe = include_str!("engine_owner_probe.c");
+        fs::write(&source, probe).unwrap();
+        fs::create_dir_all(base.join("providers/model-provider/journal")).unwrap();
+        fs::write(
+            base.join("providers/model-provider/journal/canary"),
+            b"journal",
+        )
+        .unwrap();
+        fs::write(base.join("b.gguf"), weight()).unwrap();
+        fs::create_dir(base.join("bind-b")).unwrap();
+        let engine = bundle.join("engine");
+        let mut compiler = std::process::Command::new("cc");
+        #[cfg(target_os = "linux")]
+        compiler.args([
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-ffreestanding",
+            "-Wl,-e,_start",
+            "-fno-stack-protector",
+            "-fno-builtin",
+        ]);
+        let output = compiler
+            .args(["-D_GNU_SOURCE", "-O2"])
+            .arg(format!(
+                "-DOTHER_WEIGHT={}",
+                serde_json::to_string(base.join("b.gguf").to_str().unwrap()).unwrap()
+            ))
+            .arg(format!(
+                "-DJOURNAL={}",
+                serde_json::to_string(
+                    base.join("providers/model-provider/journal/canary")
+                        .to_str()
+                        .unwrap()
+                )
+                .unwrap()
+            ))
+            .arg(format!(
+                "-DOTHER_BIND={}",
+                serde_json::to_string(base.join("bind-b/other.sock").to_str().unwrap()).unwrap()
+            ))
+            .arg(&source)
+            .arg("-o")
+            .arg(&engine)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::remove_file(source).unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o500)).unwrap();
+        let receipt = bundle.join(".elastos-engine.json");
+        fs::write(&receipt, serde_json::to_vec(&serde_json::json!({"schema":"elastos.local-model-engine/v2", "entries":[{"path":"engine","type":"file","sha256":digest(&engine)}]})).unwrap()).unwrap();
+        fs::set_permissions(&receipt, fs::Permissions::from_mode(0o400)).unwrap();
+        let model = base.join("a.gguf");
+        fs::write(&model, weight()).unwrap();
+        fs::set_permissions(&model, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::create_dir_all(base.join("providers/model-provider")).unwrap();
+        let config = ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"offers":[{"id":"a","adapter":{"kind":"local_llama_cpp_text","engine":{"path":engine,"sha256":digest(&engine)},"model":{"path":model,"sha256":digest(&model)},"settings":{"context_size":256,"parallel":1,"threads":1,"batch_threads":1,"gpu_layers":0,"health_timeout_ms":1000,"shutdown_timeout_ms":1000,"enable_thinking":false}}}],"runtime_local_sockets":{"a":"slot-a"},"runtime_engine_receipts":{"a":digest(&receipt)}}),
+            ..Default::default()
+        };
+        Self {
+            _root: root,
+            config,
+        }
+    }
+    async fn owner(&self, authority: ProviderAuthority) -> EngineOwner {
+        let owner = EngineOwner::new(authority);
+        let mut config = self.config.clone();
+        owner.refresh(&mut config).await.unwrap();
+        owner
+    }
+}
+#[tokio::test]
+async fn s3_r_missing_and_changed_engine_row_refuse_before_payload() {
+    let fixture = Fixture::new();
+    for changed in [false, true] {
+        let mut authority = authority();
+        if changed {
+            authority.engine_rights[0]
+                .rules
+                .push("(allow default)".into());
+        } else {
+            authority.engine_rights.clear();
+        }
+        let owner = fixture.owner(authority).await;
+        let error = owner.ensure("slot-a").await.unwrap_err();
+        assert!(
+            error.contains("engine")
+                && error.contains(if changed { "rule text" } else { "missing" }),
+            "{error}"
+        );
+        assert_eq!(engine_dirs(&fixture).len(), 0);
+        owner.release(Some("slot-a")).await.unwrap();
+    }
+}
+async fn broker_request(path: &str, request: &[u8]) -> String {
+    let mut stream = UnixStream::connect(path).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    String::from_utf8(response).unwrap()
+}
+#[tokio::test]
+async fn s3_j_owned_generation_stop_and_restart() {
+    let mut fixture = Fixture::new();
+    let broker_path = fixture._root.path().join("slot-a.sock");
+    let slot = broker_path.to_str().unwrap();
+    fixture.config.extra["runtime_local_sockets"]["a"] = serde_json::json!(slot);
+    let owner = fixture.owner(authority()).await;
+    let pid = std::process::id();
+    let broker = local_model_broker::start(
+        slot,
+        owner.clone(),
+        Arc::new(std::sync::atomic::AtomicU32::new(pid)),
+        Arc::new(std::sync::atomic::AtomicU64::new(
+            local_model_broker::process_birth(pid).unwrap(),
+        )),
+    )
+    .unwrap();
+    let (first, joined) = tokio::join!(owner.ensure(slot), owner.ensure(slot));
+    let first = first.unwrap();
+    assert_eq!(first, joined.unwrap());
+    let stream = UnixStream::connect(&first.0).await.unwrap();
+    assert!(local_model_broker::matches_generation(&stream, first.1));
+    assert!(!local_model_broker::matches_generation(
+        &stream,
+        (first.1 .0, first.1 .1 + 1)
+    ));
+    drop(stream);
+    let answer = broker_request(slot, b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}").await;
+    assert!(answer.contains("\"answer\":\"answer\""), "{answer}");
+    let stopped = broker_request(slot, b"POST /release HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\nContent-Type: application/json\r\n\r\n{\"reason\":\"stop\"}").await;
+    assert!(stopped.starts_with("HTTP/1.1 204"), "{stopped}");
+    assert_eq!(local_model_broker::process_birth(first.1 .0), None);
+    assert!(!first.0.exists());
+    let second = owner.ensure(slot).await.unwrap();
+    assert_ne!(first.1, second.1);
+    let answer = broker_request(slot, b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}").await;
+    assert!(answer.contains("\"answer\":\"answer\""), "{answer}");
+    owner.release(Some(slot)).await.unwrap();
+    owner.release(Some(slot)).await.unwrap();
+    broker.abort();
+}
+#[tokio::test]
+async fn s3_l_vacant_slot_is_closed_and_unassigned_release_refuses() {
+    let owner = EngineOwner::new(authority());
+    assert!(owner
+        .ensure("vacant")
+        .await
+        .unwrap_err()
+        .contains("vacant slot"));
+    assert!(owner
+        .release(Some("vacant"))
+        .await
+        .unwrap_err()
+        .contains("vacant slot"));
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let (socket, generation) = owner.ensure("slot-a").await.unwrap();
+    let mut stream = UnixStream::connect(socket).await.unwrap();
+    assert!(local_model_broker::matches_generation(&stream, generation));
+    stream
+        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let at = response
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&response[at + 4..]).unwrap();
+    owner.release(Some("slot-a")).await.unwrap();
+    assert_eq!(body["probes"], 127, "{body}");
+}
+
+fn engine_dirs(fixture: &Fixture) -> Vec<PathBuf> {
+    fs::read_dir(PathBuf::from(&fixture.config.base_path).join("providers/model-provider"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("engine-bind-")
+        })
+        .collect()
+}
+async fn absent(generation: Generation, socket: &std::path::Path, bound: Duration) {
+    tokio::time::timeout(bound, async {
+        while local_model_broker::process_birth(generation.0) == Some(generation.1)
+            || socket.exists()
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("owned generation and stale socket must be absent within bound");
+}
+
+#[tokio::test]
+async fn s3_l_switch_crash_stale_socket_and_shared_ensure() {
+    let mut fixture = Fixture::new();
+    let mut b = fixture.config.extra["offers"][0].clone();
+    b["id"] = serde_json::json!("b");
+    b["adapter"]["model"]["path"] =
+        serde_json::json!(PathBuf::from(&fixture.config.base_path).join("b.gguf"));
+    fixture.config.extra["offers"]
+        .as_array_mut()
+        .unwrap()
+        .push(b);
+    fixture.config.extra["runtime_local_sockets"]["b"] = serde_json::json!("slot-b");
+    fixture.config.extra["runtime_engine_receipts"]["b"] =
+        fixture.config.extra["runtime_engine_receipts"]["a"].clone();
+    let owner = fixture.owner(authority()).await;
+    let a = owner.ensure("slot-a").await.unwrap();
+    let b = owner.ensure("slot-b").await.unwrap();
+    absent(a.1, &a.0, Duration::from_millis(50)).await;
+    assert_ne!(a.1, b.1);
+    assert_eq!(
+        engine_dirs(&fixture).len(),
+        1,
+        "one engine slot across offers"
+    );
+    assert_eq!(unsafe { libc::kill(b.1 .0 as i32, libc::SIGKILL) }, 0);
+    absent(b.1, &b.0, Duration::from_secs(5)).await;
+    let (next, joined) = tokio::join!(owner.ensure("slot-b"), owner.ensure("slot-b"));
+    let next = next.unwrap();
+    assert_eq!(next, joined.unwrap(), "one shared generation after crash");
+    assert_ne!(b.1, next.1);
+    assert_eq!(engine_dirs(&fixture).len(), 1);
+    owner.release(None).await.unwrap();
+    absent(next.1, &next.0, Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(local_model_broker::process_birth(next.1 .0), None);
+    assert!(engine_dirs(&fixture).is_empty());
+}
+
+#[tokio::test]
+async fn s3_l_last_startup_waiter_cancellation_reaps_but_a_joiner_keeps_launch() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let offer = owner.assigned("slot-a").await.unwrap();
+    let (reply, mut cancelled) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(offer.clone(), reply))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine_dirs(&fixture).is_empty() {
+            assert!(
+                matches!(
+                    cancelled.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ),
+                "startup refused before cancellation"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(cancelled);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !engine_dirs(&fixture).is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("last startup waiter owns stop and reap");
+    let (reply, cancelled) = oneshot::channel();
+    let (joined, receive) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(offer.clone(), reply))
+        .await
+        .unwrap();
+    owner
+        .requests
+        .send(Request::Ensure(offer, joined))
+        .await
+        .unwrap();
+    drop(cancelled);
+    let generation = tokio::time::timeout(Duration::from_secs(5), receive)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(engine_dirs(&fixture).len(), 1);
+    owner.release(None).await.unwrap();
+    absent(generation.1, &generation.0, Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn s3_id_other_process_and_stale_birth_are_rejected_before_request_bytes() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let path = root.path().join("b.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let mut client = UnixStream::connect(&path).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let pid = std::process::id();
+    let birth = local_model_broker::process_birth(pid).unwrap();
+    assert!(!local_model_broker::matches_generation(
+        &server,
+        (pid + 1, birth)
+    ));
+    assert!(!local_model_broker::matches_generation(
+        &server,
+        (pid, birth + 1)
+    ));
+    assert!(local_model_broker::matches_generation(
+        &server,
+        (pid, birth)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), client.read_u8())
+            .await
+            .is_err(),
+        "identity rejection forwards zero bytes"
+    );
+}
+
+async fn provider_probe(
+    fixture: &Fixture,
+    owner: &EngineOwner,
+    authority: &ProviderAuthority,
+    target: u32,
+) {
+    use std::io::BufRead;
+    let mut config = fixture.config.clone();
+    let base = PathBuf::from(&config.base_path);
+    config.extra["journal_dir"] = serde_json::json!(base.join("providers/model-provider/journal"));
+    let plan = super::super::model_plan::ModelInputs::new(&config, Vec::new()).unwrap();
+    let offer = owner.assigned("slot-a").await.unwrap();
+    let (stdin, to_child) = pipe().unwrap();
+    let (from_child, stdout) = pipe().unwrap();
+    let spec = child::ChildSpec {
+        model: Some(&plan),
+        engine: None,
+        root: plan.root(),
+        provider: RuntimeProviderId::Model,
+        admitted: rights::check_rights_against_runtime_templates(
+            RuntimeProviderId::Model,
+            authority,
+            super::super::rights_table::RIGHTS,
+        )
+        .unwrap(),
+        executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)
+            .unwrap()
+            .with_home_data_dir(&base),
+        args: [
+            "--authority".into(),
+            offer.engine.path.to_string_lossy().into_owned(),
+            offer.weight.path.to_string_lossy().into_owned(),
+            target.to_string(),
+        ]
+        .iter()
+        .map(|arg: &String| CString::new(arg.as_bytes()).unwrap())
+        .collect(),
+        stdio: os_entry::ChildStdio {
+            stdin,
+            stdout,
+            to_child,
+            from_child,
+        },
+    };
+    let mut provider = child::start(spec).unwrap();
+    let mut output = String::new();
+    let fd = provider.from_child.try_clone().unwrap();
+    let read = tokio::task::spawn_blocking(move || {
+        std::io::BufReader::new(std::fs::File::from(fd))
+            .read_line(&mut output)
+            .unwrap();
+        output
+    });
+    let output = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(provider.to_child);
+    let status = tokio::time::timeout(Duration::from_secs(5), provider.process.status_mut())
+        .await
+        .unwrap()
+        .unwrap();
+    provider.process.mark_reaped();
+    assert!(libc::WIFEXITED(status));
+    assert_eq!(libc::WEXITSTATUS(status), 0);
+    assert_eq!(output.trim(), "authority:15");
+    assert_eq!(
+        unsafe {
+            libc::waitpid(
+                provider.process.pid().get(),
+                std::ptr::null_mut(),
+                libc::WNOHANG,
+            )
+        },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+}
+
+#[tokio::test]
+async fn s3_f_provider_cannot_exec_read_signal_or_reap_its_runtime_engine() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let engine = owner.ensure("slot-a").await.unwrap();
+    provider_probe(&fixture, &owner, &authority(), engine.1 .0).await;
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn s3_r_provider_starts_with_missing_or_changed_engine_row() {
+    let fixture = Fixture::new();
+    for changed in [false, true] {
+        let mut authority = authority();
+        if changed {
+            authority.engine_rights[0]
+                .rules
+                .push("(allow default)".into());
+        } else {
+            authority.engine_rights.clear();
+        }
+        let owner = fixture.owner(authority.clone()).await;
+        assert!(owner.ensure("slot-a").await.is_err());
+        provider_probe(&fixture, &owner, &authority, std::process::id()).await;
+        assert!(engine_dirs(&fixture).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn s3_l_provider_exit_revokes_queued_ensures_and_reaps_within_50ms_and_5s() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let generation = owner.ensure("slot-a").await.unwrap();
+    owner.provider_exited().await;
+    assert!(owner.ensure("slot-a").await.is_err());
+    absent(generation.1, &generation.0, Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(local_model_broker::process_birth(generation.1 .0), None);
+}
+
+#[tokio::test]
+async fn s3_l_provider_sigkill_uses_reaper_hook_without_broker_monitor() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let engine = owner.ensure("slot-a").await.unwrap();
+    let provider_fixture = child::tests::Fixture::new();
+    let mut provider = child::start(provider_fixture.spec()).unwrap();
+    owner.watch_provider(provider.process.exit_watch());
+    assert_eq!(
+        unsafe { libc::kill(provider.payload_generation.0 as i32, libc::SIGKILL) },
+        0
+    );
+    absent(engine.1, &engine.0, Duration::from_millis(50)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), provider.process.status_mut())
+        .await
+        .unwrap()
+        .unwrap();
+    provider.process.mark_reaped();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(local_model_broker::process_birth(engine.1 .0), None);
+    assert!(owner.ensure("slot-a").await.is_err());
+}
+
+#[test]
+fn s3_l_runtime_sigkill_fixture() {
+    let Some(receipt) = std::env::var_os("ELASTOS_S3_OWNER_RECEIPT") else {
+        return;
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let engine = owner.ensure("slot-a").await.unwrap();
+        fs::write(receipt, serde_json::to_vec(&(engine.0, engine.1)).unwrap()).unwrap();
+        std::future::pending::<()>().await;
+    });
+}
+
+#[test]
+fn s3_l_runtime_sigkill_releases_engine_at_50ms_and_5s() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let receipt = root.path().join("receipt.json");
+    struct Process(std::process::Child, Option<Generation>);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            if let Some((pid, birth)) = self.1 {
+                if local_model_broker::process_birth(pid) == Some(birth) {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    let mut process = Process(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "provider::engine_owner::tests::s3_l_runtime_sigkill_fixture",
+                "--nocapture",
+            ])
+            .env("ELASTOS_S3_OWNER_RECEIPT", &receipt)
+            .spawn()
+            .unwrap(),
+        None,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let (socket, generation): (PathBuf, Generation) = loop {
+        if let Ok(bytes) = fs::read(&receipt) {
+            if let Ok(record) = serde_json::from_slice(&bytes) {
+                break record;
+            }
+        }
+        assert!(
+            process.0.try_wait().unwrap().is_none(),
+            "Runtime fixture exited before readiness"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Runtime readiness timeout"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    process.1 = Some(generation);
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let early = local_model_broker::process_birth(generation.0);
+    std::thread::sleep(Duration::from_millis(4950));
+    assert_ne!(early, Some(generation.1), "Runtime death fence at 50 ms");
+    assert_ne!(
+        local_model_broker::process_birth(generation.0),
+        Some(generation.1),
+        "Runtime death fence at 5 s"
+    );
+    // Runtime alone owns stale-socket cleanup during normal restart. On owner
+    // death, this outer isolated test owns removal with the entire test root.
+    assert!(socket.starts_with(fs::canonicalize(root.path()).unwrap()));
+}
+
+#[tokio::test]
+async fn s3_l_later_init_assigns_the_last_of_64_slots_without_widening_storage() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    for index in 0..64 {
+        assert!(owner
+            .assigned(&format!("reserved-{index}.sock"))
+            .await
+            .is_err());
+    }
+    let before = owner.assigned("slot-a").await.unwrap();
+    let mut config = fixture.config.clone();
+    config.extra["runtime_local_sockets"]["a"] = serde_json::json!("reserved-63.sock");
+    owner.refresh(&mut config).await.unwrap();
+    assert!(owner.assigned("slot-a").await.is_err());
+    let after = owner.assigned("reserved-63.sock").await.unwrap();
+    assert_eq!(before.engine.path, after.engine.path);
+    assert_eq!(before.weight.digest, after.weight.digest);
+    assert_ne!(before.alias, after.alias);
+    assert_eq!(config.extra["runtime_local_aliases"]["a"], after.alias);
+}

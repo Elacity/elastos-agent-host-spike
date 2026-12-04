@@ -771,6 +771,8 @@ pub struct ProviderRegistry {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     local_model_sockets: RwLock<Option<LocalModelSocketPool>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) local_model_owner: RwLock<Option<super::engine_owner::EngineOwner>>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     local_model_refresh: Mutex<()>,
     #[cfg(target_os = "macos")]
     hosted_model_socket: RwLock<Option<String>>,
@@ -832,6 +834,8 @@ impl ProviderRegistry {
             carrier_invoker: RwLock::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             local_model_sockets: RwLock::new(None),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            local_model_owner: RwLock::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             local_model_refresh: Mutex::new(()),
             #[cfg(target_os = "macos")]
@@ -908,6 +912,12 @@ impl ProviderRegistry {
             sockets.insert(id, socket);
         }
         config.extra["runtime_local_sockets"] = serde_json::json!(sockets);
+        if let Some(owner) = self.local_model_owner.read().await.as_ref() {
+            owner
+                .refresh(config)
+                .await
+                .map_err(ProviderError::Provider)?;
+        }
         #[cfg(target_os = "macos")]
         if let Some(socket) = self.hosted_model_socket.read().await.as_deref() {
             config.extra["runtime_hosted_socket"] = serde_json::json!(socket);

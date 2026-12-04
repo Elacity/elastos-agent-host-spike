@@ -18,9 +18,9 @@ use std::{
 };
 
 pub(in crate::provider) struct OwnerGuard {
-    pipe: std::fs::File,
+    pub(super) pipe: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
     pub(super) pid: u32,
-    birth: u64,
+    pub(super) birth: u64,
     _copy: PreparedExecutable,
 }
 impl Drop for OwnerGuard {
@@ -90,7 +90,18 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         return Err("child start refused: held storage root path changed".into());
     }
     let parent = storage.parent().ok_or("child storage root has no parent")?;
-    let profile = super::super::macos_profile::render_macos_profile(spec.provider, &spec.admitted);
+    let profile = match spec.engine {
+        Some((authority, inputs)) => {
+            let inputs = super::super::engine_plan::with_copy(inputs, &binary)?;
+            super::super::engine_plan::render_macos(authority, &inputs, &inputs.weight)?
+        }
+        None => match spec.model {
+            Some(inputs) => inputs.render(&binary)?,
+            None => {
+                super::super::macos_profile::render_macos_profile(spec.provider, &spec.admitted)
+            }
+        },
+    };
     let args: Vec<&CStr> = spec.args.iter().map(CString::as_c_str).collect();
     let engine = os_entry::macos_sandbox_command(
         Path::new("/usr/bin/sandbox-exec"),
@@ -164,7 +175,9 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         .map_err(|error| error.to_string())?;
     drop((report_write, input, spec.stdio.stdin));
     let mut owner = OwnerGuard {
-        pipe: std::fs::File::from(owner_write),
+        pipe: std::sync::Arc::new(std::sync::Mutex::new(Some(std::fs::File::from(
+            owner_write,
+        )))),
         pid: 0,
         birth: 0,
         _copy: watch_copy,
@@ -199,6 +212,10 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         }
         owner
             .pipe
+            .lock()
+            .map_err(|_| "child watcher refused: owner channel poisoned")?
+            .as_mut()
+            .ok_or("child watcher refused: owner channel closed")?
             .write_all(b"1")
             .map_err(|error| error.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(5);

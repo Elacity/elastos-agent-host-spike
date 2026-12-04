@@ -1,0 +1,111 @@
+/* No libc startup calls: the frozen engine syscall contract is the test input. */
+#if defined(__x86_64__)
+#define READ 0
+#define WRITE 1
+#define CLOSE 3
+#define OPENAT 257
+#define EXIT 231
+#define SOCKET 41
+#define BIND 49
+#define LISTEN 50
+#define ACCEPT4 288
+#define EXECVE 59
+#define KILL 62
+#define WAITID 247
+static long raw(long n, long a, long b, long c, long d) {
+    register long r10 __asm__("r10") = d;
+    __asm__ volatile("syscall" : "+a"(n) : "D"(a), "S"(b), "d"(c), "r"(r10) : "rcx", "r11", "memory");
+    return n;
+}
+__asm__(".text\n.global _start\n_start:\nmov %rsp, %rdi\nandq $-16, %rsp\ncall probe\nud2\n");
+#elif defined(__aarch64__)
+#define READ 63
+#define WRITE 64
+#define CLOSE 57
+#define OPENAT 56
+#define EXIT 94
+#define SOCKET 198
+#define BIND 200
+#define LISTEN 201
+#define ACCEPT4 242
+#define EXECVE 221
+#define KILL 129
+#define WAITID 95
+static long raw(long n, long a, long b, long c, long d) {
+    register long x8 __asm__("x8") = n, x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory", "cc");
+    return x0;
+}
+__asm__(".text\n.global _start\n_start:\nmov x0, sp\nbl probe\nbrk #0\n");
+#endif
+static int length(const char *s) { int n=0; while (s[n]) n++; return n; }
+static int equal(const char *a,const char *b) { while (*a && *a==*b) {a++;b++;} return *a==*b; }
+__attribute__((noreturn)) static void finish(int code) { raw(EXIT,code,0,0,0); for (;;) {} }
+static const char *argument(int argc,char **argv,const char *key) {
+    for (int i=1;i+1<argc;i++) if(equal(argv[i],key)) return argv[i+1];
+    finish(81);
+}
+static int denied(long result) { return result==-13 || result==-1; }
+static int denied_file(const char *path) {
+    long fd=raw(OPENAT,-100,(long)path,0,0);
+    if(fd>=0) raw(CLOSE,fd,0,0,0);
+    return denied(fd);
+}
+static int denied_domain(int domain) {
+    long fd=raw(SOCKET,domain,domain==16?3:1,0,0);
+    if(fd>=0) raw(CLOSE,fd,0,0,0);
+    /* Require the socket syscall itself to refuse, independently of Landlock. */
+    return denied(fd);
+}
+struct address { unsigned short family; char path[108]; };
+static struct address address(const char *path) {
+    struct address result={0}; result.family=1;
+    if(length(path)>=108) finish(84);
+    for(int i=0;path[i];i++) result.path[i]=path[i];
+    return result;
+}
+static char body[512],reply[1024];
+static int append(char *out,int n,const char *s) { while(*s) out[n++]=*s++; return n; }
+static int number(char *out,int n,int value) {
+    char digits[16]; int count=0;
+    do { digits[count++]='0'+value%10;value/=10; } while(value);
+    while(count) out[n++]=digits[--count];
+    return n;
+}
+__attribute__((noreturn)) void probe(long *stack) {
+    int argc=stack[0]; char **argv=(char **)(stack+1);
+    if(argc==5 && equal(argv[1],"--authority")) {
+        int pid=0;for(const char *p=argv[4];*p;p++) pid=pid*10+*p-'0';
+        char *args[]={argv[2],0};char *env[]={0};char info[256];
+        int bits=denied(raw(EXECVE,(long)argv[2],(long)args,(long)env,0));
+        bits|=denied_file(argv[3])<<1;
+        bits|=denied(raw(KILL,pid,0,0,0))<<2;
+        bits|=denied(raw(WAITID,1,pid,(long)info,5))<<3;
+        char output[32];int n=append(output,0,"authority:");n=number(output,n,bits);output[n++]='\n';
+        raw(WRITE,1,(long)output,n,0);char ack;raw(READ,0,(long)&ack,1,0);finish(0);
+    }
+    const char *weight=argument(argc,argv,"-m"), *path=argument(argc,argv,"--host"), *alias=argument(argc,argv,"--alias");
+    long fd=raw(OPENAT,-100,(long)weight,0,0); if(fd<0) finish(82); raw(CLOSE,fd,0,0,0);
+    int probes=1|(denied_file(JOURNAL)<<1)|(denied_file(OTHER_WEIGHT)<<2);
+    long other=raw(SOCKET,1,1,0,0); struct address denied_bind=address(OTHER_BIND);
+    probes|=denied(raw(BIND,other,(long)&denied_bind,sizeof denied_bind,0))<<3;
+    raw(CLOSE,other,0,0,0);
+    probes|=denied_domain(2)<<4; probes|=denied_domain(10)<<5; probes|=denied_domain(16)<<6;
+    long server=raw(SOCKET,1,1,0,0); if(server<0) finish(83);
+    struct address own=address(path);
+    if(raw(BIND,server,(long)&own,sizeof own,0)<0 || raw(LISTEN,server,16,0,0)<0) finish(85);
+    for(;;) {
+        long client=raw(ACCEPT4,server,0,0,0); if(client<0) finish(86);
+        char request[8192]; int size=0;
+        while(size<8191) {
+            if(raw(READ,client,(long)&request[size],1,0)!=1) break;
+            size++;
+            if(size>=4 && request[size-4]=='\r' && request[size-3]=='\n' && request[size-2]=='\r' && request[size-1]=='\n') break;
+        }
+        if(request[0]=='P') { char byte; for(int i=0;i<2;i++) if(raw(READ,client,(long)&byte,1,0)!=1) finish(87); }
+        int n=append(body,0,"{\"data\":[{\"id\":\"");n=append(body,n,alias);n=append(body,n,"\"}],\"answer\":\"answer\",\"probes\":");n=number(body,n,probes);n=append(body,n,"}");body[n]=0;
+        int r=append(reply,0,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ");r=number(reply,r,n);r=append(reply,r,"\r\nConnection: close\r\n\r\n");r=append(reply,r,body);
+        raw(WRITE,client,(long)reply,r,0);raw(CLOSE,client,0,0,0);
+    }
+}

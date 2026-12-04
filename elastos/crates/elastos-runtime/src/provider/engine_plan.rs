@@ -1,5 +1,5 @@
 //! Engine-only plan construction. Runtime supplies the selected offer's weight.
-//! These plans have no launcher in this slice; the provider keeps its current fence.
+//! The checked child installs this plan independently of provider storage.
 use super::rights::{admit_engine, AdmittedRights};
 use elastos_common::ProviderAuthority;
 use std::{
@@ -14,6 +14,42 @@ pub struct EngineInputs {
     pub lib_dir: PathBuf,
     pub weight: PathBuf,
     pub bind_dir: PathBuf,
+}
+
+/// Copy already verified private libraries beside the checked executable.
+/// Both launch arms render the resulting private directory, and rehash each copy.
+pub(super) fn with_copy(inputs: &EngineInputs, binary: &Path) -> Result<EngineInputs, String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::OpenOptionsExt;
+    let lib_dir = binary
+        .parent()
+        .ok_or("engine start refused: copy parent unavailable")?;
+    for entry in fs::read_dir(&inputs.lib_dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        checked_path("ENGINE_LIBRARY", &entry.path(), false)?;
+        let bytes = fs::read(entry.path()).map_err(|error| error.to_string())?;
+        let path = lib_dir.join(entry.file_name());
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(&path)
+            .map_err(|error| error.to_string())?;
+        use std::io::Write;
+        file.write_all(&bytes).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        if Sha256::digest(fs::read(&path).map_err(|error| error.to_string())?)
+            != Sha256::digest(&bytes)
+        {
+            return Err("engine start refused: changed library copy".into());
+        }
+    }
+    Ok(EngineInputs {
+        copy: binary.into(),
+        lib_dir: lib_dir.into(),
+        weight: inputs.weight.clone(),
+        bind_dir: inputs.bind_dir.clone(),
+    })
 }
 
 /// One filesystem decision, ready for the later engine installer.
@@ -130,6 +166,12 @@ pub fn render_macos(
             &literal(&inputs.bind_dir.join("engine.sock"))?,
         );
         lines.push(rule);
+    }
+    for row in super::rights_table::RIGHTS
+        .iter()
+        .filter(|row| row.id == "model-gpu")
+    {
+        lines.extend(row.rules.iter().map(|rule| (*rule).to_string()));
     }
     lines.extend(
         [

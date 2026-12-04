@@ -72,10 +72,32 @@ pub(crate) fn fixture_model_request_id_at(label: &str, issued_ms: u64) -> String
 #[derive(Default)]
 struct TestRootRegistry {
     roots: RefCell<Vec<PathBuf>>,
+    brokers: RefCell<Vec<std::process::Child>>,
+    broker_paths: RefCell<Vec<PathBuf>>,
 }
 
 impl Drop for TestRootRegistry {
     fn drop(&mut self) {
+        for broker in self.brokers.get_mut().iter_mut() {
+            if broker.try_wait().unwrap().is_none() {
+                unsafe {
+                    libc::kill(broker.id() as i32, libc::SIGTERM);
+                }
+                broker.wait().unwrap();
+            }
+        }
+        for path in self.broker_paths.get_mut().iter() {
+            for path in [
+                path.clone(),
+                PathBuf::from(format!("{}.engine", path.display())),
+            ] {
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("fixture socket cleanup: {error}"),
+                }
+            }
+        }
         let roots = self.roots.get_mut();
         while let Some(root) = roots.pop() {
             if !is_registered_model_provider_root(&root) {
@@ -232,6 +254,7 @@ else:
 
 import errno
 import http.server
+import socketserver
 import json
 import os
 import pathlib
@@ -240,7 +263,7 @@ import threading
 import time
 
 model_path = pathlib.Path(arg('-m'))
-port = int(arg('--port'))
+socket_path = arg('--host')
 alias = arg('--alias')
 unresponsive = model_path.with_suffix('.unresponsive')
 wrong_alias = model_path.with_suffix('.wrong-alias')
@@ -372,17 +395,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(('data: ' + payload + '\n\ndata: [DONE]\n\n').encode('utf-8'))
         self.wfile.flush()
 
-# Another test's listener can briefly hold this just-reserved port; the
-# provider's alias check rejects that listener until this engine binds.
-while True:
-    try:
-        server = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler)
-        break
-    except OSError as error:
-        if error.errno != errno.EADDRINUSE:
-            raise
-        time.sleep(0.01)
-server.daemon_threads = True
+class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+server = UnixServer(socket_path, Handler)
 server.serve_forever()
 "#,
     )
@@ -394,6 +409,52 @@ server.serve_forever()
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::set_permissions(&model, std::fs::Permissions::from_mode(0o600)).unwrap();
     (engine, model, events)
+}
+
+#[cfg(unix)]
+pub(crate) fn start_fake_runtime(engine: &Path, model: &Path) {
+    let socket = fixture_socket_path(model);
+    if socket.exists() {
+        return;
+    }
+    let root = engine.parent().unwrap().parent().unwrap();
+    let broker_script = root.join("fixture-broker.py");
+    std::fs::write(&broker_script, include_str!("fixture_engine_broker.py")).unwrap();
+    TEST_ROOT_REGISTRY.with(|registry| registry.broker_paths.borrow_mut().push(socket.clone()));
+    let broker = std::process::Command::new("/usr/bin/python3")
+        .arg(broker_script)
+        .arg(engine)
+        .arg(model)
+        .arg(&socket)
+        .spawn()
+        .unwrap();
+    TEST_ROOT_REGISTRY.with(|registry| registry.brokers.borrow_mut().push(broker));
+    let deadline = std::time::Instant::now() + FIXTURE_EVENT_TIMEOUT;
+    while !socket.exists() {
+        TEST_ROOT_REGISTRY.with(|registry| {
+            let mut brokers = registry.brokers.borrow_mut();
+            assert!(
+                brokers.last_mut().unwrap().try_wait().unwrap().is_none(),
+                "fixture Runtime broker exited before binding"
+            );
+        });
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixture Runtime broker failed to bind"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn fixture_socket_path(model: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let pin = format!("{:x}", Sha256::digest(model.as_os_str().as_encoded_bytes()));
+    PathBuf::from(format!(
+        "/tmp/mp-{}-{}.sock",
+        std::process::id(),
+        &pin[..16]
+    ))
 }
 
 fn is_registered_model_provider_root(path: &Path) -> bool {

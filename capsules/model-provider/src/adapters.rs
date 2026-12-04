@@ -610,8 +610,14 @@ impl LiveAdapterExecutor {
         self.local_llama.close_offer(offer_id).await
     }
 
-    pub(crate) async fn update_local_model_sockets(&self, sockets: BTreeMap<String, String>) {
-        self.local_llama.update_runtime_sockets(sockets).await;
+    pub(crate) async fn update_local_model_sockets(
+        &self,
+        sockets: BTreeMap<String, String>,
+        aliases: BTreeMap<String, String>,
+    ) {
+        self.local_llama
+            .update_runtime_sockets(sockets, aliases)
+            .await;
     }
 
     #[cfg(test)]
@@ -625,13 +631,14 @@ impl LiveAdapterExecutor {
         updates: mpsc::Sender<WorkerUpdate>,
         sockets: BTreeMap<String, String>,
     ) -> Self {
-        Self::new_with_runtime_sockets(runtime, updates, sockets, None)
+        Self::new_with_runtime_sockets(runtime, updates, sockets, BTreeMap::new(), None)
     }
 
     pub(crate) fn new_with_runtime_sockets(
         runtime: Handle,
         updates: mpsc::Sender<WorkerUpdate>,
         sockets: BTreeMap<String, String>,
+        aliases: BTreeMap<String, String>,
         hosted_socket: Option<String>,
     ) -> Self {
         Self {
@@ -639,7 +646,7 @@ impl LiveAdapterExecutor {
             updates,
             workers: Arc::new(Mutex::new(BTreeMap::new())),
             next_generation: Arc::new(AtomicU64::new(1)),
-            local_llama: LocalLlamaEngines::with_runtime_sockets(sockets),
+            local_llama: LocalLlamaEngines::with_runtime_sockets(sockets, aliases),
             hosted_socket,
         }
     }
@@ -1842,6 +1849,9 @@ async fn run_local_text_worker_with_timing(
             settings,
             requested_output_tokens,
         } => {
+            if engine.sha256.is_empty() || model.sha256.is_empty() {
+                return Err(map_local_llama_fault(LocalLlamaFault::Failed));
+            }
             let run = tokio::select! {
                 biased;
                 _ = task.cancel_rx.wait_for(|cancelled| *cancelled) => {
@@ -1858,8 +1868,6 @@ async fn run_local_text_worker_with_timing(
             let endpoint = engines
                 .endpoint_with_timeout(
                     offer_id,
-                    engine,
-                    model,
                     settings,
                     remaining_run_timeout(task.deadline_ms)?,
                     Some(&mut task.cancel_rx),
@@ -2423,7 +2431,11 @@ async fn stop_text_worker_for_memory_pressure(
         engines, offer_id, ..
     } = backend
     {
-        if engines.close_offer(offer_id).await.is_ok() {
+        if engines
+            .close_offer_reason(offer_id, "pressure")
+            .await
+            .is_ok()
+        {
             return Err(map_local_llama_fault(
                 LocalLlamaFault::StoppedForMemoryPressure,
             ));
@@ -3786,7 +3798,10 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
         let (engine_path, model_path, events) = write_fake_llama_server(&root, "loader_failure");
-        let engines = LocalLlamaEngines::default();
+        let engines = crate::local_llama::fixture_engines(&LocalArtifactConfig {
+            path: model_path.to_string_lossy().into_owned(),
+            sha256: sha256_file(&model_path),
+        });
         let (update_tx, mut update_rx) = mpsc::channel(1);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let mut task = LocalTextWorkerTask {
@@ -3959,6 +3974,44 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
+    async fn s3_l_critical_pressure_while_loading_awaits_runtime_reap() {
+        use crate::local_memory::MemoryPressure;
+        static CRITICAL: AtomicBool = AtomicBool::new(false);
+        fn pressure() -> MemoryPressure {
+            if CRITICAL.load(Ordering::SeqCst) {
+                MemoryPressure::Critical
+            } else {
+                MemoryPressure::Normal
+            }
+        }
+        let (engine, model, events) = fake_engine("loading-pressure", "timeout");
+        let engines = crate::local_llama::fixture_engines(&model)
+            .with_memory_pressure(pressure, Duration::from_millis(10));
+        let (mut task, _cancel, mut updates) = fake_engine_task(&engines, &engine, &model, "hello");
+        let (result, ()) = tokio::join!(run_applied(&mut task, &mut updates), async {
+            let deadline = Instant::now() + crate::test_support::FIXTURE_EVENT_TIMEOUT;
+            while fake_engine_pids(&events).is_empty() {
+                assert!(Instant::now() < deadline, "loading did not begin");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            CRITICAL.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(result.unwrap_err().error.code, "model_memory_critical");
+        for pid in fake_engine_pids(&events) {
+            assert!(!process_exists(pid));
+        }
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&model.path).with_extension("releases"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["pressure"]
+        );
+        assert!(!engines.retains_artifacts().await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
     async fn critical_pressure_while_generating_stops_the_run_and_its_engine() {
         use crate::local_memory::MemoryPressure;
         static CRITICAL: AtomicBool = AtomicBool::new(false);
@@ -3970,8 +4023,8 @@ mod tests {
             }
         }
         let (engine, model, events) = fake_engine("generation", "healthy");
-        let engines =
-            LocalLlamaEngines::default().with_memory_pressure(pressure, Duration::from_millis(10));
+        let engines = crate::local_llama::fixture_engines(&model)
+            .with_memory_pressure(pressure, Duration::from_millis(10));
         // The engine keeps streaming for "stall" until its client goes away.
         let (mut task, _cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
@@ -3993,6 +4046,13 @@ mod tests {
         assert_eq!(pids.len(), 1);
         assert!(!process_exists(pids[0]));
         assert!(!engines.retains_artifacts().await);
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&model.path).with_extension("releases"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["pressure"]
+        );
     }
 
     #[cfg(unix)]
@@ -4017,8 +4077,8 @@ mod tests {
             )
         };
         let (engine, model, events) = fake_engine("interplay", "healthy");
-        let engines =
-            LocalLlamaEngines::default().with_memory_pressure(pressure, Duration::from_millis(10));
+        let engines = crate::local_llama::fixture_engines(&model)
+            .with_memory_pressure(pressure, Duration::from_millis(10));
 
         // Warning pressure: the run completes and its engine stays warm.
         let (mut task, _cancel_tx, mut updates) =
@@ -4123,8 +4183,8 @@ mod tests {
         }
         // The engine sends one delta for "stall", then keeps the stream open.
         let (engine, model, events) = fake_engine("held-ack-critical", "stream_then_stall");
-        let engines =
-            LocalLlamaEngines::default().with_memory_pressure(pressure, Duration::from_millis(10));
+        let engines = crate::local_llama::fixture_engines(&model)
+            .with_memory_pressure(pressure, Duration::from_millis(10));
         let (mut task, _cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
         let result = run_holding_delta_ack(&mut task, &mut updates, || {
@@ -4153,8 +4213,8 @@ mod tests {
             }
         }
         let (engine, model, events) = fake_engine("held-ack-stop", "stream_then_stall");
-        let engines =
-            LocalLlamaEngines::default().with_memory_pressure(pressure, Duration::from_millis(10));
+        let engines = crate::local_llama::fixture_engines(&model)
+            .with_memory_pressure(pressure, Duration::from_millis(10));
         let (mut task, cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
         // Stop and critical pressure arrive together; the person's Stop wins.

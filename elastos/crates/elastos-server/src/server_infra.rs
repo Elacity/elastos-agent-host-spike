@@ -1736,7 +1736,24 @@ async fn setup_server_infrastructure_impl(
             match model_provider_startup_config(&data_dir, &provider_registry).await {
                 Ok((mut model_config, worker)) => {
                     // Refuse before any spawn when this OS has no confinement backend.
-                    let confinement = model_provider_confinement(std::env::consts::OS);
+                    let confinement =
+                        model_provider_confinement(std::env::consts::OS).and_then(|()| {
+                            let admitted =
+                                binaries::AdmittedProvider::admit(&data_dir, "model-provider")
+                                    .map_err(|error| {
+                                        provider::bridge::BridgeError::Refused(error.to_string())
+                                    })?
+                                    .ok_or_else(|| {
+                                        provider::bridge::BridgeError::Refused(
+                                            "model signed authority unavailable".into(),
+                                        )
+                                    })?;
+                            model_config.extra["runtime_provider_authority"] =
+                                serde_json::to_value(admitted.authority()).map_err(|error| {
+                                    provider::bridge::BridgeError::Refused(error.to_string())
+                                })?;
+                            Ok(())
+                        });
                     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                     let bridge_result: Result<
                         (provider::ProviderBridge, Option<()>, _, Option<()>),
@@ -1790,6 +1807,9 @@ async fn setup_server_infrastructure_impl(
                             if let Some((sockets, vacant)) = local_sockets {
                                 provider_registry
                                     .set_local_model_sockets(sockets, vacant)
+                                    .await;
+                                bridge
+                                    .register_local_model_ownership(&provider_registry)
                                     .await;
                                 #[cfg(target_os = "macos")]
                                 if let Some(socket) =

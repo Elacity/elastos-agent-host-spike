@@ -115,4 +115,10 @@
 # +219: B3-R/C0-R slice 2 admits the signed engine row and renders separate engine plans; measured 4 Dec 2026.
 # +11: slice 2 round 2 checks the bind parent chain and renders one fixed engine socket; measured 4 Dec 2026.
 # +1: slice 2 round 3 grants the measured root-directory read so an engine image can start. Measured 4 Dec 2026.
-14667
+# +378: slice 3 draft moves engine ownership into Runtime's checked child and broker,
+# with separate provider roots and engine plans; measured 4 Dec 2026. The actor,
+# held plan installation and generation checks exceed the 200-line slice target.
+# +46: slice 3 round 2 retains health checks across actor ticks, revokes
+# queued ensures after provider exit, and keeps release retries safe after reap.
+# Measured with the unchanged counter over filesystem input; tests are excluded.
+15091

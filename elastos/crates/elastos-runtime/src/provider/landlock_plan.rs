@@ -1000,6 +1000,122 @@ fn build_for_arch(
     Ok(plan)
 }
 
+/// Hold every engine rule before fork. Provider storage never enters this plan.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn build_engine(
+    authority: &elastos_common::ProviderAuthority,
+    inputs: &super::engine_plan::EngineInputs,
+    abi: u32,
+) -> Result<Plan, String> {
+    if abi < 3 {
+        return Err(format!(
+            "engine start refused: Landlock ABI {abi}; ABI 3 required"
+        ));
+    }
+    let mapped = super::engine_plan::build_landlock(authority, inputs, &inputs.weight)?;
+    let mut rules = Vec::new();
+    let mut held = Vec::new();
+    let mut file_pins = Vec::new();
+    for rule in mapped {
+        let directory = std::fs::symlink_metadata(&rule.path)
+            .map_err(|error| error.to_string())?
+            .is_dir();
+        let fd = if rule.name == "ENGINE_COPY" {
+            hold_regular_nofollow(&rule.path)
+        } else {
+            hold_if(
+                &rule.path,
+                0x200000 | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                directory,
+            )
+        }
+        .ok_or_else(|| format!("engine start refused: cannot hold {}", rule.name))?;
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::File::from(fd.try_clone().map_err(|error| error.to_string())?)
+            .metadata()
+            .map_err(|error| error.to_string())?;
+        file_pins.push(Some((meta.dev(), meta.ino())));
+        rules.push(PathRule(rule.name, rule.path, rule.access));
+        held.push(Some(fd));
+    }
+    let loaders = plan_loaders(RuntimeProviderId::Model, LoaderArch::host())?;
+    for file in loaders.files {
+        file_pins.push(file.pinned.then_some((file.dev, file.ino)));
+        rules.push(PathRule("LANDLOCK_LOADER_PATHS", file.path, BINARY));
+        held.push(file.held);
+    }
+    Ok(Plan {
+        abi,
+        handled: handled_fs(abi),
+        rules,
+        storage_dev: 0,
+        storage_ino: 0,
+        root_dev: Vec::new(),
+        root_ino: Vec::new(),
+        file_pins,
+        omitted_libraries: loaders.omitted,
+        held,
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn build_model(
+    admitted: &AdmittedRights,
+    inputs: &super::model_plan::ModelInputs,
+    executable: &Path,
+    abi: u32,
+) -> Result<Plan, String> {
+    let abi = require_abi(RuntimeProviderId::Model, admitted, Ok(abi))?;
+    inputs.check()?;
+    let mut rules = Vec::new();
+    let mut held = Vec::new();
+    let mut file_pins = Vec::new();
+    for (index, (path, dev, ino)) in inputs.roots.iter().enumerate() {
+        let fd = hold_directory_path(path).ok_or("model start refused: root unavailable")?;
+        let meta = std::fs::File::from(fd.try_clone().map_err(|error| error.to_string())?)
+            .metadata()
+            .map_err(|error| error.to_string())?;
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (*dev, *ino) {
+            return Err("model start refused: root changed".into());
+        }
+        rules.push(PathRule(
+            if index == 0 {
+                "MODEL_JOURNAL"
+            } else {
+                "MODEL_ADMITTED"
+            },
+            path.clone(),
+            if index == 0 { STORAGE } else { READ_FILE | 8 },
+        ));
+        held.push(Some(fd));
+        file_pins.push(Some((*dev, *ino)));
+    }
+    rules.push(PathRule("PROVIDER_EXECUTABLE", executable.into(), BINARY));
+    held.push(Some(
+        hold_regular_nofollow(executable).ok_or("model start refused: executable unavailable")?,
+    ));
+    file_pins.push(None);
+    let planned = plan_loaders(RuntimeProviderId::Model, LoaderArch::host())?;
+    for file in planned.files {
+        file_pins.push(file.pinned.then_some((file.dev, file.ino)));
+        rules.push(PathRule("LANDLOCK_LOADER_PATHS", file.path, BINARY));
+        held.push(file.held);
+    }
+    Ok(Plan {
+        abi,
+        handled: handled_fs(abi),
+        rules,
+        storage_dev: 0,
+        storage_ino: 0,
+        root_dev: Vec::new(),
+        root_ino: Vec::new(),
+        file_pins,
+        omitted_libraries: planned.omitted,
+        held,
+    })
+}
+
 /// One helper directory, with the device and inode of that directory.
 pub(super) struct AllowRoot {
     pub name: &'static str,

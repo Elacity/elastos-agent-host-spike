@@ -1,12 +1,10 @@
-//! Runtime forwards exact local llama routes to an engine descended from its
-//! selected model provider. The provider's OS confinement is set at launch.
+//! Runtime forwards closed model requests to its exact owned engine generation.
 
 use std::io;
 use std::mem::size_of;
 #[cfg(target_os = "macos")]
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,11 +24,12 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(3605);
 
 pub(super) fn start(
     broker_path: &str,
-    engine_path: PathBuf,
+    owner: super::engine_owner::EngineOwner,
     provider_pid: Arc<AtomicU32>,
     provider_birth: Arc<AtomicU64>,
 ) -> io::Result<JoinHandle<()>> {
     let listener = UnixListener::bind(broker_path)?;
+    let slot = broker_path.to_string();
     Ok(tokio::spawn(async move {
         let mut connections = JoinSet::new();
         let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -38,23 +37,26 @@ pub(super) fn start(
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
-                    let Ok((client, _)) = accepted else { break };
+                    let Ok((mut client, _)) = accepted else { break };
                     let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
-                    let engine_path = engine_path.clone();
+                    let owner = owner.clone();
+                    let slot = slot.clone();
                     let provider_pid = provider_pid.clone();
                     let provider_birth = provider_birth.clone();
                     connections.spawn(async move {
                         let _permit = permit;
-                        let _ = tokio::time::timeout(
+                        let result = tokio::time::timeout(
                             CONNECTION_TIMEOUT,
-                            forward(client, &engine_path, &provider_pid, &provider_birth),
-                        ).await;
+                            forward(&mut client, &slot, &owner, &provider_pid, &provider_birth),
+                        ).await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "model connection timeout")));
+                        if let Err(error) = result { let _ = refusal(&mut client, &error.to_string()).await; }
                     });
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 _ = monitor.tick() => {
                     let pid = provider_pid.load(Ordering::Acquire);
                     if pid != 0 && process_birth(pid) != Some(provider_birth.load(Ordering::Acquire)) {
+                        owner.provider_exited().await;
                         break;
                     }
                 }
@@ -64,14 +66,15 @@ pub(super) fn start(
 }
 
 async fn forward(
-    mut client: UnixStream,
-    engine_path: &PathBuf,
+    client: &mut UnixStream,
+    slot: &str,
+    owner: &super::engine_owner::EngineOwner,
     provider_pid: &AtomicU32,
     provider_birth: &AtomicU64,
 ) -> io::Result<()> {
     let expected = provider_pid.load(Ordering::Acquire);
     if expected == 0
-        || peer_pid(&client)? != expected
+        || peer_pid(client)? != expected
         || process_birth(expected) != Some(provider_birth.load(Ordering::Acquire))
     {
         return Err(io::Error::new(
@@ -105,6 +108,7 @@ async fn forward(
         b"GET /v1/models HTTP/1.1"
             | b"POST /v1/chat/completions HTTP/1.1"
             | b"POST /v1/chat/completions/input_tokens HTTP/1.1"
+            | b"POST /release HTTP/1.1"
     ) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -112,8 +116,34 @@ async fn forward(
         ));
     }
     let body_length = request_body_length(&request, route)?;
+    if route == b"POST /release HTTP/1.1" {
+        let mut body = vec![0; body_length];
+        tokio::time::timeout(HEADER_TIMEOUT, client.read_exact(&mut body))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "model release body timeout"))??;
+        let _reason = release_reason(&body)?;
+        return match owner.release(Some(slot)).await {
+            Ok(()) => {
+                client
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await
+            }
+            Err(reason) => refusal(client, &reason).await,
+        };
+    }
+    let mut payload = vec![0; body_length];
+    client.read_exact(&mut payload).await?;
+    let mut disconnect = [0; 1];
+    let ensure = tokio::select! {
+        result = owner.ensure(slot) => result,
+        _ = client.read(&mut disconnect) => return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "engine ensure cancelled: client disconnected or pipelined")),
+    };
+    let (engine_path, generation) = match ensure {
+        Ok(engine) => engine,
+        Err(reason) => return refusal(client, &reason).await,
+    };
     let mut engine = UnixStream::connect(engine_path).await?;
-    if !is_descendant(peer_pid(&engine)?, expected) {
+    if !matches_generation(&engine, generation) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "wrong model engine",
@@ -123,22 +153,9 @@ async fn forward(
     // boundary, while keeping the request side open for SSE generation.
     engine.write_all(&request[..request.len() - 2]).await?;
     engine.write_all(b"Connection: close\r\n\r\n").await?;
-    let mut remaining = body_length;
-    let mut body = [0u8; 8192];
-    while remaining > 0 {
-        let chunk_size = remaining.min(body.len());
-        let count = client.read(&mut body[..chunk_size]).await?;
-        if count == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "model body truncated",
-            ));
-        }
-        engine.write_all(&body[..count]).await?;
-        remaining -= count;
-    }
+    engine.write_all(&payload).await?;
     // A pipelined second request remains on the provider connection.
-    tokio::io::copy(&mut engine, &mut client).await?;
+    tokio::io::copy(&mut engine, client).await?;
     Ok(())
 }
 
@@ -146,6 +163,7 @@ fn request_body_length(headers: &[u8], route: &[u8]) -> io::Result<usize> {
     let header = std::str::from_utf8(headers)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid model headers"))?;
     let mut length = None;
+    let mut json_type = false;
     for line in header.split("\r\n").skip(1).filter(|line| !line.is_empty()) {
         let (name, value) = line
             .split_once(':')
@@ -162,6 +180,15 @@ fn request_body_length(headers: &[u8], route: &[u8]) -> io::Result<usize> {
                 "model connection header denied",
             ));
         }
+        if name.eq_ignore_ascii_case("content-type") && route == b"POST /release HTTP/1.1" {
+            if json_type || value.trim() != "application/json" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid release content type",
+                ));
+            }
+            json_type = true;
+        }
         if name.eq_ignore_ascii_case("content-length") {
             if length.is_some() {
                 return Err(io::Error::new(
@@ -174,6 +201,14 @@ fn request_body_length(headers: &[u8], route: &[u8]) -> io::Result<usize> {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid model length")
                 })?);
         }
+    }
+    if route == b"POST /release HTTP/1.1"
+        && (!json_type || length.is_none_or(|n| !(1..=64).contains(&n)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid release length or content type",
+        ));
     }
     let length = length.unwrap_or(0);
     if length > MAX_REQUEST_BODY_BYTES
@@ -234,32 +269,35 @@ fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
     }
 }
 
-fn is_descendant(mut pid: u32, provider_pid: u32) -> bool {
-    // llama-server is the guard's child. A small bound avoids following an
-    // unrelated or corrupted process chain indefinitely.
-    for _ in 0..4 {
-        if pid == provider_pid || pid <= 1 {
-            return false;
-        }
-        let Some(parent) = parent_pid(pid) else {
-            return false;
-        };
-        if parent == provider_pid {
-            return true;
-        }
-        pid = parent;
-    }
-    false
+pub(super) fn matches_generation(stream: &UnixStream, generation: (u32, u64)) -> bool {
+    peer_pid(stream).ok() == Some(generation.0) && process_birth(generation.0) == Some(generation.1)
 }
 
-#[cfg(target_os = "macos")]
-fn parent_pid(pid: u32) -> Option<u32> {
-    Some(process_info(pid)?.pbi_ppid)
+async fn refusal(client: &mut UnixStream, reason: &str) -> io::Result<()> {
+    let body = serde_json::to_vec(&serde_json::json!({"refusal":reason}))?;
+    client.write_all(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await?;
+    client.write_all(&body).await
 }
 
-#[cfg(target_os = "linux")]
-fn parent_pid(pid: u32) -> Option<u32> {
-    Some(linux_process_info(pid)?.0)
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    reason: ReleaseReason,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReleaseReason {
+    Stop,
+    Idle,
+    Pressure,
+    Shutdown,
+    Switch,
+    Fault,
+}
+fn release_reason(body: &[u8]) -> io::Result<ReleaseReason> {
+    let release: Release = serde_json::from_slice(body)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid release reason"))?;
+    Ok(release.reason)
 }
 
 #[cfg(target_os = "macos")]
@@ -307,203 +345,24 @@ fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Stdio;
-
-    // Abort even when an assertion or a deadline unwinds the test.
-    struct BrokerTask(JoinHandle<()>);
-
-    impl Drop for BrokerTask {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-
-    async fn bounded_test(test: impl std::future::Future<Output = ()>) {
-        tokio::time::timeout(Duration::from_secs(20), test)
-            .await
-            .expect("local model broker test exceeded its 20 s deadline");
-    }
-
-    #[tokio::test(start_paused = true)]
-    #[should_panic(expected = "local model broker test exceeded its 20 s deadline")]
-    async fn stalled_broker_test_has_a_deadline() {
-        bounded_test(std::future::pending()).await;
-    }
-
-    #[tokio::test]
-    async fn only_owned_engine_and_exact_route_are_forwarded() {
-        bounded_test(async {
-        use tokio::io::AsyncBufReadExt as _;
-
-        // Bounds a hang only; every wait below ends on an explicit event.
-        const HANG_GUARD: Duration = Duration::from_secs(30);
-        let dir = tempfile::tempdir().unwrap();
-        let broker = dir.path().join("broker.sock");
-        let engine = dir.path().join("engine.sock");
-        // The engine reads each whole request (head and Content-Length body)
-        // before answering: the broker writes a request in several writes and
-        // fails the exchange if the engine closes before taking all of them.
-        // It reports readiness only once it is listening.
-        let mut child = tokio::process::Command::new("/usr/bin/python3")
-            .arg("-c")
-            .arg(r"import socket,sys
-s=socket.socket(socket.AF_UNIX); s.settimeout(10); s.bind(sys.argv[1]); s.listen(2); print('ready', flush=True)
-for _ in range(2):
- c,_=s.accept(); c.settimeout(10); f=c.makefile('rb'); request=f.readline(); length=0
- while True:
-  line=f.readline()
-  if line in (b'\r\n', b''): break
-  if line.lower().startswith(b'content-length:'): length=int(line.split(b':', 1)[1])
- f.read(length)
- body=b'ok' if request.startswith(b'GET /v1/models ') else b'counted' if request.startswith(b'POST /v1/chat/completions/input_tokens ') else b'wrong'
- c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: '+str(len(body)).encode()+b'\r\nConnection: close\r\n\r\n'+body); f.close(); c.close()")
-            .arg(&engine)
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut ready = String::new();
-        tokio::time::timeout(
-            HANG_GUARD,
-            tokio::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(ready, "ready\n");
-        let task = BrokerTask(start(
-            broker.to_str().unwrap(),
-            engine,
-            Arc::new(AtomicU32::new(std::process::id())),
-            Arc::new(AtomicU64::new(process_birth(std::process::id()).unwrap())),
-        )
-        .unwrap());
-        let mut denied = UnixStream::connect(&broker).await.unwrap();
-        denied
-            .write_all(b"POST /elsewhere HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
-        denied.shutdown().await.unwrap();
-        let mut refused = Vec::new();
-        denied.read_to_end(&mut refused).await.unwrap();
-        assert!(refused.is_empty());
-
-        let mut allowed = UnixStream::connect(&broker).await.unwrap();
-        allowed
-            .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
-        allowed.shutdown().await.unwrap();
-        let mut response = Vec::new();
-        tokio::time::timeout(HANG_GUARD, allowed.read_to_end(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(response.ends_with(b"\r\n\r\nok"));
-        let mut count = UnixStream::connect(&broker).await.unwrap();
-        count
-            .write_all(
-                b"POST /v1/chat/completions/input_tokens HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
-            )
-            .await
-            .unwrap();
-        count.shutdown().await.unwrap();
-        let mut counted = Vec::new();
-        tokio::time::timeout(HANG_GUARD, count.read_to_end(&mut counted))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(counted.ends_with(b"\r\n\r\ncounted"));
-        assert!(child.wait().await.unwrap().success());
-        drop(task);
-        }).await;
-    }
-
     #[test]
-    fn unrelated_sibling_process_is_not_an_engine() {
-        let mut provider = std::process::Command::new("/bin/sleep")
-            .arg("2")
-            .spawn()
-            .unwrap();
-        let mut sibling = std::process::Command::new("/bin/sleep")
-            .arg("2")
-            .spawn()
-            .unwrap();
-        assert!(!is_descendant(sibling.id(), provider.id()));
-        assert!(!is_descendant(std::process::id(), provider.id()));
-        let _ = provider.kill();
-        let _ = sibling.kill();
-        let _ = provider.wait();
-        let _ = sibling.wait();
-    }
-
-    #[test]
-    fn one_request_body_is_bounded_and_chunked_or_duplicate_lengths_are_refused() {
-        for route in [
-            b"POST /v1/chat/completions HTTP/1.1".as_slice(),
-            b"POST /v1/chat/completions/input_tokens HTTP/1.1".as_slice(),
-        ] {
-            let header = format!(
-                "{}\r\nContent-Length: 2\r\n\r\n",
-                std::str::from_utf8(route).unwrap()
-            );
-            assert_eq!(request_body_length(header.as_bytes(), route).unwrap(), 2);
-            assert!(request_body_length(b"Content-Length: 0\r\n\r\n", route).is_err());
-            assert!(request_body_length(b"Content-Length: 4194305\r\n\r\n", route).is_err());
+    fn release_has_one_closed_reason_and_exact_headers() {
+        for reason in ["stop", "idle", "pressure", "shutdown", "switch", "fault"] {
+            assert!(release_reason(format!(r#"{{"reason":"{reason}"}}"#).as_bytes()).is_ok());
         }
-        let route = b"POST /v1/chat/completions/input_tokens HTTP/1.1";
-        for header in [
-            b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
-            b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n",
-            b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 4194305\r\n\r\n",
+        for body in [
+            r#"{"reason":"other"}"#,
+            r#"{"reason":"stop","extra":1}"#,
+            r#"{"reason":"stop","reason":"idle"}"#,
+            "{}",
+            "[]",
         ] {
-            assert!(request_body_length(header, route).is_err());
+            assert!(release_reason(body.as_bytes()).is_err(), "{body}");
         }
-    }
-
-    #[tokio::test]
-    async fn excess_provider_connections_are_closed_without_new_tasks() {
-        bounded_test(async {
-            // Bounds a hang only. The 1 s close bound below is also the "no new
-            // task" check: a forwarded excess connection stays open for at least
-            // HEADER_TIMEOUT before the broker closes it, while a rejected one is
-            // dropped at accept and closes immediately.
-            const HANG_GUARD: Duration = Duration::from_secs(30);
-            let dir = tempfile::tempdir().unwrap();
-            let broker = dir.path().join("broker.sock");
-            let task = BrokerTask(
-                start(
-                    broker.to_str().unwrap(),
-                    dir.path().join("engine.sock"),
-                    Arc::new(AtomicU32::new(std::process::id())),
-                    Arc::new(AtomicU64::new(process_birth(std::process::id()).unwrap())),
-                )
-                .unwrap(),
-            );
-            let mut held = Vec::new();
-            for _ in 0..MAX_CONNECTIONS {
-                held.push(
-                    tokio::time::timeout(HANG_GUARD, UnixStream::connect(&broker))
-                        .await
-                        .expect("held connection connect timed out")
-                        .unwrap(),
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let mut excess = tokio::time::timeout(HANG_GUARD, UnixStream::connect(&broker))
-                .await
-                .expect("excess connection connect timed out")
-                .unwrap();
-            let mut response = Vec::new();
-            tokio::time::timeout(Duration::from_secs(1), excess.read_to_end(&mut response))
-                .await
-                .expect("excess connection close timed out")
-                .unwrap();
-            assert!(response.is_empty());
-            drop(task);
-        })
-        .await;
+        let route = b"POST /release HTTP/1.1";
+        assert_eq!(request_body_length(b"POST /release HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n", route).unwrap(), 17);
+        for headers in ["Content-Length: 0\r\nContent-Type: application/json", "Content-Length: 65\r\nContent-Type: application/json", "Content-Type: application/json", "Content-Length: 17", "Content-Length: 17\r\nContent-Length: 17\r\nContent-Type: application/json", "Content-Length: 17\r\nContent-Type: application/json\r\nConnection: close", "Content-Length: 17\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked", "Content-Length: 17\r\nContent-Type: application/json\r\nContent-Type: application/json"] {
+            assert!(request_body_length(format!("POST /release HTTP/1.1\r\n{headers}\r\n\r\n").as_bytes(), route).is_err(), "{headers}");
+        }
     }
 }

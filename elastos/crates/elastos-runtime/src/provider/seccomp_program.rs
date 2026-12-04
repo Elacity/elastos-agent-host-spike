@@ -94,7 +94,7 @@ pub(super) fn program(
         code.extend(musl_open_rule(arch));
     }
     if matches!(provider, RuntimeProviderId::Model) {
-        code.extend(measured_argument_rules(arch));
+        code.extend(thread_argument_rules(arch));
     } else if matches!(provider, RuntimeProviderId::Chain) {
         code.extend(chain_argument_rules(arch));
     } else {
@@ -109,6 +109,49 @@ pub(super) fn program(
         code.push(stmt(6, DENY));
     }
     code
+}
+
+/// The engine keeps its frozen measured names independently of provider policy.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn engine_program(admitted: &AdmittedRights, arch: AuditArch) -> Vec<Instruction> {
+    let audit = match arch {
+        AuditArch::X86_64 => 0xc000_003e,
+        AuditArch::Aarch64 => 0xc000_00b7,
+    };
+    let mut code = vec![
+        stmt(0x20, 4),
+        jump(0x15, audit, 1, 0),
+        stmt(6, DENY),
+        stmt(0x20, 0),
+        jump(0x35, 0x4000_0000, 0, 1),
+        stmt(6, DENY),
+    ];
+    let mut names: Vec<_> = super::seccomp_list::BASELINE
+        .split_whitespace()
+        .chain(super::seccomp_list::ENGINE_MODEL.split_whitespace())
+        .chain(
+            admitted
+                .rows()
+                .iter()
+                .flat_map(|row| row.linux_syscalls.split_whitespace()),
+        )
+        .filter_map(|name| number(name, arch))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    for nr in names {
+        code.extend([jump(0x15, nr, 0, 1), stmt(6, ALLOW)]);
+    }
+    code.extend(thread_argument_rules(arch));
+    code
+}
+
+fn thread_argument_rules(arch: AuditArch) -> Vec<Instruction> {
+    let mut rules = measured_argument_rules(arch);
+    // The measured vfork alternative belongs to the retired provider guard.
+    // CLONE_THREAD is the sole successful clone shape for both new programs.
+    rules[7] = stmt(6, DENY);
+    rules
 }
 
 /// `fcntl` commands glibc `fdopendir` uses for Rust `remove_dir_all`.
@@ -293,6 +336,26 @@ mod tests {
     use super::*;
     use super::super::rights::admit_committed;
 
+    #[test]
+    fn s3_f_engine_filter_owns_bind_but_both_programs_deny_network_domains_and_kill() {
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap();
+        let engine = super::super::rights::admit_engine(&manifest.authority.unwrap()).unwrap();
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            let engine = engine_program(&engine, arch);
+            let provider = program(RuntimeProviderId::Model, &admit_committed(RuntimeProviderId::Model), arch);
+            for name in ["bind", "listen", "accept4", "setpgid", "waitid", "getpgrp", "dup2", "pipe2"] {
+                if let Some(nr) = number(name, arch) { assert_eq!(interpret(&provider, nr, [0;6], audit), DENY, "provider {name}"); }
+            }
+            for code in [&provider, &engine] {
+                for domain in [2, 10, 16] { assert_eq!(interpret(code, number("socket", arch).unwrap(), [domain,1,0,0,0,0], audit), DENY); }
+                assert_eq!(interpret(code, number("socket", arch).unwrap(), [1,1,0,0,0,0], audit), ALLOW);
+                assert_eq!(interpret(code, number("kill", arch).unwrap(), [0;6], audit), DENY);
+                assert_eq!(interpret(code, number("clone", arch).unwrap(), [0x4111,0,0,0,0,0], audit), DENY);
+            }
+            assert_eq!(interpret(&engine, number("bind", arch).unwrap(), [0;6], audit), ALLOW);
+        }
+    }
+
     fn golden(text: &str) -> Vec<Instruction> {
         text.lines().filter(|line| !line.starts_with('#') && !line.is_empty()).map(|line| {
             let fields: Vec<u32> = line.split('#').next().unwrap().split_whitespace().map(|word| {
@@ -329,8 +392,8 @@ mod tests {
     fn model_whole_goldens_match_reviewed_pins() {
         use sha2::{Digest as _, Sha256};
         for (golden, expected) in [
-            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-x86_64.golden").as_slice(), "4fae5d0743d35c1650c6453d6f5bc9541ce67fb4237a99563dd9cafef8bcaf6a"),
-            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-aarch64.golden").as_slice(), "4debc431452131f50261d7fd2a9561503fcb6f9b934222770a35862c5271530c"),
+            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-x86_64.golden").as_slice(), "bb72ff2209175f049079c9201b611df650b9ef5ebe19b996e23722f9d3dd90b0"),
+            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-aarch64.golden").as_slice(), "1cde342c4e2624370342e4a26ab571dad8746770afeb2996f11674d429f63082"),
         ] {
             assert_eq!(format!("{:x}", Sha256::digest(golden)), expected);
         }
@@ -350,7 +413,7 @@ mod tests {
         // label, syscall, args, allow
         let cases: [(&str, &str, [u64; 6], bool); 19] = [
             ("thread clone", "clone", [0x3d_0f00, 0, 0, 0, 0, 0], true),
-            ("measured vfork", "clone", [0x4111, 0, 0, 0, 0, 0], true),
+            ("measured vfork", "clone", [0x4111, 0, 0, 0, 0, 0], false),
             ("plain fork", "clone", [0x11, 0, 0, 0, 0, 0], false),
             ("clone newuser", "clone", [0x1000_0011, 0, 0, 0, 0, 0], false),
             ("clone newuser vfork", "clone", [0x1000_4011, 0, 0, 0, 0, 0], false),

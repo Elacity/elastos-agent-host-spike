@@ -4225,6 +4225,7 @@ async fn append_admitted_model_offers_cached(
         "model startup config exceeds bound"
     );
     config.extra = extra;
+    super::super::model_provider_config::pin_model_engine_receipts(data_dir, config)?;
     Ok(())
 }
 

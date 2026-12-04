@@ -21,6 +21,7 @@ pub mod elf_needed;
 mod error;
 mod free_space;
 pub mod host_memory;
+pub mod local_engine;
 pub mod localhost;
 mod manifest;
 #[cfg(unix)]

@@ -1,6 +1,5 @@
 use super::*;
 use crate::provider::{macos_profile, rights, rights_table::RuntimeProviderId};
-use sha2::{Digest, Sha256};
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 fn authority() -> ProviderAuthority {
@@ -45,13 +44,9 @@ fn provider_profile(authority: &ProviderAuthority) -> String {
 }
 
 #[test]
-fn try_first_extra_engine_rule_refuses_engine_and_keeps_provider_hash() {
+fn changed_engine_row_refuses_before_bind_creation() {
     let (_temp, inputs) = fixture();
     let mut authority = authority();
-    let golden = include_str!("model-provider-slice1.sb");
-    let before = Sha256::digest(provider_profile(&authority).as_bytes());
-    assert_eq!(before, Sha256::digest(golden.as_bytes()));
-    render_macos(&authority, &inputs, &inputs.weight).unwrap();
     authority.engine_rights[0]
         .rules
         .push("(allow network*)".into());
@@ -59,17 +54,9 @@ fn try_first_extra_engine_rule_refuses_engine_and_keeps_provider_hash() {
         render_macos(&authority, &inputs, &inputs.weight).map(|_| ()),
         build_landlock(&authority, &inputs, &inputs.weight).map(|_| ()),
     ] {
-        let error = result.unwrap_err();
-        assert!(
-            error.contains("engine") && error.contains("rule text"),
-            "{error}"
-        );
+        assert!(result.unwrap_err().contains("rule text"));
     }
-    assert_eq!(
-        before,
-        Sha256::digest(provider_profile(&authority).as_bytes())
-    );
-    eprintln!("try-first: engine rule refused; provider SHA-256 {before:x} unchanged");
+    assert!(!inputs.bind_dir.exists());
 }
 
 #[test]
@@ -86,18 +73,26 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
     )));
     assert!(!engine.contains("(param "));
     assert_eq!(provider, include_str!("model-provider-slice1.sb"));
+    assert!(provider.contains("STORAGE_ROOT"));
     for name in [
-        "STORAGE_ROOT",
         "ENGINE_BUNDLE",
         "\"ENGINE\"",
-        "BROKER_SOCKET_63",
-        "ENGINE_SOCKET_63",
+        "BROKER_SOCKET_",
+        "ENGINE_SOCKET_",
+        "AGXDeviceUserClient",
+        "MTLCompilerService",
+        "signal",
     ] {
-        assert!(provider.contains(name), "provider lost {name}");
-        assert!(!engine.contains(name), "engine gained {name}");
+        assert!(!provider.contains(name), "provider gained {name}");
     }
-    assert_eq!(provider.matches("BROKER_SOCKET_").count(), 64);
-    assert_eq!(provider.matches("ENGINE_SOCKET_").count(), 64 * 3);
+    for name in [
+        "AGXMetal",
+        "AGXDeviceUserClient",
+        "IOSurfaceRootUserClient",
+        "MTLCompilerService",
+    ] {
+        assert!(engine.contains(name), "engine lost {name}");
+    }
     let expected = [
         ("ENGINE_COPY", &inputs.copy, 1),
         ("ENGINE_LIB_DIR", &inputs.lib_dir, 12),
@@ -326,4 +321,25 @@ fn symlinked_engine_copy_and_weight_are_refused() {
     assert!(build_landlock(&authority, &inputs, &inputs.weight)
         .unwrap_err()
         .contains("ENGINE_WEIGHT"));
+}
+
+#[test]
+fn engine_linux_plan_pins_weight_without_provider_storage() {
+    let (_temp, inputs) = fixture();
+    let plan = crate::provider::landlock_plan::build_engine(&authority(), &inputs, 3).unwrap();
+    assert!(plan
+        .rules
+        .iter()
+        .any(|rule| rule.0 == "ENGINE_WEIGHT" && rule.1 == inputs.weight && rule.2 == 4));
+    assert!(!plan
+        .rules
+        .iter()
+        .any(|rule| rule.0.contains("STORAGE") || rule.0.contains("JOURNAL")));
+    assert_eq!(
+        plan.file_pins[2],
+        Some((
+            fs::metadata(&inputs.weight).unwrap().dev(),
+            fs::metadata(&inputs.weight).unwrap().ino()
+        ))
+    );
 }

@@ -148,6 +148,7 @@ fn start_local_llama_fixture(
     let root = std::fs::canonicalize(root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (engine, model, events) = test_support::write_fake_llama_server(&root, mode);
+    test_support::start_fake_runtime(&engine, &model);
     let offer = json!({
         "id": "local-text",
         "title": "Local Text",
@@ -197,10 +198,17 @@ fn start_local_llama_fixture(
             "extra": {
                 "provider_id": "model-provider",
                 "journal_dir": root.join("journal"),
+                "runtime_local_sockets": {"local-text": test_support::fixture_socket_path(&model)},
+                "runtime_local_aliases": {"local-text": "fixture-runtime-alias"},
                 "offers": [offer]
             }
         }
     });
+    std::fs::write(
+        model.with_extension("owner"),
+        provider.child.id().to_string(),
+    )
+    .unwrap();
     let init = provider.request(init_request.clone());
     assert_eq!(init["status"], "ok", "unexpected init response: {init}");
 
@@ -303,14 +311,6 @@ fn engine_pid(path: &Path) -> libc::pid_t {
     recorded_pid(path, "start:")
 }
 
-fn guard_pid(path: &Path) -> libc::pid_t {
-    recorded_pid(path, "parent:")
-}
-
-fn subtree_pid(path: &Path) -> libc::pid_t {
-    recorded_pid(path, "subtree:")
-}
-
 fn recorded_pid(path: &Path, prefix: &str) -> libc::pid_t {
     event_lines(path)
         .into_iter()
@@ -341,9 +341,15 @@ fn wait_for_process_exit(pid: libc::pid_t) -> bool {
     !process_exists(pid)
 }
 
-fn assert_guard_and_engine_stopped(events: &Path) {
-    let pids = [guard_pid(events), engine_pid(events), subtree_pid(events)];
-    let stopped = pids.map(wait_for_process_exit);
+fn assert_engine_stopped(events: &Path) {
+    let mut pids = vec![engine_pid(events)];
+    if event_lines(events)
+        .iter()
+        .any(|line| line.starts_with("subtree:"))
+    {
+        pids.push(recorded_pid(events, "subtree:"));
+    }
+    let stopped: Vec<_> = pids.iter().copied().map(wait_for_process_exit).collect();
     for (pid, stopped) in pids.into_iter().zip(stopped) {
         if !stopped {
             unsafe {
@@ -355,21 +361,21 @@ fn assert_guard_and_engine_stopped(events: &Path) {
 }
 
 #[test]
-fn hard_killed_provider_reaps_local_llama_engine() {
+fn runtime_fixture_reaps_engine_after_provider_sigkill() {
     let (mut provider, events) = start_local_llama_run("hard-kill");
 
     provider.hard_kill();
 
-    assert_guard_and_engine_stopped(&events);
+    assert_engine_stopped(&events);
 }
 
 #[test]
-fn normal_provider_shutdown_reaps_local_llama_engine() {
+fn provider_shutdown_awaits_runtime_release_and_reap() {
     let (mut provider, events) = start_local_llama_run("shutdown");
 
     provider.shutdown();
 
-    assert_guard_and_engine_stopped(&events);
+    assert_engine_stopped(&events);
     assert_eq!(
         event_lines(&events)
             .iter()
@@ -397,26 +403,6 @@ fn managed_streaming_stop_reaps_engine_and_activates_different_model_without_res
 
 #[test]
 fn managed_streaming_stop_reaps_stubborn_engine_before_different_model_activation() {
-    #[cfg(target_os = "linux")]
-    {
-        const CHILD_FIXTURE: &str = "ELASTOS_MODEL_PROVIDER_SUBREAPER_FIXTURE";
-        if std::env::var_os(CHILD_FIXTURE).is_none() {
-            // Give the orphan a deterministic owner that can keep its zombie
-            // visible. This child runs only this test; other tests keep their
-            // usual process ownership and reaping behavior.
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "managed_streaming_stop_reaps_stubborn_engine_before_different_model_activation", "--nocapture"])
-                .env(CHILD_FIXTURE, "1")
-                .status()
-                .unwrap();
-            assert!(
-                status.success(),
-                "stubborn engine owner-close fixture failed"
-            );
-            return;
-        }
-        assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
-    }
     managed_streaming_stop_switch(
         "stubborn-streaming-stop-switch",
         "stream_then_stall_ignore_term",
@@ -454,22 +440,9 @@ fn managed_streaming_stop_switch(label: &str, mode: &str) {
         provider.request(json!({"op":"runs_cancel", "run_id":run_id, "runtime_binding":binding}));
     assert_eq!(stop["status"], "ok");
     let terminal = wait_for_run_terminal(&mut provider, &run_id, &binding);
-    // This runs the shipped binary and its real process-group guard. Library
-    // fixtures launch the engine directly and cannot prove this close path.
-    if mode.ends_with("with_subtree") {
-        assert_guard_and_engine_stopped(&events);
-    } else {
-        #[cfg(target_os = "linux")]
-        {
-            // Clean the exact adopted fixture child on the fail-before path.
-            // The settled result above already records whether the provider
-            // owner could reap it and establish whole-group absence itself.
-            let _ =
-                unsafe { libc::waitpid(engine_pid(&events), std::ptr::null_mut(), libc::WNOHANG) };
-        }
-        assert!(wait_for_process_exit(guard_pid(&events)));
-        assert!(wait_for_process_exit(engine_pid(&events)));
-    }
+    // The provider awaits the fixture Runtime's release response. The Runtime
+    // confined-child suite proves the production authority and death fences.
+    assert_engine_stopped(&events);
     assert_eq!(terminal["data"]["status"], "cancelled", "{terminal}");
     let before = event_lines(&events);
     assert_eq!(
@@ -481,6 +454,7 @@ fn managed_streaming_stop_switch(label: &str, mode: &str) {
     let root = PathBuf::from(init["config"]["base_path"].as_str().unwrap());
     let (engine, model, later_events) =
         test_support::write_fake_llama_server(&root.join("different-model"), "healthy");
+    test_support::start_fake_runtime(&engine, &model);
     let mut different = init["config"]["extra"]["offers"][0].clone();
     different["id"] = json!("different-model");
     different["adapter"]["engine"] =
@@ -491,6 +465,10 @@ fn managed_streaming_stop_switch(label: &str, mode: &str) {
         .as_array_mut()
         .unwrap()
         .push(different);
+    init["config"]["extra"]["runtime_local_sockets"]["different-model"] =
+        json!(test_support::fixture_socket_path(&model));
+    init["config"]["extra"]["runtime_local_aliases"]["different-model"] =
+        json!("fixture-runtime-alias");
     let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
     loop {
         let activated = provider.request(init.clone());
@@ -527,28 +505,6 @@ fn managed_streaming_stop_switch(label: &str, mode: &str) {
     );
     provider.shutdown();
     assert!(wait_for_process_exit(engine_pid(&later_events)));
-}
-
-#[test]
-fn wedged_guard_forces_local_llama_group_cleanup() {
-    let (mut provider, events) = start_local_llama_run("wedged-guard");
-    let guard = guard_pid(&events);
-    assert_eq!(unsafe { libc::kill(guard, libc::SIGSTOP) }, 0);
-
-    provider.shutdown();
-
-    assert_guard_and_engine_stopped(&events);
-}
-
-#[test]
-fn unexpected_guard_exit_forces_local_llama_group_cleanup() {
-    let (mut provider, events) = start_local_llama_run("guard-exit");
-    let guard = guard_pid(&events);
-    assert_eq!(unsafe { libc::kill(guard, libc::SIGKILL) }, 0);
-
-    provider.shutdown();
-
-    assert_guard_and_engine_stopped(&events);
 }
 
 #[test]

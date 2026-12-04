@@ -72,173 +72,6 @@ const HOSTED_RUN_BINDING_TTL: std::time::Duration = std::time::Duration::from_se
 // entries immediately; an unpolled completion remains until the two-hour TTL.
 const MAX_HOSTED_RUN_BINDINGS: usize = 4096;
 
-#[cfg(target_os = "macos")]
-fn seatbelt_path(path: &Path) -> Result<String, BridgeError> {
-    let value = path
-        .to_str()
-        .filter(|value| !value.chars().any(char::is_control))
-        .ok_or_else(|| BridgeError::InitFailed("invalid model sandbox path".into()))?;
-    Ok(value.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-#[cfg(target_os = "macos")]
-fn model_journal_for_sandbox(config: &ProviderConfig) -> Result<std::path::PathBuf, BridgeError> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-    let base = Path::new(&config.base_path);
-    if !base.is_absolute() || std::fs::canonicalize(base).ok().as_deref() != Some(base) {
-        return Err(BridgeError::InitFailed("invalid model Runtime root".into()));
-    }
-    let journal = base.join("providers/model-provider/journal");
-    if config.extra["journal_dir"].as_str() != journal.to_str() {
-        return Err(BridgeError::InitFailed("invalid model journal root".into()));
-    }
-    let mut current = base.to_path_buf();
-    for part in ["providers", "model-provider", "journal"] {
-        current.push(part);
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => return Err(BridgeError::InitFailed("unsafe model journal root".into())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&current).map_err(BridgeError::Spawn)?;
-                std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o700))
-                    .map_err(BridgeError::Spawn)?;
-            }
-            Err(error) => return Err(BridgeError::Spawn(error)),
-        }
-        let metadata = std::fs::symlink_metadata(&current).map_err(BridgeError::Spawn)?;
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-            return Err(BridgeError::InitFailed(
-                "unsafe model journal permissions".into(),
-            ));
-        }
-    }
-    Ok(journal)
-}
-
-#[cfg(target_os = "macos")]
-fn model_engine_receipt_entries(
-    base: &Path,
-    engine: &Path,
-) -> Result<(std::path::PathBuf, Vec<serde_json::Value>), BridgeError> {
-    use std::io::Read as _;
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-
-    let prefix = base.join("libexec/llama.cpp");
-    let relative = engine
-        .strip_prefix(&prefix)
-        .map_err(|_| BridgeError::InitFailed("model engine bundle is unavailable".into()))?;
-    let mut parts = relative.components();
-    let (Some(std::path::Component::Normal(version)), Some(std::path::Component::Normal(platform))) =
-        (parts.next(), parts.next())
-    else {
-        return Err(BridgeError::InitFailed(
-            "model engine bundle is unavailable".into(),
-        ));
-    };
-    if !parts.all(|part| matches!(part, std::path::Component::Normal(_))) {
-        return Err(BridgeError::InitFailed(
-            "model engine bundle is unavailable".into(),
-        ));
-    }
-    let bundle = prefix.join(version).join(platform);
-    let receipt = bundle.join(".elastos-engine.json");
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&receipt)
-        .map_err(BridgeError::Spawn)?;
-    let before = file.metadata().map_err(BridgeError::Spawn)?;
-    if !before.is_file()
-        || before.uid() != unsafe { libc::geteuid() }
-        || before.nlink() != 1
-        || before.permissions().mode() & 0o7777 != 0o400
-        || before.len() > 256 * 1024
-    {
-        return Err(BridgeError::InitFailed(
-            "unsafe model engine receipt".into(),
-        ));
-    }
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(256 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(BridgeError::Spawn)?;
-    let after = file.metadata().map_err(BridgeError::Spawn)?;
-    if bytes.len() > 256 * 1024
-        || before.len() != after.len()
-        || before.mtime() != after.mtime()
-        || before.mtime_nsec() != after.mtime_nsec()
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
-        || std::fs::symlink_metadata(&receipt)
-            .map_err(BridgeError::Spawn)?
-            .ino()
-            != after.ino()
-    {
-        return Err(BridgeError::InitFailed(
-            "changed model engine receipt".into(),
-        ));
-    }
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| BridgeError::InitFailed("invalid model engine receipt".into()))?;
-    if value["schema"] != "elastos.local-model-engine/v2" {
-        return Err(BridgeError::InitFailed(
-            "invalid model engine receipt".into(),
-        ));
-    }
-    let entries = value["entries"]
-        .as_array()
-        .filter(|entries| entries.len() <= 1024)
-        .ok_or_else(|| BridgeError::InitFailed("invalid model engine receipt".into()))?;
-    let mut seen = std::collections::BTreeSet::new();
-    for entry in entries {
-        let path = entry["path"]
-            .as_str()
-            .ok_or_else(|| BridgeError::InitFailed("invalid model engine receipt".into()))?;
-        if path.is_empty()
-            || !Path::new(path)
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)))
-            || !seen.insert(path)
-        {
-            return Err(BridgeError::InitFailed(
-                "invalid model engine receipt".into(),
-            ));
-        }
-    }
-    Ok((bundle, entries.clone()))
-}
-
-#[cfg(target_os = "macos")]
-fn model_engine_receipt_file_matches(
-    path: &Path,
-    entry: &serde_json::Value,
-) -> Result<bool, BridgeError> {
-    use sha2::{Digest as _, Sha256};
-    use std::io::Read as _;
-
-    if entry["type"] != "file"
-        || !std::fs::symlink_metadata(path)
-            .map_err(BridgeError::Spawn)?
-            .is_file()
-    {
-        return Ok(false);
-    }
-    let mut file = std::fs::File::open(path).map_err(BridgeError::Spawn)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(BridgeError::Spawn)?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    let expected = format!("sha256:{:x}", digest.finalize());
-    Ok(entry["sha256"].as_str() == Some(expected.as_str()))
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn local_llama_ids(offers: &[serde_json::Value]) -> Result<Vec<&str>, BridgeError> {
     offers
@@ -256,189 +89,6 @@ fn local_llama_ids(offers: &[serde_json::Value]) -> Result<Vec<&str>, BridgeErro
                 .ok_or_else(|| BridgeError::InitFailed("local offer id unavailable".into()))
         })
         .collect()
-}
-
-#[cfg(target_os = "macos")]
-fn model_file_policy(
-    binary_path: &Path,
-    config: &ProviderConfig,
-    journal: &Path,
-    pinned_engine_bundle: Option<&Path>,
-) -> Result<String, BridgeError> {
-    let base = Path::new(&config.base_path);
-    let mut files = std::collections::BTreeSet::new();
-    let mut metadata_paths = base
-        .ancestors()
-        .map(Path::to_path_buf)
-        .collect::<std::collections::BTreeSet<_>>();
-    files.insert(binary_path.to_path_buf());
-    metadata_paths.extend(binary_path.ancestors().map(Path::to_path_buf));
-    for offer in config.extra["offers"]
-        .as_array()
-        .ok_or_else(|| BridgeError::InitFailed("model offers unavailable".into()))?
-    {
-        if offer
-            .pointer("/adapter/kind")
-            .and_then(serde_json::Value::as_str)
-            != Some("local_llama_cpp_text")
-        {
-            continue;
-        }
-        let engine = Path::new(
-            offer
-                .pointer("/adapter/engine/path")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| BridgeError::InitFailed("model engine path unavailable".into()))?,
-        );
-        let model = Path::new(
-            offer
-                .pointer("/adapter/model/path")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| BridgeError::InitFailed("model weights path unavailable".into()))?,
-        );
-        for path in [engine, model] {
-            if !path.starts_with(base)
-                || std::fs::canonicalize(path).ok().as_deref() != Some(path)
-                || !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
-            {
-                return Err(BridgeError::InitFailed("unsafe model artifact path".into()));
-            }
-            files.insert(path.to_path_buf());
-            metadata_paths.extend(path.ancestors().skip(1).map(Path::to_path_buf));
-        }
-        let engine_dir = engine
-            .parent()
-            .ok_or_else(|| BridgeError::InitFailed("model engine directory unavailable".into()))?;
-        let mut dylibs = Vec::new();
-        for entry in std::fs::read_dir(engine_dir).map_err(BridgeError::Spawn)? {
-            let path = entry.map_err(BridgeError::Spawn)?.path();
-            if path.extension().and_then(|value| value.to_str()) == Some("dylib") {
-                dylibs.push(path);
-            }
-        }
-        let receipt = if dylibs.is_empty() {
-            None
-        } else {
-            Some(model_engine_receipt_entries(base, engine)?)
-        };
-        for path in dylibs {
-            let (bundle, receipt_entries) = receipt.as_ref().unwrap();
-            let name = path
-                .strip_prefix(bundle)
-                .ok()
-                .and_then(|path| path.to_str())
-                .ok_or_else(|| BridgeError::InitFailed("invalid model engine file".into()))?;
-            let matching = receipt_entries
-                .iter()
-                .filter(|entry| entry["path"].as_str() == Some(name))
-                .collect::<Vec<_>>();
-            if matching.len() != 1 {
-                return Err(BridgeError::InitFailed("unlisted model engine file".into()));
-            }
-            let entry = matching[0];
-            let metadata = std::fs::symlink_metadata(&path).map_err(BridgeError::Spawn)?;
-            if metadata.file_type().is_symlink() {
-                let target = std::fs::read_link(&path).map_err(BridgeError::Spawn)?;
-                if entry["type"] != "symlink"
-                    || entry["target"].as_str() != target.to_str()
-                    || target.components().count() != 1
-                    || !target
-                        .components()
-                        .all(|part| matches!(part, std::path::Component::Normal(_)))
-                {
-                    return Err(BridgeError::InitFailed("changed model engine file".into()));
-                }
-            } else if !model_engine_receipt_file_matches(&path, entry)? {
-                return Err(BridgeError::InitFailed("changed model engine file".into()));
-            }
-            let canonical = std::fs::canonicalize(&path).map_err(BridgeError::Spawn)?;
-            if !canonical.starts_with(engine_dir)
-                || !std::fs::metadata(&canonical).is_ok_and(|metadata| metadata.is_file())
-            {
-                return Err(BridgeError::InitFailed("unsafe model engine file".into()));
-            }
-            if metadata.file_type().is_symlink() {
-                let target = canonical
-                    .strip_prefix(bundle)
-                    .ok()
-                    .and_then(|path| path.to_str())
-                    .ok_or_else(|| BridgeError::InitFailed("unsafe model engine file".into()))?;
-                let matching = receipt_entries
-                    .iter()
-                    .filter(|entry| entry["path"].as_str() == Some(target))
-                    .collect::<Vec<_>>();
-                if matching.len() != 1
-                    || !model_engine_receipt_file_matches(&canonical, matching[0])?
-                {
-                    return Err(BridgeError::InitFailed("changed model engine file".into()));
-                }
-            }
-            files.insert(path);
-            files.insert(canonical);
-        }
-    }
-    let mut policy = String::from(
-        "(version 1)\n(allow default)\n(deny network-outbound)\n(deny file-read*)\n(deny file-write*)\n(allow file-read* (literal \"/\") (subpath \"/System\") (subpath \"/usr/lib\") (literal \"/dev/urandom\") (literal \"/dev/null\"))\n(allow file-write-data (literal \"/dev/null\"))\n",
-    );
-    // Runtime owns admission and descriptor verification. The child can read
-    // admitted payloads created after startup, while staging and inventory stay
-    // outside its file boundary. Seatbelt resolves aliases before this match.
-    let admitted_parent = base.join("model-preparation");
-    let mut admitted_pattern = String::from("^");
-    for character in admitted_parent
-        .to_str()
-        .ok_or_else(|| BridgeError::InitFailed("invalid model sandbox path".into()))?
-        .chars()
-    {
-        if "\\.^$|?*+()[]{}".contains(character) {
-            admitted_pattern.push('\\');
-        }
-        admitted_pattern.push(character);
-    }
-    admitted_pattern.push_str("/admitted-");
-    admitted_pattern.push_str(&"[a-f0-9]".repeat(64));
-    admitted_pattern.push_str("(/|$)");
-    policy.push_str(&format!(
-        "(allow file-read* (regex \"{}\"))\n",
-        seatbelt_path(Path::new(&admitted_pattern))?
-    ));
-    metadata_paths.insert(admitted_parent);
-    if let Some(bundle) = pinned_engine_bundle {
-        let prefix = base.join("libexec/llama.cpp");
-        let relative = bundle
-            .strip_prefix(&prefix)
-            .map_err(|_| BridgeError::InitFailed("unsafe model engine bundle".into()))?;
-        if relative.components().count() != 2
-            || !relative
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)))
-        {
-            return Err(BridgeError::InitFailed("unsafe model engine bundle".into()));
-        }
-        policy.push_str(&format!(
-            "(allow file-read* (subpath \"{}\"))\n",
-            seatbelt_path(bundle)?
-        ));
-        metadata_paths.extend(bundle.ancestors().map(Path::to_path_buf));
-    }
-    metadata_paths.remove(Path::new("/"));
-    for ancestor in metadata_paths {
-        policy.push_str(&format!(
-            "(allow file-read-metadata (literal \"{}\"))\n",
-            seatbelt_path(&ancestor)?
-        ));
-    }
-    for path in files {
-        policy.push_str(&format!(
-            "(allow file-read* (literal \"{}\"))\n",
-            seatbelt_path(&path)?
-        ));
-    }
-    let journal = seatbelt_path(journal)?;
-    policy.push_str(&format!(
-        "(allow file-read* (subpath \"{journal}\"))\n(allow file-write* (subpath \"{journal}\"))\n"
-    ));
-    Ok(policy)
 }
 
 pub use super::bridge_protocol::{BridgeError, ProviderConfig, ProviderRequest, ProviderResponse};
@@ -493,6 +143,8 @@ pub struct BridgeTail {
     pub(super) resolv_opened: std::sync::OnceLock<Option<(u64, u64)>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     _local_brokers: Mutex<BrokerTasks>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    model_owner: std::sync::OnceLock<super::engine_owner::EngineOwner>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     _local_ipc_dir: Mutex<Option<tempfile::TempDir>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1959,7 +1611,7 @@ impl ProviderBridge {
     /// Admit only Runtime-selected private engine sockets for the native model provider.
     #[cfg(target_os = "macos")]
     pub async fn spawn_confined_model(
-        binary_path: &CheckedExecutable,
+        binary: &CheckedExecutable,
         config: ProviderConfig,
     ) -> Result<
         (
@@ -1971,16 +1623,14 @@ impl ProviderBridge {
         ),
         BridgeError,
     > {
-        Self::spawn_confined_model_with_engine_bundle(binary_path, config, None).await
+        Self::spawn_confined_model_with_engine_bundle(binary, config, None).await
     }
 
-    /// Predeclare the current component-pinned engine bundle for later admission.
-    /// Runtime retains verification and offer authority through every Init.
     #[cfg(target_os = "macos")]
     pub async fn spawn_confined_model_with_engine_bundle(
-        binary_path: &CheckedExecutable,
-        mut config: ProviderConfig,
-        pinned_engine_bundle: Option<&Path>,
+        binary: &CheckedExecutable,
+        config: ProviderConfig,
+        _bundle: Option<&Path>,
     ) -> Result<
         (
             Self,
@@ -1991,235 +1641,155 @@ impl ProviderBridge {
         ),
         BridgeError,
     > {
-        let offers = config
-            .extra
-            .get("offers")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| BridgeError::InitFailed("model offers unavailable".into()))?;
-        let mut sockets = BTreeMap::new();
-        let mut vacant_sockets = Vec::new();
-        let mut brokers = BrokerTasks::default();
-        let provider_pid = Arc::new(AtomicU32::new(0));
-        let provider_birth = Arc::new(AtomicU64::new(0));
-        let ipc_dir = tempfile::Builder::new()
-            .prefix("em-")
-            .tempdir()
-            .map_err(BridgeError::Spawn)?;
-        // Seatbelt resolves /var to /private/var before comparing literal paths.
-        let ipc_path = std::fs::canonicalize(ipc_dir.path()).map_err(BridgeError::Spawn)?;
-        let journal = model_journal_for_sandbox(&config)?;
-        let prepared = binary_path
-            .verify_at_spawn()
-            .map_err(BridgeError::Refused)?;
-        let mut policy = model_file_policy(
-            prepared.exec_path(),
-            &config,
-            &journal,
-            pinned_engine_bundle,
-        )?;
-        let local_ids = local_llama_ids(offers)?;
-        if local_ids.len() > MAX_LOCAL_MODEL_SLOTS {
-            return Err(BridgeError::InitFailed(
-                "too many local model offers".into(),
-            ));
-        }
-        for index in 0..MAX_LOCAL_MODEL_SLOTS {
-            let socket = ipc_path.join(format!("{index}.sock"));
-            let engine_socket = ipc_path.join(format!("{index}.engine.sock"));
-            let socket = socket
-                .to_str()
-                .ok_or_else(|| BridgeError::InitFailed("invalid local socket path".into()))?
-                .to_string();
-            if !socket.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
-            }) {
-                return Err(BridgeError::InitFailed("unsafe local socket path".into()));
-            }
-            if socket.len() >= 104 {
-                return Err(BridgeError::InitFailed("local socket path too long".into()));
-            }
-            if engine_socket.as_os_str().len() >= 104 {
-                return Err(BridgeError::InitFailed(
-                    "engine socket path too long".into(),
-                ));
-            }
-            if let Some(id) = local_ids.get(index) {
-                if sockets.insert((*id).to_string(), socket.clone()).is_some() {
-                    return Err(BridgeError::InitFailed("duplicate local offer id".into()));
-                }
-            } else {
-                vacant_sockets.push(socket.clone());
-            }
-            policy.push_str(&format!(
-                "(allow network-outbound (literal \"{socket}\"))\n"
-            ));
-            policy.push_str(&format!(
-                "(allow file-read-metadata (literal \"{0}\"))\n(allow file-write* (literal \"{0}\"))\n",
-                seatbelt_path(Path::new(&engine_socket))?
-            ));
-            brokers.0.push(
-                super::local_model_broker::start(
-                    &socket,
-                    engine_socket,
-                    provider_pid.clone(),
-                    provider_birth.clone(),
-                )
-                .map_err(BridgeError::Spawn)?,
-            );
-        }
-        let hosted_socket = ipc_path.join("hosted.sock");
-        let hosted_socket = hosted_socket
-            .to_str()
-            .ok_or_else(|| BridgeError::InitFailed("invalid hosted socket path".into()))?;
-        if hosted_socket.len() >= 104
-            || !hosted_socket.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
-            })
-        {
-            return Err(BridgeError::InitFailed(
-                "hosted socket path too long".into(),
-            ));
-        }
-        policy.push_str(&format!(
-            "(allow network-outbound (literal \"{hosted_socket}\"))\n"
-        ));
-        let hosted_listener =
-            tokio::net::UnixListener::bind(hosted_socket).map_err(BridgeError::Spawn)?;
-        config.extra["runtime_local_sockets"] = serde_json::json!(sockets);
-        config.extra["runtime_hosted_socket"] = serde_json::json!(hosted_socket);
-        let mut command = Command::new("/usr/bin/sandbox-exec");
-        command.arg("-p").arg(policy).arg(prepared.exec_path());
-        super::os_entry::macos_close_descriptors(command.as_std_mut())
-            .map_err(BridgeError::Refused)?;
-        let mut bridge = Self::spawn_command(
-            prepared,
-            command,
-            config.clone(),
-            INIT_TIMEOUT,
-            SHUTDOWN_TIMEOUT,
-            std::process::Stdio::inherit(),
-            false,
-        )
-        .await?;
-        let pid = bridge
-            .child
-            .lock()
-            .await
-            .as_ref()
-            .and_then(|child| child.id())
-            .ok_or_else(|| BridgeError::InitFailed("model provider pid unavailable".into()))?;
-        let birth = match super::local_model_broker::process_birth(pid) {
-            Some(birth) => birth,
-            None => {
-                let _ = bridge.shutdown().await;
-                return Err(BridgeError::InitFailed(
-                    "model provider identity unavailable".into(),
-                ));
-            }
-        };
-        provider_birth.store(birth, Ordering::Release);
-        provider_pid.store(pid, Ordering::Release);
-        *bridge._local_ipc_dir.lock().await = Some(ipc_dir);
-        *bridge._local_brokers.lock().await = brokers;
-        bridge.tail._local_provider_pid = provider_pid;
-        bridge.tail._local_provider_birth = provider_birth;
-        Ok((bridge, sockets, vacant_sockets, config, hosted_listener))
+        let (bridge, sockets, vacant, config, listener) =
+            Self::spawn_model_checked(binary, config).await?;
+        Ok((bridge, sockets, vacant, config, listener))
     }
 
-    /// Start a Linux model provider with private local Unix routes and a
-    /// kernel socket filter inherited by its guard and llama.cpp descendants.
     #[cfg(target_os = "linux")]
     pub async fn spawn_confined_model_linux(
-        binary_path: &CheckedExecutable,
-        mut config: ProviderConfig,
+        binary: &CheckedExecutable,
+        config: ProviderConfig,
     ) -> Result<(Self, BTreeMap<String, String>, Vec<String>, ProviderConfig), BridgeError> {
-        let offers = config
+        let (bridge, sockets, vacant, config, _listener) =
+            Self::spawn_model_checked(binary, config).await?;
+        Ok((bridge, sockets, vacant, config))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn spawn_model_checked(
+        binary: &CheckedExecutable,
+        mut config: ProviderConfig,
+    ) -> Result<
+        (
+            Self,
+            BTreeMap<String, String>,
+            Vec<String>,
+            ProviderConfig,
+            tokio::net::UnixListener,
+        ),
+        BridgeError,
+    > {
+        let authority: ProviderAuthority = serde_json::from_value(
+            config.extra["runtime_provider_authority"].take(),
+        )
+        .map_err(|_| {
+            BridgeError::Refused("model start refused: signed authority unavailable".into())
+        })?;
+        config
             .extra
-            .get("offers")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| BridgeError::InitFailed("model offers unavailable".into()))?;
+            .as_object_mut()
+            .ok_or_else(|| BridgeError::Refused("model start refused: config unavailable".into()))?
+            .remove("runtime_provider_authority");
+        let admitted = super::rights::check_rights_against_runtime_templates(
+            super::rights_table::RuntimeProviderId::Model,
+            &authority,
+            super::rights_table::RIGHTS,
+        )
+        .map_err(BridgeError::Refused)?;
+        let local_ids = local_llama_ids(
+            config.extra["offers"]
+                .as_array()
+                .ok_or_else(|| BridgeError::InitFailed("model offers unavailable".into()))?,
+        )?;
+        if local_ids.len() > MAX_LOCAL_MODEL_SLOTS {
+            return Err(BridgeError::Refused(
+                "model start refused: slot capacity".into(),
+            ));
+        }
         let ipc_dir = tempfile::Builder::new()
             .prefix("em-")
             .tempdir()
             .map_err(BridgeError::Spawn)?;
         let ipc_path = std::fs::canonicalize(ipc_dir.path()).map_err(BridgeError::Spawn)?;
-        let mut sockets = BTreeMap::new();
-        let mut vacant_sockets = Vec::new();
-        let mut brokers = BrokerTasks::default();
+        let owner = super::engine_owner::EngineOwner::new(authority);
         let provider_pid = Arc::new(AtomicU32::new(0));
         let provider_birth = Arc::new(AtomicU64::new(0));
-        let local_ids = local_llama_ids(offers)?;
-        if local_ids.len() > MAX_LOCAL_MODEL_SLOTS {
-            return Err(BridgeError::InitFailed(
-                "too many local model offers".into(),
-            ));
-        }
+        let mut sockets = BTreeMap::new();
+        let mut vacant = Vec::new();
+        let mut paths = Vec::new();
+        let mut brokers = BrokerTasks::default();
         for index in 0..MAX_LOCAL_MODEL_SLOTS {
             let socket = ipc_path.join(format!("{index}.sock"));
-            let engine_socket = ipc_path.join(format!("{index}.engine.sock"));
-            let socket = socket
+            let path = socket
                 .to_str()
-                .ok_or_else(|| BridgeError::InitFailed("invalid local socket path".into()))?
+                .ok_or_else(|| BridgeError::Refused("model start refused: socket path".into()))?
                 .to_string();
-            if socket.len() >= 104 || engine_socket.as_os_str().len() >= 104 {
-                return Err(BridgeError::InitFailed("local socket path too long".into()));
+            if path.len() >= 104 {
+                return Err(BridgeError::Refused(
+                    "model start refused: socket path too long".into(),
+                ));
             }
             if let Some(id) = local_ids.get(index) {
-                if sockets.insert((*id).to_string(), socket.clone()).is_some() {
-                    return Err(BridgeError::InitFailed("duplicate local offer id".into()));
-                }
+                sockets.insert(id.to_string(), path.clone());
             } else {
-                vacant_sockets.push(socket.clone());
+                vacant.push(path.clone());
             }
             brokers.0.push(
                 super::local_model_broker::start(
-                    &socket,
-                    engine_socket,
+                    &path,
+                    owner.clone(),
                     provider_pid.clone(),
                     provider_birth.clone(),
                 )
                 .map_err(BridgeError::Spawn)?,
             );
+            paths.push(socket);
         }
         config.extra["runtime_local_sockets"] = serde_json::json!(sockets);
-        let prepared = binary_path
-            .verify_at_spawn()
-            .map_err(BridgeError::Refused)?;
-        let mut command = Command::new(prepared.exec_path());
-        super::linux_model_seccomp::install_on_command(&mut command).map_err(BridgeError::Spawn)?;
-        let mut bridge = Self::spawn_command(
-            prepared,
-            command,
-            config.clone(),
-            INIT_TIMEOUT,
-            SHUTDOWN_TIMEOUT,
-            std::process::Stdio::null(),
-            false,
-        )
-        .await?;
-        let pid = bridge
-            .child
-            .lock()
+        owner
+            .refresh(&mut config)
             .await
-            .as_ref()
-            .and_then(|child| child.id())
-            .ok_or_else(|| BridgeError::InitFailed("model provider pid unavailable".into()))?;
-        let birth = match super::local_model_broker::process_birth(pid) {
-            Some(birth) => birth,
-            None => {
-                let _ = bridge.shutdown().await;
-                return Err(BridgeError::InitFailed(
-                    "model provider identity unavailable".into(),
-                ));
-            }
-        };
+            .map_err(BridgeError::Refused)?;
+        let hosted = ipc_path.join("hosted.sock");
+        let listener = tokio::net::UnixListener::bind(&hosted).map_err(BridgeError::Spawn)?;
+        config.extra["runtime_hosted_socket"] = serde_json::json!(hosted);
+        paths.push(hosted);
+        let plan =
+            super::model_plan::ModelInputs::new(&config, paths).map_err(BridgeError::Refused)?;
+        let launched = super::child::start(super::child::ChildSpec {
+            model: Some(&plan),
+            engine: None,
+            root: plan.root(),
+            provider: super::rights_table::RuntimeProviderId::Model,
+            admitted,
+            executable: binary.duplicate(),
+            args: Vec::new(),
+            stdio: Self::protocol_pipes()?,
+        })
+        .map_err(BridgeError::Refused)?;
+        let (pid, birth) = launched.payload_generation;
+        owner.watch_provider(launched.process.exit_watch());
+        let bridge = Self::from_io(
+            tokio::io::BufReader::new(tokio::fs::File::from_std(std::fs::File::from(
+                launched.from_child,
+            ))),
+            tokio::fs::File::from_std(std::fs::File::from(launched.to_child)),
+        );
+        *bridge.fork.lock().await = Some(launched.process);
         provider_birth.store(birth, Ordering::Release);
         provider_pid.store(pid, Ordering::Release);
+        bridge.init_provider(config.clone(), INIT_TIMEOUT).await?;
         *bridge._local_ipc_dir.lock().await = Some(ipc_dir);
         *bridge._local_brokers.lock().await = brokers;
-        bridge.tail._local_provider_pid = provider_pid;
-        bridge.tail._local_provider_birth = provider_birth;
-        Ok((bridge, sockets, vacant_sockets, config))
+        bridge.tail.model_owner.set(owner).ok();
+        // The provider peer is the payload, rather than the macOS watch process.
+        bridge
+            .tail
+            ._local_provider_pid
+            .store(pid, Ordering::Release);
+        bridge
+            .tail
+            ._local_provider_birth
+            .store(birth, Ordering::Release);
+        Ok((bridge, sockets, vacant, config, listener))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn register_local_model_ownership(&self, registry: &super::ProviderRegistry) {
+        if let Some(owner) = self.model_owner.get() {
+            *registry.local_model_owner.write().await = Some(owner.clone());
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -5922,259 +5492,6 @@ int main(void) {
 
         let pid = std::fs::read_to_string(&pid_path).unwrap();
         assert_process_absent(pid.trim());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn test_confined_model_child_and_descendant_cannot_open_external_socket() {
-        use sha2::{Digest as _, Sha256};
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let temp = tempfile::Builder::new()
-            .prefix("model.[probe]-")
-            .tempdir()
-            .unwrap();
-        let unrelated = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let unrelated_port = unrelated.local_addr().unwrap().port();
-        let base = temp.path().canonicalize().unwrap();
-        let source = base.join("model-seatbelt-probe.c");
-        std::fs::write(
-            &source,
-            include_str!("../../tests/fixtures/model_seatbelt_probe.c"),
-        )
-        .unwrap();
-        let engine_dir = base.join("libexec/llama.cpp/fixture/darwin-arm64");
-        let model_dir = base.join("models");
-        std::fs::create_dir_all(&engine_dir).unwrap();
-        std::fs::create_dir_all(&model_dir).unwrap();
-        let script = engine_dir.join("model-seatbelt-probe");
-        assert!(std::process::Command::new("/usr/bin/clang")
-            .args(["-O2", "-Wall", "-Wextra", "-o"])
-            .arg(&script)
-            .arg(&source)
-            .status()
-            .unwrap()
-            .success());
-        let listed_library = engine_dir.join("libfixture.dylib");
-        std::fs::write(&listed_library, b"listed fixture library").unwrap();
-        let receipt_path = engine_dir.join(".elastos-engine.json");
-        std::fs::write(
-            &receipt_path,
-            serde_json::to_vec(&serde_json::json!({
-                "schema":"elastos.local-model-engine/v2",
-                "entries":[{"path":"libfixture.dylib", "type":"file",
-                    "sha256":format!("sha256:{:x}", Sha256::digest(b"listed fixture library"))}]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        std::fs::set_permissions(&receipt_path, std::fs::Permissions::from_mode(0o400)).unwrap();
-        let model = model_dir.join("model.gguf");
-        std::fs::write(&model, b"synthetic model").unwrap();
-        let canary = base.join("canary");
-        std::fs::write(&canary, b"synthetic canary").unwrap();
-        let data_alias = format!("/System/Volumes/Data{}", canary.display());
-        assert_eq!(std::fs::read(&data_alias).unwrap(), b"synthetic canary");
-        let journal = base.join("providers/model-provider/journal");
-        let config = ProviderConfig {
-            base_path: base.to_string_lossy().into_owned(),
-            extra: serde_json::json!({
-                "journal_dir": journal,
-                "offers": [{"id":"fixture-local", "adapter":{
-                    "kind":"local_llama_cpp_text",
-                    "engine":{"path":script}, "model":{"path":model}
-                }}],
-            }),
-            ..Default::default()
-        };
-        let policy_config = config.clone();
-        let rust_source = base.join("model-canonicalize-probe.rs");
-        let rust_probe = base.join("model-canonicalize-probe");
-        std::fs::write(
-            &rust_source,
-            include_str!("../../tests/fixtures/model_canonicalize_probe.rs"),
-        )
-        .unwrap();
-        assert!(std::process::Command::new("rustc")
-            .arg(&rust_source)
-            .arg("-o")
-            .arg(&rust_probe)
-            .status()
-            .unwrap()
-            .success());
-        let mut profile = model_file_policy(&script, &config, &journal, None).unwrap();
-        profile.push_str(&format!(
-            "(allow file-read* (literal \"{}\"))\n",
-            seatbelt_path(&rust_probe).unwrap()
-        ));
-        let profile_path = base.join("model-canonicalize-probe.sb");
-        std::fs::write(&profile_path, profile).unwrap();
-        let canonicalized = std::process::Command::new("/usr/bin/sandbox-exec")
-            .arg("-f")
-            .arg(&profile_path)
-            .arg(&rust_probe)
-            .args([&base, &script, &model])
-            .status()
-            .unwrap();
-        assert!(canonicalized.success());
-        // Plant an inheritable regular descriptor. The old launch leaked it
-        // even when every file opened by Rust already had CLOEXEC set.
-        let leak = std::fs::File::open(&model).unwrap();
-        let leak_fd = unsafe { libc::fcntl(leak.as_raw_fd(), libc::F_DUPFD, 20) };
-        assert!(leak_fd >= 20);
-        let leak = unsafe { OwnedFd::from_raw_fd(leak_fd) };
-        let (bridge, sockets, vacant, confined_config, _hosted_listener) =
-            ProviderBridge::spawn_confined_model(&CheckedExecutable::for_test(&script), config)
-                .await
-                .unwrap();
-        assert_eq!(
-            confined_config.extra["runtime_local_sockets"]["fixture-local"],
-            sockets["fixture-local"]
-        );
-        assert_eq!(vacant.len(), MAX_LOCAL_MODEL_SLOTS - 1);
-        let other_socket = format!("{}.other", sockets["fixture-local"]);
-        let _other_listener = std::os::unix::net::UnixListener::bind(&other_socket).unwrap();
-        let response = bridge
-            .request(ProviderRequest::Exists {
-                path: format!(
-                    "{}|{}|{}|{}|{}|{}|{}",
-                    sockets["fixture-local"],
-                    unrelated_port,
-                    other_socket,
-                    model.display(),
-                    canary.display(),
-                    journal.display(),
-                    base.display()
-                ),
-                token: String::new(),
-            })
-            .await
-            .unwrap();
-        let ProviderResponse::Ok { data: Some(data) } = response else {
-            panic!("expected network probe response");
-        };
-        assert_eq!(data["direct_errno"], libc::EPERM);
-        assert_eq!(data["descendant_errno"], libc::EPERM);
-        assert_eq!(data["unrelated_errno"], libc::EPERM);
-        assert_eq!(data["descendant_unrelated_errno"], libc::EPERM);
-        assert_eq!(data["other_socket_errno"], libc::EPERM);
-        assert_eq!(data["descendant_other_socket_errno"], libc::EPERM);
-        assert_eq!(data["selected_socket_errno"], 0);
-        assert_eq!(data["descendant_selected_socket_errno"], 0);
-        assert_eq!(data["engine_preflight_errno"], libc::ENOENT);
-        assert_eq!(data["engine_bind_errno"], 0);
-        assert_eq!(data["engine_stat_errno"], 0);
-        assert_eq!(data["engine_unlink_errno"], 0);
-        assert_eq!(data["system_read_errno"], libc::EPERM);
-        assert_eq!(data["descendant_system_read_errno"], libc::EPERM);
-        assert_eq!(data["model_read_errno"], 0);
-        assert_eq!(data["canary_read_errno"], libc::EPERM);
-        assert_eq!(data["data_alias_read_errno"], libc::EPERM);
-        assert_eq!(data["descendant_canary_read_errno"], libc::EPERM);
-        assert_eq!(data["model_write_errno"], libc::EPERM);
-        assert_eq!(data["descendant_model_write_errno"], libc::EPERM);
-        assert_eq!(data["model_link_errno"], libc::EPERM);
-        assert_eq!(data["descendant_model_link_errno"], libc::EPERM);
-        assert_eq!(data["model_rename_errno"], libc::EPERM);
-        assert_eq!(data["descendant_model_rename_errno"], libc::EPERM);
-        assert_eq!(data["journal_alias_create_errno"], 0);
-        assert_eq!(data["journal_alias_write_errno"], libc::EPERM);
-        assert_eq!(data["journal_write_errno"], 0);
-        assert_eq!(data["base_canonical_errno"], 0);
-        assert_eq!(data["inherited_regular_fds"], 0);
-        assert_eq!(data["inherited_writable_regular_fds"], 0);
-        drop(leak);
-        bridge.shutdown().await.unwrap();
-        assert!(!Path::new(&sockets["fixture-local"]).exists());
-        std::fs::write(&listed_library, b"changed fixture library").unwrap();
-        assert!(model_file_policy(&script, &policy_config, &journal, None).is_err());
-
-        // Keep one confined child through a zero-offer startup and files that
-        // arrive later. The declared read namespace excludes mutable staging,
-        // inventory and other engine versions, even with regex chars in root.
-        let empty_config = ProviderConfig {
-            base_path: base.to_string_lossy().into_owned(),
-            extra: serde_json::json!({"offers":[], "journal_dir":journal}),
-            ..Default::default()
-        };
-        let (empty_bridge, _, vacant, _, _hosted_listener) =
-            ProviderBridge::spawn_confined_model_with_engine_bundle(
-                &CheckedExecutable::for_test(&script),
-                empty_config,
-                Some(&engine_dir),
-            )
-            .await
-            .unwrap();
-        let preparation = base.join("model-preparation");
-        let admitted = preparation.join(format!("admitted-{}", "a".repeat(64)));
-        std::fs::create_dir_all(&admitted).unwrap();
-        let late_model = admitted.join("weights.gguf");
-        std::fs::write(&late_model, b"late synthetic model").unwrap();
-        std::os::unix::fs::symlink(&canary, format!("{}.external", late_model.display())).unwrap();
-        for name in [
-            format!("admitted-{}", "0".repeat(63)),
-            format!("admitted-{}-extra", "0".repeat(64)),
-        ] {
-            let invalid = preparation.join(name);
-            std::fs::create_dir_all(&invalid).unwrap();
-            std::fs::write(invalid.join("canary"), b"outside admission boundary").unwrap();
-        }
-        std::fs::create_dir_all(preparation.join("stage")).unwrap();
-        std::fs::write(preparation.join("stage/canary"), b"unverified").unwrap();
-        std::fs::write(preparation.join("state.json"), b"private inventory").unwrap();
-        std::fs::write(preparation.join("worker"), b"private lock").unwrap();
-        std::fs::write(engine_dir.join("late-engine"), b"pinned engine artifact").unwrap();
-        let other_engine = base.join("libexec/llama.cpp/other/darwin-arm64");
-        std::fs::create_dir_all(&other_engine).unwrap();
-        std::fs::write(other_engine.join("canary"), b"other engine version").unwrap();
-        let other_socket = format!("{}.other", vacant[0]);
-        let _other_listener = std::os::unix::net::UnixListener::bind(&other_socket).unwrap();
-        let response = empty_bridge
-            .request(ProviderRequest::Exists {
-                path: format!(
-                    "{}|{}|{}|{}|{}|{}|{}",
-                    vacant[0],
-                    unrelated_port,
-                    other_socket,
-                    late_model.display(),
-                    canary.display(),
-                    journal.display(),
-                    base.display()
-                ),
-                token: String::new(),
-            })
-            .await
-            .unwrap();
-        let ProviderResponse::Ok { data: Some(data) } = response else {
-            panic!("expected native namespace probe response");
-        };
-        assert_eq!(data["model_read_errno"], 0);
-        assert_eq!(data["late_engine_read_errno"], 0);
-        for denied in [
-            "stage_read_errno",
-            "inventory_read_errno",
-            "worker_read_errno",
-            "other_engine_read_errno",
-            "late_engine_write_errno",
-            "admitted_alias_read_errno",
-            "short_admission_read_errno",
-            "suffixed_admission_read_errno",
-            "canary_read_errno",
-            "model_write_errno",
-            "descendant_model_write_errno",
-            "direct_errno",
-            "descendant_errno",
-        ] {
-            assert_eq!(data[denied], libc::EPERM, "{denied}");
-        }
-        empty_bridge.shutdown().await.unwrap();
-        std::fs::write(&listed_library, b"listed fixture library").unwrap();
-        std::fs::write(
-            engine_dir.join("unlisted.dylib"),
-            b"unlisted fixture library",
-        )
-        .unwrap();
-        assert!(model_file_policy(&script, &policy_config, &journal, None).is_err());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

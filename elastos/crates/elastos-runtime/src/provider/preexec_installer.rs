@@ -148,6 +148,13 @@ fn assemble(
     admitted: &AdmittedRights,
     plan: landlock_plan::Plan,
 ) -> Result<Prepared, String> {
+    assemble_filter(
+        plan,
+        seccomp_program::program(provider, admitted, host_audit_arch()),
+    )
+}
+
+fn assemble_filter(plan: landlock_plan::Plan, filter: Vec<[u32; 4]>) -> Result<Prepared, String> {
     // Refuse a NUL path before fork. The child never reads these strings.
     let _paths = plan
         .rules
@@ -158,11 +165,7 @@ fn assemble(
         })
         .collect::<Result<Vec<CString>, _>>()?;
     std::mem::drop(_paths);
-    let filters = to_sock_filters(seccomp_program::program(
-        provider,
-        admitted,
-        host_audit_arch(),
-    ))?;
+    let filters = to_sock_filters(filter)?;
     let mut fds: Vec<i32> = plan.held.iter().flatten().map(AsRawFd::as_raw_fd).collect();
     fds.sort_unstable();
     Ok(Prepared { plan, filters, fds })
@@ -177,6 +180,28 @@ pub(super) fn prepare(
     // The single-root plan has one directory root, named STORAGE_ROOT.
     // Allow-list plans pin every root in `prepare_path_allow`.
     assemble(provider, admitted, plan)
+}
+
+pub(super) fn prepare_engine(
+    authority: &elastos_common::ProviderAuthority,
+    inputs: &super::super::engine_plan::EngineInputs,
+) -> Result<Prepared, String> {
+    let admitted = super::super::rights::admit_engine(authority)?;
+    let plan = landlock_plan::build_engine(authority, inputs, landlock_plan::kernel_abi()?)?;
+    assemble_filter(
+        plan,
+        seccomp_program::engine_program(&admitted, host_audit_arch()),
+    )
+}
+
+pub(super) fn prepare_model(
+    admitted: &AdmittedRights,
+    inputs: &super::super::model_plan::ModelInputs,
+    executable: &std::path::Path,
+) -> Result<Prepared, String> {
+    let plan =
+        landlock_plan::build_model(admitted, inputs, executable, landlock_plan::kernel_abi()?)?;
+    assemble(RuntimeProviderId::Model, admitted, plan)
 }
 
 /// Close every descriptor from 3 up except `held` and the two `extra`

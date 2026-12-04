@@ -725,8 +725,8 @@ fn hosted_offer() -> Value {
 }
 
 /// A local llama.cpp text offer for the engine and model at these paths, in
-/// the offer shape `tests/process.rs` sends. Its `init` check resolves
-/// `base_path` and reads both files, outside `STORAGE_ROOT`.
+/// the offer shape `tests/process.rs` sends. Init consumes these descriptors;
+/// Runtime owns filesystem admission and the engine's private payloads.
 fn local_offer(engine: &Path, model: &Path) -> Value {
     json!({
         "id": "confine-local-text",
@@ -2422,7 +2422,7 @@ fn model_outside_create_reports_access_denied() {
 }
 
 /// The local engine fixture shared by
-/// `model_local_offer_fails_closed_under_profile` and its unconfined control.
+/// `model_local_offer_metadata_is_accepted_under_profile` and its control.
 /// The fake engine `base_path/bin/fake-llama-server` and the model
 /// `base_path/models/fake.gguf` lie under `base_path`, outside `STORAGE_ROOT`.
 /// The request is `init_request` with its offers replaced by the one local
@@ -2441,6 +2441,10 @@ impl LocalEngine {
         let (engine, model, _) = test_support::write_fake_llama_server(&storage.base, "healthy");
         let mut request = init_request(&storage, None);
         request["config"]["extra"]["offers"] = json!([local_offer(&engine, &model)]);
+        request["config"]["extra"]["runtime_local_sockets"] =
+            json!({"confine-local-text": test_support::fixture_socket_path(&model)});
+        request["config"]["extra"]["runtime_local_aliases"] =
+            json!({"confine-local-text": "fixture-runtime-alias"});
         Self {
             engine_dir: engine.parent().expect("engine folder").to_path_buf(),
             model_dir: model.parent().expect("model folder").to_path_buf(),
@@ -2450,24 +2454,11 @@ impl LocalEngine {
     }
 }
 
-/// Under the profile, an `init` with a local engine offer fails closed. Its
-/// check (`validate_local_artifact` in `src/config.rs`) resolves `base_path`
-/// before it reads the engine or the model, and the profile grants no read of
-/// `base_path` or the directories above it. So `init` answers
-/// `internal_error` within the request timeout, the provider logs
-/// `base_path is unavailable`, nothing is written (`STORAGE_ROOT` is never
-/// created, and the engine and model folders keep their entries and bytes),
-/// and the provider stays in service.
-/// `model_local_offer_accepted_when_unconfined` sends the same `init` without
-/// the profile, and it succeeds.
-///
-/// The provider drops the OS error from that step, so the log carries no
-/// EPERM. The control and the falsifiers show that the sandbox refused:
-/// F-cc7a (`(allow default)`) and F-cc7b (`(deny default)` kept, one
-/// `(allow file-read*)` added) each let the same `init` answer ok, and this
-/// test fails.
+/// The confined provider accepts Runtime descriptors and creates its journal.
+/// Engine and weight directories retain the same bytes. Runtime's installed
+/// child probes exercise the engine-exec and weight-read denials separately.
 #[test]
-fn model_local_offer_fails_closed_under_profile() {
+fn model_local_offer_metadata_is_accepted_under_profile() {
     if !sandbox_available(std::env::consts::OS, Path::new(SANDBOX_EXEC)) {
         return;
     }
@@ -2476,29 +2467,8 @@ fn model_local_offer_fails_closed_under_profile() {
     let model_before = tree_snapshot(&fixture.model_dir);
     let mut provider = Provider::start(Launch::Confined(&fixture.storage));
 
-    let refused = provider.request(&fixture.request);
-    assert_eq!(
-        refused,
-        json!({
-            "status": "error",
-            "code": "internal_error",
-            "message": "model provider failed"
-        }),
-        "the local offer's init must fail closed"
-    );
-    // The refused step: `validate_local_artifact` cannot resolve `base_path`.
-    let logged = provider
-        .logged_fault("internal_error")
-        .expect("the provider must log the internal_error detail");
-    assert!(
-        logged.contains("invalid model provider init config: base_path is unavailable"),
-        "init must stop where it resolves base_path: {logged}"
-    );
-
-    assert!(
-        !fixture.storage.root.exists(),
-        "the refused init must write nothing, not even STORAGE_ROOT"
-    );
+    assert_serving(&provider.ok(&fixture.request));
+    assert!(fixture.storage.root.join("runs").is_dir());
     assert_eq!(
         tree_snapshot(&fixture.engine_dir),
         engine_before,
@@ -2515,10 +2485,8 @@ fn model_local_offer_fails_closed_under_profile() {
     provider.shutdown();
 }
 
-/// The control for `model_local_offer_fails_closed_under_profile`: the same
-/// fixture and the same `init` without the profile answer ok with the local
-/// offer ready. It sends no `runs_create`, so no engine starts. The profile
-/// is the only difference between the two runs.
+/// The same descriptor-only Init succeeds through the unconfined control.
+/// These Init checks leave the lazy Runtime fixture's engine stopped.
 #[test]
 fn model_local_offer_accepted_when_unconfined() {
     let fixture = LocalEngine::prepare("local-offer-control");
@@ -4054,18 +4022,10 @@ fn generated_profile_launch_matches_the_oracle() {
 
 /// The profile the stand-in builds is the file `Launch::Profile` applies.
 ///
-/// A hosted `init` answers through `assert_serving` and creates `runs/`
-/// under `STORAGE_ROOT`. A local-offer `init` answers `internal_error`
-/// with message `model provider failed`, the log contains
-/// `base_path is unavailable`, and `STORAGE_ROOT` does not exist. The
-/// same provider then accepts a hosted `init`, `offers_list` answers, and
-/// `shutdown` exits cleanly.
-///
-/// Falsifier: F-cc42a makes `write_generated_profile` write an allow-default
-/// profile and ignore the generated text, so the local offer's `init`
-/// answers ok.
+/// Hosted and local descriptor Init both create runs/ under STORAGE_ROOT.
+/// The separate Runtime child probes exercise installed engine authority.
 #[test]
-fn generated_profile_permits_init_and_denies_the_local_offer() {
+fn generated_profile_permits_hosted_and_local_descriptor_init() {
     if !sandbox_available(std::env::consts::OS, Path::new(SANDBOX_EXEC)) {
         return;
     }
@@ -4105,27 +4065,8 @@ fn generated_profile_permits_init_and_denies_the_local_offer() {
         profile: &profile,
         bindings: &bindings,
     });
-    let refused = provider.request(&local.request);
-    assert_eq!(
-        refused,
-        json!({
-            "status": "error",
-            "code": "internal_error",
-            "message": "model provider failed"
-        }),
-        "the local offer's init must fail closed"
-    );
-    let logged = provider
-        .logged_fault("internal_error")
-        .expect("the provider must log the internal_error detail");
-    assert!(
-        logged.contains("invalid model provider init config: base_path is unavailable"),
-        "init must stop where it resolves base_path: {logged}"
-    );
-    assert!(
-        !local.storage.root.exists(),
-        "the refused init must create no STORAGE_ROOT"
-    );
+    assert_serving(&provider.ok(&local.request));
+    assert!(local.storage.root.join("runs").is_dir());
     assert_serving(&provider.ok(&init_request(&local.storage, None)));
     provider.ok(&json!({ "op": "offers_list" }));
     provider.shutdown();
