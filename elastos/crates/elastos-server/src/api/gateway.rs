@@ -999,6 +999,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route("/api/apps/system/agents/enable", post(agents_enable))
         .route("/api/apps/system/agents/disable", post(agents_disable))
         .route("/api/apps/system/agents/create", post(agents_create))
+        .route("/api/apps/system/agents/document", post(agents_document))
         .route("/api/apps/system/agents/retire", post(agents_retire))
         .route("/api/apps/system/agents/rename", post(agents_rename))
         .route("/api/apps/system/agents/activate", post(agents_activate))

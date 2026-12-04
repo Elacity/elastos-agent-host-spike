@@ -437,6 +437,111 @@ fn agents_request<T: serde::de::DeserializeOwned>(body: &Bytes) -> anyhow::Resul
         .map_err(|error| Refused(format!("agent request is invalid: {error}")).into())
 }
 
+/// Owner access to task input and approved document output. The gateway owns
+/// the agent selection; protected storage owns encryption and path validation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentDocumentRequest {
+    agent_id: String,
+    path: String,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+pub(super) async fn agents_document(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    agents_response((|| -> anyhow::Result<serde_json::Value> {
+        let owner = agents_owner(&state, &headers)?;
+        let request: AgentDocumentRequest = agents_request(&body)?;
+        let agent = crate::agents::stored_agent_for_document(
+            &state.data_dir,
+            &owner.principal.principal_id,
+            &request.agent_id,
+        )?;
+        let details = serde_json::json!({"agent_id": request.agent_id,
+            "operation": if request.content.is_some() { "write" } else { "read" }});
+        let audit = |event, outcome| {
+            append_agent_lifecycle_audit(
+                &state.data_dir,
+                event,
+                &owner,
+                AgentAuditIds {
+                    challenge_id: None,
+                    capsule_id: None,
+                    session_id: None,
+                },
+                outcome,
+                details.clone(),
+            )
+        };
+        audit("agent.document.requested", "requested")?;
+        let result = (|| -> anyhow::Result<serde_json::Value> {
+            // A direct document name stays within the agent's protected root.
+            let name = request
+                .path
+                .strip_prefix("Documents/")
+                .filter(|name| {
+                    !name.is_empty()
+                        && *name != "."
+                        && *name != ".."
+                        && !name.contains(['/', '\\', '%', ':', '\0'])
+                })
+                .ok_or_else(|| Refused("agent document path required".into()))?;
+            if name.len() > 255 {
+                return Err(Refused("agent document name too long".into()).into());
+            }
+            if let Some(content) = &request.content {
+                if request.path != "Documents/task.txt" {
+                    return Err(Refused("only the task input is writable".into()).into());
+                }
+                if content.len() > 16 * 1024 {
+                    return Err(Refused("agent task too large".into()).into());
+                }
+            }
+            let root = &agent.record.localhost_root;
+            let uri = format!("{}/{}", root.trim_end_matches('/'), request.path);
+            let path = rooted_localhost_fs_path(&state.data_dir, &uri)
+                .ok_or_else(|| Refused("agent document URI is invalid".into()))?;
+            if let Some(content) = &request.content {
+                crate::auth::write_protected_principal_root_object(
+                    &state.data_dir,
+                    &request.agent_id,
+                    root,
+                    &uri,
+                    &path,
+                    content.as_bytes(),
+                )
+                .map_err(|_| Refused("agent document write refused".into()))?;
+            }
+            let bytes = crate::object_store::read_protected_agent_document(
+                &state.data_dir,
+                &request.agent_id,
+                root,
+                &uri,
+                &path,
+            )
+            .map_err(|_| {
+                Refused("agent document read refused (missing, invalid or too large)".into())
+            })?;
+            let content = String::from_utf8(bytes)
+                .map_err(|_| Refused("agent document text required".into()))?;
+            Ok(serde_json::json!({"path": request.path, "content": content}))
+        })();
+        audit(
+            if result.is_ok() {
+                "agent.document.completed"
+            } else {
+                "agent.document.refused"
+            },
+            if result.is_ok() { "ok" } else { "refused" },
+        )?;
+        result
+    })())
+}
+
 pub(super) async fn agents_enable(
     State(state): State<GatewayState>,
     headers: HeaderMap,
