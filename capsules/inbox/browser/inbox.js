@@ -110,6 +110,11 @@
       const installErrors = {
         "provider install store is full": "This Home has reached its install approval limit.",
         "provider install request is not pending": "This install request has changed. Refresh Inbox and review the current request.",
+        "provider grant request is not pending": "This access request has changed. Refresh Inbox and review the current request.",
+        "provider grant is no longer active": "This access grant is no longer active. Refresh Inbox to see current access.",
+        "fresh passkey step-up required for provider grant": "Confirm with your passkey to approve this request.",
+        "fresh passkey step-up required for user-approved provider grant": "Confirm with your passkey to approve this request.",
+        "admin passkey required for provider grant": "Sign in with an owner passkey to manage access requests.",
       };
       if (Object.hasOwn(installErrors, text)) return installErrors[text];
       if (text.startsWith("Nothing ran.")) {
@@ -132,6 +137,7 @@
       const namedRequest = entry.kind === "provider_install_request" || entry.kind === "contact_request"
         || entry.kind === "service_access_request"
         || entry.kind === "service_access_grant"
+        || entry.kind === "provider_grant"
         || entry.kind === "hosted_route_decision"
         || entry.kind === "hosted_route_history"
         || entry.kind === "agent_plan"
@@ -397,7 +403,7 @@
     }
 
     function pendingRequestEntries() {
-      return state.entries.filter((entry) => entry && entry.kind !== "service_access_grant" && entry.kind !== "hosted_route_history" && entry.kind !== "browser_internet_decision");
+      return state.entries.filter((entry) => entry && entry.kind !== "service_access_grant" && entry.kind !== "provider_grant" && entry.kind !== "hosted_route_history" && entry.kind !== "browser_internet_decision");
     }
 
     function renderInbox() {
@@ -606,6 +612,18 @@
       } else if (typeof actionId === "string" && actionId.startsWith("wallet-review-request:")) {
         const requestId = actionId.slice("wallet-review-request:".length);
         actions.appendChild(createButton("Review in Wallet", () => openSource("wallet", { wallet_request: requestId }), "primary"));
+      } else if (typeof actionId === "string" && actionId.startsWith("provider-grant-approve:")) {
+        const requestId = actionId.slice("provider-grant-approve:".length);
+        const approveButton = createButton("Approve", () => approveProviderGrant(
+          actionId,
+          requestId,
+          entry.request_binding,
+        ), "primary");
+        approveButton.dataset.actionId = actionId;
+        actions.appendChild(approveButton);
+        actions.appendChild(createActionButton("Deny", "provider-grant-deny:" + requestId, "danger"));
+      } else if (typeof actionId === "string" && actionId.startsWith("provider-grant-revoke:")) {
+        actions.appendChild(createActionButton("Revoke access", actionId, "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("capability-approve-request:")) {
         actions.appendChild(createActionButton("Approve", actionId, "primary"));
         actions.appendChild(createActionButton("Deny", "capability-deny-request:" + actionId.slice("capability-approve-request:".length), "danger"));
@@ -644,7 +662,7 @@
         actions.appendChild(createActionButton("Never", "community-presence-never:" + request, "danger"));
       }
 
-      if (entry.kind !== "provider_install_request" && entry.kind !== "browser_internet_request" && entry.kind !== "wallet_approval_request" && entry.kind !== "capability_request" && entry.kind !== "inspect_action_request" && entry.kind !== "agent_plan" && entry.kind !== "external_http_request" && entry.kind !== "hosted_route_decision" && entry.kind !== "hosted_route_history" && entry.kind !== "contact_request" && entry.kind !== "service_access_request" && entry.kind !== "service_access_grant" && entry.kind !== "community_presence_request") {
+      if (entry.kind !== "provider_install_request" && entry.kind !== "browser_internet_request" && entry.kind !== "wallet_approval_request" && entry.kind !== "capability_request" && entry.kind !== "provider_grant" && entry.kind !== "inspect_action_request" && entry.kind !== "agent_plan" && entry.kind !== "external_http_request" && entry.kind !== "hosted_route_decision" && entry.kind !== "hosted_route_history" && entry.kind !== "contact_request" && entry.kind !== "service_access_request" && entry.kind !== "service_access_grant" && entry.kind !== "community_presence_request") {
         actions.appendChild(createActionButton("Dismiss", "notification-dismiss:" + entry.id));
       }
     }
@@ -817,6 +835,26 @@
         const outcome = await inboxAction("inspect-deny-request:" + requestId);
         requireInspectActionResult(outcome, requestId, "denied");
         setStatus("System action denied.");
+        await loadInbox();
+        notifyHome();
+      } finally {
+        setButtonsDisabled(false);
+      }
+    }
+
+    async function approveProviderGrant(actionId, requestId, binding) {
+      if (!requestId || !binding || typeof binding !== "object" || binding.request_id !== requestId) {
+        throw new Error("This access request has changed. Refresh Inbox and review the current request.");
+      }
+      setButtonsDisabled(true);
+      try {
+        if (binding.approval === "runtime_policy") {
+          await inboxAction(actionId);
+        } else {
+          setStatus("Confirm with your passkey to approve this request.");
+          const stepUpToken = await requestPasskeyStepUp("provider.grant.approve", binding);
+          await inboxAction(actionId, { step_up_token: stepUpToken });
+        }
         await loadInbox();
         notifyHome();
       } finally {

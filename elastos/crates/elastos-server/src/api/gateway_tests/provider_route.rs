@@ -77,13 +77,118 @@ impl RouteHome {
             cache_dir: dir.path().join("cache"),
             data_dir: dir.path().to_path_buf(),
         };
-        Self {
+        let home = Self {
             dir,
             owner,
             inbox_token,
             app: gateway_router(state),
             registry,
-        }
+        };
+        home.install_swap_provider_manifest();
+        home
+    }
+
+    fn install_swap_provider_manifest(&self) {
+        let name = "standin-swap-provider";
+        let provides = format!("elastos://{THIRD_PARTY_SCHEME}/*");
+        let cap_dir = self.dir.path().join("capsules").join(name);
+        std::fs::create_dir_all(&cap_dir).unwrap();
+        std::fs::write(cap_dir.join("provider-bin"), b"fixture").unwrap();
+        let manifest = json!({
+            "schema": "elastos.capsule/v1",
+            "name": name,
+            "version": "0.1.0",
+            "description": "Stand-in third-party swap provider fixture",
+            "author": "standin",
+            "role": "provider",
+            "type": "native-provider",
+            "runtime_abi": "elastos.provider-stdio/v1",
+            "execution": "native-provider",
+            "projections": ["facts", "affordances", "gates"],
+            "entrypoint": "provider-bin",
+            "provides": provides,
+            "authority": {
+                "reason": "Serve stand-in swap quotes and status.",
+                "capabilities": [{
+                    "resource": provides,
+                    "actions": ["read"],
+                    "operations": ["quote", "status"],
+                }],
+                "audit_events": ["standin.swap.quote", "standin.swap.status"]
+            },
+            "interfaces": [{
+                "id": "standin.swap.v1",
+                "version": "0.1.0",
+                "description": "Stand-in swap provider methods",
+                "methods": [
+                    {
+                        "id": "quote",
+                        "description": "Read a swap quote",
+                        "risk": "read",
+                        "approval": "runtime_policy",
+                        "audit": "summary",
+                        "resource": format!("elastos://{THIRD_PARTY_SCHEME}/quote"),
+                        "operation": "quote"
+                    },
+                    {
+                        "id": "status",
+                        "description": "Read swap provider status",
+                        "risk": "read",
+                        "approval": "runtime_policy",
+                        "audit": "summary",
+                        "resource": format!("elastos://{THIRD_PARTY_SCHEME}/status"),
+                        "operation": "status"
+                    }
+                ]
+            }]
+        });
+        std::fs::write(
+            cap_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        activate_test_capsule(self.dir.path(), name);
+    }
+
+    async fn grant_method(&self, app_token: &str, method: &str) -> String {
+        let ask_req = test_browser_request("localhost:61180", "null")
+            .method("POST")
+            .uri("/api/capsules/interfaces/ask")
+            .header("x-elastos-home-token", app_token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "capsule": "standin-swap-provider",
+                    "interface": "standin.swap.v1",
+                    "method": method,
+                    "reason": format!("Request {method} access in route fixture"),
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let ask_resp = self.app.clone().oneshot(ask_req).await.unwrap();
+        assert_eq!(ask_resp.status(), StatusCode::OK);
+        let ask_bytes = axum::body::to_bytes(ask_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ask_body: Value = serde_json::from_slice(&ask_bytes).unwrap();
+        let request_id = ask_body["request_id"].as_str().unwrap().to_string();
+
+        let approve_req = test_browser_request("localhost:61180", "null")
+            .method("POST")
+            .uri("/api/apps/inbox/actions")
+            .header("x-elastos-home-token", &self.inbox_token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "action_id": format!("provider-grant-approve:{request_id}"),
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let approve_resp = self.app.clone().oneshot(approve_req).await.unwrap();
+        assert_eq!(approve_resp.status(), StatusCode::OK);
+        request_id
     }
 
     fn install_app(&self, name: &str, asks: Value) -> String {
@@ -224,6 +329,7 @@ async fn third_party_declared_operation_reaches_provider() {
     let calls = home
         .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
         .await;
+    home.grant_method(&app_token, "quote").await;
 
     let (status, body) = home
         .post_json(
@@ -315,6 +421,7 @@ async fn revoked_grant_refused() {
     let calls = home
         .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
         .await;
+    home.grant_method(&app_token, "quote").await;
 
     let (before_status, _) = home
         .post_json(
@@ -423,6 +530,7 @@ async fn duplicate_grant_refused() {
     install::uninstall_provider_bundle(home.dir.path(), SECOND_CID)
         .await
         .unwrap();
+    home.grant_method(&app_token, "quote").await;
     let (ok_status, ok_body) = home
         .post_json(
             THIRD_PARTY_SCHEME,
@@ -499,6 +607,8 @@ async fn update_window_pair_answers_as_one_claim() {
     let calls = home
         .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
         .await;
+    home.grant_method(&app_token, "quote").await;
+    home.grant_method(&app_token, "status").await;
     for op in ["quote", "status"] {
         let (status, body) = home
             .post_json(
@@ -557,6 +667,17 @@ async fn principal_mismatch_and_runtime_guards_refused() {
     let owner_app_token = home.install_declaring_app();
     home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
         .await;
+    let _initial_calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    home.grant_method(&owner_app_token, "quote").await;
+    let initial_owner = ClaimOwner::Capsule {
+        name: "standin-swap-provider".to_string(),
+        instance: format!("bundle:{TEST_CIDV1}"),
+    };
+    provider_claims::unregister(&home.registry, &initial_owner, THIRD_PARTY_SCHEME)
+        .await
+        .unwrap();
 
     // Before a provider registers, a valid granted call reports 503 provider_not_running.
     let (missing_status, missing_body) = home
@@ -611,5 +732,70 @@ async fn principal_mismatch_and_runtime_guards_refused() {
     assert_eq!(unsigned_status, StatusCode::FORBIDDEN, "{unsigned_body}");
     assert_eq!(unsigned_body["code"], "provider_not_granted");
 
+    assert!(calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn ungranted_and_revoked_method_grant_refused_on_provider_route() {
+    let home = RouteHome::new();
+    let app_token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+    let calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+
+    // Install grant and app `asks` alone are not enough without a per-method grant.
+    let (pre_status, pre_body) = home
+        .post_json(
+            THIRD_PARTY_SCHEME,
+            "quote",
+            &app_token,
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(pre_status, StatusCode::FORBIDDEN, "{pre_body}");
+    assert_eq!(pre_body["code"], "grant_not_granted");
+    assert!(calls.lock().await.is_empty());
+
+    let request_id = home.grant_method(&app_token, "quote").await;
+    let (ok_status, _) = home
+        .post_json(
+            THIRD_PARTY_SCHEME,
+            "quote",
+            &app_token,
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(ok_status, StatusCode::OK);
+    assert_eq!(calls.lock().await.len(), 1);
+    calls.lock().await.clear();
+
+    // Revoking the per-method grant cuts `/api/provider/:scheme/:op` while the install grant stays active.
+    let revoke_req = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri("/api/apps/inbox/actions")
+        .header("x-elastos-home-token", &home.inbox_token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "action_id": format!("provider-grant-revoke:{request_id}"),
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let revoke_resp = home.app.clone().oneshot(revoke_req).await.unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+
+    let (revoked_status, revoked_body) = home
+        .post_json(
+            THIRD_PARTY_SCHEME,
+            "quote",
+            &app_token,
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(revoked_status, StatusCode::FORBIDDEN, "{revoked_body}");
+    assert_eq!(revoked_body["code"], "grant_not_granted");
     assert!(calls.lock().await.is_empty());
 }

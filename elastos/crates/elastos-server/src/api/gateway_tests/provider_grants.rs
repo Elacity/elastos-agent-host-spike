@@ -7,20 +7,32 @@ use crate::provider_install::{self as install, InstallRequest};
 
 const SWAP_SCHEME: &str = "standin-swap";
 const SWAP_PROVIDER: &str = "standin-swap-provider";
+const SECOND_SWAP_SCHEME: &str = "standin-dex";
+const SECOND_SWAP_PROVIDER: &str = "standin-dex-provider";
+const SECOND_SWAP_CID: &str = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 const SWAP_INTERFACE: &str = "standin.swap.v1";
 const APP_A: &str = "standin-swap-app-a";
 const APP_B: &str = "standin-swap-app-b";
 
 struct RecordingSwapProvider {
+    provider_name: &'static str,
     scheme: &'static str,
     calls: Arc<TokioMutex<Vec<Value>>>,
 }
 
 impl RecordingSwapProvider {
     fn new(scheme: &'static str) -> (Arc<Self>, Arc<TokioMutex<Vec<Value>>>) {
+        Self::new_named(SWAP_PROVIDER, scheme)
+    }
+
+    fn new_named(
+        provider_name: &'static str,
+        scheme: &'static str,
+    ) -> (Arc<Self>, Arc<TokioMutex<Vec<Value>>>) {
         let calls = Arc::new(TokioMutex::new(Vec::new()));
         (
             Arc::new(Self {
+                provider_name,
                 scheme,
                 calls: Arc::clone(&calls),
             }),
@@ -40,7 +52,7 @@ impl Provider for RecordingSwapProvider {
     }
 
     fn name(&self) -> &'static str {
-        SWAP_PROVIDER
+        self.provider_name
     }
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
@@ -331,6 +343,38 @@ impl GrantHome {
         Self::invoke_on(&self.app, token, capsule, interface, method, input).await
     }
 
+    async fn provider_route_on(
+        router: &Router,
+        token: &str,
+        scheme: &str,
+        op: &str,
+        input: Value,
+    ) -> (StatusCode, Value) {
+        let request = test_browser_request("localhost:61180", "null")
+            .method("POST")
+            .uri(format!("/api/provider/{scheme}/{op}"))
+            .header("x-elastos-home-token", token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(input.to_string()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn provider_route(
+        &self,
+        token: &str,
+        scheme: &str,
+        op: &str,
+        input: Value,
+    ) -> (StatusCode, Value) {
+        Self::provider_route_on(&self.app, token, scheme, op, input).await
+    }
+
     async fn inbox_summary(&self) -> Value {
         let request = test_browser_request("localhost:61180", "null")
             .uri("/api/apps/inbox/summary")
@@ -392,7 +436,7 @@ async fn declared_need_card_grant_invoke_answers() {
         ]),
     );
 
-    // Before any grant, invoke is refused with grant_not_granted and never reaches the provider.
+    // Before any grant, both invoke and `/api/provider/:scheme/:op` are refused with grant_not_granted.
     let (pre_status, pre_body) = home
         .invoke(
             &app_token,
@@ -404,6 +448,16 @@ async fn declared_need_card_grant_invoke_answers() {
         .await;
     assert_eq!(pre_status, StatusCode::FORBIDDEN, "{pre_body}");
     assert_eq!(pre_body["code"], "grant_not_granted");
+    let (pre_route_status, pre_route_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "25" }),
+        )
+        .await;
+    assert_eq!(pre_route_status, StatusCode::FORBIDDEN, "{pre_route_body}");
+    assert_eq!(pre_route_body["code"], "grant_not_granted");
     assert!(calls.lock().await.is_empty());
 
     // App asks for the declared provider method; server creates a requested record + Inbox card.
@@ -432,12 +486,14 @@ async fn declared_need_card_grant_invoke_answers() {
         "{card_body}"
     );
     assert!(card_body.contains(reason), "{card_body}");
+    assert_eq!(cards[0]["source_app"], INBOX_CAPSULE_ID);
+    assert_eq!(cards[0]["request_binding"]["approval"], "runtime_policy");
     assert_eq!(
         cards[0]["action_ref"]["action_id"],
         format!("provider-grant-approve:{request_id}")
     );
 
-    // Pending request still grants nothing before Inbox approval.
+    // Pending request still grants nothing before Inbox approval on both routes.
     let (pending_status, pending_body) = home
         .invoke(
             &app_token,
@@ -449,12 +505,35 @@ async fn declared_need_card_grant_invoke_answers() {
         .await;
     assert_eq!(pending_status, StatusCode::FORBIDDEN, "{pending_body}");
     assert_eq!(pending_body["code"], "grant_not_granted");
+    let (pending_route_status, pending_route_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(
+        pending_route_status,
+        StatusCode::FORBIDDEN,
+        "{pending_route_body}"
+    );
+    assert_eq!(pending_route_body["code"], "grant_not_granted");
+    assert!(calls.lock().await.is_empty());
 
-    // Owner approves the card in Inbox; app invoke now reaches the granted provider.
+    // Owner approves the card in Inbox; both invoke and `/api/provider/:scheme/:op` now reach the provider.
     let (approve_status, _) = home
         .inbox_action(&format!("provider-grant-approve:{request_id}"), None)
         .await;
     assert_eq!(approve_status, StatusCode::OK);
+
+    // Re-asking an already-granted method preserves the active grant rather than dropping it.
+    let (reask_ok_status, reask_ok_body) = home
+        .ask(&app_token, SWAP_PROVIDER, SWAP_INTERFACE, "quote", reason)
+        .await;
+    assert_eq!(reask_ok_status, StatusCode::OK, "{reask_ok_body}");
+    assert_eq!(reask_ok_body["status"], "granted");
+    assert_eq!(reask_ok_body["request_id"], request_id);
 
     let (invoke_status, invoke_body) = home
         .invoke(
@@ -472,6 +551,19 @@ async fn declared_need_card_grant_invoke_answers() {
     assert_eq!(invoke_body["output"]["data"]["pair"], "ELA/USDC");
     assert_eq!(invoke_body["output"]["data"]["amount"], "25");
     assert_eq!(calls.lock().await.len(), 1);
+
+    let (route_ok_status, route_ok_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "25" }),
+        )
+        .await;
+    assert_eq!(route_ok_status, StatusCode::OK, "{route_ok_body}");
+    assert_eq!(route_ok_body["status"], "ok");
+    assert_eq!(route_ok_body["data"]["op"], "quote");
+    assert_eq!(calls.lock().await.len(), 2);
 
     // User-approval method (`approval: "user"`) requires a fresh passkey step-up token.
     let (swap_ask_status, swap_ask_body) = home
@@ -492,6 +584,7 @@ async fn declared_need_card_grant_invoke_answers() {
         .iter()
         .find(|entry| entry["id"] == format!("provider-grant-request:{swap_req_id}"))
         .expect("swap card in Inbox");
+    assert_eq!(swap_card["request_binding"]["approval"], "user");
 
     let (no_step_status, _) = home
         .inbox_action(&format!("provider-grant-approve:{swap_req_id}"), None)
@@ -524,9 +617,9 @@ async fn declared_need_card_grant_invoke_answers() {
         .await;
     assert_eq!(swap_invoke_status, StatusCode::OK, "{swap_invoke_body}");
     assert_eq!(swap_invoke_body["output"]["data"]["op"], "swap");
-    assert_eq!(calls.lock().await.len(), 2);
+    assert_eq!(calls.lock().await.len(), 3);
 
-    // Changing the provider manifest fingerprint invalidates existing grants on invoke.
+    // Changing the provider manifest fingerprint invalidates existing grants on both routes.
     let provider_manifest_path = home
         .dir
         .path()
@@ -553,7 +646,21 @@ async fn declared_need_card_grant_invoke_answers() {
         .await;
     assert_eq!(changed_status, StatusCode::FORBIDDEN, "{changed_body}");
     assert_eq!(changed_body["code"], "grant_not_granted");
-    assert_eq!(calls.lock().await.len(), 2);
+    let (changed_route_status, changed_route_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "25" }),
+        )
+        .await;
+    assert_eq!(
+        changed_route_status,
+        StatusCode::FORBIDDEN,
+        "{changed_route_body}"
+    );
+    assert_eq!(changed_route_body["code"], "grant_not_granted");
+    assert_eq!(calls.lock().await.len(), 3);
 }
 
 #[tokio::test]
@@ -805,9 +912,23 @@ async fn denied_and_revoked_grants_refuse_invoke() {
         "{denied_invoke_body}"
     );
     assert_eq!(denied_invoke_body["code"], "grant_not_granted");
+    let (denied_route_status, denied_route_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(
+        denied_route_status,
+        StatusCode::FORBIDDEN,
+        "{denied_route_body}"
+    );
+    assert_eq!(denied_route_body["code"], "grant_not_granted");
     assert!(calls.lock().await.is_empty());
 
-    // Ask again -> Approve -> Invoke succeeds -> Revoke -> Invoke refuses, including on re-read.
+    // Ask again -> Approve -> active card shown -> both routes succeed -> Revoke -> both routes refuse.
     let (reask_status, reask_body) = home
         .ask(
             &app_token,
@@ -825,6 +946,25 @@ async fn denied_and_revoked_grants_refuse_invoke() {
         .await;
     assert_eq!(approve_status, StatusCode::OK);
 
+    // Inbox summary surfaces the active grant with its revoke action without inflating unread/attention counts.
+    let granted_summary = home.inbox_summary().await;
+    assert_eq!(granted_summary["notifications"]["unread_count"], 0);
+    assert_eq!(granted_summary["notifications"]["attention_count"], 0);
+    let active_card = granted_summary["notifications"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == format!("provider-grant:{granted_id}"))
+        .expect("active provider grant card in Inbox");
+    assert_eq!(active_card["kind"], "provider_grant");
+    assert_eq!(active_card["source_app"], INBOX_CAPSULE_ID);
+    assert_eq!(active_card["read"], true);
+    assert_eq!(active_card["severity"], "info");
+    assert_eq!(
+        active_card["action_ref"]["action_id"],
+        format!("provider-grant-revoke:{granted_id}")
+    );
+
     let (ok_status, ok_body) = home
         .invoke(
             &app_token,
@@ -835,13 +975,29 @@ async fn denied_and_revoked_grants_refuse_invoke() {
         )
         .await;
     assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
-    assert_eq!(calls.lock().await.len(), 1);
+    let (ok_route_status, ok_route_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "10" }),
+        )
+        .await;
+    assert_eq!(ok_route_status, StatusCode::OK, "{ok_route_body}");
+    assert_eq!(calls.lock().await.len(), 2);
     calls.lock().await.clear();
 
     let (revoke_status, _) = home
         .inbox_action(&format!("provider-grant-revoke:{granted_id}"), None)
         .await;
     assert_eq!(revoke_status, StatusCode::OK);
+
+    let after_revoke_summary = home.inbox_summary().await;
+    assert!(!after_revoke_summary["notifications"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["id"] == format!("provider-grant:{granted_id}")));
 
     // Re-read the persisted record from provider-grants.json on disk and verify revoked state.
     let reread = grants::read_grant(home.dir.path(), &granted_id)
@@ -865,8 +1021,22 @@ async fn denied_and_revoked_grants_refuse_invoke() {
         .await;
     assert_eq!(revoked_status, StatusCode::FORBIDDEN, "{revoked_body}");
     assert_eq!(revoked_body["code"], "grant_not_granted");
+    let (revoked_route_status, revoked_route_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "10" }),
+        )
+        .await;
+    assert_eq!(
+        revoked_route_status,
+        StatusCode::FORBIDDEN,
+        "{revoked_route_body}"
+    );
+    assert_eq!(revoked_route_body["code"], "grant_not_granted");
 
-    // A fresh router instance re-reading `data_dir` from disk also refuses the revoked grant.
+    // A fresh router instance re-reading `data_dir` from disk also refuses the revoked grant on both routes.
     let reloaded_app = GrantHome::router_for(home.dir.path(), Arc::clone(&home.registry));
     let (reloaded_status, reloaded_body) = GrantHome::invoke_on(
         &reloaded_app,
@@ -879,6 +1049,20 @@ async fn denied_and_revoked_grants_refuse_invoke() {
     .await;
     assert_eq!(reloaded_status, StatusCode::FORBIDDEN, "{reloaded_body}");
     assert_eq!(reloaded_body["code"], "grant_not_granted");
+    let (reloaded_route_status, reloaded_route_body) = GrantHome::provider_route_on(
+        &reloaded_app,
+        &app_token,
+        SWAP_SCHEME,
+        "quote",
+        json!({ "pair": "ELA/USDC", "amount": "10" }),
+    )
+    .await;
+    assert_eq!(
+        reloaded_route_status,
+        StatusCode::FORBIDDEN,
+        "{reloaded_route_body}"
+    );
+    assert_eq!(reloaded_route_body["code"], "grant_not_granted");
     assert!(calls.lock().await.is_empty());
 }
 
@@ -920,7 +1104,7 @@ async fn app_a_grant_does_not_let_app_b_invoke() {
         .await;
     assert_eq!(approve_status, StatusCode::OK);
 
-    // App B's launch token is refused with 403 grant_not_granted.
+    // App B's launch token is refused with 403 grant_not_granted on both routes.
     let (b_status, b_body) = home
         .invoke(
             &app_b_token,
@@ -932,8 +1116,18 @@ async fn app_a_grant_does_not_let_app_b_invoke() {
         .await;
     assert_eq!(b_status, StatusCode::FORBIDDEN, "{b_body}");
     assert_eq!(b_body["code"], "grant_not_granted");
+    let (b_route_status, b_route_body) = home
+        .provider_route(
+            &app_b_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "99" }),
+        )
+        .await;
+    assert_eq!(b_route_status, StatusCode::FORBIDDEN, "{b_route_body}");
+    assert_eq!(b_route_body["code"], "grant_not_granted");
 
-    // Another principal's launch token for App A is also refused with 403 grant_not_granted.
+    // Another principal's launch token for App A is also refused on both routes.
     let (bob_status, bob_body) = home
         .invoke(
             &bob_app_a_token,
@@ -945,9 +1139,19 @@ async fn app_a_grant_does_not_let_app_b_invoke() {
         .await;
     assert_eq!(bob_status, StatusCode::FORBIDDEN, "{bob_body}");
     assert_eq!(bob_body["code"], "grant_not_granted");
+    let (bob_route_status, bob_route_body) = home
+        .provider_route(
+            &bob_app_a_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "99" }),
+        )
+        .await;
+    assert_eq!(bob_route_status, StatusCode::FORBIDDEN, "{bob_route_body}");
+    assert_eq!(bob_route_body["code"], "provider_grant_principal_mismatch");
     assert!(calls.lock().await.is_empty());
 
-    // App A's launch token still answers cleanly.
+    // App A's launch token still answers cleanly on both routes.
     let (a_status, a_body) = home
         .invoke(
             &app_a_token,
@@ -961,5 +1165,400 @@ async fn app_a_grant_does_not_let_app_b_invoke() {
     assert_eq!(a_body["status"], "ok");
     assert_eq!(a_body["output"]["data"]["pair"], "ELA/USDC");
     assert_eq!(a_body["output"]["data"]["amount"], "42");
+    let (a_route_status, a_route_body) = home
+        .provider_route(
+            &app_a_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "42" }),
+        )
+        .await;
+    assert_eq!(a_route_status, StatusCode::OK, "{a_route_body}");
+    assert_eq!(a_route_body["data"]["pair"], "ELA/USDC");
+    assert_eq!(calls.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn grant_isolates_other_method_other_provider_and_narrowed_app_asks() {
+    let home = GrantHome::new();
+    let swap_calls = home.setup_swap_provider().await;
+
+    // Install and register a second third-party provider capsule with the same `quote` method.
+    home.install_provider_manifest(
+        SECOND_SWAP_PROVIDER,
+        &format!("elastos://{SECOND_SWAP_SCHEME}/*"),
+        &["quote"],
+        json!([
+            {
+                "id": "quote",
+                "description": "Read a second DEX quote",
+                "risk": "read",
+                "approval": "runtime_policy",
+                "audit": "summary",
+                "resource": format!("elastos://{SECOND_SWAP_SCHEME}/quote"),
+                "operation": "quote"
+            }
+        ]),
+    );
+    home.approve_scheme(SECOND_SWAP_CID, SECOND_SWAP_SCHEME, &["quote"])
+        .await;
+    let (dex_provider, dex_calls) =
+        RecordingSwapProvider::new_named(SECOND_SWAP_PROVIDER, SECOND_SWAP_SCHEME);
+    let dex_owner = ClaimOwner::Capsule {
+        name: SECOND_SWAP_PROVIDER.to_string(),
+        instance: format!("bundle:{SECOND_SWAP_CID}"),
+    };
+    provider_claims::register_capsule(&home.registry, &dex_owner, dex_provider)
+        .await
+        .unwrap();
+
+    let app_token = home.install_app(
+        APP_A,
+        json!([
+            {
+                "resource": format!("elastos://{SWAP_SCHEME}/quote"),
+                "actions": ["read"]
+            },
+            {
+                "resource": format!("elastos://{SWAP_SCHEME}/swap"),
+                "actions": ["write"]
+            },
+            {
+                "resource": format!("elastos://{SECOND_SWAP_SCHEME}/quote"),
+                "actions": ["read"]
+            }
+        ]),
+    );
+
+    // Grant ONLY `quote` on `standin-swap-provider`.
+    let (ask_status, ask_body) = home
+        .ask(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "Grant only standin-swap quote",
+        )
+        .await;
+    assert_eq!(ask_status, StatusCode::OK, "{ask_body}");
+    let quote_id = ask_body["request_id"].as_str().unwrap().to_string();
+    let (approve_status, _) = home
+        .inbox_action(&format!("provider-grant-approve:{quote_id}"), None)
+        .await;
+    assert_eq!(approve_status, StatusCode::OK);
+
+    // 1. Another method (`swap`) on the same app and provider is refused on both routes.
+    let (swap_inv_status, swap_inv_body) = home
+        .invoke(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "swap",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(swap_inv_status, StatusCode::FORBIDDEN, "{swap_inv_body}");
+    assert_eq!(swap_inv_body["code"], "grant_not_granted");
+    let (swap_route_status, swap_route_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "swap",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(
+        swap_route_status,
+        StatusCode::FORBIDDEN,
+        "{swap_route_body}"
+    );
+    assert_eq!(swap_route_body["code"], "grant_not_granted");
+    assert!(swap_calls.lock().await.is_empty());
+
+    // 2a. Same method (`quote`) on a second provider capsule is refused on both routes.
+    let (dex_inv_status, dex_inv_body) = home
+        .invoke(
+            &app_token,
+            SECOND_SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(dex_inv_status, StatusCode::FORBIDDEN, "{dex_inv_body}");
+    assert_eq!(dex_inv_body["code"], "grant_not_granted");
+    let (dex_route_status, dex_route_body) = home
+        .provider_route(
+            &app_token,
+            SECOND_SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(dex_route_status, StatusCode::FORBIDDEN, "{dex_route_body}");
+    assert_eq!(dex_route_body["code"], "grant_not_granted");
+    assert!(dex_calls.lock().await.is_empty());
+
+    // 2b. Another provider capsule claiming `standin-swap` is refused on both routes.
+    let swap_owner = ClaimOwner::Capsule {
+        name: SWAP_PROVIDER.to_string(),
+        instance: format!("bundle:{TEST_CIDV1}"),
+    };
+    provider_claims::unregister(&home.registry, &swap_owner, SWAP_SCHEME)
+        .await
+        .unwrap();
+    let alt_owner = ClaimOwner::Capsule {
+        name: SECOND_SWAP_PROVIDER.to_string(),
+        instance: "alt-claim".to_string(),
+    };
+    let (alt_provider, alt_calls) =
+        RecordingSwapProvider::new_named(SECOND_SWAP_PROVIDER, SWAP_SCHEME);
+    provider_claims::register_capsule(&home.registry, &alt_owner, alt_provider)
+        .await
+        .unwrap();
+
+    let (alt_inv_status, alt_inv_body) = home
+        .invoke(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(alt_inv_status, StatusCode::FORBIDDEN, "{alt_inv_body}");
+    assert_eq!(alt_inv_body["code"], "grant_not_granted");
+    let (alt_route_status, alt_route_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(alt_route_status, StatusCode::FORBIDDEN, "{alt_route_body}");
+    assert_eq!(alt_route_body["code"], "grant_not_granted");
+    assert!(alt_calls.lock().await.is_empty());
+
+    // Restore original provider claim owner and confirm `quote` succeeds once.
+    provider_claims::unregister(&home.registry, &alt_owner, SWAP_SCHEME)
+        .await
+        .unwrap();
+    let (restored_provider, restored_calls) = RecordingSwapProvider::new(SWAP_SCHEME);
+    provider_claims::register_capsule(&home.registry, &swap_owner, restored_provider)
+        .await
+        .unwrap();
+    let (ok_status, _) = home
+        .invoke(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "15" }),
+        )
+        .await;
+    assert_eq!(ok_status, StatusCode::OK);
+    assert_eq!(restored_calls.lock().await.len(), 1);
+
+    // 3. Narrowing the app's `asks` so they no longer cover `quote` refuses invoke on both routes.
+    let app_manifest_path = home
+        .dir
+        .path()
+        .join("capsules")
+        .join(APP_A)
+        .join("capsule.json");
+    let mut app_manifest: Value =
+        serde_json::from_slice(&std::fs::read(&app_manifest_path).unwrap()).unwrap();
+    app_manifest["asks"] = json!([
+        {
+            "resource": format!("elastos://{SWAP_SCHEME}/swap"),
+            "actions": ["write"]
+        }
+    ]);
+    std::fs::write(
+        &app_manifest_path,
+        serde_json::to_vec_pretty(&app_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let (narrowed_inv_status, narrowed_inv_body) = home
+        .invoke(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "15" }),
+        )
+        .await;
+    assert_eq!(
+        narrowed_inv_status,
+        StatusCode::FORBIDDEN,
+        "{narrowed_inv_body}"
+    );
+    assert_eq!(narrowed_inv_body["code"], "grant_not_granted");
+    let (narrowed_route_status, narrowed_route_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC", "amount": "15" }),
+        )
+        .await;
+    assert_eq!(
+        narrowed_route_status,
+        StatusCode::FORBIDDEN,
+        "{narrowed_route_body}"
+    );
+    assert_eq!(narrowed_route_body["code"], "grant_not_granted");
+    assert_eq!(restored_calls.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn inflight_revoke_preserves_completed_provider_output_and_blocks_next_call() {
+    struct InflightRevokingSwapProvider {
+        data_dir: PathBuf,
+        principal_id: String,
+        grant_id: Arc<TokioMutex<Option<String>>>,
+        calls: Arc<TokioMutex<Vec<Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for InflightRevokingSwapProvider {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider("raw requests only".to_string()))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec![SWAP_SCHEME]
+        }
+
+        fn name(&self) -> &'static str {
+            SWAP_PROVIDER
+        }
+
+        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+            self.calls.lock().await.push(request.clone());
+            if let Some(id) = self.grant_id.lock().await.clone() {
+                grants::revoke_grant(&self.data_dir, &self.principal_id, &id).unwrap();
+            }
+            Ok(json!({
+                "status": "ok",
+                "data": {
+                    "op": request["op"],
+                    "tx": "0xsettled",
+                }
+            }))
+        }
+    }
+
+    let home = GrantHome::new();
+    let _initial = home.setup_swap_provider().await;
+    let swap_owner = ClaimOwner::Capsule {
+        name: SWAP_PROVIDER.to_string(),
+        instance: format!("bundle:{TEST_CIDV1}"),
+    };
+    provider_claims::unregister(&home.registry, &swap_owner, SWAP_SCHEME)
+        .await
+        .unwrap();
+
+    let grant_id_slot = Arc::new(TokioMutex::new(None));
+    let calls = Arc::new(TokioMutex::new(Vec::new()));
+    let provider = Arc::new(InflightRevokingSwapProvider {
+        data_dir: home.dir.path().to_path_buf(),
+        principal_id: home.owner.principal_id.clone(),
+        grant_id: Arc::clone(&grant_id_slot),
+        calls: Arc::clone(&calls),
+    });
+    provider_claims::register_capsule(&home.registry, &swap_owner, provider)
+        .await
+        .unwrap();
+
+    let app_token = home.install_app(
+        APP_A,
+        json!([
+            {
+                "resource": format!("elastos://{SWAP_SCHEME}/swap"),
+                "actions": ["write"]
+            }
+        ]),
+    );
+
+    let (ask_status, ask_body) = home
+        .ask(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "swap",
+            "Execute confirmed swap once",
+        )
+        .await;
+    assert_eq!(ask_status, StatusCode::OK, "{ask_body}");
+    let swap_req_id = ask_body["request_id"].as_str().unwrap().to_string();
+    let summary = home.inbox_summary().await;
+    let swap_card = summary["notifications"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == format!("provider-grant-request:{swap_req_id}"))
+        .expect("swap card in Inbox");
+    let step = step_up_token_for_app_context(
+        home.dir.path(),
+        INBOX_CAPSULE_ID,
+        &home.inbox_token,
+        grants::APPROVE_OPERATION,
+        &swap_card["request_binding"],
+    );
+    let (approve_status, _) = home
+        .inbox_action(
+            &format!("provider-grant-approve:{swap_req_id}"),
+            Some(&step),
+        )
+        .await;
+    assert_eq!(approve_status, StatusCode::OK);
+    *grant_id_slot.lock().await = Some(swap_req_id);
+
+    // Authorization runs strictly before dispatch: a call that already executed returns its output.
+    let (first_status, first_body) = home
+        .invoke(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "swap",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(first_status, StatusCode::OK, "{first_body}");
+    assert_eq!(first_body["output"]["data"]["tx"], "0xsettled");
+    assert_eq!(calls.lock().await.len(), 1);
+
+    // Subsequent calls on both routes are refused before dispatch without touching the provider.
+    let (next_inv_status, next_inv_body) = home
+        .invoke(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "swap",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(next_inv_status, StatusCode::FORBIDDEN, "{next_inv_body}");
+    assert_eq!(next_inv_body["code"], "grant_not_granted");
+    let (next_route_status, next_route_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "swap",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(
+        next_route_status,
+        StatusCode::FORBIDDEN,
+        "{next_route_body}"
+    );
+    assert_eq!(next_route_body["code"], "grant_not_granted");
     assert_eq!(calls.lock().await.len(), 1);
 }

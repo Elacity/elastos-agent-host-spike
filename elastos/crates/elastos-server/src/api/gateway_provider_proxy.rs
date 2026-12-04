@@ -1659,15 +1659,14 @@ fn parse_provider_proxy_request(
     validate_provider_proxy_object(request)
 }
 
-pub(in crate::api::gateway) async fn dispatch_third_party_provider(
+fn preflight_third_party_provider(
     state: &GatewayState,
     principal_id: &str,
     scheme: &str,
     op: &str,
     input: ThirdPartyDispatchInput<'_>,
     require_install_grant: bool,
-    expected_claim_owner: Option<&str>,
-) -> Result<serde_json::Value, (StatusCode, &'static str, String)> {
+) -> Result<(String, serde_json::Value), (StatusCode, &'static str, String)> {
     let scheme = scheme.to_ascii_lowercase();
     if scheme.is_empty() || scheme.trim() != scheme || is_builtin_provider_scheme(&scheme) {
         return Err((
@@ -1732,6 +1731,15 @@ pub(in crate::api::gateway) async fn dispatch_third_party_provider(
         ThirdPartyDispatchInput::Value(value) => validate_provider_proxy_object(value.clone())?,
     };
     request["op"] = serde_json::Value::String(op.to_string());
+    Ok((scheme, request))
+}
+
+async fn send_authorized_third_party_provider(
+    state: &GatewayState,
+    authorized: &crate::provider_grants::AuthorizedProviderInvoke,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, (StatusCode, &'static str, String)> {
+    let scheme = authorized.scheme();
     let Some(registry) = state.provider_registry.as_ref().cloned() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1739,19 +1747,17 @@ pub(in crate::api::gateway) async fn dispatch_third_party_provider(
             format!("provider {scheme} is not running"),
         ));
     };
-    if let Some(expected_owner) = expected_claim_owner {
-        let live_owner = crate::provider_claims::claim_owner(&registry, &scheme)
-            .await
-            .and_then(|owner| owner.canonical_key().ok());
-        if live_owner.as_deref() != Some(expected_owner) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "grant_not_granted",
-                "provider claim changed or is no longer active".to_string(),
-            ));
-        }
+    let live_owner = crate::provider_claims::claim_owner(&registry, scheme)
+        .await
+        .and_then(|owner| owner.canonical_key().ok());
+    if live_owner.as_deref() != Some(authorized.claim_owner()) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "grant_not_granted",
+            "provider claim changed or is no longer active".to_string(),
+        ));
     }
-    match registry.send_raw(&scheme, &request).await {
+    match registry.send_raw(scheme, &request).await {
         Ok(value) => Ok(value),
         Err(elastos_runtime::provider::ProviderError::NoProvider(_)) => Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1760,6 +1766,23 @@ pub(in crate::api::gateway) async fn dispatch_third_party_provider(
         )),
         Err(err) => Err((StatusCode::BAD_GATEWAY, "provider_error", err.to_string())),
     }
+}
+
+pub(in crate::api::gateway) async fn dispatch_third_party_provider(
+    state: &GatewayState,
+    principal_id: &str,
+    authorized: &crate::provider_grants::AuthorizedProviderInvoke,
+    input: ThirdPartyDispatchInput<'_>,
+) -> Result<serde_json::Value, (StatusCode, &'static str, String)> {
+    let (_scheme, request) = preflight_third_party_provider(
+        state,
+        principal_id,
+        authorized.scheme(),
+        authorized.operation(),
+        input,
+        authorized.requires_install_grant(),
+    )?;
+    send_authorized_third_party_provider(state, authorized, request).await
 }
 
 fn third_party_allowed_apps(data_dir: &FsPath, scheme: &str) -> Vec<String> {
@@ -1822,17 +1845,40 @@ async fn third_party_provider_proxy(
             return provider_proxy_json_error(StatusCode::FORBIDDEN, code, message);
         }
     };
-    match dispatch_third_party_provider(
+    let (normalized_scheme, request) = match preflight_third_party_provider(
         &state,
         required.context.principal_id(),
         &scheme,
         &op,
         ThirdPartyDispatchInput::Bytes(&body),
         true,
-        None,
+    ) {
+        Ok(prepared) => prepared,
+        Err((status, code, message)) => return provider_proxy_json_error(status, code, message),
+    };
+    let authorized = match crate::provider_grants::authorize_provider_route(
+        &state.data_dir,
+        state.provider_registry.as_deref(),
+        required.context.principal_id(),
+        &required.launch_context.executable_actor,
+        &normalized_scheme,
+        &op,
     )
     .await
     {
+        Ok(authorized) => authorized,
+        Err(crate::provider_grants::ProviderGrantAuthError::NotGranted(message)) => {
+            return provider_proxy_json_error(StatusCode::FORBIDDEN, "grant_not_granted", message);
+        }
+        Err(crate::provider_grants::ProviderGrantAuthError::ProviderNotRunning(message)) => {
+            return provider_proxy_json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider_not_running",
+                message,
+            );
+        }
+    };
+    match send_authorized_third_party_provider(&state, &authorized, request).await {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err((status, code, message)) => provider_proxy_json_error(status, code, message),
     }

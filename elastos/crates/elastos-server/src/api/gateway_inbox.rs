@@ -584,14 +584,15 @@ fn append_provider_grant_notifications(
     principal_id: &str,
     notifications: &mut HomeNotificationsSummary,
 ) {
-    let entries = match crate::provider_grants::pending_cards(data_dir, principal_id) {
+    let pending = match crate::provider_grants::pending_cards(data_dir, principal_id) {
         Ok(entries) => entries,
         Err(error) => {
             tracing::warn!(%error, "provider grant requests could not be read");
             return;
         }
     };
-    for record in entries {
+    let approve_prefix = crate::provider_grants::APPROVE_PREFIX;
+    for record in pending {
         let created_at = match record.state {
             crate::provider_grants::ProviderGrantStatus::Requested { requested_at, .. } => {
                 requested_at
@@ -619,18 +620,85 @@ fn append_provider_grant_notifications(
             )
         };
         let binding = crate::provider_grants::step_up_request_value(&record);
-        let prefix = crate::provider_grants::APPROVE_PREFIX;
-        push_capability_card(
-            notifications,
-            format!("provider-grant-request:{}", record.request_id),
-            &record.action,
+        notifications.unread_count += 1;
+        notifications.attention_count += 1;
+        notifications.entries.push(HomeNotificationEntrySummary {
+            id: format!("provider-grant-request:{}", record.request_id),
+            source_app: INBOX_CAPSULE_ID.to_string(),
+            kind: "capability_request".to_string(),
+            title: capability_request_title(&record.action),
             body,
-            format!("{prefix}{}", record.request_id),
+            action_ref: Some(HomeNotificationActionSummary {
+                app: INBOX_CAPSULE_ID.to_string(),
+                action_id: format!("{approve_prefix}{}", record.request_id),
+            }),
+            request_binding: Some(binding),
+            severity: "attention".to_string(),
+            read: false,
             created_at,
-        );
-        if let Some(card) = notifications.entries.last_mut() {
-            card.request_binding = Some(binding);
+        });
+    }
+
+    let active = match crate::provider_grants::active_cards(data_dir, principal_id) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(%error, "active provider grants could not be read");
+            return;
         }
+    };
+    let revoke_prefix = crate::provider_grants::REVOKE_PREFIX;
+    for record in active {
+        let created_at = match record.state {
+            crate::provider_grants::ProviderGrantStatus::Granted { granted_at, .. } => granted_at,
+            _ => 0,
+        };
+        let body = if record.reason.is_empty() {
+            format!(
+                "{} can run {} on {} via {} ({} access).",
+                record.executable_actor,
+                record.operation,
+                record.resource,
+                record.provider_capsule,
+                record.action
+            )
+        } else {
+            format!(
+                "{} can run {} on {} via {} ({} access): {}",
+                record.executable_actor,
+                record.operation,
+                record.resource,
+                record.provider_capsule,
+                record.action,
+                record.reason
+            )
+        };
+        notifications.entries.push(HomeNotificationEntrySummary {
+            id: format!("provider-grant:{}", record.request_id),
+            source_app: INBOX_CAPSULE_ID.to_string(),
+            kind: "provider_grant".to_string(),
+            title: provider_grant_title(&record.action),
+            body,
+            action_ref: Some(HomeNotificationActionSummary {
+                app: INBOX_CAPSULE_ID.to_string(),
+                action_id: format!("{revoke_prefix}{}", record.request_id),
+            }),
+            request_binding: None,
+            severity: "info".to_string(),
+            read: true,
+            created_at,
+        });
+    }
+}
+
+fn provider_grant_title(action: &str) -> String {
+    match action {
+        "read" => "Read access granted".to_string(),
+        "write" => "Write access granted".to_string(),
+        "execute" => "Execute access granted".to_string(),
+        "delete" => "Delete access granted".to_string(),
+        "message" => "Message access granted".to_string(),
+        "admin" => "Admin access granted".to_string(),
+        _ => "Access granted".to_string(),
     }
 }
 

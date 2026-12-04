@@ -7081,6 +7081,92 @@ int main(void) {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn grant_provider_method(
+        app: &axum::Router,
+        app_token: &str,
+        inbox_token: &str,
+        capsule: &str,
+        (interface, method): (&str, &str),
+        reason: &str,
+    ) {
+        let ask_request = Request::builder()
+            .method("POST")
+            .uri("/api/capsules/interfaces/ask")
+            .header("host", "localhost")
+            .header("origin", "null")
+            .header("x-elastos-home-token", app_token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "capsule": capsule,
+                    "interface": interface,
+                    "method": method,
+                    "reason": reason,
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let ask_response = app.clone().oneshot(ask_request).await.unwrap();
+        let ask_status = ask_response.status();
+        let ask_bytes = axum::body::to_bytes(ask_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ask_body: serde_json::Value = serde_json::from_slice(&ask_bytes)
+            .unwrap_or_else(|_| panic!("expected JSON, got {:?}", ask_bytes));
+        assert_eq!(ask_status, StatusCode::OK, "{ask_body}");
+        assert_eq!(ask_body["status"], "requested", "{ask_body}");
+        let request_id = ask_body["request_id"].as_str().unwrap().to_string();
+
+        let summary_request = Request::builder()
+            .method("GET")
+            .uri("/api/apps/inbox/summary")
+            .header("host", "localhost")
+            .header("origin", "null")
+            .header("x-elastos-home-token", inbox_token)
+            .body(Body::empty())
+            .unwrap();
+        let summary_response = app.clone().oneshot(summary_request).await.unwrap();
+        let summary_status = summary_response.status();
+        let summary_bytes = axum::body::to_bytes(summary_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let summary_body: serde_json::Value = serde_json::from_slice(&summary_bytes)
+            .unwrap_or_else(|_| panic!("expected JSON, got {:?}", summary_bytes));
+        assert_eq!(summary_status, StatusCode::OK, "{summary_body}");
+        let expected_card_id = format!("provider-grant-request:{request_id}");
+        let card = summary_body["notifications"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == expected_card_id)
+            .unwrap_or_else(|| panic!("missing Inbox card {expected_card_id}: {summary_body}"));
+        let expected_action_id = format!("provider-grant-approve:{request_id}");
+        assert_eq!(card["action_ref"]["action_id"], expected_action_id);
+
+        let approve_request = Request::builder()
+            .method("POST")
+            .uri("/api/apps/inbox/actions")
+            .header("host", "localhost")
+            .header("origin", "null")
+            .header("x-elastos-home-token", inbox_token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "action_id": expected_action_id,
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let approve_response = app.clone().oneshot(approve_request).await.unwrap();
+        let approve_status = approve_response.status();
+        let approve_bytes = axum::body::to_bytes(approve_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let approve_text = String::from_utf8_lossy(&approve_bytes);
+        assert_eq!(approve_status, StatusCode::OK, "{approve_text}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn gateway_provider_route_reaches_started_bundle_and_stops_after_uninstall() {
         let (home, cid) = fixture(true).await;
@@ -7130,6 +7216,24 @@ int main(void) {
                         "resource": "elastos://example/get",
                         "actions": ["read"]
                     }
+                ],
+                "interfaces": [
+                    {
+                        "id": "example.v1",
+                        "version": "0.1.0",
+                        "description": "Approved provider route methods",
+                        "methods": [
+                            {
+                                "id": "get",
+                                "description": "Read from example provider",
+                                "risk": "read",
+                                "approval": "runtime_policy",
+                                "audit": "summary",
+                                "resource": "elastos://example/get",
+                                "operation": "get"
+                            }
+                        ]
+                    }
                 ]
             }))
             .unwrap(),
@@ -7149,12 +7253,18 @@ int main(void) {
             proof_binding_id: owner.proof_binding_id.clone(),
             issued_at: now,
             expires_at: now + 3600,
-            apps: vec![app_name.to_string()],
+            apps: vec![app_name.to_string(), "inbox".to_string()],
         };
         crate::auth::store_session_grant(&home.data(), session_grant.clone()).unwrap();
         let owner_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
             &home.data(),
             app_name,
+            &session_grant,
+        )
+        .unwrap();
+        let inbox_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
+            &home.data(),
+            "inbox",
             &session_grant,
         )
         .unwrap();
@@ -7196,6 +7306,20 @@ int main(void) {
                 .unwrap_or_else(|_| panic!("expected JSON, got {:?}", bytes));
             (status, json)
         }
+
+        let (pre_status, pre_body) = post(&app, "get", &owner_token).await;
+        assert_eq!(pre_status, StatusCode::FORBIDDEN, "{pre_body}");
+        assert_eq!(pre_body["code"], "grant_not_granted");
+
+        grant_provider_method(
+            &app,
+            &owner_token,
+            &inbox_token,
+            app_name,
+            ("example.v1", "get"),
+            "Read from the approved example provider",
+        )
+        .await;
 
         let (ok_status, ok_body) = post(&app, "get", &owner_token).await;
         assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
@@ -8262,7 +8386,25 @@ int main(void) {
                 "role": "app",
                 "type": "wasm",
                 "entrypoint": format!("{app_name}.wasm"),
-                "asks": [{"resource": "elastos://example/put", "actions": ["write"]}]
+                "asks": [{"resource": "elastos://example/put", "actions": ["read", "write"]}],
+                "interfaces": [
+                    {
+                        "id": "example.v1",
+                        "version": "0.1.0",
+                        "description": "Approved updated provider route methods",
+                        "methods": [
+                            {
+                                "id": "put",
+                                "description": "Call put on example provider",
+                                "risk": "read",
+                                "approval": "runtime_policy",
+                                "audit": "summary",
+                                "resource": "elastos://example/put",
+                                "operation": "put"
+                            }
+                        ]
+                    }
+                ]
             }))
             .unwrap(),
         )
@@ -8281,12 +8423,18 @@ int main(void) {
             proof_binding_id: owner.proof_binding_id.clone(),
             issued_at: now,
             expires_at: now + 3600,
-            apps: vec![app_name.to_string()],
+            apps: vec![app_name.to_string(), "inbox".to_string()],
         };
         crate::auth::store_session_grant(&home.data(), session_grant.clone()).unwrap();
         let owner_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
             &home.data(),
             app_name,
+            &session_grant,
+        )
+        .unwrap();
+        let inbox_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
+            &home.data(),
+            "inbox",
             &session_grant,
         )
         .unwrap();
@@ -8301,6 +8449,40 @@ int main(void) {
             cache_dir: home.data().join("cache"),
             data_dir: home.data(),
         });
+        let pre_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/provider/example/put")
+                    .header("host", "localhost")
+                    .header("origin", "null")
+                    .header("x-elastos-home-token", &owner_token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"key":"hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pre_response.status(), StatusCode::FORBIDDEN);
+        let pre_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(pre_response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pre_body["code"], "grant_not_granted");
+
+        grant_provider_method(
+            &app,
+            &owner_token,
+            &inbox_token,
+            app_name,
+            ("example.v1", "put"),
+            "Call put on the approved updated example provider",
+        )
+        .await;
+
         let response = app
             .oneshot(
                 Request::builder()
@@ -8308,7 +8490,7 @@ int main(void) {
                     .uri("/api/provider/example/put")
                     .header("host", "localhost")
                     .header("origin", "null")
-                    .header("x-elastos-home-token", owner_token)
+                    .header("x-elastos-home-token", &owner_token)
                     .header("content-type", "application/json")
                     .body(Body::from(r#"{"key":"hello"}"#))
                     .unwrap(),

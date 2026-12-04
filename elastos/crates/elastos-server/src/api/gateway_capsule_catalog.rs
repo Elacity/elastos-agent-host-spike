@@ -328,21 +328,31 @@ pub(super) async fn capsule_interface_ask(
     })
     .await
     {
-        Ok(record) => Json(serde_json::json!({
-            "schema": CAPSULE_INTERFACE_ASK_RESULT_SCHEMA,
-            "status": "requested",
-            "request_id": record.request_id,
-            "capsule": record.target_capsule,
-            "app": record.executable_actor,
-            "provider": record.provider_capsule,
-            "interface": record.interface,
-            "method": record.method,
-            "resource": record.resource,
-            "operation": record.operation,
-            "action": record.action,
-            "approval": record.approval,
-        }))
-        .into_response(),
+        Ok(record) => {
+            let status = if matches!(
+                record.state,
+                crate::provider_grants::ProviderGrantStatus::Granted { .. }
+            ) {
+                "granted"
+            } else {
+                "requested"
+            };
+            Json(serde_json::json!({
+                "schema": CAPSULE_INTERFACE_ASK_RESULT_SCHEMA,
+                "status": status,
+                "request_id": record.request_id,
+                "capsule": record.target_capsule,
+                "app": record.executable_actor,
+                "provider": record.provider_capsule,
+                "interface": record.interface,
+                "method": record.method,
+                "resource": record.resource,
+                "operation": record.operation,
+                "action": record.action,
+                "approval": record.approval,
+            }))
+            .into_response()
+        }
         Err(crate::provider_grants::ProviderGrantRefusal::ManifestDenied(denied)) => {
             let code = denied["code"]
                 .as_str()
@@ -568,11 +578,8 @@ pub(super) async fn capsule_interface_invoke(
             let output = match super::gateway_provider_proxy::dispatch_third_party_provider(
                 &state,
                 context.principal_id(),
-                &authorized.scheme,
-                &authorized.operation,
+                &authorized,
                 super::gateway_provider_proxy::ThirdPartyDispatchInput::Value(&request.input),
-                authorized.requires_install_grant,
-                Some(&authorized.claim_owner),
             )
             .await
             {
@@ -593,39 +600,6 @@ pub(super) async fn capsule_interface_invoke(
                     return capsule_invoke_error(&resolved, request_id, status, code, &message);
                 }
             };
-            if let Err(message) =
-                crate::provider_grants::authorize(crate::provider_grants::AuthorizeInvokeInput {
-                    data_dir: &state.data_dir,
-                    registry: state.provider_registry.as_deref(),
-                    principal_id: context.principal_id(),
-                    executable_actor: &caller_app,
-                    target_capsule: &resolved.capsule,
-                    target_role: &resolved.role,
-                    interface_id: &resolved.interface_id,
-                    method: &resolved.method,
-                })
-                .await
-            {
-                let _ = append_provider_effect_audit(
-                    &state.data_dir,
-                    ProviderEffectAuditInput {
-                        capsule_id: &resolved.capsule,
-                        event_type: "capsule.affordance.failed",
-                        principal_id: context.principal_id(),
-                        session_id: context.session_id(),
-                        request_id,
-                        result: "failed",
-                        reason: &message,
-                    },
-                );
-                return capsule_invoke_error(
-                    &resolved,
-                    request_id,
-                    StatusCode::FORBIDDEN,
-                    "grant_not_granted",
-                    &message,
-                );
-            }
             (output, None)
         }
         _ => {

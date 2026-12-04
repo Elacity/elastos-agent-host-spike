@@ -1,0 +1,1 @@
+Round 3: Update bundle_start_tests provider route integration tests to assert pre-grant 403 grant_not_granted and obtain an owner-approved per-method grant through ask, Inbox card, and approve before calling /api/provider/example/{get,put}.

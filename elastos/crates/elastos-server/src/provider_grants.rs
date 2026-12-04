@@ -9,7 +9,7 @@ use anyhow::Context as _;
 use elastos_common::localhost::is_system_only_backend_resource;
 use elastos_common::{
     AffordanceApprovalMode, AffordanceRisk, AuthorityBound, CapsuleAffordanceDescriptor,
-    CapsuleManifest, CapsuleRole, ProviderAuthority,
+    CapsuleInterfaceDescriptor, CapsuleManifest, CapsuleRole, ProviderAuthority,
 };
 use elastos_runtime::capability::{Action, ResourceId};
 use elastos_runtime::provider::ProviderRegistry;
@@ -106,16 +106,41 @@ pub(crate) enum ProviderGrantRefusal {
 
 #[derive(Clone, Debug)]
 pub(crate) struct AuthorizedProviderInvoke {
-    pub(crate) scheme: String,
-    pub(crate) operation: String,
-    pub(crate) claim_owner: String,
-    pub(crate) requires_install_grant: bool,
+    scheme: String,
+    operation: String,
+    claim_owner: String,
+    requires_install_grant: bool,
+}
+
+impl AuthorizedProviderInvoke {
+    pub(crate) fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
+    pub(crate) fn operation(&self) -> &str {
+        &self.operation
+    }
+
+    pub(crate) fn claim_owner(&self) -> &str {
+        &self.claim_owner
+    }
+
+    pub(crate) fn requires_install_grant(&self) -> bool {
+        self.requires_install_grant
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ProviderGrantAuthError {
+    NotGranted(String),
+    ProviderNotRunning(String),
 }
 
 struct InstalledProviderSurface {
     provider_name: String,
-    bundle_cid: Option<String>,
+    allowed_bundle_cids: Vec<String>,
     authority: ProviderAuthority,
+    interfaces: Vec<CapsuleInterfaceDescriptor>,
     manifest_sha256: String,
     requires_install_grant: bool,
 }
@@ -125,8 +150,10 @@ impl InstalledProviderSurface {
         let ClaimOwner::Capsule { name, instance } = owner else {
             return false;
         };
-        if let Some(cid) = &self.bundle_cid {
-            name == cid || (name == &self.provider_name && instance == &format!("bundle:{cid}"))
+        if !self.allowed_bundle_cids.is_empty() {
+            self.allowed_bundle_cids.iter().any(|cid| {
+                name == cid || (name == &self.provider_name && instance == &format!("bundle:{cid}"))
+            })
         } else {
             name == &self.provider_name
         }
@@ -324,7 +351,7 @@ fn load_active_provider_surface(
     data_dir: &Path,
     provider_name: &str,
     scheme: &str,
-    bundle_cid: Option<String>,
+    allowed_bundle_cids: Vec<String>,
     requires_install_grant: bool,
 ) -> Option<InstalledProviderSurface> {
     let dir = crate::api::capsule_inventory::installed_active_capsule_dir(data_dir, provider_name)?;
@@ -338,6 +365,7 @@ fn load_active_provider_surface(
         role,
         provides,
         authority,
+        interfaces,
         ..
     } = manifest;
     if role != CapsuleRole::Provider {
@@ -349,8 +377,9 @@ fn load_active_provider_surface(
     }
     Some(InstalledProviderSurface {
         provider_name: name,
-        bundle_cid,
+        allowed_bundle_cids,
         authority: authority?,
+        interfaces,
         manifest_sha256: hex::encode(Sha256::digest(&bytes)),
         requires_install_grant,
     })
@@ -359,6 +388,7 @@ fn load_active_provider_surface(
 fn load_bundle_provider_surface(
     data_dir: &Path,
     cid_str: &str,
+    allowed_bundle_cids: Vec<String>,
     scheme: &str,
     target_provider: Option<&str>,
 ) -> Option<InstalledProviderSurface> {
@@ -387,8 +417,9 @@ fn load_bundle_provider_surface(
     let manifest_bytes = walked.entry("capsule.json")?;
     Some(InstalledProviderSurface {
         provider_name: admitted.manifest.name,
-        bundle_cid: Some(cid_str.to_string()),
+        allowed_bundle_cids,
         authority: admitted.surface.authority?,
+        interfaces: admitted.manifest.interfaces,
         manifest_sha256: hex::encode(Sha256::digest(manifest_bytes)),
         requires_install_grant: true,
     })
@@ -400,7 +431,7 @@ fn resolve_installed_provider_surface(
     target_provider: Option<&str>,
     scheme: &str,
 ) -> Result<InstalledProviderSurface, String> {
-    let (install_cid, requires_install_grant) =
+    let (install_cid, allowed_bundle_cids, requires_install_grant) =
         match crate::provider_install::grant_for_scheme(data_dir, scheme) {
             Ok(crate::provider_install::SchemeGrantLookup::Unique(grant)) => {
                 if grant.granted_by_principal_id != principal_id {
@@ -409,9 +440,13 @@ fn resolve_installed_provider_surface(
                             .to_string(),
                     );
                 }
-                (Some(grant.request.bundle_cid), true)
+                (
+                    Some(grant.request.bundle_cid),
+                    grant.allowed_bundle_cids,
+                    true,
+                )
             }
-            Ok(crate::provider_install::SchemeGrantLookup::None) => (None, false),
+            Ok(crate::provider_install::SchemeGrantLookup::None) => (None, Vec::new(), false),
             Ok(crate::provider_install::SchemeGrantLookup::Ambiguous) => {
                 return Err(format!("provider {scheme} has multiple install grants"));
             }
@@ -419,8 +454,13 @@ fn resolve_installed_provider_surface(
         };
 
     if let Some(cid) = install_cid.as_deref() {
-        if let Some(surface) = load_bundle_provider_surface(data_dir, cid, scheme, target_provider)
-        {
+        if let Some(surface) = load_bundle_provider_surface(
+            data_dir,
+            cid,
+            allowed_bundle_cids.clone(),
+            scheme,
+            target_provider,
+        ) {
             return Ok(surface);
         }
     }
@@ -430,7 +470,7 @@ fn resolve_installed_provider_surface(
             data_dir,
             provider_name,
             scheme,
-            install_cid,
+            allowed_bundle_cids,
             requires_install_grant,
         )
         .ok_or_else(|| format!("provider {provider_name} is not installed for {scheme}"));
@@ -444,7 +484,7 @@ fn resolve_installed_provider_surface(
             data_dir,
             &name,
             scheme,
-            install_cid.clone(),
+            allowed_bundle_cids.clone(),
             requires_install_grant,
         ) {
             matches.push(surface);
@@ -727,7 +767,36 @@ pub(crate) async fn request_grant(
         },
     };
 
-    with_store(input.data_dir, |store| {
+    enum RequestStoreOutcome {
+        ExistingGranted(ProviderGrantRecord),
+        Stored(ProviderGrantRecord),
+        Full,
+    }
+
+    let first_pass = with_store(input.data_dir, |store| {
+        if let Some(existing) = store.records.iter().find(|existing| {
+            existing.principal_id == record.principal_id
+                && existing.executable_actor == record.executable_actor
+                && existing.target_capsule == record.target_capsule
+                && existing.provider_capsule == record.provider_capsule
+                && existing.claim_owner == record.claim_owner
+                && existing.provider_manifest_sha256 == record.provider_manifest_sha256
+                && existing.scheme == record.scheme
+                && existing.interface == record.interface
+                && existing.method == record.method
+                && existing.resource == record.resource
+                && existing.operation == record.operation
+                && existing.action == record.action
+                && matches!(
+                    existing.state,
+                    ProviderGrantStatus::Granted { expires_at, .. } if expires_at > now
+                )
+        }) {
+            return Ok((
+                RequestStoreOutcome::ExistingGranted(existing.clone()),
+                false,
+            ));
+        }
         store.records.retain(|existing| {
             !(existing.principal_id == record.principal_id
                 && existing.executable_actor == record.executable_actor
@@ -741,18 +810,52 @@ pub(crate) async fn request_grant(
                 .retain(|existing| !existing.is_reclaimable(now));
         }
         if store.records.len() >= MAX_RECORDS {
-            return Ok((None, false));
+            return Ok((RequestStoreOutcome::Full, false));
         }
         store.records.push(record.clone());
-        Ok((Some(record.clone()), true))
+        Ok((RequestStoreOutcome::Stored(record.clone()), true))
     })
-    .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?
-    .ok_or_else(|| {
-        ProviderGrantRefusal::BadRequest(
+    .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?;
+
+    match first_pass {
+        RequestStoreOutcome::Stored(stored) => Ok(stored),
+        RequestStoreOutcome::Full => Err(ProviderGrantRefusal::BadRequest(
             "grant_store_full",
             "too many active provider grant records".to_string(),
-        )
-    })
+        )),
+        RequestStoreOutcome::ExistingGranted(existing) => {
+            let approver_valid = !(existing.approval == AffordanceApprovalMode::User
+                && existing.state_proof_binding_id().is_none())
+                && validate_grant_approver(input.data_dir, &existing).is_ok();
+            if approver_valid {
+                return Ok(existing);
+            }
+            with_store(input.data_dir, |store| {
+                store.records.retain(|item| {
+                    !(item.principal_id == record.principal_id
+                        && item.executable_actor == record.executable_actor
+                        && item.target_capsule == record.target_capsule
+                        && item.interface == record.interface
+                        && item.method == record.method)
+                });
+                if store.records.len() >= MAX_RECORDS {
+                    store.records.retain(|item| !item.is_reclaimable(now));
+                }
+                if store.records.len() >= MAX_RECORDS {
+                    return Ok((None, false));
+                }
+                store.records.push(record.clone());
+                Ok((Some(record.clone()), true))
+            })
+            .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?
+            .ok_or_else(|| {
+                ProviderGrantRefusal::BadRequest(
+                    "grant_store_full",
+                    "too many active provider grant records".to_string(),
+                )
+            })
+        }
+    }
 }
 
 pub(crate) struct AuthorizeInvokeInput<'a> {
@@ -766,128 +869,341 @@ pub(crate) struct AuthorizeInvokeInput<'a> {
     pub(crate) method: &'a CapsuleAffordanceDescriptor,
 }
 
-pub(crate) async fn authorize(
-    input: AuthorizeInvokeInput<'_>,
-) -> Result<AuthorizedProviderInvoke, String> {
-    let app_manifest = load_active_app_manifest(input.data_dir, input.executable_actor)
-        .ok_or_else(|| "calling app capsule is not installed".to_string())?;
-    let resource = input
-        .method
-        .resource
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "method has no provider resource".to_string())?;
-    let operation = input
-        .method
-        .operation
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "method has no provider operation".to_string())?;
-    if is_system_only_backend_resource(resource) || resource.contains('*') {
-        return Err("resource is outside third-party provider grants".to_string());
+enum ProviderInvokeSelector<'a> {
+    InterfaceMethod {
+        target_capsule: &'a str,
+        target_role: &'a CapsuleRole,
+        interface_id: &'a str,
+        method: &'a CapsuleAffordanceDescriptor,
+    },
+    ProviderRoute {
+        scheme: &'a str,
+        operation: &'a str,
+    },
+}
+
+fn find_method_descriptor<'a>(
+    interfaces: &'a [CapsuleInterfaceDescriptor],
+    interface_id: &str,
+    method_id: &str,
+) -> Option<&'a CapsuleAffordanceDescriptor> {
+    interfaces
+        .iter()
+        .find(|iface| iface.id == interface_id)
+        .and_then(|iface| iface.methods.iter().find(|method| method.id == method_id))
+}
+
+struct StaticCeilingContext<'a> {
+    data_dir: &'a Path,
+    principal_id: &'a str,
+    executable_actor: &'a str,
+    app_manifest: &'a CapsuleManifest,
+    asks_bounds: &'a [AuthorityBound],
+    surface: &'a InstalledProviderSurface,
+    scheme: &'a str,
+    operation: &'a str,
+}
+
+fn record_matches_static_ceiling(
+    ctx: &StaticCeilingContext<'_>,
+    record: &ProviderGrantRecord,
+) -> bool {
+    if is_system_only_backend_resource(&record.resource) || record.resource.contains('*') {
+        return false;
     }
-    let Some(("elastos", raw_sub, rest)) = parse_resource_scheme(resource) else {
-        return Err("provider grant requires an elastos:// resource".to_string());
+    let Some(("elastos", raw_sub, rest)) = parse_resource_scheme(&record.resource) else {
+        return false;
     };
-    if raw_sub.is_empty() || raw_sub.trim() != raw_sub || rest.trim_matches('/').is_empty() {
-        return Err("provider grant resource is incomplete".to_string());
+    if raw_sub.is_empty()
+        || raw_sub.trim() != raw_sub
+        || rest.trim_matches('/').is_empty()
+        || !raw_sub.eq_ignore_ascii_case(ctx.scheme)
+    {
+        return false;
     }
-    let scheme = raw_sub.to_ascii_lowercase();
-    if is_reserved_or_builtin_scheme(&scheme) || matches!(operation, "init" | "shutdown") {
-        return Err("provider scheme or operation is outside third-party grants".to_string());
+    let owned_other: Vec<CapsuleInterfaceDescriptor>;
+    let interfaces: &[CapsuleInterfaceDescriptor] = if record.target_capsule
+        == ctx.surface.provider_name
+        || ctx
+            .surface
+            .allowed_bundle_cids
+            .iter()
+            .any(|cid| cid == &record.target_capsule)
+    {
+        &ctx.surface.interfaces
+    } else if record.target_capsule == ctx.executable_actor {
+        &ctx.app_manifest.interfaces
+    } else {
+        let Some(other) = load_active_app_manifest(ctx.data_dir, &record.target_capsule) else {
+            return false;
+        };
+        owned_other = other.interfaces;
+        &owned_other
+    };
+    let Some(desc) = find_method_descriptor(interfaces, &record.interface, &record.method) else {
+        return false;
+    };
+    if desc.resource.as_deref().map(str::trim) != Some(record.resource.as_str())
+        || desc.operation.as_deref().map(str::trim) != Some(ctx.operation)
+    {
+        return false;
     }
-
-    let registry = input
-        .registry
-        .ok_or_else(|| format!("provider {scheme} is not running"))?;
-    let registration = registry
-        .registration_for_uri(resource)
-        .await
-        .ok_or_else(|| format!("provider {scheme} is not registered"))?;
-    if registration.route != scheme {
-        return Err("provider registration route mismatch".to_string());
+    if declared_provider_action(
+        &ctx.surface.authority,
+        &record.resource,
+        ctx.operation,
+        &desc.risk,
+    ) != Some(record.action.as_str())
+    {
+        return false;
     }
-
-    let target_provider =
-        (*input.target_role == CapsuleRole::Provider).then_some(input.target_capsule);
-    let surface = resolve_installed_provider_surface(
-        input.data_dir,
-        input.principal_id,
-        target_provider,
-        &scheme,
-    )?;
-    let action =
-        declared_provider_action(&surface.authority, resource, operation, &input.method.risk)
-            .ok_or_else(|| format!("operation {operation} is not declared on {resource}"))?;
-
-    let asks_bounds = app_asks_bounds(&app_manifest);
     if !crate::resource_bridge::manifest_allows_resource(
-        &asks_bounds,
-        resource,
-        action,
-        Some(input.principal_id),
-        Some(input.data_dir),
+        ctx.asks_bounds,
+        &record.resource,
+        &record.action,
+        Some(ctx.principal_id),
+        Some(ctx.data_dir),
     ) {
-        return Err("calling app manifest does not declare this ask".to_string());
+        return false;
     }
+    if record.approval == AffordanceApprovalMode::User && record.state_proof_binding_id().is_none()
+    {
+        return false;
+    }
+    validate_grant_approver(ctx.data_dir, record).is_ok()
+}
 
-    let owner = provider_claims::claim_owner(registry, &scheme)
-        .await
-        .ok_or_else(|| format!("scheme {scheme} has no live claim owner"))?;
-    if !surface.matches_claim_owner(&owner) {
-        return Err("live claim owner does not match the installed provider capsule".to_string());
-    }
-    let live_claim_owner = owner.canonical_key().map_err(|err| err.to_string())?;
+async fn authorize_dispatch(
+    data_dir: &Path,
+    registry: Option<&ProviderRegistry>,
+    principal_id: &str,
+    executable_actor: &str,
+    selector: ProviderInvokeSelector<'_>,
+) -> Result<AuthorizedProviderInvoke, ProviderGrantAuthError> {
+    let app_manifest = load_active_app_manifest(data_dir, executable_actor).ok_or_else(|| {
+        ProviderGrantAuthError::NotGranted("calling app capsule is not installed".to_string())
+    })?;
+    let (scheme, operation, target_provider, expected_method, missing_label) = match selector {
+        ProviderInvokeSelector::InterfaceMethod {
+            target_capsule,
+            target_role,
+            interface_id,
+            method,
+        } => {
+            let resource = method
+                .resource
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ProviderGrantAuthError::NotGranted(
+                        "method has no provider resource".to_string(),
+                    )
+                })?;
+            let operation = method
+                .operation
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ProviderGrantAuthError::NotGranted(
+                        "method has no provider operation".to_string(),
+                    )
+                })?;
+            if is_system_only_backend_resource(resource) || resource.contains('*') {
+                return Err(ProviderGrantAuthError::NotGranted(
+                    "resource is outside third-party provider grants".to_string(),
+                ));
+            }
+            let Some(("elastos", raw_sub, rest)) = parse_resource_scheme(resource) else {
+                return Err(ProviderGrantAuthError::NotGranted(
+                    "provider grant requires an elastos:// resource".to_string(),
+                ));
+            };
+            if raw_sub.is_empty() || raw_sub.trim() != raw_sub || rest.trim_matches('/').is_empty()
+            {
+                return Err(ProviderGrantAuthError::NotGranted(
+                    "provider grant resource is incomplete".to_string(),
+                ));
+            }
+            let scheme = raw_sub.to_ascii_lowercase();
+            if is_reserved_or_builtin_scheme(&scheme) || matches!(operation, "init" | "shutdown") {
+                return Err(ProviderGrantAuthError::NotGranted(
+                    "provider scheme or operation is outside third-party grants".to_string(),
+                ));
+            }
+            let target_provider = (*target_role == CapsuleRole::Provider).then_some(target_capsule);
+            (
+                scheme,
+                operation,
+                target_provider,
+                Some((target_capsule, interface_id, method.id.as_str(), resource)),
+                format!("{interface_id}.{}", method.id),
+            )
+        }
+        ProviderInvokeSelector::ProviderRoute {
+            scheme: raw_scheme,
+            operation,
+        } => {
+            let scheme = raw_scheme.to_ascii_lowercase();
+            if scheme.is_empty()
+                || scheme.trim() != scheme
+                || is_reserved_or_builtin_scheme(&scheme)
+                || matches!(operation, "" | "init" | "shutdown")
+            {
+                return Err(ProviderGrantAuthError::NotGranted(
+                    "provider scheme or operation is outside third-party grants".to_string(),
+                ));
+            }
+            (
+                scheme.clone(),
+                operation,
+                None,
+                None,
+                format!("{scheme}/{operation}"),
+            )
+        }
+    };
+
+    let surface =
+        resolve_installed_provider_surface(data_dir, principal_id, target_provider, &scheme)
+            .map_err(ProviderGrantAuthError::NotGranted)?;
 
     let now = crate::auth::now_ts();
-    let matched = with_store(input.data_dir, |store| {
-        let record = store
+    let candidates = with_store(data_dir, |store| {
+        let matched = store
             .records
             .iter()
-            .find(|record| {
-                record.principal_id == input.principal_id
-                    && record.executable_actor == input.executable_actor
-                    && record.target_capsule == input.target_capsule
+            .filter(|record| {
+                record.principal_id == principal_id
+                    && record.executable_actor == executable_actor
                     && record.provider_capsule == surface.provider_name
-                    && record.claim_owner == live_claim_owner
                     && record.provider_manifest_sha256 == surface.manifest_sha256
                     && record.scheme == scheme
-                    && record.interface == input.interface_id
-                    && record.method == input.method.id
-                    && record.resource == resource
                     && record.operation == operation
-                    && record.action == action
+                    && expected_method.is_none_or(|(tc, iface, mid, res)| {
+                        record.target_capsule == tc
+                            && record.interface == iface
+                            && record.method == mid
+                            && record.resource == res
+                    })
                     && matches!(
                         record.state,
                         ProviderGrantStatus::Granted { expires_at, .. } if expires_at > now
                     )
             })
-            .cloned();
-        Ok((record, false))
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok((matched, false))
     })
-    .map_err(|err| err.to_string())?
-    .ok_or_else(|| {
-        format!(
-            "no active provider grant covers {}.{} for {}",
-            input.interface_id, input.method.id, input.executable_actor
-        )
-    })?;
+    .map_err(|err| ProviderGrantAuthError::NotGranted(err.to_string()))?;
 
-    if matched.approval == AffordanceApprovalMode::User
-        && matched.state_proof_binding_id().is_none()
-    {
-        return Err("user-approved provider grant is missing passkey proof".to_string());
+    let asks_bounds = app_asks_bounds(&app_manifest);
+    let ceiling_ctx = StaticCeilingContext {
+        data_dir,
+        principal_id,
+        executable_actor,
+        app_manifest: &app_manifest,
+        asks_bounds: &asks_bounds,
+        surface: &surface,
+        scheme: &scheme,
+        operation,
+    };
+    let valid_records = candidates
+        .into_iter()
+        .filter(|record| record_matches_static_ceiling(&ceiling_ctx, record))
+        .collect::<Vec<_>>();
+    if valid_records.is_empty() {
+        return Err(ProviderGrantAuthError::NotGranted(format!(
+            "no active provider grant covers {missing_label} for {executable_actor}"
+        )));
     }
-    validate_grant_approver(input.data_dir, &matched).map_err(|err| err.to_string())?;
 
-    Ok(AuthorizedProviderInvoke {
-        scheme,
-        operation: operation.to_string(),
-        claim_owner: live_claim_owner,
-        requires_install_grant: matched.requires_install_grant || surface.requires_install_grant,
+    let Some(registry) = registry else {
+        return Err(ProviderGrantAuthError::ProviderNotRunning(format!(
+            "provider {scheme} is not running"
+        )));
+    };
+    if !registry.has_provider(&scheme).await {
+        return Err(ProviderGrantAuthError::ProviderNotRunning(format!(
+            "provider {scheme} is not running"
+        )));
+    }
+    let owner = provider_claims::claim_owner(registry, &scheme)
+        .await
+        .ok_or_else(|| {
+            ProviderGrantAuthError::NotGranted(format!("scheme {scheme} has no live claim owner"))
+        })?;
+    if !surface.matches_claim_owner(&owner) {
+        return Err(ProviderGrantAuthError::NotGranted(
+            "live claim owner does not match the installed provider capsule".to_string(),
+        ));
+    }
+    let live_claim_owner = owner
+        .canonical_key()
+        .map_err(|err| ProviderGrantAuthError::NotGranted(err.to_string()))?;
+
+    for record in valid_records {
+        if record.claim_owner != live_claim_owner {
+            continue;
+        }
+        let Some(registration) = registry.registration_for_uri(&record.resource).await else {
+            continue;
+        };
+        if registration.route == scheme {
+            return Ok(AuthorizedProviderInvoke {
+                scheme,
+                operation: operation.to_string(),
+                claim_owner: live_claim_owner,
+                requires_install_grant: record.requires_install_grant
+                    || surface.requires_install_grant,
+            });
+        }
+    }
+
+    Err(ProviderGrantAuthError::NotGranted(
+        "provider claim changed or is no longer active".to_string(),
+    ))
+}
+
+pub(crate) async fn authorize(
+    input: AuthorizeInvokeInput<'_>,
+) -> Result<AuthorizedProviderInvoke, String> {
+    authorize_dispatch(
+        input.data_dir,
+        input.registry,
+        input.principal_id,
+        input.executable_actor,
+        ProviderInvokeSelector::InterfaceMethod {
+            target_capsule: input.target_capsule,
+            target_role: input.target_role,
+            interface_id: input.interface_id,
+            method: input.method,
+        },
+    )
+    .await
+    .map_err(|err| match err {
+        ProviderGrantAuthError::NotGranted(message)
+        | ProviderGrantAuthError::ProviderNotRunning(message) => message,
     })
+}
+
+pub(crate) async fn authorize_provider_route(
+    data_dir: &Path,
+    registry: Option<&ProviderRegistry>,
+    principal_id: &str,
+    executable_actor: &str,
+    scheme: &str,
+    operation: &str,
+) -> Result<AuthorizedProviderInvoke, ProviderGrantAuthError> {
+    authorize_dispatch(
+        data_dir,
+        registry,
+        principal_id,
+        executable_actor,
+        ProviderInvokeSelector::ProviderRoute { scheme, operation },
+    )
+    .await
 }
 
 pub(crate) fn is_third_party_provider_candidate(
@@ -934,6 +1250,28 @@ pub(crate) fn pending_cards(
     })
 }
 
+pub(crate) fn active_cards(
+    data_dir: &Path,
+    principal_id: &str,
+) -> anyhow::Result<Vec<ProviderGrantRecord>> {
+    let now = crate::auth::now_ts();
+    with_store(data_dir, |store| {
+        let active = store
+            .records
+            .iter()
+            .filter(|record| {
+                record.principal_id == principal_id
+                    && matches!(
+                        record.state,
+                        ProviderGrantStatus::Granted { expires_at, .. } if expires_at > now
+                    )
+            })
+            .cloned()
+            .collect();
+        Ok((active, false))
+    })
+}
+
 pub(crate) fn step_up_request_value(record: &ProviderGrantRecord) -> serde_json::Value {
     serde_json::json!({
         "request_id": record.request_id,
@@ -944,6 +1282,7 @@ pub(crate) fn step_up_request_value(record: &ProviderGrantRecord) -> serde_json:
         "resource": record.resource,
         "operation": record.operation,
         "action": record.action,
+        "approval": record.approval,
     })
 }
 
@@ -1034,7 +1373,7 @@ pub(crate) fn revoke_grant(
             .records
             .iter()
             .position(|record| record.request_id == request_id)
-            .context("provider grant request is no longer pending")?;
+            .context("provider grant is no longer active")?;
         anyhow::ensure!(
             store.records[index].principal_id == principal_id,
             "{request_id} belongs to a different principal"
@@ -1044,7 +1383,7 @@ pub(crate) fn revoke_grant(
                 store.records[index].state,
                 ProviderGrantStatus::Granted { .. }
             ),
-            "provider grant request is no longer pending"
+            "provider grant is no longer active"
         );
         store.records[index].state = ProviderGrantStatus::Revoked {
             by_principal_id: principal_id.to_string(),

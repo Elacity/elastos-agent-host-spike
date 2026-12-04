@@ -474,6 +474,7 @@ pub(crate) fn scheme_conflict(store: &Store, request: &InstallRequest) -> Option
 pub(crate) struct SchemeGrant {
     pub request: InstallRequest,
     pub granted_by_principal_id: String,
+    pub allowed_bundle_cids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -493,10 +494,27 @@ pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<Sche
             return Ok((SchemeGrantLookup::Ambiguous, false));
         }
         verify_signed_grant(data, cid, grant).context("provider_install_approval_invalid")?;
+        let mut allowed_bundle_cids = vec![cid.to_string()];
+        let mut seen = std::collections::BTreeSet::from([cid]);
+        let mut current = store.replacements.get(cid).map(String::as_str);
+        while let Some(step) = current.filter(|step| seen.insert(*step)) {
+            let Some(step_grant) = store.grants.get(step).filter(|step_grant| {
+                step_grant.request.scheme.eq_ignore_ascii_case(scheme)
+                    && step_grant.granted_by_principal_id == grant.granted_by_principal_id
+            }) else {
+                break;
+            };
+            if verify_signed_grant(data, step, step_grant).is_err() {
+                break;
+            }
+            allowed_bundle_cids.push(step.to_string());
+            current = store.replacements.get(step).map(String::as_str);
+        }
         Ok((
             SchemeGrantLookup::Unique(SchemeGrant {
                 request: grant.request.clone(),
                 granted_by_principal_id: grant.granted_by_principal_id.clone(),
+                allowed_bundle_cids,
             }),
             false,
         ))
