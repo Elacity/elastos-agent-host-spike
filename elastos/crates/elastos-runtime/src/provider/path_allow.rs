@@ -331,6 +331,8 @@ pub(super) fn render_with_plan(
         // Keep system-socket denied as defence in depth for the Worker.
         // macOS 26 still permits socket creation; the native row proves
         // connect/bind/listen refusal through network* instead.
+        // kqueue + NOTE_EXIT needs no additional Seatbelt allow. In particular,
+        // NOTE_EXITSTATUS (signal checks) and process-info rights stay absent.
         seatbelt.push_str("(allow dynamic-code-generation)\n(deny system-socket)\n");
     }
     if storage && matches!(provider, RuntimeProviderId::Localhost) {

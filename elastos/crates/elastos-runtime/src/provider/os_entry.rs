@@ -642,6 +642,7 @@ fn macos_launch(
         unsafe { limit.assume_init() }.rlim_cur,
         macos_maxfilesperproc(),
     )?;
+    let home_pid = unsafe { libc::getpid() };
     // The child's stdio is already mapped when pre_exec runs. Mark every
     // other open descriptor close-on-exec before sandbox-exec starts.
     unsafe {
@@ -650,6 +651,9 @@ fn macos_launch(
                 rlim_cur: 0,
                 rlim_max: 0,
             };
+            if worker && libc::getppid() != home_pid {
+                return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+            }
             if worker && libc::setrlimit(libc::RLIMIT_CORE, &core) != 0 {
                 return Err(std::io::Error::last_os_error());
             }

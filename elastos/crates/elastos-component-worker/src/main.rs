@@ -5,6 +5,8 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn main() -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    elastos_component_worker::watch_home()?;
     use std::io::{Read, Write};
     let mut input = std::io::stdin().lock();
     let mut verified = [0; 25];

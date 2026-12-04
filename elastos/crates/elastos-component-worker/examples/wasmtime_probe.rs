@@ -12,6 +12,8 @@
     )
 ))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    elastos_component_worker::watch_home()?;
     use std::io::{Read, Write};
     use wasmtime::component::{Component, Linker};
     use wasmtime::{Engine, Store};

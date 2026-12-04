@@ -357,23 +357,29 @@ fn p213_macos_parent_loss_wedge() {
         home.wait().unwrap();
         home_reap.0 = 0;
         let deadline = killed + BOUND;
-        let absent = || {
-            let result = unsafe { libc::kill(pid, 0) };
-            result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        };
-        while !absent() && Instant::now() < deadline {
+        while !process_group_absent(pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let gone = absent();
+        let gone = process_group_absent(pid);
+        let members = living_members(pid).map(|found| found.len());
         println!(
             "N04 parent_loss phase={phase} bound_ms={} elapsed_ms={} absent={gone}",
             BOUND.as_millis(),
             killed.elapsed().as_millis()
         );
+        println!("N04 parent_loss phase={phase} members={members:?}");
         if gone {
             worker_reap.0 = 0;
         } else {
             failed.push(phase);
+            // The row is already failed. Signal the whole group so a child
+            // that outlived the leader does not remain after the test.
+            let group = unsafe { libc::getpgid(pid) };
+            let leads = group == pid;
+            let occupied = matches!(members, Some(count) if count > 0);
+            if pid > 1 && (leads || occupied) {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
         }
         // Cleanup runs only after recording failure. A killed leftover stays a
         // failed row; ESRCH requires even an orphan zombie to have been reaped.
@@ -382,6 +388,140 @@ fn p213_macos_parent_loss_wedge() {
     }
     assert!(
         failed.is_empty(),
-        "known macOS supervisor gap; CTO design decision required: {failed:?}"
+        "worker process group survived Home loss: {failed:?}"
+    );
+}
+
+// PROC_PGRP_ONLY from the macOS SDK's sys/proc_info.h. libc exports the call.
+#[cfg(target_os = "macos")]
+const PROC_PGRP_ONLY: u32 = 2;
+
+#[cfg(target_os = "macos")]
+fn pid_esrch(pid: i32) -> bool {
+    let result = unsafe { libc::kill(pid, 0) };
+    result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Every live member of `leader`'s process group, or None when the listing
+/// cannot prove the set. A reaped PID is not a member.
+#[cfg(target_os = "macos")]
+fn living_members(leader: i32) -> Option<Vec<i32>> {
+    if leader <= 1 {
+        return None;
+    }
+    let Ok(group) = u32::try_from(leader) else {
+        return None;
+    };
+    let mut pids = [0 as libc::pid_t; 128];
+    let buffer_size = std::mem::size_of_val(&pids) as libc::c_int;
+    unsafe { *libc::__error() = 0 };
+    let bytes = unsafe {
+        libc::proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), buffer_size)
+    };
+    if bytes < 0
+        || bytes >= buffer_size
+        || !(bytes as usize).is_multiple_of(std::mem::size_of::<libc::pid_t>())
+    {
+        return None;
+    }
+    let mut members = Vec::new();
+    let count = bytes as usize / std::mem::size_of::<libc::pid_t>();
+    for &pid in &pids[..count] {
+        if pid > 0 && still_in_group(pid, leader) {
+            members.push(pid);
+        }
+    }
+    Some(members)
+}
+
+#[cfg(target_os = "macos")]
+fn still_in_group(pid: libc::pid_t, leader: libc::pid_t) -> bool {
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of_val(&info) as libc::c_int;
+    unsafe { *libc::__error() = 0 };
+    let bytes = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdshortinfo).cast(),
+            expected,
+        )
+    };
+    if bytes != expected {
+        return std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+    }
+    let Ok(group) = u32::try_from(leader) else {
+        return false;
+    };
+    info.pbsi_pgid == group
+}
+
+/// The leader has been reaped and no process remains in its group.
+#[cfg(target_os = "macos")]
+fn process_group_absent(leader: i32) -> bool {
+    if leader <= 1 {
+        return false;
+    }
+    let Some(members) = living_members(leader) else {
+        return false;
+    };
+    let group_result = unsafe { libc::kill(-leader, 0) };
+    let group_gone =
+        group_result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    members.is_empty() && pid_esrch(leader) && group_gone
+}
+
+#[cfg(target_os = "macos")]
+struct GroupCleanup(i32);
+#[cfg(target_os = "macos")]
+impl Drop for GroupCleanup {
+    fn drop(&mut self) {
+        if self.0 > 1 {
+            unsafe { libc::kill(-self.0, libc::SIGKILL) };
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn p213_group_absence_sees_a_member_after_the_leader_exits() {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut leader = Command::new("/bin/sh")
+        .args(["-c", "sleep 30 & wait"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = i32::try_from(leader.id()).unwrap();
+    let _cleanup = GroupCleanup(pid);
+    let deadline = Instant::now() + BOUND;
+    let mut saw_member = false;
+    while Instant::now() < deadline {
+        let count = living_members(pid).map(|found| found.len()).unwrap_or(0);
+        if count >= 2 {
+            saw_member = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_member, "the fixture group did not grow past its leader");
+    leader.kill().unwrap();
+    leader.wait().unwrap();
+    assert!(
+        !process_group_absent(pid),
+        "a surviving group member must keep the worker present"
+    );
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+    let deadline = Instant::now() + BOUND;
+    while !process_group_absent(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        process_group_absent(pid),
+        "the process group must be gone after its members exit"
     );
 }

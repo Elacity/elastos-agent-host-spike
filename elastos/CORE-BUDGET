@@ -115,4 +115,9 @@
 # Merged with main 2 Dec 2026: split A (13514) + KT3 c2.3 (+36) = 13550, measured on the merged tree.
 # -13: merged main (2 Dec 23:40); measured after the merge.
 # Merged confined worker, approved bundle start, and provider-fence supervision; measured 14,197 code lines on 3 Dec 2026.
-14197
+# +4: N04b checks, before exec, that a macOS worker's parent is still the Home
+# process that spawned it. The worker learns that PID with getppid and the
+# environment stays empty, so no variable, argument, or file carries it. The
+# kqueue watchdog lives in elastos-component-worker, outside this core.
+# Measured 5 Dec 2026.
+14201

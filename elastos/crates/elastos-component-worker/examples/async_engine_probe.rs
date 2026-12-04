@@ -10,6 +10,8 @@
     )
 ))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    elastos_component_worker::watch_home()?;
     use std::io::{Read, Write};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -44,11 +46,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Match ComponentProvider::v2_config and v2_engine. No parallel compiler,
-    // cache, guest threads, GC or stack switching is linked into this fixture.
+    // cache, guest threads, GC or wasm stack switching is linked into this
+    // fixture. Async stackful is the one extra flag: Wasmtime 48 types a
+    // concurrent host function as an async import, and lifting the guest
+    // export that calls it requires the flag.
     let mut config = Config::new();
     config
         .wasm_component_model(true)
         .wasm_component_model_async(true)
+        .wasm_component_model_async_stackful(true)
         .concurrency_support(true)
         .consume_fuel(true)
         .epoch_interruption(true)
@@ -80,16 +86,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
     let bytes = wat::parse_str(
         r#"(component
-        (import "callback" (func $callback (result u32)))
+        (import "callback" (func $callback async (result u32)))
         (core func $callback (canon lower (func $callback)))
+        (core func $task-return (canon task.return (result u32)))
         (core module $m
             (import "host" "callback" (func $callback (result i32)))
-            (func (export "answer") (result i32) call $callback)
+            (import "host" "task-return" (func $task-return (param i32)))
+            (func (export "answer")
+                (call $task-return (call $callback)))
             (func (export "spin") (loop $spin br $spin))
             (func (export "trap") unreachable))
         (core instance $i (instantiate $m
-            (with "host" (instance (export "callback" (func $callback))))))
-        (func (export "answer") (result u32) (canon lift (core func $i "answer")))
+            (with "host" (instance
+                (export "callback" (func $callback))
+                (export "task-return" (func $task-return))))))
+        (func (export "answer") async (result u32)
+            (canon lift (core func $i "answer") async))
         (func (export "spin") (canon lift (core func $i "spin")))
         (func (export "trap") (canon lift (core func $i "trap"))))"#,
     )?;
