@@ -73,7 +73,8 @@ pub(super) async fn home_launch(
     let document = if target == "documents" {
         req.query
             .get("uri")
-            .filter(|uri| !uri.trim().is_empty())
+            // Published content stays on the web route; resident grants carry local documents.
+            .filter(|uri| !uri.trim().is_empty() && !uri.starts_with("elastos://"))
             .map(|uri| {
                 crate::documents::authorize_launch_uri(&state.data_dir, context.principal_id(), uri)
             })

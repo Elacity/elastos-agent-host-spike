@@ -16710,38 +16710,46 @@ async fn document_launch_home_projection_opens_downloads_note() {
     let app = gateway_router(state);
     let token = owner_cli_home_launch_grant(dir.path(), &owner);
     let opens = crate::auth::principal_root_object_opens(dir.path());
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/apps/home/launch")
-                .header("x-elastos-home-token", token)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({"target":"documents", "query":{"uri":uri}}).to_string(),
-                ))
+    for selected in [
+        uri.as_str(),
+        "",
+        " \t ",
+        "elastos://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/apps/home/launch")
+                    .header("x-elastos-home-token", &token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"target":"documents", "query":{"uri":selected}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
                 .unwrap(),
         )
-        .await
         .unwrap();
-    let status = response.status();
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let route = url::Url::parse("http://localhost")
-        .unwrap()
-        .join(body["route"].as_str().unwrap())
-        .unwrap();
-    assert!(
-        route
-            .query_pairs()
-            .any(|(key, value)| key == "uri" && value == uri),
-        "{body}"
-    );
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let route = url::Url::parse("http://localhost")
+            .unwrap()
+            .join(body["route"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            route
+                .query_pairs()
+                .any(|(key, value)| key == "uri" && value == selected),
+            "{body}"
+        );
+    }
     assert_eq!(crate::auth::principal_root_object_opens(dir.path()), opens);
     assert_eq!(std::fs::read(path).unwrap(), b"legacy Downloads note");
 }
@@ -16974,6 +16982,99 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
                 .unwrap_err();
         assert_eq!(error.to_string(), "document_launch_uri_unauthorized");
     }
+    // A valid signature carries the owner's selection; admission checks its current eligibility.
+    let private_uri = format!("{root}/.Trash/note.md");
+    let private_path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir.path(),
+        private_uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(private_path.parent().unwrap()).unwrap();
+    std::fs::write(private_path, b"trashed").unwrap();
+    for selected in [
+        &foreign_uri,
+        &private_uri,
+        "https://example.com/arbitrary.md",
+        "elastos://published",
+    ] {
+        let grant = issue_home_projection_launch_token_with_context(
+            dir.path(),
+            selected,
+            "documents",
+            &context,
+        )
+        .unwrap();
+        let response = server
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capsules")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path":folder,"launch_grant":grant}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("document_launch_uri_unauthorized"),
+            "{body:?}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+    // An owner-eligible URI still requires the receiving capsule's Bus v2 contract.
+    let mut legacy_manifest = manifest.clone();
+    legacy_manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V1_CONTRACT.into());
+    legacy_manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v1_wit_sha256());
+    sign_capsule(
+        &key,
+        &mut legacy_manifest,
+        &hash_content(&std::fs::read(folder.join(&manifest.entrypoint)).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    let grant =
+        issue_home_projection_launch_token_with_context(dir.path(), &uri, "documents", &context)
+            .unwrap();
+    let response = server
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capsules")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"path":folder,"launch_grant":grant}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body)
+            .contains("document launch requires the Documents Bus v2 capsule"),
+        "{body:?}"
+    );
+    assert!(runtime.list_capsules().await.is_empty());
+    std::fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
     let approved =
         crate::documents::authorize_launch_uri(dir.path(), &owner.principal_id, &uri).unwrap();
     let other_folder = dir.path().join("capsules/other-app");
@@ -17060,10 +17161,29 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     .unwrap();
     std::fs::create_dir_all(downloads_path.parent().unwrap()).unwrap();
     std::fs::write(&downloads_path, b"Library legacy note").unwrap();
+    let imports: Vec<_> = ["config.json", "notes.markdown"]
+        .into_iter()
+        .map(|name| {
+            crate::documents::documents_import_chat_attachment_local(
+                dir.path(),
+                &owner.principal_id,
+                crate::documents::DocumentsImportChatAttachmentRequest {
+                    attachment_id: name.into(),
+                    file_name: name.into(),
+                    mime: None,
+                    body: "from chat".into(),
+                },
+            )
+            .unwrap()
+        })
+        .collect();
     for selected in [
         Some(uri.as_str()),
         Some(downloads_uri.as_str()),
+        Some(imports[0].document_uri.as_str()),
+        Some(imports[1].document_uri.as_str()),
         Some(""),
+        Some(" \t "),
         None,
     ] {
         let id = if http {
@@ -17162,7 +17282,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         .unwrap();
         let report = ended.cause.unwrap();
         let expected = selected
-            .filter(|uri| !uri.is_empty())
+            .filter(|uri| !uri.trim().is_empty())
             .map_or_else(String::new, |uri| format!("M{uri}|"));
         assert!(
             report.ends_with(&format!("Denied({expected:?})")),
