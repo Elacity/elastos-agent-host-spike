@@ -281,16 +281,30 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    a worktree, takes Kubo from the Mac build, checks the public bootstrap against
    the independent delivery approval, copies the seed's
    current `publish-state.json` and runs `scripts/publish-release.sh
-   --prepare-only` in an isolated data directory. It then binds the Community
+   --prepare-only` in an isolated data directory. Before that, build the folder
+   identity helper from this clone:
+
+   ```sh
+   (cd elastos && cargo build --locked -p elastos-bundle-identity --bin bundle-cid)
+   ```
+
+   prepare passes `elastos/target/debug/bundle-cid` into the clean worktree as
+   `ELASTOS_BUNDLE_CID_BIN`. Set `ELASTOS_BUNDLE_CID_BIN` when that helper is
+   installed outside this clone. prepare refuses when the file is missing, so
+   the worktree's empty `target/` directory is not used as the helper.
+   `publish-release.sh` requires the same helper before it attaches CIDs. Prepare then binds the Community
    network: with `RELEASE_COMMUNITY_DIR`, the custodian's pin must equal the
    source pin and name the exact startup-file bytes, network ID and signer set
    the release carries, and the package's own `aarch64-darwin` Runtime must
    accept the file with `elastos collaboration-config verify`; the signer
    refuses a pin whose file, network ID or signer set differ.
-3. **Sign.** `scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL`
-   writes the exact signer policy (with the current `develop` head and the
-   independent approval file's path and SHA-256) and prints the `release-signer.py`
-   command. The installed signer verifies W/tree/ref and that W's
+3. **Sign.** `scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL BUNDLE_CID`
+   writes the exact signer policy (with the current `develop` head, the
+   independent approval file's path and SHA-256, and `bundle_cid` as
+   `{path, sha256}`) and prints the `release-signer.py` command. `BUNDLE_CID`
+   is the helper prepare printed, the same file it passed as
+   `ELASTOS_BUNDLE_CID_BIN`. The signer refuses a policy without that pin, and
+   it refuses to invent a folder CID when the helper file is missing. The installed signer verifies W/tree/ref and that W's
    `release-package.yml` equals `develop`'s, the GitHub-hosted certificate
    identity, event, run and exact proof attempt, then binds each receipt to its
    selected native artifact ID, digest and name suffix and the frozen

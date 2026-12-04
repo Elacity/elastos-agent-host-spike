@@ -1837,6 +1837,106 @@ prepare_release_signing_input "$6/native-inputs" "$7" "$8"
         self.assertFalse(list(self.root.glob(".signing-input-*")))
 
 
+
+    def test_publish_scripts_pin_the_bundle_cid_helper_and_refuse_a_missing_one(self):
+        repo = Path(__file__).resolve().parent.parent
+        output = self.root / "unsigned-out"
+        env = os.environ.copy()
+        env["ELASTOS_BUNDLE_CID_BIN"] = str(self.root / "missing-bundle-cid")
+        refused = subprocess.run(
+            ["bash", str(repo / "scripts/publish-release.sh"),
+             "--version", "1.2.3-alpha.1", "--channel", "canary",
+             "--prepare-only", str(output),
+             "--publisher-did", "did:key:fixture",
+             "--platform-input", f"aarch64-darwin={self.root}"],
+            cwd=repo, env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("bundle CID helper is missing", refused.stderr)
+        self.assertFalse(output.exists())
+        usage = subprocess.run(
+            ["bash", str(repo / "scripts/release-publish.sh"), "policy", "1.2.3-alpha.1"],
+            cwd=repo, capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(usage.returncode, 0)
+        self.assertIn("usage: policy VERSION SIGNER KEY OPENSSL BUNDLE_CID", usage.stderr)
+
+        planted = Path(tempfile.mkdtemp(prefix="release-publish-policy-", dir=repo))
+        self.addCleanup(shutil.rmtree, planted, True)
+        helper = self.helper.resolve()
+        self.assertTrue(helper.is_file() and not helper.is_symlink())
+        helper_sha = signer.sha256(helper.read_bytes())
+        did = signer.public_did(bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+        node = "4" * 64
+        ticket = base64.b32encode(signer.json_bytes({"endpoints": [{"id": node, "addrs": []}]})).decode().lower().rstrip("=")
+        stamps = {"MAINTAINER_DID": did, "SOURCE_CONNECT_TICKET": ticket,
+                  "PUBLISHER_NODE_ID": node, "PUBLISHER_GATEWAY": "https://staging.invalid", "IPNS_NAME": ""}
+        gh = planted / "gh"
+        gh.write_text("#!/bin/sh\nprintf '%s\\n' '" + "a" * 40 + "'\n")
+        gh.chmod(0o755)
+        gh = gh.resolve()
+        approval = {"schema": signer.APPROVAL_SCHEMA, "repository": signer.REPOSITORY,
+                    "source": {"commit": "b" * 40, "tree": "c" * 40},
+                    "workflow": {"commit": "d" * 40, "tree": "e" * 40, "ref": "refs/heads/develop"},
+                    "delivery": stamps,
+                    "gh": {"path": str(gh), "sha256": signer.sha256(gh.read_bytes())}}
+        approval_path = planted / "approval.json"
+        approval_path.write_bytes(signer.json_bytes(approval))
+        approval_path.chmod(0o600)
+        approval_path = approval_path.resolve()
+        approval_sha = signer.sha256(approval_path.read_bytes())
+        version = "1.2.3-alpha.1"
+        work = planted / "work" / version
+        unsigned = work / "unsigned"
+        unsigned.mkdir(parents=True)
+        archive = archive_bytes([
+            ("home/capsule.json", b'{"name":"home"}', None),
+            ("home/index.html", b"Home", None),
+        ])
+        manifest = {"source": {"commit": "b" * 40, "tree": "c" * 40},
+                    "version": version, "channel": "canary", "provenance": {},
+                    "files": {"home.tar.gz": {"size": len(archive)}},
+                    "installer": {"stamps": {"MAINTAINER_DID": did}}}
+        (unsigned / "signing-input.json").write_bytes(signer.json_bytes(manifest))
+        self.write_json(work / "run.json", {
+            "run": "123",
+            "approval": {"path": str(approval_path), "sha256": approval_sha},
+            "ci_run": {"id": 456, "url": "https://github.com/elastos/elastos-runtime/actions/runs/456"},
+            "channel": "canary", "tag": None,
+            "bundle_cid": {"path": str(helper), "sha256": helper_sha},
+        })
+        signer_path = (planted / "signer.py").resolve()
+        key_path = (planted / "key").resolve()
+        signer_path.write_text("# fixture signer\n")
+        key_path.write_bytes(b"fixture key")
+        openssl = subprocess.run(["bash", "-c", "realpath \"$(command -v openssl)\""],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        policy_env = os.environ.copy()
+        policy_env["PATH"] = str(planted) + os.pathsep + policy_env.get("PATH", "")
+        policy_env["RELEASE_WORK"] = str((planted / "work").resolve())
+        policy_env["RELEASE_APPROVAL"] = str(approval_path)
+        signed = subprocess.run(
+            ["bash", str(repo / "scripts/release-publish.sh"), "policy", version,
+             str(signer_path), str(key_path), openssl, str(helper)],
+            cwd=repo, env=policy_env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(signed.returncode, 0, signed.stderr)
+        policy = json.loads((work / "policy.json").read_text())
+        self.assertEqual(policy["bundle_cid"], {"path": str(helper), "sha256": helper_sha})
+        self.assertIn("--policy", signed.stdout)
+        row = {"release_path": "home.tar.gz", "extract_path": "home", "install_path": "capsules/home",
+               "cid": signer.raw_cid(archive), "checksum": "sha256:" + signer.sha256(archive), "size": len(archive)}
+        components = {"external": {"home": {"install_path": "capsules/home", "platforms": {"*": row}}}}
+        bound = signer.bind_bundle_cids(
+            components, lambda name: archive, helper_pin=policy["bundle_cid"], input_root=unsigned.resolve())
+        actual = bound["external"]["home"]["platforms"]["*"]["bundle_cid"]
+        self.assertNotEqual(actual, row["cid"])
+        magic = helper.read_bytes()[:4]
+        if magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\x7fELF"):
+            self.assertEqual(signer.cid_info(actual)[0], 0x70)
+            self.assertTrue(actual.startswith("bafybei"))
+        with self.assertRaisesRegex(ValueError, "bundle CID helper pin required"):
+            signer.bind_bundle_cids(components, lambda name: archive, input_root=unsigned.resolve())
 # Release-notes rules (#507). System shows every bullet of a release's Added,
 # Changed, Fixed, Removed and Security subsections, without its heading, to the
 # person deciding whether to update. Sections dated from NOTES_RULES_FROM on must

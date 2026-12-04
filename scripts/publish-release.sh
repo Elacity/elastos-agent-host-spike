@@ -9,7 +9,8 @@
 #       --publisher-did did:key:... --platform-input PLATFORM=DIR [...]
 #   ./scripts/publish-release.sh --help
 #
-# Prerequisites: jq, python3, sha256sum or shasum, ipfs-provider capsule binary.
+# Prerequisites: jq, python3, sha256sum or shasum, ipfs-provider capsule binary,
+# and the bundle-cid helper (ELASTOS_BUNDLE_CID_BIN, or elastos/target/debug/bundle-cid).
 # Preparation admits native inputs, imports their bytes and writes unsigned
 # signing input. The custodian owns signatures; Runtime owns publication.
 #
@@ -161,6 +162,18 @@ show_help() {
 # ── Helpers ───────────────────────────────────────────────────────────
 
 die()  { echo -e "${RED}Error:${NC} $*" >&2; exit 1; }
+
+# Folder CIDs are named by this helper before any archive is read for a walk.
+# release-publish.sh prepare passes the absolute path. A clean worktree has none.
+require_bundle_cid_helper() {
+    local helper="${ELASTOS_BUNDLE_CID_BIN:-elastos/target/debug/bundle-cid}" canonical
+    [[ -f "$helper" && ! -L "$helper" && -x "$helper" ]] \
+        || die "bundle CID helper is missing: build it with 'cargo build --locked -p elastos-bundle-identity --bin bundle-cid' from elastos/, or set ELASTOS_BUNDLE_CID_BIN"
+    canonical=$(realpath "$helper")
+    [[ -n "$canonical" && -f "$canonical" && ! -L "$canonical" && -x "$canonical" ]] \
+        || die "bundle CID helper is missing"
+    export ELASTOS_BUNDLE_CID_BIN="$canonical"
+}
 info() { echo -e "  ${GREEN}▶${NC} $*"; }
 warn() { echo -e "  ${YELLOW}!${NC} $*"; }
 
@@ -1624,6 +1637,7 @@ if [[ -n "$PREPARE_OUTPUT" ]]; then
     [[ ! -e "$PREPARE_OUTPUT" && ! -L "$PREPARE_OUTPUT" && -d "$(dirname "$PREPARE_OUTPUT")" ]] || die "unsigned output must be a new directory under an existing parent"
     PUBLISH_PUBLIC_URL=false
     PUBLIC_WITH_SUDO=false
+    require_bundle_cid_helper
 elif [[ -n "$PREPARE_PUBLISHER_DID" ]]; then
     die "--publisher-did requires --prepare-only"
 fi

@@ -942,6 +942,63 @@ fn recorded_folder_cid_matches(
     staged_folder_matches_record(pins, &store.join(install), row)
 }
 
+/// The CID a signed record is compared with.
+///
+/// [`NamedBundleCid::Folder`] is the walk of the installed tree.
+/// [`NamedBundleCid::Archive`] is the archive CID, used when that walk stops
+/// on total bytes and the row names a size and a checksum. Other walk errors
+/// stay errors. An empty archive CID is an error.
+pub(crate) enum NamedBundleCid {
+    Folder(String),
+    Archive(String),
+}
+
+impl NamedBundleCid {
+    pub(crate) fn cid(&self) -> &str {
+        match self {
+            Self::Folder(cid) | Self::Archive(cid) => cid,
+        }
+    }
+}
+
+/// One walk-or-archive rule for a staged folder, an installed folder, and launch.
+pub(crate) fn folder_or_archive_cid(
+    folder: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+) -> Result<NamedBundleCid, BundleRefusal> {
+    match crate::stage_cmd::bundle_cid(folder) {
+        Ok(actual) => Ok(NamedBundleCid::Folder(actual)),
+        Err(error) if row_past_walk_uses_archive(&error, row) => {
+            let archive = row
+                .info()
+                .cid
+                .clone()
+                .filter(|cid| !cid.is_empty())
+                .ok_or_else(|| {
+                    release_refusal(
+                        row.name(),
+                        &anyhow::anyhow!("signed capsule has no archive CID"),
+                    )
+                })?;
+            Ok(NamedBundleCid::Archive(archive))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn row_past_walk_uses_archive(
+    error: &BundleRefusal,
+    row: &crate::capsule_record::AdmittedRow,
+) -> bool {
+    matches!(error, BundleRefusal::WalkOverTotalBytes { .. })
+        && row.info().size.is_some()
+        && row
+            .info()
+            .checksum
+            .as_deref()
+            .is_some_and(|checksum| !checksum.is_empty())
+}
+
 /// `folder` is the staged tree, before it is swapped into the data directory
 /// and before its install CID is recorded. A folder past the walk's byte
 /// budget is named by the archive CID, the same rule launch uses.
@@ -958,29 +1015,7 @@ pub(crate) fn staged_folder_matches_record(
         .map_err(|error| release_refusal(row.name(), &error))?
         .bundle_cid
         .clone();
-    let computed = match crate::stage_cmd::bundle_cid(folder) {
-        Ok(actual) => actual,
-        Err(BundleRefusal::WalkOverTotalBytes { .. })
-            if row.info().size.is_some()
-                && row
-                    .info()
-                    .checksum
-                    .as_deref()
-                    .is_some_and(|checksum| !checksum.is_empty()) =>
-        {
-            row.info()
-                .cid
-                .clone()
-                .filter(|cid| !cid.is_empty())
-                .ok_or_else(|| {
-                    release_refusal(
-                        row.name(),
-                        &anyhow::anyhow!("signed capsule has no archive CID"),
-                    )
-                })?
-        }
-        Err(error) => return Err(error),
-    };
+    let computed = folder_or_archive_cid(folder, row)?.cid().to_string();
     if computed == expected {
         Ok(())
     } else {

@@ -200,8 +200,11 @@ inputs under the local heavy-build lease:
 ```
 
 The coordinator uses `ELASTOS_BUNDLE_CID_BIN` to select its reviewed helper
-when installed outside the source tree. The custodian policy pins its own helper
-as `bundle_cid: {path, sha256}`, outside candidate inputs. Each signed
+when installed outside the source tree. `scripts/release-publish.sh prepare`
+passes that helper into the clean source worktree. `scripts/release-publish.sh
+policy VERSION SIGNER KEY OPENSSL BUNDLE_CID` pins the same helper in
+`policy.json` as `bundle_cid: {path, sha256}`, outside candidate inputs. The
+signer refuses a policy without that pin. Each signed
 capsule record uses schema `elastos.capsule.record/v2` and binds both the archive
 CID and the installed folder CID. Folder naming includes the CID and SHA-256
 receipts that setup writes. The custodian derives these folder CIDs again from

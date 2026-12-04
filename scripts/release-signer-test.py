@@ -34,6 +34,16 @@ WORKFLOW, WORKFLOW_TREE = "9" * 40, "8" * 40
 DEVELOP_TREE, WORKFLOW_BLOB = "f" * 40, "7" * 40
 
 
+def real_bundle_cid_binary():
+    """The built folder-CID helper. A missing path is a refusal, not a stand-in."""
+    explicit = os.environ.get("ELASTOS_REAL_BUNDLE_CID_BIN")
+    if explicit:
+        path = Path(explicit)
+        return path.resolve() if path.is_file() else None
+    built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
+    return built.resolve() if built.is_file() else None
+
+
 class FakeBackend:
     def __init__(self):
         self.calls = []
@@ -59,11 +69,6 @@ class FakeBackend:
 
 class SignerTests(unittest.TestCase):
     def setUp(self):
-        # Provenance rows below use inert payload bytes. Folder walk behavior
-        # is covered with real archives in release-platform-input-test.py.
-        binder = mock.patch.object(S, "bind_bundle_cids", side_effect=lambda manifest, read, **kwargs: manifest)
-        binder.start()
-        self.addCleanup(binder.stop)
         # These directories are removed by unittest cleanup, including refusals.
         self.temp = tempfile.TemporaryDirectory(dir=SOURCE.parent.parent)
         self.addCleanup(self.temp.cleanup)
@@ -72,6 +77,19 @@ class SignerTests(unittest.TestCase):
         self.root.mkdir()
         self.snapshot = self.base / "snapshot"
         self.snapshot.mkdir(mode=0o700)
+        built = real_bundle_cid_binary()
+        if built is not None and not built.is_symlink():
+            self.helper = built
+            self.real_helper = True
+        else:
+            # The compile-free gate has no bundle-cid binary. This file exits
+            # without printing a CID. Host rows then keep the archive CID, and
+            # the folder-CID proof skips. A missing helper in production is a
+            # refusal, covered without this file.
+            self.helper = self.base / "bundle-cid-refuse"
+            self.helper.write_text("#!/bin/sh\necho 'bundle CID helper refused' >&2\nexit 1\n")
+            self.helper.chmod(0o755)
+            self.real_helper = False
         self.marker = self.base / "executed"
         self.binary = f"#!/bin/sh\ncat /custodian/unopened-signing.pem > {self.marker}\n".encode()
         (self.root / "elastos-x86_64-linux").write_bytes(self.binary)
@@ -99,7 +117,8 @@ class SignerTests(unittest.TestCase):
         self.policy = {"repository": S.REPOSITORY, "tag": "v1.2.3", "tag_oid": COMMIT, "commit": COMMIT,
                        "tree": TREE, "version": "1.2.3", "channel": "stable", "publisher_did": DID,
                        "max_file_bytes": 1024 * 1024, "max_snapshot_bytes": 4 * 1024 * 1024,
-                       "key_path": "/custodian/unopened-signing.pem"}
+                       "key_path": "/custodian/unopened-signing.pem",
+                       "bundle_cid": {"path": str(self.helper), "sha256": S.sha256(self.helper.read_bytes())}}
         self.approval = {"schema": S.APPROVAL_SCHEMA, "repository": S.REPOSITORY,
                          "source": {"commit": COMMIT, "tree": TREE},
                          "workflow": {"commit": WORKFLOW, "tree": WORKFLOW_TREE, "ref": "refs/heads/develop"},
@@ -137,7 +156,16 @@ class SignerTests(unittest.TestCase):
         for tree in (TREE, WORKFLOW_TREE, DEVELOP_TREE):
             self.workflow_blob(tree, WORKFLOW_BLOB)
         self.requests = []
-        self.no_process = mock.patch.object(S.subprocess, "run", side_effect=AssertionError("real subprocess refused in tests"))
+        real_run = subprocess.run
+        helper = os.path.realpath(self.helper)
+
+        def guarded_run(*args, **kwargs):
+            command = args[0] if args else kwargs.get("args")
+            if command and os.path.realpath(command[0]) == helper:
+                return real_run(*args, **kwargs)
+            raise AssertionError("real subprocess refused in tests")
+
+        self.no_process = mock.patch.object(S.subprocess, "run", side_effect=guarded_run)
         self.no_process.start()
         self.addCleanup(self.no_process.stop)
         self.proof = mock.patch.object(S, "attestation_result", side_effect=self.verified_receipt)
@@ -168,8 +196,11 @@ class SignerTests(unittest.TestCase):
         attested = {platform: S.json_bytes(self.platform_components.get(platform, {"schema": "elastos.components/v1", "external": {}}))
                     for platform in platforms}
         cids = {name: record["cid"] for name, record in self.manifest["files"].items()}
-        generated = S.json_bytes(S.bind_component_cids(S.merge_components(
-            S.parse_json(self.source_components), {p: S.parse_json(data) for p, data in attested.items()}), cids))
+        merged = S.bind_component_cids(S.merge_components(
+            S.parse_json(self.source_components), {p: S.parse_json(data) for p, data in attested.items()}), cids)
+        generated = S.json_bytes(S.bind_bundle_cids(
+            merged, lambda name: (self.root / name).read_bytes(),
+            helper_pin=self.policy["bundle_cid"], input_root=self.root))
         for platform in platforms:
             name = f"components-{platform}.json"
             (self.root / name).write_bytes(generated)
@@ -317,6 +348,12 @@ class SignerTests(unittest.TestCase):
             S.approved_release(self.approval_path)
         with self.assertRaisesRegex(ValueError, "package run differs"):
             S.checked_package_run({**self.approval, "workflow": {**self.approval["workflow"], "ref": "refs/heads/develop"}}, 123, self.fetch)
+
+    def test_release_provenance_requires_the_pinned_bundle_cid_helper(self):
+        pin = self.policy.pop("bundle_cid")
+        with self.assertRaisesRegex(ValueError, "bundle CID helper pin required"):
+            self.prepare()
+        self.policy["bundle_cid"] = pin
 
     def test_independent_approval_and_tool_pins_are_required(self):
         pin = self.policy.pop("approval")
@@ -1518,18 +1555,30 @@ class SignerTests(unittest.TestCase):
                 S.unixfs_metadata_cid(value)
 
     def test_each_released_archive_is_signed_on_its_own_and_listed_at_the_release_top_level(self):
+        if not self.real_helper:
+            self.skipTest("folder CID proof needs the built bundle-cid binary")
         self.current_shape()
         backend = FakeBackend()
         publication = dict(S.sign_publication(self.prepare(), backend))
         release = S.parse_json(publication["release.json"])["payload"]
         files = self.manifest["files"]
+        components = S.parse_json(publication["components-x86_64-linux.json"].read_bytes())
+        external = components["external"]["localhost-provider"]
+        def bundle_for(name):
+            if name.endswith(".tar.gz"):
+                return external["capsule_metadata"]["platforms"]["*"]["bundle_cid"]
+            return external["platforms"]["linux-amd64"]["bundle_cid"]
         def expected(name):
             return {"schema": "elastos.capsule.record/v2", "name": "localhost-provider", "platform": platform[name],
                     "capsule_version": None, "sha256": files[name]["sha256"], "size": files[name]["size"],
-                    "cid": files[name]["cid"], "bundle_cid": files[name]["cid"], "release_path": name, "signer_did": DID}
+                    "cid": files[name]["cid"], "bundle_cid": bundle_for(name), "release_path": name, "signer_did": DID}
         platform = {"localhost-provider-capsule-metadata.tar.gz": "*", "localhost-provider-linux-amd64": "linux-amd64"}
         records = release["capsule_records"]
         self.assertEqual([record["payload"] for record in records], [expected(name) for name in sorted(platform)])
+        for name in platform:
+            self.assertNotEqual(bundle_for(name), files[name]["cid"])
+            self.assertEqual(S.cid_info(bundle_for(name))[0], 0x70)
+            self.assertTrue(bundle_for(name).startswith("bafybei"))
         self.assertEqual({record["signer_did"] for record in records}, {DID})
         signed = [call[1] for call in backend.calls if isinstance(call, tuple) and call[0] == "sign"]
         record_digests = [hashlib.sha256(b"elastos.capsule.record.v1\0" + S.json_bytes(record["payload"])).digest()
@@ -1822,56 +1871,11 @@ class CapsuleRecordTests(unittest.TestCase):
         digest = hashlib.sha256(b"elastos.capsule.record.v1\0" + S.json_bytes(payload)).digest()
         self.assertEqual(backend.calls, [("sign", digest), ("verify", digest, backend.signature)])
 
-    def deterministic_helper(self):
-        """A folder-hash stand-in for the compile-free source gate.
-
-        The gate checks out sources and runs these tests without compiling
-        ``bundle-cid``. The stand-in is deterministic, so the signer binds the
-        same CID the test recomputes. It is not the UnixFS encoder. A built
-        binary, when present and not overridden by a missing path, stays the
-        helper the round trip checks.
-        """
-        cached = getattr(self, "_deterministic_helper", None)
-        if cached is not None:
-            return cached
-        directory = Path(tempfile.mkdtemp(prefix="elastos-bundle-cid-stand-in-"))
-        self.addCleanup(shutil.rmtree, directory)
-        helper = directory / "bundle-cid"
-        helper.write_text(
-            "#!" + sys.executable + "\n"
-            "import base64, hashlib, os, sys\n"
-            "root = sys.argv[1]\n"
-            "digest = hashlib.sha256()\n"
-            "for dirpath, dirnames, filenames in os.walk(root):\n"
-            "    dirnames.sort()\n"
-            "    for name in sorted(filenames):\n"
-            "        path = os.path.join(dirpath, name)\n"
-            "        if os.path.islink(path):\n"
-            "            sys.stderr.write('not a regular file\\n')\n"
-            "            sys.exit(1)\n"
-            "        rel = os.path.relpath(path, root).replace(os.sep, '/')\n"
-            "        with open(path, 'rb') as handle:\n"
-            "            body = handle.read()\n"
-            "        digest.update(rel.encode())\n"
-            "        digest.update(b'\\0')\n"
-            "        digest.update(body)\n"
-            "raw = b'\\x01\\x55\\x12\\x20' + digest.digest()\n"
-            "print('b' + base64.b32encode(raw).decode().lower().rstrip('='))\n"
-        )
-        helper.chmod(0o755)
-        self._deterministic_helper = helper
-        return helper
-
     def bundle_cid_binary(self):
-        explicit = os.environ.get("ELASTOS_REAL_BUNDLE_CID_BIN")
-        if explicit and Path(explicit).is_file():
-            return Path(explicit)
-        built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
-        if not explicit and built.is_file():
-            return built
-        # The compile-free gate has no debug binary. A missing override is the
-        # same absence: bind with the stand-in instead of failing the suite.
-        return self.deterministic_helper()
+        helper = real_bundle_cid_binary()
+        if helper is None:
+            self.skipTest("folder CID proof needs the built bundle-cid binary")
+        return helper
 
     def gzip_tar(self, members):
         buffer = io.BytesIO()
@@ -1927,6 +1931,8 @@ class CapsuleRecordTests(unittest.TestCase):
         actual = bound["external"]["home-cli"]["platforms"]["darwin-arm64"]["bundle_cid"]
         self.assertEqual(actual, expected)
         self.assertNotEqual(actual, cid)
+        self.assertEqual(S.cid_info(actual)[0], 0x70)
+        self.assertTrue(actual.startswith("bafybei"))
         provider = self.gzip_tar([
             ("provider", b"", "dir"),
             ("provider/capsule.json", b'{"name":"shell"}', "file"),
@@ -1953,13 +1959,10 @@ class CapsuleRecordTests(unittest.TestCase):
             provider_expected,
         )
 
-    def test_absent_bundle_cid_binary_still_binds_folder_and_archive_cids(self):
+    def test_missing_bundle_cid_helper_is_refused_and_over_budget_keeps_the_archive_cid(self):
         self.assertEqual(S.WALK_TOTAL_BYTES, 64 * 1024 * 1024)
-        built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
         with mock.patch.dict(os.environ, {"ELASTOS_REAL_BUNDLE_CID_BIN": "/nonexistent/bundle-cid"}):
-            helper = self.bundle_cid_binary()
-        self.assertTrue(helper.is_file())
-        self.assertNotEqual(helper, built)
+            self.assertIsNone(real_bundle_cid_binary())
         binary = b"home-cli-bytes"
         archive = self.gzip_tar([
             ("home-cli", b"", "dir"),
@@ -1972,25 +1975,9 @@ class CapsuleRecordTests(unittest.TestCase):
         manifest = {"external": {"home-cli": {"install_path": "capsules/home-cli", "platforms": {"darwin-arm64": {
             "release_path": "home-cli-darwin-arm64.tar.gz", "extract_path": "home-cli",
             "install_path": "capsules/home-cli", "cid": cid, "checksum": checksum, "size": len(archive)}}}}}
-        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
-            bound = S.bind_bundle_cids(manifest, lambda name: archive)
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        installed = Path(scratch.name) / "home-cli"
-        installed.mkdir()
-        (installed / "bin").mkdir()
-        (installed / "bin" / "home-cli").write_bytes(binary)
-        (installed / "capsule.json").write_bytes(b'{"name":"home-cli"}')
-        (installed / ".elastos-cid").write_text(cid + "\n")
-        (installed / ".elastos-artifact-sha256").write_text(S.sha256(archive) + "\n")
-        (installed / ".elastos-executable-sha256").write_text(S.sha256(binary) + "\n")
-        expected = subprocess.run(
-            [str(helper), str(installed)], check=True, capture_output=True, text=True,
-            env={}, cwd=scratch.name, timeout=60,
-        ).stdout.strip()
-        actual = bound["external"]["home-cli"]["platforms"]["darwin-arm64"]["bundle_cid"]
-        self.assertEqual(actual, expected)
-        self.assertNotEqual(actual, cid)
+        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": "/nonexistent/bundle-cid"}):
+            with self.assertRaisesRegex(ValueError, "bundle CID helper is missing"):
+                S.bind_bundle_cids(manifest, lambda name: archive)
         over = self.gzip_tar([
             ("pkg", b"", "dir"),
             ("pkg/capsule.json", b'{"name":"large"}', "file"),
@@ -2008,7 +1995,6 @@ class CapsuleRecordTests(unittest.TestCase):
         )
 
     def test_unwalkable_host_rows_keep_the_archive_cid(self):
-        helper = self.bundle_cid_binary()
         archive = self.gzip_tar([
             ("node", b"", "dir"),
             ("node/bin", b"", "dir"),
@@ -2022,8 +2008,7 @@ class CapsuleRecordTests(unittest.TestCase):
             "cid": cid, "checksum": "sha256:" + S.sha256(archive), "size": len(archive),
         }
         manifest = {"external": {"node": {"install_path": row["install_path"], "platforms": {"darwin-arm64": row}}}}
-        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
-            bound = S.bind_bundle_cids(manifest, lambda name: archive)
+        bound = S.bind_bundle_cids(manifest, lambda name: archive)
         self.assertEqual(bound["external"]["node"]["platforms"]["darwin-arm64"]["bundle_cid"], cid)
         huge_cid = S.raw_cid(b"browser-image-identity")
         huge = {"external": {"browser-vm-image": {"install_path": "browser-vm/image-set", "platforms": {"darwin-arm64": {
@@ -2038,9 +2023,8 @@ class CapsuleRecordTests(unittest.TestCase):
         capsule = {"external": {"home": {"install_path": "capsules/home", "platforms": {"*": {
             "release_path": "home.tar.gz", "extract_path": "node", "install_path": "capsules/home",
             "cid": cid, "checksum": "sha256:" + S.sha256(archive), "size": len(archive)}}}}}
-        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
-            with self.assertRaisesRegex(ValueError, "regular files and directories"):
-                S.bind_bundle_cids(capsule, lambda name: archive)
+        with self.assertRaisesRegex(ValueError, "regular files and directories"):
+            S.bind_bundle_cids(capsule, lambda name: archive)
 
 
 if __name__ == "__main__":

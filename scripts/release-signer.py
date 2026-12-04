@@ -668,6 +668,9 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
             (root / Path(install_path).name).write_bytes(archive)
         if capsule and folder_file_bytes(folder) > WALK_TOTAL_BYTES:
             return PAST_WALK_BUDGET
+        helper = Path(helper)
+        require(helper.is_file() and not helper.is_symlink() and os.access(helper, os.X_OK),
+                "bundle CID helper is missing")
         result = subprocess.run(
             [str(helper), str(folder)],
             check=False,

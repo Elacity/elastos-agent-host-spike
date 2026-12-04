@@ -6148,18 +6148,8 @@ fn folder_record_cid_differs(
     let Ok(record) = pins.record(row) else {
         return true;
     };
-    match crate::stage_cmd::bundle_cid(&folder) {
-        Ok(actual) => actual != record.bundle_cid,
-        Err(crate::bundle_admission::BundleRefusal::WalkOverTotalBytes { .. })
-            if row.info().size.is_some()
-                && row
-                    .info()
-                    .checksum
-                    .as_deref()
-                    .is_some_and(|checksum| !checksum.is_empty()) =>
-        {
-            row.info().cid.as_deref() != Some(record.bundle_cid.as_str())
-        }
+    match crate::bundle_admission::folder_or_archive_cid(&folder, row) {
+        Ok(named) => named.cid() != record.bundle_cid,
         Err(_) => true,
     }
 }
@@ -6206,25 +6196,6 @@ pub(crate) async fn verify_installed_launch_closure(
     judge_installed_closure(data_dir, name, &row, &pins, &trust).await
 }
 
-/// A size-and-checksum archive whose folder exceeds the bundle walk's byte
-/// budget is named by its archive CID. The walk's limit is not raised, and
-/// the record's bundle CID is still compared to that archive CID.
-#[cfg(unix)]
-fn archive_past_bundle_walk(
-    error: &crate::bundle_admission::BundleRefusal,
-    row: &crate::capsule_record::AdmittedRow,
-) -> bool {
-    matches!(
-        error,
-        crate::bundle_admission::BundleRefusal::WalkOverTotalBytes { .. }
-    ) && row.info().size.is_some()
-        && row
-            .info()
-            .checksum
-            .as_deref()
-            .is_some_and(|checksum| !checksum.is_empty())
-}
-
 /// Open one installed capsule and judge its closure. Fetch is absent, so this
 /// publishes nothing. `store` is the data directory whose `capsules/` tree and
 /// archive cache the check reads.
@@ -6242,26 +6213,19 @@ async fn judge_installed_closure(
             .as_deref()
             .context("signed capsule has no install path")?,
     );
-    match crate::stage_cmd::bundle_cid(&folder) {
-        Ok(actual) => {
+    // The folder walk and the over-budget archive CID are one rule, shared
+    // with staging. A placeholder archive CID does not pass.
+    match crate::bundle_admission::folder_or_archive_cid(&folder, row) {
+        Ok(crate::bundle_admission::NamedBundleCid::Folder(actual)) => {
             anyhow::ensure!(
                 actual == pins.record(row)?.bundle_cid,
                 "installed folder differs from the signed capsule record bundle CID for {name}"
             );
         }
-        // The folder is past the walk budget, so it has no folder CID. The
-        // signed archive CID is the record's bundle CID, checked here before
-        // the archive bytes are compared. A placeholder CID does not pass.
-        Err(error) if archive_past_bundle_walk(&error, row) => {
-            let archive_cid = row
-                .info()
-                .cid
-                .as_deref()
-                .filter(|cid| !cid.is_empty())
-                .context("signed capsule has no archive CID")?;
+        Ok(crate::bundle_admission::NamedBundleCid::Archive(archive_cid)) => {
             let signed = &pins.record(row)?.bundle_cid;
             anyhow::ensure!(
-                signed == archive_cid,
+                signed == &archive_cid,
                 "signed capsule record bundle CID for {name} differs from \
                  the signed archive CID: record {signed}, archive {archive_cid}"
             );
