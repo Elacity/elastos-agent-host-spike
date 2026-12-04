@@ -2362,6 +2362,19 @@ pub(crate) fn stored_agent(
     owner_id: &str,
     agent_id: &str,
 ) -> anyhow::Result<StoredAgent> {
+    let agent = stored_agent_for_document(data_dir, owner_id, agent_id)?;
+    if !agent.active {
+        return refused(NOT_ACTIVE);
+    }
+    Ok(agent)
+}
+
+/// Owner document access retains every launch gate except activation.
+pub(crate) fn stored_agent_for_document(
+    data_dir: &Path,
+    owner_id: &str,
+    agent_id: &str,
+) -> anyhow::Result<StoredAgent> {
     if !build_allows_for_home(data_dir) {
         return refused(FEATURE_OFF);
     }
@@ -2389,9 +2402,6 @@ pub(crate) fn stored_agent(
     }
     if agent.record.retired_at.is_some() {
         return refused(NO_SUCH_AGENT);
-    }
-    if !agent.active {
-        return refused(NOT_ACTIVE);
     }
     Ok(agent.clone())
 }
