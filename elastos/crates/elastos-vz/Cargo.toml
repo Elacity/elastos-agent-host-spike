@@ -6,6 +6,7 @@ license.workspace = true
 description = "ElastOS Apple Virtualization.framework Compute Provider for macOS microVM capsules"
 
 [dependencies]
+elastos-runtime = { path = "../elastos-runtime" }
 elastos-common = { path = "../elastos-common" }
 elastos-compute = { path = "../elastos-compute" }
 

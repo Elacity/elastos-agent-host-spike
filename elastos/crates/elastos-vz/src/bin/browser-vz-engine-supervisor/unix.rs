@@ -2100,6 +2100,17 @@ impl LaunchTurn {
                 .to_string()
                 .into());
         }
+        let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+            &browser_data_dir(), "turnserver", &program,
+        ).map_err(|err| format!("Browser TURN executable refused: {err}"))?;
+        Self::start_checked(paths, transport, checked)
+    }
+
+    fn start_checked(
+        paths: &LaunchPaths,
+        transport: &VzTransportLaunch,
+        checked: elastos_runtime::provider::CheckedExecutable,
+    ) -> Result<Self, LaunchTurnStartError> {
         let turn = transport
             .authority
             .get("turn")
@@ -2189,7 +2200,10 @@ impl LaunchTurn {
             .and_then(|_| file.sync_all())
             .map_err(|err| format!("Browser VZ TURN config write failed: {err}"))?;
         drop(file);
+        let prepared = checked.verify_at_spawn()?;
+        let program = prepared.exec_path().to_path_buf();
         let mut command = std::process::Command::new(&program);
+        prepared.bind_command(&mut command)?;
         command
             .arg("-c")
             .arg(&config_path)
@@ -3431,7 +3445,14 @@ fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
             source.display()
         )
     })?;
-    let rm = Command::new(&debugfs)
+    let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+        &browser_data_dir(), "debugfs", &debugfs,
+    ).map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
+    let prepared = checked.verify_at_spawn()?;
+    let debugfs_program = prepared.exec_path().to_path_buf();
+    let mut rm_command = Command::new(&debugfs_program);
+    prepared.bind_command(&mut rm_command)?;
+    let rm = rm_command
         .args([
             "-w",
             "-R",
@@ -3450,7 +3471,14 @@ fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&staging);
         return Err("debugfs rm guest Browser control service failed".to_string());
     }
-    let write = Command::new(&debugfs)
+    let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+        &browser_data_dir(), "debugfs", &debugfs,
+    ).map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
+    let prepared = checked.verify_at_spawn()?;
+    let debugfs_program = prepared.exec_path().to_path_buf();
+    let mut write_command = Command::new(&debugfs_program);
+    prepared.bind_command(&mut write_command)?;
+    let write = write_command
         .args([
             "-w",
             "-R",
@@ -3548,7 +3576,14 @@ fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<
         .as_os_str()
         .to_str()
         .ok_or_else(|| "per-launch Browser VM rootfs path is not UTF-8".to_string())?;
-    let rm = Command::new(&debugfs)
+    let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+        &browser_data_dir(), "debugfs", &debugfs,
+    ).map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
+    let prepared = checked.verify_at_spawn()?;
+    let debugfs_program = prepared.exec_path().to_path_buf();
+    let mut rm_command = Command::new(&debugfs_program);
+    prepared.bind_command(&mut rm_command)?;
+    let rm = rm_command
         .args(["-w", "-R", &format!("rm {guest_path}"), rootfs_text])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3559,7 +3594,14 @@ fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<
         let _ = fs::remove_file(&staging);
         return Err(format!("debugfs rm {guest_path} failed"));
     }
-    let write = Command::new(&debugfs)
+    let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+        &browser_data_dir(), "debugfs", &debugfs,
+    ).map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
+    let prepared = checked.verify_at_spawn()?;
+    let debugfs_program = prepared.exec_path().to_path_buf();
+    let mut write_command = Command::new(&debugfs_program);
+    prepared.bind_command(&mut write_command)?;
+    let write = write_command
         .args([
             "-w",
             "-R",
@@ -6948,7 +6990,10 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let transport = transport_fixture_on_port('c', listener.local_addr().unwrap().port());
         drop(listener);
-        let mut error = match LaunchTurn::start(&paths, &transport) {
+        let checked = elastos_runtime::provider::CheckedExecutable::pinned(
+            &program, &sha256_label(&fs::read(&program).unwrap()),
+        ).unwrap().with_home_data_dir(root.path()).require_private_copy();
+        let mut error = match LaunchTurn::start_checked(&paths, &transport, checked) {
             Ok(_) => panic!("failing TURN fixture unexpectedly started"),
             Err(error) => error,
         };

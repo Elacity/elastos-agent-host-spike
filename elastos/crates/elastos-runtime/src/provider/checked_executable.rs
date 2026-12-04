@@ -253,7 +253,28 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
 }
 
 impl PreparedExecutable {
-    pub(super) fn exec_path(&self) -> &Path {
+    /// Keep the verified file (and private copy) alive with the command through exec.
+    /// Call before adding other pre-exec actions. The command must use exec_path().
+    pub fn bind_command(self, command: &mut std::process::Command) -> Result<(), String> {
+        use std::os::unix::process::CommandExt as _;
+        if command.get_program() != self.exec_path().as_os_str() {
+            return Err("checked executable command path differs".into());
+        }
+        unsafe {
+            command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                if self.script && libc::fcntl(self.fd(), libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Capture the owner on every host, including macOS.
+                let _hold = &self;
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+
+    pub fn exec_path(&self) -> &Path {
         &self.exec_path
     }
 
@@ -375,7 +396,9 @@ impl CheckedExecutable {
         private_dir: Option<tempfile::TempDir>,
         liveness_lock: Option<std::fs::File>,
     ) -> Result<PreparedExecutable, String> {
-        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        // VM commands reserve 3..5 for disk leases. Keep the executable
+        // descriptor above that range when their pre_exec actions install it.
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
         if fd < 0 {
             return Err(format!(
                 "provider executable descriptor cannot be held: {}",

@@ -559,6 +559,12 @@ def check_upstream_archive(path, recipe, receipt, platform):
                       "content_digest": "sha256:" + closure.hexdigest()}
     if metadata["_elastos_object.json"] != expected_index or receipt.get("object_manifest") != expected_index:
         raise ValueError("upstream capsule object closure differs from its actual files")
+    if "binary_path" in recipe:
+        executable = recipe["extract_path"] + "/" + recipe["binary_path"]
+        short = executable[len(root) + 1:]
+        if (short not in records or not headers[short][1] & 0o111
+                or receipt.get("executable_checksum") != "sha256:" + records[short]["sha256"]):
+            raise ValueError("upstream executable pin differs from its packaged bytes")
     entrypoint = recipe["entrypoint"]
     if entrypoint not in headers:
         raise ValueError("upstream capsule entrypoint is missing")
@@ -610,7 +616,7 @@ def admit_upstream_inputs(root, platform, manifest, template):
             raise ValueError("upstream input recipe/source binding differs")
         component = manifest["external"][recipe["component"]]
         _, info = integrity.resolve_platform_info(component, setup)
-        fields = ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path")
+        fields = ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path", "executable_checksum")
         if info != {key: receipt[key] for key in fields if key in receipt}:
             raise ValueError("upstream dependency descriptor differs from its build receipt")
         for key in ("extract_path", "install_path", "binary_path"):

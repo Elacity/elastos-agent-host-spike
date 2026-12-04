@@ -1042,7 +1042,7 @@ fn rows() -> Vec<Row> {
             command.label,
             "host process",
             if command.os_path.is_empty() {
-                "checked digest owed by P2-8 slice 4"
+                "checksum"
             } else {
                 "fixed OS-tool: absolute path, no search"
             },
@@ -1055,7 +1055,7 @@ fn rows() -> Vec<Row> {
         "start",
         "vm.start",
         "VM host launch",
-        "checked digest owed by P2-8 slice 4",
+        "checksum",
         "P2-8",
         1,
     ));
@@ -1064,7 +1064,7 @@ fn rows() -> Vec<Row> {
         "start",
         "spawn()",
         "host process",
-        "checked digest owed by P2-8 slice 4",
+        "checksum",
         "P2-8",
         1,
     ));
@@ -1073,7 +1073,7 @@ fn rows() -> Vec<Row> {
         "spawn_gated",
         "spawn()",
         "host process",
-        "checked digest owed by P2-8 slice 4",
+        "none",
         "P2-8",
         1,
     ));
@@ -1082,7 +1082,7 @@ fn rows() -> Vec<Row> {
         "run",
         "start_provider.start",
         "VM host launch",
-        "checked digest owed by P2-8 slice 4",
+        "none",
         "P2-8",
         1,
     ));
@@ -1091,7 +1091,7 @@ fn rows() -> Vec<Row> {
         "start",
         "vm.start",
         "VM host launch",
-        "checked digest owed by P2-8 slice 4",
+        "none",
         "P2-8",
         1,
     ));

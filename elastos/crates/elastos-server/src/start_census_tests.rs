@@ -478,7 +478,7 @@ fn places() -> Vec<Place> {
             command.label.into(),
             1,
             if command.os_path.is_empty() {
-                "P2-8 slice 4: checked digest owed"
+                "publisher-signed release executable checksum at spawn"
             } else {
                 "fixed OS-tool: absolute path, no search"
             },
@@ -496,14 +496,14 @@ fn places() -> Vec<Place> {
         "start",
         "spawn()".into(),
         1,
-        "P2-8 slice 4: checked digest owed",
+        "publisher-signed release executable checksum at spawn",
     ));
     listed.push(place(
         "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
         "spawn_gated",
         "spawn()".into(),
         1,
-        "P2-8 slice 4: checked digest owed",
+        "checked helpers or fixed OS tools; fork serialization",
     ));
     listed.push(place(
         "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",

@@ -630,6 +630,11 @@ def package(recipe, cache, output):
     if "payload_members" in recipe:
         selected = {root + "/" + name for name in recipe["payload_members"]}
         members = {name: info for name, info in members.items() if name in selected}
+    executable = None
+    if "binary_path" in recipe:
+        executable = recipe["extract_path"] + "/" + recipe["binary_path"]
+        if executable not in members or not members[executable]["mode"] & 0o111:
+            raise ValueError("upstream executable path is missing or is not executable")
     validate_closure_paths(set(members) | {root + "/" + name for name in (*extra, "_elastos_object.json")})
     if kind != "raw":
         opener = tarfile.open(payload, "r:gz") if kind == "tar.gz" else zipfile.ZipFile(payload)
@@ -691,6 +696,12 @@ def package(recipe, cache, output):
         algorithm, expected = checksum_parts(payload_checksum)
         if digest(payload, algorithm) != expected:
             raise ValueError("upstream cache changed during packaging")
+        # Hash the exact member bytes written above, rather than the archive
+        # or a build receipt. Publication binds this pin through components.json.
+        executable_checksum = None
+        if executable is not None:
+            short = executable[len(root) + 1:]
+            executable_checksum = "sha256:" + next(record["sha256"] for record in records if record["path"] == short)
         os.link(temporary, destination)
         temporary.unlink()
     finally:
@@ -708,6 +719,7 @@ def package(recipe, cache, output):
                   "extract_path": root, "release_path": release_path}}
     if "binary_path" in recipe:
         result["binary_path"] = recipe["binary_path"]
+        result["executable_checksum"] = executable_checksum
     result["capsule_metadata"].update(checksum=result["checksum"], size=result["size"])
     return result
 

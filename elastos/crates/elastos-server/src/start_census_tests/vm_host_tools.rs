@@ -1,4 +1,4 @@
-//! Fixed host-tool paths and the executable digests still owed by P2-8 slice 4.
+//! Fixed OS-tool paths and signed executable checks at each VM helper launch.
 use super::{code_only, enclosing_fn, Site};
 
 pub(crate) struct HostCommand {
@@ -21,7 +21,7 @@ pub(crate) const COMMANDS: &[HostCommand] = &[
         file: "elastos-crosvm/src/vm.rs",
         function: "start",
         label: "host command #1",
-        expression: "Command::new(crosvm_bin)",
+        expression: "Command::new(executable_path)",
         os_path: "",
     },
     HostCommand {
@@ -43,7 +43,7 @@ pub(crate) const COMMANDS: &[HostCommand] = &[
         function: "setup_check",
         label: "host command #1",
         expression: "Command::new(python)",
-        os_path: "",
+        os_path: "/usr/bin/python3",
     },
     HostCommand {
         file: "elastos-vz/src/bin/browser-vz-engine-supervisor/linux.rs",
@@ -61,7 +61,7 @@ pub(crate) const COMMANDS: &[HostCommand] = &[
     },
     HostCommand {
         file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
-        function: "start",
+        function: "start_checked",
         label: "host command #1",
         expression: "Command::new(&program)",
         os_path: "",
@@ -84,28 +84,28 @@ pub(crate) const COMMANDS: &[HostCommand] = &[
         file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
         function: "overlay_guest_selkies_control_service",
         label: "host command #1",
-        expression: "Command::new(&debugfs)",
+        expression: "Command::new(&debugfs_program)",
         os_path: "",
     },
     HostCommand {
         file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
         function: "overlay_guest_selkies_control_service",
         label: "host command #2",
-        expression: "Command::new(&debugfs)",
+        expression: "Command::new(&debugfs_program)",
         os_path: "",
     },
     HostCommand {
         file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
         function: "overlay_guest_file",
         label: "host command #1",
-        expression: "Command::new(&debugfs)",
+        expression: "Command::new(&debugfs_program)",
         os_path: "",
     },
     HostCommand {
         file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
         function: "overlay_guest_file",
         label: "host command #2",
-        expression: "Command::new(&debugfs)",
+        expression: "Command::new(&debugfs_program)",
         os_path: "",
     },
     HostCommand {

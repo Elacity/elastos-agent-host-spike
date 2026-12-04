@@ -61,6 +61,14 @@ impl RunningVm {
             ));
         }
 
+        let data = std::env::var_os("ELASTOS_BROWSER_VM_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::config::default_data_dir);
+        let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+            &data, "crosvm", crosvm_bin,
+        )
+        .map_err(|err| ElastosError::Compute(format!("crosvm executable refused: {err}")))?;
+
         // Guest networking is explicit compatibility mode only.
         // Ordinary app capsules use the serial Carrier bridge and no guest NIC.
 
@@ -117,7 +125,12 @@ impl RunningVm {
         );
 
         // Spawn: crosvm run --socket <path> [vm args...]
-        let mut command = Command::new(crosvm_bin);
+        let prepared = checked.verify_at_spawn().map_err(ElastosError::Compute)?;
+        let executable_path = prepared.exec_path().to_path_buf();
+        let mut command = Command::new(executable_path);
+        prepared
+            .bind_command(command.as_std_mut())
+            .map_err(ElastosError::Compute)?;
         command
             .arg("run")
             .arg("--socket")
@@ -185,16 +198,24 @@ impl RunningVm {
     /// Stop the VM gracefully (via `crosvm stop` or SIGTERM)
     pub async fn stop(&mut self) -> Result<()> {
         // Try `crosvm stop` via control socket first
-        let crosvm = self
-            .crosvm_bin
-            .as_deref()
-            .unwrap_or_else(|| std::path::Path::new("crosvm"));
         if self.socket_path.exists() {
-            let output = tokio::process::Command::new(crosvm)
-                .arg("stop")
-                .arg(&self.socket_path)
-                .output()
-                .await;
+            let crosvm = self.crosvm_bin.as_deref().ok_or_else(|| {
+                ElastosError::Compute("crosvm stop has no admitted executable path".into())
+            })?;
+            let data = std::env::var_os("ELASTOS_BROWSER_VM_DATA_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(crate::config::default_data_dir);
+            let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+                &data, "crosvm", crosvm,
+            )
+            .map_err(|err| ElastosError::Compute(format!("crosvm executable refused: {err}")))?;
+            let prepared = checked.verify_at_spawn().map_err(ElastosError::Compute)?;
+            let crosvm = prepared.exec_path().to_path_buf();
+            let mut command = tokio::process::Command::new(crosvm);
+            prepared
+                .bind_command(command.as_std_mut())
+                .map_err(ElastosError::Compute)?;
+            let output = command.arg("stop").arg(&self.socket_path).output().await;
 
             match output {
                 Ok(o) if o.status.success() => {

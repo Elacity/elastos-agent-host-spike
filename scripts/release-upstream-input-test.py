@@ -165,9 +165,19 @@ class UpstreamTest(unittest.TestCase):
         recipe = self.recipe(self.tar([('fixture/binary', 'file'), ('fixture/lib/runtime.so', 'file')]))
         recipe["format"], recipe["extract_path"], recipe["binary_path"] = "tar.gz", "fixture", "binary"
         result = self.package(recipe)
+        self.assertEqual(result["executable_checksum"], "sha256:" + hashlib.sha256(b"payload").hexdigest())
         with tarfile.open(self.output / result["release_path"]) as archive:
             self.assertEqual(archive.extractfile("fixture/lib/runtime.so").read(), b"payload")
             self.assertEqual(archive.getmember("fixture/binary").mode, 0o755)
+
+    def test_executable_pin_requires_the_declared_packaged_executable(self):
+        for path, mode in (("missing", 0o755), ("binary", 0o644)):
+            with self.subTest(path=path, mode=mode):
+                recipe = self.recipe(self.tar([("fixture/binary", "file", b"payload", mode)]))
+                recipe.update(format="tar.gz", extract_path="fixture", binary_path=path)
+                with self.assertRaisesRegex(ValueError, "executable path"):
+                    self.package(recipe)
+                self.assertFalse(list(self.output.iterdir()))
 
     def test_versioned_library_alias_chains_become_indexed_regular_files(self):
         elf = b"\x7fELF inert shared-library fixture"

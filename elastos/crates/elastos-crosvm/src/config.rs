@@ -80,7 +80,10 @@ impl Default for CrosvmConfig {
     }
 }
 
-fn default_data_dir() -> PathBuf {
+pub(crate) fn default_data_dir() -> PathBuf {
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(data).join("elastos");
+    }
     // Prefer $HOME, fall back to passwd entry (survives setcap/AT_SECURE)
     let home = std::env::var_os("HOME").map(PathBuf::from).or_else(|| {
         let uid = unsafe { libc::getuid() };

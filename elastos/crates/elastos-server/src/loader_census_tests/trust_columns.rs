@@ -1153,12 +1153,20 @@ fn columns() -> Vec<TrustColumn> {
             file: command.file,
             function: command.function,
             call: command.label,
-            class: if fixed { "os-tool" } else { "other" },
-            trust_root: if fixed { "fixed-os-tool" } else { "none" },
+            class: if fixed {
+                "os-tool"
+            } else {
+                "release-component"
+            },
+            trust_root: if fixed {
+                "fixed-os-tool"
+            } else {
+                "publisher-did-signature"
+            },
             verified_when: if fixed {
                 "fixed-absolute-path"
             } else {
-                "never"
+                "at-every-start"
             },
             evidence: format!(
                 "{}; {}; {}",
@@ -1167,7 +1175,7 @@ fn columns() -> Vec<TrustColumn> {
                 if fixed {
                     "fixed OS-tool: absolute path, no search"
                 } else {
-                    "checked digest owed by P2-8 slice 4"
+                    "signed release executable_checksum; verify_at_spawn; bound command"
                 }
             ),
             os_path: command.os_path,
@@ -1178,19 +1186,21 @@ fn columns() -> Vec<TrustColumn> {
         function: "start",
         call: "vm.start",
         class: "n/a",
-        trust_root: "none",
-        verified_when: "never",
-        evidence: ".start(; checked digest owed by P2-8 slice 4".into(),
+        trust_root: "publisher-did-signature",
+        verified_when: "at-every-start",
+        evidence: ".start(; signed release executable_checksum; verify_at_spawn; bound command"
+            .into(),
         os_path: "",
     });
     listed.push(TrustColumn {
         file: "elastos-crosvm/src/vm.rs",
         function: "start",
         call: "spawn()",
-        class: "other",
-        trust_root: "none",
-        verified_when: "never",
-        evidence: ".spawn(); checked digest owed by P2-8 slice 4".into(),
+        class: "release-component",
+        trust_root: "publisher-did-signature",
+        verified_when: "at-every-start",
+        evidence: ".spawn(); signed release executable_checksum; verify_at_spawn; bound command"
+            .into(),
         os_path: "",
     });
     listed.push(TrustColumn {
@@ -1198,9 +1208,9 @@ fn columns() -> Vec<TrustColumn> {
         function: "spawn_gated",
         call: "spawn()",
         class: "other",
-        trust_root: "none",
-        verified_when: "never",
-        evidence: ".spawn(); checked digest owed by P2-8 slice 4".into(),
+        trust_root: "per-command-release-or-fixed-os-tool",
+        verified_when: "before-command-spawn",
+        evidence: ".spawn(); checked helper commands and fixed OS tools share the fork gate".into(),
         os_path: "",
     });
     listed.push(TrustColumn {
@@ -1208,9 +1218,10 @@ fn columns() -> Vec<TrustColumn> {
         function: "run",
         call: "start_provider.start",
         class: "n/a",
-        trust_root: "none",
-        verified_when: "never",
-        evidence: ".start(; checked digest owed by P2-8 slice 4".into(),
+        trust_root: "platform-vm-entry",
+        verified_when: "platform-vm-entry",
+        evidence: ".start(; Linux crosvm checked at command construction; macOS enters Virtualization.framework"
+            .into(),
         os_path: "",
     });
     listed.push(TrustColumn {
@@ -1218,9 +1229,10 @@ fn columns() -> Vec<TrustColumn> {
         function: "start",
         call: "vm.start",
         class: "n/a",
-        trust_root: "none",
-        verified_when: "never",
-        evidence: ".start(; checked digest owed by P2-8 slice 4".into(),
+        trust_root: "platform-vm-entry",
+        verified_when: "platform-vm-entry",
+        evidence: ".start(; Linux crosvm checked at command construction; macOS enters Virtualization.framework"
+            .into(),
         os_path: "",
     });
     listed
@@ -1870,6 +1882,9 @@ fn trust_column_counts_and_chokepoint_queue() {
                 && matches!(column.trust_root, "none" | "components-json-in-data-dir")
         })
         .count();
+    // Slice 4: nine helper constructors plus crosvm spawn and its caller
+    // name signed executable pins; setup Python joins fixed OS tools.
+    // The shared fork gate and two platform VM entries keep distinct roots.
     // Counts are the columns() list on this merged tree.
     // The fence rows stay: spawn_allow_listed_provider and restart_once are
     // class n/a, trust root release-signature, verified at-every-start, and
@@ -1891,28 +1906,28 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Archive extraction now uses the Rust tar reader; its host-process row is gone.
     // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
     assert_eq!(columns.len(), 127);
-    assert_eq!(roots.get("fixed-os-tool"), Some(&6));
-    assert_eq!(times.get("fixed-absolute-path"), Some(&6));
+    assert_eq!(roots.get("fixed-os-tool"), Some(&7));
+    assert_eq!(times.get("fixed-absolute-path"), Some(&7));
     assert_eq!(classes.get("n/a"), Some(&60));
-    assert_eq!(classes.get("os-tool"), Some(&8));
-    assert_eq!(classes.get("other"), Some(&49));
+    assert_eq!(classes.get("os-tool"), Some(&9));
+    assert_eq!(classes.get("other"), Some(&38));
     assert_eq!(classes.get("own-binary"), Some(&5));
-    assert_eq!(classes.get("release-component"), Some(&5));
+    assert_eq!(classes.get("release-component"), Some(&15));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
     assert_eq!(roots.get("content-cid"), Some(&3));
-    assert_eq!(roots.get("publisher-did-signature"), Some(&2));
+    assert_eq!(roots.get("publisher-did-signature"), Some(&13));
     assert_eq!(
         roots.get("publisher-did-signature+home-device-approval"),
         Some(&1)
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&63));
+        assert_eq!(roots.get("none"), Some(&48));
         assert_eq!(roots.get("release-signature"), Some(&32));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&68));
+        assert_eq!(roots.get("none"), Some(&53));
         assert_eq!(roots.get("release-signature"), Some(&27));
     }
     assert_eq!(
@@ -1921,17 +1936,17 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&42));
+    assert_eq!(times.get("at-every-start"), Some(&53));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&37));
+        assert_eq!(times.get("at-every-start"), Some(&48));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&63));
-    assert_eq!(to_gate, 43);
+    assert_eq!(times.get("never"), Some(&48));
+    assert_eq!(to_gate, 31);
 }
 
 #[test]
@@ -2123,7 +2138,7 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
 }
 
 #[test]
-fn vm_host_digest_debt_stays_with_slice_four() {
+fn vm_host_helpers_name_signed_digest_or_fixed_os_tool() {
     let columns = columns();
     for command in source::vm_host_tools::COMMANDS {
         let column = columns
@@ -2136,11 +2151,13 @@ fn vm_host_digest_debt_stays_with_slice_four() {
         if command.os_path.is_empty() {
             assert_eq!(
                 (column.class, column.trust_root, column.verified_when),
-                ("other", "none", "never")
+                (
+                    "release-component",
+                    "publisher-did-signature",
+                    "at-every-start"
+                )
             );
-            assert!(column
-                .evidence
-                .contains("checked digest owed by P2-8 slice 4"));
+            assert!(column.evidence.contains("verify_at_spawn"));
         } else {
             assert_eq!(
                 (column.class, column.trust_root, column.verified_when),

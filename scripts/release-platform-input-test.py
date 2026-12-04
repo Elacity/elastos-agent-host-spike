@@ -2052,7 +2052,7 @@ class UpstreamCapsuleAdmissionTest(unittest.TestCase):
         self.root = self.root.resolve()
         self.bundles = {name: path.resolve() for name, path in self.bundles.items()}
 
-    def upstream_fixture(self, payload=None, model=False):
+    def upstream_fixture(self, payload=None, model=False, executable=False):
         root = self.bundles["aarch64-darwin"]
         script = Path(__file__).with_name("release-upstream-input.py")
         spec = importlib.util.spec_from_file_location("upstream_admission_fixture", script)
@@ -2082,6 +2082,8 @@ class UpstreamCapsuleAdmissionTest(unittest.TestCase):
                 "provenance": {"base_repository": "example/base", "base_revision": "1" * 40,
                     "base_license": {"spdx_id": "Apache-2.0", "path": "LICENSE"},
                     "quantized_repository": "example/quantized", "quantized_revision": "2" * 40, "path": "PROVENANCE.md"}}
+        if executable:
+            recipe.update(extract_path="kubo", binary_path="ipfs")
         name = recipe["component"]
         inventory = {"schema": "elastos.release-upstream-recipes/v1", "recipes": [recipe]}
         self.write_json(source / "scripts/release-upstream-recipes.json", inventory)
@@ -2102,7 +2104,7 @@ class UpstreamCapsuleAdmissionTest(unittest.TestCase):
         self.write_json(source / "components.json", template)
         manifest = json.loads((root / "components.json").read_bytes())
         manifest["external"][name] = {"platforms": {"darwin-arm64": {key: receipt[key] for key in
-            ("release_path", "checksum", "size", "extract_path", "install_path")}}, "capsule_metadata": {
+            ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path", "executable_checksum") if key in receipt}}, "capsule_metadata": {
             "role": "content", "type": "data", "install_path": "capsules/" + name, "platforms": {"darwin-arm64": receipt["capsule_metadata"]}}}
         self.write_json(root / "components.json", manifest)
         self.refresh(root)
@@ -2113,6 +2115,19 @@ class UpstreamCapsuleAdmissionTest(unittest.TestCase):
         self.assertEqual(inputs.verify(root)["platform"], "aarch64-darwin")
         manifest = json.loads((root / "components.json").read_bytes())
         self.assertEqual(inputs.integrity.audit_provider_capsule_metadata(manifest, ["darwin-arm64"], selected_components={"kubo"}, source_root=self.root / "source"), [])
+
+    def test_upstream_executable_pin_matches_packaged_bytes(self):
+        root, recipe, receipt = self.upstream_fixture(executable=True)
+        path = root / "artifacts" / receipt["release_path"]
+        correct = "sha256:" + hashlib.sha256(binary("aarch64-darwin")).hexdigest()
+        self.assertEqual(receipt["executable_checksum"], correct)
+        inputs.check_upstream_archive(path, recipe, receipt, "aarch64-darwin")
+        self.assertEqual(inputs.verify(root)["platform"], "aarch64-darwin")
+        for pin in (None, "sha256:" + "0" * 64):
+            with self.subTest(pin=pin):
+                receipt["executable_checksum"] = pin
+                with self.assertRaisesRegex(ValueError, "executable pin"):
+                    inputs.check_upstream_archive(path, recipe, receipt, "aarch64-darwin")
 
     def test_passive_model_content_keeps_contract_without_provider_icons(self):
         root, _, _ = self.upstream_fixture(model=True)

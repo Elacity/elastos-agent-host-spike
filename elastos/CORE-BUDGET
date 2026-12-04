@@ -108,4 +108,7 @@
 # +25: copy recovery keeps its liveness lock until content removal succeeds,
 # and explicitly unlocks a recovery descriptor before the next retry.
 # Measured 3 Dec 2026.
-13797
+# +174: P2-8 slice 4: crosvm, debugfs and the TURN binary start as checked executables
+# against digests pinned in the publisher-signed release (checked_executable.rs and
+# the crosvm launch path). Measured 4 Dec 2026.
+13971

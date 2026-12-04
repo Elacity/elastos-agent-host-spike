@@ -90,3 +90,6 @@ pub use registry::{
 // Re-export for use by external provider implementations
 #[allow(unused_imports)]
 pub use registry::{ResourceEntry, ResourceRequest};
+
+#[cfg(unix)]
+pub mod host_executable;
