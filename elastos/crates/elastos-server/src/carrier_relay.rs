@@ -520,7 +520,10 @@ pub(super) async fn configured_server(
     let key = config.get("carrier_relay_tls_key");
     let tls = match (cert, key) {
         (Some(cert), Some(key)) => {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            // The relay terminates TLS with the process aws-lc-rs provider
+            // (X25519MLKEM768 first unless ELASTOS_TLS_PQ=off), like every
+            // other ElastOS server TLS config.
+            let provider = crate::tls_provider::process_provider();
             use rustls::pki_types::pem::PemObject as _;
             let certificate = CertificateDer::pem_file_iter(
                 cert.as_str()

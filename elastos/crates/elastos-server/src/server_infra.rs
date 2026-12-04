@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 #[cfg(all(unix, test))]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::process::Command;
 use std::process::{Child, Stdio};
 use std::sync::Arc;
@@ -1600,7 +1600,12 @@ async fn setup_server_infrastructure_impl(
         audit_log.clone(),
     ));
 
-    let tls_config = match elastos_tls::load_or_create_tls_config(&data_dir).await {
+    let tls_config = match elastos_tls::load_or_create_tls_config(
+        &data_dir,
+        elastos_server::tls_provider::process_provider(),
+    )
+    .await
+    {
         Ok(config) => {
             tracing::info!("TLS enabled (self-signed CA)");
             Some(config)
@@ -2674,8 +2679,8 @@ fn spawn_browser_local_exit(
     // covers graceful shutdown — SIGKILL, an abort on panic, and the installed
     // binary supersession watch's `process::exit` all skip it, and each of those
     // used to strand a helper holding the relay socket.
-    let mut child = prepared
-        .std_command()
+    let mut command = tokio::process::Command::new(prepared.exec_path());
+    command
         .env(
             "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG",
             serde_json::to_string(config)?,
@@ -2683,8 +2688,10 @@ fn spawn_browser_local_exit(
         .env("ELASTOS_BROWSER_LOCAL_EXIT_PARENT_EOF", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    prepared.configure_command(&mut command);
+    let mut child = command.as_std_mut().spawn()?;
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
@@ -3551,9 +3558,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "child half of a_fresh_home_starts_the_object_helper_and_roots_answer; the parent runs it"]
     async fn fresh_home_object_roots_probe() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap();
+        elastos_server::tls_provider::install_process_provider().unwrap();
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_max_level(tracing::Level::INFO)
@@ -3840,9 +3845,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "child half of a_pending_update_with_absent_roots_starts_the_library_and_holds_no_device_key; the parent runs it"]
     async fn pending_update_library_probe() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap();
+        elastos_server::tls_provider::install_process_provider().unwrap();
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_max_level(tracing::Level::INFO)
@@ -4052,9 +4055,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "child half of a_mismatched_marker_with_absent_roots_stays_unmade_until_the_update_finishes; the parent runs it"]
     async fn mismatched_marker_pending_update_probe() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap();
+        elastos_server::tls_provider::install_process_provider().unwrap();
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_max_level(tracing::Level::INFO)
@@ -4207,9 +4208,7 @@ fn main() {
     #[tokio::test]
     #[ignore = "child half of a_missing_object_or_chain_helper_leaves_home_healthy; the parent runs it"]
     async fn missing_object_and_chain_helpers_leave_home_up_probe() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap();
+        elastos_server::tls_provider::install_process_provider().unwrap();
         // Every warn, on every thread. A target filter hides this binary's
         // module and the parent then sees an empty log.
         tracing_subscriber::fmt()
@@ -15282,10 +15281,8 @@ fn main() {
     #[tokio::test]
     #[ignore = "child half of linux_model_startup_starts_provider_through_the_egress_filtered_spawn; run by the parent"]
     async fn linux_model_startup_probe() {
-        // `main` installs these before startup; the test process starts there.
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap();
+        // `main` installs the crypto provider before startup; the test process starts there.
+        elastos_server::tls_provider::install_process_provider().unwrap();
         drop(
             tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -15746,9 +15743,7 @@ fn main() {
     #[tokio::test]
     #[ignore = "child half of refused_prepare_leaves_elastos_absent_on_startup; the parent runs it"]
     async fn refused_prepare_startup_probe() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap();
+        elastos_server::tls_provider::install_process_provider().unwrap();
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_max_level(tracing::Level::INFO)
@@ -15910,5 +15905,41 @@ fn main() {
         }))
         .await;
         assert_eq!(peer_id, None, "an empty peer id is not an identity");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod checked_bytes_swap_tests {
+    use super::*;
+
+    #[test]
+    fn swapped_program_refuses_before_spawn() {
+        crate::test_support::assert_prepared_spawn(
+            include_str!("server_infra.rs"),
+            "spawn_browser_local_exit",
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("program");
+        let marker = temp.path().join("started");
+        crate::test_support::write_from_child(&path, b"#!/bin/sh\nexit 0\n", 0o700);
+        let checked =
+            crate::test_support::fixture_executable(&path).with_home_data_dir(temp.path());
+        // Replace the directory entry after admission, before the production spawn.
+        let replacement = temp.path().join("replacement");
+        crate::test_support::write_from_child(
+            &replacement,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+            0o700,
+        );
+        std::fs::rename(replacement, &path).unwrap();
+        let config = serde_json::json!({"relay_ipc_path": temp.path().join("relay.sock")});
+        let error = spawn_browser_local_exit(&checked, &config).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("differs from verified release checksum"),
+            "{error:#}"
+        );
+        assert!(!marker.exists(), "replaced executable started");
     }
 }

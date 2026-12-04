@@ -44,12 +44,14 @@ axum = { version = "0.7", features = ["ws"] }
 tower-http = { version = "0.5", features = ["cors", "fs"] }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 
-# TLS (ring crypto provider)
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# TLS. aws-lc-rs with prefer-post-quantum offers X25519MLKEM768 first.
+# ELASTOS_TLS_PQ=off keeps X25519, SECP256R1, then SECP384R1, on the process provider.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 webpki-roots = "1"
 x509-parser = "=0.18.1"
 
-# HTTP client (for IPFS operations)
+# HTTP client. Product builders pass our aws-lc-rs ClientConfig explicitly via
+# `ClientBuilder::use_preconfigured_tls` (see `crate::tls_provider`).
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 
 # CLI
@@ -125,7 +127,12 @@ libc = "0.2"
 
 # Built-in Carrier transport (P2P for updates and gossip messaging).
 # Keep these exact pins compatible across the full Carrier dependency graph.
-iroh = "=1.4.1"
+# Enables tls-aws-lc-rs here; product Endpoint::builder calls pass our aws-lc-rs
+# provider explicitly (QUIC and relay TLS). iroh-mdns-address-lookup (via iroh
+# defaults) and iroh-relay's server feature still enable iroh/tls-ring, so the
+# DNS-over-HTTPS resolver path (n0-dns-resolver via iroh-dns/tls-ring) still uses ring;
+# switch when iroh exposes a ring-free DNS feature (see crate::tls_provider).
+iroh = { version = "=1.4.1", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
 iroh-gossip = "=0.102.0"
 iroh-mdns-address-lookup = "=0.4.0"
 iroh-relay = { version = "=1.4.1", features = ["server"] }

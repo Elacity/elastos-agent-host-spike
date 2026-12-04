@@ -15,12 +15,7 @@ pub struct PreparedExecutable {
 }
 
 impl PreparedExecutable {
-    pub(super) fn exec_path(&self) -> &Path {
-        match self.never {}
-    }
-
-    /// The shared start code names this; on Windows it cannot be reached.
-    pub fn std_command(&self) -> std::process::Command {
+    pub fn exec_path(&self) -> &Path {
         match self.never {}
     }
 }

@@ -762,12 +762,12 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
-        // The local Exit helpers' command builder: spawn_browser_local_exit
-        // checks the signed digest (verify_at_spawn) and builds the command
-        // from the prepared executable, so the command site is std_command.
+        // The local Exit helpers: spawn_browser_local_exit checks the signed
+        // digest (verify_at_spawn) and builds the command from the prepared
+        // executable (merge 6 keeps main's S6 command shape).
         row(
-            "elastos-runtime/src/provider/checked_executable.rs",
-            "std_command",
+            "elastos-server/src/server_infra.rs",
+            "spawn_browser_local_exit",
             "command",
             "host process",
             "checksum",
@@ -1296,17 +1296,12 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-server/src/server_infra.rs",
             "spawn_browser_local_exit",
-            ".std_command()",
+            "Command::new(prepared.exec_path())",
         ),
         (
-            "elastos-runtime/src/provider/checked_executable.rs",
-            "std_command",
-            "Command::new(self.exec_path())",
-        ),
-        (
-            "elastos-runtime/src/provider/checked_executable.rs",
-            "std_command",
-            "self.keep_script_descriptor(&mut command)",
+            "elastos-server/src/server_infra.rs",
+            "spawn_browser_local_exit",
+            "prepared.configure_command(&mut command)",
         ),
     ] {
         let text = &sources[file];

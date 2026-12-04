@@ -46,7 +46,7 @@ pub(super) trait CarrierPeerRoute: Send + Sync {
     type Recv: tokio::io::AsyncRead + Unpin + Send;
     fn client_key(client: &Self::Client) -> [u8; 32];
     async fn open(client: &Self::Client) -> Result<(Self::Send, Self::Recv)>;
-    fn finish(send: &mut Self::Send) -> Result<()>;
+    async fn finish(send: &mut Self::Send) -> Result<()>;
 
     /// The part of a remembered address this node may dial: a backend with a
     /// dial restriction, such as a relay pin, removes what it would refuse.

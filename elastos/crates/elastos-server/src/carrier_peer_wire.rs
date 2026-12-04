@@ -34,7 +34,9 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     send.write_all(&bytes)
         .await
         .context(CarrierTransportFailure)?;
-    B::finish(&mut send).context(CarrierTransportFailure)?;
+    B::finish(&mut send)
+        .await
+        .context(CarrierTransportFailure)?;
     // Keep the path observed after this request was written. Publish it
     // only after a valid reply so failed attempts cannot prove a journey.
     let request_used_relay = B::selected_path_is_relay(client);

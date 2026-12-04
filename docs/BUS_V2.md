@@ -17,9 +17,9 @@ The following decisions remain OPEN:
 - The provider edge-adapter boundary.
 
 A decision comes before implementation. Each newly required host operation gets
-its own later slice under about 180 changed lines after that decision. This slice
-adds tests and documentation. Runtime-internal services retain their named local
-owner. New general provider calls, network locators, sockets and routing operations
+its own later slice under about 180 changed lines after that decision. Runtime
+enforces the v2 refusal before provider dispatch. Runtime-internal services retain
+their named local owner. New general provider calls, network locators, sockets and routing operations
 are outside the agreed capsule scope.
 
 ## Closed inventory
@@ -44,9 +44,12 @@ shared with v2; these exceptions are a frozen compatibility inventory, rather
 than approval of each provider as a new v2 host service. This date records the
 inventory, rather than an agreed removal date. Legacy entries preserve existing
 calls while their migration/removal decision remains separate from v2 scope.
-`open` records existing calls whose qualification still needs a decision. Every
-operation on a row has that row's class and reason. The current map has no entry
-that proves the agreed Carrier-by-DID class: peer topic calls remain open.
+`refused` records calls that v2 guests cannot use. Every operation on a row has
+that row's class and reason; the closed inventory permits zero `open` rows.
+Runtime refuses every `peer/*` call from a v2 guest with typed `Unavailable`:
+"Carrier-by-DID is not yet available", before provider or network work. This
+refusal stays until the Carrier-by-DID mapping lands. The dated v1 compatibility
+surface keeps its existing behavior, including peer topic calls.
 Upstream v2.0.2 retired the `drm`, `rights`, `key` and `decrypt` schemes: they
 have no mapped operations and stay reserved names that a capsule cannot claim.
 
@@ -55,7 +58,7 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | wit | internal | Runtime metadata; returns launch facts, not a transport | runtime | - | info |
 | wit | internal | Identity context; returns caller facts, not a transport | identity | - | context |
 | wit | internal | Capability owner; grants authority locally, not a transport | capabilities | - | request |
-| wit | open | Typed invoke and provider edge boundary await decisions | providers | - | invoke |
+| wit | internal | Runtime dispatch; invoke applies the v2 read and refusal gates | providers | - | invoke |
 | wit | internal | Clock owner; local time and scheduling, not a transport | clock | - | now-ms sleep-until-ms |
 | wit | internal | Random owner; byte generation, not a transport | random | - | fill |
 | wit | internal | Presentation/UI owner; renders documents, not a transport | ui | - | present |
@@ -64,9 +67,9 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | mapped | file | WebSpace owner; named file changes | webspace | Write | write mkdir |
 | mapped | file | WebSpace owner; named file removal | webspace | Delete | delete |
 | mapped | legacy | 2026-12-03 v1 compatibility; provider liveness | webspace | Read | ping |
-| mapped | open | Localhost owner; general rooted paths need the WebSpace/edge decision | localhost | Read | read list stat exists resolve ping |
-| mapped | open | Localhost owner; general rooted paths need the WebSpace/edge decision | localhost | Write | write mkdir |
-| mapped | open | Localhost owner; general rooted paths need the WebSpace/edge decision | localhost | Delete | delete |
+| mapped | legacy | 2026-12-03 v1 compatibility; Localhost owner; v2 reads use the rooted file gate | localhost | Read | read list stat exists resolve ping |
+| mapped | legacy | 2026-12-03 v1 compatibility; Localhost owner; v2 supports read only | localhost | Write | write mkdir |
+| mapped | legacy | 2026-12-03 v1 compatibility; Localhost owner; v2 supports read only | localhost | Delete | delete |
 | mapped | legacy | 2026-12-03 v1 compatibility; launch file bridge | launch | Read | read digest |
 | mapped | legacy | 2026-12-03 v1 compatibility; launch file bridge | launch | Write | write |
 | mapped | legacy | 2026-12-03 v1 compatibility; availability provider | availability | Read | status |
@@ -95,9 +98,9 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Read | roots list stat read download status events list_runtime_custody open_viewer read_viewer close_viewer |
 | mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Write | import_runtime_custody write mkdir rename move copy trash restore publish unpublish repair share buy download_owned_copy |
 | mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Delete | delete_permanently empty_trash |
-| mapped | open | Drive adapter owner; provider edge-adapter boundary awaits decision | operator-drive-adapter | Read | status metadata_index read_bytes |
-| mapped | open | Drive adapter owner; provider edge-adapter boundary awaits decision | operator-drive-adapter | Write | write_bytes |
-| mapped | open | Carrier owner; node/topic operations do not establish DID-addressed calls | peer | Message | init get_node_id list_peers list_topics list_topic_peers gossip_join gossip_join_peers gossip_leave gossip_send gossip_recv |
+| mapped | legacy | 2026-12-03 v1 compatibility; Drive adapter owner; provider edge-adapter decision stays separate | operator-drive-adapter | Read | status metadata_index read_bytes |
+| mapped | legacy | 2026-12-03 v1 compatibility; Drive adapter owner; provider edge-adapter decision stays separate | operator-drive-adapter | Write | write_bytes |
+| mapped | refused | Carrier owner; Carrier-by-DID is not yet available to v2 guests; v1 keeps its dated compatibility behavior | peer | Message | init get_node_id list_peers list_topics list_topic_peers gossip_join gossip_join_peers gossip_leave gossip_send gossip_recv |
 | mapped | legacy | 2026-12-03 v1 compatibility; Runtime tunnel lifecycle | tunnel | Admin | start stop status ping |
 | mapped | legacy | 2026-12-03 v1 compatibility; inspector provider | inspect | Read | capsules capsule self plan |
 | mapped | legacy | 2026-12-03 v1 compatibility; inspector provider | inspect | Write | submit_agent_plan revoke |

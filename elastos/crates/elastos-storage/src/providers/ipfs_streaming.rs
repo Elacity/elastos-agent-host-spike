@@ -71,28 +71,44 @@ pub struct IpfsStreamingProvider {
 }
 
 impl IpfsStreamingProvider {
-    /// Create a new streaming provider with local IPFS node only.
+    /// Create a new streaming provider with local IPFS node only, using a
+    /// caller-supplied `reqwest::ClientBuilder`.
     /// No public gateway fallback — fail closed if local node is unavailable.
-    pub fn new(api_url: impl Into<String>) -> Self {
+    ///
+    /// Callers in `elastos-server` pass `elastos_server::tls_provider::reqwest_client_builder()`
+    /// so outbound TLS uses the ElastOS aws-lc-rs post-quantum provider.
+    /// Crates that do not depend on `elastos-server` may pass
+    /// `reqwest::Client::builder()` (classical TLS until PQC TLS part 2).
+    pub fn new(api_url: impl Into<String>, client_builder: reqwest::ClientBuilder) -> Self {
         Self {
             api_url: api_url.into(),
             gateways: Vec::new(),
-            client: reqwest::Client::builder()
+            client: client_builder
                 .timeout(std::time::Duration::from_secs(3600))
                 .build()
-                .unwrap_or_default(),
+                .expect("preconfigured reqwest client"),
         }
     }
 
-    /// Create with custom gateway list
-    pub fn with_gateways(api_url: impl Into<String>, gateways: Vec<String>) -> Self {
+    /// Create with custom gateway list, using a caller-supplied
+    /// `reqwest::ClientBuilder`.
+    ///
+    /// Callers in `elastos-server` pass `elastos_server::tls_provider::reqwest_client_builder()`
+    /// so outbound TLS uses the ElastOS aws-lc-rs post-quantum provider.
+    /// Crates that do not depend on `elastos-server` may pass
+    /// `reqwest::Client::builder()` (classical TLS until PQC TLS part 2).
+    pub fn with_gateways(
+        api_url: impl Into<String>,
+        gateways: Vec<String>,
+        client_builder: reqwest::ClientBuilder,
+    ) -> Self {
         Self {
             api_url: api_url.into(),
             gateways,
-            client: reqwest::Client::builder()
+            client: client_builder
                 .timeout(std::time::Duration::from_secs(3600))
                 .build()
-                .unwrap_or_default(),
+                .expect("preconfigured reqwest client"),
         }
     }
 
@@ -436,7 +452,8 @@ mod tests {
     fn test_default_no_gateways() {
         // new() creates a provider with no public gateways — fail-closed by design.
         // Use with_gateways() to explicitly add gateways when needed.
-        let provider = IpfsStreamingProvider::new("http://localhost:5001");
+        let provider =
+            IpfsStreamingProvider::new("http://localhost:5001", reqwest::Client::builder());
         assert!(provider.gateways.is_empty());
     }
 
@@ -445,6 +462,7 @@ mod tests {
         let provider = IpfsStreamingProvider::with_gateways(
             "http://localhost:5001",
             vec!["https://example.com".to_string()],
+            reqwest::Client::builder(),
         );
         assert_eq!(provider.gateways.len(), 1);
         assert!(provider
@@ -462,7 +480,8 @@ mod tests {
             return;
         }
 
-        let provider = IpfsStreamingProvider::new("http://localhost:5001");
+        let provider =
+            IpfsStreamingProvider::new("http://localhost:5001", reqwest::Client::builder());
 
         if !provider.is_available().await {
             println!("IPFS not available, skipping test");

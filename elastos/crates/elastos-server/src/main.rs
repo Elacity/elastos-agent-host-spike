@@ -1423,9 +1423,6 @@ async fn run() -> anyhow::Result<()> {
 
     elastos_server::update_controller::watch_parent()?;
 
-    // Install rustls crypto provider (ring)
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     // Initialize logging — uses ConditionalStderr so interactive VMs can suppress output.
     tracing_subscriber::fmt()
         .with_writer(ConditionalStderr)
@@ -1434,6 +1431,9 @@ async fn run() -> anyhow::Result<()> {
                 .add_directive("elastos=info".parse().expect("valid tracing directive")),
         )
         .init();
+
+    // aws-lc-rs for this process. ELASTOS_TLS_PQ=off keeps classical groups.
+    elastos_server::tls_provider::install_process_provider()?;
 
     // Logged once, by the Runtime-starting commands only, to keep CLI output clean.
     #[cfg(unix)]

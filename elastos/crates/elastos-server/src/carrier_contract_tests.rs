@@ -1125,7 +1125,7 @@ fn carrier_contract_iroh_path_uses_shared_seams() {
         "Some(acquire_content_reply_slots(B::client_key(client)).await?)",
         "B::open(client).await.context(CarrierTransportFailure)?",
         "send.write_all(&bytes).await.context(CarrierTransportFailure)?",
-        "B::finish(&mut send).context(CarrierTransportFailure)?",
+        "B::finish(&mut send).await.context(CarrierTransportFailure)?",
         "read_provider_reply(recv, reply_bound, reply_wait, timed_out).await?",
     ] {
         assert!(
@@ -1226,4 +1226,24 @@ fn carrier_contract_backend_supplies_transport_only() {
             "backend owns policy {rule}"
         );
     }
+}
+
+#[test]
+fn carrier_contract_receiver_is_backend_neutral() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let source = production_source(&root.join("carrier.rs"));
+    let receiver = source
+        .split("async fn handle_file_stream<")
+        .nth(1)
+        .unwrap()
+        .split("struct IrohPeerRequestHooks")
+        .next()
+        .unwrap();
+    let context = production_source(&root.join("carrier_peer_receive.rs"));
+    for backend in ["iroh", "GossipState"] {
+        assert!(!receiver.contains(backend), "receiver depends on {backend}");
+        assert!(!context.contains(backend), "context depends on {backend}");
+    }
+    assert!(receiver.contains("CARRIER_PEER_REQUEST_MAX_BYTES"));
+    assert!(receiver.contains("CARRIER_PEER_LINE_WAIT"));
 }

@@ -25,11 +25,21 @@ pub struct IpfsProvider {
 }
 
 impl IpfsProvider {
-    /// Create a new IPFS provider connected to a local node
-    pub fn new(api_url: impl Into<String>, cache: Arc<ContentCache>) -> Self {
+    /// Create a new IPFS provider connected to a local node using a
+    /// caller-supplied `reqwest::Client`.
+    ///
+    /// Callers in `elastos-server` pass `elastos_server::tls_provider::reqwest_client()`
+    /// so outbound TLS uses the ElastOS aws-lc-rs post-quantum provider.
+    /// Crates that do not depend on `elastos-server` may pass a default
+    /// `reqwest::Client` (classical TLS until PQC TLS part 2).
+    pub fn new(
+        api_url: impl Into<String>,
+        cache: Arc<ContentCache>,
+        client: reqwest::Client,
+    ) -> Self {
         Self {
             api_url: api_url.into(),
-            client: reqwest::Client::new(),
+            client,
             cache,
             gateway_mode: false,
         }
@@ -272,7 +282,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let provider = IpfsProvider::new("http://localhost:5001", cache);
+        let provider = IpfsProvider::new("http://localhost:5001", cache, reqwest::Client::new());
 
         if !provider.is_available().await {
             return None;
@@ -324,7 +334,11 @@ mod tests {
         );
 
         // Create provider (will fail IPFS calls but cache should work)
-        let provider = IpfsProvider::new("http://localhost:5001", cache.clone());
+        let provider = IpfsProvider::new(
+            "http://localhost:5001",
+            cache.clone(),
+            reqwest::Client::new(),
+        );
 
         // Pre-populate cache
         let cid = ContentId::new("QmTestCid123");

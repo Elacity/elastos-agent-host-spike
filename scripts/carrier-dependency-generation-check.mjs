@@ -210,7 +210,7 @@ function main() {
     fail("the server manifest must exclude distributed-topic-tracker");
   }
   for (const declaration of [
-    /^iroh = "=1\.4\.1"$/m,
+    /^iroh = \{ version = "=1\.4\.1", default-features = false, features = \["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"\] \}$/m,
     /^iroh-gossip = "=0\.102\.0"$/m,
     /^iroh-mdns-address-lookup = "=0\.4\.0"$/m,
   ]) {
