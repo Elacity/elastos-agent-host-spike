@@ -385,3 +385,10 @@ async fn worker_dies_when_launch_parent_exits_linux_only() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
+
+#[cfg(all(
+    feature = "worker-fence-probe",
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
+#[path = "worker_async_tests.rs"]
+mod async_fence;

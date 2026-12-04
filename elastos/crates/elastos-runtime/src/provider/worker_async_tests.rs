@@ -1,0 +1,315 @@
+//! N04: native feasibility tests; run commands live with the probe fixture.
+use super::*;
+use std::time::{Duration, Instant};
+
+const BOUND: Duration = Duration::from_secs(2);
+const NATIVE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn probe() -> crate::provider::CheckedExecutable {
+    let path = std::env::var_os("ELASTOS_TEST_ASYNC_PROBE")
+        .expect("set ELASTOS_TEST_ASYNC_PROBE to the built async_engine_probe example");
+    crate::provider::CheckedExecutable::for_test(std::path::Path::new(&path))
+}
+
+fn pipe() -> (OwnedFd, OwnedFd) {
+    let mut fds = [-1; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    for fd in fds {
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+}
+
+fn launch(root: &std::path::Path, input: Option<OwnedFd>) -> super::Launched {
+    let (read, write) = pipe();
+    let (output, child_output) = pipe();
+    super::start_path_allow(
+        "elastos-component-worker",
+        &authority(),
+        &probe(),
+        root,
+        super::ChildStdio {
+            stdin: input.unwrap_or(read),
+            stdout: child_output,
+            to_child: write,
+            from_child: output,
+        },
+    )
+    .expect("S1 fenced async launch")
+}
+
+struct Reap(i32);
+impl Drop for Reap {
+    fn drop(&mut self) {
+        if self.0 <= 0 {
+            return;
+        }
+        unsafe {
+            libc::kill(self.0, libc::SIGKILL);
+            // Direct children belong to this owner. Orphans belong to the OS
+            // reaper; ECHILD still requires an independent absence check.
+            while libc::waitpid(self.0, std::ptr::null_mut(), 0) < 0 {
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
+        }
+        let deadline = Instant::now() + BOUND;
+        loop {
+            if unsafe { libc::kill(self.0, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return;
+            }
+            if Instant::now() >= deadline {
+                eprintln!("N04 cleanup failed: worker PID {} remains", self.0);
+                if !std::thread::panicking() {
+                    panic!("orphan cleanup failed");
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+// Reader uses poll before each byte: a wedged worker cannot hang the test.
+fn line(reader: &mut std::fs::File) -> String {
+    let deadline = Instant::now() + NATIVE_TIMEOUT;
+    let mut bytes = Vec::new();
+    loop {
+        let mut poll = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        assert!(left > 0, "worker phase timed out");
+        assert!(
+            unsafe { libc::poll(&mut poll, 1, left.min(i32::MAX as u128) as i32) } > 0,
+            "worker output timed out: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut byte = [0];
+        reader
+            .read_exact(&mut byte)
+            .expect("worker exited before expected phase");
+        if byte[0] == b'\n' {
+            return String::from_utf8(bytes).unwrap();
+        }
+        bytes.push(byte[0]);
+        assert!(bytes.len() < 256, "closed probe line bound");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn threads(pid: i32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[cfg(target_os = "macos")]
+fn threads(pid: i32) -> u64 {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+    assert_eq!(
+        unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        },
+        size,
+        "observer must measure worker threads: {}",
+        std::io::Error::last_os_error()
+    );
+    u64::try_from(unsafe { info.assume_init() }.pti_threadnum).unwrap()
+}
+
+#[test]
+fn p213_async_runner_under_worker_fence() {
+    let root = tempfile::tempdir().unwrap();
+    let launched = launch(root.path(), None);
+    let mut reap = Reap(launched.pid);
+    let mut writer = std::fs::File::from(launched.to_child);
+    let reader = std::fs::File::from(launched.from_child);
+    // Sample from before engine initialization through compilation and execution.
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = finished.clone();
+    let pid = launched.pid;
+    let sampler = std::thread::spawn(move || {
+        let mut peak = 0;
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            peak = peak.max(threads(pid));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        peak
+    });
+    writer
+        .write_all(b"{\"op\":\"launch_verified\"}\nn")
+        .unwrap();
+    let output = std::thread::spawn(move || {
+        let mut reader = reader;
+        let compile = line(&mut reader);
+        assert!(compile.starts_with("compile_us="), "{compile}");
+        assert_eq!(line(&mut reader), "async_callback_cancel_ok");
+        compile
+    });
+    // Bound the entire probe, including its cancellation check.
+    let deadline = Instant::now() + NATIVE_TIMEOUT;
+    while !output.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    finished.store(true, std::sync::atomic::Ordering::Release);
+    let peak_threads = sampler.join().expect("thread sampling");
+    assert!(output.is_finished(), "async probe wedged");
+    let compile = output.join().expect("async probe assertions");
+    writer.write_all(b"x").unwrap();
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    let mut status = 0;
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let waited = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, usage.as_mut_ptr()) };
+        if waited == pid {
+            break;
+        }
+        assert_eq!(waited, 0);
+        assert!(Instant::now() < deadline, "probe exit timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    reap.0 = 0;
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "status {status}"
+    );
+    let usage = unsafe { usage.assume_init() };
+    #[cfg(target_os = "linux")]
+    let peak_bytes = usage.ru_maxrss as u64 * 1024;
+    #[cfg(target_os = "macos")]
+    let peak_bytes = usage.ru_maxrss as u64;
+    assert!(peak_bytes > 0);
+    assert!(
+        peak_threads >= 3,
+        "main, epoch and compiler/runner threads must be observed"
+    );
+    println!("N04 os={} arch={} peak_rss_bytes={peak_bytes} sampled_peak_threads={peak_threads} sample_ms=1 {compile}",
+        std::env::consts::OS, std::env::consts::ARCH);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn p213_macos_parent_loss_wedge() {
+    const ROOT: &str = "ELASTOS_N04_WEDGE_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        // The outer observer retains the writer to this pipe after killing
+        // Home. The worker's blocked control reader cannot observe EOF.
+        let input = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
+        assert!(input >= 0);
+        let launched = launch(&root, Some(unsafe { OwnedFd::from_raw_fd(input) }));
+        std::fs::write(root.join("pid"), launched.pid.to_string()).unwrap();
+        let mut reader = std::fs::File::from(launched.from_child);
+        let expected = std::env::var("ELASTOS_N04_WEDGE_PHASE").unwrap();
+        loop {
+            if line(&mut reader) == expected {
+                break;
+            }
+        }
+        std::fs::write(root.join("phase"), expected).unwrap();
+        // Keep descriptors, verified executable and launcher ownership alive.
+        loop {
+            std::thread::park();
+        }
+    }
+    let mut failed = Vec::new();
+    for (mode, phase) in [(b'c', "compiling"), (b'i', "idle"), (b'b', "blocked")] {
+        let root = tempfile::tempdir().unwrap();
+        let mut home = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "provider::os_entry::worker_tests::async_fence::p213_macos_parent_loss_wedge",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ROOT, root.path())
+            .env("ELASTOS_N04_WEDGE_PHASE", phase)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut home_reap = Reap(home.id() as i32);
+        let mut writer = home.stdin.take().unwrap();
+        writer.write_all(b"{\"op\":\"launch_verified\"}\n").unwrap();
+        writer.write_all(&[mode]).unwrap();
+        let deadline = Instant::now() + NATIVE_TIMEOUT;
+        while !root.path().join("pid").exists() && Instant::now() < deadline {
+            assert!(home.try_wait().unwrap().is_none(), "Home fixture exited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pid: i32 = std::fs::read_to_string(root.path().join("pid"))
+            .expect("worker PID")
+            .parse()
+            .unwrap();
+        let mut worker_reap = Reap(pid);
+        while !root.path().join("phase").exists() && Instant::now() < deadline {
+            assert!(
+                home.try_wait().unwrap().is_none(),
+                "Home fixture exited before {phase}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            root.path().join("phase").exists(),
+            "worker never reached {phase}"
+        );
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "worker must be alive at Home loss"
+        );
+        let killed = Instant::now();
+        home.kill().unwrap();
+        home.wait().unwrap();
+        home_reap.0 = 0;
+        let deadline = killed + BOUND;
+        let absent = || {
+            let result = unsafe { libc::kill(pid, 0) };
+            result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        };
+        while !absent() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let gone = absent();
+        println!(
+            "N04 parent_loss phase={phase} bound_ms={} elapsed_ms={} absent={gone}",
+            BOUND.as_millis(),
+            killed.elapsed().as_millis()
+        );
+        if gone {
+            worker_reap.0 = 0;
+        } else {
+            failed.push(phase);
+        }
+        // Cleanup runs only after recording failure. A killed leftover stays a
+        // failed row; ESRCH requires even an orphan zombie to have been reaped.
+        drop(worker_reap);
+        drop(writer);
+    }
+    assert!(
+        failed.is_empty(),
+        "parent-loss supervisor feasibility gate: {failed:?}"
+    );
+}
