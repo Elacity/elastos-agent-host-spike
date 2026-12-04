@@ -1010,6 +1010,15 @@ impl ProviderRegistry {
             .map(|(_, provider)| provider.clone())
     }
 
+    /// Snapshot a scheme's claim owner and the exact provider it owns.
+    pub async fn get_with_owner(&self, scheme: &str) -> Option<(String, Arc<dyn Provider>)> {
+        self.providers
+            .read()
+            .await
+            .get(&scheme.to_ascii_lowercase())
+            .cloned()
+    }
+
     /// Register a sub-provider for `elastos://` hierarchical dispatch.
     ///
     /// `name` must be in [`RESERVED_SUB_NAMES`]; returns an error for
