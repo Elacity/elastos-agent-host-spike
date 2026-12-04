@@ -3518,6 +3518,10 @@ async fn community_attach_publishes_the_library_file_then_posts_its_link_once() 
 async fn community_attach_checks_the_send_limit_before_publishing() {
     let home = attach_fixture().await;
     home.write("Documents/later.txt", b"later");
+    crate::api::gateway::gateway_tests::seams::arm_chat_send_clock(
+        home.dir.path(),
+        crate::auth::now_ts(),
+    );
     home.fill_send_window(0).await;
 
     let (status, body) = home
@@ -3548,7 +3552,16 @@ async fn community_attach_keeps_the_publication_when_the_post_fails_and_retries_
     )
     .await
     .unwrap();
+    let now = crate::auth::now_ts();
+    crate::api::gateway::gateway_tests::seams::arm_chat_send_clock(home.dir.path(), now);
     home.fill_send_window(0).await;
+    let limited = home
+        .port
+        .check_message_allowed(&home.profile, now)
+        .expect_err("a full send window");
+    assert!(limited
+        .downcast_ref::<crate::collaboration_rate_limit::CommunitySendRateLimited>()
+        .is_some());
 
     // The post is refused by the send limit; the publication stays.
     let (status, failed) = home
@@ -3569,29 +3582,13 @@ async fn community_attach_keeps_the_publication_when_the_post_fails_and_retries_
     );
     assert_eq!(rename["status"], "ok", "{rename}");
     home.write("Documents/moved.txt", b"changed!");
-    let deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_secs(
-            2 * crate::collaboration_rate_limit::COMMUNITY_RATE_WINDOW_SECS + 5,
-        );
-    loop {
-        match home
-            .port
-            .check_message_allowed(&home.profile, crate::auth::now_ts())
-        {
-            Ok(()) => break,
-            Err(error) => assert!(
-                error
-                    .downcast_ref::<crate::collaboration_rate_limit::CommunitySendRateLimited>()
-                    .is_some(),
-                "unexpected send-window error: {error}"
-            ),
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "send window did not roll over"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    let later = now
+        .saturating_add(crate::collaboration_rate_limit::COMMUNITY_RATE_WINDOW_SECS)
+        .saturating_add(1);
+    crate::api::gateway::gateway_tests::seams::arm_chat_send_clock(home.dir.path(), later);
+    home.port
+        .check_message_allowed(&home.profile, later)
+        .expect("the send window has moved on");
     let (status, retried) = home
         .attach("Documents/report.txt", "chat-attach:report")
         .await;

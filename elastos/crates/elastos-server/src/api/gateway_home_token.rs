@@ -267,6 +267,61 @@ pub(crate) fn home_session_cookie_header_for_token(
     )
 }
 
+/// Session cookie for the published release. That release reads
+/// `{payload, signature, signer_did}` and refuses any other field. The
+/// response body stays the v1 launch token. Undo restarts that release with
+/// this cookie still in the browser; a v1 cookie never verifies, Home stays
+/// on the passkey gate, and the update rehearsal reloads until its wait ends.
+pub(in crate::api) fn home_session_cookie_header(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    home_token: &str,
+    secure: bool,
+) -> anyhow::Result<HeaderValue> {
+    let token = legacy_session_cookie_token(data_dir, home_token)?;
+    home_session_cookie_header_for_token(headers, &token, secure)
+}
+
+pub(in crate::api) fn legacy_session_cookie_token(
+    data_dir: &std::path::Path,
+    token: &str,
+) -> anyhow::Result<String> {
+    let token = token.trim();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token)
+        .map_err(|_| anyhow::anyhow!("invalid home launch token encoding"))?;
+    let outer: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if outer.get("v").is_none() {
+        serde_json::from_value::<HomeLaunchTokenEnvelope>(outer)
+            .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+        return Ok(token.to_string());
+    }
+    let did = load_existing_gateway_runtime_did(data_dir)
+        .ok_or_else(|| anyhow::anyhow!("gateway identity is unavailable"))?;
+    let (_, verified) =
+        crate::auth::VerifiedLaunchTokenSigner::verify_with_payload(&bytes, &[did])?;
+    let payload: HomeLaunchTokenPayload = serde_json::from_value(
+        verified
+            .get("payload")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("invalid home launch token payload"))?,
+    )
+    .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+    let (signing_key, _) = elastos_identity::load_or_create_did(data_dir)?;
+    let canonical = serde_json::to_string(&serde_json::to_value(&payload)?)?;
+    let (signature, signer_did) = crate::crypto::domain_separated_sign(
+        &signing_key,
+        HOME_LAUNCH_TOKEN_DOMAIN,
+        canonical.as_bytes(),
+    );
+    let envelope = HomeLaunchTokenEnvelope {
+        payload,
+        signature,
+        signer_did,
+    };
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&envelope)?))
+}
+
 pub(crate) fn home_session_clear_cookie_header(
     headers: &HeaderMap,
     secure: bool,
@@ -2248,6 +2303,81 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    /// Tag v2.0.1 parses the session cookie as `{payload, signature, signer_did}`
+    /// and refuses every other field before it checks the signature.
+    #[cfg(unix)]
+    fn published_release_accepts_session_cookie(
+        data_dir: &std::path::Path,
+        token: &str,
+    ) -> anyhow::Result<()> {
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token.trim())
+            .map_err(|_| anyhow::anyhow!("invalid home launch token encoding"))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+        let schema = value
+            .get("payload")
+            .and_then(|payload| payload.get("schema"))
+            .and_then(|schema| schema.as_str());
+        anyhow::ensure!(
+            schema == Some(HOME_LAUNCH_TOKEN_SCHEMA),
+            "unsupported home launch token schema"
+        );
+        let envelope: HomeLaunchTokenEnvelope = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+        let did = load_existing_gateway_runtime_did(data_dir)
+            .ok_or_else(|| anyhow::anyhow!("gateway identity is unavailable"))?;
+        crate::crypto::verify_signed_json_envelope_against_dids(
+            &bytes,
+            HOME_LAUNCH_TOKEN_DOMAIN,
+            &[did],
+        )?;
+        envelope.payload.launch_context.validate()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_cookie_stays_readable_by_the_published_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = issue_local_runtime_home_launch_token(dir.path(), HOME_CAPSULE_ID).unwrap();
+        let cookie_token = legacy_session_cookie_token(dir.path(), &token).unwrap();
+        assert_ne!(cookie_token, token);
+        let v1_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&token)
+            .unwrap();
+        assert!(serde_json::from_slice::<HomeLaunchTokenEnvelope>(&v1_bytes).is_err());
+        published_release_accepts_session_cookie(dir.path(), &cookie_token).unwrap();
+        let from_body =
+            require_carried_home_launch_token(dir.path(), &token, &[HOME_CAPSULE_ID]).unwrap();
+        let from_cookie =
+            require_carried_home_launch_token(dir.path(), &cookie_token, &[HOME_CAPSULE_ID])
+                .unwrap();
+        assert_eq!(from_body.context, from_cookie.context);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "localhost:61180".parse().unwrap());
+        headers.insert("origin", "http://localhost:61180".parse().unwrap());
+        headers.insert("x-elastos-home-token", token.parse().unwrap());
+        let name = home_session_cookie_name(&headers).unwrap();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("{name}={cookie_token}").parse().unwrap(),
+        );
+        require_home_token_context(dir.path(), &headers).unwrap();
+
+        let legacy = sign_launch_token_for_test(
+            dir.path(),
+            decode_launch_token(&token),
+            HOME_LAUNCH_TOKEN_DOMAIN,
+        );
+        assert_eq!(
+            legacy_session_cookie_token(dir.path(), &legacy).unwrap(),
+            legacy
+        );
+        published_release_accepts_session_cookie(dir.path(), &legacy).unwrap();
     }
 
     fn decode_launch_token(token: &str) -> HomeLaunchTokenEnvelope {
