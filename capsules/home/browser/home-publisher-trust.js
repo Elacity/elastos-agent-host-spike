@@ -2,7 +2,7 @@ const BASE = "/api/home/publisher-trust";
 const OPERATION = "home.publisher-trust.approve";
 
 // Dependencies keep this Home-only UI testable without a browser or a passkey device.
-export function createPublisherTrustPrompt({ document, post, stepUp, schedule, unschedule }) {
+export function createPublisherTrustPrompt({ document, post, stepUp, schedule, unschedule, fetchJson }) {
   const panel = document.querySelector("#home-publisher-trust-prompt");
   const title = document.querySelector("#home-publisher-trust-title");
   const copy = document.querySelector("#home-publisher-trust-copy");
@@ -11,12 +11,25 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
   const dismiss = document.querySelector("#home-publisher-trust-dismiss");
   const manage = document.querySelector("#home-publisher-trust-manage");
   const instructions = document.querySelector("#home-publisher-trust-instructions");
+  const didInput = document.querySelector("#home-publisher-trust-did");
+  const appInput = document.querySelector("#home-publisher-trust-app");
+  const ask = document.querySelector("#home-publisher-trust-ask");
+  const requestForm = document.querySelector("#home-publisher-trust-request");
+  const cidInput = document.querySelector("#home-publisher-trust-cid");
+  const startButton = document.querySelector("#home-publisher-trust-start");
+  const result = document.querySelector("#home-publisher-trust-result");
+  const frame = document.querySelector("#home-publisher-trust-frame");
+  const refreshFrame = document.querySelector("#home-publisher-trust-refresh");
+  const launchBox = document.querySelector("#home-publisher-trust-launch");
   let timer = null;
   let busy = false;
   let generation = 0;
   let shown = "";
   let dismissed = "";
   let previousFocus = null;
+  let trustedCount = 0;
+  let residentId = "";
+  let requesterSecret = "";
   const message = (text) => { status.textContent = text; status.hidden = !text; };
   const hide = () => {
     message("");
@@ -47,11 +60,19 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
         shown = "";
       }
     } catch (error) {
-      if (current === generation) {
-        const detail = error.message || "Home could not save your answer.";
-        message(/publisher request (is not waiting|unavailable)/.test(detail)
-          ? "This publisher request ended. Start it again in your terminal."
-          : `${detail} Try again or cancel.`);
+      const expired = error.launch && (error.status === 401 || error.status === 403);
+      if (expired) stop();
+      if (current === generation || expired) {
+        if (error.launch) {
+          message(expired
+            ? "Sign in to Home."
+            : "This CID cannot start. Check the staged app and try again.");
+        } else {
+          const detail = error.message || "Home could not save your answer.";
+          message(/publisher request (is not waiting|unavailable)/.test(detail)
+            ? "This publisher request ended. Request it again in Home."
+            : `${detail} Try again or cancel.`);
+        }
       }
     } finally {
       busy = false;
@@ -86,8 +107,9 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       if (shown.startsWith("error:")) message("");
       const requests = data.requests || [];
       const trusted = data.trusted_publishers || [];
+      trustedCount = trusted.length;
       const key = JSON.stringify([requests, trusted]);
-      if (manage) manage.hidden = !(requests.length || trusted.length);
+      if (manage) manage.hidden = false;
       if (!open && (key === shown || key === dismissed)) return;
       shown = key;
       dismissed = "";
@@ -152,6 +174,100 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       }
     }
   }
+  function requesterSecretBytes() {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    let raw = "";
+    for (const byte of bytes) raw += String.fromCharCode(byte);
+    return btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function launchState(name) {
+    launchBox?.setAttribute("data-state", name);
+  }
+  function showText(node, text) {
+    if (!node) return;
+    node.hidden = !text;
+    node.textContent = text;
+  }
+  function frameText(body) {
+    const words = [];
+    for (const block of Array.isArray(body?.nodes) ? body.nodes : []) {
+      for (const span of Array.isArray(block?.spans) ? block.spans : []) {
+        if (typeof span?.text === "string") words.push(span.text);
+      }
+      if (typeof block?.text === "string") words.push(block.text);
+    }
+    return words.join("");
+  }
+  async function launchFetch(url, init) {
+    try {
+      return await fetchJson(url, init);
+    } catch (error) {
+      error.launch = true;
+      throw error;
+    }
+  }
+  async function readFrame() {
+    const body = await launchFetch("/api/apps/home/frame?app=" + encodeURIComponent(residentId));
+    const text = frameText(body);
+    showText(frame, text);
+    if (text) launchState("frame");
+    return text;
+  }
+  function signedOut() {
+    if (timer !== null) return false;
+    message("Sign in to Home.");
+    return true;
+  }
+  requestForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    ask?.click();
+  });
+  ask?.addEventListener("click", () => {
+    if (signedOut() || busy) return;
+    run(async () => {
+      const did = didInput?.value.trim() ?? "";
+      const appName = appInput?.value.trim() ?? "";
+      if (!did || !appName) return "Enter the signer DID and the app name.";
+      const secret = requesterSecretBytes();
+      await post("request", { requester_secret: secret, did, app_name: appName });
+      requesterSecret = secret;
+      return "Compare the full DID and the fingerprint with the signing result, then approve.";
+    });
+  });
+  startButton?.addEventListener("click", () => {
+    if (signedOut() || busy) return;
+    run(async () => {
+      if (!trustedCount) return "Approve the publisher before starting a staged app.";
+      const cid = cidInput?.value.trim() ?? "";
+      if (!cid) return "Enter the staged app CID.";
+      const body = await launchFetch("/api/apps/home/launch/resident", {
+        method: "POST",
+        body: JSON.stringify({ cid }),
+      });
+      const id = typeof body?.resident_id === "string" ? body.resident_id.trim() : "";
+      if (!id || /[\u0000-\u001f]/.test(id)) {
+        const error = new Error("invalid cid");
+        error.launch = true;
+        error.status = 400;
+        throw error;
+      }
+      residentId = id;
+      showText(result, `Resident ${id}`);
+      launchState("result");
+      const text = await readFrame();
+      return text ? "The app frame is showing." : "Resident started. Use Refresh for its frame.";
+    });
+  });
+  refreshFrame?.addEventListener("click", () => {
+    if (signedOut() || busy) return;
+    run(async () => {
+      if (!residentId) return "Start a staged app first.";
+      const text = await readFrame();
+      return text ? "Frame updated." : "The frame has no text yet. Use Refresh to try again.";
+    });
+  });
+  launchState("start");
   manage?.addEventListener("click", () => { if (!busy) refresh(true); });
   dismiss?.addEventListener("click", () => { if (!busy) { dismissed = shown; hide(); } });
   panel?.addEventListener("keydown", (event) => {
@@ -167,6 +283,7 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     generation += 1;
     if (timer !== null) unschedule(timer);
     timer = null;
+    requesterSecret = "";
     shown = dismissed = "";
     if (manage) manage.hidden = true;
     if (panel) { message(""); hide(); }

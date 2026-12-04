@@ -19,7 +19,7 @@ import {
   fetchJson,
   createHomeBackgroundImageReader,
   targetById,
-} from "./shell-core.js?v=home-wallpaper-20261030b";
+} from "./shell-core.js?v=home-owner-launch-r1";
 import { startHomeFrame } from "./home-frame.js?v=home-frame-20261202a";
 import {
   addAccountPasskey,
@@ -32,11 +32,11 @@ import {
   showHomeUnlock,
   signOutHome,
   startHomeCliMintWatch,
-} from "./shell-auth.js?v=home-publisher-trust-r3";
+} from "./shell-auth.js?v=home-owner-launch-r1";
 import {
   handleHomeWalletConnectorEffect,
   WALLET_CONNECTOR_EFFECT_TYPE,
-} from "./home-wallet-connector-host.js?v=home-publisher-trust-r3";
+} from "./home-wallet-connector-host.js?v=home-owner-launch-r1";
 import {
   createHomeClipboardFrameState,
   createHomeClipboardHost,

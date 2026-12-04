@@ -96,11 +96,11 @@ test("Home sends JSON to the publisher route", async () => {
   assert.deepEqual(calls, [["/api/home/publisher-trust/approve", { method: "POST", body: '{"request_id":"r"}' }]]);
 });
 
-test("an expired request gives the person a terminal recovery step", async () => {
+test("an expired request tells the person to request it again in Home", async () => {
   const h = harness(); h.prompt.start(); await settle();
   h.error("publisher request is not waiting");
   h.buttons()[0].click(); await settle();
-  assert.equal(h.nodes.status.textContent, "This publisher request ended. Start it again in your terminal.");
+  assert.equal(h.nodes.status.textContent, "This publisher request ended. Request it again in Home.");
   h.prompt.stop();
 });
 

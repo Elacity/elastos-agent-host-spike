@@ -14,7 +14,7 @@
     <link rel="manifest" href="./manifest.webmanifest?v=home-20260805a" />
     <link rel="icon" href="./elastos-home-icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="./elastos-home-icon-192.png" />
-    <link rel="stylesheet" href="./style.css?v=home-publisher-trust-r3" />
+    <link rel="stylesheet" href="./style.css?v=home-owner-launch-r1" />
   </head>
   <body data-home-status="booting" data-home-shell="resolving" data-home-gui="resolving">
     <div class="home-host-shell">
@@ -136,7 +136,23 @@
           <p class="home-prompt-eyebrow">Publisher trust</p>
           <h1 id="home-publisher-trust-title">Approve a publisher</h1>
           <p id="home-publisher-trust-copy">A publisher requests your approval. Check its key before you approve.</p>
-          <p id="home-publisher-trust-instructions">Approve this publisher in Home with your passkey. Home will trust bundles signed by this key, including future bundles. Compare the fingerprint with your terminal. You can undo approval here.</p>
+          <p id="home-publisher-trust-instructions">Approve this publisher in Home with your passkey. Home will trust bundles signed by this key, including future bundles. Compare the full DID and the fingerprint with the signing result. You can undo approval here.</p>
+          <form id="home-publisher-trust-request">
+            <label for="home-publisher-trust-did">Signer DID</label>
+            <input id="home-publisher-trust-did" class="home-unlock-input" type="text" autocomplete="off" spellcheck="false" />
+            <label for="home-publisher-trust-app">App name</label>
+            <input id="home-publisher-trust-app" class="home-unlock-input" type="text" maxlength="128" autocomplete="off" spellcheck="false" />
+            <button id="home-publisher-trust-ask" class="home-prompt-button" type="button">Request trust</button>
+          </form>
+          <div id="home-publisher-trust-launch" data-state="start">
+            <label for="home-publisher-trust-cid">Start staged app</label>
+            <input id="home-publisher-trust-cid" class="home-unlock-input" type="text" autocomplete="off" spellcheck="false" />
+            <button id="home-publisher-trust-start" class="home-prompt-button" type="button">Start</button>
+            <p id="home-publisher-trust-result" role="status" hidden></p>
+            <div id="home-publisher-trust-frame" hidden></div>
+            <button id="home-publisher-trust-refresh" class="home-prompt-button home-prompt-button-secondary" type="button">Refresh</button>
+          </div>
+          <p id="home-publisher-trust-running">Closing this panel leaves the resident running. For an isolated test, stop its foreground gateway with Ctrl+C and verify that its owned Runtime exits. Undo affects future starts. A running resident continues.</p>
           <div id="home-publisher-trust-rows"></div>
           <p id="home-publisher-trust-status" role="status" hidden></p>
           <div class="home-prompt-actions">
@@ -248,6 +264,6 @@
       <section id="home-v2-frame" role="region" aria-live="off" hidden></section>
     </div>
 
-    <script type="module" src="./home-shell-host.js?v=home-frame-publisher-20261202a"></script>
+    <script type="module" src="./home-shell-host.js?v=home-owner-launch-r1"></script>
   </body>
 </html>

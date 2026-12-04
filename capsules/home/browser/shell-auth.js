@@ -3,10 +3,10 @@ import {
   homeAuthorityToken,
   fetchJson,
   setHomeAuthorityToken,
-} from "./shell-core.js?v=home-wallpaper-20261030b";
+} from "./shell-core.js?v=home-owner-launch-r1";
 
 export { setHomeAuthorityToken };
-import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js?v=home-publisher-trust-r3";
+import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js?v=home-owner-launch-r1";
 // The passkey ceremony binds to the Home token presented at step-up begin. A
 // session refresh while the prompt is open rotates the current token, so the
 // card captures it before the ceremony and presents the captured token on the
@@ -26,6 +26,7 @@ const publisherTrustPrompt = createPublisherTrustPrompt({
   },
   schedule: (callback, delay) => window.setInterval(callback, delay),
   unschedule: (timer) => window.clearInterval(timer),
+  fetchJson,
 });
 import { ownerRecoveryCommand } from "./owner-recovery-command.js?v=home-update-20261003a";
 
