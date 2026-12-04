@@ -6,11 +6,13 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::pin::Pin;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::Mutex as StdMutex;
+use std::task::{ready, Context, Poll};
 
 use elastos_common::ProviderAuthority;
 
@@ -964,6 +966,7 @@ impl std::fmt::Debug for Confined {
 /// One admitted worker's duplex channel. Tokio may split this value for a
 /// future pump; both halves then keep this owner alive. Dropping the channel
 /// closes both pipe ends and drops the bridge's existing child/reaper owner.
+/// Shutdown flushes and closes worker stdin while stdout remains readable.
 /// The channel has no cloning or second-take operation.
 pub struct WorkerChannel {
     io: ProviderIo,
@@ -972,35 +975,33 @@ pub struct WorkerChannel {
 
 impl tokio::io::AsyncRead for WorkerChannel {
     fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buffer: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.io.reader).poll_read(cx, buffer)
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io.reader).poll_read(cx, buffer)
     }
 }
 
 impl AsyncWrite for WorkerChannel {
     fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.io.writer).poll_write(cx, bytes)
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io.writer).poll_write(cx, bytes)
     }
 
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.io.writer).poll_flush(cx)
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io.writer).poll_flush(cx)
     }
 
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.io.writer).poll_shutdown(cx)
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        // File::poll_shutdown only flushes a pipe. Settle buffered writes,
+        // then drop the write end so the worker sees EOF with the reader alive.
+        let result = ready!(Pin::new(&mut self.io.writer).poll_flush(cx));
+        self.io.writer = Box::new(tokio::io::sink());
+        Poll::Ready(result)
     }
 }
 

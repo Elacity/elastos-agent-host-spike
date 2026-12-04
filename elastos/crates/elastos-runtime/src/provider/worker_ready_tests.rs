@@ -335,6 +335,55 @@ int main(void) {
     }
 
     #[tokio::test]
+    async fn p213_channel_shutdown_delivers_stdin_eof_with_reader_alive() {
+        use tokio::io::AsyncReadExt;
+        let stdio = ProviderBridge::protocol_pipes().unwrap();
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "while IFS= read -r line; do printf '%s\\n' \"$line\"; done; printf 'stdin EOF observed\\n'",
+            ])
+            .stdin(std::process::Stdio::from(stdio.stdin))
+            .stdout(std::process::Stdio::from(stdio.stdout))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut bridge = ProviderBridge::from_io(
+            tokio::io::BufReader::new(tokio::fs::File::from_std(std::fs::File::from(
+                stdio.from_child,
+            ))),
+            tokio::fs::File::from_std(std::fs::File::from(stdio.to_child)),
+        );
+        bridge.tail.worker = true;
+        let channel = Confined::from_ready_worker(bridge)
+            .into_worker_channel()
+            .unwrap();
+        let (mut reader, mut writer) = tokio::io::split(channel);
+        writer.write_all(b"queued before shutdown\n").await.unwrap();
+        // File writes can still be pending here. Shutdown must flush, then
+        // close stdin even though both halves remain owned by this test.
+        tokio::time::timeout(Duration::from_secs(3), writer.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        writer.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        let received =
+            tokio::time::timeout(Duration::from_secs(3), reader.read_to_end(&mut reply)).await;
+        // Reap even on regression failure, before reporting the timeout.
+        if received.is_err() {
+            child.kill().await.unwrap();
+        }
+        let status = child.wait().await.unwrap();
+        received
+            .expect("worker must observe stdin EOF while reader stays alive")
+            .unwrap();
+        assert!(status.success(), "worker exit status");
+        assert_eq!(reply, b"queued before shutdown\nstdin EOF observed\n");
+        drop((reader, writer));
+    }
+
+    #[tokio::test]
     async fn p213_one_admitted_child_one_channel() {
         use tokio::io::AsyncReadExt;
         let (confined, pid, ids) = admitted_channel().await;
