@@ -169,6 +169,10 @@ impl ChainProvider {
         method: &str,
         params: Value,
     ) -> Result<Value, Response> {
+        #[cfg(test)]
+        if let Some(rpc) = self.offline_rpc {
+            return Ok(rpc(method, params));
+        }
         let response = self
             .client
             .post(&network.rpc_url)

@@ -239,4 +239,101 @@ mod uf_transaction_refusal_tests {
             reason
         );
     }
+    mod play_batch_anchor {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/play-batch-anchor.rs"
+        ));
+    }
+
+    #[test]
+    fn esc_play_batch_prepared_and_offline_signed() {
+        use play_batch_anchor::FIXTURE_ROOT as ROOT;
+        // Existing public test-vector-only key. Direct signer call creates no account.
+        let key = SigningKey::from_slice(&[7_u8; 32]).unwrap();
+        let sender = "0x4a62316623ad457f02cdc5d997ded67a383ec569";
+        let mut req = request(21);
+        req.address = sender.into();
+        req.chain_namespace = "eip155:21".into();
+        req.payload["from"] = json!(sender);
+        req.payload["to"] = json!(sender);
+        req.payload["nonce"] = json!("0x7");
+        req.payload["gas_price"] = json!("0x3b9aca00");
+        req.payload["gas_limit"] = json!("0x5578");
+        req.payload["data"] = json!(format!(
+            "0x454c4153544f535f504c41595f42415443485f56310000000003{}",
+            hex::encode(ROOT)
+        ));
+        let evidence =
+            play_batch_anchor::prepare(3, &ROOT, sender, |_| req.payload.clone()).unwrap();
+        req.payload = evidence["intent"].clone();
+        let (raw, result) = sign_eip155_legacy_transaction(&key, &req).unwrap();
+        let bytes = hex::decode(&raw[2..]).unwrap();
+        let hash = format!("0x{}", hex::encode(Keccak256::digest(&bytes)));
+        assert_eq!(result["transaction_hash"], hash);
+        assert_eq!(
+            hash,
+            "0x16a82e3737350e3d4724522ac967030b06ea9f35e6efef3ba74862e115d8bc55"
+        );
+        // Decode the actual wire transaction independently of the signer's RLP encoder.
+        fn item(input: &mut &[u8]) -> Vec<u8> {
+            let prefix = input[0];
+            let (offset, len) = match prefix {
+                0x00..=0x7f => (0, 1),
+                0x80..=0xb7 => (1, usize::from(prefix - 0x80)),
+                0xb8 => (2, usize::from(input[1])),
+                _ => panic!("unexpected RLP string"),
+            };
+            let value = input[offset..offset + len].to_vec();
+            *input = &input[offset + len..];
+            value
+        }
+        assert_eq!(bytes[0], 0xf8);
+        assert_eq!(usize::from(bytes[1]), bytes.len() - 2);
+        let mut input = &bytes[2..];
+        let fields: Vec<_> = (0..9).map(|_| item(&mut input)).collect();
+        assert!(input.is_empty());
+        assert_eq!(fields[0], [7]);
+        assert_eq!(fields[1], [0x3b, 0x9a, 0xca, 0x00]);
+        assert_eq!(fields[2], [0x55, 0x78]);
+        assert_eq!(fields[3], hex::decode(&sender[2..]).unwrap());
+        assert!(fields[4].is_empty());
+        assert_eq!(fields[5], payload_hex_bytes(&req.payload, "data").unwrap());
+        let mut signing: Vec<_> = fields[..6].iter().map(|v| rlp_bytes(v)).collect();
+        signing.extend([rlp_u64(21), rlp_bytes(&[]), rlp_bytes(&[])]);
+        let digest = Keccak256::digest(rlp_list(&signing));
+        let v = fields[6][0];
+        assert!([77, 78].contains(&v));
+        let signature = k256::ecdsa::Signature::from_scalars(
+            <[u8; 32]>::try_from(fields[7].as_slice()).unwrap(),
+            <[u8; 32]>::try_from(fields[8].as_slice()).unwrap(),
+        )
+        .unwrap();
+        let recovered = k256::ecdsa::VerifyingKey::recover_from_prehash(
+            &digest,
+            &signature,
+            k256::ecdsa::RecoveryId::from_byte(v - 77).unwrap(),
+        )
+        .unwrap();
+        let address = Keccak256::digest(&recovered.to_encoded_point(false).as_bytes()[1..]);
+        assert_eq!(format!("0x{}", hex::encode(&address[12..])), sender);
+        println!(
+            "{}",
+            json!({"batch": evidence, "signed_transaction": raw, "result": result})
+        );
+        for (field, value) in [
+            ("chain_id", json!(20)),
+            ("data", json!("0x")),
+            ("gas_limit", json!("0x5208")),
+        ] {
+            let mut changed = req.payload.clone();
+            changed[field] = value;
+            assert!(play_batch_anchor::prepare(3, &ROOT, sender, |_| changed).is_err());
+        }
+        let check =
+            |count, root| play_batch_anchor::prepare(count, root, sender, |_| req.payload.clone());
+        assert!(check(3, &[0xac; 32]).is_err());
+        assert!(check(4, &ROOT).is_err());
+        assert!(play_batch_anchor::prepare(0, &ROOT, sender, |_| panic!("empty batch")).is_err());
+    }
 }

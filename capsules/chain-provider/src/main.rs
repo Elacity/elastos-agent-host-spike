@@ -80,6 +80,8 @@ struct ChainProvider {
     bitcoin_rpc_user: Option<String>,
     bitcoin_rpc_password: Option<String>,
     now_unix_seconds: fn() -> u64,
+    #[cfg(test)]
+    offline_rpc: Option<fn(&str, Value) -> Value>,
 }
 
 impl ChainProvider {
@@ -109,6 +111,8 @@ impl ChainProvider {
             bitcoin_rpc_user: None,
             bitcoin_rpc_password: None,
             now_unix_seconds: now_ts,
+            #[cfg(test)]
+            offline_rpc: None,
         }
     }
 

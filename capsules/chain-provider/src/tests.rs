@@ -5711,3 +5711,47 @@ fn protected_content_rights_evidence_pins_lagging_sources_to_the_lowest_finalize
         other => panic!("expected pinned corroboration to succeed, got {other:?}"),
     }
 }
+
+mod play_batch_anchor {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/play-batch-anchor.rs"
+    ));
+}
+
+#[test]
+fn esc_play_batch_prepared_and_offline_signed() {
+    use play_batch_anchor::FIXTURE_ROOT as ROOT;
+    const SENDER: &str = "0x4a62316623ad457f02cdc5d997ded67a383ec569";
+    let mut provider = provider_with_rpc("https://offline.invalid".into());
+    provider.networks[0].id = "esc-testnet".into();
+    provider.networks[0].chain_id = Some(21);
+    provider.offline_rpc = Some(|method, params| match method {
+        "eth_getTransactionCount" => {
+            assert_eq!(params, json!([SENDER, "pending"]));
+            json!("0x7")
+        }
+        "eth_gasPrice" => {
+            assert_eq!(params, json!([]));
+            json!("0x3b9aca00")
+        }
+        "eth_estimateGas" => {
+            assert_eq!(
+                params,
+                json!([{"from": SENDER, "to": SENDER, "value": "0x0",
+                "data": format!("0x454c4153544f535f504c41595f42415443485f56310000000003{}", encode_hex(&ROOT))}])
+            );
+            json!("0x5578") // 21880: 21000 + 54 nonzero bytes * 16 + 4 zero bytes * 4.
+        }
+        other => panic!("unexpected offline RPC: {other}"),
+    });
+    let evidence = play_batch_anchor::prepare(3, &ROOT, SENDER, |op| {
+        ok_data(provider.handle(serde_json::from_value(op).unwrap()))
+    })
+    .unwrap();
+    assert_eq!(evidence["state"], "pending");
+    assert_eq!(evidence["count"], 3);
+    assert_eq!(evidence["root"], encode_hex(&ROOT));
+    assert_eq!(evidence["intent"]["gas_limit"], "0x5578");
+    assert_eq!(evidence["intent"]["chain_id"], 21);
+}
