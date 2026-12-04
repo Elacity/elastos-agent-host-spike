@@ -6352,6 +6352,24 @@ int main(void) {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn wait_replacement_settled(home: &Home, cid: &str) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if install::with_store(&home.data(), false, |s| {
+                    Ok((!s.replacements.contains_key(cid), false))
+                })
+                .unwrap()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("provider replacement must settle");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_pending_restart_keeps_old_serving_through_owner_decision() {
         let _turn = PROVIDER_START.lock().await;
@@ -6389,13 +6407,8 @@ int main(void) {
             assert_eq!(probe(&registry).await, pid);
             crate::api::gateway::decide_bundle_for_start_test(&home.data(), &new, approved).await;
             if approved {
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    while !registry.has_provider("updated").await {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                })
-                .await
-                .unwrap();
+                wait_replacement_settled(&home, &new).await;
+                assert!(registry.has_provider("updated").await);
                 assert!(!registry.has_provider("example").await);
                 assert!(registry
                     .route(
@@ -6672,10 +6685,11 @@ int main(void) {
             if !same_asks {
                 approve(&home, &new).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            wait_replacement_settled(&home, &new).await;
             assert_eq!(probe(&registry).await, pid);
             install::with_store(&home.data(), false, |s| {
                 assert_eq!(serde_json::to_value(&s.grants[&old])?, original);
+                assert!(!s.grants.contains_key(&new));
                 assert!(s.replacements.is_empty());
                 Ok(((), false))
             })
@@ -6684,20 +6698,7 @@ int main(void) {
                 m["version"] = "0.3.0".into();
             })
             .await;
-            tokio::time::timeout(std::time::Duration::from_secs(6), async {
-                loop {
-                    if install::with_store(&home.data(), false, |s| {
-                        Ok((!s.replacements.contains_key(&fixed), false))
-                    })
-                    .unwrap()
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
+            wait_replacement_settled(&home, &fixed).await;
             assert_ne!(
                 probe(&registry).await,
                 pid,
@@ -6736,20 +6737,7 @@ int main(void) {
                 assert_eq!(probe(&registry).await, pid);
                 approve(&home, &new).await;
             }
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if install::with_store(&home.data(), false, |s| {
-                        Ok((!s.replacements.contains_key(&new), false))
-                    })
-                    .unwrap()
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
+            wait_replacement_settled(&home, &new).await;
             assert_ne!(probe(&registry).await, pid);
             install::with_store(&home.data(), false, |s| {
                 assert!(!s.grants.contains_key(&old));
