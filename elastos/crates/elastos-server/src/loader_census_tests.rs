@@ -66,9 +66,9 @@ fn provider_checks(windows: bool, function: &str) -> &'static str {
         "register_protect_provider" | "register_availability_provider_plane" | "register_ipfs_provider_plane_with_role" =>
             "CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6",
         "get_tunnel_bridge" | "get_site_bridge" =>
-            "verify_component_binary reaches installed_component_entry: no platform entry for Windows; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6",
+            "verify_component_binary reaches installed_component_entry: dev/override path refuses first for a non-installed path (including PATH files); installed paths then report no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6",
         "setup_server_infrastructure_impl" =>
-            "resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum; local verify_provider_binary reaches installed_component_entry: no platform entry for Windows; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6",
+            "resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum; local verify_provider_binary reaches installed_component_entry: dev/override path refuses first for a non-installed path (including PATH files); installed paths then report no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6",
         _ =>
             "resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6",
     }
@@ -83,6 +83,8 @@ fn provider_verified_when(windows: bool, function: &str) -> &'static str {
             "Windows isolation guard refuses before signed admission or ProviderBridge::spawn",
         "register_protect_provider" | "register_availability_provider_plane" | "register_ipfs_provider_plane_with_role" =>
             "signed admission is attempted while the spawn argument is built, before ProviderBridge::spawn; verify_at_spawn refuses without opening the provider file",
+        "get_tunnel_bridge" | "get_site_bridge" | "setup_server_infrastructure_impl" =>
+            "dev/override path refuses first where component verification selects a non-installed path; otherwise Windows platform lookup refuses before provider file open, signed admission or ProviderBridge::spawn",
         _ => "Windows platform lookup refuses before provider file open, signed admission or ProviderBridge::spawn",
     }
 }
@@ -103,6 +105,7 @@ fn managed_runtime_checks(windows: bool) -> &'static str {
     }
 }
 
+/// Evaluate the supported Linux/macOS/Windows matrix only; `false` means Linux/macOS.
 fn rows() -> Vec<Row> {
     rows_for(cfg!(windows))
 }
@@ -1920,8 +1923,8 @@ fn allowed_checks(checks: &str) -> bool {
 
                 | "resolve_home_cli_renderer_program opens the renderer and reads a 64-byte header; Windows OS match refuses before signed admission"
                 | "require_isolated_provider refuses: provider process isolation is unsupported on Windows; helper pins owed by P2-2 S6"
-                | "verify_component_binary reaches installed_component_entry: no platform entry for Windows; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6"
-                | "resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum; local verify_provider_binary reaches installed_component_entry: no platform entry for Windows; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6"
+                | "verify_component_binary reaches installed_component_entry: dev/override path refuses first for a non-installed path (including PATH files); installed paths then report no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6"
+                | "resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum; local verify_provider_binary reaches installed_component_entry: dev/override path refuses first for a non-installed path (including PATH files); installed paths then report no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6"
                 | "resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6"
                 | "none"
                 | "admitted rights+checked directory+bound executable"

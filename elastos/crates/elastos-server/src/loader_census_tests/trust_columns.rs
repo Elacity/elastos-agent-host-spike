@@ -58,6 +58,7 @@ fn managed_runtime_trust_root(windows: bool) -> &'static str {
     }
 }
 
+/// Evaluate the supported Linux/macOS/Windows matrix only; `false` means Linux/macOS.
 fn columns() -> Vec<TrustColumn> {
     columns_for(cfg!(windows))
 }
@@ -1694,9 +1695,9 @@ fn assert_corrected_claims_for(listed: &[super::Row], columns: &[TrustColumn], w
                     "register_protect_provider" | "register_availability_provider_plane" | "register_ipfs_provider_plane_with_role" =>
                         &["CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check", "helper pins owed by P2-2 S6"],
                     "get_tunnel_bridge" | "get_site_bridge" =>
-                        &["verify_component_binary reaches installed_component_entry: no platform entry for Windows", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
+                        &["verify_component_binary reaches installed_component_entry: dev/override path refuses first for a non-installed path (including PATH files); installed paths then report no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
                     "setup_server_infrastructure_impl" =>
-                        &["resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum", "local verify_provider_binary reaches installed_component_entry: no platform entry for Windows", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
+                        &["resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum", "local verify_provider_binary reaches installed_component_entry: dev/override path refuses first for a non-installed path (including PATH files); installed paths then report no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
                     _ =>
                         &["resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
                 }
@@ -1707,6 +1708,8 @@ fn assert_corrected_claims_for(listed: &[super::Row], columns: &[TrustColumn], w
                         "Windows isolation guard refuses before signed admission or ProviderBridge::spawn",
                     "register_protect_provider" | "register_availability_provider_plane" | "register_ipfs_provider_plane_with_role" =>
                         "signed admission is attempted while the spawn argument is built, before ProviderBridge::spawn; verify_at_spawn refuses without opening the provider file",
+                    "get_tunnel_bridge" | "get_site_bridge" | "setup_server_infrastructure_impl" =>
+                        "dev/override path refuses first where component verification selects a non-installed path; otherwise Windows platform lookup refuses before provider file open, signed admission or ProviderBridge::spawn",
                     _ => "Windows platform lookup refuses before provider file open, signed admission or ProviderBridge::spawn",
                 };
                 assert_eq!(
@@ -1726,6 +1729,20 @@ fn assert_corrected_claims_for(listed: &[super::Row], columns: &[TrustColumn], w
                     );
                 }
             }
+        }
+        if function == "run_home_cli_renderer" {
+            let (checks, root, when) = if windows {
+                (
+                    "resolve_home_cli_renderer_program opens the renderer and reads a 64-byte header; Windows OS match refuses before signed admission",
+                    "none",
+                    "Home CLI renderer is an invalid native executable; Windows refuses after header read, before signed admission",
+                )
+            } else {
+                ("checksum", "release-signature", "at-every-start")
+            };
+            assert_eq!(row.checks, checks, "independent renderer checks");
+            assert_eq!(column.trust_root, root, "independent renderer root");
+            assert_eq!(column.verified_when, when, "independent renderer timing");
         }
         if function == "shell_capsule_command" {
             assert!(
@@ -2282,7 +2299,7 @@ fn assert_trust_column_counts(windows: bool) {
     );
     // Windows refuses 3 own commands, 2 managed starts, 13 provider rows,
     // and 1 renderer without a successful signed admission. Count the isolation,
-    // platform-lookup and verify_at_spawn refusal timings separately.
+    // dev-path, platform-lookup and verify_at_spawn refusal timings separately.
     let refused_signed_starts = if windows { 19 } else { 0 };
     assert_eq!(roots.get("none"), Some(&(44 + refused_signed_starts)));
     assert_eq!(
@@ -2317,7 +2334,14 @@ fn assert_trust_column_counts(windows: bool) {
         );
         assert_eq!(
             times.get(super::provider_verified_when(true, "get_tunnel_bridge")),
-            Some(&8)
+            Some(&4)
+        );
+        assert_eq!(
+            times.get(super::provider_verified_when(
+                true,
+                "get_operator_ipfs_bridge"
+            )),
+            Some(&4)
         );
     }
     assert_eq!(
@@ -2577,6 +2601,99 @@ fn windows_provider_binds() -> Vec<(&'static str, &'static str, String)> {
     ] {
         bind(file, function, needle);
     }
+    let infra = "elastos-server/src/server_infra.rs";
+    for name in [
+        "localhost-provider",
+        "content-block-graph-provider",
+        "object-provider",
+        "webspace-provider",
+        "ipfs-provider",
+        "model-provider",
+        "chain-provider",
+        "net-provider",
+        "exit-provider",
+        "browser-engine-adapter",
+    ] {
+        bind(
+            infra,
+            "setup_server_infrastructure_impl",
+            &format!("binaries::resolve_verified_native_provider_binary(\"{name}\")"),
+        );
+    }
+    bind(
+        infra,
+        "setup_server_infrastructure_impl",
+        "binaries::resolve_verified_native_provider_binary(MEDIA_PROVIDER_ID)",
+    );
+    for name in [
+        "availability-provider",
+        "browser-local-exit",
+        "drm-provider",
+        "rights-provider",
+        "key-provider",
+        "decrypt-provider",
+        "protected-content-decrypt-provider",
+        "protected-content-protect-provider",
+        "custody-provider",
+    ] {
+        bind(
+            infra,
+            "setup_server_infrastructure_impl",
+            &format!("verify_provider_binary(\"{name}\", &path)"),
+        );
+    }
+    let home = "elastos-server/src/home_cmd.rs";
+    for needle in [
+        "let renderer = resolve_home_cli_renderer_program(data_dir)?;",
+        "crate::setup::verify_installed_component_start(data_dir, HOME_CLI_CAPSULE_NAME, &renderer)?",
+    ] {
+        bind(home, "run_home_cli_renderer", needle);
+    }
+    for needle in [
+        "let mut header = [0u8; 64];",
+        "fs::File::open(&installed)?",
+        ".read_exact(&mut header)",
+        "let native = match (std::env::consts::OS, std::env::consts::ARCH)",
+        "_ => false,",
+        "if !native {\n        anyhow::bail!(\n            \"Home CLI renderer is an invalid native executable: {}\"",
+    ] {
+        bind(home, "resolve_home_cli_renderer_program", needle);
+    }
+    let setup = "elastos-server/src/setup.rs";
+    // Pin the complete OS/architecture mapping, including the Windows fallbacks.
+    bind(
+        setup,
+        "detect_platform",
+        r#"let os = if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "unknown"
+    };
+
+    let arch = if cfg!(target_arch = "x86_64") {
+        "amd64"
+    } else if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "unknown"
+    };
+
+    format!("{}-{}", os, arch)"#,
+    );
+    for needle in [
+        "let Some(install_root) = installed_component_root_for_path(data_dir, name, path) else {",
+        "anyhow::bail!(\n            \"{} must resolve from an installed runtime path, got dev/override path {}\"",
+        "let platform = detect_platform();",
+    ] {
+        bind(setup, "installed_component_entry", needle);
+    }
+    bind(
+        "elastos-server/src/binaries.rs",
+        "find_installed_provider_binary",
+        "if let Some(path_dirs) = std::env::var_os(\"PATH\")",
+    );
     binds
 }
 
@@ -2594,6 +2711,36 @@ fn assert_windows_provider_sources(sources: &BTreeMap<String, String>) {
     }
     // The resolver and installed component lookup each return before byte checks.
     for (file, function, first, later) in [
+        (
+            "elastos-server/src/home_cmd.rs",
+            "run_home_cli_renderer",
+            "resolve_home_cli_renderer_program(data_dir)?",
+            "verify_installed_component_start(",
+        ),
+        (
+            "elastos-server/src/home_cmd.rs",
+            "resolve_home_cli_renderer_program",
+            "let mut header = [0u8; 64];",
+            "fs::File::open(&installed)?",
+        ),
+        (
+            "elastos-server/src/home_cmd.rs",
+            "resolve_home_cli_renderer_program",
+            ".read_exact(&mut header)",
+            "let native = match",
+        ),
+        (
+            "elastos-server/src/home_cmd.rs",
+            "resolve_home_cli_renderer_program",
+            "_ => false,",
+            "if !native {",
+        ),
+        (
+            "elastos-server/src/setup.rs",
+            "installed_component_entry",
+            "got dev/override path",
+            "let platform = detect_platform();",
+        ),
         (
             "elastos-server/src/binaries.rs",
             "resolve_verified_native_row_with_bin_dir",
@@ -2677,6 +2824,63 @@ fn windows_first_refusal_source_binds_reject_each_removed_gate() {
             "unexpected panic: {message}"
         );
     }
+}
+
+#[test]
+fn windows_platform_rows_reject_the_old_windows_token() {
+    let listed = super::rows_for(true);
+    let overlay = columns_for(true);
+    let mut plants = 0;
+    for (i, row) in listed.iter().enumerate().filter(|(_, row)| {
+        row.checks
+            .contains("no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown")
+    }) {
+        let mut wrong = listed.clone();
+        // Row metadata uses static strings; retain each small planted value for this test.
+        wrong[i].checks = Box::leak(
+            row.checks
+                .replace("unknown-amd64 / unknown-arm64 / unknown-unknown", "Windows")
+                .into_boxed_str(),
+        );
+        let mut columns = overlay.clone();
+        let column = columns
+            .iter_mut()
+            .find(|column| {
+                column.file == row.file
+                    && column.function == row.function
+                    && column.call == row.call
+            })
+            .unwrap();
+        column.evidence = wrong[i].checks.to_owned();
+        assert!(
+            std::panic::catch_unwind(|| {
+                assert_corrected_claims_for(&wrong, &columns, true);
+            })
+            .is_err(),
+            "old platform token accepted: {}::{}",
+            row.file,
+            row.function
+        );
+        plants += 1;
+    }
+    assert_eq!(plants, 4);
+}
+
+#[test]
+fn windows_renderer_rejects_signed_admission_before_resolution() {
+    let mut sources = source::production_sources();
+    assert_windows_provider_sources(&sources);
+    let text = sources.get_mut("elastos-server/src/home_cmd.rs").unwrap();
+    let resolver = "let renderer = resolve_home_cli_renderer_program(data_dir)?;";
+    let admission = "let prepared =\n        crate::setup::verify_installed_component_start(data_dir, HOME_CLI_CAPSULE_NAME, &renderer)?;";
+    let ordered = format!("{resolver}\n    {admission}");
+    assert_eq!(text.matches(&ordered).count(), 1);
+    *text = text.replace(&ordered, &format!("{admission}\n    {resolver}"));
+    let panic = std::panic::catch_unwind(|| assert_windows_provider_sources(&sources))
+        .expect_err("renderer admission reorder must fail");
+    assert!(panic.downcast_ref::<String>().unwrap().contains(
+        "Windows refusal order changed: elastos-server/src/home_cmd.rs::run_home_cli_renderer"
+    ));
 }
 
 #[test]
