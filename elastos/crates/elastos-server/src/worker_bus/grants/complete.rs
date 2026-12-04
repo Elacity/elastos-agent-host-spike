@@ -26,6 +26,13 @@ impl super::HomeGrants {
             .contains(&token_id);
         let (handle, pipe) = {
             let mut books = self.books.lock().unwrap_or_else(|err| err.into_inner());
+            let ended = self
+                .ended_workers
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if ended.iter().any(|id| id == &req.activation) {
+                return Err(GrantDeny::Closed);
+            }
             if self.full.load(Ordering::Acquire) {
                 return Err(GrantDeny::Full);
             }
@@ -36,10 +43,11 @@ impl super::HomeGrants {
             if book.by_handle.len() >= super::MAX_HANDLES {
                 return Err(GrantDeny::Full);
             }
-            if book.closed || book.ended {
+            if book.ending || book.closed || book.ended {
                 return Err(GrantDeny::Closed);
             }
             if !still
+                || req.generation == 0
                 || book.generation != req.generation
                 || tombstone
                 || req.cancelled.load(Ordering::Acquire)

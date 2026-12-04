@@ -1130,6 +1130,84 @@ fn r2_m3_pipe_budget_releases_and_bounds_keys() {
 }
 
 #[tokio::test]
+async fn r6_removed_worker_capture_cannot_install_grants() {
+    let grants = HomeGrants::new();
+    let runtime = manager();
+    grants.bind_worker("removed").await.unwrap();
+    let old = grants.capture("removed");
+    grants.remove_activation("removed", old).await;
+    assert_eq!(grants.book_count_for_test(), 0);
+    assert_eq!(grants.ended_count_for_test(), 1);
+
+    let captured = grants.capture("removed");
+    let result = grants
+        .complete(
+            request("removed", mint(&runtime, "removed", None), captured),
+            &runtime,
+        )
+        .await;
+    assert!(matches!(result, Err(GrantDeny::Closed)));
+    assert_eq!(captured, 0);
+    assert_eq!(grants.book_count_for_test(), 0);
+    assert_eq!(grants.handle_count("removed"), 0);
+    assert_eq!(grants.worker_posture("removed"), WorkerPosture::Ended);
+    assert_eq!(grants.bind_worker("removed").await, Err(GrantDeny::Closed));
+}
+
+#[tokio::test]
+async fn r6_closed_book_capture_refuses_while_book_is_retained() {
+    let grants = HomeGrants::new();
+    let runtime = manager();
+    grants.bind_worker("closed").await.unwrap();
+    let old = grants.capture("closed");
+    grants.close("closed").await;
+    assert_eq!(grants.book_count_for_test(), 1);
+    assert_eq!(grants.ended_count_for_test(), 0);
+    assert_eq!(grants.capture("closed"), 0);
+    for generation in [0, old] {
+        assert!(matches!(
+            grants
+                .complete(
+                    request("closed", mint(&runtime, "closed", None), generation),
+                    &runtime
+                )
+                .await,
+            Err(GrantDeny::Closed)
+        ));
+    }
+    assert_eq!(grants.handle_count("closed"), 0);
+    assert_eq!(grants.worker_posture("closed"), WorkerPosture::Ended);
+}
+
+#[tokio::test]
+async fn r6_complete_requires_a_current_live_generation() {
+    let grants = HomeGrants::new();
+    let runtime = manager();
+    let captured = grants.capture("live");
+    assert!(captured > 0);
+    for (activation, generation) in [("missing", captured), ("live", 0), ("live", captured + 1)] {
+        assert!(matches!(
+            grants
+                .complete(
+                    request(activation, mint(&runtime, activation, None), generation),
+                    &runtime
+                )
+                .await,
+            Err(GrantDeny::Refused)
+        ));
+    }
+    assert_eq!(grants.handle_count("live"), 0);
+    grants
+        .complete(
+            request("live", mint(&runtime, "live", None), captured),
+            &runtime,
+        )
+        .await
+        .unwrap();
+    assert_eq!(grants.handle_count("live"), 1);
+}
+
+#[tokio::test]
 async fn r2_m3_grant_books_and_handles_are_bounded_and_released() {
     let grants = HomeGrants::new();
     let runtime = manager();
@@ -1141,23 +1219,29 @@ async fn r2_m3_grant_books_and_handles_are_bounded_and_released() {
     assert_eq!(grants.bind_worker("overflow").await, Err(GrantDeny::Full));
     let old = grants.capture("0");
     grants.remove_activation("0", old).await;
-    let fresh = grants.capture("0");
+    let fresh = grants.capture("fresh");
     assert!(fresh > old);
     assert!(matches!(
         grants
             .complete(request("0", mint(&runtime, "0", None), old), &runtime)
             .await,
-        Err(GrantDeny::Refused)
+        Err(GrantDeny::Closed)
     ));
     for _ in 0..super::grants::MAX_HANDLES {
         grants
-            .complete(request("0", mint(&runtime, "0", None), fresh), &runtime)
+            .complete(
+                request("fresh", mint(&runtime, "fresh", None), fresh),
+                &runtime,
+            )
             .await
             .unwrap();
     }
     assert!(matches!(
         grants
-            .complete(request("0", mint(&runtime, "0", None), fresh), &runtime)
+            .complete(
+                request("fresh", mint(&runtime, "fresh", None), fresh),
+                &runtime
+            )
             .await,
         Err(GrantDeny::Full)
     ));

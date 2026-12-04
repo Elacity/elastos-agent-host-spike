@@ -292,8 +292,21 @@ impl HomeGrants {
         }
     }
 
+    /// Capture the current grant generation. Zero refuses a closed lifetime
+    /// or a full book; retained ended worker IDs stay closed after removal.
     pub fn capture(&self, activation: &str) -> u64 {
         let mut books = self.books.lock().unwrap_or_else(|err| err.into_inner());
+        let ended = self
+            .ended_workers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if ended.iter().any(|id| id == activation)
+            || books
+                .get(activation)
+                .is_some_and(|book| book.ending || book.ended || book.closed)
+        {
+            return 0;
+        }
         if self.full.load(Ordering::Acquire)
             || (books.len() >= MAX_BOOKS && !books.contains_key(activation))
         {
