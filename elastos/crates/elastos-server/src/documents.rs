@@ -1893,6 +1893,76 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn document_launch_unprotected_notes_with_envelope_words_open() {
+        let dir = test_home();
+        let root = documents_principal_root_uri(dir.path(), TEST_PRINCIPAL).unwrap();
+        for (name, text) in [
+            ("ciphertext.md", "A note about \"ciphertext\"."),
+            ("data-key.txt", "A note about \"data_key_id\"."),
+        ] {
+            let uri = format!("{root}/Documents/{name}");
+            let path =
+                rooted_localhost_fs_path(dir.path(), uri.strip_prefix("localhost://").unwrap())
+                    .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::auth::write_principal_root_object(
+                dir.path(),
+                TEST_PRINCIPAL,
+                &root,
+                &uri,
+                &path,
+                text.as_bytes(),
+            )
+            .unwrap();
+            authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &uri).unwrap();
+            assert_eq!(
+                crate::auth::read_principal_root_object(
+                    dir.path(),
+                    TEST_PRINCIPAL,
+                    &root,
+                    &uri,
+                    &path,
+                )
+                .unwrap(),
+                text.as_bytes(),
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_noncanonical_protected_envelope_opens() {
+        let dir = test_home();
+        let root = crate::auth::store_test_principal_root_protection(dir.path(), TEST_PRINCIPAL)
+            .localhost_root;
+        let uri = format!("{root}/Documents/note.md");
+        let path = rooted_localhost_fs_path(dir.path(), uri.strip_prefix("localhost://").unwrap())
+            .unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            dir.path(),
+            TEST_PRINCIPAL,
+            &root,
+            &uri,
+            &path,
+            b"protected note",
+        )
+        .unwrap();
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
+        authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &uri).unwrap();
+        assert_eq!(
+            crate::auth::read_principal_root_object(
+                dir.path(), TEST_PRINCIPAL, &root, &uri, &path,
+            )
+            .unwrap(),
+            b"protected note",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn document_launch_imported_extensions_require_managed_metadata() {
         let dir = test_home();
         for file_name in ["config.json", "notes.markdown", "report.csv"] {

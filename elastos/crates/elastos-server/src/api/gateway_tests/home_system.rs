@@ -16775,12 +16775,16 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     use std::sync::Arc;
     use std::time::Duration;
 
+    let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let child_data_dir = dir
         .path()
         .join("managed-runtimes/home/home/.local/share/elastos");
     std::fs::create_dir_all(&child_data_dir).unwrap();
-    let _auth = set_test_home_launch_auth_data_dir(dir.path());
+    let _auth = EnvRestore::set(
+        HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
+        dir.path().to_str().unwrap().to_string(),
+    );
     // The managed Runtime owns child storage; Home owns auth and document data.
     assert!(!child_data_dir.join("auth-state.json").exists());
     assert!(!child_data_dir.join("localhost").exists());
@@ -16789,21 +16793,24 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     // of the signed capsule admission configured below.
     std::fs::write(dir.path().join("config.toml"), "dev_mode = true\n").unwrap();
     let state = test_state(dir.path());
-    // Use the fixture Home signer identity for admission without process-wide
-    // trusted-signer environment changes. Auth and objects stay only in Home.
-    elastos_identity::load_or_create_did(dir.path()).unwrap();
-    elastos_identity::load_or_create_did(&child_data_dir).unwrap();
-    std::fs::copy(
-        elastos_identity::device_key_path(dir.path()),
-        elastos_identity::device_key_path(&child_data_dir),
-    )
+    // Publish Home trust exactly as runtime_control does for a child process.
+    // The child keeps its own identity; Home owns signing, auth and objects.
+    let (_, home_did) = elastos_identity::load_or_create_did(dir.path()).unwrap();
+    let (_, child_did) = elastos_identity::load_or_create_did(&child_data_dir).unwrap();
+    assert_ne!(home_did, child_did);
+    let _signer = EnvRestore::set(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, home_did.clone());
+    // A fresh thread has no fixture thread-local overrides, like the HTTP task.
+    let child = child_data_dir.clone();
+    let (auth_dir, signer) = std::thread::spawn(move || {
+        (
+            home_launch_auth_data_dir(&child),
+            load_existing_gateway_runtime_did(&child),
+        )
+    })
+    .join()
     .unwrap();
-    assert_eq!(
-        elastos_identity::load_existing_did(&child_data_dir)
-            .unwrap()
-            .1,
-        elastos_identity::load_existing_did(dir.path()).unwrap().1,
-    );
+    assert_eq!(auth_dir, dir.path());
+    assert_eq!(signer.as_deref(), Some(home_did.as_str()));
     let owner = passkey_authority(dir.path());
     let foreign = passkey_authority_with_name_role_credential(
         dir.path(),
