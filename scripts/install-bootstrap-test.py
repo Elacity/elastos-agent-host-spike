@@ -440,15 +440,34 @@ class ShellTests(unittest.TestCase):
         started, real_popen = [], subprocess.Popen
 
         def record(*args, **kwargs):
-            started.append(real_popen(*args, **kwargs))
-            return started[-1]
+            proc = real_popen(*args, **kwargs)
+            started.append(proc)
+            communicate = proc.communicate
+
+            def after_sleeper_ready(input=None, timeout=None):
+                if input is not None:
+                    proc.stdin.write(input)
+                    proc.stdin.close()
+                    proc.stdin = None
+                    # Arm the timeout only after bash has published its child.
+                    deadline = time.monotonic() + 15
+                    while not pid_file.exists():
+                        self.assertIsNone(proc.poll(), "shell exited before publishing its child")
+                        self.assertLess(time.monotonic(), deadline, "shell child did not become ready")
+                        time.sleep(0.01)
+                    self.assertGreater(int(pid_file.read_text()), 0)
+                return communicate(timeout=timeout)
+
+            proc.communicate = after_sleeper_ready
+            return proc
 
         threads = set(threading.enumerate())
         with tempfile.TemporaryDirectory(prefix="installer-terminal-") as directory:
             pid_file = Path(directory, "sleeper")
             with mock.patch.object(subprocess, "Popen", record), \
                     self.assertRaises(subprocess.TimeoutExpired):
-                shell_on_terminal('sleep 30 &\nprintf %s "$!" > "$1"\nwait\n', pid_file, timeout=3)
+                shell_on_terminal('sleep 30 &\nprintf %s "$!" > "$1.tmp" && mv "$1.tmp" "$1"\nwait\n',
+                                  pid_file, timeout=0.1)
             sleeper = int(pid_file.read_text())
         # The script is killed and reaped, its reader thread is joined, and the
         # process it started in the background is stopped too.

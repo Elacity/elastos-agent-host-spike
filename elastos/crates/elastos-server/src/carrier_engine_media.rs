@@ -1153,22 +1153,6 @@ mod tests {
         node.endpoint.close().await;
     }
 
-    /// bind(0) returns a port the kernel may hand to the next bind(0).
-    /// After close, a parallel test accepted the connect (Mac Studio, two
-    /// suite runs). Ports below the ephemeral range are not assigned that
-    /// way: macOS starts at 49152, Linux typically at 32768.
-    fn reserve_loopback_port_below_ephemeral() -> std::io::Result<(std::net::TcpListener, u16)> {
-        for port in 18_120..18_184 {
-            if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-                return Ok((listener, port));
-            }
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            "no loopback port below the ephemeral range",
-        ))
-    }
-
     #[tokio::test]
     async fn viewer_tcp_bytes_cross_runtime_carrier_and_close_exact_owner() {
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -1222,9 +1206,10 @@ mod tests {
                 "peer_did": engine.endpoint.id().to_string(),
                 "connect_ticket": super::super::local_carrier_connect_ticket(&engine.endpoint)
             });
-            // Hold the port until the ingress bind, so the listener the close
-            // check observes is this one and not a recycled ephemeral port.
-            let (reserved, port) = reserve_loopback_port_below_ephemeral().unwrap();
+            // Let the OS select a free port for this suite's single-port capacity.
+            // Release the reservation immediately before start_ingress binds it.
+            let reserved = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = reserved.local_addr().unwrap().port();
             std::fs::create_dir_all(consumer_root.path().join("config")).unwrap();
             std::fs::write(
                 consumer_root
