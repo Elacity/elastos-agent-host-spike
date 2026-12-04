@@ -81,7 +81,7 @@ impl Default for CrosvmConfig {
 }
 
 pub(crate) fn default_data_dir() -> PathBuf {
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|data| !data.is_empty()) {
         return PathBuf::from(data).join("elastos");
     }
     // Prefer $HOME, fall back to passwd entry (survives setcap/AT_SECURE)

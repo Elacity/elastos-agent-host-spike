@@ -111,4 +111,7 @@
 # +174: P2-8 slice 4: crosvm, debugfs and the TURN binary start as checked executables
 # against digests pinned in the publisher-signed release (checked_executable.rs and
 # the crosvm launch path). Measured 4 Dec 2026.
-13971
+# +111: round 3 shares installed file, channel, CID and signed-head admission,
+# supports legacy pairs, and retains verified copies through child reap.
+# Measured 4 Dec 2026 with scripts/core-size.py.
+14082

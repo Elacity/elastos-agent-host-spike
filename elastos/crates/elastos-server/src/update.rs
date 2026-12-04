@@ -246,10 +246,10 @@ pub fn verify_installed_channel(
     source: &TrustedSource,
     signed_channel: &str,
 ) -> anyhow::Result<()> {
-    if crate::sources::ALLOWED_RELEASE_CHANNELS.contains(&signed_channel) {
-        return Ok(());
-    }
-    verify_source_channel(source, signed_channel)
+    elastos_runtime::provider::release_admission::verify_installed_channel(
+        &source.channel,
+        signed_channel,
+    )
 }
 
 /// install.sh is the explicit way off a non-public channel such as the retired
@@ -271,47 +271,7 @@ fn verify_installer_channel(current: &TrustedSource, signed_channel: &str) -> an
 /// envelopes fit in one IPFS block; Kubo may encode that block as raw or as a
 /// UnixFS File in dag-pb (including the CIDv0 form used by older publishers).
 pub fn verify_release_metadata_cid(cid_text: &str, bytes: &[u8]) -> anyhow::Result<()> {
-    use sha2::Digest;
-
-    let cid = cid::Cid::try_from(cid_text)
-        .map_err(|err| anyhow::anyhow!("Invalid release metadata CID {cid_text}: {err}"))?;
-    anyhow::ensure!(
-        cid.hash().code() == 0x12 && cid.hash().digest().len() == 32,
-        "Unsupported release metadata CID hash: {cid_text}"
-    );
-    let encoded = match cid.codec() {
-        0x55 => bytes.to_vec(), // raw
-        0x70 => {
-            anyhow::ensure!(
-                !bytes.is_empty() && bytes.len() <= 256 * 1024,
-                "Release metadata is outside the supported single-block UnixFS size"
-            );
-            let mut unixfs = vec![0x08, 0x02, 0x12]; // Type=File, Data
-            append_varint(&mut unixfs, bytes.len());
-            unixfs.extend_from_slice(bytes);
-            unixfs.push(0x18); // filesize
-            append_varint(&mut unixfs, bytes.len());
-            let mut node = vec![0x0a]; // PBNode.Data
-            append_varint(&mut node, unixfs.len());
-            node.extend_from_slice(&unixfs);
-            node
-        }
-        codec => anyhow::bail!("Unsupported release metadata CID codec {codec}: {cid_text}"),
-    };
-    let digest = sha2::Sha256::digest(&encoded);
-    anyhow::ensure!(
-        digest.as_slice() == cid.hash().digest(),
-        "Release metadata bytes do not match requested CID {cid_text}"
-    );
-    Ok(())
-}
-
-fn append_varint(target: &mut Vec<u8>, mut value: usize) {
-    while value >= 0x80 {
-        target.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    target.push(value as u8);
+    elastos_namespace::verify_single_block_cid(cid_text, bytes).map_err(anyhow::Error::msg)
 }
 
 pub fn format_bytes(bytes: usize) -> String {
@@ -1148,35 +1108,11 @@ pub(crate) fn verify_release_binding(
     release_bytes: &[u8],
     release: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    use sha2::Digest;
-    let head = &head["payload"];
-    let release = &release["payload"];
-    if head["schema"].as_str() != Some("elastos.release.head/v1")
-        || release["schema"].as_str() != Some("elastos.release/v1")
-    {
-        anyhow::bail!("Release head or release schema is unsupported");
-    }
-    let expected = head["release_sha256"]
-        .as_str()
-        .filter(|value| {
-            value.len() == 64
-                && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
-        .ok_or_else(|| anyhow::anyhow!("Release head requires a lowercase SHA-256 envelope binding; ask the publisher to update its metadata"))?;
-    let actual = hex::encode(sha2::Sha256::digest(release_bytes));
-    if actual != expected {
-        anyhow::bail!("Release envelope differs from the signed head; retry after the publisher finishes updating");
-    }
-    for field in ["version", "channel"] {
-        let value = head[field]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("Release head requires a nonempty {field}"))?;
-        if release[field].as_str() != Some(value) {
-            anyhow::bail!("Release head and release {field} must match");
-        }
-    }
-    Ok(())
+    elastos_runtime::provider::release_admission::verify_release_binding(
+        head,
+        release_bytes,
+        release,
+    )
 }
 
 /// Fetches the release-pinned Community network by its pinned CID with the

@@ -10,19 +10,31 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::release_admission::{verify_installed_channel, verify_release_binding};
 use super::CheckedExecutable;
 
-fn read_json_bytes(path: &Path) -> Result<Vec<u8>> {
-    use std::os::unix::fs::OpenOptionsExt as _;
+/// The installed-release readers share no-follow, owner and hard-link admission.
+pub fn open_signed_input(path: &Path, private: bool) -> Result<fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
         .with_context(|| format!("VM helper signed input {} is unavailable", path.display()))?;
+    let metadata = file.metadata()?;
     ensure!(
-        file.metadata()?.is_file(),
-        "VM helper signed input is not a file"
+        metadata.is_file()
+            && metadata.nlink() == 1
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o7022 == 0
+            && (!private || metadata.mode() & 0o7777 == 0o600),
+        "Installed signed input has unsafe ownership or permissions"
     );
+    Ok(file)
+}
+
+fn read_json_bytes(path: &Path) -> Result<Vec<u8>> {
+    let file = open_signed_input(path, false)?;
     let mut bytes = Vec::new();
     file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
     ensure!(
@@ -32,7 +44,7 @@ fn read_json_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn verify_release(bytes: &[u8], source: &Value) -> Result<Value> {
+fn verify_envelope(bytes: &[u8], source: &Value, domain: &[u8]) -> Result<Value> {
     let envelope: Value = serde_json::from_slice(bytes)?;
     let signer = envelope["signer_did"]
         .as_str()
@@ -51,28 +63,81 @@ fn verify_release(bytes: &[u8], source: &Value) -> Result<Value> {
     )?)?;
     let payload = &envelope["payload"];
     ensure!(!payload.is_null(), "VM helper release payload is missing");
-    let canonical = serde_json::to_vec(payload)?;
     let mut hash = Sha256::new();
-    hash.update(b"elastos.release.v1\0");
-    hash.update(&canonical);
+    hash.update(domain);
+    hash.update(serde_json::to_vec(payload)?);
     key.verify_strict(&hash.finalize(), &signature)
         .context("VM helper release signature refused")?;
-    for field in ["version", "channel"] {
-        let installed = if field == "version" {
-            "installed_version"
-        } else {
-            field
-        };
-        let expected = source[installed]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("VM helper installed release identity is missing")?;
-        ensure!(
-            payload[field].as_str() == Some(expected),
-            "VM helper release {field} differs from the installed source"
-        );
-    }
     Ok(envelope)
+}
+
+fn read_release(data: &Path, source: &Value) -> Result<Value> {
+    use std::os::unix::fs::MetadataExt as _;
+    let check_dir = |path: &Path, mask: u32, private: bool| -> Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        ensure!(
+            meta.is_dir()
+                && meta.uid() == unsafe { libc::geteuid() }
+                && meta.mode() & mask == 0
+                && (!private || meta.mode() & 0o7777 == 0o700),
+            "Installed release directory has unsafe ownership or permissions"
+        );
+        Ok(())
+    };
+    check_dir(data, 0o7002, false)?;
+    let installation = data.join("installation");
+    let private = match fs::symlink_metadata(&installation) {
+        Ok(_) => {
+            check_dir(&installation, 0o7022, true)?;
+            let entries = fs::read_dir(&installation)?.collect::<std::io::Result<Vec<_>>>()?;
+            for entry in &entries {
+                ensure!(
+                    entry.file_name() == "release.json" || entry.file_name() == "release-head.json",
+                    "Installed release directory contains unexpected state"
+                );
+            }
+            !entries.is_empty()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    let root = data.join(if private { "installation" } else { "publisher" });
+    check_dir(&root, 0o7022, private)?;
+    let read = |name| -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        open_signed_input(&root.join(name), private)?
+            .take(256 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= 256 * 1024,
+            "VM helper signed input is too large"
+        );
+        Ok(bytes)
+    };
+    let head_bytes = read("release-head.json")?;
+    let head = verify_envelope(&head_bytes, source, b"elastos.release.head.v1\0")?;
+    let bytes = read("release.json")?;
+    let release = verify_envelope(&bytes, source, b"elastos.release.v1\0")?;
+    verify_release_binding(&head, &bytes, &release)?;
+    if let Some(cid) = source["head_cid"].as_str().filter(|cid| !cid.is_empty()) {
+        elastos_namespace::verify_single_block_cid(cid, &head_bytes).map_err(anyhow::Error::msg)?;
+    }
+    let cid = head["payload"]["latest_release_cid"]
+        .as_str()
+        .context("Installed release CID is missing")?;
+    elastos_namespace::verify_single_block_cid(cid, &bytes).map_err(anyhow::Error::msg)?;
+    ensure!(
+        release["payload"]["version"].as_str() == source["installed_version"].as_str()
+            && source["installed_version"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+        "VM helper release version differs from the installed source"
+    );
+    verify_installed_channel(
+        source["channel"].as_str().unwrap_or(""),
+        release["payload"]["channel"].as_str().unwrap_or(""),
+    )?;
+    Ok(release)
 }
 
 fn platforms() -> Result<(String, String)> {
@@ -125,10 +190,7 @@ pub fn checked_host_executable(data: &Path, name: &str, path: &Path) -> Result<C
             .find(|row| row["name"].as_str() == Some(selected))
     }
     .context("VM helper installed publisher source is missing")?;
-    let release = verify_release(
-        &read_json_bytes(&elastos_common::localhost::installation_release_manifest_path(data))?,
-        source,
-    )?;
+    let release = read_release(data, source)?;
     let (release_platform, component_platform) = platforms()?;
     let components = read_json_bytes(&data.join("components.json"))?;
     let descriptor = &release["payload"]["platforms"][&release_platform]["components"];
@@ -188,6 +250,11 @@ mod tests {
             let did = elastos_identity::encode_signing_key_did(&key);
             fs::create_dir(root.path().join("bin")).unwrap();
             fs::create_dir(root.path().join("installation")).unwrap();
+            fs::set_permissions(
+                root.path().join("installation"),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
             fs::write(root.path().join("bin").join(name), b"#!/bin/sh\nexit 0\n").unwrap();
             fs::set_permissions(
                 root.path().join("bin").join(name),
@@ -212,7 +279,7 @@ mod tests {
             )
             .unwrap();
             let (release_platform, _) = platforms().unwrap();
-            let payload = json!({"version": "1.0.0", "channel": "canary", "platforms": {
+            let payload = json!({"schema": "elastos.release/v1", "version": "1.0.0", "channel": "canary", "platforms": {
                 release_platform: {"components": {"sha256": hex::encode(Sha256::digest(&manifest)), "size": manifest.len()}}
             }});
             let fixture = Self { root, key, payload };
@@ -230,6 +297,26 @@ mod tests {
                 "payload": self.payload, "signer_did": elastos_identity::encode_signing_key_did(&self.key),
                 "signature": hex::encode(signature.to_bytes())
             })).unwrap()).unwrap();
+            let release = self.root.path().join("installation/release.json");
+            fs::set_permissions(&release, fs::Permissions::from_mode(0o600)).unwrap();
+            let payload = json!({"schema": "elastos.release.head/v1", "version": self.payload["version"],
+                "channel": self.payload["channel"],
+                "latest_release_cid": format!("f01551220{}", hex::encode(Sha256::digest(fs::read(&release).unwrap()))),
+                "release_sha256": hex::encode(Sha256::digest(fs::read(release).unwrap()))});
+            let mut hash = Sha256::new();
+            hash.update(b"elastos.release.head.v1\0");
+            hash.update(serde_json::to_vec(&payload).unwrap());
+            let signature = self.key.sign(&hash.finalize());
+            let head = self.root.path().join("installation/release-head.json");
+            fs::write(
+                &head,
+                serde_json::to_vec(&json!({"payload": payload,
+                "signer_did": elastos_identity::encode_signing_key_did(&self.key),
+                "signature": hex::encode(signature.to_bytes())}))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::set_permissions(head, fs::Permissions::from_mode(0o600)).unwrap();
         }
 
         fn admit(&self, name: &str) -> Result<CheckedExecutable> {
@@ -239,6 +326,99 @@ mod tests {
                 &self.root.path().join("bin").join(name),
             )
         }
+    }
+
+    #[test]
+    fn installed_helpers_admit_group_writable_home_channel_changes_and_legacy_pair() {
+        let checksum = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(b"#!/bin/sh\nexit 0\n"))
+        );
+        let mut fixture = Fixture::new("debugfs", Some(&checksum));
+        // Installed bytes keep their channel across a subscription change.
+        for (subscribed, signed) in [("stable", "canary"), ("canary", "stable"), ("", "stable")] {
+            let source_path = fixture.root.path().join("sources.json");
+            let mut sources: Value =
+                serde_json::from_slice(&fs::read(&source_path).unwrap()).unwrap();
+            sources["sources"][0]["channel"] = json!(subscribed);
+            fs::write(&source_path, serde_json::to_vec(&sources).unwrap()).unwrap();
+            fixture.payload["channel"] = json!(signed);
+            fixture.sign();
+            fs::set_permissions(fixture.root.path(), fs::Permissions::from_mode(0o775)).unwrap();
+            let prepared = fixture.admit("debugfs").unwrap().verify_at_spawn().unwrap();
+            let mut command = std::process::Command::new(prepared.exec_path());
+            let _executable = prepared.bind_command(&mut command).unwrap();
+            assert!(command.status().unwrap().success());
+        }
+        fs::rename(
+            fixture.root.path().join("installation"),
+            fixture.root.path().join("publisher"),
+        )
+        .unwrap();
+        assert!(fixture.admit("debugfs").is_ok());
+        // A partial new pair owns admission and cannot fall back to the old pair.
+        fs::create_dir(fixture.root.path().join("installation")).unwrap();
+        fs::set_permissions(
+            fixture.root.path().join("installation"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::write(fixture.root.path().join("installation/release.json"), b"{}").unwrap();
+        assert!(fixture.admit("debugfs").is_err());
+    }
+
+    #[test]
+    fn installed_helpers_refuse_missing_or_changed_head_and_unsafe_files() {
+        let checksum = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(b"#!/bin/sh\nexit 0\n"))
+        );
+        let fixture = Fixture::new("debugfs", Some(&checksum));
+        let head = fixture.root.path().join("installation/release-head.json");
+        fs::remove_file(&head).unwrap();
+        assert!(fixture.admit("debugfs").is_err());
+        fixture.sign();
+        fs::set_permissions(&head, fs::Permissions::from_mode(0o620)).unwrap();
+        assert!(fixture.admit("debugfs").is_err());
+        fixture.sign();
+        let link = fixture.root.path().join("head-link");
+        fs::hard_link(&head, &link).unwrap();
+        assert!(fixture.admit("debugfs").is_err());
+        fs::remove_file(link).unwrap();
+        fs::remove_file(&head).unwrap();
+        let fifo = std::ffi::CString::new(head.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(
+            fixture.admit("debugfs").is_err(),
+            "FIFO admitted or blocked"
+        );
+        fs::remove_file(&head).unwrap();
+        fixture.sign();
+        let source = fixture.root.path().join("sources.json");
+        let mut sources: Value = serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
+        sources["sources"][0]["head_cid"] = json!(format!("f01551220{}", "00".repeat(32)));
+        fs::write(&source, serde_json::to_vec(&sources).unwrap()).unwrap();
+        assert!(fixture
+            .admit("debugfs")
+            .err()
+            .expect("unsafe input must refuse")
+            .to_string()
+            .contains("CID"));
+        sources["sources"][0]["head_cid"] = json!("");
+        fs::write(&source, serde_json::to_vec(&sources).unwrap()).unwrap();
+        let mut envelope: Value = serde_json::from_slice(&fs::read(&head).unwrap()).unwrap();
+        envelope["payload"]["release_sha256"] = json!("00".repeat(32));
+        let mut hash = Sha256::new();
+        hash.update(b"elastos.release.head.v1\0");
+        hash.update(serde_json::to_vec(&envelope["payload"]).unwrap());
+        envelope["signature"] = json!(hex::encode(fixture.key.sign(&hash.finalize()).to_bytes()));
+        fs::write(head, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        assert!(fixture
+            .admit("debugfs")
+            .err()
+            .expect("unsafe input must refuse")
+            .to_string()
+            .contains("differs from the signed head"));
     }
 
     #[test]
@@ -320,12 +500,15 @@ print(json.dumps(manifest))
                 }
                 let prepared = admitted.unwrap().verify_at_spawn();
                 if pin == "wrong" {
-                    assert!(prepared.unwrap_err().contains("checksum"));
+                    assert!(prepared
+                        .err()
+                        .expect("unsafe input must refuse")
+                        .contains("checksum"));
                     continue;
                 }
                 let prepared = prepared.unwrap();
                 let mut command = std::process::Command::new(prepared.exec_path());
-                prepared.bind_command(&mut command).unwrap();
+                let _executable = prepared.bind_command(&mut command).unwrap();
                 assert!(
                     command.status().unwrap().success(),
                     "{name} failed to launch"
@@ -352,7 +535,11 @@ print(json.dumps(manifest))
             )
             .unwrap();
             assert!(
-                checked.verify_at_spawn().unwrap_err().contains("checksum"),
+                checked
+                    .verify_at_spawn()
+                    .err()
+                    .expect("unsafe input must refuse")
+                    .contains("checksum"),
                 "{name} swap was accepted"
             );
             let wrong = Fixture::new(name, Some(&format!("sha256:{}", "00".repeat(32))));
@@ -360,7 +547,8 @@ print(json.dumps(manifest))
                 .admit(name)
                 .unwrap()
                 .verify_at_spawn()
-                .unwrap_err()
+                .err()
+                .expect("unsafe input must refuse")
                 .contains("checksum"));
             let missing = Fixture::new(name, None);
             assert!(missing
@@ -421,15 +609,24 @@ print(json.dumps(manifest))
             .verify_at_spawn()
             .unwrap();
         let mut command = std::process::Command::new(prepared.exec_path());
-        prepared.bind_command(&mut command).unwrap();
+        let executable = prepared.bind_command(&mut command).unwrap();
         fs::write(
             fixture.root.path().join("bin/turnserver"),
             b"#!/bin/sh\nexit 99\n",
         )
         .unwrap();
+        let mut child = command.spawn().unwrap();
+        drop(command);
         assert!(
-            command.status().unwrap().success(),
+            executable.exec_path().exists(),
+            "verified copy lost before reap"
+        );
+        assert!(
+            child.wait().unwrap().success(),
             "the swapped executable ran"
         );
+        let path = executable.exec_path().to_path_buf();
+        drop(executable);
+        assert!(!path.exists(), "verified copy retained after reap");
     }
 }

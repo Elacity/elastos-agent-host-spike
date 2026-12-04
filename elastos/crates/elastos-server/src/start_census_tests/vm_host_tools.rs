@@ -57,7 +57,9 @@ pub(crate) const COMMANDS: &[HostCommand] = &[
         function: "backend_command",
         label: "host command #1",
         expression: "Command::new(sandbox)",
-        os_path: "/usr/bin/bwrap",
+        // The outer /usr/bin/bwrap is fixed, but /backend is an unchecked
+        // vhost-device-vsock release payload. This is an unchecked loader.
+        os_path: "",
     },
     HostCommand {
         file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",

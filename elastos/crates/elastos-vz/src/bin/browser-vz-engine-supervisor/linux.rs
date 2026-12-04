@@ -133,7 +133,7 @@ pub(super) fn create_rootfs_overlay(
     let prepared = checked.verify_at_spawn()?;
     let crosvm = prepared.exec_path().to_path_buf();
     let mut command = Command::new(crosvm);
-    prepared.bind_command(&mut command)?;
+    let _executable = prepared.bind_command(&mut command)?;
     command
         .arg("create_qcow2")
         .arg("--backing-file")
@@ -748,12 +748,27 @@ fn vm_exit_detail(vm: &Vm) -> Option<String> {
     vm.exit.lock().ok().and_then(|exit| exit.clone())
 }
 
+#[derive(Debug)]
+struct VerifiedCommand {
+    command: Command,
+    _executable: Arc<elastos_runtime::provider::PreparedExecutable>,
+}
+
+impl std::ops::Deref for VerifiedCommand {
+    type Target = Command;
+    fn deref(&self) -> &Command { &self.command }
+}
+
+impl std::ops::DerefMut for VerifiedCommand {
+    fn deref_mut(&mut self) -> &mut Command { &mut self.command }
+}
+
 fn command(
     vm: &Vm,
     binary: elastos_runtime::provider::CheckedExecutable,
     socket: PathBuf,
     state_dir: PathBuf,
-) -> Result<Command, String> {
+) -> Result<VerifiedCommand, String> {
     let config = &vm.config;
     let lock_count = vm.writer_locks.lock().map_err(|e| e.to_string())?.len();
     if !(2..=3).contains(&lock_count) {
@@ -780,7 +795,7 @@ fn command(
     let prepared = binary.verify_at_spawn()?;
     let binary = prepared.exec_path().to_path_buf();
     let mut command = Command::new(binary);
-    prepared.bind_command(&mut command)?;
+    let executable = prepared.bind_command(&mut command)?;
     command
         .args(["run", "--socket"])
         .arg(&socket)
@@ -829,7 +844,7 @@ fn command(
         .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
         .stderr(Stdio::from(log));
     own_command(&mut command, vm)?;
-    Ok(command)
+    Ok(VerifiedCommand { command, _executable: executable })
 }
 
 fn own_command(command: &mut Command, vm: &Vm) -> Result<(), String> {
@@ -947,8 +962,9 @@ fn run_owned_vm(
             return;
         }
     };
-    let child = command(&vm, binary, socket, state_dir.clone())
-        .and_then(|mut command| command.spawn_gated().map_err(|e| e.to_string()));
+    let mut command = command(&vm, binary, socket, state_dir.clone());
+    let child = command.as_mut().map_err(|error| error.clone())
+        .and_then(|command| command.spawn_gated().map_err(|e| e.to_string()));
     let mut child = match child {
         Ok(child) => child,
         Err(error) => {

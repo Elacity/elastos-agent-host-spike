@@ -50,13 +50,15 @@ fn private_copy_root(data_dir: &Path, create: bool) -> Result<Option<PathBuf>, S
     }
     // A symlinked data directory is the real directory it names. The owner
     // and mode checks apply to that directory, not to the symlink inode.
+    // Like installed-release admission, permit the owner's group on the Home
+    // root (Ubuntu umask 002); provider-copies remains owner-only.
     let data_dir = &std::fs::canonicalize(data_dir)
         .map_err(|e| format!("provider copy Home cannot be inspected: {e}"))?;
     let home = std::fs::symlink_metadata(data_dir)
         .map_err(|e| format!("provider copy Home cannot be inspected: {e}"))?;
     if !home.is_dir()
         || home.uid() != unsafe { libc::geteuid() }
-        || home.permissions().mode() & 0o022 != 0
+        || home.permissions().mode() & 0o7002 != 0
     {
         return Err("provider copy Home has unsafe ownership or permissions".into());
     }
@@ -255,23 +257,29 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
 impl PreparedExecutable {
     /// Keep the verified file (and private copy) alive with the command through exec.
     /// Call before adding other pre-exec actions. The command must use exec_path().
-    pub fn bind_command(self, command: &mut std::process::Command) -> Result<(), String> {
+    /// Keep the returned owner alongside the child until it is reaped.
+    pub fn bind_command(
+        self,
+        command: &mut std::process::Command,
+    ) -> Result<std::sync::Arc<Self>, String> {
         use std::os::unix::process::CommandExt as _;
         if command.get_program() != self.exec_path().as_os_str() {
             return Err("checked executable command path differs".into());
         }
+        let owner = std::sync::Arc::new(self);
+        let held = std::sync::Arc::clone(&owner);
         unsafe {
             command.pre_exec(move || {
                 #[cfg(target_os = "linux")]
-                if self.script && libc::fcntl(self.fd(), libc::F_SETFD, 0) < 0 {
+                if held.script && libc::fcntl(held.fd(), libc::F_SETFD, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 // Capture the owner on every host, including macOS.
-                let _hold = &self;
+                let _hold = &held;
                 Ok(())
             });
         }
-        Ok(())
+        Ok(owner)
     }
 
     pub fn exec_path(&self) -> &Path {

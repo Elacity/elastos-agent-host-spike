@@ -83,9 +83,10 @@ Use `http://localhost:61180/apps/home/`; do not switch the visible origin to
 ## Browser VM Artifacts
 
 For a guest-file overlay, set `ELASTOS_DEBUGFS_BIN` to one absolute executable
-path, such as `/opt/homebrew/opt/e2fsprogs/sbin/debugfs` on Apple silicon. The
-supervisor uses that configured path and refuses an absent, relative, or
-non-executable value. The operator selects the path for the host installation.
+path named by `install_path` and `binary_path` in the installed signed release's
+`debugfs` component (normally `$XDG_DATA_HOME/elastos/bin/debugfs`). Install a
+release with executable pins first. The supervisor checks the configured path
+and executable bytes against that release before each start.
 
 The Browser capsule is VM-backed on Mac. A clean Browser setup needs these
 artifacts in the source-home data dir before Browser VM proof can be claimed:

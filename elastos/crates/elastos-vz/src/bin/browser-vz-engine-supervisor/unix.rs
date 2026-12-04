@@ -1954,6 +1954,7 @@ struct LaunchPaths {
 }
 
 struct LaunchTurn {
+    _executable: Option<Arc<elastos_runtime::provider::PreparedExecutable>>,
     child: std::process::Child,
     config_path: PathBuf,
     log_threads: Vec<thread::JoinHandle<()>>,
@@ -2203,7 +2204,7 @@ impl LaunchTurn {
         let prepared = checked.verify_at_spawn()?;
         let program = prepared.exec_path().to_path_buf();
         let mut command = std::process::Command::new(&program);
-        prepared.bind_command(&mut command)?;
+        let executable = prepared.bind_command(&mut command)?;
         command
             .arg("-c")
             .arg(&config_path)
@@ -2230,6 +2231,7 @@ impl LaunchTurn {
         }
         diagnostics.emit("turn_process_started");
         let mut turn = Self {
+            _executable: Some(executable),
             child,
             config_path,
             log_threads,
@@ -3391,7 +3393,7 @@ const GUEST_SELKIES_START: &str = "/opt/elastos/bin/browser-vm-selkies-start";
 #[cfg(any(not(target_os = "linux"), test))]
 fn find_debugfs_bin() -> Result<PathBuf, String> {
     let explicit = std::env::var("ELASTOS_DEBUGFS_BIN").map_err(|_| {
-        "Set ELASTOS_DEBUGFS_BIN to one absolute debugfs executable path".to_string()
+        "Set ELASTOS_DEBUGFS_BIN to the absolute debugfs install path from this Home's signed release".to_string()
     })?;
     debugfs_bin_at(Path::new(&explicit))
 }
@@ -3451,7 +3453,7 @@ fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
     let prepared = checked.verify_at_spawn()?;
     let debugfs_program = prepared.exec_path().to_path_buf();
     let mut rm_command = Command::new(&debugfs_program);
-    prepared.bind_command(&mut rm_command)?;
+    let _executable = prepared.bind_command(&mut rm_command)?;
     let rm = rm_command
         .args([
             "-w",
@@ -3477,7 +3479,7 @@ fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
     let prepared = checked.verify_at_spawn()?;
     let debugfs_program = prepared.exec_path().to_path_buf();
     let mut write_command = Command::new(&debugfs_program);
-    prepared.bind_command(&mut write_command)?;
+    let _executable = prepared.bind_command(&mut write_command)?;
     let write = write_command
         .args([
             "-w",
@@ -3582,7 +3584,7 @@ fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<
     let prepared = checked.verify_at_spawn()?;
     let debugfs_program = prepared.exec_path().to_path_buf();
     let mut rm_command = Command::new(&debugfs_program);
-    prepared.bind_command(&mut rm_command)?;
+    let _executable = prepared.bind_command(&mut rm_command)?;
     let rm = rm_command
         .args(["-w", "-R", &format!("rm {guest_path}"), rootfs_text])
         .stdout(Stdio::null())
@@ -3600,7 +3602,7 @@ fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<
     let prepared = checked.verify_at_spawn()?;
     let debugfs_program = prepared.exec_path().to_path_buf();
     let mut write_command = Command::new(&debugfs_program);
-    prepared.bind_command(&mut write_command)?;
+    let _executable = prepared.bind_command(&mut write_command)?;
     let write = write_command
         .args([
             "-w",
@@ -6582,6 +6584,7 @@ mod tests {
         let mut child = Command::new("/usr/bin/true").spawn_gated().unwrap();
         child.wait().unwrap();
         let error = LaunchTurn {
+            _executable: None,
             child,
             config_path: root.path().join("retired.conf"),
             log_threads: vec![],
@@ -6613,6 +6616,7 @@ mod tests {
         let config_path = root.path().join("turn.conf");
         fs::write(&config_path, b"fixture").unwrap();
         let turn = LaunchTurn {
+            _executable: None,
             child,
             config_path,
             log_threads: vec![thread::spawn(move || {

@@ -1148,22 +1148,29 @@ fn columns() -> Vec<TrustColumn> {
         },
     ];
     for command in source::vm_host_tools::COMMANDS {
-        let fixed = !command.os_path.is_empty();
+        let backend = command.function == "backend_command";
+        let fixed = !command.os_path.is_empty() && !backend;
         listed.push(TrustColumn {
             file: command.file,
             function: command.function,
             call: command.label,
-            class: if fixed {
+            class: if backend {
+                "other"
+            } else if fixed {
                 "os-tool"
             } else {
                 "release-component"
             },
-            trust_root: if fixed {
+            trust_root: if backend {
+                "none"
+            } else if fixed {
                 "fixed-os-tool"
             } else {
                 "publisher-did-signature"
             },
-            verified_when: if fixed {
+            verified_when: if backend {
+                "never"
+            } else if fixed {
                 "fixed-absolute-path"
             } else {
                 "at-every-start"
@@ -1172,13 +1179,15 @@ fn columns() -> Vec<TrustColumn> {
                 "{}; {}; {}",
                 command.expression,
                 command.os_path,
-                if fixed {
+                if backend {
+                    "fixed /usr/bin/bwrap starts an unchecked vhost-device-vsock release binary"
+                } else if fixed {
                     "fixed OS-tool: absolute path, no search"
                 } else {
                     "signed release executable_checksum; verify_at_spawn; bound command"
                 }
             ),
-            os_path: command.os_path,
+            os_path: if fixed { command.os_path } else { "" },
         });
     }
     listed.push(TrustColumn {
@@ -1906,11 +1915,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Archive extraction now uses the Rust tar reader; its host-process row is gone.
     // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
     assert_eq!(columns.len(), 127);
-    assert_eq!(roots.get("fixed-os-tool"), Some(&7));
-    assert_eq!(times.get("fixed-absolute-path"), Some(&7));
+    assert_eq!(roots.get("fixed-os-tool"), Some(&6));
+    assert_eq!(times.get("fixed-absolute-path"), Some(&6));
     assert_eq!(classes.get("n/a"), Some(&60));
-    assert_eq!(classes.get("os-tool"), Some(&9));
-    assert_eq!(classes.get("other"), Some(&38));
+    assert_eq!(classes.get("os-tool"), Some(&8));
+    assert_eq!(classes.get("other"), Some(&39));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&15));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
@@ -1922,12 +1931,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&48));
+        assert_eq!(roots.get("none"), Some(&49));
         assert_eq!(roots.get("release-signature"), Some(&32));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&53));
+        assert_eq!(roots.get("none"), Some(&54));
         assert_eq!(roots.get("release-signature"), Some(&27));
     }
     assert_eq!(
@@ -1945,8 +1954,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&48));
-    assert_eq!(to_gate, 31);
+    assert_eq!(times.get("never"), Some(&49));
+    assert_eq!(to_gate, 32);
 }
 
 #[test]
@@ -2148,7 +2157,13 @@ fn vm_host_helpers_name_signed_digest_or_fixed_os_tool() {
                     == (command.file, command.function, command.label)
             })
             .unwrap();
-        if command.os_path.is_empty() {
+        if command.function == "backend_command" {
+            assert_eq!(
+                (column.class, column.trust_root, column.verified_when),
+                ("other", "none", "never")
+            );
+            assert!(column.evidence.contains("unchecked vhost-device-vsock"));
+        } else if command.os_path.is_empty() {
             assert_eq!(
                 (column.class, column.trust_root, column.verified_when),
                 (

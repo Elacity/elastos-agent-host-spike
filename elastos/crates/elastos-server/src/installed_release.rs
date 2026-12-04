@@ -653,20 +653,8 @@ fn check_parents(data: &Path, parent: &Path, private: bool) -> Result<()> {
 
 #[cfg(unix)]
 fn open_regular(path: &Path, private: bool) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    anyhow::ensure!(
-        metadata.is_file()
-            && metadata.nlink() == 1
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o7022 == 0
-            && (!private || metadata.mode() & 0o7777 == 0o600),
-        "{REPAIR}"
-    );
-    Ok(file)
+    elastos_runtime::provider::host_executable::open_signed_input(path, private)
+        .with_context(|| REPAIR)
 }
 
 #[cfg(windows)]

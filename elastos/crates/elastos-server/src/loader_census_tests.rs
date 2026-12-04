@@ -1041,7 +1041,9 @@ fn rows() -> Vec<Row> {
             command.function,
             command.label,
             "host process",
-            if command.os_path.is_empty() {
+            if command.function == "backend_command" {
+                "none"
+            } else if command.os_path.is_empty() {
                 "checksum"
             } else {
                 "fixed OS-tool: absolute path, no search"
@@ -1170,8 +1172,7 @@ fn every_executable_loader_has_an_authority_row() {
         ));
         assert!(matches!(
             row.checks,
-            "checked digest owed by P2-8 slice 4"
-                | "fixed OS-tool: absolute path, no search"
+            "fixed OS-tool: absolute path, no search"
                 | "CID+DID+closure"
                 | "CID+DID"
                 | "CID"
@@ -1918,5 +1919,83 @@ fn vm_host_tools_refuse_each_bare_name_and_debugfs_fallback_plant() {
             std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err(),
             "debugfs fallback plant passed"
         );
+    }
+}
+
+// Each constructor has a local spawn check and an admission entrypoint. Repeated
+// debugfs calls are counted separately, so dropping just one check also fails.
+fn check_vm_helper_admission(sources: &BTreeMap<String, String>) {
+    let index = function_index(sources);
+    let vm = "elastos-crosvm/src/vm.rs";
+    let linux = "elastos-vz/src/bin/browser-vz-engine-supervisor/linux.rs";
+    let unix = "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs";
+    for (file, function, admissions, spawns, binds) in [
+        (vm, "start", 1, 1, 1),
+        (vm, "stop", 1, 1, 1),
+        (linux, "create_rootfs_overlay", 1, 1, 1),
+        (linux, "start", 1, 0, 0),
+        (linux, "command", 0, 1, 1),
+        (unix, "start", 1, 0, 0),
+        (unix, "start_checked", 0, 1, 1),
+        (unix, "overlay_guest_selkies_control_service", 2, 2, 2),
+        (unix, "overlay_guest_file", 2, 2, 2),
+    ] {
+        let body = choose(&index, function, file).expect("VM helper function");
+        let code = source::code_only(body);
+        for (needle, count) in [
+            ("checked_host_executable(", admissions),
+            (".verify_at_spawn()", spawns),
+            (".bind_command(", binds),
+        ] {
+            assert_eq!(
+                code.matches(needle).count(),
+                count,
+                "{file}::{function} {needle}"
+            );
+        }
+    }
+    for (file, function, handoff) in [
+        (linux, "start", "self.start_checked("),
+        (unix, "start", "Self::start_checked("),
+        (linux, "run_owned_vm", "command(&vm, binary,"),
+    ] {
+        assert!(
+            source::code_only(choose(&index, function, file).unwrap()).contains(handoff),
+            "{file}::{function} lost checked handoff {handoff}"
+        );
+    }
+}
+
+#[test]
+fn all_nine_vm_helper_commands_bind_admission_and_verified_bytes() {
+    check_vm_helper_admission(&source::production_sources());
+}
+
+#[test]
+fn each_vm_helper_admission_spawn_and_bind_removal_is_refused() {
+    let clean = source::production_sources();
+    for (file, text) in &clean {
+        if !source::vm_host_tools::is_host_file(file) {
+            continue;
+        }
+        let code = source::code_only(text);
+        for needle in [
+            "checked_host_executable(",
+            ".verify_at_spawn()",
+            ".bind_command(",
+        ] {
+            for (at, _) in code.match_indices(needle) {
+                let mut planted = clean.clone();
+                // Keep the needle in a comment; the binder must inspect code.
+                planted
+                    .get_mut(file)
+                    .unwrap()
+                    .replace_range(at..at + needle.len(), &format!("/*{needle}*/"));
+                assert!(
+                    std::panic::catch_unwind(|| check_vm_helper_admission(&planted)).is_err(),
+                    "{file} at {at}: removed {needle} still passed"
+                );
+            }
+        }
     }
 }

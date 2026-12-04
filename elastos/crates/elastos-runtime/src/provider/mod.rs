@@ -77,7 +77,7 @@ pub use bridge::{
 pub use bridge_protocol::{provider_scheme_interned, reserve_provider_scheme};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use checked_executable::recover_verified_copies;
-pub use checked_executable::CheckedExecutable;
+pub use checked_executable::{CheckedExecutable, PreparedExecutable};
 pub use registry::{
     decode_provider_stream_payload, scheme_is_reserved, EntryType, LocalIpfsCapacityObservation,
     Provider, ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute, ProviderError,
@@ -93,3 +93,5 @@ pub use registry::{ResourceEntry, ResourceRequest};
 
 #[cfg(unix)]
 pub mod host_executable;
+
+pub mod release_admission;
