@@ -104,26 +104,75 @@ pub(crate) async fn resident_frame(
     if let Some(guests) = runtime.component_guests() {
         guests.reap_joined_residents().await;
     }
-    let Some(token) = frame_bearer(&headers) else {
-        return (StatusCode::UNAUTHORIZED, "no session").into_response();
+    let principal = match frame_shell_principal(&sessions, &shells, &headers).await {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let _query_names = query.principal.as_str();
+    resident_frame_body(&runtime, &query.app, &principal).await
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ResidentPressRequest {
+    pub(super) app: String,
+    pub(super) revision: u64,
+    pub(super) action: String,
+}
+
+/// The attach shell owns the principal. Extra body fields confer no authority.
+pub(crate) async fn resident_press(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
+    Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
+    headers: HeaderMap,
+    Json(request): Json<ResidentPressRequest>,
+) -> axum::response::Response {
+    let principal = match frame_shell_principal(&sessions, &shells, &headers).await {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    if request.app.is_empty() || request.app.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "invalid app").into_response();
+    }
+    let Some(provider) = runtime.component_guests() else {
+        return (StatusCode::CONFLICT, "the app has stopped").into_response();
+    };
+    match provider
+        .press_v2_frame(
+            Some(&principal),
+            &request.app,
+            request.revision,
+            &request.action,
+        )
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(reason) => (StatusCode::CONFLICT, reason).into_response(),
+    }
+}
+
+async fn frame_shell_principal(
+    sessions: &elastos_runtime::session::SessionRegistry,
+    shells: &crate::api::handlers::attach::AttachShells,
+    headers: &HeaderMap,
+) -> Result<String, axum::response::Response> {
+    let Some(token) = frame_bearer(headers) else {
+        return Err((StatusCode::UNAUTHORIZED, "no session").into_response());
     };
     if let Some(session) = sessions.validate_token(&token).await {
         if session.is_shell() {
             if let Some(principal) = shells.frame_principal(&token) {
-                let _query_names = query.principal.as_str();
-                return resident_frame_body(&runtime, &query.app, &principal).await;
+                return Ok(principal);
             }
-            // An ordinary shell stays forbidden. A frame shell that lost its
-            // slot is already gone from the registry, so that poll is 401.
-            return (StatusCode::FORBIDDEN, "shell has no frame principal").into_response();
+            return Err((StatusCode::FORBIDDEN, "shell has no frame principal").into_response());
         }
-        return (StatusCode::FORBIDDEN, "guest session").into_response();
+        return Err((StatusCode::FORBIDDEN, "guest session").into_response());
     }
     shells.forget(&token);
     if home_app_session_token(&token) {
-        return (StatusCode::FORBIDDEN, "Home app session").into_response();
+        return Err((StatusCode::FORBIDDEN, "Home app session").into_response());
     }
-    (StatusCode::UNAUTHORIZED, "no session").into_response()
+    Err((StatusCode::UNAUTHORIZED, "no session").into_response())
 }
 
 fn frame_bearer(headers: &HeaderMap) -> Option<String> {

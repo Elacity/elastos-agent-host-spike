@@ -541,6 +541,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     // One read of a resident's stored frame. The shell is the attach shell.
     let frame_routes = Router::new()
         .route("/api/residents/frame", get(routes::resident_frame))
+        .route("/api/residents/press", post(routes::resident_press))
         .layer(Extension(runtime))
         .layer(Extension(session_registry.clone()))
         .layer(Extension(attach_shells));
@@ -951,6 +952,24 @@ pub(crate) mod tests {
                 "shell",
                 StatusCode::FORBIDDEN,
             ),
+            (
+                "POST",
+                "/api/residents/press",
+                "nobody",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "POST",
+                "/api/residents/press",
+                "client",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                "/api/residents/press",
+                "shell",
+                StatusCode::FORBIDDEN,
+            ),
             ("GET", pending_route, "nobody", StatusCode::UNAUTHORIZED),
             ("GET", pending_route, "client", StatusCode::FORBIDDEN),
             ("GET", pending_route, "shell", StatusCode::OK),
@@ -974,7 +993,12 @@ pub(crate) mod tests {
                 request = request.header(AUTHORIZATION, format!("Bearer {token}"));
             }
             let request = request.header("content-type", "application/json");
-            let response = app.clone().oneshot(request.body(Body::from("{}")).unwrap());
+            let body = if uri == "/api/residents/press" {
+                r#"{"app":"a","revision":1,"action":"save"}"#
+            } else {
+                "{}"
+            };
+            let response = app.clone().oneshot(request.body(Body::from(body)).unwrap());
             let got = response.await.unwrap().status();
             if got != want {
                 wrong.push(format!("{method} {uri} as {who}: {got}, expected {want}"));
