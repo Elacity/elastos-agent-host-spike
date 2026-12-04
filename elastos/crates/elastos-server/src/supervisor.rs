@@ -33,6 +33,62 @@ const VM_PROVIDER_PORT: u16 = 7000;
 const CACHED_CID_FILE: &str = ".elastos-cid";
 const CHAT_RETURN_HOME_EXIT_CODE: i32 = 73;
 
+/// Authority a provider fixture can pass `CapsuleManifest::validate`.
+#[cfg(test)]
+pub(crate) fn provider_authority(resource: &str) -> serde_json::Value {
+    serde_json::json!({
+        "reason": "fixture provider",
+        "capabilities": [{
+            "resource": resource,
+            "actions": ["read"],
+            "operations": ["get"]
+        }],
+        "audit_events": ["fixture.get"]
+    })
+}
+
+/// Sign `manifest` over a real `rootfs.ext4` and record that folder's walk
+/// CID. The caller writes every other regular file, including `.elastos-cid`,
+/// before this, so the recorded CID is the one admission walks.
+#[cfg(test)]
+pub(crate) fn sign_and_record_microvm_folder(
+    data_dir: &Path,
+    capsule_dir: &Path,
+    manifest: serde_json::Value,
+) {
+    let rootfs = b"vm image bytes";
+    std::fs::create_dir_all(capsule_dir).unwrap();
+    std::fs::write(capsule_dir.join("rootfs.ext4"), rootfs).unwrap();
+    let key = elastos_runtime::signature::SigningKey::from_bytes(&[42; 32]);
+    let trusted = hex::encode(key.verifying_key().to_bytes());
+    std::fs::write(
+        data_dir.join("config.toml"),
+        format!("dev_mode = false\ntrusted_keys = [\"{trusted}\"]\n"),
+    )
+    .unwrap();
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_value(manifest).expect("microVM fixture manifest");
+    manifest
+        .validate()
+        .expect("microVM fixture manifest is admissible");
+    assert_eq!(
+        manifest.entrypoint, "rootfs.ext4",
+        "the signed bytes are the rootfs file"
+    );
+    elastos_runtime::signature::sign_capsule(
+        &key,
+        &mut manifest,
+        &elastos_runtime::signature::hash_content(rootfs),
+    )
+    .unwrap();
+    std::fs::write(
+        capsule_dir.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    crate::setup::write_install_cid(data_dir, capsule_dir, capsule_dir).unwrap();
+}
+
 async fn checked_vm_rootfs_base(
     capsule_dir: &Path,
     manifest: &elastos_common::CapsuleManifest,
@@ -2065,8 +2121,9 @@ mod tests {
         let capsule_dir = data_dir.join("capsules/provider-test");
         std::fs::create_dir_all(&capsule_dir).unwrap();
         std::fs::write(capsule_dir.join(CACHED_CID_FILE), "bafy-provider-test\n").unwrap();
-        std::fs::write(
-            capsule_dir.join("capsule.json"),
+        sign_and_record_microvm_folder(
+            data_dir,
+            &capsule_dir,
             serde_json::json!({
                 "schema": "elastos.capsule/v1",
                 "name": "provider-test",
@@ -2074,11 +2131,10 @@ mod tests {
                 "role": "provider",
                 "type": "microvm",
                 "entrypoint": "rootfs.ext4",
-                "provides": "elastos://provider-test/*"
-            })
-            .to_string(),
-        )
-        .unwrap();
+                "provides": "elastos://provider-test/*",
+                "authority": provider_authority("elastos://provider-test/*")
+            }),
+        );
 
         let mut capsules = std::collections::HashMap::new();
         capsules.insert(
@@ -2208,8 +2264,9 @@ mod tests {
         let capsule_dir = data_dir.join("capsules/plain-vm-test");
         std::fs::create_dir_all(&capsule_dir).unwrap();
         std::fs::write(capsule_dir.join(CACHED_CID_FILE), "bafy-plain-vm-test\n").unwrap();
-        std::fs::write(
-            capsule_dir.join("capsule.json"),
+        sign_and_record_microvm_folder(
+            data_dir,
+            &capsule_dir,
             serde_json::json!({
                 "schema": "elastos.capsule/v1",
                 "name": "plain-vm-test",
@@ -2217,10 +2274,8 @@ mod tests {
                 "role": "app",
                 "type": "microvm",
                 "entrypoint": "rootfs.ext4"
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
 
         let mut capsules = std::collections::HashMap::new();
         capsules.insert(
@@ -3795,14 +3850,27 @@ mod claim_lifecycle_tests {
         std::fs::create_dir_all(&capsule_dir).unwrap();
         let mut manifest = fixture_manifest();
         manifest.permissions.host_process = true;
-        std::fs::write(
-            capsule_dir.join("capsule.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
         // Registration constructs the carrier provider; it starts no binary.
         std::fs::write(capsule_dir.join("fixture"), b"fixture").unwrap();
         std::fs::write(capsule_dir.join(CACHED_CID_FILE), "fixture-cid").unwrap();
+        // `launch_capsule` admits before the claim. `http://*` is not a
+        // provides value validate accepts, so the folder on disk claims
+        // `elastos://storage/*`. The direct call below still uses `http://*`.
+        sign_and_record_microvm_folder(
+            home.path(),
+            &capsule_dir,
+            serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "fixture",
+                "version": "0.1.0",
+                "role": "provider",
+                "type": "microvm",
+                "entrypoint": "rootfs.ext4",
+                "permissions": {"host_process": true},
+                "provides": "elastos://storage/*",
+                "authority": provider_authority("elastos://storage/*")
+            }),
+        );
         supervisor.registry.capsules.insert(
             "fixture".into(),
             CapsuleEntry {
@@ -3819,11 +3887,20 @@ mod claim_lifecycle_tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("http"), "{error}");
+        registry
+            .register_sub_provider("storage", holder.clone())
+            .await
+            .unwrap();
         let error = supervisor
             .launch_capsule("fixture", serde_json::json!({}), false, Vec::new(), None)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("http"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("sub-provider 'storage' is already registered"),
+            "{error}"
+        );
         assert!(supervisor.running.read().await.is_empty());
         assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &holder));
     }
