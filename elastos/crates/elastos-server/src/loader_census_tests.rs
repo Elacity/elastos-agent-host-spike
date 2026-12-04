@@ -173,6 +173,41 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // macos_start checks the storage root identity and spec.executable via
+        // verify_at_spawn, renders the Seatbelt plan from admitted rights, and
+        // re-execs a private pinned copy of the running elastos binary as the
+        // owner-pipe watcher.
+        row(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "command",
+            "confined provider",
+            "admitted rights+checked directory+bound executable",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "spawn()",
+            "confined provider",
+            "admitted rights+checked directory+bound executable",
+            "P2-8",
+            1,
+        ),
+        // The re-execed elastos watcher installs its own Seatbelt profile and
+        // execs /usr/bin/sandbox-exec with the Seatbelt plan and verified
+        // CheckedExecutable copy built by macos_start. watch itself does not
+        // verify the executable bytes.
+        row(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "watch",
+            "command",
+            "confined provider",
+            "none",
+            "P2-8",
+            1,
+        ),
         row(
             "elastos-server/src/agent_admission.rs",
             "verify_agent_host",
