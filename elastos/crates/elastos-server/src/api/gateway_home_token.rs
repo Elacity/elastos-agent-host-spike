@@ -1046,7 +1046,7 @@ pub(crate) fn require_internal_shell_launch_grant_principal(
         }
         // Admission checks current object eligibility after the single grant verification.
         crate::documents::authorize_launch_uri(
-            data_dir,
+            &home_launch_auth_data_dir(data_dir),
             required.context.principal_id(),
             &selected,
         )?;

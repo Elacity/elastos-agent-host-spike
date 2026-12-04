@@ -16776,11 +16776,34 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
+    let child_data_dir = dir
+        .path()
+        .join("managed-runtimes/home/home/.local/share/elastos");
+    std::fs::create_dir_all(&child_data_dir).unwrap();
+    let _auth = set_test_home_launch_auth_data_dir(dir.path());
+    // The managed Runtime owns child storage; Home owns auth and document data.
+    assert!(!child_data_dir.join("auth-state.json").exists());
+    assert!(!child_data_dir.join("localhost").exists());
     // Match the source Home fixture used by the passing Home launch tests:
     // managed Runtime reuse first admits the running executable, independently
     // of the signed capsule admission configured below.
     std::fs::write(dir.path().join("config.toml"), "dev_mode = true\n").unwrap();
     let state = test_state(dir.path());
+    // Use the fixture Home signer identity for admission without process-wide
+    // trusted-signer environment changes. Auth and objects stay only in Home.
+    elastos_identity::load_or_create_did(dir.path()).unwrap();
+    elastos_identity::load_or_create_did(&child_data_dir).unwrap();
+    std::fs::copy(
+        elastos_identity::device_key_path(dir.path()),
+        elastos_identity::device_key_path(&child_data_dir),
+    )
+    .unwrap();
+    assert_eq!(
+        elastos_identity::load_existing_did(&child_data_dir)
+            .unwrap()
+            .1,
+        elastos_identity::load_existing_did(dir.path()).unwrap().1,
+    );
     let owner = passkey_authority(dir.path());
     let foreign = passkey_authority_with_name_role_credential(
         dir.path(),
@@ -16883,7 +16906,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     )
     .unwrap();
     let provider = Arc::new(ComponentProvider::new());
-    let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+    let storage = elastos_storage::providers::LocalFSProvider::new(child_data_dir.join("storage"))
         .await
         .unwrap();
     let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
@@ -16920,7 +16943,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         .route("/api/capsules", post(crate::api::routes::launch_capsule))
         .layer(Extension(runtime.clone()))
         .layer(Extension(audit))
-        .layer(Extension(Some(dir.path().to_path_buf())));
+        .layer(Extension(Some(child_data_dir)));
     let (_url, task) = if http {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
