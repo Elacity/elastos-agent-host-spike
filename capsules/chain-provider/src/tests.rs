@@ -110,6 +110,162 @@ fn operator_settings_arrive_through_init_and_are_not_in_the_reply() {
     assert!(unknown.contains("unknown key"), "{unknown}");
 }
 
+fn read_tls_client_hello_groups(stream: &mut std::net::TcpStream) -> Vec<u16> {
+    let mut handshake = Vec::new();
+    let expected_total = loop {
+        let mut header = [0u8; 5];
+        std::io::Read::read_exact(stream, &mut header).expect("read TLS record header");
+        assert_eq!(header[0], 0x16, "expected TLS handshake record");
+        let record_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let start = handshake.len();
+        handshake.resize(start + record_len, 0);
+        std::io::Read::read_exact(stream, &mut handshake[start..]).expect("read TLS record body");
+        if handshake.len() >= 4 {
+            assert_eq!(handshake[0], 0x01, "expected TLS ClientHello");
+            let body_len = ((handshake[1] as usize) << 16)
+                | ((handshake[2] as usize) << 8)
+                | (handshake[3] as usize);
+            if handshake.len() >= 4 + body_len {
+                break 4 + body_len;
+            }
+        }
+    };
+    let body = &handshake[4..expected_total];
+    let mut i = 2 + 32;
+    let sid_len = body[i] as usize;
+    i += 1 + sid_len;
+    let cs_len = u16::from_be_bytes([body[i], body[i + 1]]) as usize;
+    i += 2 + cs_len;
+    let cm_len = body[i] as usize;
+    i += 1 + cm_len;
+    let ext_len = u16::from_be_bytes([body[i], body[i + 1]]) as usize;
+    i += 2;
+    let ext_end = i + ext_len;
+    while i + 4 <= ext_end {
+        let ext_type = u16::from_be_bytes([body[i], body[i + 1]]);
+        let entry_len = u16::from_be_bytes([body[i + 2], body[i + 3]]) as usize;
+        i += 4;
+        let entry_end = i + entry_len;
+        if ext_type == 0x000a {
+            let list_len = u16::from_be_bytes([body[i], body[i + 1]]) as usize;
+            assert!(list_len.is_multiple_of(2));
+            return body[i + 2..i + 2 + list_len]
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+        }
+        i = entry_end;
+    }
+    panic!("ClientHello did not contain supported_groups extension");
+}
+
+fn capture_single_client_hello_groups() -> (u16, std::thread::JoinHandle<Vec<u16>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        read_tls_client_hello_groups(&mut stream)
+    });
+    (port, handle)
+}
+
+#[test]
+fn operator_settings_tls_pq_rebuilds_client_and_survives_following_init() {
+    let mut provider = ChainProvider::new();
+    let (hybrid_port, hybrid_capture) = capture_single_client_hello_groups();
+    let init = provider.handle(Request::Init {
+        config: json!({
+            "extra": {
+                "operator_settings": {
+                    "BASE_RPC_URL": format!("https://127.0.0.1:{hybrid_port}"),
+                    "ELASTOS_TLS_PQ": "on"
+                }
+            }
+        }),
+    });
+    assert!(matches!(init, Response::Ok { .. }), "{init:?}");
+    assert!(provider.hybrid_kx_for_test());
+    let hybrid_reply = provider.handle(Request::Status {
+        network: "base-mainnet".to_string(),
+    });
+    assert_eq!(error_code(hybrid_reply), "upstream_unreachable");
+    let hybrid_groups = hybrid_capture.join().unwrap();
+    assert_eq!(
+        hybrid_groups,
+        vec![
+            u16::from(rustls::NamedGroup::X25519MLKEM768),
+            u16::from(rustls::NamedGroup::X25519),
+            u16::from(rustls::NamedGroup::secp256r1),
+            u16::from(rustls::NamedGroup::secp384r1),
+        ]
+    );
+
+    let (classical_port, classical_capture) = capture_single_client_hello_groups();
+    let off_init = provider.handle(Request::Init {
+        config: json!({
+            "extra": {
+                "operator_settings": {
+                    "BASE_RPC_URL": format!("https://127.0.0.1:{classical_port}"),
+                    "ELASTOS_TLS_PQ": "off"
+                }
+            }
+        }),
+    });
+    assert!(matches!(off_init, Response::Ok { .. }), "{off_init:?}");
+    assert!(!provider.hybrid_kx_for_test());
+    let off_reply = provider.handle(Request::Status {
+        network: "base-mainnet".to_string(),
+    });
+    assert_eq!(error_code(off_reply), "upstream_unreachable");
+    let classical_groups = classical_capture.join().unwrap();
+    assert_eq!(
+        classical_groups,
+        vec![
+            u16::from(rustls::NamedGroup::X25519),
+            u16::from(rustls::NamedGroup::secp256r1),
+            u16::from(rustls::NamedGroup::secp384r1),
+        ]
+    );
+
+    // A following Init without operator_settings keeps classical TLS.
+    let following = provider.handle(Request::Init {
+        config: json!({
+            "extra": {
+                "protected_content_runtime_issuer": runtime_issuer_hex(0x42)
+            }
+        }),
+    });
+    assert!(matches!(following, Response::Ok { .. }), "{following:?}");
+    assert!(!provider.hybrid_kx_for_test());
+
+    // A rejected Init does not flip TLS mode.
+    let bad_type = provider.handle(Request::Init {
+        config: json!({
+            "extra": {
+                "operator_settings": { "ELASTOS_TLS_PQ": false }
+            }
+        }),
+    });
+    assert_eq!(error_code(bad_type), "invalid_config");
+    assert!(!provider.hybrid_kx_for_test());
+
+    let bad_url = provider.handle(Request::Init {
+        config: json!({
+            "extra": {
+                "operator_settings": {
+                    "ELASTOS_TLS_PQ": "on",
+                    "BASE_RPC_URL": "http://evil.example/rpc"
+                }
+            }
+        }),
+    });
+    assert_eq!(error_code(bad_url), "invalid_config");
+    assert!(!provider.hybrid_kx_for_test());
+}
+
 fn default_urls(provider: &ChainProvider) -> (String, String, Option<String>) {
     (
         provider.rpc_url_for("base-mainnet").unwrap().to_string(),
