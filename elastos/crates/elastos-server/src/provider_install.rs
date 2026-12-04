@@ -185,12 +185,38 @@ fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuth
     anyhow::ensure!(serde_json::to_vec(&serde_json::to_value(&request)?)?.len() <= MAX_REQUEST_BYTES, "install approval request exceeds the passkey request limit");
     Ok(request)
 }
+#[cfg(test)]
+tokio::task_local! {
+    static STORED_PROVIDER_BUNDLE_WALKS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
+
+#[cfg(test)]
+fn note_stored_provider_bundle_walk() {
+    if let Ok(count) = STORED_PROVIDER_BUNDLE_WALKS.try_with(std::sync::Arc::clone) {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Counts [`stored_provider_with_manifest_bytes`] calls on this task.
+#[cfg(test)]
+pub(crate) async fn observe_stored_provider_bundle_walks<T>(
+    future: impl std::future::Future<Output = T>,
+) -> (usize, T) {
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let value = STORED_PROVIDER_BUNDLE_WALKS
+        .scope(std::sync::Arc::clone(&count), future)
+        .await;
+    (count.load(std::sync::atomic::Ordering::SeqCst), value)
+}
+
 pub(crate) fn stored_provider_with_manifest_bytes(
     data: &Path,
     cid: &str,
 ) -> Option<(crate::bundle_admission::AdmittedBundle, Vec<u8>)> {
     use crate::bundle_admission::{bundle_slot, BUNDLE_WALK_BUDGET};
     use elastos_bundle_identity::checked_bundle_within;
+    #[cfg(test)]
+    note_stored_provider_bundle_walk();
     let cid = cid.parse().ok()?;
     let bundle = checked_bundle_within(&bundle_slot(data, &cid), BUNDLE_WALK_BUDGET).ok()?;
     if bundle.cid() != cid {

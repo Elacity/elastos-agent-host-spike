@@ -253,6 +253,20 @@ pub(super) async fn capsule_interface_ask(
     headers: HeaderMap,
     Json(request): Json<CapsuleInterfaceAskRequest>,
 ) -> Response {
+    // A launch token is checked before target resolution. Resolution of a
+    // capsule that is not in the catalog walks each approved provider bundle.
+    if let Err(err) =
+        require_authenticated_interface_caller(&state.data_dir, &headers, &request.capsule)
+    {
+        return capsule_ask_error(
+            &request.capsule,
+            &request.interface,
+            &request.method,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            &err.to_string(),
+        );
+    }
     let resolved = match resolve_capsule_affordance_target(
         &state.data_dir,
         &request.capsule,
@@ -406,6 +420,18 @@ pub(super) async fn capsule_interface_invoke(
     owner: Option<Extension<ModelPreparationOwner>>,
     Json(request): Json<CapsuleInterfaceInvokeRequest>,
 ) -> Response {
+    // Same order as ask: a launch token, then target resolution, then the
+    // role-specific allowed-app check below.
+    if let Err(err) =
+        require_authenticated_interface_caller(&state.data_dir, &headers, &request.capsule)
+    {
+        return capsule_invoke_request_error(
+            &request,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            &err.to_string(),
+        );
+    }
     let resolved = match resolve_capsule_affordance(&state.data_dir, &request) {
         Ok(resolved) => resolved,
         Err(err) => {
@@ -736,6 +762,61 @@ fn installed_app_capsule_names(data_dir: &std::path::Path) -> Vec<String> {
         .filter(|capsule| capsule.role == CapsuleRole::App && capsule.name != HOME_CAPSULE_ID)
         .map(|capsule| capsule.name)
         .collect()
+}
+
+/// Callers that may pass the cheap launch-token check before a bundle walk.
+///
+/// Installed apps cover provider asks and third-party invokes. The named
+/// capsule is included only when it is already in the installed catalog, so a
+/// shell or viewer can still invoke itself. A name that exists only as an
+/// approved bundle does not widen this list.
+fn interface_launch_token_subjects(
+    data_dir: &std::path::Path,
+    requested_capsule: &str,
+) -> Vec<String> {
+    let requested = requested_capsule.trim();
+    let mut names = Vec::new();
+    let mut requested_installed = false;
+    for capsule in capsule_catalog_summary(data_dir).capsules {
+        if capsule.role == CapsuleRole::App && capsule.name != HOME_CAPSULE_ID {
+            names.push(capsule.name.clone());
+        }
+        if capsule.name == requested {
+            requested_installed = true;
+        }
+    }
+    if requested_installed && !names.iter().any(|name| name == requested) {
+        names.push(requested.to_string());
+    }
+    names
+}
+
+fn interface_request_has_no_launch_token(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all("x-elastos-home-token").iter();
+    match values.next() {
+        None => true,
+        Some(value) => {
+            values.next().is_none()
+                && value
+                    .to_str()
+                    .ok()
+                    .is_some_and(|text| text.trim().is_empty())
+        }
+    }
+}
+
+fn require_authenticated_interface_caller(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    requested_capsule: &str,
+) -> anyhow::Result<()> {
+    if interface_request_has_no_launch_token(headers) {
+        anyhow::bail!("missing home launch token");
+    }
+    let subjects = interface_launch_token_subjects(data_dir, requested_capsule);
+    let subject_refs = subjects.iter().map(String::as_str).collect::<Vec<_>>();
+    require_home_launch_token_for_any_app_context(data_dir, headers, &subject_refs)?;
+    Ok(())
 }
 
 fn resolve_capsule_affordance(

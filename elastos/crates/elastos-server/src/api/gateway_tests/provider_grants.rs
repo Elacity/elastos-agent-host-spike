@@ -724,7 +724,43 @@ async fn ask_outside_manifest_ceiling_refused_without_card() {
 async fn ask_outside_global_ceiling_refused_without_card() {
     let home = GrantHome::new();
     let _calls = home.setup_swap_provider().await;
-    let app_token = home.install_app_with_interfaces(
+    let provider_manifest_path = home
+        .dir
+        .path()
+        .join("capsules")
+        .join(SWAP_PROVIDER)
+        .join("capsule.json");
+    let mut provider_manifest: Value =
+        serde_json::from_slice(&std::fs::read(&provider_manifest_path).unwrap()).unwrap();
+    {
+        let methods = provider_manifest["interfaces"][0]["methods"]
+            .as_array_mut()
+            .unwrap();
+        methods.push(json!({
+            "id": "reserved_wallet",
+            "description": "Provider method on a reserved wallet scheme",
+            "risk": "read",
+            "approval": "runtime_policy",
+            "audit": "summary",
+            "resource": "elastos://wallet/meta/status",
+            "operation": "status"
+        }));
+        methods.push(json!({
+            "id": "reserved_chain",
+            "description": "Provider method on a reserved chain scheme",
+            "risk": "read",
+            "approval": "runtime_policy",
+            "audit": "summary",
+            "resource": "elastos://chain/esc-mainnet/status",
+            "operation": "status"
+        }));
+    }
+    std::fs::write(
+        &provider_manifest_path,
+        serde_json::to_vec_pretty(&provider_manifest).unwrap(),
+    )
+    .unwrap();
+    let app_token = home.install_app(
         APP_A,
         json!([
             {
@@ -740,43 +776,19 @@ async fn ask_outside_global_ceiling_refused_without_card() {
                 "actions": ["read", "write"]
             }
         ]),
-        Some(json!([
-            {
-                "id": "app.ceiling.test",
-                "version": "0.1.0",
-                "methods": [
-                    {
-                        "id": "reserved_wallet",
-                        "risk": "read",
-                        "approval": "runtime_policy",
-                        "audit": "summary",
-                        "resource": "elastos://wallet/meta/status",
-                        "operation": "status"
-                    },
-                    {
-                        "id": "reserved_chain",
-                        "risk": "read",
-                        "approval": "runtime_policy",
-                        "audit": "summary",
-                        "resource": "elastos://chain/esc-mainnet/status",
-                        "operation": "status"
-                    }
-                ]
-            }
-        ])),
     );
 
     let before = home.inbox_summary().await;
     let before_entries = before["notifications"]["entries"].as_array().unwrap().len();
     let before_unread = before["notifications"]["unread_count"].as_u64().unwrap();
 
-    // 1. Reserved / built-in schemes (even when covered by app `asks`).
-    for method in ["reserved_wallet", "reserved_chain"] {
+    // 1. Reserved / built-in schemes declared by the provider (even when covered by app `asks`).
+    for (method, scheme) in [("reserved_wallet", "wallet"), ("reserved_chain", "chain")] {
         let (status, body) = home
             .ask(
                 &app_token,
-                APP_A,
-                "app.ceiling.test",
+                SWAP_PROVIDER,
+                SWAP_INTERFACE,
                 method,
                 "Ask reserved scheme",
             )
@@ -784,6 +796,11 @@ async fn ask_outside_global_ceiling_refused_without_card() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {body}");
         assert_eq!(
             body["code"], "provider_grant_out_of_ceiling",
+            "{method}: {body}"
+        );
+        assert_eq!(
+            body["message"],
+            format!("scheme {scheme} is reserved and outside third-party provider grants"),
             "{method}: {body}"
         );
     }
@@ -2026,4 +2043,344 @@ async fn interface_invoke_returns_503_provider_not_running_when_granted_provider
     );
     assert_eq!(route_body["code"], "provider_not_running");
     assert!(calls.lock().await.is_empty());
+}
+
+#[cfg(unix)]
+fn write_example_provider_bundle(data_dir: &std::path::Path) -> String {
+    let source = tempfile::tempdir().unwrap();
+    let manifest = json!({
+        "schema": "elastos.capsule/v1",
+        "name": "example-provider",
+        "version": "0.1.0",
+        "role": "provider",
+        "type": "native-provider",
+        "execution": "native-provider",
+        "runtime_abi": "elastos.provider-stdio/v1",
+        "entrypoint": "provider-bin",
+        "provides": "elastos://example/*",
+        "asks": [{
+            "resource": "elastos://network/photos/*",
+            "actions": ["read"]
+        }],
+        "authority": {
+            "reason": "Serve the example fixture",
+            "capabilities": [{
+                "resource": "elastos://example/*",
+                "actions": ["read"],
+                "operations": ["get"]
+            }],
+            "audit_events": ["example.read"]
+        }
+    });
+    std::fs::write(
+        source.path().join("capsule.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(source.path().join("provider-bin"), b"fixture").unwrap();
+    let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+    let slot = crate::bundle_admission::bundle_slot(data_dir, &cid.parse().unwrap());
+    std::fs::create_dir_all(&slot).unwrap();
+    for name in ["capsule.json", "provider-bin"] {
+        std::fs::copy(source.path().join(name), slot.join(name)).unwrap();
+    }
+    assert_eq!(
+        crate::stage_cmd::bundle_cid(&slot).unwrap(),
+        cid,
+        "copied bundle bytes changed the CID"
+    );
+    let surface = crate::bundle_admission::BundleAuthoritySurface {
+        provides: Some("elastos://example/*".to_string()),
+        needs: serde_json::from_value(manifest["asks"].clone()).unwrap(),
+        authority: Some(serde_json::from_value(manifest["authority"].clone()).unwrap()),
+    };
+    install::record_staged_provider(data_dir, &cid, "did:key:publisher", &surface).unwrap();
+    cid
+}
+
+#[cfg(unix)]
+fn interface_state(home: &GrantHome) -> GatewayState {
+    GatewayState {
+        provider_registry: Some(Arc::clone(&home.registry)),
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        identity_manager: Arc::new(std::sync::OnceLock::new()),
+        cache_dir: home.dir.path().join("cache"),
+        data_dir: home.dir.path().to_path_buf(),
+    }
+}
+
+/// Calls the ask or invoke handler on this task.
+///
+/// The gateway frontdoor refuses a missing launch token before either handler
+/// runs, so a router request never reaches the bundle walk. These handlers are
+/// also called directly, and a token the frontdoor accepts for its own actor
+/// still enters them. The walk counter has to observe that call.
+#[cfg(unix)]
+async fn direct_interface(
+    state: &GatewayState,
+    token: Option<&str>,
+    ask: bool,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut headers = HeaderMap::new();
+    headers.insert(HOST, "localhost:61180".parse().unwrap());
+    headers.insert("origin", "null".parse().unwrap());
+    if let Some(token) = token {
+        headers.insert("x-elastos-home-token", token.parse().unwrap());
+    }
+    let response = if ask {
+        let request = serde_json::from_value(body).unwrap();
+        super::super::gateway_capsule_catalog::capsule_interface_ask(
+            AxumState(state.clone()),
+            headers,
+            AxumJson(request),
+        )
+        .await
+    } else {
+        let request = serde_json::from_value(body).unwrap();
+        super::super::gateway_capsule_catalog::capsule_interface_invoke(
+            AxumState(state.clone()),
+            headers,
+            None,
+            AxumJson(request),
+        )
+        .await
+    };
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let parsed = serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+        panic!(
+            "handler returned {status} that is not JSON ({err}): {}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
+    (status, parsed)
+}
+
+#[cfg(unix)]
+async fn router_interface(
+    app: &Router,
+    token: Option<&str>,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut request = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri(uri)
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        request = request.header("x-elastos-home-token", token);
+    }
+    let request = request.body(Body::from(body.to_string())).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let parsed = serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+        panic!(
+            "{uri} returned {status} that is not JSON ({err}): {}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
+    (status, parsed)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unauthenticated_bundle_provider_ask_and_invoke_do_not_walk() {
+    let home = GrantHome::new();
+    let app_token = home.install_app(
+        APP_A,
+        json!([{
+            "resource": "elastos://example/get",
+            "actions": ["read"]
+        }]),
+    );
+    let cid = write_example_provider_bundle(home.dir.path());
+    let request = install::pending_step_up_request(home.dir.path(), &cid).unwrap();
+    let step = step_up_token_for_app_context(
+        home.dir.path(),
+        INBOX_CAPSULE_ID,
+        &home.inbox_token,
+        install::APPROVE,
+        &request,
+    );
+    let (approve_status, approve_body) = home
+        .inbox_action(&format!("provider-install-approve:{cid}"), Some(&step))
+        .await;
+    assert_eq!(approve_status, StatusCode::OK, "{approve_body}");
+    let approved = install::active_approved_bundle_cids(home.dir.path()).unwrap();
+    assert!(
+        approved
+            .iter()
+            .any(|(scheme, approved_cid, _)| { scheme == "example" && approved_cid == &cid }),
+        "approved bundle provider missing: {approved:?}"
+    );
+
+    let state = interface_state(&home);
+    let ask_body = json!({
+        "capsule": "example-provider",
+        "interface": "provider.example.v1",
+        "method": "get",
+        "reason": "Unauthenticated bundle ask"
+    });
+    let invoke_body = json!({
+        "request_id": "unauth-bundle-invoke",
+        "capsule": "example-provider",
+        "interface": "provider.example.v1",
+        "method": "get",
+        "input": {}
+    });
+    let (ask_walks, (ask_status, ask_response)) = install::observe_stored_provider_bundle_walks(
+        direct_interface(&state, None, true, ask_body.clone()),
+    )
+    .await;
+    let (invoke_walks, (invoke_status, invoke_response)) =
+        install::observe_stored_provider_bundle_walks(direct_interface(
+            &state,
+            None,
+            false,
+            invoke_body.clone(),
+        ))
+        .await;
+    assert_eq!(ask_walks, 0, "unauthenticated ask walked a bundle");
+    assert_eq!(ask_status, StatusCode::FORBIDDEN, "{ask_response}");
+    assert_eq!(ask_response["status"], "error");
+    assert_eq!(ask_response["code"], "forbidden");
+    assert_eq!(ask_response["message"], "missing home launch token");
+    assert_eq!(invoke_walks, 0, "unauthenticated invoke walked a bundle");
+    assert_eq!(invoke_status, StatusCode::FORBIDDEN, "{invoke_response}");
+    assert_eq!(invoke_response["status"], "error");
+    assert_eq!(invoke_response["code"], "forbidden");
+    assert_eq!(invoke_response["message"], "missing home launch token");
+
+    let ghost = app_token_for_authority(home.dir.path(), "ghost-caller", &home.owner);
+    let (ghost_ask_walks, (ghost_ask_status, ghost_ask_response)) =
+        install::observe_stored_provider_bundle_walks(direct_interface(
+            &state,
+            Some(&ghost),
+            true,
+            ask_body.clone(),
+        ))
+        .await;
+    let (ghost_invoke_walks, (ghost_invoke_status, ghost_invoke_response)) =
+        install::observe_stored_provider_bundle_walks(direct_interface(
+            &state,
+            Some(&ghost),
+            false,
+            invoke_body.clone(),
+        ))
+        .await;
+    assert_eq!(ghost_ask_walks, 0, "foreign ask walked a bundle");
+    assert_eq!(
+        ghost_ask_status,
+        StatusCode::FORBIDDEN,
+        "{ghost_ask_response}"
+    );
+    assert_eq!(ghost_ask_response["code"], "forbidden");
+    assert_eq!(
+        ghost_ask_response["message"],
+        "home launch token is not authorized for this provider"
+    );
+    assert_eq!(ghost_invoke_walks, 0, "foreign invoke walked a bundle");
+    assert_eq!(
+        ghost_invoke_status,
+        StatusCode::FORBIDDEN,
+        "{ghost_invoke_response}"
+    );
+    assert_eq!(ghost_invoke_response["code"], "forbidden");
+    assert_eq!(
+        ghost_invoke_response["message"],
+        "home launch token is not authorized for this provider"
+    );
+
+    let (auth_walks, (auth_status, auth_response)) = install::observe_stored_provider_bundle_walks(
+        direct_interface(&state, Some(&app_token), true, ask_body.clone()),
+    )
+    .await;
+    assert!(
+        auth_walks >= 1,
+        "authenticated ask did not walk the approved bundle"
+    );
+    assert_ne!(
+        auth_response["message"], "missing home launch token",
+        "{auth_status} {auth_response}"
+    );
+    assert_ne!(
+        auth_response["code"], "affordance_not_declared",
+        "{auth_response}"
+    );
+
+    let route_ask = json!({
+        "capsule": "example-provider",
+        "interface": "provider.example.v1",
+        "method": "get",
+        "reason": "Router bundle ask"
+    });
+    let (route_auth_walks, (route_auth_status, route_auth_response)) =
+        install::observe_stored_provider_bundle_walks(router_interface(
+            &home.app,
+            Some(&app_token),
+            "/api/capsules/interfaces/ask",
+            route_ask.clone(),
+        ))
+        .await;
+    assert!(
+        route_auth_walks >= 1,
+        "router walk counter missed the authenticated ask: {route_auth_status} {route_auth_response}"
+    );
+    let (route_ghost_walks, (route_ghost_status, route_ghost_response)) =
+        install::observe_stored_provider_bundle_walks(router_interface(
+            &home.app,
+            Some(&ghost),
+            "/api/capsules/interfaces/ask",
+            route_ask.clone(),
+        ))
+        .await;
+    assert_eq!(
+        route_ghost_walks, 0,
+        "router admitted a foreign token and walked a bundle"
+    );
+    assert_eq!(
+        route_ghost_status,
+        StatusCode::FORBIDDEN,
+        "{route_ghost_response}"
+    );
+    assert_eq!(route_ghost_response["code"], "forbidden");
+    assert_eq!(
+        route_ghost_response["message"],
+        "home launch token is not authorized for this provider"
+    );
+    let (route_missing_walks, route_missing) =
+        install::observe_stored_provider_bundle_walks(async {
+            let request = test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/capsules/interfaces/ask")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(route_ask.to_string()))
+                .unwrap();
+            let response = home.app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, bytes)
+        })
+        .await;
+    assert_eq!(
+        route_missing_walks, 0,
+        "router missing token walked a bundle"
+    );
+    assert_eq!(route_missing.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        String::from_utf8_lossy(&route_missing.1),
+        "Gateway request requires an admitted host and caller"
+    );
 }

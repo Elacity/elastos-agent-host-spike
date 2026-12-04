@@ -1041,13 +1041,7 @@ fn record_matches_static_ceiling(
     {
         return false;
     }
-    if record.target_capsule != ctx.surface.provider_name
-        && !ctx
-            .surface
-            .allowed_bundle_cids
-            .iter()
-            .any(|cid| cid == record.target_capsule.as_str())
-    {
+    if record.target_capsule != ctx.surface.provider_name {
         return false;
     }
     let Some(desc) =
