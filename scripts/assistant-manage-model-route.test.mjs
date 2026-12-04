@@ -101,6 +101,9 @@ async function fixture() {
             if (req.method === 'PUT') workspace = { ...workspace, revision: workspace.revision + 1, document: input.document };
             return json(workspace);
           case '/api/provider/model/offers_list': return json({ offers: [] });
+          // Home polls for terminals and publishers waiting on a passkey approval (main's P2-4 and KT3 c2); none here.
+          case '/api/home/cli-mint/waiting': return json({ schema: 'elastos.home.cli-mint.waiting.result/v1', requests: [] });
+          case '/api/home/publisher-trust/waiting': return json({ requests: [], trusted_publishers: [] });
         }
         const inert = inertSystemApiResponse(url.pathname);
         if (inert !== null) return json(inert);
