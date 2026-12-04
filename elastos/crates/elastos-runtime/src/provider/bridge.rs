@@ -2089,6 +2089,8 @@ impl ProviderBridge {
         config.extra["runtime_hosted_socket"] = serde_json::json!(hosted_socket);
         let mut command = Command::new("/usr/bin/sandbox-exec");
         command.arg("-p").arg(policy).arg(prepared.exec_path());
+        super::os_entry::macos_close_descriptors(command.as_std_mut())
+            .map_err(BridgeError::Refused)?;
         let mut bridge = Self::spawn_command(
             prepared,
             command,
@@ -6015,6 +6017,12 @@ int main(void) {
             .status()
             .unwrap();
         assert!(canonicalized.success());
+        // Plant an inheritable regular descriptor. The old launch leaked it
+        // even when every file opened by Rust already had CLOEXEC set.
+        let leak = std::fs::File::open(&model).unwrap();
+        let leak_fd = unsafe { libc::fcntl(leak.as_raw_fd(), libc::F_DUPFD, 20) };
+        assert!(leak_fd >= 20);
+        let leak = unsafe { OwnedFd::from_raw_fd(leak_fd) };
         let (bridge, sockets, vacant, confined_config, _hosted_listener) =
             ProviderBridge::spawn_confined_model(&CheckedExecutable::for_test(&script), config)
                 .await
@@ -6075,6 +6083,7 @@ int main(void) {
         assert_eq!(data["base_canonical_errno"], 0);
         assert_eq!(data["inherited_regular_fds"], 0);
         assert_eq!(data["inherited_writable_regular_fds"], 0);
+        drop(leak);
         bridge.shutdown().await.unwrap();
         assert!(!Path::new(&sockets["fixture-local"]).exists());
         std::fs::write(&listed_library, b"changed fixture library").unwrap();
