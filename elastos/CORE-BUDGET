@@ -117,4 +117,6 @@
 # +12: round 4 reads legacy pairs from ElastOS/SystemServices/Publisher and
 # checks every ancestor with the installed-release directory admission rules.
 # Measured 4 Dec 2026 with scripts/core-size.py (14082 -> 14094).
+# Round 5 keeps the core at 14094; fixes and regressions are in crosvm,
+# VZ and server tests. Measured 4 Dec 2026 with scripts/core-size.py.
 14094

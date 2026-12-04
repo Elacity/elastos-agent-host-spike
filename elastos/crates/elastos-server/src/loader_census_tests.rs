@@ -1858,12 +1858,22 @@ fn check_vm_host_tools(sources: &BTreeMap<String, String>) {
     let linux = "elastos-vz/src/bin/browser-vz-engine-supervisor/linux.rs";
     let text = &sources[linux];
     let code = source::code_only(text);
-    let path = "trusted_program(Path::new(\"/usr/bin/bwrap\"))?";
-    assert!(
-        text.match_indices(path)
-            .any(|(at, _)| source::enclosing_fn(&code, at) == "transport_for_mode"),
-        "fixed bwrap OS-tool path changed"
-    );
+    for (function, path) in [
+        (
+            "setup_check",
+            "let python = trusted_program(Path::new(\"/usr/bin/python3\"))?;",
+        ),
+        (
+            "transport_for_mode",
+            "trusted_program(Path::new(\"/usr/bin/bwrap\"))?",
+        ),
+    ] {
+        assert!(
+            text.match_indices(path)
+                .any(|(at, _)| source::enclosing_fn(&code, at) == function),
+            "fixed OS-tool path changed in {function}: {path}"
+        );
+    }
 }
 
 fn vm_command_at(text: &str, function: &str, label: &str) -> usize {
@@ -1888,6 +1898,7 @@ fn vm_host_tools_bind_all_sixteen_commands_and_fixed_paths() {
 #[test]
 fn vm_host_tools_refuse_each_bare_name_and_debugfs_fallback_plant() {
     let clean = source::production_sources();
+    check_vm_host_tools(&clean);
     for command in source::vm_host_tools::COMMANDS {
         let mut planted = clean.clone();
         let text = planted.get_mut(command.file).unwrap();
@@ -1904,6 +1915,17 @@ fn vm_host_tools_refuse_each_bare_name_and_debugfs_fallback_plant() {
             command.label
         );
     }
+    let mut planted = clean.clone();
+    let text = planted
+        .get_mut("elastos-vz/src/bin/browser-vz-engine-supervisor/linux.rs")
+        .unwrap();
+    let fixed = "let python = trusted_program(Path::new(\"/usr/bin/python3\"))?;";
+    assert_eq!(text.matches(fixed).count(), 1);
+    *text = text.replace(fixed, "let python = \"python3\";");
+    assert!(
+        std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err(),
+        "setup_check Python PATH-lookup plant passed"
+    );
     let file = "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs";
     for plant in [
         "for candidate in [\"/sbin/debugfs\", \"/usr/sbin/debugfs\"] { let _ = candidate; }",

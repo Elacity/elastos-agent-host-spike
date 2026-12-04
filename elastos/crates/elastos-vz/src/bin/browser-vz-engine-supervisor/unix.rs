@@ -3435,12 +3435,24 @@ fn host_selkies_control_service_path() -> Result<PathBuf, String> {
     Err("Browser selkies control service source is missing".to_string())
 }
 
+// Keep staging cleanup active across admission, command binding and spawn errors.
+#[cfg(any(not(target_os = "linux"), test))]
+struct OverlayStagingCleanup(PathBuf);
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl Drop for OverlayStagingCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
     let source = host_selkies_control_service_path()?;
     let debugfs = find_debugfs_bin()?;
     let staging =
         std::env::temp_dir().join(format!("evz-selkies-control-{}.mjs", std::process::id()));
+    let _staging_cleanup = OverlayStagingCleanup(staging.clone());
     fs::copy(&source, &staging).map_err(|err| {
         format!(
             "stage guest Browser control service {} failed: {err}",
@@ -3448,8 +3460,11 @@ fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
         )
     })?;
     let checked = elastos_runtime::provider::host_executable::checked_host_executable(
-        &browser_data_dir(), "debugfs", &debugfs,
-    ).map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
+        &browser_data_dir(),
+        "debugfs",
+        &debugfs,
+    )
+    .map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
     let prepared = checked.verify_at_spawn()?;
     let debugfs_program = prepared.exec_path().to_path_buf();
     let mut rm_command = Command::new(&debugfs_program);
@@ -3470,12 +3485,14 @@ fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
         .and_then(|mut child| child.wait())
         .map_err(|err| format!("debugfs rm guest Browser control service failed: {err}"))?;
     if !rm.success() {
-        let _ = fs::remove_file(&staging);
         return Err("debugfs rm guest Browser control service failed".to_string());
     }
     let checked = elastos_runtime::provider::host_executable::checked_host_executable(
-        &browser_data_dir(), "debugfs", &debugfs,
-    ).map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
+        &browser_data_dir(),
+        "debugfs",
+        &debugfs,
+    )
+    .map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
     let prepared = checked.verify_at_spawn()?;
     let debugfs_program = prepared.exec_path().to_path_buf();
     let mut write_command = Command::new(&debugfs_program);
@@ -3498,7 +3515,6 @@ fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
         .spawn_gated()
         .and_then(|mut child| child.wait())
         .map_err(|err| format!("debugfs write guest Browser control service failed: {err}"))?;
-    let _ = fs::remove_file(&staging);
     if !write.success() {
         return Err("debugfs write guest Browser control service failed".to_string());
     }
@@ -3572,6 +3588,7 @@ fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<
             .and_then(|name| name.to_str())
             .unwrap_or("guest")
     ));
+    let _staging_cleanup = OverlayStagingCleanup(staging.clone());
     fs::copy(source, &staging)
         .map_err(|err| format!("stage guest overlay {} failed: {err}", source.display()))?;
     let rootfs_text = rootfs
@@ -3579,8 +3596,11 @@ fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<
         .to_str()
         .ok_or_else(|| "per-launch Browser VM rootfs path is not UTF-8".to_string())?;
     let checked = elastos_runtime::provider::host_executable::checked_host_executable(
-        &browser_data_dir(), "debugfs", &debugfs,
-    ).map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
+        &browser_data_dir(),
+        "debugfs",
+        &debugfs,
+    )
+    .map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
     let prepared = checked.verify_at_spawn()?;
     let debugfs_program = prepared.exec_path().to_path_buf();
     let mut rm_command = Command::new(&debugfs_program);
@@ -3593,12 +3613,14 @@ fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<
         .and_then(|mut child| child.wait())
         .map_err(|err| format!("debugfs rm {guest_path} failed: {err}"))?;
     if !rm.success() {
-        let _ = fs::remove_file(&staging);
         return Err(format!("debugfs rm {guest_path} failed"));
     }
     let checked = elastos_runtime::provider::host_executable::checked_host_executable(
-        &browser_data_dir(), "debugfs", &debugfs,
-    ).map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
+        &browser_data_dir(),
+        "debugfs",
+        &debugfs,
+    )
+    .map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
     let prepared = checked.verify_at_spawn()?;
     let debugfs_program = prepared.exec_path().to_path_buf();
     let mut write_command = Command::new(&debugfs_program);
@@ -3615,7 +3637,6 @@ fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<
         .spawn_gated()
         .and_then(|mut child| child.wait())
         .map_err(|err| format!("debugfs write {guest_path} failed: {err}"))?;
-    let _ = fs::remove_file(&staging);
     if !write.success() {
         return Err(format!("debugfs write {guest_path} failed"));
     }
@@ -8100,6 +8121,47 @@ mod tests {
             error.contains("ELASTOS_DEBUGFS_BIN is unavailable"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn debugfs_refusal_removes_both_overlay_staging_files() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
+        let _source = EnvVarRestore::capture("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE");
+        let _data = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        let tmp = tempfile::tempdir().unwrap();
+        let debugfs = tmp.path().join("debugfs");
+        fs::write(&debugfs, b"unadmitted executable").unwrap();
+        fs::set_permissions(&debugfs, fs::Permissions::from_mode(0o700)).unwrap();
+        let source = tmp.path().join("round5-control.mjs");
+        fs::write(&source, b"control fixture").unwrap();
+        std::env::set_var("ELASTOS_DEBUGFS_BIN", debugfs);
+        std::env::set_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", &source);
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", tmp.path());
+        let rootfs = tmp.path().join("rootfs.ext4");
+        let staging_paths = [
+            std::env::temp_dir().join(format!("evz-selkies-control-{}.mjs", std::process::id())),
+            std::env::temp_dir().join(format!(
+                "evz-overlay-{}-round5-control.mjs",
+                std::process::id()
+            )),
+        ];
+        let results = [
+            overlay_guest_selkies_control_service(&rootfs),
+            overlay_guest_file(&rootfs, &source, "/control.mjs"),
+        ];
+        let remains = staging_paths.each_ref().map(|path| path.exists());
+        for staging in &staging_paths {
+            let _ = fs::remove_file(staging);
+        }
+        for ((result, staging), remains) in results.into_iter().zip(staging_paths).zip(remains) {
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("Browser debugfs executable refused"),
+                "{error}"
+            );
+            assert!(!remains, "refused debugfs left {}", staging.display());
+        }
     }
 
     #[test]

@@ -10,6 +10,13 @@ use tokio::process::{Child, Command};
 
 use crate::config::VmConfig;
 
+fn data_dir_from_override(value: Option<std::ffi::OsString>) -> PathBuf {
+    value
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::config::default_data_dir)
+}
+
 /// A running crosvm VM instance
 pub struct RunningVm {
     /// VM configuration
@@ -56,9 +63,7 @@ impl RunningVm {
             return Err(ElastosError::Compute("VM already started".into()));
         }
 
-        let data = std::env::var_os("ELASTOS_BROWSER_VM_DATA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(crate::config::default_data_dir);
+        let data = data_dir_from_override(std::env::var_os("ELASTOS_BROWSER_VM_DATA_DIR"));
         let checked = elastos_runtime::provider::host_executable::checked_host_executable(
             &data, "crosvm", crosvm_bin,
         )
@@ -210,9 +215,7 @@ impl RunningVm {
             let crosvm = self.crosvm_bin.as_deref().ok_or_else(|| {
                 ElastosError::Compute("crosvm stop has no admitted executable path".into())
             })?;
-            let data = std::env::var_os("ELASTOS_BROWSER_VM_DATA_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(crate::config::default_data_dir);
+            let data = data_dir_from_override(std::env::var_os("ELASTOS_BROWSER_VM_DATA_DIR"));
             let checked = elastos_runtime::provider::host_executable::checked_host_executable(
                 &data, "crosvm", crosvm,
             )
@@ -361,6 +364,18 @@ impl Drop for RunningVm {
 mod tests {
     use super::*;
     use elastos_common::{CapsuleType, MicroVmConfig, ResourceLimits};
+
+    #[test]
+    fn empty_vm_data_dir_uses_the_default_like_an_unset_override() {
+        let default = crate::config::default_data_dir();
+        assert_eq!(data_dir_from_override(None), default);
+        assert_eq!(data_dir_from_override(Some("".into())), default);
+        let explicit = PathBuf::from("/fixture/custom-home");
+        assert_eq!(
+            data_dir_from_override(Some(explicit.clone().into_os_string())),
+            explicit
+        );
+    }
 
     fn fixture(socket: PathBuf) -> RunningVm {
         let manifest = CapsuleManifest {
