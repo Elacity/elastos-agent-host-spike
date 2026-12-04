@@ -1695,9 +1695,9 @@ fn assert_corrected_claims_for(listed: &[super::Row], columns: &[TrustColumn], w
                     "register_protect_provider" | "register_availability_provider_plane" | "register_ipfs_provider_plane_with_role" =>
                         &["CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check", "helper pins owed by P2-2 S6"],
                     "get_tunnel_bridge" | "get_site_bridge" =>
-                        &["verify_component_binary reaches installed_component_entry: dev/override path refuses first for a non-installed path (including PATH files); installed paths then report no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
+                        &["verify_component_binary reaches installed_component_entry: PATH files under <root>/bin/<name> reach the components.json manifest read first (read/parse/component-entry failure, otherwise no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown with the shipped manifest); other non-installed PATH files reach the dev/override path refusal first", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
                     "setup_server_infrastructure_impl" =>
-                        &["resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum", "local verify_provider_binary reaches installed_component_entry: dev/override path refuses first for a non-installed path (including PATH files); installed paths then report no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
+                        &["resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum", "local verify_provider_binary reaches installed_component_entry: PATH files under <root>/bin/<name> reach the components.json manifest read first (read/parse/component-entry failure, otherwise no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown with the shipped manifest); other non-installed PATH files reach the dev/override path refusal first", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
                     _ =>
                         &["resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
                 }
@@ -1709,7 +1709,7 @@ fn assert_corrected_claims_for(listed: &[super::Row], columns: &[TrustColumn], w
                     "register_protect_provider" | "register_availability_provider_plane" | "register_ipfs_provider_plane_with_role" =>
                         "signed admission is attempted while the spawn argument is built, before ProviderBridge::spawn; verify_at_spawn refuses without opening the provider file",
                     "get_tunnel_bridge" | "get_site_bridge" | "setup_server_infrastructure_impl" =>
-                        "dev/override path refuses first where component verification selects a non-installed path; otherwise Windows platform lookup refuses before provider file open, signed admission or ProviderBridge::spawn",
+                        "PATH files under bin reach manifest read / platform entry first; other non-installed PATH files reach dev/override path refusal first; both stop before provider file open, signed admission or ProviderBridge::spawn",
                     _ => "Windows platform lookup refuses before provider file open, signed admission or ProviderBridge::spawn",
                 };
                 assert_eq!(
@@ -2682,18 +2682,48 @@ fn windows_provider_binds() -> Vec<(&'static str, &'static str, String)> {
 
     format!("{}-{}", os, arch)"#,
     );
+    bind(
+        setup,
+        "installed_component_entry",
+        r#"let Some(install_root) = installed_component_root_for_path(data_dir, name, path) else {
+        anyhow::bail!(
+            "{} must resolve from an installed runtime path, got dev/override path {}",
+            name,
+            path.display()
+        );
+    };"#,
+    );
     for needle in [
         "let Some(install_root) = installed_component_root_for_path(data_dir, name, path) else {",
         "anyhow::bail!(\n            \"{} must resolve from an installed runtime path, got dev/override path {}\"",
+        "let manifest_path = install_root.join(\"components.json\");",
+        "None => fs::read(&manifest_path).map_err(|e| {",
+        "serde_json::from_slice(&manifest_bytes).map_err(|e| {",
+        "let component = manifest.external.remove(name).ok_or_else(|| {",
         "let platform = detect_platform();",
     ] {
         bind(setup, "installed_component_entry", needle);
     }
+    // A PATH hit under any bin directory is an install root, even outside data_dir.
+    // Keep the return inside the conditional so the two refusal branches stay distinct.
     bind(
-        "elastos-server/src/binaries.rs",
-        "find_installed_provider_binary",
-        "if let Some(path_dirs) = std::env::var_os(\"PATH\")",
+        setup,
+        "installed_component_root_for_path",
+        r#"if path.file_name().and_then(|value| value.to_str()) != Some(name) {
+        return None;
+    }
+
+    let parent = path.parent()?;
+    if parent.file_name().and_then(|value| value.to_str()) == Some("bin") {
+        return parent.parent().map(Path::to_path_buf);
+    }"#,
     );
+    for needle in [
+        "if let Some(path_dirs) = std::env::var_os(\"PATH\")",
+        "for dir in std::env::split_paths(&path_dirs) {\n            let candidate = dir.join(name);\n            if candidate.is_file() {\n                return Some(candidate);\n            }",
+    ] {
+        bind("elastos-server/src/binaries.rs", "find_installed_provider_binary", needle);
+    }
     binds
 }
 
@@ -2739,6 +2769,18 @@ fn assert_windows_provider_sources(sources: &BTreeMap<String, String>) {
             "elastos-server/src/setup.rs",
             "installed_component_entry",
             "got dev/override path",
+            "let manifest_path = install_root.join(\"components.json\");",
+        ),
+        (
+            "elastos-server/src/setup.rs",
+            "installed_component_entry",
+            "None => fs::read(&manifest_path)",
+            "serde_json::from_slice(&manifest_bytes)",
+        ),
+        (
+            "elastos-server/src/setup.rs",
+            "installed_component_entry",
+            "let component = manifest.external.remove(name)",
             "let platform = detect_platform();",
         ),
         (
@@ -2864,6 +2906,39 @@ fn windows_platform_rows_reject_the_old_windows_token() {
         plants += 1;
     }
     assert_eq!(plants, 4);
+}
+
+#[test]
+fn windows_path_rows_reject_each_missing_refusal_branch() {
+    let listed = super::rows_for(true);
+    let overlay = columns_for(true);
+    assert_corrected_claims_for(&listed, &overlay, true);
+    let mut plants = 0;
+    for row in listed
+        .iter()
+        .filter(|row| row.checks.contains("PATH files under <root>/bin/<name>"))
+    {
+        for branch in [
+            "PATH files under <root>/bin/<name> reach the components.json manifest read first (read/parse/component-entry failure, otherwise no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown with the shipped manifest)",
+            "other non-installed PATH files reach the dev/override path refusal first",
+        ] {
+            // Keep the row and timing intact: independent evidence must require both branches.
+            let mut columns = overlay.clone();
+            let column = columns.iter_mut().find(|column| {
+                column.file == row.file && column.function == row.function && column.call == row.call
+            }).unwrap();
+            assert!(column.evidence.contains(branch));
+            column.evidence = column.evidence.replace(branch, "PATH file refusal");
+            let panic = std::panic::catch_unwind(|| {
+                assert_corrected_claims_for(&listed, &columns, true);
+            }).expect_err("each PATH refusal branch needs independent evidence");
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert!(message.contains("checked provider scope"), "{message}");
+            assert!(message.contains(row.function), "{message}");
+            plants += 1;
+        }
+    }
+    assert_eq!(plants, 8);
 }
 
 #[test]
