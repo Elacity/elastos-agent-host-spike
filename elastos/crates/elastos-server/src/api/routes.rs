@@ -153,6 +153,8 @@ fn home_app_session_token(token: &str) -> bool {
         == Some("elastos.home.launch-token/v4")
 }
 
+// Resident frames currently come from ComponentProvider. Slice 3 owns the
+// HomeGrants frame check when the worker pipe becomes the production path.
 async fn resident_frame_body(
     runtime: &Runtime,
     app: &str,

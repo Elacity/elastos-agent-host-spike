@@ -878,14 +878,8 @@ pub async fn revoke_all_capabilities(
     Json(input): Json<RevokeAllInput>,
 ) -> Json<RevokeAllOutput> {
     let held = state.pending_store.list_requests().await;
-    let sessions: Vec<String> = held
-        .iter()
-        .map(|request| request.session_id.as_str().to_string())
-        .collect();
-    for session in &sessions {
-        crate::worker_bus::authority().revoke_all(session).await;
-    }
     let new_epoch = state.capability_manager.revoke_all(&input.reason);
+    crate::worker_bus::authority().revoke_all_books().await;
 
     // Mark all granted requests as revoked
     state.pending_store.revoke_all_granted().await;
@@ -1270,6 +1264,89 @@ mod tests {
                 audit_log,
             )),
             v2_guests: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_m9_worker_grants_follow_revoke_settle_and_revoke_all_handlers() {
+        let _fixture = crate::worker_bus::test_authority_guard().await;
+        let state = test_state();
+        let book = crate::worker_bus::authority();
+        for mode in ["single", "settle", "all"] {
+            let session = format!("r2-worker-{mode}-{}", rand::random::<u64>());
+            book.bind_worker(&session).unwrap();
+            let generation = book.capture(&session);
+            let resource = ResourceId::new("elastos://notes/page");
+            let token = state.capability_manager.grant(
+                &session,
+                resource.clone(),
+                Action::Read,
+                TokenConstraints::default(),
+                None,
+            );
+            let line = crate::worker_bus::worker_capability_line(
+                &session,
+                &token.to_base64().unwrap(),
+                &state.capability_manager,
+                &session,
+                generation,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(line["type"], "capability_handle");
+            let handle = line["handle"].as_str().unwrap();
+            assert!(book.commit_frame(&session, generation, "owner", handle));
+            assert!(book.commit_stream(&session, generation, 1, handle));
+            if mode == "single" {
+                let request = state
+                    .pending_store
+                    .create_request(
+                        elastos_runtime::session::SessionId(session.clone()),
+                        resource,
+                        Action::Read,
+                    )
+                    .await;
+                state
+                    .pending_store
+                    .grant_request(request.id.as_str(), token.clone(), GrantDuration::Session)
+                    .await
+                    .unwrap();
+                let output = revoke_capability(
+                    State(state.clone()),
+                    Extension(Session::new_shell("shell".into())),
+                    Path(request.id.to_string()),
+                )
+                .await
+                .unwrap();
+                assert!(output.0.success);
+            } else if mode == "settle" {
+                // Launch-name grants have no pending approval record.
+                crate::api::handlers::settle::settle_and_revoke_guests(
+                    &state.pending_store,
+                    &state.capability_manager,
+                    None,
+                    &session,
+                    "test",
+                    None,
+                )
+                .await
+                .unwrap();
+            } else {
+                let output = revoke_all_capabilities(
+                    State(state.clone()),
+                    Extension(Session::new_shell("shell".into())),
+                    Json(RevokeAllInput {
+                        reason: "test".into(),
+                    }),
+                )
+                .await;
+                assert!(output.0.success);
+            }
+            assert!(!book.lists(&session, token.id()), "{mode}");
+            assert!(!book.frame_live(&session, "owner"), "{mode}");
+            assert!(!book.stream_live(&session, 1), "{mode}");
+            book.remove_activation(&session).await;
         }
     }
 

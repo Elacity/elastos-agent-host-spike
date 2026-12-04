@@ -174,6 +174,7 @@ pub(crate) async fn settle_and_revoke_guests(
     cause: &str,
     guests: Option<&elastos_compute::providers::ComponentProvider>,
 ) -> Result<(), String> {
+    crate::worker_bus::authority().close(session_id).await;
     let reason = format!("instance ended: {cause}");
     for request in store.list_session_pending(session_id).await {
         // Fails only if the request left Pending after the listing; a grant

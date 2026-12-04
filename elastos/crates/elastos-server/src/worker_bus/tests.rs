@@ -10,6 +10,7 @@ use elastos_runtime::capability::{
 use elastos_runtime::primitives::{audit::AuditLog, metrics::MetricsManager};
 use elastos_runtime::session::SessionId;
 
+#[cfg(unix)]
 use super::calls::{
     arm_park_panic, arm_pause, call_is_cancelled, cancel_call, end_activation, pause_arrived,
     release_pause, request_stop, start_call, ParkPause,
@@ -19,6 +20,7 @@ use super::codec::{
     CODE_CAP, CONTROL_RESERVE, HOME_QUEUE, MAX_CHUNK_FRAME, MAX_ENCODED_FRAME, REPLY_CAP,
 };
 use super::grants::{CompleteGrant, EventOutcome, GrantDeny, HomeGrants};
+#[cfg(unix)]
 use super::MAX_CALLS;
 
 fn manager() -> Arc<CapabilityManager> {
@@ -80,6 +82,7 @@ fn request(
         resource: "elastos://notes/page".to_string(),
         action: "read".to_string(),
         cancelled: Arc::new(AtomicBool::new(false)),
+        stop: None,
     }
 }
 
@@ -162,7 +165,10 @@ fn protocol_depth_is_32_scanner_honours_each_cap() {
         |key| key == "v",
     );
     let protocol_err = protocol_deep.unwrap_err();
-    assert!(protocol_err.contains("depth cap 32"), "{protocol_err}");
+    assert!(
+        protocol_err.to_string().contains("depth cap 32"),
+        "{protocol_err}"
+    );
     let mut built = 0;
     let result = decode_with(&nest(32), |_| built += 1);
     assert!(matches!(result, Err(CodecError::Depth(_))));
@@ -171,7 +177,10 @@ fn protocol_depth_is_32_scanner_honours_each_cap() {
     assert!(shallow_ok.is_ok(), "{shallow_ok:?}");
     let shallow_deep = super::codec::closed_json::reject_closed_json(&nest(8), 8, |key| key == "v");
     let shallow_err = shallow_deep.unwrap_err();
-    assert!(shallow_err.contains("depth cap 8"), "{shallow_err}");
+    assert!(
+        shallow_err.to_string().contains("depth cap 8"),
+        "{shallow_err}"
+    );
 }
 
 #[test]
@@ -320,6 +329,7 @@ async fn m1_a_revoke_before_install() {
 
     let saved = Arc::new(AtomicBool::new(false));
     let aborted_id = TokenId::new();
+    grants.capture("act-abort");
     grants.arm_before_save();
     let abort = {
         let grants = Arc::clone(&grants);
@@ -427,6 +437,7 @@ async fn generation_only(runtime: &CapabilityManager) {
 }
 
 async fn retire_spent_hold() {
+    let _fixture = crate::worker_bus::test_authority_guard().await;
     let runtime = manager();
     let store =
         elastos_runtime::capability::pending::PendingRequestStore::new(Arc::new(AuditLog::new()));
@@ -1058,4 +1069,378 @@ async fn m2_b_sixteen_status_calls_isolate_agents() {
     );
     drop(first_v1);
     crate::api::gateway::seams::set_plan_park_ms(home.path(), 0);
+}
+
+#[test]
+fn r2_m4_coalesced_frames_preserve_remainder() {
+    let bytes = [0, 0, 0, 2, b'a', b'b', 0, 0, 0, 1, b'c'];
+    let mut decoder = FrameDecoder::new();
+    let now = Instant::now();
+    let (first, used) = decoder.push(&bytes, now).unwrap();
+    assert_eq!(first.unwrap(), b"ab");
+    assert_eq!(used, 6);
+    let (second, used) = decoder.push(&bytes[used..], now).unwrap();
+    assert_eq!(second.unwrap(), b"c");
+    assert_eq!(used, 5);
+    for split in 1..bytes.len() {
+        let mut decoder = FrameDecoder::new();
+        let mut output = Vec::new();
+        for mut chunk in [&bytes[..split], &bytes[split..]] {
+            while !chunk.is_empty() {
+                let (body, used) = decoder.push(chunk, now).unwrap();
+                assert!(used > 0);
+                chunk = &chunk[used..];
+                if let Some(body) = body {
+                    output.push(body);
+                }
+            }
+        }
+        assert_eq!(output, [b"ab".to_vec(), b"c".to_vec()]);
+    }
+}
+
+#[test]
+fn r2_m3_pipe_budget_releases_and_bounds_keys() {
+    let mut budget = PipeBudget::default();
+    for _ in 0..32 {
+        budget.admit("a", Op::Call, ACTIVATION_QUEUE).unwrap();
+        budget.release("a", ACTIVATION_QUEUE);
+    }
+    budget.admit("a", Op::Call, ACTIVATION_QUEUE).unwrap();
+    budget.remove_activation("a");
+    budget.admit("a", Op::Call, ACTIVATION_QUEUE).unwrap();
+    budget.remove_activation("a");
+    for i in 0..256 {
+        budget.admit(&i.to_string(), Op::Call, 0).unwrap();
+    }
+    assert_eq!(budget.admit("overflow", Op::Call, 0), Err(CodecError::Full));
+    budget.remove_activation("0");
+    budget.admit("overflow", Op::Call, 0).unwrap();
+}
+
+#[tokio::test]
+async fn r2_m3_grant_books_and_handles_are_bounded_and_released() {
+    let grants = HomeGrants::new();
+    let runtime = manager();
+    for i in 0..super::grants::MAX_BOOKS {
+        assert!(grants.capture(&i.to_string()) > 0);
+        grants.bind_worker(&i.to_string()).unwrap();
+    }
+    assert_eq!(grants.capture("overflow"), 0);
+    assert_eq!(grants.bind_worker("overflow"), Err(GrantDeny::Full));
+    let old = grants.capture("0");
+    grants.remove_activation("0").await;
+    let fresh = grants.capture("0");
+    assert!(fresh > old);
+    assert!(matches!(
+        grants
+            .complete(request("0", mint(&runtime, "0", None), old), &runtime)
+            .await,
+        Err(GrantDeny::Refused)
+    ));
+    for _ in 0..super::grants::MAX_HANDLES {
+        grants
+            .complete(request("0", mint(&runtime, "0", None), fresh), &runtime)
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        grants
+            .complete(request("0", mint(&runtime, "0", None), fresh), &runtime)
+            .await,
+        Err(GrantDeny::Full)
+    ));
+    let untouched = HomeGrants::new();
+    for i in 0..512 {
+        untouched
+            .revoke_token(
+                &i.to_string(),
+                TokenId::new(),
+                async { Ok(()) },
+                EventOutcome::Sent,
+            )
+            .await
+            .unwrap();
+        untouched.revoke_all(&i.to_string()).await;
+    }
+    assert_eq!(untouched.book_count_for_test(), 0);
+}
+
+#[tokio::test]
+async fn r2_h1_revoke_all_sweeps_unlisted_and_waiting_grants() {
+    let grants = Arc::new(HomeGrants::new());
+    let runtime = manager();
+    let generation = grants.capture("unlisted-launch");
+    let token = mint(&runtime, "unlisted-launch", None);
+    let hidden = grants
+        .complete(
+            request("unlisted-launch", token.clone(), generation),
+            &runtime,
+        )
+        .await
+        .unwrap();
+    assert!(grants.commit_frame("unlisted-launch", generation, "owner", &hidden.handle));
+    assert!(grants.commit_stream("unlisted-launch", generation, 1, &hidden.handle));
+    grants.arm_after_mint();
+    let pending = {
+        let grants = grants.clone();
+        let runtime = runtime.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            grants
+                .complete(request("unlisted-launch", token, generation), &runtime)
+                .await
+        })
+    };
+    assert!(grants.wait_after_mint().await);
+    runtime.revoke_all("test");
+    grants.revoke_all_books().await;
+    grants.release_after_mint();
+    assert!(matches!(pending.await.unwrap(), Err(GrantDeny::Refused)));
+    assert!(!grants.lists("unlisted-launch", token.id()));
+    assert!(!grants.frame_live("unlisted-launch", "owner"));
+    assert!(!grants.stream_live("unlisted-launch", 1));
+}
+
+#[tokio::test]
+async fn r2_h2_expiry_closes_all_grant_queries() {
+    let grants = HomeGrants::new();
+    let runtime = manager();
+    let generation = grants.capture("expiry");
+    let expired = runtime.grant(
+        "expiry",
+        ResourceId::new("elastos://notes/page"),
+        Action::Read,
+        TokenConstraints::default(),
+        Some(elastos_runtime::primitives::time::SecureTimestamp::at(1)),
+    );
+    assert!(matches!(
+        grants
+            .complete(request("expiry", expired, generation), &runtime)
+            .await,
+        Err(GrantDeny::Refused)
+    ));
+
+    let token = mint(&runtime, "expiry", None);
+    let hidden = grants
+        .complete(request("expiry", token.clone(), generation), &runtime)
+        .await
+        .unwrap();
+    assert!(grants.commit_frame("expiry", generation, "owner", &hidden.handle));
+    assert!(grants.commit_stream("expiry", generation, 1, &hidden.handle));
+    // Set the stored expiry to the past without a timing-dependent sleep.
+    grants.expire_for_test("expiry", &hidden.handle);
+    assert!(!grants.lists("expiry", token.id()));
+    assert!(!grants.frame_live("expiry", "owner"));
+    assert!(!grants.stream_live("expiry", 1));
+    assert!(!grants.commit_frame("expiry", generation, "owner", &hidden.handle));
+    assert!(!grants.commit_stream("expiry", generation, 2, &hidden.handle));
+}
+
+#[tokio::test]
+async fn r2_m5_single_revoke_preserves_other_grants_saturation_ends_all() {
+    let grants = HomeGrants::new();
+    let runtime = manager();
+    let generation = grants.capture("two");
+    let first = mint(&runtime, "two", None);
+    let second = mint(&runtime, "two", None);
+    let h1 = grants
+        .complete(request("two", first.clone(), generation), &runtime)
+        .await
+        .unwrap();
+    grants
+        .complete(request("two", second.clone(), generation), &runtime)
+        .await
+        .unwrap();
+    assert!(grants.commit_frame("two", generation, "owner", &h1.handle));
+    assert!(grants.commit_stream("two", generation, 1, &h1.handle));
+    grants
+        .revoke_token("two", *second.id(), async { Ok(()) }, EventOutcome::Sent)
+        .await
+        .unwrap();
+    assert!(grants.frame_live("two", "owner"));
+    assert!(grants.stream_live("two", 1));
+    grants
+        .revoke_token(
+            "two",
+            TokenId::new(),
+            async { Ok(()) },
+            EventOutcome::Saturated,
+        )
+        .await
+        .unwrap();
+    assert!(!grants.lists("two", first.id()));
+    assert_eq!(grants.handle_count("two"), 0);
+    assert!(!grants.frame_live("two", "owner"));
+    assert!(!grants.stream_live("two", 1));
+}
+
+#[test]
+fn r2_m6_signals_before_start_refuse_admission() {
+    use super::calls::{end_activation, remove_activation, request_stop, start_call};
+    let home = std::env::temp_dir().join(unique("early-signals"));
+    end_activation(&home, "ended", 1);
+    request_stop(&home, "stopped", 1);
+    for (activation, reason) in [("ended", "ended"), ("stopped", "stopped")] {
+        let called = Arc::new(AtomicBool::new(false));
+        let inside = called.clone();
+        let result = start_call(&home, activation, 1, 1, false, move || {
+            inside.store(true, Ordering::Release);
+            serde_json::Value::Null
+        });
+        assert_eq!(result.err(), Some(reason));
+        assert!(!called.load(Ordering::Acquire));
+        remove_activation(&home, activation, 1);
+    }
+}
+
+#[test]
+fn r2_low_bad_load_leaves_state_unchanged() {
+    let mut session = Session::new("load", 1);
+    let mut message = blank(Op::Load, "load", 1, 1);
+    message.index = Some(0);
+    message.total = Some(10);
+    message.chunk = Some(vec![]);
+    assert!(session.bind(&message).is_err());
+    message.total = Some(1);
+    message.chunk = Some(vec![1]);
+    session.bind(&message).unwrap();
+    let error = decode_with(br#"{"duplicate key":1}"#, |_| panic!("build"));
+    assert!(matches!(error, Err(CodecError::Unknown(_))));
+}
+
+#[test]
+fn r2_m7_closed_json_is_in_trusted_census() {
+    let census: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../trusted-code.json")).unwrap();
+    assert!(census["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|file| file == "elastos/crates/elastos-server/src/worker_bus/codec/closed_json.rs"));
+}
+
+#[test]
+fn r2_m8_pause_hooks_have_test_only_boundaries() {
+    // This structural check also protects the non-test build. A hook moved
+    // outside these boundaries fails here even when no caller uses it.
+    assert!(include_str!("grants/mod.rs").contains("#[cfg(test)]\nmod pause;"));
+    assert!(include_str!("calls/park.rs").contains("#[cfg(test)]\nmod hooks {"));
+    let source = include_str!("../resource_bridge.rs");
+    for call in [
+        "crate::worker_bus::wait_park_pause(",
+        "if crate::worker_bus::take_park_panic(",
+    ] {
+        for (position, _) in source.match_indices(call) {
+            assert!(source[..position].trim_end().ends_with("#[cfg(test)]"));
+        }
+    }
+}
+
+#[test]
+fn r2_m7_unix_call_test_imports_have_platform_gate() {
+    assert!(include_str!("tests.rs").contains("#[cfg(unix)]\nuse super::calls::{"));
+    assert!(include_str!("tests.rs").contains("#[cfg(unix)]\nuse super::MAX_CALLS;"));
+}
+
+#[tokio::test]
+async fn r2_m5_saturation_clears_every_handle() {
+    let grants = HomeGrants::new();
+    let runtime = manager();
+    let generation = grants.capture("saturated");
+    let first = mint(&runtime, "saturated", None);
+    let other = mint(&runtime, "saturated", None);
+    grants
+        .complete(request("saturated", first.clone(), generation), &runtime)
+        .await
+        .unwrap();
+    grants
+        .complete(request("saturated", other.clone(), generation), &runtime)
+        .await
+        .unwrap();
+    grants
+        .revoke_token(
+            "saturated",
+            *first.id(),
+            async { Ok(()) },
+            EventOutcome::Saturated,
+        )
+        .await
+        .unwrap();
+    assert!(!grants.lists("saturated", other.id()));
+    assert_eq!(grants.handle_count("saturated"), 0);
+}
+
+#[tokio::test]
+async fn r2_m3_tombstones_stop_at_cap_and_close_grants() {
+    let grants = HomeGrants::new();
+    let runtime = manager();
+    let generation = grants.capture("tomb-cap");
+    let token = mint(&runtime, "tomb-cap", None);
+    grants
+        .complete(request("tomb-cap", token.clone(), generation), &runtime)
+        .await
+        .unwrap();
+    for _ in 0..=super::grants::MAX_TOMBS {
+        grants
+            .revoke_token(
+                "tomb-cap",
+                TokenId::new(),
+                async { Ok(()) },
+                EventOutcome::Sent,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(!grants.lists("tomb-cap", token.id()));
+    assert!(matches!(
+        grants
+            .complete(request("tomb-cap", token, generation), &runtime)
+            .await,
+        Err(GrantDeny::Full)
+    ));
+}
+
+#[tokio::test]
+async fn r2_m5_saturation_ends_grants_before_persistence() {
+    let grants = Arc::new(HomeGrants::new());
+    let runtime = manager();
+    let generation = grants.capture("saturation-save");
+    let revoked = mint(&runtime, "saturation-save", None);
+    let other = mint(&runtime, "saturation-save", None);
+    grants
+        .complete(
+            request("saturation-save", revoked.clone(), generation),
+            &runtime,
+        )
+        .await
+        .unwrap();
+    grants
+        .complete(
+            request("saturation-save", other.clone(), generation),
+            &runtime,
+        )
+        .await
+        .unwrap();
+    grants.arm_before_save();
+    let pending = {
+        let grants = grants.clone();
+        tokio::spawn(async move {
+            grants
+                .revoke_token(
+                    "saturation-save",
+                    *revoked.id(),
+                    async { Err("disk".to_string()) },
+                    EventOutcome::Saturated,
+                )
+                .await
+        })
+    };
+    assert!(grants.wait_before_save().await);
+    let live_before_save = grants.lists("saturation-save", other.id());
+    let count_before_save = grants.handle_count("saturation-save");
+    grants.release_before_save();
+    assert!(pending.await.unwrap().is_err());
+    assert!(!live_before_save);
+    assert_eq!(count_before_save, 0);
 }

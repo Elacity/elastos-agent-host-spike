@@ -13,6 +13,7 @@
     "elastos/crates/elastos-server/src/worker_bus/codec/frame.rs",
     "elastos/crates/elastos-server/src/worker_bus/codec/keys.rs",
     "elastos/crates/elastos-server/src/worker_bus/codec/decode.rs",
+    "elastos/crates/elastos-server/src/worker_bus/codec/closed_json.rs",
     "elastos/crates/elastos-server/src/worker_bus/codec/session.rs",
     "elastos/crates/elastos-server/src/worker_bus/grants/mod.rs",
     "elastos/crates/elastos-server/src/worker_bus/grants/pause.rs",

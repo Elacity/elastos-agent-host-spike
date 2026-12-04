@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 
 use elastos_runtime::capability::token::TokenId;
 
-use super::{Book, EventOutcome};
+use super::EventOutcome;
 
 impl super::HomeGrants {
     pub async fn revoke_token<S>(
@@ -16,15 +16,14 @@ impl super::HomeGrants {
     where
         S: Future<Output = Result<(), String>>,
     {
-        let gate = self.gate(activation);
-        let _held = gate.lock().await;
+        let _held = self.gate.lock().await;
         self.remember_revoke(activation, token_id);
-        self.pause(&self.before_save, &self.arrived_save).await;
-        let saved = save.await;
         if event == EventOutcome::Saturated {
             self.mark_ended(activation);
         }
-        saved
+        #[cfg(test)]
+        self.pause(&self.before_save, &self.arrived_save).await;
+        save.await
     }
 
     fn remember_revoke(&self, activation: &str, token_id: TokenId) {
@@ -33,17 +32,23 @@ impl super::HomeGrants {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         let mut books = self.books.lock().unwrap_or_else(|err| err.into_inner());
-        let floor = self.floor.load(Ordering::Acquire).max(1);
-        let book = books
-            .entry(activation.to_string())
-            .or_insert_with(|| Book::open(floor));
+        // Ordinary sessions have no worker book to retain.
+        let Some(book) = books.get_mut(activation) else {
+            return;
+        };
         let handles = book.by_token.get(&token_id).cloned().unwrap_or_default();
-        if book.tombstones.contains(&token_id) && handles.is_empty() {
+        if tombs.contains(&token_id) && handles.is_empty() {
+            return;
+        }
+        if tombs.len() >= super::MAX_TOMBS {
+            self.full.store(true, Ordering::Release);
+            for book in books.values_mut() {
+                end_book(book);
+            }
             return;
         }
         tombs.insert(token_id);
-        book.tombstones.insert(token_id);
-        book.generation = book.generation.wrapping_add(1);
+        book.generation = self.floor.fetch_add(1, Ordering::AcqRel) + 1;
         for handle in &handles {
             book.by_handle.remove(handle);
         }
@@ -60,50 +65,78 @@ impl super::HomeGrants {
     }
 
     pub async fn revoke_all(&self, activation: &str) {
-        let gate = self.gate(activation);
-        let _held = gate.lock().await;
-        self.floor.fetch_add(1, Ordering::AcqRel);
-        let floor = self.floor.load(Ordering::Acquire);
+        let _held = self.gate.lock().await;
+        self.clear_books(Some(activation));
+    }
+
+    pub async fn revoke_all_books(&self) {
+        let _held = self.gate.lock().await;
+        self.clear_books(None);
+    }
+
+    fn clear_books(&self, activation: Option<&str>) {
         let mut tombs = self
             .global_tombs
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         let mut books = self.books.lock().unwrap_or_else(|err| err.into_inner());
-        let book = books
-            .entry(activation.to_string())
-            .or_insert_with(|| Book::open(floor));
-        for id in book.by_token.keys().copied().collect::<Vec<_>>() {
-            tombs.insert(id);
-            book.tombstones.insert(id);
+        for (name, book) in books.iter_mut() {
+            if activation.is_some_and(|activation| activation != name) {
+                continue;
+            }
+            for id in book.by_token.keys() {
+                if tombs.len() >= super::MAX_TOMBS && !tombs.contains(id) {
+                    self.full.store(true, Ordering::Release);
+                    break;
+                }
+                tombs.insert(*id);
+            }
+            clear_book(book);
+            book.generation = self.floor.fetch_add(1, Ordering::AcqRel) + 1;
         }
-        book.by_handle.clear();
-        book.by_token.clear();
-        book.frame = None;
-        book.streams.clear();
-        book.generation = book.generation.wrapping_add(1).max(floor);
+        if self.full.load(Ordering::Acquire) {
+            for book in books.values_mut() {
+                end_book(book);
+            }
+        }
     }
 
     pub async fn close(&self, activation: &str) {
-        let gate = self.gate(activation);
-        let _held = gate.lock().await;
-        let mut books = self.books.lock().unwrap_or_else(|err| err.into_inner());
-        let floor = self.floor.load(Ordering::Acquire).max(1);
-        let book = books
-            .entry(activation.to_string())
-            .or_insert_with(|| Book::open(floor));
-        book.closed = true;
-        book.generation = book.generation.wrapping_add(1);
-        book.by_handle.clear();
-        book.by_token.clear();
-        book.frame = None;
-        book.streams.clear();
+        let _held = self.gate.lock().await;
+        self.mark_ended(activation);
+    }
+
+    /// The pipe owner calls this after joining all activation tasks. Old
+    /// completions carry a unique generation and cannot recreate the book.
+    pub async fn remove_activation(&self, activation: &str) {
+        let _held = self.gate.lock().await;
+        self.books
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(activation);
+        self.workers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(activation);
     }
 
     fn mark_ended(&self, activation: &str) {
         let mut books = self.books.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(book) = books.get_mut(activation) {
-            book.ended = true;
-            book.closed = true;
+            end_book(book);
         }
     }
+}
+
+fn clear_book(book: &mut super::Book) {
+    book.by_handle.clear();
+    book.by_token.clear();
+    book.frame = None;
+    book.streams.clear();
+}
+
+fn end_book(book: &mut super::Book) {
+    book.ended = true;
+    book.closed = true;
+    clear_book(book);
 }

@@ -3,10 +3,12 @@
 mod park;
 mod signals;
 
+#[cfg(test)]
 pub use park::{
-    arm_park_panic, arm_pause, clear_home, park_activation, park_cancelled, park_ended,
-    park_stopped, pause_arrived, release_pause, take_park_panic, wait_park_pause, ParkPause,
+    arm_park_panic, arm_pause, pause_arrived, release_pause, take_park_panic, wait_park_pause,
+    ParkPause,
 };
+pub use park::{clear_home, park_activation, park_cancelled, park_ended, park_stopped};
 pub use signals::{call_is_cancelled, cancel_call, end_activation, request_stop};
 
 use std::collections::HashMap;
@@ -18,7 +20,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+const MAX_ACTIVATIONS: usize = 1024;
+
 struct Live {
+    full: bool,
     calls: HashMap<(PathBuf, String, u64), HashMap<u64, Arc<AtomicBool>>>,
     ended: HashMap<(PathBuf, String, u64), Arc<AtomicBool>>,
     stop: HashMap<(PathBuf, String, u64), Arc<AtomicBool>>,
@@ -28,6 +33,7 @@ fn live() -> &'static Mutex<Live> {
     static CELL: OnceLock<Mutex<Live>> = OnceLock::new();
     CELL.get_or_init(|| {
         Mutex::new(Live {
+            full: false,
             calls: HashMap::new(),
             ended: HashMap::new(),
             stop: HashMap::new(),
@@ -97,6 +103,20 @@ fn release_slot(home: &Path, activation: &str, generation: u64, call_id: u64) {
         calls.remove(&call_id);
         if calls.is_empty() {
             table.calls.remove(&id);
+            if table
+                .ended
+                .get(&id)
+                .is_some_and(|flag| !flag.load(Ordering::Acquire))
+            {
+                table.ended.remove(&id);
+            }
+            if table
+                .stop
+                .get(&id)
+                .is_some_and(|flag| !flag.load(Ordering::Acquire))
+            {
+                table.stop.remove(&id);
+            }
         }
     }
 }
@@ -116,6 +136,26 @@ pub fn start_call(
     let cancel = Arc::new(AtomicBool::new(false));
     let (ended, stop) = {
         let mut table = live().lock().unwrap_or_else(|err| err.into_inner());
+        if table.full {
+            return Err("activation_full");
+        }
+        if table
+            .ended
+            .get(&id)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err("ended");
+        }
+        if table
+            .stop
+            .get(&id)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err("stopped");
+        }
+        if table.ended.len() + table.stop.len() + 2 > MAX_ACTIVATIONS {
+            return Err("activation_full");
+        }
         let v1_busy = v1
             && table
                 .calls
@@ -176,4 +216,15 @@ pub fn start_call(
         thread: Some(thread),
         answer: rx,
     })
+}
+
+/// Called by the pipe owner after its activation tasks have joined.
+/// A new pipe uses a new generation.
+pub fn remove_activation(home: &Path, activation: &str, generation: u64) {
+    let mut table = live().lock().unwrap_or_else(|err| err.into_inner());
+    let id = key(home, activation, generation);
+    if !table.calls.contains_key(&id) {
+        table.ended.remove(&id);
+        table.stop.remove(&id);
+    }
 }

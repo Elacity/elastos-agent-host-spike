@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 impl super::HomeGrants {
@@ -61,14 +63,5 @@ impl super::HomeGrants {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         arrived.store(false, Ordering::Release);
-    }
-
-    pub(super) fn gate(&self, activation: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-        self.gates
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .entry(activation.to_string())
-            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
     }
 }

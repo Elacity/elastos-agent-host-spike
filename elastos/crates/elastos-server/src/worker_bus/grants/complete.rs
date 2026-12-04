@@ -4,7 +4,7 @@ use elastos_runtime::capability::CapabilityManager;
 use rand::RngCore;
 
 use super::super::codec::{encode_message, Message, Op};
-use super::{record_ok, Book, CompleteGrant, GrantDeny, HiddenGrant, Record};
+use super::{record_ok, CompleteGrant, GrantDeny, HiddenGrant, Record};
 
 impl super::HomeGrants {
     pub async fn complete(
@@ -12,10 +12,11 @@ impl super::HomeGrants {
         req: CompleteGrant,
         manager: &CapabilityManager,
     ) -> Result<HiddenGrant, GrantDeny> {
+        #[cfg(test)]
         self.pause(&self.after_mint, &self.arrived_mint).await;
-        let gate = self.gate(&req.activation);
-        let _held = gate.lock().await;
+        let _held = self.gate.lock().await;
         let still = manager.can_still_validate(&req.token).await;
+        #[cfg(test)]
         self.pause(&self.between, &self.arrived_between).await;
         let token_id = *req.token.id();
         let global_tomb = self
@@ -25,11 +26,16 @@ impl super::HomeGrants {
             .contains(&token_id);
         let handle = {
             let mut books = self.books.lock().unwrap_or_else(|err| err.into_inner());
-            let floor = self.floor.load(Ordering::Acquire).max(1);
-            let book = books
-                .entry(req.activation.clone())
-                .or_insert_with(|| Book::open(floor));
-            let tombstone = global_tomb || book.tombstones.contains(&token_id);
+            if self.full.load(Ordering::Acquire) {
+                return Err(GrantDeny::Full);
+            }
+            let Some(book) = books.get_mut(&req.activation) else {
+                return Err(GrantDeny::Refused);
+            };
+            let tombstone = global_tomb;
+            if book.by_handle.len() >= super::MAX_HANDLES {
+                return Err(GrantDeny::Full);
+            }
             if book.closed || book.ended {
                 return Err(GrantDeny::Closed);
             }
@@ -37,6 +43,10 @@ impl super::HomeGrants {
                 || book.generation != req.generation
                 || tombstone
                 || req.cancelled.load(Ordering::Acquire)
+                || req
+                    .stop
+                    .as_ref()
+                    .is_some_and(|stop| stop.requested.load(Ordering::Acquire))
             {
                 return Err(GrantDeny::Refused);
             }
@@ -55,7 +65,7 @@ impl super::HomeGrants {
                     .map(|expiry| expiry.unix_secs.saturating_mul(1000)),
                 uses_left: req.token.constraints().max_uses(),
             };
-            if !record_ok(&record, 0) {
+            if !record_ok(&record) {
                 return Err(GrantDeny::Refused);
             }
             book.by_token

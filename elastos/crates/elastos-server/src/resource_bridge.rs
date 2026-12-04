@@ -923,16 +923,14 @@ fn plan_wait_generation_for_test(home: &Path) -> u64 {
 #[cfg(test)]
 pub(crate) fn plan_wait_held_for_test(home: &Path) -> usize {
     let key = crate::auth_state_files::home_key(home);
-    let map = plan_waits();
-    map.get(&key)
-        .and_then(|weak| weak.upgrade())
-        .map(|wait| {
-            wait.state
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .held
-        })
-        .unwrap_or(0)
+    let wait = plan_waits().get(&key).and_then(|weak| weak.upgrade());
+    wait.map(|wait| {
+        wait.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .held
+    })
+    .unwrap_or(0)
 }
 
 /// Whether the plan-wait table still holds an entry for this Home, live or
@@ -1363,6 +1361,7 @@ fn park_for_agent_plan_result(
     if let Some(answer) = parked_call_answer(bridge_ctx, &read) {
         return answer;
     }
+    #[cfg(test)]
     crate::worker_bus::wait_park_pause(data_dir, crate::worker_bus::ParkPause::Admit);
     if let Some(answer) = parked_call_answer(bridge_ctx, &read) {
         return answer;
@@ -1371,7 +1370,9 @@ fn park_for_agent_plan_result(
     let Some(permit) = try_acquire_plan_wait_scoped(data_dir, activation.as_deref()) else {
         return resource_error_response("plan_wait_full", PLAN_WAIT_FULL);
     };
+    #[cfg(test)]
     crate::worker_bus::wait_park_pause(data_dir, crate::worker_bus::ParkPause::BeforePark);
+    #[cfg(test)]
     if crate::worker_bus::take_park_panic(data_dir) {
         panic!("park");
     }
@@ -4217,6 +4218,22 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
             let reason = request["reason"].as_str().unwrap_or("").to_string();
 
             if let Some(ctx) = ctx {
+                let grant_generation =
+                    if crate::worker_bus::authority().worker_bound(&ctx.capsule_id) {
+                        crate::worker_bus::authority().capture(&ctx.capsule_id)
+                    } else {
+                        0
+                    };
+                if crate::worker_bus::authority().worker_bound(&ctx.capsule_id)
+                    && grant_generation == 0
+                {
+                    return Ok(bridge_error_envelope(
+                        id,
+                        "grant_book_full",
+                        "Home's worker grant book is full",
+                    ));
+                }
+
                 if !is_supported_resource_scheme(resource) {
                     return Ok(serde_json::json!({
                         "id": id,
@@ -4336,6 +4353,8 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                                 &token,
                                 &ctx.capability_manager,
                                 &ctx.capsule_id,
+                                grant_generation,
+                                ctx.stop.clone(),
                             )
                             .await
                         }
@@ -4475,6 +4494,8 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                             &token_b64,
                             &ctx.capability_manager,
                             &ctx.capsule_id,
+                            grant_generation,
+                            ctx.stop.clone(),
                         )
                         .await
                     } else {
@@ -4549,9 +4570,13 @@ async fn publish_capability_token(
     token_b64: &str,
     manager: &CapabilityManager,
     actor: &str,
+    generation: u64,
+    stop: Option<Arc<ActivationStopFlag>>,
 ) -> serde_json::Value {
-    if let Some(hidden) =
-        crate::worker_bus::worker_capability_line(capsule_id, token_b64, manager, actor).await
+    if let Some(hidden) = crate::worker_bus::worker_capability_line(
+        capsule_id, token_b64, manager, actor, generation, stop,
+    )
+    .await
     {
         return hidden;
     }
@@ -4828,6 +4853,13 @@ pub async fn handle_remote_request_with_audit_dir(
             })
         }
         "request_capability" => {
+            if crate::worker_bus::authority().worker_bound(capsule_id) {
+                return Ok(bridge_error_envelope(
+                    id,
+                    "grant_stays_in_home",
+                    "the signed grant stays in Home",
+                ));
+            }
             let api_base = api_base?;
             let resource = request["resource"].as_str().unwrap_or("");
             let action_str = request["action"].as_str().unwrap_or("execute");
@@ -4924,15 +4956,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let body: serde_json::Value = resp.json().await?;
 
             if let Some(token) = body.get("token").and_then(|t| t.as_str()) {
-                if crate::worker_bus::authority().worker_bound(capsule_id) {
-                    serde_json::json!({
-                        "type": "error",
-                        "code": "grant_stays_in_home",
-                        "message": "the signed grant stays in Home",
-                    })
-                } else {
-                    capability_token_response(token)
-                }
+                capability_token_response(token)
             } else {
                 match body.get("status").and_then(|s| s.as_str()) {
                     Some("denied") | Some("auto_denied") | Some("expired") => {
@@ -4985,15 +5009,7 @@ pub async fn handle_remote_request_with_audit_dir(
 
                 let token = token
                     .ok_or_else(|| anyhow::anyhow!("capability request still pending after 30s"))?;
-                if crate::worker_bus::authority().worker_bound(capsule_id) {
-                    serde_json::json!({
-                        "type": "error",
-                        "code": "grant_stays_in_home",
-                        "message": "the signed grant stays in Home",
-                    })
-                } else {
-                    capability_token_response(&token)
-                }
+                capability_token_response(&token)
             }
         }
         "ping" => serde_json::json!({"type": "pong"}),
@@ -5429,6 +5445,91 @@ pub(crate) mod tests {
             v2_guests: None,
             plan_book: None,
         }
+    }
+
+    #[tokio::test]
+    async fn r2_m9_remote_worker_refuses_before_http_request() {
+        let _fixture = crate::worker_bus::test_authority_guard().await;
+        let capsule = format!("remote-worker-{}", rand::random::<u64>());
+        crate::worker_bus::authority()
+            .bind_worker(&capsule)
+            .unwrap();
+        // Port zero cannot serve an approval request. A successful refusal
+        // therefore proves that this path ends before HTTP dispatch.
+        let response = tokio::time::timeout(std::time::Duration::from_secs(1), handle_remote_request(
+            r#"{"id":1,"request":{"type":"request_capability","resource":"elastos://notes/page","action":"read"}}"#,
+            "http://127.0.0.1:0", "client", &capsule,
+            &any_action(vec!["elastos://notes/*".to_string()]), None,
+        )).await.expect("refusal completes before an HTTP response").expect("worker refusal precedes network access");
+        assert_eq!(response["response"]["code"], "grant_stays_in_home");
+        crate::worker_bus::authority()
+            .remove_activation(&capsule)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn r2_h1_publish_uses_preapproval_generation_and_stop() {
+        let _fixture = crate::worker_bus::test_authority_guard().await;
+        let ctx = bridge_context();
+        let capsule = format!("publish-worker-{}", rand::random::<u64>());
+        let book = crate::worker_bus::authority();
+        book.bind_worker(&capsule).unwrap();
+        let generation = book.capture(&capsule);
+        let token = ctx.capability_manager.grant(
+            &capsule,
+            elastos_runtime::capability::ResourceId::new("elastos://notes/page"),
+            elastos_runtime::capability::Action::Read,
+            elastos_runtime::capability::TokenConstraints::default(),
+            None,
+        );
+        let encoded = token.to_base64().unwrap();
+        let line = publish_capability_token(
+            &capsule,
+            &encoded,
+            &ctx.capability_manager,
+            &capsule,
+            generation,
+            None,
+        )
+        .await;
+        assert_eq!(line["type"], "capability_handle");
+        assert!(!line.to_string().contains(&encoded));
+        book.revoke_all(&capsule).await;
+        // Approval can mint a fresh token after revoke. The captured request
+        // generation and the activation stop must each refuse it on their own.
+        let approved_late = ctx.capability_manager.grant(
+            &capsule,
+            elastos_runtime::capability::ResourceId::new("elastos://notes/page"),
+            elastos_runtime::capability::Action::Read,
+            elastos_runtime::capability::TokenConstraints::default(),
+            None,
+        );
+        let encoded = approved_late.to_base64().unwrap();
+        let stale = publish_capability_token(
+            &capsule,
+            &encoded,
+            &ctx.capability_manager,
+            &capsule,
+            generation,
+            None,
+        )
+        .await;
+        assert_eq!(stale["code"], "revoked");
+        let stop = Arc::new(ActivationStopFlag::default());
+        stop.requested.store(true, Ordering::Release);
+        let stopped = publish_capability_token(
+            &capsule,
+            &encoded,
+            &ctx.capability_manager,
+            &capsule,
+            book.capture(&capsule),
+            Some(stop),
+        )
+        .await;
+        assert_eq!(stopped["code"], "revoked");
+        assert!(!book.lists(&capsule, token.id()));
+        assert!(!book.lists(&capsule, approved_late.id()));
+        book.remove_activation(&capsule).await;
     }
 
     #[cfg(unix)]

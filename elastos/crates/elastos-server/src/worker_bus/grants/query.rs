@@ -6,13 +6,15 @@ impl super::HomeGrants {
     pub fn lists(&self, activation: &str, token_id: &TokenId) -> bool {
         let books = self.books.lock().unwrap_or_else(|err| err.into_inner());
         books.get(activation).is_some_and(|book| {
-            book.by_token.get(token_id).is_some_and(|handles| {
-                handles.iter().any(|handle| {
-                    book.by_handle
-                        .get(handle)
-                        .is_some_and(|record| record.session == activation && record_ok(record, 0))
+            !book.closed
+                && !book.ended
+                && book.by_token.get(token_id).is_some_and(|handles| {
+                    handles.iter().any(|handle| {
+                        book.by_handle
+                            .get(handle)
+                            .is_some_and(|record| record.session == activation && record_ok(record))
+                    })
                 })
-            })
         })
     }
 
@@ -64,17 +66,13 @@ impl super::HomeGrants {
         let Some(book) = books.get_mut(activation) else {
             return false;
         };
-        let intact = book
-            .by_handle
-            .get(handle)
-            .is_some_and(|record| record_ok(record, 0));
-        if book.closed || book.generation != generation || !intact {
+        let intact = book.by_handle.get(handle).is_some_and(record_ok);
+        if book.closed || book.ended || book.generation != generation || !intact {
             return false;
         }
         book.frame = Some(FrameMark {
             principal: principal.to_string(),
             handle: handle.to_string(),
-            generation,
         });
         true
     }
@@ -90,18 +88,17 @@ impl super::HomeGrants {
         let Some(book) = books.get_mut(activation) else {
             return false;
         };
-        let intact = book
-            .by_handle
-            .get(handle)
-            .is_some_and(|record| record_ok(record, 0));
-        if book.closed || book.generation != generation || !intact {
+        let intact = book.by_handle.get(handle).is_some_and(record_ok);
+        if book.closed || book.ended || book.generation != generation || !intact {
+            return false;
+        }
+        if book.streams.len() >= super::MAX_HANDLES && !book.streams.contains_key(&stream) {
             return false;
         }
         book.streams.insert(
             stream,
             StreamMark {
                 handle: handle.to_string(),
-                generation,
             },
         );
         true
@@ -110,20 +107,24 @@ impl super::HomeGrants {
     pub fn frame_live(&self, activation: &str, principal: &str) -> bool {
         let books = self.books.lock().unwrap_or_else(|err| err.into_inner());
         books.get(activation).is_some_and(|book| {
-            book.frame.as_ref().is_some_and(|frame| {
-                frame.principal == principal
-                    && frame.generation == book.generation
-                    && book.by_handle.contains_key(&frame.handle)
-            })
+            !book.closed
+                && !book.ended
+                && book.frame.as_ref().is_some_and(|frame| {
+                    frame.principal == principal
+                        && book.by_handle.get(&frame.handle).is_some_and(record_ok)
+                })
         })
     }
 
     pub fn stream_live(&self, activation: &str, stream: u64) -> bool {
         let books = self.books.lock().unwrap_or_else(|err| err.into_inner());
         books.get(activation).is_some_and(|book| {
-            book.streams.get(&stream).is_some_and(|mark| {
-                book.by_handle.contains_key(&mark.handle) && mark.generation == book.generation
-            })
+            !book.closed
+                && !book.ended
+                && book
+                    .streams
+                    .get(&stream)
+                    .is_some_and(|mark| book.by_handle.get(&mark.handle).is_some_and(record_ok))
         })
     }
 }

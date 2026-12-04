@@ -25,17 +25,22 @@ impl FrameDecoder {
         self.body.capacity()
     }
 
-    pub fn push(&mut self, input: &[u8], now: Instant) -> Result<Option<Vec<u8>>, CodecError> {
+    pub fn push(
+        &mut self,
+        input: &[u8],
+        now: Instant,
+    ) -> Result<(Option<Vec<u8>>, usize), CodecError> {
         self.push_with(input, now, Vec::with_capacity)
     }
 
+    /// Returns the frame and input bytes consumed. The caller retains the remainder.
     /// `alloc` runs only after the length is a legal frame size.
     pub fn push_with(
         &mut self,
         input: &[u8],
         now: Instant,
         mut alloc: impl FnMut(usize) -> Vec<u8>,
-    ) -> Result<Option<Vec<u8>>, CodecError> {
+    ) -> Result<(Option<Vec<u8>>, usize), CodecError> {
         if self.started.is_some() && self.incomplete(now) {
             self.reset();
             return Err(CodecError::Partial);
@@ -50,7 +55,7 @@ impl FrameDecoder {
             self.header_len += take;
             offset = take;
             if self.header_len < 4 {
-                return Ok(None);
+                return Ok((None, input.len()));
             }
             let len = u32::from_be_bytes(self.header) as usize;
             if len == 0 {
@@ -69,11 +74,11 @@ impl FrameDecoder {
         let take = room.min(rest.len());
         self.body.extend_from_slice(&rest[..take]);
         if self.body.len() < self.need {
-            return Ok(None);
+            return Ok((None, input.len()));
         }
         let body = std::mem::take(&mut self.body);
         self.reset();
-        Ok(Some(body))
+        Ok((Some(body), offset + take))
     }
 
     fn incomplete(&self, now: Instant) -> bool {

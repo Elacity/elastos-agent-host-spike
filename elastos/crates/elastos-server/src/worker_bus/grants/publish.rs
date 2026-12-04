@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use elastos_runtime::capability::token::TokenId;
 use elastos_runtime::capability::{CapabilityManager, CapabilityToken};
 
-use super::{CompleteGrant, HomeGrants};
+use super::{CompleteGrant, GrantDeny, HomeGrants};
 
 pub fn authority() -> &'static HomeGrants {
     static CELL: OnceLock<HomeGrants> = OnceLock::new();
@@ -20,6 +20,8 @@ pub async fn worker_capability_line(
     token_b64: &str,
     manager: &CapabilityManager,
     actor: &str,
+    generation: u64,
+    stop: Option<std::sync::Arc<crate::resource_bridge::ActivationStopFlag>>,
 ) -> Option<serde_json::Value> {
     if !authority().worker_bound(capsule_id) {
         return None;
@@ -31,7 +33,6 @@ pub async fn worker_capability_line(
             "message": "the grant could not be read",
         }));
     };
-    let generation = authority().capture(capsule_id);
     let resource = token.resource().to_string();
     let action = token.action().to_string();
     let request = CompleteGrant {
@@ -42,6 +43,7 @@ pub async fn worker_capability_line(
         token,
         resource,
         action,
+        stop,
         cancelled: std::sync::Arc::new(AtomicBool::new(false)),
     };
     match authority().complete(request, manager).await {
@@ -49,10 +51,20 @@ pub async fn worker_capability_line(
             "type": "capability_handle",
             "handle": hidden.handle,
         })),
-        Err(_) => Some(serde_json::json!({
+        Err(denial) => Some(serde_json::json!({
             "type": "error",
-            "code": "revoked",
-            "message": "the grant was revoked",
+            "code": if denial == GrantDeny::Full { "grant_book_full" } else { "revoked" },
+            "message": if denial == GrantDeny::Full { "Home's worker grant book is full" } else { "the grant was revoked" },
         })),
     }
+}
+
+/// Tests that create books on Home's singleton share one fixture lease.
+#[cfg(test)]
+pub(crate) async fn test_authority_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    static TEST_GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    TEST_GATE
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
 }

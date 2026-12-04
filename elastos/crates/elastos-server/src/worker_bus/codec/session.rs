@@ -82,16 +82,15 @@ impl Session {
         if total == 0 || total as usize > CODE_CAP || index != self.load_next {
             return Err(CodecError::Total);
         }
-        match self.load_total {
-            Some(seen) if seen != total => return Err(CodecError::Total),
-            None => self.load_total = Some(total),
-            Some(_) => {}
+        if self.load_total.is_some_and(|seen| seen != total) {
+            return Err(CodecError::Total);
         }
         let chunk = message.chunk.as_deref().ok_or(CodecError::Field("chunk"))?;
         let got = self.load_got.saturating_add(chunk.len() as u64);
-        if got > total {
+        if chunk.is_empty() || got > total {
             return Err(CodecError::Total);
         }
+        self.load_total = Some(total);
         self.load_got = got;
         self.load_next += 1;
         Ok(())
@@ -139,15 +138,36 @@ pub struct PipeBudget {
 }
 
 impl PipeBudget {
+    pub fn release(&mut self, activation: &str, len: usize) {
+        if let Some(own) = self.per.get_mut(activation) {
+            let released = len.min(*own);
+            *own -= released;
+            self.home = self.home.saturating_sub(released);
+            if *own == 0 {
+                self.per.remove(activation);
+            }
+        }
+    }
+
+    pub fn remove_activation(&mut self, activation: &str) {
+        if let Some(own) = self.per.remove(activation) {
+            self.home = self.home.saturating_sub(own);
+        }
+    }
+
     pub fn admit(&mut self, activation: &str, op: Op, len: usize) -> Result<(), CodecError> {
         if op.is_chunk() && len > MAX_CHUNK_FRAME {
             return Err(CodecError::Oversize);
+        }
+        if !self.per.contains_key(activation) && self.per.len() >= 256 {
+            return Err(CodecError::Full);
         }
         let own = self.per.get(activation).copied().unwrap_or(0);
         let next_own = own.saturating_add(len);
         let next_home = self.home.saturating_add(len);
         if !op.is_control()
-            && (next_own > ACTIVATION_QUEUE || next_home + CONTROL_RESERVE > HOME_QUEUE)
+            && (next_own > ACTIVATION_QUEUE
+                || next_home.saturating_add(CONTROL_RESERVE) > HOME_QUEUE)
         {
             return Err(CodecError::Full);
         }

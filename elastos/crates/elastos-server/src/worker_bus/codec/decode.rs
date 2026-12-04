@@ -7,15 +7,13 @@ use super::{
     PROTOCOL_VERSION,
 };
 
-fn map_scan(err: String) -> CodecError {
-    if err.contains("duplicate key") {
-        CodecError::Duplicate(err)
-    } else if err.contains("unknown key") {
-        CodecError::Unknown(err)
-    } else if err.contains("depth cap") {
-        CodecError::Depth(err)
-    } else {
-        CodecError::Json(err)
+fn map_scan(err: super::closed_json::ScanError) -> CodecError {
+    use super::closed_json::ScanError;
+    match err {
+        ScanError::Duplicate(text) => CodecError::Duplicate(text),
+        ScanError::Unknown(text) => CodecError::Unknown(text),
+        ScanError::Depth(text) => CodecError::Depth(text),
+        ScanError::Json(text) => CodecError::Json(text),
     }
 }
 
@@ -26,7 +24,7 @@ pub fn decode_with(bytes: &[u8], mut build: impl FnMut(&[u8])) -> Result<Message
         return Err(CodecError::Oversize);
     }
     reject_closed_json(bytes, PROTOCOL_DEPTH, vocabulary).map_err(map_scan)?;
-    let fields = root_string_fields(bytes, PROTOCOL_DEPTH).map_err(CodecError::Json)?;
+    let fields = root_string_fields(bytes, PROTOCOL_DEPTH).map_err(map_scan)?;
     let op = fields
         .iter()
         .find(|(key, _)| key == "op")
