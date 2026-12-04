@@ -1447,7 +1447,7 @@ pub(super) async fn home_v2_frame(
 pub(super) async fn home_v2_press(
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    Json(request): Json<crate::api::routes::ResidentPressRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     let context = match require_home_token_context(&state.data_dir, &headers) {
         Ok(context) => context,
@@ -1456,6 +1456,10 @@ pub(super) async fn home_v2_press(
     if home_frame_guest(&state.data_dir, &context) {
         return (StatusCode::FORBIDDEN, "guest session").into_response();
     }
+    let request = match crate::api::routes::read_press_request(request).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     if request.app.is_empty() || request.app.len() > 128 {
         return (StatusCode::BAD_REQUEST, "invalid app").into_response();
     }

@@ -449,6 +449,9 @@ async fn home_press_requires_home_authority_and_preserves_press_refusals() {
         crate::auth::RuntimePrincipalRole::Guest,
     );
     let app_token = app_token_for_authority(dir.path(), "documents", &owner);
+    let gui_token = app_token_for_authority(dir.path(), "home-gui", &owner);
+    let cli_token = app_token_for_authority(dir.path(), "home-cli", &owner);
+    let system_token = app_token_for_authority(dir.path(), "system", &owner);
     let PressFixture {
         runtime,
         provider,
@@ -467,6 +470,9 @@ async fn home_press_requires_home_authority_and_preserves_press_refusals() {
         (guest.home_token.as_str(), "http://localhost:61180"),
         (app_token.as_str(), "http://localhost:61180"),
         (app_token.as_str(), "null"),
+        (gui_token.as_str(), "null"),
+        (cli_token.as_str(), "null"),
+        (system_token.as_str(), "null"),
         (owner.home_token.as_str(), "http://elsewhere.invalid"),
         (owner.home_token.as_str(), "null"),
     ] {
@@ -590,19 +596,55 @@ async fn home_press_refuses_guest_app_and_foreign_origin_before_runtime_access()
         crate::auth::RuntimePrincipalRole::Guest,
     );
     let app_token = app_token_for_authority(dir.path(), "documents", &owner);
+    let gui_token = app_token_for_authority(dir.path(), "home-gui", &owner);
+    let cli_token = app_token_for_authority(dir.path(), "home-cli", &owner);
+    let system_token = app_token_for_authority(dir.path(), "system", &owner);
     let app = gateway_router(test_state(dir.path()));
     let body = json!({ "app": "documents", "revision": 1, "action": "save" });
     for (token, origin) in [
         (guest.home_token.as_str(), Some("http://localhost:61180")),
         (app_token.as_str(), Some("http://localhost:61180")),
         (app_token.as_str(), Some("null")),
+        (gui_token.as_str(), Some("null")),
+        (cli_token.as_str(), Some("null")),
+        (system_token.as_str(), Some("null")),
         (owner.home_token.as_str(), Some("http://elsewhere.invalid")),
         (owner.home_token.as_str(), Some("null")),
         (owner.home_token.as_str(), None),
     ] {
+        assert_press_refuses_before_body(
+            &app,
+            "/api/apps/home/press",
+            Some(token),
+            origin,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
         let (status, answer) = press_body(&app, token, origin, &body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
     }
+    assert_press_refuses_before_body(
+        &app,
+        "/api/apps/home/press",
+        None,
+        Some("http://localhost:61180"),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/apps/home/press")
+                .header("x-elastos-home-token", &owner.home_token)
+                .header("content-type", "application/json")
+                .body(Body::from(" ".repeat(1025)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let (status, answer) = press_body(
         &app,
         &owner.home_token,
@@ -676,10 +718,28 @@ async fn resident_press_requires_shell_principal_and_refuses_stale_and_second_pr
             "another principal",
         ),
     ] {
+        if expected != StatusCode::CONFLICT {
+            assert_press_refuses_before_body(&app, "/api/residents/press", token, None, expected)
+                .await;
+        }
         let (status, answer) = runtime_press_body(&app, token, &body).await;
         assert_eq!(status, expected, "{answer}");
         assert!(answer.contains(reason), "{answer}");
     }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/residents/press")
+                .header("authorization", format!("Bearer {}", shell.token))
+                .header("content-type", "application/json")
+                .body(Body::from(" ".repeat(1025)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let mut stale = body.clone();
     stale["revision"] = json!(old);
     let (status, answer) = runtime_press_body(&app, Some(&shell.token), &stale).await;
@@ -695,6 +755,87 @@ async fn resident_press_requires_shell_principal_and_refuses_stale_and_second_pr
     ComputeProvider::stop(provider.as_ref(), &handle)
         .await
         .unwrap();
+}
+
+/// A refusal owns the response even when the body cannot be read or decoded.
+#[cfg(unix)]
+async fn assert_press_refuses_before_body(
+    app: &axum::Router,
+    route: &str,
+    token: Option<&str>,
+    origin: Option<&str>,
+    expected: StatusCode,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for (body, content_type) in [
+        ("{}".to_string(), "application/json"),
+        ("{".to_string(), "application/json"),
+        (" ".repeat(2 * 1024 * 1024 + 1), "application/json"),
+        ("{}".to_string(), "text/plain"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                press_request(route, token, origin)
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{route} {content_type}");
+    }
+    let read = Arc::new(AtomicBool::new(false));
+    let body = Body::from_stream(futures_lite::stream::unfold(
+        Some(read.clone()),
+        |state| async move {
+            let read = state?;
+            read.store(true, Ordering::SeqCst);
+            Some((
+                Err::<Bytes, _>(std::io::Error::other("unreadable body")),
+                None,
+            ))
+        },
+    ));
+    let response = app
+        .clone()
+        .oneshot(
+            press_request(route, token, origin)
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected, "{route}");
+    assert!(
+        !read.load(Ordering::SeqCst),
+        "{route} polled a refused body"
+    );
+}
+
+#[cfg(unix)]
+fn press_request(
+    route: &str,
+    token: Option<&str>,
+    origin: Option<&str>,
+) -> axum::http::request::Builder {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(route)
+        .header("host", "localhost:61180");
+    if let Some(origin) = origin {
+        request = request.header("origin", origin);
+    }
+    if let Some(token) = token {
+        request = if route == "/api/apps/home/press" {
+            request.header("x-elastos-home-token", token)
+        } else {
+            request.header("authorization", format!("Bearer {token}"))
+        };
+    }
+    request
 }
 
 #[cfg(unix)]

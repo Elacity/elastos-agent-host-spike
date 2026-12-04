@@ -993,11 +993,7 @@ pub(crate) mod tests {
                 request = request.header(AUTHORIZATION, format!("Bearer {token}"));
             }
             let request = request.header("content-type", "application/json");
-            let body = if uri == "/api/residents/press" {
-                r#"{"app":"a","revision":1,"action":"save"}"#
-            } else {
-                "{}"
-            };
+            let body = "{}";
             let response = app.clone().oneshot(request.body(Body::from(body)).unwrap());
             let got = response.await.unwrap().status();
             if got != want {

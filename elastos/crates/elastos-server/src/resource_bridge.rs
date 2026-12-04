@@ -12803,9 +12803,10 @@ fn after() {
                 ("elastos-server/src/api/auth_gateway.rs", 3),
                 ("elastos-server/src/api/gateway_home_external_link.rs", 1),
                 ("elastos-server/src/api/gateway_home_shared_content.rs", 2),
-                // /api/apps/home/frame is the third caller. /api/residents/frame
-                // admits an attach shell and does not call this gate.
-                ("elastos-server/src/api/gateway_home_system.rs", 3),
+                // Home frame reads and presses add two owner-Home callers.
+                // /api/residents/frame and /api/residents/press
+                // admit an attach shell and do not call this gate.
+                ("elastos-server/src/api/gateway_home_system.rs", 4),
                 ("elastos-server/src/api/gateway_home_token.rs", 3),
                 ("elastos-server/src/api/gateway_home_cli_mint.rs", 1),
                 ("elastos-server/src/api/gateway_passkey_step_up.rs", 3),
