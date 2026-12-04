@@ -536,8 +536,8 @@ def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=Non
 
     A walkable row gets its folder CID, including the receipts setup writes.
     ``home-cli`` gets ``.elastos-executable-sha256`` for ``bin/home-cli``. A
-    capsule tree whose regular files exceed the runtime walk budget keeps the
-    archive CID, and launch compares that CID without walking. A symlink, a
+    tree whose files exceed the total-byte or per-file leaf budget keeps the
+    archive CID, and launch verifies that archive. A symlink, a
     file the walker cannot name, or an archive over the custodian read bound
     keeps the archive CID. A capsule tree may use that fallback only for the
     walk budget.
@@ -554,15 +554,19 @@ def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=Non
     manifest = copy.deepcopy(manifest)
     for name, component in manifest["external"].items():
         require(type(component) is dict, "component refused: " + str(name))
-        entries = [component]
         metadata = component.get("capsule_metadata")
-        if type(metadata) is dict:
-            entries.append(metadata)
+        # The capsule metadata folder owns the bundle identity of a shared
+        # archive. Executable/libexec rows select bytes from that same archive.
+        entries = [metadata, component] if type(metadata) is dict else [component]
+        shared = {}
         for entry in entries:
             platforms = entry.get("platforms", {})
             require(type(platforms) is dict, "component refused: " + str(name))
             for info in platforms.values():
                 if type(info) is not dict or not info.get("release_path"):
+                    continue
+                if entry is component and info["release_path"] in shared:
+                    info["bundle_cid"] = shared[info["release_path"]]
                     continue
                 install_path = info.get("install_path") or entry.get("install_path") or component.get("install_path") or info["release_path"]
                 capsule = capsule_install(install_path)
@@ -583,30 +587,35 @@ def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=Non
                     require(walked is PAST_WALK_BUDGET or not capsule,
                             "capsule tree has no folder CID: " + str(name))
                     bind_archive_cid(info, str(name))
-                    continue
-                info["bundle_cid"] = walked
+                else:
+                    info["bundle_cid"] = walked
+                if entry is metadata:
+                    shared[info["release_path"]] = info["bundle_cid"]
                 cid_info(info["bundle_cid"])
     return manifest
 
 
-# Returned when a capsule tree is past the runtime walk budget. The caller
+# Returned when a tree is past the runtime byte or per-file leaf budget. The caller
 # binds the archive CID and does not ask the helper for a folder CID.
 PAST_WALK_BUDGET = object()
 
 
-def folder_file_bytes(folder):
-    """Bytes of regular files under ``folder``. Symlinks are not followed."""
+def folder_past_walk_budget(folder):
+    """Total-byte and per-file UnixFS leaf limits. Symlinks are not followed."""
     total = 0
     for path in Path(folder).rglob("*"):
         info = path.lstat()
         if stat.S_ISREG(info.st_mode):
+            # UnixFS permits 174 leaves of 256 KiB per file root.
+            if info.st_size > 174 * 262_144:
+                return True
             total += info.st_size
-    return total
+    return total > WALK_TOTAL_BYTES
 
 
 def walk_installed_folder(helper, archive, info, install_path, name, entry, component, capsule):
-    """The helper's folder CID, ``PAST_WALK_BUDGET`` for a capsule tree over
-    the runtime byte budget, or None when a host tool cannot be walked."""
+    """The helper's folder CID, ``PAST_WALK_BUDGET`` for a tree over the
+    byte or per-file leaf budget, or None for an unwalkable host tool."""
     with tempfile.TemporaryDirectory(prefix="elastos-bundle-cid-") as temporary:
         root = Path(temporary)
         if info.get("extract_path"):
@@ -666,7 +675,7 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
         else:
             folder = root
             (root / Path(install_path).name).write_bytes(archive)
-        if capsule and folder_file_bytes(folder) > WALK_TOTAL_BYTES:
+        if folder_past_walk_budget(folder):
             return PAST_WALK_BUDGET
         helper = Path(helper)
         require(helper.is_file() and not helper.is_symlink() and os.access(helper, os.X_OK),

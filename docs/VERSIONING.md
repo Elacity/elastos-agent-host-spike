@@ -334,8 +334,8 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    names the archive CID, the installed folder's bundle CID, and the capsule's
    declared version, never the release version, so it stays byte-identical
    while the capsule is unchanged. A capsule tree whose files exceed the 64 MiB
-   walk budget records the archive CID as its bundle CID; launch compares that
-   CID without walking the folder. An empty `capsule_records` list is a release
+   walk budget or the 174-leaf per-file UnixFS limit records the archive CID as
+   its bundle CID. Launch applies the same limits and verifies the archive. An empty `capsule_records` list is a release
    with no capsule rows. A release that omits `capsule_records` is refused, and
    a Home on that release needs an update before it can launch capsules. Schema
    `elastos.capsule.record/v1` is refused.

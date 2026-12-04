@@ -2361,6 +2361,17 @@ class CliFixtureTests(unittest.TestCase):
         self.assert_generated_signed_fixture(foreign_build=True)
 
     def assert_generated_signed_fixture(self, local_rehearsal=None, foreign_build=False, metadata=False):
+        spec = importlib.util.spec_from_file_location("fixture_records_test", Path(__file__).with_name("release-fixture-records.py"))
+        records_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(records_module)
+        helper = self.root / "bundle-cid-unit-fixture"
+        helper.write_text("#!/bin/sh\nprintf '%s\\n' '" + ("b" + base64.b32encode(b"\x01\x55\x12\x20" + hashlib.sha256(b"folder").digest()).decode().lower().rstrip("=")) + "'\n")
+        helper.chmod(0o700)
+        records_module.bundle_helper = lambda: helper
+        context = patch.object(observer, "fixture_records_module", return_value=records_module, create=True)
+        context.start()
+        self.addCleanup(context.stop)
+
         # Fake command delivery exercises generation; existing RFC 8032 test
         # signing supplies valid signatures to the actual installer verifier.
         # This proves observer admission only, and reports harness-self-test.
@@ -2443,6 +2454,20 @@ class CliFixtureTests(unittest.TestCase):
         self.assertTrue(all(not path.exists() for path in key_paths))
         self.assertFalse((generated / "generator").exists())
         generated_manifest = observer.cli_json(generated / "manifest.json")
+        for phase, publication in generated_manifest["publications"].items():
+            if phase == "old":
+                continue
+            release = observer.cli_json(generated / publication["release"])
+            components = observer.cli_json(generated / publication["components"])
+            actual = release["payload"]["capsule_records"]
+            expected = records_module.signer().capsule_record_payloads(
+                components, release["signer_did"], release["payload"]["version"])
+            self.assertEqual([record["payload"] for record in actual], list(expected))
+            self.assertTrue(actual)
+            for record in actual:
+                self.assertEqual(record["signer_did"], release["signer_did"])
+                self.assertEqual(record["payload"]["schema"], "elastos.capsule.record/v2")
+                self.assertTrue(record["payload"]["bundle_cid"])
         observer.cli_admit_model_fixture(generated, generated_manifest)
         model_fixture = generated_manifest["model_fixture"]
         if local_rehearsal is not None:
@@ -2476,7 +2501,7 @@ class CliFixtureTests(unittest.TestCase):
         if metadata:
             selected = observer.cli_localhost_metadata_info(components["external"]["localhost-provider"], "darwin-arm64")
             original = observer.cli_localhost_metadata_info(qualified["external"]["localhost-provider"], "darwin-arm64")
-            self.assertEqual({key: value for key, value in selected.items() if key != "cid"}, original)
+            self.assertEqual({key: value for key, value in selected.items() if key not in ("cid", "bundle_cid")}, original)
             relative = generated_manifest["setup"]["artifacts"][observer.CLI_LOCALHOST_METADATA]
             self.assertEqual((generated / relative).read_bytes(), metadata_path.read_bytes())
             expected = observer.cli_localhost_metadata_files(metadata_path.read_bytes(), original)

@@ -110,7 +110,8 @@ class PlatformInputTest(unittest.TestCase):
 
     def bundle_cid_helper(self):
         explicit = os.environ.get("ELASTOS_REAL_BUNDLE_CID_BIN")
-        if explicit and Path(explicit).is_file():
+        if explicit:
+            self.assertTrue(Path(explicit).is_file(), "explicit real bundle-cid binary is missing")
             return Path(explicit)
         built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
         if not explicit and built.is_file():

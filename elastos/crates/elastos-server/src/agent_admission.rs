@@ -597,7 +597,7 @@ pub(crate) mod tests {
     /// signature boundary instead of failing the installed-folder check first.
     /// Every record is the release publisher's. A dependency pin is the store
     /// signature the caller already wrote.
-    fn publish_agent_folders(home: &mut Fixture) {
+    pub(crate) fn publish_agent_folders(home: &mut Fixture) {
         let publisher = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
         let mut external = serde_json::Map::new();
         let mut records = Vec::new();

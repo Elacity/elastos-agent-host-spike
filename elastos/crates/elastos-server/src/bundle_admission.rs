@@ -990,8 +990,14 @@ fn row_past_walk_uses_archive(
     error: &BundleRefusal,
     row: &crate::capsule_record::AdmittedRow,
 ) -> bool {
-    matches!(error, BundleRefusal::WalkOverTotalBytes { .. })
-        && row.info().size.is_some()
+    matches!(
+        error,
+        BundleRefusal::WalkOverTotalBytes { .. }
+            | BundleRefusal::Walk {
+                code: "bundle_walk_file_over_leaf_limit",
+                ..
+            }
+    ) && row.info().size.is_some()
         && row
             .info()
             .checksum
@@ -2303,6 +2309,31 @@ pub(crate) mod tests {
         assert!(
             code.contains("const _: () = assert!(\n    !elastos_bundle_identity::LAB_REFUSALS,")
         );
+    }
+
+    #[test]
+    fn signed_archives_cover_the_file_leaf_limit_and_total_byte_limit() {
+        let info: crate::setup::PlatformInfo = serde_json::from_value(serde_json::json!({
+            "size":123, "checksum":format!("sha256:{}", "ab".repeat(32))
+        }))
+        .unwrap();
+        let row = crate::capsule_record::AdmittedRow::for_test("python3", &info);
+        let error = walk_refusal(Refusal::FileOverLeafLimit {
+            path: "python3".into(),
+            length: 46 * 1024 * 1024,
+        });
+        assert!(row_past_walk_uses_archive(&error, &row));
+        let empty: crate::setup::PlatformInfo =
+            serde_json::from_value(serde_json::json!({})).unwrap();
+        let unsigned = crate::capsule_record::AdmittedRow::for_test("python3", &empty);
+        assert!(!row_past_walk_uses_archive(&error, &unsigned));
+        assert!(!row_past_walk_uses_archive(
+            &walk_refusal(Refusal::OverBudget {
+                limit: "depth",
+                path: "tree".into(),
+            }),
+            &row
+        ));
     }
 
     #[test]

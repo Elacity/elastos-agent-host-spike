@@ -209,8 +209,10 @@ capsule record uses schema `elastos.capsule.record/v2` and binds both the archiv
 CID and the installed folder CID. Folder naming includes the CID and SHA-256
 receipts that setup writes. The custodian derives these folder CIDs again from
 the approved archive bytes before signing. A capsule tree over the runtime's
-64 MiB walk budget binds the archive CID instead, and launch compares that CID
-without walking the folder. An empty record list is a release with no capsule
+64 MiB walk budget, or whose file exceeds the 174-leaf UnixFS limit, binds the
+archive CID instead. Launch applies the same limits and verifies the archive.
+Executable and metadata rows that share an upstream archive use the metadata
+folder's bundle CID. An empty record list is a release with no capsule
 rows. A missing list is refused. Installation and launch require the records
 the release lists. Operators first cut and install a release with these records,
 then ship the Runtime that requires them.

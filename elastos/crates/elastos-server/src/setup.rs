@@ -6155,8 +6155,8 @@ fn folder_record_cid_differs(
 }
 
 /// A staged capsule is admitted only when its folder matches the signed record.
-/// Host tools and single-file rows have no capsule manifest and are not named
-/// by a folder CID.
+/// The signed capsule destinations define this check's members. Host tools
+/// keep their archive checks even when their libexec tree has capsule.json.
 #[cfg(unix)]
 async fn judge_staged_capsule(
     stage: &Path,
@@ -6168,7 +6168,7 @@ async fn judge_staged_capsule(
     let Some(pins) = records.next.pins.as_deref() else {
         return Ok(());
     };
-    if !stage.join(install_path).join("capsule.json").is_file() {
+    if !pins.member(stage, &stage.join(install_path)) {
         return Ok(());
     }
     let row = row.with_install_path(install_path);

@@ -945,6 +945,43 @@ fn rebind_pins(admission: &mut crate::capsule_record::Admission, name: &str, rel
     )));
 }
 
+/// Upstream host archives carry capsule.json without becoming capsule-store
+/// members. Update and repair judge the signed archive, not a libexec closure.
+#[tokio::test]
+async fn judge_staged_capsule_accepts_libexec_upstream_manifests() {
+    for name in ["llama-server", "python3", "node"] {
+        let archive = pack_manifest(&closure_manifest(name, &[]), &[("tool", b"upstream")]);
+        let install_path = format!("libexec/{name}");
+        let (home, admission, _) = signed_closure_with_paths(
+            &[(name.into(), archive.clone())],
+            &[],
+            &[],
+            None,
+            &[(name, &install_path)],
+            &[],
+            ClosureExtras::default(),
+        );
+        let pins = admission.pins.as_deref().unwrap();
+        let manifest: ComponentsManifest =
+            serde_json::from_slice(&fs::read(home.data.join("components.json")).unwrap()).unwrap();
+        let info = resolve_platform_info(&manifest.external[name], &detect_platform()).unwrap();
+        let row = admission.row(name, info).unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let folder = stage.path().join(&install_path);
+        let (_temp, unpacked) = crate::release_closure::unpack(&archive, &row).unwrap();
+        copy_dir_recursive(&unpacked, &folder).unwrap();
+        assert!(folder.join("capsule.json").is_file());
+        assert!(!pins.member(stage.path(), &folder));
+        let records = crate::capsule_record::UpdateRecords {
+            installed: admission.records().cloned(),
+            next: admission,
+        };
+        judge_staged_capsule(stage.path(), name, &row, &install_path, &records)
+            .await
+            .unwrap();
+    }
+}
+
 /// Deleting `judge_staged_capsule` stops this test compiling. The install path
 /// lives on the component, not the platform row, and a wrong bundle CID is
 /// still refused.

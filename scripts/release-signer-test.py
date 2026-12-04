@@ -39,7 +39,9 @@ def real_bundle_cid_binary():
     explicit = os.environ.get("ELASTOS_REAL_BUNDLE_CID_BIN")
     if explicit:
         path = Path(explicit)
-        return path.resolve() if path.is_file() else None
+        if not path.is_file():
+            raise AssertionError("explicit real bundle-cid binary is missing")
+        return path.resolve()
     built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
     return built.resolve() if built.is_file() else None
 
@@ -1898,6 +1900,36 @@ class CapsuleRecordTests(unittest.TestCase):
                 archive.addfile(info, io.BytesIO(payload))
         return buffer.getvalue()
 
+    def test_dual_upstream_rows_share_the_metadata_bundle_identity(self):
+        helper = self.bundle_cid_binary()
+        for name, install, size in (("cloudflared", "bin/cloudflared", 1),
+                                    ("python3", "libexec/python3", 66 * 1024**2),
+                                    ("llama-server", "libexec/llama-server", 46 * 1024**2)):
+            with self.subTest(name=name):
+                payloads = [("pkg/tool", b"x" * size, "file")]
+                if name == "python3":
+                    payloads = [("pkg/tool", b"x" * (size // 2), "file"),
+                                ("pkg/library", b"y" * (size // 2), "file")]
+                raw = self.gzip_tar([("pkg", b"", "dir"),
+                    ("pkg/capsule.json", '{"name":"' + name + '"}', "file"), *payloads])
+                row = {"release_path": name + ".tar.gz", "extract_path": "pkg",
+                       "cid": S.raw_cid(raw), "checksum": "sha256:" + S.sha256(raw), "size": len(raw)}
+                binary = {**row, "install_path": install}
+                if install.startswith("bin/"):
+                    binary["extract_path"] = "pkg/tool"
+                manifest = {"external": {name: {"platforms": {"linux-amd64": binary},
+                    "capsule_metadata": {"platforms": {"linux-amd64": {**row, "install_path": "capsules/" + name}}}}}}
+                with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
+                    bound = S.bind_bundle_cids(manifest, lambda _: raw)
+                records = S.capsule_record_payloads(bound, DID, "2.0.1-rc.1")
+                self.assertEqual(len(records), 1)
+                cid = records[0]["bundle_cid"]
+                self.assertEqual(cid, bound["external"][name]["platforms"]["linux-amd64"]["bundle_cid"])
+                if size > 1:
+                    self.assertEqual(cid, row["cid"])
+                else:
+                    self.assertNotEqual(cid, row["cid"])
+
     def test_real_bundle_cid_matches_home_cli_and_provider_receipts(self):
         helper = self.bundle_cid_binary()
         binary = b"home-cli-bytes"
@@ -1962,7 +1994,8 @@ class CapsuleRecordTests(unittest.TestCase):
     def test_missing_bundle_cid_helper_is_refused_and_over_budget_keeps_the_archive_cid(self):
         self.assertEqual(S.WALK_TOTAL_BYTES, 64 * 1024 * 1024)
         with mock.patch.dict(os.environ, {"ELASTOS_REAL_BUNDLE_CID_BIN": "/nonexistent/bundle-cid"}):
-            self.assertIsNone(real_bundle_cid_binary())
+            with self.assertRaisesRegex(AssertionError, "explicit real bundle-cid binary is missing"):
+                real_bundle_cid_binary()
         binary = b"home-cli-bytes"
         archive = self.gzip_tar([
             ("home-cli", b"", "dir"),
