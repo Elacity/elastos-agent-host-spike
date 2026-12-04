@@ -581,7 +581,7 @@ fn launched_pid_line(_pid: libc::pid_t) -> Option<String> {
 #[cfg(test)]
 fn swap_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().expect("cleanup swap tests")
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -819,6 +819,9 @@ fn pause_before_private_unlink(
 
 #[cfg(test)]
 struct UnopenedSwap {
+    parent_dev: u64,
+    parent_ino: u64,
+    name: std::ffi::CString,
     aside: std::ffi::CString,
     canary: std::ffi::CString,
 }
@@ -827,18 +830,42 @@ struct UnopenedSwap {
 static UNOPENED_SWAP: std::sync::Mutex<Option<UnopenedSwap>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
-fn arm_unopened_swap(aside: &std::ffi::CStr, canary: &std::ffi::CStr) {
+fn arm_unopened_swap(
+    parent: &OwnedFd,
+    name: &std::ffi::CStr,
+    aside: &std::ffi::CStr,
+    canary: &std::ffi::CStr,
+) {
+    let info = stat_fd(parent.as_raw_fd()).expect("unopened root parent");
     *UNOPENED_SWAP.lock().expect("unopened root") = Some(UnopenedSwap {
+        parent_dev: stat_dev(&info),
+        parent_ino: stat_ino(&info),
+        name: name.to_owned(),
         aside: aside.to_owned(),
         canary: canary.to_owned(),
     });
 }
 
-/// Tests can replace a directory this start just created, before it is opened.
+/// Tests can replace one root under their unique fixture parent before it is opened.
 /// Production returns at once.
 #[cfg(test)]
 fn pause_after_creating_root(parent: &OwnedFd, name: &std::ffi::CStr) {
-    let Some(swap) = UNOPENED_SWAP.lock().expect("unopened root").take() else {
+    let Ok(info) = stat_fd(parent.as_raw_fd()) else {
+        return;
+    };
+    let swap = {
+        let mut slot = UNOPENED_SWAP.lock().expect("unopened root");
+        let matches = slot.as_ref().is_some_and(|swap| {
+            swap.parent_dev == stat_dev(&info)
+                && swap.parent_ino == stat_ino(&info)
+                && swap.name.as_c_str() == name
+        });
+        if !matches {
+            return;
+        }
+        slot.take()
+    };
+    let Some(swap) = swap else {
         return;
     };
     let aside = unsafe {
@@ -6968,7 +6995,7 @@ int main(void) {
     #[test]
     fn a_swap_during_cleanup_keeps_the_name_and_removes_the_opened_directory() {
         use std::os::unix::fs::MetadataExt;
-        let swap_tests = swap_test_lock();
+        let _swap_tests = swap_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -7005,13 +7032,12 @@ int main(void) {
                 .is_some_and(|name| name.starts_with(".elastos-held-"))
         });
         assert!(!leftover, "cleanup leaves no private name");
-        drop(swap_tests);
     }
 
     #[test]
     fn a_private_name_that_fails_the_identity_check_stays() {
         use std::os::unix::fs::MetadataExt;
-        let swap_tests = swap_test_lock();
+        let _swap_tests = swap_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -7053,13 +7079,12 @@ int main(void) {
             "a directory that failed the identity check stays under its private name"
         );
         assert_eq!(std::fs::read(temp.path().join("root")).unwrap(), b"block");
-        drop(swap_tests);
     }
 
     #[test]
     fn a_swap_of_the_private_name_keeps_the_directory_placed_there() {
         use std::os::unix::fs::MetadataExt;
-        let swap_tests = swap_test_lock();
+        let _swap_tests = swap_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -7088,18 +7113,18 @@ int main(void) {
             0o755
         );
         assert!(!temp.path().join("root.held").exists());
-        drop(swap_tests);
     }
 
     #[test]
     fn an_unopened_created_root_leaves_the_directory_now_at_its_name() {
-        let swap_tests = swap_test_lock();
+        let _swap_tests = swap_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         let canary = temp.path().join("canary");
         std::fs::create_dir(&canary).unwrap();
         std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        arm_unopened_swap(c"root.created", c"canary");
+        let parent = open_directory(temp.path()).unwrap();
+        arm_unopened_swap(&parent, c"root", c"root.created", c"canary");
         struct Clear<'a> {
             root: &'a Path,
         }
@@ -7110,6 +7135,19 @@ int main(void) {
             }
         }
         let _clear = Clear { root: &root };
+        // Other tests can create roots while this process-wide hook is armed.
+        // Both the unique fixture parent and the root name must match.
+        let other = tempfile::tempdir().unwrap();
+        let other_root = other.path().join("root");
+        drop(create_storage_root(&other_root).unwrap());
+        assert!(!other_root.exists(), "an unrelated root is cleaned up");
+        let sibling = temp.path().join("other-root");
+        drop(create_storage_root(&sibling).unwrap());
+        assert!(!sibling.exists(), "an unrelated sibling is cleaned up");
+        assert!(
+            UNOPENED_SWAP.lock().expect("unopened root").is_some(),
+            "the unopened-root swap stays armed for its fixture"
+        );
         assert!(
             create_storage_root(&root).is_err(),
             "an unopened root must be refused"
@@ -7119,12 +7157,11 @@ int main(void) {
             "a directory this start never opened stays at the storage root name"
         );
         assert!(temp.path().join("root.created").is_dir());
-        drop(swap_tests);
     }
 
     #[test]
     fn a_swap_for_one_root_stays_armed_while_another_root_is_removed() {
-        let swap_tests = swap_test_lock();
+        let _swap_tests = swap_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root_a = temp.path().join("root-a");
         let root_b = temp.path().join("root-b");
@@ -7154,7 +7191,6 @@ int main(void) {
         assert!(!root_b.exists());
         *HELD_UNLINK_SWAP.lock().expect("held unlink swap") = None;
         drop(guard_a);
-        drop(swap_tests);
     }
 
     #[tokio::test]
