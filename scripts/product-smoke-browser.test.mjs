@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   armSmokeDeadline,
@@ -485,3 +486,106 @@ test("persistent launch throws other errors unchanged without retry", async (t) 
   assert.equal(calls, 1);
   assert.deepEqual(logs, []);
 });
+
+// Exercise the passkey script's launch call and sign-in decision in isolation:
+// the full executable also needs an installed Home and a real authenticator.
+const passkeySource = readFileSync(new URL("./home-passkey-virtual-auth-smoke.mjs", import.meta.url), "utf8");
+const passkeyLaunch = passkeySource.match(/const contextPromise = (launchPersistentContextWithRetry\([\s\S]*?);\n  const context =/)[1];
+const passkeySignIn = passkeySource.slice(
+  passkeySource.indexOf("async function ensureSignedWithVirtualPasskey("),
+  passkeySource.indexOf("async function currentPasskey("),
+);
+
+for (const reason of ["signal=SIGSEGV", "Target page, context or browser has been closed"]) {
+  test(`passkey retry preserves caller credentials and session after ${reason}`, async (t) => {
+    const profile = mkdtempSync(join(tmpdir(), "passkey-launch-retry-"));
+    t.after(() => rmSync(profile, { recursive: true, force: true }));
+    t.mock.method(console, "error", () => {});
+    const saved = {
+      "elastos-virtual-authenticator-credentials.json": '{"credentials":[{"privateKey":"fixture-only"}]}',
+      "recovery.json": '{"fixture":"recovery"}',
+      "Cookies": "fixture-session",
+    };
+    for (const [name, data] of Object.entries(saved)) writeFileSync(join(profile, name), data);
+    let calls = 0;
+    const context = {};
+    const chromium = {
+      async launchPersistentContext(actualProfile) {
+        assert.equal(actualProfile, profile);
+        if (++calls === 1) throw new Error(reason);
+        return context;
+      },
+    };
+    assert.equal(await runInNewContext(passkeyLaunch, {
+      launchPersistentContextWithRetry, chromium, PROFILE_DIR: profile,
+      HEADLESS: true, executablePath: undefined,
+      process: { env: { HOME_VIRTUAL_AUTH_PROFILE: profile } },
+    }), context);
+    assert.equal(calls, 2);
+    for (const [name, data] of Object.entries(saved)) assert.equal(readFileSync(join(profile, name), "utf8"), data);
+
+    // On a closed-registration Home, lost credentials used to take the
+    // error.skip path, which main() treats as an exit-0 skip.
+    const result = await runInNewContext(`${passkeySignIn} ensureSignedWithVirtualPasskey({})`, {
+      assert,
+      waitForHomeEntry: async () => {},
+      homeState: async () => ({ authority: "locked" }),
+      statusFromServer: async () => ({ ok: true, body: { registered: true, guest_registration_enabled: false } }),
+      hasVirtualAuthenticatorCredentialStore: () => existsSync(join(profile, "elastos-virtual-authenticator-credentials.json")),
+      signBackIn: async () => {
+        assert.equal(readFileSync(join(profile, "Cookies"), "utf8"), saved.Cookies);
+        return "fixture-home-token";
+      },
+    });
+    assert.equal(result.mode, "existing-passkey");
+    assert.equal(result.homeToken, "fixture-home-token");
+  });
+}
+
+test("preserved-profile retry propagates a second launch failure", async (t) => {
+  const profile = mkdtempSync(join(tmpdir(), "passkey-launch-retry-"));
+  t.after(() => rmSync(profile, { recursive: true, force: true }));
+  t.mock.method(console, "error", () => {});
+  const file = join(profile, "session");
+  writeFileSync(file, "saved-session");
+  const failure = new Error("signal=SIGSEGV");
+  let calls = 0;
+  await assert.rejects(launchPersistentContextWithRetry({
+    async launchPersistentContext() { calls += 1; throw failure; },
+  }, profile, {}, { recreateProfile: false }), (error) => error === failure && !error.skip);
+  assert.equal(calls, 2);
+  assert.equal(readFileSync(file, "utf8"), "saved-session");
+});
+
+for (const reason of ["signal=SIGSEGV", "Target page, context or browser has been closed"]) {
+  test(`People default launcher makes exactly two launches after ${reason}`, (t) => {
+    const scratch = mkdtempSync(join(tmpdir(), "people-launch-retry-"));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    const launches = join(scratch, "launches.jsonl");
+    const module = join(scratch, "playwright.cjs");
+    writeFileSync(module, `const { appendFileSync } = require("node:fs");
+      exports.chromium = { async launchPersistentContext(profile) {
+        appendFileSync(${JSON.stringify(launches)}, JSON.stringify(profile) + "\\n");
+        throw new Error(${JSON.stringify(reason)});
+      } };`);
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import { runLayoutSmokeAttempt } from ${JSON.stringify(new URL("./lib/people-product-layout-smoke.mjs", import.meta.url).href)};
+      import { runWithBrowserCrashRetry } from ${JSON.stringify(new URL("./product-smoke-browser.mjs", import.meta.url).href)};
+      try {
+        await runWithBrowserCrashRetry((markCrashed) => runLayoutSmokeAttempt({
+          port: 0, trace: { removalTargets: [] }, markCrashed,
+          active: { context: null, profile: null },
+        }));
+      } catch (error) { console.error(error); process.exitCode = 1; }
+    `], {
+      env: { ...process.env, ELASTOS_PLAYWRIGHT_MODULE: module, PEOPLE_SMOKE_DEADLINE_MS: "15000" },
+      encoding: "utf8", timeout: 20000,
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /Chromium crashed twice/);
+    const profiles = readFileSync(launches, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(profiles.length, 2);
+    assert.equal(new Set(profiles).size, 2);
+    for (const profile of profiles) assert.equal(existsSync(profile), false);
+  });
+}

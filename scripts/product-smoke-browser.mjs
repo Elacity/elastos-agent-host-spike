@@ -77,16 +77,19 @@ export function productSmokeLaunchOptions(env = process.env, resolveChromium = p
   return {};
 }
 // Retry only a failed launch. Keep the profile path so callers retain ownership
-// of teardown, but recreate it empty after Chromium dies during startup.
-export async function launchPersistentContextWithRetry(chromium, profile, options) {
+// of teardown. Recreate disposable profiles after a startup crash; callers
+// with saved authentication state can reuse their profile untouched.
+export async function launchPersistentContextWithRetry(chromium, profile, options, { recreateProfile = true } = {}) {
   try {
     return await chromium.launchPersistentContext(profile, options);
   } catch (error) {
     const reason = /signal=SIGSEGV|Target page, context or browser has been closed/.exec(String(error?.message ?? ""))?.[0];
     if (!reason) throw error;
     await new Promise((resolve) => setTimeout(resolve, 2000));
-    await rm(profile, { recursive: true, force: true });
-    await mkdir(profile, { recursive: true });
+    if (recreateProfile) {
+      await rm(profile, { recursive: true, force: true });
+      await mkdir(profile, { recursive: true });
+    }
     console.error(`Retrying Chromium persistent context launch once after: ${reason}`);
     return chromium.launchPersistentContext(profile, options);
   }

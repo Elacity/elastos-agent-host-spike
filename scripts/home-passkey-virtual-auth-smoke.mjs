@@ -5642,7 +5642,7 @@ async function main() {
     ...(executablePath ? { executablePath } : {}),
     ignoreHTTPSErrors: true,
     viewport: HEADLESS ? { width: 1280, height: 900 } : null,
-  });
+  }, { recreateProfile: !process.env.HOME_VIRTUAL_AUTH_PROFILE });
   const context = qualificationCancellation ? await qualificationCancellation.ownContext(contextPromise) : await contextPromise;
   if (CHECK_BROWSER_CONTROLLED_MEDIA) {
     await context.addInitScript(installBrowserJourneyAudioProbe, { windowMs: BROWSER_AUDIO_WINDOW_MS });
