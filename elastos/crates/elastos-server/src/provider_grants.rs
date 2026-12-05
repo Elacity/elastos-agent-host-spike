@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use crate::auth_state_files as custody;
 use crate::provider_claims::{self, ClaimOwner};
 
+const ASK_OPERATION: &str = "provider.grant.ask";
 pub(crate) const APPROVE_OPERATION: &str = "provider.grant.approve";
 pub(crate) const APPROVE_PREFIX: &str = "provider-grant-approve:";
 pub(crate) const DENY_PREFIX: &str = "provider-grant-deny:";
@@ -110,7 +111,6 @@ impl ProviderGrantStore {
 pub(crate) enum ProviderGrantRefusal {
     ManifestDenied(serde_json::Value),
     OutOfCeiling(String),
-    NotGranted(String),
     BadRequest(&'static str, String),
     Internal(String),
 }
@@ -377,6 +377,109 @@ fn decision_event(
         signer_did: None,
         signature: None,
     })
+}
+
+fn verify_signed_ask_decision(data: &Path, record: &ProviderGrantRecord) -> anyhow::Result<()> {
+    let invalid = |cause: &str| {
+        anyhow::anyhow!(
+            "provider_grant_ask_invalid: pending grant ask {cause} changed before Inbox approval"
+        )
+    };
+    let ProviderGrantStatus::Requested {
+        requested_at,
+        expires_at,
+    } = &record.state
+    else {
+        return Err(invalid("state"));
+    };
+    let event = record
+        .signed_decision
+        .as_ref()
+        .ok_or_else(|| invalid("signed_decision"))?;
+    let did = elastos_identity::store::load_optional_existing_did(data)
+        .map_err(|_| invalid("Home identity"))?
+        .ok_or_else(|| invalid("Home identity"))?;
+    for (matches, field) in [
+        (
+            event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA,
+            "schema",
+        ),
+        (
+            event.signer_did.as_deref() == Some(did.as_str()),
+            "signer_did",
+        ),
+        (event.event_type == ASK_OPERATION, "event_type"),
+        (event.result == "ask", "result"),
+        (event.proof_binding_id.is_none(), "proof_binding_id"),
+        (event.session_id.is_none(), "session_id"),
+        (
+            event.principal_id.as_deref() == Some(record.principal_id.as_str()),
+            "principal_id",
+        ),
+        (
+            event.challenge_id.as_deref() == Some(record.request_id.as_str()),
+            "request_id",
+        ),
+        (
+            event.capsule_id.as_deref() == Some(record.executable_actor.as_str()),
+            "app",
+        ),
+    ] {
+        anyhow::ensure!(matches, invalid(field));
+    }
+    let signed_value: serde_json::Value =
+        serde_json::from_str(&event.reason).map_err(|_| invalid("reason"))?;
+    let expected = step_up_request_value(record);
+    for field in [
+        "method",
+        "resource",
+        "provider_manifest_sha256",
+        "claim_owner",
+        "requires_install_grant",
+        "provider",
+        "interface",
+        "operation",
+        "action",
+        "approval",
+        "app",
+        "request_id",
+    ] {
+        anyhow::ensure!(
+            signed_value.get(field) == expected.get(field),
+            invalid(field)
+        );
+    }
+    anyhow::ensure!(
+        event.reason == serde_json::to_string(&expected)?,
+        invalid("reason")
+    );
+    anyhow::ensure!(
+        record.target_capsule == record.provider_capsule,
+        invalid("target_capsule")
+    );
+    anyhow::ensure!(
+        parse_resource_scheme(&record.resource)
+            .is_some_and(|(_, scheme, _)| scheme.to_ascii_lowercase() == record.scheme),
+        invalid("scheme")
+    );
+    anyhow::ensure!(*requested_at == event.occurred_at, invalid("requested_at"));
+    anyhow::ensure!(
+        *expires_at == requested_at.saturating_add(GRANT_TTL_SECS),
+        invalid("expires_at")
+    );
+    let signature = event
+        .signature
+        .as_deref()
+        .ok_or_else(|| invalid("signature"))?;
+    let mut unsigned = event.clone();
+    unsigned.signature = None;
+    crate::crypto::verify_domain_separated_signature(
+        &did,
+        "elastos.audit.event.v1",
+        &serde_json::to_vec(&unsigned)?,
+        signature,
+    )
+    .map_err(|_| invalid("signature"))
 }
 
 fn verify_signed_grant_decision(data: &Path, record: &ProviderGrantRecord) -> anyhow::Result<()> {
@@ -1113,6 +1216,7 @@ pub(crate) async fn request_grant(
                 && existing.provider_capsule == record.provider_capsule
                 && existing.claim_owner == record.claim_owner
                 && existing.provider_manifest_sha256 == record.provider_manifest_sha256
+                && existing.requires_install_grant == record.requires_install_grant
                 && existing.scheme == record.scheme
                 && existing.interface == record.interface
                 && existing.method == record.method
@@ -1124,6 +1228,10 @@ pub(crate) async fn request_grant(
                     existing.state,
                     ProviderGrantStatus::Granted { expires_at, .. } if expires_at > now
                 )
+                && !(existing.approval == AffordanceApprovalMode::User
+                    && existing.state_proof_binding_id().is_none())
+                && verify_signed_grant_decision(input.data_dir, existing).is_ok()
+                && validate_grant_approver(input.data_dir, existing).is_ok()
         }) {
             return Ok((
                 RequestStoreOutcome::ExistingGranted(existing.clone()),
@@ -1162,46 +1270,7 @@ pub(crate) async fn request_grant(
             "grant_store_full",
             "provider grant store has reached its approval capacity".to_string(),
         )),
-        RequestStoreOutcome::ExistingGranted(existing) => {
-            verify_signed_grant_decision(input.data_dir, &existing)
-                .map_err(|err| ProviderGrantRefusal::NotGranted(err.to_string()))?;
-            let approver_valid = !(existing.approval == AffordanceApprovalMode::User
-                && existing.state_proof_binding_id().is_none())
-                && validate_grant_approver(input.data_dir, &existing).is_ok();
-            if approver_valid {
-                return Ok(existing);
-            }
-            with_store(input.data_dir, |store| {
-                store.records.retain(|item| {
-                    !(item.principal_id == record.principal_id
-                        && item.executable_actor == record.executable_actor
-                        && item.target_capsule == record.target_capsule
-                        && item.interface == record.interface
-                        && item.method == record.method)
-                });
-                if store.records.len() >= MAX_RECORDS {
-                    store.records.retain(|item| !item.is_reclaimable(now));
-                }
-                if store.records.len() >= MAX_RECORDS {
-                    return Ok((None, false));
-                }
-                store.records.push(record.clone());
-                if validate_approval_capacity(store).is_err() {
-                    return Ok((None, false));
-                }
-                Ok((Some(record.clone()), true))
-            })
-            .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?
-            .ok_or_else(|| {
-                ProviderGrantRefusal::BadRequest(
-                    "grant_store_full",
-                    "provider grant store has reached its approval capacity".to_string(),
-                )
-            })
-            .inspect(|stored| {
-                copy_decision_audit(input.data_dir, stored);
-            })
-        }
+        RequestStoreOutcome::ExistingGranted(existing) => Ok(existing),
     }
 }
 
@@ -1678,7 +1747,10 @@ pub(crate) fn pending_cards(
     })?;
     Ok(pending
         .into_iter()
-        .filter(|record| record_matches_installed_provider(data_dir, principal_id, record))
+        .filter(|record| {
+            verify_signed_ask_decision(data_dir, record).is_ok()
+                && record_matches_installed_provider(data_dir, principal_id, record)
+        })
         .collect())
 }
 
@@ -1753,6 +1825,7 @@ pub(crate) fn pending_step_up_request(
         );
         Ok((record.clone(), false))
     })?;
+    verify_signed_ask_decision(data_dir, &record)?;
     anyhow::ensure!(
         record_matches_installed_provider(data_dir, principal_id, &record),
         "provider grant request is not pending"
@@ -1791,6 +1864,7 @@ pub(crate) fn decide_pending_grant(
             ),
             "provider grant request is not pending"
         );
+        verify_signed_ask_decision(data_dir, &current)?;
         anyhow::ensure!(
             record_matches_installed_provider(data_dir, principal_id, &current),
             "provider grant request is not pending"
@@ -2065,6 +2139,18 @@ mod decision_capacity_tests {
         let mut store = ProviderGrantStore::empty();
         let mut record = pending();
         install_provider(home.path(), &mut record);
+        let now = crate::auth::now_ts();
+        record.state = ProviderGrantStatus::Requested {
+            requested_at: now,
+            expires_at: now.saturating_add(GRANT_TTL_SECS),
+        };
+        record.signed_decision = Some(
+            crate::provider_install::sign_decision(
+                home.path(),
+                decision_event(&record, "ask", now).unwrap(),
+            )
+            .unwrap(),
+        );
         store.records.push(record);
         with_store(home.path(), |candidate| {
             *candidate = store.clone();
@@ -2099,7 +2185,7 @@ mod decision_capacity_tests {
             .unwrap()
             .unwrap()
             .signed_decision
-            .is_none());
+            .is_some_and(|event| event.event_type == "provider.grant.ask"));
     }
 }
 
@@ -2120,6 +2206,18 @@ fn provider_grants_audit_copy_failure_keeps_durable_decisions() {
     }))
     .unwrap();
     decision_capacity_tests::install_provider(home.path(), &mut record);
+    let now = crate::auth::now_ts();
+    record.state = ProviderGrantStatus::Requested {
+        requested_at: now,
+        expires_at: now.saturating_add(GRANT_TTL_SECS),
+    };
+    record.signed_decision = Some(
+        crate::provider_install::sign_decision(
+            home.path(),
+            decision_event(&record, "ask", now).unwrap(),
+        )
+        .unwrap(),
+    );
     with_store(home.path(), |store| {
         store.records.push(record.clone());
         Ok(((), true))

@@ -2788,8 +2788,6 @@ async fn provider_grants_reject_missing_tampered_and_mismatched_decisions() {
                 .await,
             home.provider_route(&token, SWAP_SCHEME, "quote", json!({}))
                 .await,
-            home.ask(&token, SWAP_PROVIDER, SWAP_INTERFACE, "quote", "Repeat ask")
-                .await,
         ] {
             assert_eq!(status, StatusCode::FORBIDDEN, "{mutation}: {body}");
             assert_eq!(body["code"], "grant_not_granted", "{mutation}: {body}");
@@ -2801,6 +2799,19 @@ async fn provider_grants_reject_missing_tampered_and_mismatched_decisions() {
             "{mutation}"
         );
         assert!(calls.lock().await.is_empty(), "{mutation}");
+        assert!(matches!(
+            grants::authorize_provider_route(
+                home.dir.path(),
+                Some(&home.registry),
+                &home.owner.principal_id,
+                APP_A,
+                SWAP_SCHEME,
+                "quote"
+            )
+            .await,
+            Err(grants::ProviderGrantAuthError::NotGranted(_))
+        ));
+        assert_fresh_provider_ask(&home, &token, id, mutation).await;
     }
     std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
     assert_eq!(
@@ -3051,8 +3062,6 @@ async fn assert_provider_grant_field_binding(mutation: &str, remove_install: boo
             .await,
         home.provider_route(&token, SWAP_SCHEME, "quote", json!({}))
             .await,
-        home.ask(&token, SWAP_PROVIDER, SWAP_INTERFACE, "quote", "Repeat ask")
-            .await,
     ]
     .into_iter()
     .enumerate()
@@ -3087,6 +3096,8 @@ async fn assert_provider_grant_field_binding(mutation: &str, remove_install: boo
         ),
         "{mutation}"
     );
+
+    assert_fresh_provider_ask(&home, &token, id, mutation).await;
 
     // Re-sign the changed authority as a positive control. The grant authorizer
     // must accept the live state; the proxy retains its separate install gate.
@@ -3124,8 +3135,6 @@ async fn assert_provider_grant_field_binding(mutation: &str, remove_install: boo
             .await,
         home.provider_route(&token, SWAP_SCHEME, "quote", json!({}))
             .await,
-        home.ask(&token, SWAP_PROVIDER, SWAP_INTERFACE, "quote", "Repeat ask")
-            .await,
     ]
     .into_iter()
     .enumerate()
@@ -3150,6 +3159,16 @@ async fn assert_provider_grant_field_binding(mutation: &str, remove_install: boo
         expected_cards,
         "{mutation}"
     );
+    let (status, body) = home
+        .ask(&token, SWAP_PROVIDER, SWAP_INTERFACE, "quote", "Repeat ask")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{mutation}: {body}");
+    if expected_cards == 0 {
+        assert_eq!(body["status"], "requested", "{body}");
+        assert_ne!(body["request_id"], id);
+    } else {
+        assert_eq!(body["request_id"], id, "{mutation}: {body}");
+    }
 }
 
 #[tokio::test]
@@ -3396,4 +3415,211 @@ async fn provider_grants_stale_pending_cards_preserve_step_up() {
             ProviderGrantStatus::Granted { .. }
         ));
     }
+}
+
+#[tokio::test]
+async fn provider_grants_pending_ask_tampering_refuses_before_signing() {
+    for method in ["quote", "swap"] {
+        let home = GrantHome::new();
+        let calls = home.setup_swap_provider().await;
+        let token = home.install_app(
+            APP_A,
+            json!([
+                {"resource":format!("elastos://{SWAP_SCHEME}/*"), "actions":["read", "write"]}
+            ]),
+        );
+        let (status, body) = home
+            .ask(
+                &token,
+                SWAP_PROVIDER,
+                SWAP_INTERFACE,
+                method,
+                "Signed ask fixture",
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = body["request_id"].as_str().unwrap();
+        let request =
+            grants::pending_step_up_request(home.dir.path(), &home.owner.principal_id, id).unwrap();
+        let step = step_up_token_for_app_context(
+            home.dir.path(),
+            INBOX_CAPSULE_ID,
+            &home.inbox_token,
+            grants::APPROVE_OPERATION,
+            &request,
+        );
+        let path = home
+            .dir
+            .path()
+            .join("ElastOS/System/Auth/provider-grants.json");
+        let original = std::fs::read(&path).unwrap();
+        let saved: Value = serde_json::from_slice(&original).unwrap();
+        let auth_path = crate::auth::auth_state_path(home.dir.path()).unwrap();
+        let consumed = auth_path.parent().unwrap().join("passkey-step-up/consumed");
+        let spent_count = || {
+            std::fs::read_dir(&consumed)
+                .map(|rows| rows.count())
+                .unwrap_or(0)
+        };
+        let before_spent = spent_count();
+        for mutation in [
+            "method",
+            "resource",
+            "provider_manifest_sha256",
+            "claim_owner",
+            "requires_install_grant",
+            "approval",
+            "action",
+            "scheme",
+            "target_capsule",
+            "provider",
+            "interface",
+            "operation",
+            "app",
+            "request_id",
+            "requested_at",
+            "expires_at",
+            "signed_decision",
+            "signature",
+            "schema",
+            "signer_did",
+            "event_type",
+            "result",
+            "proof_binding_id",
+            "session_id",
+            "principal_id",
+            "reason",
+        ] {
+            let mut changed = saved.clone();
+            let record = &mut changed["records"][0];
+            match mutation {
+                "requires_install_grant" => record[mutation] = json!(false),
+                "approval" => {
+                    record[mutation] = json!(if method == "swap" {
+                        "runtime_policy"
+                    } else {
+                        "user"
+                    })
+                }
+                "action" => {
+                    record[mutation] = json!(if method == "swap" { "read" } else { "write" })
+                }
+                "provider" => record["provider_capsule"] = json!("different"),
+                "app" => record["executable_actor"] = json!("different"),
+                "requested_at" | "expires_at" => {
+                    let value = record["state"][mutation].as_u64().unwrap() + 1;
+                    record["state"][mutation] = json!(value);
+                }
+                "signed_decision" => record[mutation] = Value::Null,
+                "signature" => record["signed_decision"][mutation] = json!("invalid"),
+                "schema" | "signer_did" | "event_type" | "result" | "proof_binding_id"
+                | "session_id" | "principal_id" | "reason" => {
+                    let event = &mut record["signed_decision"];
+                    event[mutation] = json!("different");
+                    let mut signed = install::sign_decision(
+                        home.dir.path(),
+                        serde_json::from_value(event.clone()).unwrap(),
+                    )
+                    .unwrap();
+                    if mutation == "signer_did" {
+                        signed.signer_did = Some("did:elastos:foreign".into());
+                    }
+                    *event = serde_json::to_value(signed).unwrap();
+                }
+                _ => record[mutation] = json!("different"),
+            }
+            // A changed id still addresses the same disk record for approval.
+            let changed_id = record["request_id"].as_str().unwrap().to_string();
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let audit_before = std::fs::read(&auth_path).unwrap();
+            let (status, body) = home
+                .inbox_action(
+                    &format!("provider-grant-approve:{changed_id}"),
+                    if method == "swap" { Some(&step) } else { None },
+                )
+                .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method}/{mutation}: {body}"
+            );
+            let cause = mutation;
+            assert!(
+                body.to_string().contains(cause),
+                "{method}/{mutation}: {body}"
+            );
+            assert!(
+                grants::pending_cards(home.dir.path(), &home.owner.principal_id)
+                    .unwrap()
+                    .is_empty(),
+                "{method}/{mutation}"
+            );
+            let error = grants::pending_step_up_request(
+                home.dir.path(),
+                &home.owner.principal_id,
+                &changed_id,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(cause), "{method}/{mutation}: {error}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{method}/{mutation}");
+            assert_eq!(
+                std::fs::read(&auth_path).unwrap(),
+                audit_before,
+                "{method}/{mutation}"
+            );
+            assert_eq!(spent_count(), before_spent, "{method}/{mutation}");
+            assert!(
+                grants::active_cards(home.dir.path(), &home.owner.principal_id)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(calls.lock().await.is_empty());
+        }
+        std::fs::write(&path, &original).unwrap();
+        let (status, body) = home
+            .inbox_action(
+                &format!("provider-grant-approve:{id}"),
+                if method == "swap" { Some(&step) } else { None },
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "restored {method}: {body}");
+        assert!(matches!(
+            grants::read_grant(home.dir.path(), id)
+                .unwrap()
+                .unwrap()
+                .state,
+            ProviderGrantStatus::Granted { .. }
+        ));
+    }
+}
+
+async fn assert_fresh_provider_ask(home: &GrantHome, token: &str, prior_id: &str, mutation: &str) {
+    let (status, body) = home
+        .ask(
+            token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "Fresh ask after invalid grant",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{mutation}: {body}");
+    assert_eq!(body["status"], "requested", "{mutation}: {body}");
+    let id = body["request_id"].as_str().unwrap();
+    assert_ne!(id, prior_id, "{mutation}");
+    assert!(grants::read_grant(home.dir.path(), prior_id)
+        .unwrap()
+        .is_none());
+    let cards = grants::pending_cards(home.dir.path(), &home.owner.principal_id).unwrap();
+    assert_eq!(cards.len(), 1, "{mutation}");
+    assert_eq!(cards[0].request_id, id, "{mutation}");
+    let summary = home.inbox_summary().await;
+    assert!(
+        summary
+            .to_string()
+            .contains(&format!("provider-grant-request:{id}")),
+        "{mutation}: {summary}"
+    );
 }

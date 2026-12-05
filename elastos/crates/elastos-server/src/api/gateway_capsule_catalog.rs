@@ -393,16 +393,6 @@ pub(super) async fn capsule_interface_ask(
                 &message,
             )
         }
-        Err(crate::provider_grants::ProviderGrantRefusal::NotGranted(message)) => {
-            capsule_ask_error(
-                &resolved.capsule,
-                &resolved.interface_id,
-                &resolved.method.id,
-                StatusCode::FORBIDDEN,
-                "grant_not_granted",
-                &message,
-            )
-        }
         Err(crate::provider_grants::ProviderGrantRefusal::BadRequest(code, message)) => {
             capsule_ask_error(
                 &resolved.capsule,
