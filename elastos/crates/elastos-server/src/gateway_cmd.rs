@@ -755,9 +755,15 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn public_gateway_ipfs_refresh_verifies_then_settles_before_one_gateway_init() {
+        let heavy = crate::test_support::enter_heavy_test().await;
         for populated in [false, true] {
-            let root = public_gateway_ipfs_fixture();
+            let root = Arc::new(public_gateway_ipfs_fixture());
             let registry = Arc::new(provider::ProviderRegistry::new());
+            heavy.keep_until_released(root.clone());
+            let settling = registry.clone();
+            heavy.on_release(async move {
+                settling.unregister_sub_provider("ipfs").await.unwrap();
+            });
             let previous = Arc::new(ExistingGatewayIpfs {
                 retired: root.path().join("old-retired"),
                 fail_shutdown: false,
@@ -770,9 +776,12 @@ for line in sys.stdin:
                     .await
                     .unwrap();
             }
-            register_installed_ipfs_provider(root.path(), &registry)
-                .await
-                .unwrap();
+            crate::test_support::on_provider_runtime(register_installed_ipfs_provider(
+                root.path(),
+                &registry,
+            ))
+            .await
+            .unwrap();
             assert_eq!(
                 previous.shutdown_calls.load(Ordering::SeqCst),
                 usize::from(populated)

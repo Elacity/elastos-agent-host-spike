@@ -87,9 +87,12 @@ async fn production_exit(
     .expect("real exit-provider accepts the generated config");
     let bridge = Arc::new(bridge);
     let settling = bridge.clone();
+    heavy.keep_until_released(dir_hold);
     heavy.on_release(async move {
-        let _ = settling.shutdown().await;
-        drop(dir_hold);
+        settling
+            .shutdown()
+            .await
+            .expect("real exit provider cleanup");
     });
     Arc::new(CapsuleProvider::with_scheme(bridge, "exit"))
 }

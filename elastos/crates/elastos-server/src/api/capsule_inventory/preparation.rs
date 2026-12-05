@@ -7233,9 +7233,9 @@ mod tests {
             );
             let settling = bridge.clone();
             let dir_hold = f.clone();
+            _heavy.keep_until_released(dir_hold);
             _heavy.on_release(async move {
-                let _ = settling.shutdown().await;
-                drop(dir_hold);
+                settling.shutdown().await.expect("test provider cleanup");
             });
             let settled =
                 settle_pending_model_startup(f.root.path(), &bridge, &config, worker.as_ref())
@@ -8076,9 +8076,9 @@ mod tests {
             );
             let settling = bridge.clone();
             let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
             _heavy.on_release(async move {
-                let _ = settling.shutdown().await;
-                drop(dir_hold);
+                settling.shutdown().await.expect("test provider cleanup");
             });
             registry
                 .register_sub_provider(
@@ -9169,9 +9169,9 @@ mod tests {
             let bridge = Arc::new(bridge);
             let settling = bridge.clone();
             let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
             _heavy.on_release(async move {
-                let _ = settling.shutdown().await;
-                drop(dir_hold);
+                settling.shutdown().await.expect("test provider cleanup");
             });
             drop(worker);
             let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -9275,9 +9275,9 @@ server.serve_forever()
             );
             let settling = bridge.clone();
             let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
             _heavy.on_release(async move {
-                let _ = settling.shutdown().await;
-                drop(dir_hold);
+                settling.shutdown().await.expect("test provider cleanup");
             });
             drop(worker);
             let active = bridge.clone();
@@ -9425,9 +9425,9 @@ server.serve_forever()
             );
             let settling = restarted.clone();
             let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
             _heavy.on_release(async move {
-                let _ = settling.shutdown().await;
-                drop(dir_hold);
+                settling.shutdown().await.expect("test provider cleanup");
             });
             drop(worker);
             let mut results = Vec::new();
@@ -9500,9 +9500,9 @@ server.serve_forever()
             );
             let settling = recovering.clone();
             let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
             _heavy.on_release(async move {
-                let _ = settling.shutdown().await;
-                drop(dir_hold);
+                settling.shutdown().await.expect("test provider cleanup");
             });
             let withdrawal = settle_pending_model_startup(
                 root.path(),
@@ -10889,9 +10889,9 @@ server.serve_forever()
             );
             let settling = bridge.clone();
             let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
             _heavy.on_release(async move {
-                let _ = settling.shutdown().await;
-                drop(dir_hold);
+                settling.shutdown().await.expect("test provider cleanup");
             });
             let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
             let mut backend = PreparationBackend::new(files, cid.clone());

@@ -55,6 +55,9 @@ pub(crate) fn assert_prepared_spawn(source: &str, function: &str) {
 }
 
 /// One admission shared by all fixtures on a current-thread test executor.
+/// Enter on the test's root executor; spawned work receives a cloned permit.
+/// Synchronous tests enter before starting worker runtimes. Multi-thread runtime
+/// entry is rejected because thread-local deduplication requires a stable thread.
 /// Give asynchronous cleanup resources to `keep_until_released`.
 #[derive(Clone)]
 #[must_use = "keep the admission alive until the test's resources have settled"]
@@ -73,6 +76,10 @@ struct PermitSlot {
 type TestCleanup = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 impl HeavyTestPermit {
+    pub(crate) fn cleanup_failure_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.0.cleanup_failures.clone()
+    }
+
     /// Retain fixture storage until every cleanup task has drained, including
     /// panicking siblings and cleanup registered by re-entrant guards.
     pub(crate) fn keep_until_released(&self, resource: impl Send + 'static) {
@@ -145,25 +152,38 @@ impl Drop for PermitSlot {
         }
         let permit = self.permit.take();
         let failures = self.cleanup_failures.clone();
-        provider_io_runtime().spawn(async move {
-            let mut tasks = tokio::task::JoinSet::new();
-            for cleanup in cleanup {
-                tasks.spawn(cleanup);
-            }
-            let mut errors = Vec::new();
-            while let Some(result) = tasks.join_next().await {
-                if let Err(error) = result {
-                    failures.fetch_add(1, std::sync::atomic::Ordering::Release);
-                    errors.push(error);
-                }
-            }
-            drop(keep_alive);
-            drop(permit);
-            for error in errors {
-                eprintln!("heavy test cleanup failed: {error}");
-            }
-        });
+        provider_io_runtime().spawn(finish_cleanups(cleanup, keep_alive, permit, failures));
     }
+}
+
+async fn finish_cleanups(
+    cleanup: Vec<TestCleanup>,
+    keep_alive: Vec<Box<dyn std::any::Any + Send>>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    for cleanup in cleanup {
+        tasks.spawn(cleanup);
+    }
+    let mut errors = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        if let Err(error) = result {
+            failures.fetch_add(1, std::sync::atomic::Ordering::Release);
+            errors.push(error);
+        }
+    }
+    drop(keep_alive);
+    drop(permit);
+    assert!(
+        errors.is_empty(),
+        "heavy test cleanup failed: {}",
+        errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 }
 
 const HEAVY_TEST_PERMITS: usize = 2;
@@ -216,6 +236,13 @@ impl HeavyTestGate {
     }
 
     async fn enter(&self) -> HeavyTestPermit {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            assert_eq!(
+                handle.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::CurrentThread,
+                "heavy-test admission requires a current-thread runtime; pass a cloned permit to spawned work"
+            );
+        }
         if let Some(current) = self.current() {
             return current;
         }
@@ -265,6 +292,20 @@ pub(crate) fn enter_heavy_test_blocking() -> HeavyTestPermit {
 mod heavy_gate_tests {
     use super::*;
     use std::sync::{mpsc, Arc, Barrier};
+
+    #[test]
+    #[should_panic(expected = "heavy-test admission requires a current-thread runtime")]
+    fn heavy_admission_rejects_multi_thread_runtime() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let gate = HeavyTestGate::new(1);
+        runtime.block_on(async {
+            let _permit = gate.enter().await;
+        });
+    }
 
     #[test]
     #[should_panic(expected = "heavy-test permit must be acquired before any lower test lock")]
@@ -321,7 +362,7 @@ mod heavy_gate_tests {
             let gate = HeavyTestGate::new(1);
             let permit = gate.enter_blocking();
             let nested = gate.enter_blocking();
-            let failures = permit.0.cleanup_failures.clone();
+            let failures = permit.cleanup_failure_counter();
             let temp = Arc::new(tempfile::tempdir().unwrap());
             let root = temp.path().to_path_buf();
             let binary = root.join("provider");
@@ -373,11 +414,15 @@ mod heavy_gate_tests {
             assert!(observed_order
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap());
-            let next = provider_io_runtime().block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(5), gate.enter())
-                    .await
-                    .unwrap()
-            });
+            let next = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), gate.enter())
+                        .await
+                        .unwrap()
+                });
             assert!(
                 !root.exists(),
                 "storage is removed before the next admission"
@@ -391,6 +436,60 @@ mod heavy_gate_tests {
     }
 
     #[test]
+    fn cleanup_reports_all_failures_after_storage_and_admission_release() {
+        struct ReleaseProbe {
+            released_before_panic: Arc<std::sync::atomic::AtomicBool>,
+            gate: Arc<tokio::sync::Semaphore>,
+            root: std::path::PathBuf,
+        }
+        impl Drop for ReleaseProbe {
+            fn drop(&mut self) {
+                self.released_before_panic.store(
+                    !std::thread::panicking()
+                        && self.gate.available_permits() == 0
+                        && !self.root.exists(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
+        }
+        let gate = HeavyTestGate::new(1);
+        let permit = gate.0.clone().try_acquire_owned().unwrap();
+        let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let released_before_panic = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = ReleaseProbe {
+            released_before_panic: released_before_panic.clone(),
+            gate: gate.0.clone(),
+            root: root.clone(),
+        };
+        let cleanup: Vec<TestCleanup> = vec![
+            Box::pin(async { panic!("first cleanup refusal") }),
+            Box::pin(async { panic!("second cleanup refusal") }),
+        ];
+        let result = provider_io_runtime().block_on(async {
+            spawn_on_provider_runtime(finish_cleanups(
+                cleanup,
+                vec![Box::new(temp), Box::new(probe)],
+                Some(permit),
+                failures.clone(),
+            ))
+            .await
+        });
+        assert!(released_before_panic.load(std::sync::atomic::Ordering::Acquire));
+        let panic = result.unwrap_err().into_panic();
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains("first cleanup refusal"), "{message}");
+        assert!(message.contains("second cleanup refusal"), "{message}");
+        assert_eq!(failures.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert!(
+            !root.exists(),
+            "storage is released before reporting failure"
+        );
+        assert_eq!(gate.0.available_permits(), 1);
+    }
+
+    #[test]
     fn global_gate_capacity_is_two() {
         assert_eq!(heavy_test_gate().capacity(), 2);
     }
@@ -399,7 +498,7 @@ mod heavy_gate_tests {
     fn panicking_cleanup_keeps_sibling_and_admission_alive() {
         let gate = HeavyTestGate::new(1);
         let permit = gate.enter_blocking();
-        let failures = permit.0.cleanup_failures.clone();
+        let failures = permit.cleanup_failure_counter();
         let observed_failures = failures.clone();
         let (panicking, panicked) = mpsc::channel();
         let (release, wait) = tokio::sync::oneshot::channel();
@@ -637,11 +736,15 @@ mod heavy_gate_tests {
         drop(runtime);
         assert_eq!(gate.0.available_permits(), 0);
         release.send(()).unwrap();
-        let next = provider_io_runtime().block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(5), gate.enter())
-                .await
-                .unwrap()
-        });
+        let next = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), gate.enter())
+                    .await
+                    .unwrap()
+            });
         drop(next);
         assert_eq!(gate.0.available_permits(), 1);
     }

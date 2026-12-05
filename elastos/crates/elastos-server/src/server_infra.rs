@@ -4658,9 +4658,9 @@ fn main() {
         .unwrap();
         let settling = bridge.clone();
         let temp_hold = temp.clone();
+        _heavy.keep_until_released(temp_hold);
         _heavy.on_release(async move {
-            let _ = settling.shutdown().await;
-            drop(temp_hold);
+            settling.shutdown().await.expect("test provider cleanup");
         });
         assert!(registry
             .registration_for_uri("elastos://did/identity")
@@ -4712,9 +4712,9 @@ fn main() {
         .unwrap();
         let settling = bridge.clone();
         let temp_hold = temp.clone();
+        _heavy.keep_until_released(temp_hold);
         _heavy.on_release(async move {
-            let _ = settling.shutdown().await;
-            drop(temp_hold);
+            settling.shutdown().await.expect("test provider cleanup");
         });
         assert!(registry
             .registration_for_uri("elastos://did/identity")
@@ -5228,9 +5228,9 @@ fn main() {
             .unwrap();
             let settling = bridge.clone();
             let temp_hold = _temp.clone();
+            _heavy.keep_until_released(temp_hold);
             _heavy.on_release(async move {
-                let _ = settling.shutdown().await;
-                drop(temp_hold);
+                settling.shutdown().await.expect("test provider cleanup");
             });
             assert!(registry
                 .registration_for_uri("elastos://wallet/status")
@@ -5258,9 +5258,9 @@ fn main() {
         .unwrap();
         let settling = bridge.clone();
         let temp_hold = temp.clone();
+        _heavy.keep_until_released(temp_hold);
         _heavy.on_release(async move {
-            let _ = settling.shutdown().await;
-            drop(temp_hold);
+            settling.shutdown().await.expect("test provider cleanup");
         });
         assert!(registry
             .registration_for_uri("elastos://wallet/status")
@@ -5301,9 +5301,9 @@ fn main() {
         .unwrap();
         let settling = bridge.clone();
         let temp_hold = temp.clone();
+        _heavy.keep_until_released(temp_hold);
         _heavy.on_release(async move {
-            let _ = settling.shutdown().await;
-            drop(temp_hold);
+            settling.shutdown().await.expect("test provider cleanup");
         });
         let listed = registry
             .send_raw("wallet", &serde_json::json!({"op": "list_wallets"}))
@@ -5654,9 +5654,9 @@ fn main() {
         );
         let settling = bridge.clone();
         let temp_hold = temp.clone();
+        _heavy.keep_until_released(temp_hold);
         _heavy.on_release(async move {
-            let _ = settling.shutdown().await;
-            drop(temp_hold);
+            settling.shutdown().await.expect("test provider cleanup");
         });
         let ready: serde_json::Value =
             serde_json::from_slice(&fs::read(temp.path().join("ready.json")).unwrap()).unwrap();
@@ -6203,9 +6203,9 @@ fn main() {
         );
         let settling = bridge.clone();
         let temp_hold = tempdir.clone();
+        _heavy.keep_until_released(temp_hold);
         _heavy.on_release(async move {
-            let _ = settling.shutdown().await;
-            drop(temp_hold);
+            settling.shutdown().await.expect("test provider cleanup");
         });
 
         let error = start_media_provider(&registry, bridge, Duration::from_secs(1))
@@ -6255,9 +6255,9 @@ fn main() {
         );
         let settling = first_bridge.clone();
         let temp_hold = tempdir.clone();
+        _heavy.keep_until_released(temp_hold);
         _heavy.on_release(async move {
-            let _ = settling.shutdown().await;
-            drop(temp_hold);
+            settling.shutdown().await.expect("test provider cleanup");
         });
         start_media_provider(&registry, first_bridge, Duration::from_secs(1))
             .await
@@ -6274,9 +6274,9 @@ fn main() {
         );
         let settling = second_bridge.clone();
         let temp_hold = tempdir.clone();
+        _heavy.keep_until_released(temp_hold);
         _heavy.on_release(async move {
-            let _ = settling.shutdown().await;
-            drop(temp_hold);
+            settling.shutdown().await.expect("test provider cleanup");
         });
         let error = start_media_provider(&registry, second_bridge, Duration::from_secs(1))
             .await
@@ -6312,9 +6312,9 @@ fn main() {
         );
         let settling = bridge.clone();
         let temp_hold = tempdir.clone();
+        _heavy.keep_until_released(temp_hold);
         _heavy.on_release(async move {
-            let _ = settling.shutdown().await;
-            drop(temp_hold);
+            settling.shutdown().await.expect("test provider cleanup");
         });
         let task_registry = registry.clone();
         let registration = tokio::spawn(async move {
@@ -15957,9 +15957,9 @@ fn main() {
         );
         let settling = bridge.clone();
         let temp_hold = root.clone();
+        _heavy.keep_until_released(temp_hold);
         _heavy.on_release(async move {
-            let _ = settling.shutdown().await;
-            drop(temp_hold);
+            settling.shutdown().await.expect("test provider cleanup");
         });
         let registry = Arc::new(provider::ProviderRegistry::new());
         claims::replace_builtin(

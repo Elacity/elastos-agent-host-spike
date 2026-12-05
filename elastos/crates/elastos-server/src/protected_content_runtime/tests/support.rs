@@ -3834,9 +3834,10 @@ pub(super) fn settle_registry_on_test_release(
     for &target in targets {
         let registry = registry.clone();
         permit.on_release(async move {
-            // Shutdown can report a protocol refusal after it reaps the child.
-            // The registry owns retries for a target already being settled.
-            let _ = registry.unregister_runtime_provider_target(target).await;
+            registry
+                .unregister_runtime_provider_target(target)
+                .await
+                .unwrap_or_else(|error| panic!("cleanup of {target} failed: {error}"));
         });
     }
 }
@@ -3877,7 +3878,7 @@ pub(super) async fn spawn_custody_wrapper_for_test(
     let bridge = Arc::new(bridge);
     let settling = bridge.clone();
     _permit.on_release(async move {
-        let _ = settling.shutdown().await;
+        settling.shutdown().await.expect("test provider cleanup");
     });
     let provider = InactiveCustodyProvider::new(InactiveCustodyProviderParts {
         bridge,
@@ -3986,7 +3987,7 @@ done
         let bridge = Arc::new(bridge);
         let settling = bridge.clone();
         _permit.on_release(async move {
-            let _ = settling.shutdown().await;
+            settling.shutdown().await.expect("test provider cleanup");
         });
         let provider = Arc::new(InactiveCustodyProvider::new(InactiveCustodyProviderParts {
             bridge,
@@ -4093,7 +4094,7 @@ impl ScriptedCustodyWrapper {
         let bridge = Arc::new(bridge);
         let settling = bridge.clone();
         _permit.on_release(async move {
-            let _ = settling.shutdown().await;
+            settling.shutdown().await.expect("test provider cleanup");
         });
         let provider = InactiveCustodyProvider::new(InactiveCustodyProviderParts {
             bridge,
@@ -4267,7 +4268,7 @@ impl HostShareWriteFixture {
         let bridge = Arc::new(bridge);
         let settling = bridge.clone();
         _permit.on_release(async move {
-            let _ = settling.shutdown().await;
+            settling.shutdown().await.expect("test provider cleanup");
         });
         let provider = Arc::new(InactiveCustodyProvider::new(InactiveCustodyProviderParts {
             bridge,

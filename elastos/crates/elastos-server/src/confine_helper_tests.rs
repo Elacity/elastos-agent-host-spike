@@ -43,10 +43,9 @@ async fn spawn_confined_for_test(
     )
     .await?;
     let bridge = confined.bridge().clone();
-    let holds = holds.to_vec();
+    heavy.keep_until_released(holds.to_vec());
     heavy.on_release(async move {
-        let _ = bridge.shutdown().await;
-        drop(holds);
+        bridge.shutdown().await.expect("confined provider cleanup");
     });
     Ok(confined)
 }

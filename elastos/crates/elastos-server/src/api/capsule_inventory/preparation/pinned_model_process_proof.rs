@@ -777,9 +777,9 @@ async fn native_exact_profile_lifecycle(model: &'static PinnedModel) {
     );
     let settling = bridge.clone();
     let dir_hold = root.clone();
+    _heavy.keep_until_released(dir_hold);
     _heavy.on_release(async move {
-        let _ = settling.shutdown().await;
-        drop(dir_hold);
+        settling.shutdown().await.expect("test provider cleanup");
     });
     eprintln!(
         "{name} native Init elapsed_ms={}",
@@ -807,9 +807,9 @@ async fn native_exact_profile_lifecycle(model: &'static PinnedModel) {
         let restarted = Arc::new(crate::test_support::on_provider_runtime(ProviderBridge::spawn(&crate::test_support::fixture_executable(&binary), config)).await.unwrap());
         let settling = restarted.clone();
         let dir_hold = root.clone();
+        _heavy.keep_until_released(dir_hold);
         _heavy.on_release(async move {
-            let _ = settling.shutdown().await;
-            drop(dir_hold);
+            settling.shutdown().await.expect("test provider cleanup");
         });
         task_children.lock().unwrap().push(restarted.clone());
         assert_pinned_replay(&restarted, &proof).await;

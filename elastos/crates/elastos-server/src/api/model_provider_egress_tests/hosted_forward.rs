@@ -140,9 +140,9 @@ pub(crate) async fn forward_hosted_text_for_test(
     let bridge = Arc::new(bridge);
     let settling = bridge.clone();
     let dir_hold = dir.clone();
+    heavy.keep_until_released(dir_hold);
     heavy.on_release(async move {
-        let _ = settling.shutdown().await;
-        drop(dir_hold);
+        settling.shutdown().await.expect("test provider cleanup");
     });
     if let Err(err) = super::start(listener, bridge.clone(), data_dir.to_path_buf()) {
         let _ = bridge.shutdown().await;

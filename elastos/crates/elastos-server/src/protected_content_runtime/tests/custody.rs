@@ -2,6 +2,66 @@ use super::*;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn failed_registry_cleanup_reports_failure_after_siblings_keep_storage_alive() {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let failures = heavy.cleanup_failure_counter();
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register_runtime_provider_target(
+            CUSTODY_PROVIDER_ID,
+            Arc::new(SettlingCustodyProvider {
+                refuse_shutdown: AtomicBool::new(true),
+            }),
+        )
+        .await
+        .unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
+    let root = temp.path().to_path_buf();
+    settle_registry_on_test_release(&heavy, &registry, &temp, &[CUSTODY_PROVIDER_ID]);
+    let (done, completed) = tokio::sync::oneshot::channel();
+    let observed = failures.clone();
+    let sibling_root = root.clone();
+    heavy.on_release(async move {
+        // Give the failed shutdown time to reach the gate's collector. The
+        // deadline also makes swallowed errors fail instead of hanging.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while observed.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        done.send((sibling_root.exists(), observed.load(Ordering::Acquire)))
+            .unwrap();
+    });
+    drop(temp);
+    drop(heavy);
+    let (storage_alive, failure_count) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), completed)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(storage_alive, "fixture storage outlives sibling cleanup");
+    assert_eq!(
+        failure_count, 1,
+        "failed shutdown reaches the gate collector"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while root.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(failures.load(Ordering::Acquire), 1);
+    // The registry retains a refused target; finish its isolated retry.
+    registry
+        .unregister_runtime_provider_target(CUSTODY_PROVIDER_ID)
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn protected_provider_startup_timeout_sends_shutdown_and_reaps_child() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     use std::io::{Read as _, Write as _};

@@ -12736,9 +12736,9 @@ mod tests {
         );
         let settling = bridge.clone();
         let dir_hold = dir.clone();
+        heavy.keep_until_released(dir_hold);
         heavy.on_release(async move {
-            let _ = settling.shutdown().await;
-            drop(dir_hold);
+            settling.shutdown().await.expect("test provider cleanup");
         });
         let ipfs_provider: Arc<dyn Provider> = Arc::new(
             elastos_runtime::provider::CapsuleProvider::with_scheme(Arc::clone(&bridge), "ipfs"),
