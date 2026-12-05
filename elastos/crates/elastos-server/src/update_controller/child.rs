@@ -599,9 +599,9 @@ pub(crate) fn process_group(pid: u32) -> io::Result<Option<u32>> {
 /// The inherited descriptor belongs only to the controller's direct child.
 /// Graceful exit drains owned groups before returning; its process exit also
 /// ends this watcher's force timer. Recovery retains incomplete group cleanup.
-pub(crate) fn watch_parent() -> Result<()> {
+pub(crate) fn watch_parent() -> Result<super::ParentWatch> {
     let Ok(value) = std::env::var(PARENT_PIPE_ENV) else {
-        return Ok(());
+        return Ok(super::ParentWatch::Continue);
     };
     let mut fields = value.split(':');
     let fd: libc::c_int = fields
@@ -623,12 +623,21 @@ pub(crate) fn watch_parent() -> Result<()> {
     // Descendant execs keep the marker in their environment, but CLOEXEC closes
     // the reader. Its exact identity also rejects a reused descriptor number.
     if pipe_identity(fd).ok() != Some((device, inode)) {
-        return Ok(());
+        return Ok(super::ParentWatch::Continue);
     }
     set_cloexec(fd, true)?;
     let reader = unsafe { OwnedFd::from_raw_fd(fd) };
-    if std::env::var(START_GATE_ENV).as_deref() == Ok(value.as_str()) {
-        wait_for_start_release(fd, super::READY_TIMEOUT)?;
+    if std::env::var(START_GATE_ENV).as_deref() == Ok(value.as_str())
+        && wait_for_start_release(fd, super::READY_TIMEOUT)? == super::ParentWatch::ParentLost
+    {
+        drop(reader);
+        #[cfg(target_os = "linux")]
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0) } != 0 {
+            return Err(io::Error::last_os_error()).context("clear update parent death signal");
+        }
+        // Startup has no owned groups yet. Let the caller return cleanly before
+        // admission, rather than send a signal that races further startup.
+        return Ok(super::ParentWatch::ParentLost);
     }
     std::thread::Builder::new()
         .name("update-parent-watch".into())
@@ -663,12 +672,12 @@ pub(crate) fn watch_parent() -> Result<()> {
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0) } != 0 {
         return Err(io::Error::last_os_error()).context("transfer parent watch to ownership pipe");
     }
-    Ok(())
+    Ok(super::ParentWatch::Continue)
 }
 
 /// The controller retains the writer until the receipt is durable. Parent loss,
 /// a malformed release, or a stalled controller refuses startup before admission.
-fn wait_for_start_release(fd: libc::c_int, budget: Duration) -> Result<()> {
+fn wait_for_start_release(fd: libc::c_int, budget: Duration) -> Result<super::ParentWatch> {
     #[cfg(test)]
     START_GATE_WAIT_HOOK.with(|slot| {
         if let Some(hook) = slot.borrow_mut().take() {
@@ -688,7 +697,7 @@ fn wait_for_start_release(fd: libc::c_int, budget: Duration) -> Result<()> {
             libc::poll(
                 &mut poll,
                 1,
-                remaining.as_millis().min(i32::MAX as u128) as i32,
+                remaining.as_millis().clamp(1, i32::MAX as u128) as i32,
             )
         };
         if result < 0 {
@@ -703,14 +712,21 @@ fn wait_for_start_release(fd: libc::c_int, budget: Duration) -> Result<()> {
         }
         let mut byte = 0u8;
         let count = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
-        if count < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error).context("read update start gate");
+        }
+        if count == 0 {
+            return Ok(super::ParentWatch::ParentLost);
         }
         anyhow::ensure!(
-            count == 1 && byte == START_RELEASE_BYTE,
-            "update start gate closed without release"
+            byte == START_RELEASE_BYTE,
+            "unexpected update start gate release"
         );
-        return Ok(());
+        return Ok(super::ParentWatch::Continue);
     }
 }
 
@@ -1031,20 +1047,33 @@ mod tests {
     }
 
     #[test]
-    fn start_gate_refuses_eof_and_wrong_byte() {
-        for release in [None, Some(b'X'), Some(START_RELEASE_BYTE)] {
+    fn start_gate_closed_without_release_reports_parent_loss() {
+        let (reader, writer) = parent_pipe().unwrap();
+        drop(writer);
+        assert_eq!(
+            wait_for_start_release(reader.as_raw_fd(), Duration::from_secs(1)).unwrap(),
+            super::super::ParentWatch::ParentLost
+        );
+    }
+
+    #[test]
+    fn start_gate_distinguishes_release_from_wrong_byte_after_parent_close() {
+        for byte in [b'X', START_RELEASE_BYTE] {
             let (reader, writer) = parent_pipe().unwrap();
-            if let Some(byte) = release {
+            assert_eq!(
+                unsafe { libc::write(writer.as_raw_fd(), (&byte as *const u8).cast(), 1) },
+                1
+            );
+            drop(writer);
+            let outcome = wait_for_start_release(reader.as_raw_fd(), Duration::from_secs(1));
+            if byte == START_RELEASE_BYTE {
+                assert_eq!(outcome.unwrap(), super::super::ParentWatch::Continue);
+            } else {
                 assert_eq!(
-                    unsafe { libc::write(writer.as_raw_fd(), (&byte as *const u8).cast(), 1) },
-                    1
+                    outcome.unwrap_err().to_string(),
+                    "unexpected update start gate release"
                 );
             }
-            drop(writer);
-            assert_eq!(
-                wait_for_start_release(reader.as_raw_fd(), Duration::from_secs(1)).is_ok(),
-                release == Some(START_RELEASE_BYTE)
-            );
         }
     }
 
@@ -1069,7 +1098,9 @@ mod tests {
             command
                 .args(["--exact", &fixture, "--ignored", "--nocapture"])
                 .env("ELASTOS_UPDATE_PARENT_WATCH_TEST_READY", &ready)
-                .env("ELASTOS_UPDATE_PARENT_WATCH_GATE_TEST", "1");
+                .env("ELASTOS_UPDATE_PARENT_WATCH_GATE_TEST", "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             let held = matches!(mode, "release" | "parent-loss");
             // A descendant inherits the old gate marker with a fresh lifetime pipe.
             let (ancestor_reader, _ancestor_writer) = parent_pipe().unwrap();
@@ -1090,7 +1121,7 @@ mod tests {
                 }
             }
             let status = wait_for_exit(&child).await;
-            assert_eq!(status.success(), mode != "parent-loss", "{mode}");
+            assert!(status.success(), "{mode}: {status}");
             assert_eq!(ready.exists(), mode != "parent-loss", "{mode}");
             child.stop().await.unwrap();
         }
@@ -1149,7 +1180,9 @@ mod tests {
                 }));
             });
         }
-        watch_parent().unwrap();
+        if watch_parent().unwrap() == super::super::ParentWatch::ParentLost {
+            return;
+        }
         if gate_test {
             std::fs::write(&ready, b"admitted").unwrap();
             return;

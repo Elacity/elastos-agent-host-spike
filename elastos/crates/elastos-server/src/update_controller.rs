@@ -7,7 +7,14 @@ pub(crate) mod child;
 #[path = "update_controller/child_windows.rs"]
 pub(crate) mod child;
 
-pub fn watch_parent() -> anyhow::Result<()> {
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParentWatch {
+    Continue,
+    ParentLost,
+}
+
+pub fn watch_parent() -> anyhow::Result<ParentWatch> {
     child::watch_parent()
 }
 

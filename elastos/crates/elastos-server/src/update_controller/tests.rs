@@ -4398,7 +4398,9 @@ async fn restart_home_fixture() {
             *slot.borrow_mut() = Some(Box::new(move || fs::write(marker, b"waiting").unwrap()));
         });
     }
-    child::watch_parent().unwrap();
+    if child::watch_parent().unwrap() == ParentWatch::ParentLost {
+        return;
+    }
     if probe {
         // An old spawn-before-record start reaches this read while the controller
         // is paused. The gate makes the running receipt the first observed state.

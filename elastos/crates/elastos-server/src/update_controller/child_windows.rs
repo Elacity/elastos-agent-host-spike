@@ -49,6 +49,6 @@ pub(crate) fn generation_gone(_pid: u32, _start: &str) -> Result<bool> {
     Err(unsupported().into())
 }
 
-pub(crate) fn watch_parent() -> Result<()> {
+pub(crate) fn watch_parent() -> Result<super::ParentWatch> {
     Err(unsupported().into())
 }

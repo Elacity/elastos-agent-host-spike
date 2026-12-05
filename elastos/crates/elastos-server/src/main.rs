@@ -1393,7 +1393,11 @@ async fn run() -> anyhow::Result<()> {
         }
     }
 
-    elastos_server::update_controller::watch_parent()?;
+    if elastos_server::update_controller::watch_parent()?
+        == elastos_server::update_controller::ParentWatch::ParentLost
+    {
+        return Ok(());
+    }
 
     // Initialize logging — uses ConditionalStderr so interactive VMs can suppress output.
     tracing_subscriber::fmt()
