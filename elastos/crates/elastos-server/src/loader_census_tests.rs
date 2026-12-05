@@ -86,8 +86,8 @@ fn rows() -> Vec<Row> {
             "elastos-runtime/src/provider/failure_record.rs",
             "launch",
             "libc::fexecve",
-            "confined provider",
-            "admitted rights+checked directory+bound executable",
+            "confined provider or key-free worker",
+            "admitted rights+bound executable+OS confinement",
             "B3 S10",
             1,
         ),
@@ -142,6 +142,15 @@ fn rows() -> Vec<Row> {
             "command",
             "host process",
             "CID+DID",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_path_allow_with",
+            "confined start",
+            "confined provider or key-free worker",
+            "admitted rights+bound executable+OS confinement",
             "P2-8",
             1,
         ),
@@ -1058,6 +1067,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
         let staged_folder = ["::run_staged", "_folder("].concat();
         for (label, needle) in [
             ("command", "Command::new("),
+            ("confined start", "super::os_entry::start_path_allow("),
             ("content import", "prepare_capsule_from_content_provider("),
             ("bundle start", bundle_start.as_str()),
             ("bundle start", bundle_run.as_str()),
@@ -1117,6 +1127,7 @@ fn every_executable_loader_has_an_authority_row() {
                 | "checked storage+Seatbelt profile"
                 | "none"
                 | "admitted rights+checked directory+bound executable"
+                | "admitted rights+bound executable+OS confinement"
                 | "signed bundle+exact signed install grant+bound executable"
         ));
         assert!(!row.kind.is_empty());
@@ -1221,6 +1232,46 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "libc::fexecve(executable_fd, argv.as_ptr(), envp.as_ptr())",
         ),
         (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_path_allow_with",
+            "super::os_entry::admit_path_allow(component_key, authority)",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_path_allow_with",
+            "super::os_entry::start_path_allow(",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_path_allow_with",
+            "super::os_entry::start_path_allow(component_key,authority,binary_path,data_dir,stdio,)",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_path_allow",
+            "start_path_allow_os(provider, &admitted, executable, data_dir, stdio)",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_path_allow_os",
+            "executable.verify_at_spawn()?",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_path_allow_os",
+            "failure_record::with_launch_fd(verified.fd(), ||",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_path_allow_os",
+            "launch_macos_path_allow(",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "launch_macos_path_allow",
+            "executable.verify_at_spawn()?",
+        ),
+        (
             "elastos-server/src/binaries.rs",
             "checked_native_provider_with_data_dir",
             "verify_installed_component_start(",
@@ -1265,9 +1316,15 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
     ] {
         let text = &sources[file];
         let code = source::code_only(text);
+        // Match the complete call across rustfmt changes, then use the original
+        // byte offset to bind the call to its owning production function.
+        let offsets: Vec<_> = text.bytes().enumerate()
+            .filter_map(|(at, byte)| (!byte.is_ascii_whitespace()).then_some(at)).collect();
+        let compact = String::from_utf8(offsets.iter().map(|&at| text.as_bytes()[at]).collect()).unwrap();
+        let needle: String = needle.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            text.match_indices(needle)
-                .any(|(at, _)| source::enclosing_fn(&code, at) == function),
+            compact.match_indices(&needle)
+                .any(|(at, _)| source::enclosing_fn(&code, offsets[at]) == function),
             "checked executable route missing: {file}::{function} -> {needle}"
         );
     }

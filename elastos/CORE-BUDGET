@@ -96,6 +96,16 @@
 # an overlong header is refused. Measured 2 Dec 2026.
 # -88: production spawn starts the checked executable. Shebang parsing stays in
 # the test helper that writes provider scripts. Measured 2 Dec 2026.
+# +118: S1 admits a zero-application-rights worker, sets launch isolation, and checks worker-only syscall arguments and Ready before provider Init.
+# +87: S1 review fixes retain Ready causes through owned reap, settle worker EOF,
+# name worker isolation/parent loss, admit Linux Worker, and give its limit/futex
+# argument rules independent definitions.
+# +8: round 8 passes all four variadic prctl arguments at c_ulong width before worker exec.
+# +72: round 10 captures bounded worker stderr through an owned pipe and includes it in Ready failures.
+# +78: rounds 12-13 group launch stdio fds and drain worker stderr to EOF with a 16 KiB capture.
+# +19: worker-only Wasmtime alternate signal stack query and update forms.
+# +5: worker-only signal return for Wasmtime trap continuation on Linux.
+# +15: worker-only membarrier commands 32 and 64 with flags 0, for aarch64 JIT publication.
 # +36: KT3 c2.3 keeps the approved-publisher row (did, fingerprint, approved_at)
 # on the runtime config and on the signature verifier, so the bundle check can
 # read the fingerprint the person approved. The accept-or-refuse decision stays
@@ -104,10 +114,12 @@
 # -13: merged main (3 Dec 03:2x, after #1951 and #1895); measured after the merge.
 # Merged with main 2 Dec 2026: split A (13514) + KT3 c2.3 (+36) = 13550, measured on the merged tree.
 # -13: merged main (2 Dec 23:40); measured after the merge.
+# Merged confined worker, approved bundle start, and provider-fence supervision; measured 14,197 code lines on 3 Dec 2026.
 # Merge resolution retains slice 4 behavior through the non-core fence; measured on the merged tree.
 # +25: copy recovery keeps its liveness lock until content removal succeeds,
 # and explicitly unlocks a recovery descriptor before the next retry.
 # Measured 3 Dec 2026.
 # +1: forward ELASTOS_TLS_PQ in CHAIN_OPERATOR_KEYS so confined chain-provider
 # receives the TLS key-exchange kill switch through Init.
-13798
+# Merged main 5 Dec 2026 (after #1984): measured 14,198 code lines on the merged tree.
+14198

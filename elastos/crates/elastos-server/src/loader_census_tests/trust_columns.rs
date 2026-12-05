@@ -74,12 +74,14 @@ fn columns() -> Vec<TrustColumn> {
             evidence: "verify_approval(data_dir, &expected)".into(),
             os_path: "",
         },
+        // The shared Linux loader accepts the worker's caller-pinned digest
+        // as well as release-admitted providers. Record its weakest input.
         TrustColumn {
             file: "elastos-runtime/src/provider/failure_record.rs",
             function: "launch",
             call: "libc::fexecve",
             class: "n/a",
-            trust_root: "release-signature",
+            trust_root: "caller-pinned-checksum",
             verified_when: "at-every-start",
             evidence: ["libc::fexecve", "(executable_fd"].concat(),
             os_path: "",
@@ -127,24 +129,21 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "/usr/bin/sandbox-exec",
         },
         TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_with_owned_helpers",
-            call: "command",
-            class: "other",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
-            os_path: "",
+            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_with_owned_helpers", call: "command",
+            class: "other", trust_root: "release-signature", verified_when: "at-every-start",
+            evidence: ["Command::new", "(prepared.exec_path())"].concat(), os_path: "",
         },
         TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_with_timeouts",
-            call: "command",
-            class: "other",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
-            os_path: "",
+            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_with_timeouts", call: "command",
+            class: "other", trust_root: "release-signature", verified_when: "at-every-start",
+            evidence: ["Command::new", "(prepared.exec_path())"].concat(), os_path: "",
+        },
+        // S1 accepts a CheckedExecutable supplied by Home. Its digest can be
+        // caller-pinned; S1 has no installed release registration yet.
+        TrustColumn {
+            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_path_allow_with", call: "confined start",
+            class: "n/a", trust_root: "caller-pinned-checksum", verified_when: "at-every-start",
+            evidence: ["super::os_entry::start_", "path_allow("].concat(), os_path: "",
         },
         // C2 round 2 (6448d2257) moved Command::new(launcher) into
         // macos_sandbox_command. That function clears the environment and
@@ -1817,7 +1816,9 @@ fn trust_column_counts_and_chokepoint_queue() {
     // S6's six helper command/spawn rows pin the signed executable digest,
     // re-check at spawn, and retain the held executable through process creation.
     // ARM64's actual engine execution remains host-limited to Linux ARM64.
-    // Counts are the columns() list on this merged tree.
+    // Counts are the columns() list on this merged tree (main merged into
+    // P2-13 S1 on 5 Dec: Unix measured; Windows keeps the Unix offsets of
+    // +5 none, -5 release-signature, -5 at-every-start).
     // The fence rows stay: spawn_allow_listed_provider and restart_once are
     // class n/a, trust root release-signature, verified at-every-start, and
     // register_chain_provider_plane stays on that same pair.
@@ -1839,8 +1840,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
     // Archive extraction now uses the Rust tar reader; its host-process row is gone.
     // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
-    assert_eq!(columns.len(), 106);
-    assert_eq!(classes.get("n/a"), Some(&57));
+    assert_eq!(columns.len(), 107);
+    assert_eq!(classes.get("n/a"), Some(&58));
     assert_eq!(classes.get("os-tool"), Some(&2));
     assert_eq!(classes.get("other"), Some(&34));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -1855,12 +1856,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&39));
-        assert_eq!(roots.get("release-signature"), Some(&41));
+        assert_eq!(roots.get("release-signature"), Some(&40));
     }
     #[cfg(windows)]
     {
         assert_eq!(roots.get("none"), Some(&44));
-        assert_eq!(roots.get("release-signature"), Some(&36));
+        assert_eq!(roots.get("release-signature"), Some(&35));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -1868,10 +1869,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&51));
+    assert_eq!(times.get("at-every-start"), Some(&52));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&46));
+        assert_eq!(times.get("at-every-start"), Some(&47));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }

@@ -89,6 +89,7 @@ struct PathAttr {
 }
 
 pub(super) struct Prepared {
+    pub(super) worker: bool,
     plan: landlock_plan::Plan,
     filters: Vec<libc::sock_filter>,
     /// The held rule descriptors, sorted before fork.
@@ -165,7 +166,12 @@ fn assemble(
     ))?;
     let mut fds: Vec<i32> = plan.held.iter().flatten().map(AsRawFd::as_raw_fd).collect();
     fds.sort_unstable();
-    Ok(Prepared { plan, filters, fds })
+    Ok(Prepared {
+        plan,
+        filters,
+        fds,
+        worker: matches!(provider, RuntimeProviderId::Worker),
+    })
 }
 
 pub(super) fn prepare(
@@ -295,10 +301,13 @@ pub(super) fn prepare_path_allow(
     // Each helper's filter comes from the admitted grant. Did's list is not reused.
     if !matches!(
         provider,
-        RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain
+        RuntimeProviderId::Localhost
+            | RuntimeProviderId::Object
+            | RuntimeProviderId::Chain
+            | RuntimeProviderId::Worker
     ) {
         return Err(
-            "provider start is refused: the path allow-list filter is only for localhost, object, and chain"
+            "provider start is refused: the path allow-list filter is only for localhost, object, chain, and worker"
                 .into(),
         );
     }
