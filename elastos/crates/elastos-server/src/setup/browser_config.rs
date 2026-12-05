@@ -803,7 +803,6 @@ mod tests {
 
     #[test]
     fn native_host_probe_requires_its_contract_and_has_a_deadline() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
         let temp = tempfile::tempdir().unwrap();
         let program = temp.path().join("probe");
@@ -827,15 +826,18 @@ mod tests {
             (r#"{"schema":"other","available":true}"#, false),
             ("invalid", false),
         ] {
-            fs::write(&program, format!("#!/bin/sh\n[ \"$1\" = --host-capabilities ] || exit 2\nprintf '%s\\n' '{output}'\n")).unwrap();
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            crate::test_support::write_from_child(
+                &program,
+                format!("#!/bin/sh\n[ \"$1\" = --host-capabilities ] || exit 2\nprintf '%s\\n' '{output}'\n"),
+                0o700,
+            );
             // macOS can take several seconds to start a newly created script,
             // including the checked private copy. Give these contract cases
             // time to start; the separate busy-loop case tests the deadline.
             let result = probe_native_host(&prepare(), temp.path(), Duration::from_secs(10));
             assert_eq!(result.is_ok(), accepted, "capability probe: {result:?}");
         }
-        fs::write(&program, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
+        crate::test_support::write_from_child(&program, "#!/bin/sh\nwhile :; do :; done\n", 0o700);
         assert!(
             probe_native_host(&prepare(), temp.path(), Duration::from_millis(20))
                 .unwrap_err()
@@ -862,12 +864,18 @@ mod tests {
     }
 
     fn install_signed_node(data: &Path, node: &Path) {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
         let relative = "libexec/browser/node/fixture";
         let binary = data.join(relative).join("bin/node");
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        fs::copy(node, &binary).unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_support::write_from_child(
+            &binary,
+            format!(
+                "#!/bin/sh\nexec {} \"$@\"\n",
+                crate::install_transaction::shell_quote_path(node)
+            ),
+            0o700,
+        );
         symlink(&binary, data.join("bin/node")).unwrap();
         let digest = format!(
             "sha256:{:x}",
@@ -891,10 +899,11 @@ mod tests {
 
     fn configure_refuses_changed_node(data: &Path, platform: &str) {
         let binary = data.join("libexec/browser/node/fixture/bin/node");
-        let signed_bytes = fs::read(&binary).unwrap();
-        fs::write(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+        let backup = binary.with_file_name("node.signed");
+        fs::rename(&binary, &backup).unwrap();
+        crate::test_support::write_from_child(&binary, b"#!/bin/sh\nexit 0\n", 0o700);
         let result = configure(data, platform, true);
-        fs::write(&binary, signed_bytes).unwrap();
+        fs::rename(&backup, &binary).unwrap();
         let error = result.unwrap_err();
         assert!(
             format!("{error:#}").contains("signed release digest"),
