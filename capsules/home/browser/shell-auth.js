@@ -565,12 +565,16 @@ export async function startHomeCliMintWatch() {
   cliMintStarting = true;
   const current = cliMintGeneration;
   try {
-    // The owner-only waiting summary proves access before either timer starts.
-    const owner = await refreshHomeCliMintPrompt();
-    if (current !== cliMintGeneration || !owner) return;
-    publisherTrustPrompt.start();
+    // Retry boot failures; only an owner response starts publisher polling.
+    const poll = async () => {
+      const access = await refreshHomeCliMintPrompt();
+      if (current === cliMintGeneration && access === "owner") publisherTrustPrompt.start();
+      return access;
+    };
+    const access = await poll();
+    if (current !== cliMintGeneration || access === "denied") return;
     cliMintTimer = window.setInterval(() => {
-      refreshHomeCliMintPrompt().catch(() => {});
+      poll().catch(() => {});
     }, 2000);
   } finally {
     if (current === cliMintGeneration) cliMintStarting = false;
@@ -578,7 +582,7 @@ export async function startHomeCliMintWatch() {
 }
 
 export async function refreshHomeCliMintPrompt() {
-  if (cliMintBusy || !cliMintPrompt) return;
+  if (cliMintBusy || !cliMintPrompt) return "retry";
   let waiting;
   const current = cliMintGeneration;
   try {
@@ -589,34 +593,36 @@ export async function refreshHomeCliMintPrompt() {
   } catch (error) {
     if (current === cliMintGeneration && isHomeGatewayAuthExpired(error)) {
       expireHomeAuthority();
+      return "denied";
     } else if (current === cliMintGeneration && error?.status === 403) {
       stopHomeCliMintWatch();
+      return "denied";
     }
-    return;
+    return "retry";
   }
-  if (current !== cliMintGeneration) return;
-  if (waiting?.schema !== CLI_MINT_WAITING_RESULT || !Array.isArray(waiting.requests)) return;
+  if (current !== cliMintGeneration) return "retry";
+  if (waiting?.schema !== CLI_MINT_WAITING_RESULT || !Array.isArray(waiting.requests)) return "retry";
   const pending = waiting.requests.filter((item) => item
     && item.status === "pending"
     && terminalRequestCode(readText(item.request_id)));
   const bound = boundRequestId();
   if (bound && pending.some((item) => readText(item.request_id) === bound)) {
     noteOtherWaitingRequests(bound, pending);
-    return true;
+    return "owner";
   }
   if (bound) {
     hideHomeCliMintPrompt();
-    return true;
+    return "owner";
   }
   if (pending.length === 0) {
     hideHomeCliMintPrompt();
-    return true;
+    return "owner";
   }
   const picking = cliMintPrompt.dataset.mode === "pick" && !cliMintPrompt.hidden;
   const choiceKey = pending.map((item) => readText(item.request_id)).join(",");
-  if (picking && cliMintPrompt.dataset.choiceKey === choiceKey) return true;
+  if (picking && cliMintPrompt.dataset.choiceKey === choiceKey) return "owner";
   showWaitingRequests(pending, picking);
-  return true;
+  return "owner";
 }
 
 function cliMintFailure(error) {

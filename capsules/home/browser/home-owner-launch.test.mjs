@@ -127,6 +127,8 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
   let trusted = [];
   let launches = 0;
   let failNextFrame = false;
+  let failNextCliWaiting = false;
+  let successfulTrustRequests = 0;
   const ok = (body) => ({ ok: true, status: 200, statusText: "OK", json: async () => body, text: async () => JSON.stringify(body) });
   const fail = (status, error) => ({
     ok: false, status,
@@ -146,6 +148,10 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
     }
     if (url === "/api/auth/sessions/sign-out") return ok({});
     if (url === "/api/home/cli-mint/waiting") {
+      if (failNextCliWaiting) {
+        failNextCliWaiting = false;
+        return fail(503, "Home is starting");
+      }
       return ok({ schema: "elastos.home.cli-mint.waiting.result/v1", requests: [] });
     }
     if (url === "/api/auth/passkey-step-up/begin") {
@@ -154,12 +160,13 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
     if (url === "/api/auth/passkey-step-up/complete") {
       return ok({ schema: "elastos.auth.passkey-step-up.complete.result/v1", step_up_token: PROOF });
     }
-    if (String(url).startsWith("/api/home/publisher-trust/") || url === "/api/apps/home/launch/resident" || String(url).startsWith("/api/apps/home/frame?app=")) {
+    if ((String(url).startsWith("/api/home/publisher-trust/") && !String(url).endsWith("/request")) || url === "/api/apps/home/launch/resident" || String(url).startsWith("/api/apps/home/frame?app=")) {
       if (token !== activeToken) return fail(403, expiryBody(url));
     }
     if (url === "/api/home/publisher-trust/request") {
       if (body.did === "did:key:refused") return fail(403, "publisher trust refused");
       waiting = [{ request_id: "req-1", did: body.did, fingerprint: FINGERPRINT, app_name: body.app_name }];
+      successfulTrustRequests += 1;
       return ok({ request_id: "req-1", fingerprint: FINGERPRINT });
     }
     if (url === "/api/home/publisher-trust/waiting") return ok({ requests: waiting, trusted_publishers: trusted });
@@ -478,6 +485,29 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
       assert.equal(element("#home-unlock").hidden, true);
       assert.equal(element("#home-publisher-trust-manage").hidden, true);
     });
+    await t.test("a transient boot failure retries and starts both pollers after owner confirmation", async () => {
+      shellAuth.stopHomeCliMintWatch();
+      expiry.clear();
+      activeToken = HOME;
+      setHomeAuthorityToken(HOME);
+      failNextCliWaiting = true;
+      const before = seen.length;
+      await shellAuth.startHomeCliMintWatch();
+      await settle();
+      assert.equal(timers.size, 1, "keep the CLI retry timer after a transient failure");
+      assert.equal(seen.slice(before).filter((call) => call.url === TRUST_WAITING).length, 0);
+      assert.equal(element("#home-publisher-trust-manage").hidden, true);
+      [...timers.values()][0]();
+      await settle();
+      assert.equal(timers.size, 2, "owner confirmation starts the publisher timer too");
+      assert.equal(element("#home-publisher-trust-manage").hidden, false);
+      const recovered = seen.length;
+      for (const poll of [...timers.values()]) poll();
+      await settle();
+      assert.equal(timers.size, 2, "later owner probes keep one timer per poller");
+      assert.equal(seen.slice(recovered).filter((call) => call.url === CLI_WAITING).length, 1);
+      assert.equal(seen.slice(recovered).filter((call) => call.url === TRUST_WAITING).length, 1);
+    });
     for (const route of [CLI_WAITING, TRUST_WAITING]) {
       await t.test(`owner policy 403 on ${route} stops both pollers and preserves the signed-in session`, async () => {
         await signedIn();
@@ -520,7 +550,8 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
       for (const cliFirst of [true, false]) {
         await t.test(`expiry race: ${busyRoute || "idle poll"}, ${cliFirst ? "CLI" : "publisher"} finishes first`, async () => {
           await signedIn();
-          const publisherRoute = busyRoute || TRUST_WAITING;
+          const publisherRoute = busyRoute?.endsWith("/request") ? TRUST_WAITING : busyRoute || TRUST_WAITING;
+          const requestsBefore = successfulTrustRequests;
           const releasePublisher = hold(publisherRoute);
           const releaseCli = hold(CLI_WAITING);
           expiry.set(publisherRoute, expiryBody(publisherRoute));
@@ -534,6 +565,9 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
           }
           callbacks.forEach((callback) => callback());
           await settle();
+          if (busyRoute?.endsWith("/request")) {
+            assert.equal(successfulTrustRequests, requestsBefore + 1, "request returns 200 before waiting expires");
+          }
           try {
             (cliFirst ? releaseCli : releasePublisher)();
             await settle();
