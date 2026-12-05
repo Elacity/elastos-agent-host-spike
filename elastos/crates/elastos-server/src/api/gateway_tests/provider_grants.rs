@@ -3623,3 +3623,273 @@ async fn assert_fresh_provider_ask(home: &GrantHome, token: &str, prior_id: &str
         "{mutation}: {summary}"
     );
 }
+
+#[tokio::test]
+async fn provider_grants_reads_preserve_files_with_missing_restored_or_invalid_store() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    fn file_snapshot(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, (u32, Vec<u8>)> {
+        fn visit(
+            root: &std::path::Path,
+            path: &std::path::Path,
+            out: &mut BTreeMap<std::path::PathBuf, (u32, Vec<u8>)>,
+        ) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                let metadata = std::fs::symlink_metadata(&path).unwrap();
+                let bytes = if metadata.is_file() {
+                    std::fs::read(&path).unwrap()
+                } else {
+                    Vec::new()
+                };
+                out.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    (metadata.mode(), bytes),
+                );
+                if metadata.is_dir() {
+                    visit(root, &path, out);
+                }
+            }
+        }
+        let mut snapshot = BTreeMap::new();
+        visit(root, root, &mut snapshot);
+        snapshot
+    }
+    for scenario in ["missing", "restored", "tampered", "stale", "loose_lock"] {
+        let home = GrantHome::new();
+        home.setup_swap_provider().await;
+        let home_token = &home.owner.home_token;
+        let token = home.install_app(
+            APP_A,
+            json!([
+                {"resource":format!("elastos://{SWAP_SCHEME}/quote"),"actions":["read"]},
+                {"resource":format!("elastos://{SWAP_SCHEME}/swap"),"actions":["write"]}
+            ]),
+        );
+        let path = home
+            .dir
+            .path()
+            .join("ElastOS/System/Auth/provider-grants.json");
+        let lock = path.with_extension("json.lock");
+        let mut pending_id = "missing".to_string();
+        if scenario != "missing" {
+            let (status, body) = home
+                .ask(
+                    &token,
+                    SWAP_PROVIDER,
+                    SWAP_INTERFACE,
+                    "quote",
+                    "Read purity fixture",
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (status, body) = home
+                .inbox_action(
+                    &format!(
+                        "provider-grant-approve:{}",
+                        body["request_id"].as_str().unwrap()
+                    ),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (status, body) = home
+                .ask(
+                    &token,
+                    SWAP_PROVIDER,
+                    SWAP_INTERFACE,
+                    "swap",
+                    "Read purity pending fixture",
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            pending_id = body["request_id"].as_str().unwrap().to_string();
+            if scenario == "tampered" {
+                let mut store: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                for record in store["records"].as_array_mut().unwrap() {
+                    record["signed_decision"]["signature"] = json!("tampered");
+                }
+                std::fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+            }
+            if scenario == "stale" {
+                let manifest = home
+                    .dir
+                    .path()
+                    .join("capsules")
+                    .join(SWAP_PROVIDER)
+                    .join("capsule.json");
+                let mut value: Value =
+                    serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+                value["description"] = json!("Changed provider identity");
+                std::fs::write(manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+            if scenario == "loose_lock" {
+                std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+            } else {
+                std::fs::remove_file(&lock).unwrap();
+            }
+        }
+        let before = file_snapshot(home.dir.path());
+        for (uri, caller) in [
+            ("/api/apps/home/summary", home_token),
+            ("/api/apps/inbox/summary", &home.inbox_token),
+            ("/api/apps/home/events?wait_ms=0", home_token),
+        ] {
+            let response = home
+                .app
+                .clone()
+                .oneshot(
+                    test_browser_request(
+                        "localhost:61180",
+                        if uri.starts_with("/api/apps/home/") {
+                            "http://localhost:61180"
+                        } else {
+                            "null"
+                        },
+                    )
+                    .uri(uri)
+                    .header("x-elastos-home-token", caller)
+                    .body(Body::empty())
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{scenario}: {uri}");
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+        }
+        let pending = grants::pending_cards(home.dir.path(), &home.owner.principal_id).unwrap();
+        let active = grants::active_cards(home.dir.path(), &home.owner.principal_id).unwrap();
+        let step =
+            grants::pending_step_up_request(home.dir.path(), &home.owner.principal_id, &pending_id);
+        let authorized = grants::authorize_provider_route(
+            home.dir.path(),
+            Some(&home.registry),
+            &home.owner.principal_id,
+            APP_A,
+            SWAP_SCHEME,
+            "quote",
+        )
+        .await;
+        let valid = matches!(scenario, "restored" | "loose_lock");
+        assert_eq!(pending.len(), usize::from(valid), "{scenario}");
+        assert_eq!(active.len(), usize::from(valid), "{scenario}");
+        assert_eq!(step.is_ok(), valid, "{scenario}");
+        assert_eq!(authorized.is_ok(), valid, "{scenario}: {authorized:?}");
+        let manifest: CapsuleManifest = serde_json::from_slice(
+            &std::fs::read(
+                home.dir
+                    .path()
+                    .join("capsules")
+                    .join(SWAP_PROVIDER)
+                    .join("capsule.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let method = manifest.interfaces[0]
+            .methods
+            .iter()
+            .find(|method| method.id == "quote")
+            .unwrap();
+        let authorized = grants::authorize(grants::AuthorizeInvokeInput {
+            data_dir: home.dir.path(),
+            registry: Some(&home.registry),
+            principal_id: &home.owner.principal_id,
+            executable_actor: APP_A,
+            target_capsule: SWAP_PROVIDER,
+            target_role: &CapsuleRole::Provider,
+            interface_id: SWAP_INTERFACE,
+            method,
+        })
+        .await;
+        assert_eq!(authorized.is_ok(), valid, "{scenario}: {authorized:?}");
+        assert_eq!(before, file_snapshot(home.dir.path()), "{scenario}");
+        if scenario == "restored" {
+            grants::decide_pending_grant(
+                home.dir.path(),
+                &home.owner.principal_id,
+                None,
+                &pending_id,
+                false,
+                |_, _, _| panic!("deny reached proof"),
+            )
+            .unwrap();
+            assert!(lock.is_file());
+            std::fs::remove_file(&lock).unwrap();
+            grants::revoke_grant(
+                home.dir.path(),
+                &home.owner.principal_id,
+                &active[0].request_id,
+            )
+            .unwrap();
+            assert!(lock.is_file());
+        }
+    }
+}
+
+#[tokio::test]
+async fn provider_grants_reads_reject_symlink_and_fifo_paths_without_repair() {
+    use std::os::unix::fs::symlink;
+    let home = GrantHome::new();
+    let path = home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-grants.json");
+    // Missing-store decisions leave the Home unchanged as well.
+    assert!(grants::decide_pending_grant(
+        home.dir.path(),
+        &home.owner.principal_id,
+        None,
+        "missing",
+        false,
+        |_, _, _| panic!("missing decision reached proof")
+    )
+    .is_err());
+    assert!(grants::revoke_grant(home.dir.path(), &home.owner.principal_id, "missing").is_err());
+    assert!(!path.with_extension("json.lock").exists());
+    home.setup_swap_provider().await;
+    let token = home.install_app(
+        APP_A,
+        json!([{ "resource":format!("elastos://{SWAP_SCHEME}/quote"),"actions":["read"] }]),
+    );
+    assert_eq!(
+        home.ask(
+            &token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "Path custody fixture"
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    for target in [&path, &path.with_extension("json.lock")] {
+        let saved = target.with_extension("saved");
+        std::fs::rename(target, &saved).unwrap();
+        symlink(home.dir.path().join("missing-target"), target).unwrap();
+        assert!(grants::pending_cards(home.dir.path(), &home.owner.principal_id).is_err());
+        assert!(std::fs::symlink_metadata(target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        std::fs::remove_file(target).unwrap();
+        let name = std::ffi::CString::new(target.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(grants::pending_cards(home.dir.path(), &home.owner.principal_id).is_err());
+        std::fs::remove_file(target).unwrap();
+        std::fs::rename(saved, target).unwrap();
+    }
+    let parent = path.parent().unwrap();
+    let saved = parent.with_extension("saved");
+    std::fs::rename(parent, &saved).unwrap();
+    symlink(&saved, parent).unwrap();
+    assert!(grants::pending_cards(home.dir.path(), &home.owner.principal_id).is_err());
+    std::fs::remove_file(parent).unwrap();
+    symlink(home.dir.path().join("missing-parent"), parent).unwrap();
+    assert!(grants::pending_cards(home.dir.path(), &home.owner.principal_id).is_err());
+    std::fs::remove_file(parent).unwrap();
+    std::fs::rename(saved, parent).unwrap();
+}

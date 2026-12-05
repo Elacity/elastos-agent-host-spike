@@ -230,6 +230,71 @@ fn read_store_unlocked(data_dir: &Path) -> anyhow::Result<ProviderGrantStore> {
     Ok(store)
 }
 
+#[cfg(unix)]
+fn verify_existing_auth_parent(data_dir: &Path, parent: &Path) -> anyhow::Result<()> {
+    let relative = parent.strip_prefix(data_dir)?;
+    let mut current = data_dir.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        let metadata = match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        anyhow::ensure!(
+            !metadata.file_type().is_symlink() && metadata.is_dir(),
+            "auth state path must use regular non-symlink directories"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_store(data_dir: &Path) -> anyhow::Result<ProviderGrantStore> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let _guard = custody::home_mutex(&STORE_LOCKS, data_dir)
+        .lock()
+        .map_err(|_| anyhow::anyhow!("provider grants lock failed"))?;
+    let path = data_dir.join(RECORD_FILE);
+    verify_existing_auth_parent(
+        data_dir,
+        path.parent().context("provider grants parent missing")?,
+    )?;
+    match std::fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProviderGrantStore::empty());
+        }
+        Err(err) => return Err(err.into()),
+        Ok(_) => {}
+    }
+    let _file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path.with_extension("json.lock"))
+    {
+        Ok(file) => {
+            anyhow::ensure!(
+                file.metadata()?.is_file(),
+                "provider grants lock must be a regular file"
+            );
+            Some(crate::host_lock::FileLock::exclusive(file)?)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    // Writers atomically replace the store, including when a restored Home has no lock yet.
+    read_store_unlocked(data_dir)
+}
+
+#[cfg(not(unix))]
+fn read_store(_: &Path) -> anyhow::Result<ProviderGrantStore> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "provider grant custody is unsupported",
+    )
+    .into())
+}
+
 fn validate_store(store: &ProviderGrantStore) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(
         store.schema == STORE_SCHEMA && store.records.len() <= MAX_RECORDS,
@@ -245,9 +310,10 @@ fn validate_store(store: &ProviderGrantStore) -> anyhow::Result<Vec<u8>> {
 
 fn with_store<T>(
     data_dir: &Path,
+    create: bool,
     mutate: impl FnOnce(&mut ProviderGrantStore) -> anyhow::Result<(T, bool)>,
 ) -> anyhow::Result<T> {
-    with_locked_store(data_dir, |store| {
+    with_locked_store(data_dir, create, |store| {
         let (result, changed) = mutate(store)?;
         if changed {
             write_store(data_dir, store)?;
@@ -259,13 +325,24 @@ fn with_store<T>(
 #[cfg(unix)]
 fn with_locked_store<T>(
     data_dir: &Path,
+    create: bool,
     mutate: impl FnOnce(&mut ProviderGrantStore) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let _guard = custody::home_mutex(&STORE_LOCKS, data_dir)
         .lock()
         .map_err(|_| anyhow::anyhow!("provider grants lock failed"))?;
-    std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(RECORD_FILE);
+    if !create {
+        match std::fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return mutate(&mut ProviderGrantStore::empty());
+            }
+            Err(err) => return Err(err.into()),
+            Ok(_) => {}
+        }
+    } else {
+        std::fs::create_dir_all(data_dir)?;
+    }
     custody::ensure_regular_auth_parent(
         data_dir,
         path.parent().context("provider grants parent missing")?,
@@ -281,6 +358,7 @@ fn with_locked_store<T>(
 #[cfg(not(unix))]
 fn with_locked_store<T>(
     _: &Path,
+    _: bool,
     _: impl FnOnce(&mut ProviderGrantStore) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     Err(std::io::Error::new(
@@ -1208,7 +1286,7 @@ pub(crate) async fn request_grant(
         Full,
     }
 
-    let first_pass = with_store(input.data_dir, |store| {
+    let first_pass = with_store(input.data_dir, true, |store| {
         if let Some(existing) = store.records.iter().find(|existing| {
             existing.principal_id == record.principal_id
                 && existing.executable_actor == record.executable_actor
@@ -1555,31 +1633,28 @@ async fn authorize_dispatch(
 
     let (expected_target, expected_iface, expected_mid, expected_res) = &expected_method;
     let now = crate::auth::now_ts();
-    let candidates = with_store(data_dir, |store| {
-        let matched = store
-            .records
-            .iter()
-            .filter(|record| {
-                record.principal_id == principal_id
-                    && record.executable_actor == executable_actor
-                    && record.target_capsule == *expected_target
-                    && record.provider_capsule == surface.provider_name
-                    && record.provider_manifest_sha256 == surface.manifest_sha256
-                    && record.scheme == scheme
-                    && record.interface == *expected_iface
-                    && record.method == *expected_mid
-                    && record.resource == *expected_res
-                    && record.operation == operation
-                    && matches!(
-                        record.state,
-                        ProviderGrantStatus::Granted { expires_at, .. } if expires_at > now
-                    )
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        Ok((matched, false))
-    })
-    .map_err(|err| ProviderGrantAuthError::NotGranted(err.to_string()))?;
+    let candidates = read_store(data_dir)
+        .map_err(|err| ProviderGrantAuthError::NotGranted(err.to_string()))?
+        .records
+        .iter()
+        .filter(|record| {
+            record.principal_id == principal_id
+                && record.executable_actor == executable_actor
+                && record.target_capsule == *expected_target
+                && record.provider_capsule == surface.provider_name
+                && record.provider_manifest_sha256 == surface.manifest_sha256
+                && record.scheme == scheme
+                && record.interface == *expected_iface
+                && record.method == *expected_mid
+                && record.resource == *expected_res
+                && record.operation == operation
+                && matches!(
+                    record.state,
+                    ProviderGrantStatus::Granted { expires_at, .. } if expires_at > now
+                )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
 
     let asks_bounds = app_asks_bounds(&app_manifest);
     let ceiling_ctx = StaticCeilingContext {
@@ -1730,21 +1805,18 @@ pub(crate) fn pending_cards(
     principal_id: &str,
 ) -> anyhow::Result<Vec<ProviderGrantRecord>> {
     let now = crate::auth::now_ts();
-    let pending: Vec<ProviderGrantRecord> = with_store(data_dir, |store| {
-        let pending = store
-            .records
-            .iter()
-            .filter(|record| {
-                record.principal_id == principal_id
-                    && matches!(
-                        record.state,
-                        ProviderGrantStatus::Requested { expires_at, .. } if expires_at > now
-                    )
-            })
-            .cloned()
-            .collect();
-        Ok((pending, false))
-    })?;
+    let pending: Vec<ProviderGrantRecord> = read_store(data_dir)?
+        .records
+        .iter()
+        .filter(|record| {
+            record.principal_id == principal_id
+                && matches!(
+                    record.state,
+                    ProviderGrantStatus::Requested { expires_at, .. } if expires_at > now
+                )
+        })
+        .cloned()
+        .collect();
     Ok(pending
         .into_iter()
         .filter(|record| {
@@ -1759,21 +1831,18 @@ pub(crate) fn active_cards(
     principal_id: &str,
 ) -> anyhow::Result<Vec<ProviderGrantRecord>> {
     let now = crate::auth::now_ts();
-    let active: Vec<ProviderGrantRecord> = with_store(data_dir, |store| {
-        let active = store
-            .records
-            .iter()
-            .filter(|record| {
-                record.principal_id == principal_id
-                    && matches!(
-                        record.state,
-                        ProviderGrantStatus::Granted { expires_at, .. } if expires_at > now
-                    )
-            })
-            .cloned()
-            .collect();
-        Ok((active, false))
-    })?;
+    let active: Vec<ProviderGrantRecord> = read_store(data_dir)?
+        .records
+        .iter()
+        .filter(|record| {
+            record.principal_id == principal_id
+                && matches!(
+                    record.state,
+                    ProviderGrantStatus::Granted { expires_at, .. } if expires_at > now
+                )
+        })
+        .cloned()
+        .collect();
     Ok(active
         .into_iter()
         .filter(|record| {
@@ -1806,31 +1875,29 @@ pub(crate) fn pending_step_up_request(
     request_id: &str,
 ) -> anyhow::Result<serde_json::Value> {
     let now = crate::auth::now_ts();
-    let record = with_store(data_dir, |store| {
-        let record = store
-            .records
-            .iter()
-            .find(|record| record.request_id == request_id)
-            .context("provider grant request is not pending")?;
-        anyhow::ensure!(
-            record.principal_id == principal_id,
-            "{request_id} belongs to a different principal"
-        );
-        anyhow::ensure!(
-            matches!(
-                record.state,
-                ProviderGrantStatus::Requested { expires_at, .. } if expires_at > now
-            ),
-            "provider grant request is not pending"
-        );
-        Ok((record.clone(), false))
-    })?;
-    verify_signed_ask_decision(data_dir, &record)?;
+    let store = read_store(data_dir)?;
+    let record = store
+        .records
+        .iter()
+        .find(|record| record.request_id == request_id)
+        .context("provider grant request is not pending")?;
     anyhow::ensure!(
-        record_matches_installed_provider(data_dir, principal_id, &record),
+        record.principal_id == principal_id,
+        "{request_id} belongs to a different principal"
+    );
+    anyhow::ensure!(
+        matches!(
+            record.state,
+            ProviderGrantStatus::Requested { expires_at, .. } if expires_at > now
+        ),
         "provider grant request is not pending"
     );
-    Ok(step_up_request_value(&record))
+    verify_signed_ask_decision(data_dir, record)?;
+    anyhow::ensure!(
+        record_matches_installed_provider(data_dir, principal_id, record),
+        "provider grant request is not pending"
+    );
+    Ok(step_up_request_value(record))
 }
 
 pub(crate) fn decide_pending_grant(
@@ -1846,7 +1913,7 @@ pub(crate) fn decide_pending_grant(
     ) -> anyhow::Result<()>,
 ) -> anyhow::Result<ProviderGrantRecord> {
     let now = crate::auth::now_ts();
-    let record = with_locked_store(data_dir, |store| {
+    let record = with_locked_store(data_dir, false, |store| {
         let index = store
             .records
             .iter()
@@ -1916,7 +1983,7 @@ pub(crate) fn revoke_grant(
     request_id: &str,
 ) -> anyhow::Result<ProviderGrantRecord> {
     let now = crate::auth::now_ts();
-    let record = with_store(data_dir, |store| {
+    let record = with_store(data_dir, false, |store| {
         let index = store
             .records
             .iter()
@@ -1968,26 +2035,25 @@ pub(crate) fn read_grant(
     data_dir: &Path,
     request_id: &str,
 ) -> anyhow::Result<Option<ProviderGrantRecord>> {
-    with_store(data_dir, |store| {
-        Ok((
-            store
-                .records
-                .iter()
-                .find(|record| record.request_id == request_id)
-                .cloned(),
-            false,
-        ))
-    })
+    Ok(read_store(data_dir)?
+        .records
+        .into_iter()
+        .find(|record| record.request_id == request_id))
 }
 
 #[cfg(all(test, not(unix)))]
 #[test]
 fn provider_grants_refuse_unsupported_custody_before_read_or_decision() {
     let dir = tempfile::tempdir().unwrap();
-    let error = with_store::<()>(dir.path(), |_| {
+    let error = with_store::<()>(dir.path(), true, |_| {
         panic!("unsupported custody evaluated a grant decision")
     })
     .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    let error = read_store(dir.path()).unwrap_err();
     assert_eq!(
         error.downcast_ref::<std::io::Error>().unwrap().kind(),
         std::io::ErrorKind::Unsupported
@@ -2152,7 +2218,7 @@ mod decision_capacity_tests {
             .unwrap(),
         );
         store.records.push(record);
-        with_store(home.path(), |candidate| {
+        with_store(home.path(), true, |candidate| {
             *candidate = store.clone();
             Ok(((), true))
         })
@@ -2166,7 +2232,7 @@ mod decision_capacity_tests {
             "x".repeat(MAX_STORE_BYTES - validate_store(&store).unwrap().len());
         assert_eq!(validate_store(&store).unwrap().len(), MAX_STORE_BYTES);
         assert!(validate_approval_capacity(&store).is_err());
-        with_store(home.path(), |candidate| {
+        with_store(home.path(), true, |candidate| {
             *candidate = store;
             Ok(((), true))
         })
@@ -2218,7 +2284,7 @@ fn provider_grants_audit_copy_failure_keeps_durable_decisions() {
         )
         .unwrap(),
     );
-    with_store(home.path(), |store| {
+    with_store(home.path(), true, |store| {
         store.records.push(record.clone());
         Ok(((), true))
     })
@@ -2226,7 +2292,7 @@ fn provider_grants_audit_copy_failure_keeps_durable_decisions() {
     let auth_path = crate::auth::auth_state_path(home.path()).unwrap();
     std::fs::create_dir_all(&auth_path).unwrap();
     for approve in [false, true] {
-        with_store(home.path(), |store| {
+        with_store(home.path(), true, |store| {
             store.records[0] = record.clone();
             Ok(((), true))
         })
