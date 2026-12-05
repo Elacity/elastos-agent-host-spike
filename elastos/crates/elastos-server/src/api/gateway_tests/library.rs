@@ -6244,6 +6244,15 @@ async fn test_library_provider_events_stream_requires_library_token_and_serves_s
 async fn test_library_provider_viewers_only_include_installed_viewer_capsules() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
+    // The shared Home fixture includes Documents. This case starts with its
+    // component entrypoint absent, then installs it to test viewer discovery.
+    let documents_dir = dir.path().join("capsules").join(DOCUMENTS_CAPSULE_ID);
+    let documents: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+        "../../../../../../capsules/documents/capsule.json"
+    ))
+    .unwrap();
+    let entrypoint = documents_dir.join(&documents.entrypoint);
+    std::fs::remove_file(&entrypoint).unwrap();
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let root = crate::auth::principal_localhost_root(&authority.principal_id);
@@ -6275,13 +6284,7 @@ async fn test_library_provider_viewers_only_include_installed_viewer_capsules() 
     assert!(without_viewer["data"]["object"]["viewer"].is_null());
     assert!(without_viewer["data"]["object"]["viewers"].is_null());
 
-    write_test_static_capsule(
-        dir.path(),
-        DOCUMENTS_CAPSULE_ID,
-        "viewer",
-        "Test Documents viewer",
-        "<!doctype html><title>Documents Viewer</title>",
-    );
+    std::fs::write(&entrypoint, b"\0asm").unwrap();
 
     let (with_viewer_status, with_viewer) = post_library(
         app.clone(),

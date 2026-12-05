@@ -17375,7 +17375,7 @@ async fn document_launch_home_component_opens_downloads_note() {
     let app = gateway_router(state);
     let token = owner_cli_home_launch_grant(dir.path(), &owner);
     let opens = crate::auth::principal_root_object_opens(dir.path());
-    for selected in [uri.as_str(), "", " \t "] {
+    for selected in [uri.as_str(), "", " \t ", "elastos://documents/private.md"] {
         let response = app
             .clone()
             .oneshot(

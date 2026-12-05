@@ -10520,6 +10520,14 @@ pub(crate) mod tests {
             )
             .await;
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+        // The component is generated, so a clean checkout has only its source.
+        // Build the real guest rather than depending on a previous local build.
+        let status = std::process::Command::new("bash")
+            .arg(source.join("../../scripts/build-component-capsule.sh"))
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success(), "Documents component build failed");
         let manifest: CapsuleManifest =
             serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
         assert!(manifest.resource_authority_bounds().is_empty());
