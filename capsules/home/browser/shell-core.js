@@ -111,6 +111,7 @@ export async function fetchJson(url, init) {
       `request failed: ${response.status} ${response.statusText}${detail ? ` ${detail}` : ""}`,
     );
     error.status = response.status;
+    error.responseBody = detail;
     throw error;
   }
   return response.json();

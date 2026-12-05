@@ -6,7 +6,7 @@ import {
 } from "./shell-core.js?v=home-owner-launch-r1";
 
 export { setHomeAuthorityToken };
-import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js?v=home-owner-launch-r1";
+import { createPublisherTrustPrompt, publisherTrustPost, isHomeGatewayAuthExpired } from "./home-publisher-trust.js?v=home-owner-launch-r1";
 // The passkey ceremony binds to the Home token presented at step-up begin. A
 // session refresh while the prompt is open rotates the current token, so the
 // card captures it before the ceremony and presents the captured token on the
@@ -19,10 +19,16 @@ export function setHomeAuthExpiredHandler(handler) {
 const publisherTrustPostJson = publisherTrustPost(fetchJson);
 const publisherTrustPrompt = createPublisherTrustPrompt({
   document,
-  post: (action, body) => publisherTrustPostJson(action, body,
-    action === "approve" && publisherTrustStepUpHomeToken
-      ? { headers: { "x-elastos-home-token": publisherTrustStepUpHomeToken } }
-      : {}),
+  post: async (action, body) => {
+    try {
+      return await publisherTrustPostJson(action, body,
+        action === "approve" && publisherTrustStepUpHomeToken
+          ? { headers: { "x-elastos-home-token": publisherTrustStepUpHomeToken } }
+          : {});
+    } finally {
+      if (action === "approve") publisherTrustStepUpHomeToken = "";
+    }
+  },
   stepUp: (operation, request) => {
     const homeToken = homeAuthorityToken;
     publisherTrustStepUpHomeToken = homeToken;
@@ -31,17 +37,20 @@ const publisherTrustPrompt = createPublisherTrustPrompt({
   schedule: (callback, delay) => window.setInterval(callback, delay),
   unschedule: (timer) => window.clearInterval(timer),
   fetchJson,
-  onAuthExpired: () => {
-    clearHomeAuthorityToken();
-    if (authExpiredHandler) {
-      authExpiredHandler();
-      return;
-    }
-    if (unlockPanel) {
-      showHomeUnlock(null, { presentation: "prompt" }).catch(() => {});
-    }
-  },
+  onAuthExpired: expireHomeAuthority,
 });
+// Both pollers retire the same owner session before stopping either prompt.
+// A second in-flight refusal observes the cleared token and leaves Sign in open.
+function expireHomeAuthority() {
+  if (!homeAuthorityToken) return;
+  clearHomeAuthorityToken();
+  stopHomeCliMintWatch();
+  if (authExpiredHandler) {
+    authExpiredHandler();
+  } else if (unlockPanel) {
+    showHomeUnlock(null, { presentation: "prompt" }).catch(() => {});
+  }
+}
 import { ownerRecoveryCommand } from "./owner-recovery-command.js?v=home-update-20261003a";
 
 const unlockPanel = document.querySelector("#home-unlock");
@@ -538,7 +547,10 @@ function noteOtherWaitingRequests(bound, pending) {
   setCliMintStatus(message, "muted");
 }
 
+let cliMintGeneration = 0;
 export function stopHomeCliMintWatch() {
+  cliMintGeneration += 1;
+  publisherTrustStepUpHomeToken = "";
   publisherTrustPrompt.stop();
   window.clearInterval(cliMintTimer);
   cliMintTimer = 0;
@@ -557,17 +569,19 @@ export function startHomeCliMintWatch() {
 export async function refreshHomeCliMintPrompt() {
   if (cliMintBusy || !cliMintPrompt) return;
   let waiting;
+  const current = cliMintGeneration;
   try {
     waiting = await fetchJson(CLI_MINT_WAITING, {
       method: "POST",
       body: JSON.stringify({ schema: CLI_MINT_WAITING_SCHEMA }),
     });
   } catch (error) {
-    if (isHomeAuthError(error)) {
-      stopHomeCliMintWatch();
+    if (current === cliMintGeneration && isHomeGatewayAuthExpired(error)) {
+      expireHomeAuthority();
     }
     return;
   }
+  if (current !== cliMintGeneration) return;
   if (waiting?.schema !== CLI_MINT_WAITING_RESULT || !Array.isArray(waiting.requests)) return;
   const pending = waiting.requests.filter((item) => item
     && item.status === "pending"

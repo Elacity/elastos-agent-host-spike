@@ -28,9 +28,10 @@ function harness() {
   let data = { requests: [row], trusted_publishers: [] };
   let getProof = async () => "fresh-proof";
   let postError = null;
-  const calls = [], proofs = [], schedules = [], cleared = [];
+  const calls = [], proofs = [], schedules = [], cleared = [], expired = [];
   const prompt = createPublisherTrustPrompt({
     document,
+    onAuthExpired: () => expired.push(true),
     post: async (action, body) => {
       calls.push([action, body]);
       if (action === "waiting") { if (postError?.status) throw postError; return data; }
@@ -44,7 +45,7 @@ function harness() {
     schedule: (callback) => { schedules.push(callback); return schedules.length; },
     unschedule: (id) => cleared.push(id),
   });
-  return { nodes, document, prompt, calls, proofs, schedules, cleared,
+  return { nodes, document, prompt, calls, proofs, schedules, cleared, expired,
     data: (value) => { data = value; },
     proof: (fn) => { getProof = fn; }, error: (value) => { postError = value; },
     buttons: () => nodes.rows.querySelectorAll("button"),
@@ -129,11 +130,14 @@ test("cancel after a dismissed empty state removes every stale action", async ()
   assert.match(h.nodes.status.textContent, /cancelled/);
   h.prompt.stop();
 });
-test("an authority error stops polling and hides saved controls", async () => {
+test("the gateway expired-token body stops polling, hides saved controls and reports expiry", async () => {
   const h = harness(); h.prompt.start(); await settle();
-  h.error(Object.assign(new Error("Guest"), { status: 403 }));
+  h.error(Object.assign(new Error("Gateway request requires an admitted host and caller"), {
+    status: 403, responseBody: "Gateway request requires an admitted host and caller",
+  }));
   await h.prompt.refresh();
   assert.deepEqual(h.cleared, [1]);
+  assert.deepEqual(h.expired, [true]);
   assert.equal(h.nodes.prompt.hidden, true);
   assert.equal(h.nodes.manage.hidden, true);
 });

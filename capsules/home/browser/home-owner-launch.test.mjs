@@ -14,7 +14,7 @@ const HELLO = "Hello from Bus v2";
 const IMAGE = "banner.png";
 const PROOF = "passkey-proof";
 
-test("a passkey owner trusts a publisher, starts a staged capsule, and sees its frame with real error, expiry, and cleanup behavior", async () => {
+test("a passkey owner trusts a publisher, starts a staged capsule, and sees its frame with real error, expiry, and cleanup behavior", async (t) => {
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
   assert.match(html, /Closing this panel leaves the resident running/);
   assert.match(html, /Ctrl\+C/);
@@ -89,13 +89,15 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
     control.hidden = false;
     element("#home-publisher-trust-prompt").appendChild(control);
   }
+  const timers = new Map();
+  let timerId = 0;
   let releaseCredential = () => {};
   globalThis.window = {
     PublicKeyCredential: function PublicKeyCredential() {},
     location: { protocol: "http:", origin: "http://localhost:61180" },
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-    setInterval: () => 7,
-    clearInterval() {},
+    setInterval: (callback, delay) => { ++timerId; if (delay === 2000) timers.set(timerId, callback); return timerId; },
+    clearInterval: (id) => timers.delete(id),
     setTimeout: () => 8,
     clearTimeout() {},
     atob, btoa,
@@ -105,6 +107,21 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
     value: { credentials: { get: () => new Promise((done) => { releaseCredential = done; }) } },
   });
   const seen = [];
+  const held = new Map();
+  const expiry = new Map();
+  const LAUNCH = "/api/apps/home/launch/resident";
+  const FRAME = "/api/apps/home/frame?app=resident-";
+  const TRUST_WAITING = "/api/home/publisher-trust/waiting";
+  const CLI_WAITING = "/api/home/cli-mint/waiting";
+  // Plain-text bodies from gateway_frontdoor.rs::gateway_admission/refused.
+  const expiryBody = (url) => url === LAUNCH
+    ? "home_page_only" : "Gateway request requires an admitted host and caller";
+  const hold = (url) => {
+    let release;
+    const promise = new Promise((resolve) => { release = resolve; });
+    held.set(url, promise);
+    return () => { held.delete(url); release(); };
+  };
   let activeToken = HOME;
   let waiting = [];
   let trusted = [];
@@ -121,6 +138,9 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
     const body = init.body ? JSON.parse(init.body) : null;
     seen.push({ url: String(url), token, body });
     assert.equal(String(url).includes("://"), false, url);
+    const route = String(url).startsWith(FRAME) ? FRAME : url;
+    if (held.has(route)) await held.get(route);
+    if (expiry.has(route)) return fail(403, expiry.get(route));
     if (url === "/api/auth/passkey/status") {
       return ok({ registered: true, guest_registration_enabled: false });
     }
@@ -135,7 +155,7 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
       return ok({ schema: "elastos.auth.passkey-step-up.complete.result/v1", step_up_token: PROOF });
     }
     if (String(url).startsWith("/api/home/publisher-trust/") || url === "/api/apps/home/launch/resident" || String(url).startsWith("/api/apps/home/frame?app=")) {
-      if (token !== activeToken) return fail(401, "missing home launch token");
+      if (token !== activeToken) return fail(403, expiryBody(url));
     }
     if (url === "/api/home/publisher-trust/request") {
       if (body.did === "did:key:refused") return fail(403, "publisher trust refused");
@@ -154,7 +174,7 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
       return ok({});
     }
     if (url === "/api/apps/home/launch/resident") {
-      if (body.cid === "expired") return fail(401, "session expired");
+      if (body.cid === "expired") return fail(403, expiryBody(url));
       if (body.cid === RESERVED_CID) return fail(403, "resident_name_reserved");
       if (body.cid === FRAME_FAIL_CID) {
         launches += 1;
@@ -251,7 +271,13 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
     // Launch returns real LaunchResponse { id, name, status, session_id }; frame preserves text and image lines.
     const expectedFrame = `${HELLO}\n[image: ${IMAGE}]`;
     element("#home-publisher-trust-cid").value = CID;
+    const releaseLaunch = hold(LAUNCH);
     element("#home-publisher-trust-start").click();
+    await settle();
+    assert.equal(element("#home-publisher-trust-start").disabled, true);
+    element("#home-publisher-trust-start").click();
+    assert.equal(seen.filter((call) => call.url === LAUNCH).length, 1);
+    releaseLaunch();
     await settle();
     assert.equal(textOf("#home-publisher-trust-frame"), expectedFrame);
     assert.equal(element("#home-publisher-trust-frame").children.length, 0);
@@ -325,9 +351,20 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
     }
     for (const call of seen.slice(marked)) assert.equal(call.token, undefined, call.url);
 
-    // Undo approval resets trustedCount so Start is refused again.
+    // Undo keeps Start disabled until its waiting refresh updates trustedCount.
+    const releaseUndoRefresh = hold(TRUST_WAITING);
+    const launchesBeforeRefresh = seen.filter((call) => call.url === LAUNCH).length;
     element("#home-publisher-trust-rows").querySelector("button").click();
     await settle();
+    assert.equal(element("#home-publisher-trust-start").disabled, true);
+    element("#home-publisher-trust-cid").value = CID;
+    element("#home-publisher-trust-start").click();
+    element("#home-publisher-trust-start").click();
+    await settle();
+    assert.equal(seen.filter((call) => call.url === LAUNCH).length, launchesBeforeRefresh);
+    releaseUndoRefresh();
+    await settle();
+    assert.equal(element("#home-publisher-trust-start").disabled, false);
     assert.match(textOf("#home-publisher-trust-status"), /Publisher approval removed/);
     const launchesBeforeUndoStart = seen.filter((call) => call.url === "/api/apps/home/launch/resident").length;
     element("#home-publisher-trust-cid").value = CID;
@@ -336,7 +373,7 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
     assert.equal(textOf("#home-publisher-trust-status"), "Approve the publisher before starting a staged app.");
     assert.equal(seen.filter((call) => call.url === "/api/apps/home/launch/resident").length, launchesBeforeUndoStart);
 
-    // Re-trust so we can verify 401 expiry clears all prior session state and shows Sign in visibly.
+    // Re-trust so we can verify gateway 403 expiry clears all prior session state and shows Sign in visibly.
     trusted = [{ did: DID, fingerprint: FINGERPRINT, app_name: APP }];
     element("#home-publisher-trust-manage").click();
     await settle();
@@ -394,6 +431,93 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
     }
     assert.equal(seen.length, postSignOutCount);
     assert.ok(postSignOutCount > callsBeforeSignOut);
+
+    const core = await import("./shell-core.js?v=home-owner-launch-r1");
+    let authExpiredCalls = 0;
+    shellAuth.setHomeAuthExpiredHandler(() => {
+      authExpiredCalls += 1;
+      shellAuth.showHomeUnlock(null, { presentation: "prompt" }).catch(() => {});
+    });
+    async function signedIn() {
+      shellAuth.stopHomeCliMintWatch();
+      expiry.clear();
+      activeToken = HOME;
+      trusted = [{ did: DID, fingerprint: FINGERPRINT, app_name: APP }];
+      setHomeAuthorityToken(HOME);
+      element("#home-unlock").hidden = true;
+      shellAuth.startHomeCliMintWatch();
+      await settle();
+      element("#home-publisher-trust-manage").click();
+      await settle();
+      element("#home-publisher-trust-cid").value = CID;
+      authExpiredCalls = 0;
+    }
+    function assertExpired() {
+      assert.equal(core.homeAuthorityToken, "");
+      assert.equal(authExpiredCalls, 1, "one expiry transition per signed-in session");
+      assert.equal(element("#home-unlock").hidden, false);
+      assert.equal(element("#home-publisher-trust-prompt").hidden, true);
+      assert.equal(element("#home-publisher-trust-manage").hidden, true);
+      assert.equal(timers.size, 0, "both pollers stop on expiry");
+    }
+    for (const route of [LAUNCH, FRAME, TRUST_WAITING]) {
+      await t.test(`real gateway 403 on ${route} opens Sign in directly`, async () => {
+        await signedIn();
+        expiry.set(route, expiryBody(route));
+        if (route === TRUST_WAITING) {
+          [...timers.values()][0]();
+        } else {
+          element("#home-publisher-trust-start").click();
+        }
+        await settle();
+        assertExpired();
+      });
+    }
+    // Ordinary 403s keep their refusal path, including errors returned by waiting.
+    await t.test("a publisher waiting policy refusal keeps Home signed in", async () => {
+      await signedIn();
+      expiry.set(TRUST_WAITING, "publisher trust refused");
+      [...timers.values()][0]();
+      await settle();
+      assert.equal(core.homeAuthorityToken, HOME);
+      assert.equal(authExpiredCalls, 0);
+      assert.equal(element("#home-unlock").hidden, true);
+    });
+    for (const busyRoute of [null, LAUNCH, "/api/home/publisher-trust/request"]) {
+      for (const cliFirst of [true, false]) {
+        await t.test(`expiry race: ${busyRoute || "idle poll"}, ${cliFirst ? "CLI" : "publisher"} finishes first`, async () => {
+          await signedIn();
+          const publisherRoute = busyRoute || TRUST_WAITING;
+          const releasePublisher = hold(publisherRoute);
+          const releaseCli = hold(CLI_WAITING);
+          expiry.set(publisherRoute, expiryBody(publisherRoute));
+          expiry.set(CLI_WAITING, expiryBody(CLI_WAITING));
+          const callbacks = [...timers.values()];
+          if (busyRoute === LAUNCH) element("#home-publisher-trust-start").click();
+          if (busyRoute?.endsWith("/request")) {
+            element("#home-publisher-trust-did").value = DID;
+            element("#home-publisher-trust-app").value = APP;
+            element("#home-publisher-trust-ask").click();
+          }
+          callbacks.forEach((callback) => callback());
+          await settle();
+          try {
+            (cliFirst ? releaseCli : releasePublisher)();
+            await settle();
+            assertExpired();
+            (cliFirst ? releasePublisher : releaseCli)();
+            await settle();
+            assertExpired();
+          } finally {
+            releasePublisher();
+            releaseCli();
+            await settle();
+          }
+        });
+      }
+    }
+    shellAuth.stopHomeCliMintWatch();
+    shellAuth.setHomeAuthExpiredHandler(null);
 
     clearHomeAuthorityToken();
     const leaked = pageText();

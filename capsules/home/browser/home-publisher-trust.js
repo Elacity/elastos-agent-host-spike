@@ -1,6 +1,15 @@
 const BASE = "/api/home/publisher-trust";
 const OPERATION = "home.publisher-trust.approve";
 
+// Gateway admission uses these plain-text 403 bodies for a refused Home token.
+// Route policy errors (for example resident_name_reserved) keep their own recovery.
+export function isHomeGatewayAuthExpired(error) {
+  return error?.status === 403 && (
+    error.responseBody === "home_page_only"
+    || error.responseBody === "Gateway request requires an admitted host and caller"
+  );
+}
+
 // Dependencies keep this Home-only UI testable without a browser or a passkey device.
 export function createPublisherTrustPrompt({
   document,
@@ -37,7 +46,6 @@ export function createPublisherTrustPrompt({
   let previousFocus = null;
   let trustedCount = 0;
   let residentId = "";
-  let hadOwnerSession = false;
   const message = (text) => { status.textContent = text; status.hidden = !text; };
   const hide = () => {
     message("");
@@ -72,7 +80,7 @@ export function createPublisherTrustPrompt({
         shown = "";
       }
     } catch (error) {
-      if (current === generation && error.stage && error.status === 401) {
+      if (current === generation && isHomeGatewayAuthExpired(error)) {
         expireAuth();
         return;
       }
@@ -92,9 +100,11 @@ export function createPublisherTrustPrompt({
         }
       }
     } finally {
+      // Keep Start locked until Undo's refreshed approval list is applied.
+      if (current === generation) await refresh(false, true);
       busy = false;
       controls.forEach((node) => { node.disabled = false; });
-      if (current === generation) await refresh();
+      panel.querySelectorAll("button").forEach((node) => { node.disabled = false; });
     }
   }
   function identity(parent, row) {
@@ -115,13 +125,12 @@ export function createPublisherTrustPrompt({
       parent.appendChild(label);
     }
   }
-  async function refresh(open = false) {
-    if (!panel || busy) return;
+  async function refresh(open = false, duringAction = false) {
+    if (!panel || (busy && !duringAction)) return;
     const current = generation;
     try {
       const data = await post("waiting", {});
-      if (current !== generation || busy) return;
-      hadOwnerSession = true;
+      if (current !== generation || (busy && !duringAction)) return;
       if (shown.startsWith("error:")) message("");
       const requests = data.requests || [];
       const trusted = data.trusted_publishers || [];
@@ -174,11 +183,8 @@ export function createPublisherTrustPrompt({
         } else if (restoreRowFocus) (rows.querySelector("button") || dismiss).focus();
       } else hide();
     } catch (error) {
-      if (current === generation && (error.status === 401 || error.status === 403)) {
-        const expired = error.status === 401
-          || (hadOwnerSession && !/admin passkey required|human Home owner/i.test(error.message || ""));
-        if (expired) expireAuth();
-        else stop();
+      if (current === generation && isHomeGatewayAuthExpired(error)) {
+        expireAuth();
         return;
       }
       if (current === generation) {
@@ -337,7 +343,6 @@ export function createPublisherTrustPrompt({
     generation += 1;
     if (timer !== null) unschedule(timer);
     timer = null;
-    hadOwnerSession = false;
     trustedCount = 0;
     residentId = "";
     shown = dismissed = "";
