@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const moduleVersion = "home-wallpaper-20261030b";
+const moduleVersion = "home-owner-launch-r1";
 const requests = [];
 const windowListeners = new Map();
 const localStorageValues = new Map();

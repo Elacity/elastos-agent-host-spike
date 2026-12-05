@@ -244,11 +244,11 @@ pub(super) use gateway_home_system_ai_provider::{
     install_venice_validate_double, OpenRouterModelsDouble, VeniceAuthDouble,
 };
 
-pub use gateway_home_cli_mint::run_exported_home_cli_launch_grant;
 use gateway_home_cli_mint::{
     home_cli_mint_approve, home_cli_mint_begin, home_cli_mint_cancel, home_cli_mint_claim,
     home_cli_mint_request, home_cli_mint_waiting,
 };
+pub use gateway_home_cli_mint::{launch_home_cli_resident, run_exported_home_cli_launch_grant};
 #[cfg(test)]
 pub(crate) use gateway_home_token::set_test_home_launch_auth_data_dir;
 #[cfg(unix)]

@@ -28,9 +28,10 @@ function harness() {
   let data = { requests: [row], trusted_publishers: [] };
   let getProof = async () => "fresh-proof";
   let postError = null;
-  const calls = [], proofs = [], schedules = [], cleared = [];
+  const calls = [], proofs = [], schedules = [], cleared = [], expired = [];
   const prompt = createPublisherTrustPrompt({
     document,
+    onAuthExpired: () => expired.push(true),
     post: async (action, body) => {
       calls.push([action, body]);
       if (action === "waiting") { if (postError?.status) throw postError; return data; }
@@ -44,7 +45,7 @@ function harness() {
     schedule: (callback) => { schedules.push(callback); return schedules.length; },
     unschedule: (id) => cleared.push(id),
   });
-  return { nodes, document, prompt, calls, proofs, schedules, cleared,
+  return { nodes, document, prompt, calls, proofs, schedules, cleared, expired,
     data: (value) => { data = value; },
     proof: (fn) => { getProof = fn; }, error: (value) => { postError = value; },
     buttons: () => nodes.rows.querySelectorAll("button"),
@@ -96,11 +97,11 @@ test("Home sends JSON to the publisher route", async () => {
   assert.deepEqual(calls, [["/api/home/publisher-trust/approve", { method: "POST", body: '{"request_id":"r"}' }]]);
 });
 
-test("an expired request gives the person a terminal recovery step", async () => {
+test("an expired request tells the person to request it again in Home", async () => {
   const h = harness(); h.prompt.start(); await settle();
   h.error("publisher request is not waiting");
   h.buttons()[0].click(); await settle();
-  assert.equal(h.nodes.status.textContent, "This publisher request ended. Start it again in your terminal.");
+  assert.equal(h.nodes.status.textContent, "This publisher request ended. Request it again in Home.");
   h.prompt.stop();
 });
 
@@ -129,11 +130,14 @@ test("cancel after a dismissed empty state removes every stale action", async ()
   assert.match(h.nodes.status.textContent, /cancelled/);
   h.prompt.stop();
 });
-test("an authority error stops polling and hides saved controls", async () => {
+test("the gateway expired-token body stops polling, hides saved controls and reports expiry", async () => {
   const h = harness(); h.prompt.start(); await settle();
-  h.error(Object.assign(new Error("Guest"), { status: 403 }));
+  h.error(Object.assign(new Error("Gateway request requires an admitted host and caller"), {
+    status: 403, responseBody: "Gateway request requires an admitted host and caller",
+  }));
   await h.prompt.refresh();
   assert.deepEqual(h.cleared, [1]);
+  assert.deepEqual(h.expired, [true]);
   assert.equal(h.nodes.prompt.hidden, true);
   assert.equal(h.nodes.manage.hidden, true);
 });
@@ -301,4 +305,36 @@ test("approve presents the Home token captured before the passkey ceremony", asy
   assert.deepEqual(approve.body, { request_id: row.request_id, step_up_token: "proof-1" });
   assert.equal(element("#home-publisher-trust-status").textContent, "Publisher approved. Use Undo approval to remove this trust.");
   shellAuth.stopHomeCliMintWatch();
+});
+
+test("owner policy refusal stops publisher polling and keeps owner controls hidden without expiring Home", async () => {
+  const h = harness(); h.prompt.start(); await settle();
+  h.error(Object.assign(new Error("admin passkey required"), { status: 403, responseBody: '{"error":"admin passkey required"}' }));
+  await h.prompt.refresh();
+  assert.deepEqual(h.cleared, [1]);
+  assert.deepEqual(h.expired, []);
+  assert.equal(h.nodes.manage.hidden, true);
+  assert.equal(h.nodes.prompt.hidden, true);
+});
+
+test("stop resets controls and stale passkey completion cannot unlock a new session action", async () => {
+  const h = harness(); h.prompt.start(); await settle();
+  let oldProof; h.proof(() => new Promise((resolve) => { oldProof = resolve; }));
+  h.buttons()[0].click(); await settle();
+  assert.equal(h.nodes.dismiss.disabled, true);
+  h.prompt.stop();
+  assert.equal(h.nodes.dismiss.disabled, false);
+  h.prompt.start(); await settle();
+  assert.equal(h.nodes.manage.hidden, false);
+  let newProof; h.proof(() => new Promise((resolve) => { newProof = resolve; }));
+  h.buttons()[0].click(); await settle();
+  oldProof("old-proof"); await settle();
+  assert.equal(h.nodes.dismiss.disabled, true);
+  assert.equal(h.buttons()[0].disabled, true);
+  h.buttons()[0].click(); await settle();
+  assert.equal(h.proofs.length, 2, "new action stays busy after the old promise settles");
+  newProof("new-proof"); await settle();
+  assert.equal(h.nodes.dismiss.disabled, false);
+  assert.equal(h.calls.filter(([action]) => action === "approve").length, 1);
+  h.prompt.stop();
 });
