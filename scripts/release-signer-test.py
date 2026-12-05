@@ -48,6 +48,73 @@ def real_bundle_cid_binary():
     return built.resolve() if built.is_file() else None
 
 
+def private_group(uid=None, gid=None):
+    uid = os.getuid() if uid is None else uid
+    gid = os.getgid() if gid is None else gid
+    user = SimpleNamespace(pw_uid=uid, pw_gid=gid, pw_name="custodian")
+    group = SimpleNamespace(gr_name="custodian", gr_mem=[])
+    return mock.patch.multiple(S,
+        pwd=SimpleNamespace(getpwuid=mock.Mock(return_value=user),
+                            getpwall=mock.Mock(return_value=[user])),
+        grp=SimpleNamespace(getgrgid=mock.Mock(return_value=group)))
+
+
+class TrustedGroupTests(unittest.TestCase):
+    def test_private_group_matrix(self):
+        uid, gid = 1001, 1001
+        cases = ["private", "own_member", "shared_member", "shared_primary", "staff",
+                 "non_primary", "empty_accounts", "missing_pwd", "missing_grp",
+                 "key_error", "os_error", "world", "sticky_world", "non_owner",
+                 "non_owner_group", "file", "executable_file"]
+        for case in cases:
+            with self.subTest(case=case), private_group(uid, gid), \
+                 mock.patch.object(S.os, "getuid", return_value=uid):
+                info = SimpleNamespace(st_uid=uid, st_gid=gid, st_mode=stat.S_IFDIR | 0o775)
+                if case == "own_member":
+                    S.grp.getgrgid.return_value.gr_mem = ["custodian"]
+                if case == "shared_member":
+                    S.grp.getgrgid.return_value.gr_mem = ["other"]
+                if case == "shared_primary":
+                    S.pwd.getpwall.return_value.append(SimpleNamespace(pw_uid=1002, pw_gid=gid))
+                if case == "staff":
+                    S.grp.getgrgid.return_value.gr_name = "staff"
+                if case == "non_primary":
+                    info.st_gid += 1
+                if case == "empty_accounts":
+                    S.pwd.getpwall.return_value = []
+                if case == "missing_pwd":
+                    S.pwd = None
+                if case == "missing_grp":
+                    S.grp = None
+                if case in ("key_error", "os_error"):
+                    error = KeyError if case == "key_error" else OSError
+                    S.grp.getgrgid.side_effect = error("lookup failed")
+                if case in ("world", "sticky_world"):
+                    info.st_mode = stat.S_IFDIR | (0o777 if case == "world" else 0o1777)
+                if case in ("non_owner", "non_owner_group"):
+                    info.st_uid += 1
+                    info.st_mode = stat.S_IFDIR | (0o755 if case == "non_owner" else 0o775)
+                if case in ("file", "executable_file"):
+                    info.st_mode = stat.S_IFREG | (0o664 if case == "file" else 0o775)
+                self.assertEqual(S.trusted_path_protected(info), case in ("private", "own_member"))
+
+    def test_each_account_lookup_failure_refuses(self):
+        for lookup in ("getpwuid", "getpwall", "getgrgid"):
+            for error in (KeyError, OSError):
+                with self.subTest(lookup=lookup, error=error), private_group(1001, 1001):
+                    source = S.grp if lookup == "getgrgid" else S.pwd
+                    getattr(source, lookup).side_effect = error("lookup failed")
+                    self.assertFalse(S.user_private_group(1001, 1001))
+
+    def test_permission_remedies(self):
+        for mode, remedy in ((0o775, "g-w"), (0o777, "go-w"), (0o757, "o-w")):
+            with self.subTest(mode=mode), private_group(), \
+                 mock.patch.object(S.grp, "getgrgid", return_value=SimpleNamespace(gr_name="staff", gr_mem=[])):
+                info = SimpleNamespace(st_uid=os.getuid(), st_gid=os.getgid(), st_mode=stat.S_IFDIR | mode)
+                with self.assertRaisesRegex(ValueError, "unprotected.*chmod " + remedy + " '/custodian/shared folder'"):
+                    S.protected(info, Path("/custodian/shared folder"))
+
+
 class SharedCapsuleBudgetTest(unittest.TestCase):
     def test_release_capsule_limits_cannot_drift(self):
         root = SOURCE.parent.parent
@@ -1066,11 +1133,11 @@ class SignerTests(unittest.TestCase):
         # Exercise constructor through fake public OpenSSL output and fake key
         # metadata. No key file exists or is read.
         key_path = "/custodian/unopened-signing.pem"
-        self.snapshot.chmod(0o775)
+        self.snapshot.chmod(0o700)
         actual_lstat = Path.lstat
         actual_stat = Path.stat
-        info = SimpleNamespace(st_mode=0o100600, st_uid=os.getuid(), st_nlink=1)
-        directory_info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o775, st_uid=os.getuid())
+        info = SimpleNamespace(st_mode=0o100600, st_uid=os.getuid(), st_gid=os.getgid(), st_nlink=1)
+        directory_info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o775, st_uid=os.getuid(), st_gid=os.getgid())
         def fake_lstat(path, *args, **kwargs):
             if str(path) == "/custodian":
                 return directory_info
@@ -1078,7 +1145,7 @@ class SignerTests(unittest.TestCase):
         def fake_stat(path, *args, **kwargs):
             return info if str(path) == key_path else actual_stat(path, *args, **kwargs)
         der = bytes.fromhex("302a300506032b6570032100") + PUBLIC
-        with mock.patch.dict(os.environ, {"TMPDIR": str(self.root), "TEMP": str(self.root), "TMP": str(self.root)}), \
+        with private_group(), mock.patch.dict(os.environ, {"TMPDIR": str(self.root), "TEMP": str(self.root), "TMP": str(self.root)}), \
              mock.patch.object(Path, "lstat", fake_lstat), mock.patch.object(Path, "stat", fake_stat), \
              mock.patch.object(S.OpenSSLBackend, "run", side_effect=[b"OpenSSL 3.6.3", der]):
             backend = S.OpenSSLBackend({"openssl": {"path": "/custodian/pinned/openssl"}, "key_path": key_path}, self.root, self.snapshot)
@@ -1126,8 +1193,39 @@ class SignerTests(unittest.TestCase):
         for mode in (0o600, 0o755):
             with self.subTest(mode=oct(mode)):
                 helper.chmod(mode)
-                self.assertEqual(S.regular_bytes(helper, S.MAX_FILE, trusted=True),
-                                 b"trusted checkout helper")
+                with private_group(gid=checkout.stat().st_gid):
+                    self.assertEqual(S.regular_bytes(helper, S.MAX_FILE, trusted=True),
+                                     b"trusted checkout helper")
+
+    def test_shared_group_ancestor_refused_by_file_backend_and_cli(self):
+        parent = self.base / "shared custodian"
+        parent.mkdir()
+        parent.chmod(0o775)
+        key = parent / "key.pem"
+        key.write_bytes(b"inert fixture")
+        key.chmod(0o600)
+        policy = self.base / "operator-policy.json"
+        policy.write_bytes(S.json_bytes(self.policy))
+        policy.chmod(0o600)
+        output = parent / "publication"
+        argv = [str(SOURCE), "--policy", str(policy), "--input-root", str(self.root),
+                "--output-root", str(output)]
+        with private_group(), mock.patch.object(S.grp, "getgrgid", return_value=SimpleNamespace(gr_name="staff", gr_mem=[])), \
+             mock.patch.object(S, "pinned_tools"), mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(S.OpenSSLBackend, "run") as openssl, \
+             mock.patch.object(S.subprocess, "run") as process:
+            actions = [lambda: S.regular_bytes(key, S.MAX_FILE, trusted=True),
+                       lambda: S.OpenSSLBackend({"openssl": {"path": "/unused/openssl"},
+                                                 "key_path": str(key)}, self.root, self.snapshot),
+                       S.main]
+            for action in actions:
+                with self.subTest(action=action), self.assertRaises(ValueError) as refused:
+                    action()
+                self.assertIn(str(parent), str(refused.exception))
+                self.assertIn("chmod g-w", str(refused.exception))
+            openssl.assert_not_called()
+            process.assert_not_called()
+        self.assertFalse(output.exists())
 
     def test_trusted_paths_refuse_world_writable_directories_and_writable_files(self):
         checkout = self.base / "checkout"
@@ -1140,7 +1238,7 @@ class SignerTests(unittest.TestCase):
                 checkout.chmod(mode)
                 with self.assertRaisesRegex(ValueError, "unprotected"):
                     S.regular_bytes(helper, S.MAX_FILE, trusted=True)
-        checkout.chmod(0o775)
+        checkout.chmod(0o755)
         for mode in (0o666, 0o664, 0o775):
             with self.subTest(file_mode=oct(mode)):
                 helper.chmod(mode)
@@ -1160,8 +1258,8 @@ class SignerTests(unittest.TestCase):
                      (caller, stat.S_IFREG | 0o775, False))
             for owner, mode, allowed in cases:
                 with self.subTest(caller=caller, owner=owner, mode=oct(mode)), \
-                     mock.patch.object(S.os, "getuid", return_value=caller):
-                    info = SimpleNamespace(st_uid=owner, st_mode=mode)
+                     mock.patch.object(S.os, "getuid", return_value=caller), private_group(caller, caller):
+                    info = SimpleNamespace(st_uid=owner, st_gid=caller, st_mode=mode)
                     if allowed:
                         S.protected(info)
                     else:
@@ -1178,7 +1276,7 @@ class SignerTests(unittest.TestCase):
         output = parent / "publication"
         argv = [str(SOURCE), "--policy", str(policy), "--input-root", str(self.root),
                 "--output-root", str(output)]
-        with mock.patch.object(sys, "argv", argv), mock.patch.object(S, "pinned_tools"), \
+        with private_group(gid=parent.stat().st_gid), mock.patch.object(sys, "argv", argv), mock.patch.object(S, "pinned_tools"), \
              mock.patch.object(S, "github_json", side_effect=self.fetch), \
              mock.patch.object(sys, "stdin", io.StringIO("\n")), \
              mock.patch.object(sys, "stderr", io.StringIO()), \
@@ -2079,6 +2177,29 @@ class CapsuleRecordTests(unittest.TestCase):
                      mock.patch.object(S.subprocess, "run", side_effect=AssertionError("helper ran")):
                     bound = S.bind_bundle_cids(manifest, lambda _: archive)
                     self.assertEqual(bound["external"]["tool"]["platforms"]["*"]["bundle_cid"], row["cid"])
+
+    def test_invalid_member_sizes_refused_before_extraction(self):
+        archive = self.gzip_tar([("pkg/a", b"x", "file")])
+        for sizes in ([-1], [100, -50], [1.5], [True], ["1"]):
+            members = []
+            for index, size in enumerate(sizes):
+                member = tarfile.TarInfo(f"pkg/file{index}")
+                member.size = size
+                members.append(member)
+            with self.subTest(sizes=sizes):
+                with self.assertRaisesRegex(ValueError, "negative bundle archive member size"):
+                    S.capsule_tree_usage(members, "pkg")
+            for capsule in (True, False):
+                with self.subTest(sizes=sizes, capsule=capsule), \
+                     mock.patch.object(S.tarfile, "open") as opened, \
+                     mock.patch.object(S.shutil, "copyfileobj", side_effect=AssertionError("extracted")), \
+                     mock.patch.object(S.subprocess, "run", side_effect=AssertionError("helper ran")):
+                    source = opened.return_value.__enter__.return_value
+                    source.__iter__.side_effect = lambda: iter(members)
+                    with self.assertRaisesRegex(ValueError, "negative bundle archive member size"):
+                        S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
+                                                "tools/tool", "tool", {}, {}, capsule)
+                    source.extractfile.assert_not_called()
 
     def test_declared_member_bytes_are_bounded_before_extraction(self):
         archive = self.gzip_tar([("pkg/a", b"x", "file")])

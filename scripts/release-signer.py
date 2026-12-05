@@ -66,12 +66,20 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import ssl
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+
+
+try:
+    import grp
+    import pwd
+except ImportError:
+    grp = pwd = None
 
 
 REPOSITORY = "elastos/elastos-runtime"
@@ -257,34 +265,58 @@ def relative_path(value):
     return value
 
 
+def user_private_group(uid, gid):
+    """Accept only a primary group owned exclusively by this named user."""
+    if grp is None or pwd is None:
+        return False
+    try:
+        user = pwd.getpwuid(uid)
+        group = grp.getgrgid(gid)
+        accounts = pwd.getpwall()
+        return (gid == user.pw_gid and group.gr_name == user.pw_name
+                and all(member == user.pw_name for member in group.gr_mem)
+                and any(account.pw_uid == uid for account in accounts)
+                and all(account.pw_uid == uid for account in accounts if account.pw_gid == gid))
+    except (KeyError, OSError):
+        return False
+
+
 def trusted_path_protected(info):
-    # Root or the current user owns each component; world writes are refused.
-    # Allow group writes only on current-user-owned directories, as in a 0775
-    # checkout. Group membership is not portable to check; regular files and
-    # other owners' directories retain protection against group writes.
+    # Root or the current user owns each component. Group writes require a
+    # current-user-owned directory with a verified user-private primary group.
     return (info.st_uid in (0, os.getuid()) and not info.st_mode & 0o002
             and (not info.st_mode & 0o020
-                 or (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid())))
+                 or (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                     and user_private_group(os.getuid(), info.st_gid))))
 
 
-def protected(info):
-    require(trusted_path_protected(info),
-            "trusted path has unprotected ownership or permissions")
+def protected(info, path=None):
+    if trusted_path_protected(info):
+        return
+    location = shlex.quote(str(path)) if path is not None else '<path>'
+    writes = info.st_mode & 0o022
+    fix = {0o022: 'go-w', 0o020: 'g-w', 0o002: 'o-w'}.get(writes)
+    remedy = "restore root or current-user ownership"
+    if fix:
+        remedy += f" and run chmod {fix} {location}"
+    require(False, f"trusted path {location} has unprotected ownership or permissions; {remedy}")
 
 
 def directory_fd(path, trusted=False):
     path = Path(path)
     require(path.is_absolute() and ".." not in path.parts, "canonical absolute path required")
+    current = Path("/")
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         if trusted:
-            protected(os.fstat(fd))
+            protected(os.fstat(fd), current)
         for part in path.parts[1:]:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
+            current = current / part
             if trusted:
-                protected(os.fstat(fd))
+                protected(os.fstat(fd), current)
         return fd
     except Exception:
         os.close(fd)
@@ -308,7 +340,7 @@ def file_fd(path, trusted=False, root_fd=None):
         result = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         if trusted:
             try:
-                protected(os.fstat(result))
+                protected(os.fstat(result), path)
             except Exception:
                 os.close(result)
                 raise
@@ -661,6 +693,7 @@ def capsule_tree_usage(members, prefix):
     paths = set()
     total = CAPSULE_RECEIPT_BYTES
     for member in members:
+        require(type(member.size) is int and member.size >= 0, "negative bundle archive member size")
         paths.update(capsule_member_paths(member, prefix))
         require(len(paths) + CAPSULE_RECEIPT_ENTRIES <= MAX_CAPSULE_ENTRIES,
                 "bundle archive member limit: capsule")
@@ -708,6 +741,7 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
                             return None
                         require(len(members) < (MAX_CAPSULE_ENTRIES + 1 if capsule else MAX_ARCHIVE_MEMBERS),
                                 "bundle archive member limit: " + name)
+                        require(type(member.size) is int and member.size >= 0, "negative bundle archive member size")
                         total += member.size
                         if not capsule and total > MAX_FILE:
                             return None
@@ -1681,7 +1715,8 @@ class OpenSSLBackend:
         require(self.key_path.is_absolute() and self.key_path == self.key_path.resolve() and not self.key_path.is_relative_to(input_root), "custodian key must be outside input root")
         for path in (*self.key_path.parents, self.key_path):
             info = path.lstat()
-            require(not stat.S_ISLNK(info.st_mode) and trusted_path_protected(info), "custodian key path protection refused")
+            require(not stat.S_ISLNK(info.st_mode), f"unprotected custodian key path {path}; replace the symlink with a protected path")
+            protected(info, path)
         info = self.key_path.stat()
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid() and not info.st_mode & 0o077, "custodian key ownership/permissions refused")
         # Key bytes stay in OpenSSL. No Python key read or key creation exists.
@@ -1767,10 +1802,8 @@ def main():
     require(policy.get("operation", "release") == args.operation, "policy operation differs from command")
     pinned_tools(policy, args.input_root)
     require(not args.output_root.exists(), "output root already exists")
-    for path in (args.output_root.parent, *args.output_root.parent.parents):
-        info = path.stat()
-        require(trusted_path_protected(info),
-                "output parent protection refused")
+    parent_fd = directory_fd(args.output_root.parent, trusted=True)
+    os.close(parent_fd)
     with tempfile.TemporaryDirectory(prefix=".elastos-signing-", dir=args.output_root.parent) as scratch:
         if args.model_catalog is not None:
             did = policy["publisher_did"]
