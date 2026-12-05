@@ -3655,6 +3655,50 @@ async fn community_attach_refuses_an_unstored_principal_before_any_publish() {
     assert_eq!(std::fs::read(&index).unwrap(), seeded.as_bytes());
 }
 
+/// The Library half of the same refusal. While the record is stored the
+/// launch grant and the signed Profile both resolve; once it is gone, Library
+/// admission refuses by the no-record sentence, nothing is published and the
+/// shared publish index keeps its bytes.
+#[cfg(unix)]
+#[tokio::test]
+async fn community_attach_library_admission_refuses_an_unstored_principal_without_publishing() {
+    let home = attach_fixture().await;
+    home.write("Documents/kept.txt", b"kept");
+    let index = home
+        .dir
+        .path()
+        .join("ElastOS/SystemServices/Library/published-cids.json");
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    std::fs::write(&index, b"shared index sentinel").unwrap();
+    let request = test_browser_request("localhost:61180", "null")
+        .header("x-elastos-home-token", home.token.as_str())
+        .body(())
+        .unwrap();
+    let context = gateway_home_token::require_home_launch_token_context(
+        home.dir.path(),
+        request.headers(),
+        CHAT_ROOM_CAPSULE_ID,
+    )
+    .unwrap();
+    let profile =
+        gateway_home_system::load_profile_authority_for_context(home.dir.path(), &context);
+    assert!(profile.unwrap().is_some());
+
+    crate::auth::r4_fixture::remove(home.dir.path(), &home.principal_id);
+    let refused =
+        crate::object_store::LibraryContext::existing(home.dir.path(), &home.principal_id);
+    assert_eq!(
+        refused.err().map(|error| error.to_string()),
+        Some(format!(
+            "principal '{}' has no stored record; its root cannot be chosen",
+            home.principal_id
+        ))
+    );
+    assert!(home.publishes().is_empty());
+    assert_eq!(home.port.test_live_unresolved_outgoing().unwrap(), 0);
+    assert_eq!(std::fs::read(&index).unwrap(), b"shared index sentinel");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn community_attach_request_id_stays_bound_to_its_file_and_publication() {
