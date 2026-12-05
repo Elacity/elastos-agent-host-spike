@@ -460,6 +460,39 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
       assert.equal(element("#home-publisher-trust-manage").hidden, true);
       assert.equal(timers.size, 0, "both pollers stop on expiry");
     }
+    await t.test("a Guest waiting refusal starts neither owner poller and keeps Home signed in", async () => {
+      shellAuth.stopHomeCliMintWatch();
+      expiry.clear();
+      activeToken = HOME;
+      setHomeAuthorityToken(HOME);
+      element("#home-unlock").hidden = true;
+      expiry.set(CLI_WAITING, "admin passkey required");
+      const before = seen.length;
+      const expiredBefore = authExpiredCalls;
+      await shellAuth.startHomeCliMintWatch();
+      await settle();
+      assert.equal(timers.size, 0);
+      assert.equal(seen.slice(before).filter((call) => call.url === TRUST_WAITING).length, 0);
+      assert.equal(core.homeAuthorityToken, HOME);
+      assert.equal(authExpiredCalls, expiredBefore);
+      assert.equal(element("#home-unlock").hidden, true);
+      assert.equal(element("#home-publisher-trust-manage").hidden, true);
+    });
+    for (const route of [CLI_WAITING, TRUST_WAITING]) {
+      await t.test(`owner policy 403 on ${route} stops both pollers and preserves the signed-in session`, async () => {
+        await signedIn();
+        const expiredBefore = authExpiredCalls;
+        expiry.set(route, route === CLI_WAITING ? "admin passkey required" : '{"error":"admin passkey required"}');
+        for (const poll of [...timers.values()]) poll();
+        await settle();
+        assert.equal(timers.size, 0);
+        assert.equal(core.homeAuthorityToken, HOME);
+        assert.equal(authExpiredCalls, expiredBefore);
+        assert.equal(element("#home-unlock").hidden, true);
+        assert.equal(element("#home-publisher-trust-manage").hidden, true);
+        assert.equal(element("#home-publisher-trust-prompt").hidden, true);
+      });
+    }
     for (const route of [LAUNCH, FRAME, TRUST_WAITING]) {
       await t.test(`real gateway 403 on ${route} opens Sign in directly`, async () => {
         await signedIn();

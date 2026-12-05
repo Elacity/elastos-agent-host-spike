@@ -19,6 +19,7 @@ export function createPublisherTrustPrompt({
   unschedule,
   fetchJson,
   onAuthExpired,
+  onOwnerDenied,
 }) {
   const panel = document.querySelector("#home-publisher-trust-prompt");
   const title = document.querySelector("#home-publisher-trust-title");
@@ -102,9 +103,11 @@ export function createPublisherTrustPrompt({
     } finally {
       // Keep Start locked until Undo's refreshed approval list is applied.
       if (current === generation) await refresh(false, true);
-      busy = false;
-      controls.forEach((node) => { node.disabled = false; });
-      panel.querySelectorAll("button").forEach((node) => { node.disabled = false; });
+      if (current === generation) {
+        busy = false;
+        controls.forEach((node) => { node.disabled = false; });
+        panel.querySelectorAll("button").forEach((node) => { node.disabled = false; });
+      }
     }
   }
   function identity(parent, row) {
@@ -185,6 +188,11 @@ export function createPublisherTrustPrompt({
     } catch (error) {
       if (current === generation && isHomeGatewayAuthExpired(error)) {
         expireAuth();
+        return;
+      }
+      if (current === generation && error?.status === 403) {
+        stop();
+        if (typeof onOwnerDenied === "function") onOwnerDenied();
         return;
       }
       if (current === generation) {
@@ -341,6 +349,8 @@ export function createPublisherTrustPrompt({
   });
   function stop() {
     generation += 1;
+    busy = false;
+    panel?.querySelectorAll("button").forEach((node) => { node.disabled = false; });
     if (timer !== null) unschedule(timer);
     timer = null;
     trustedCount = 0;

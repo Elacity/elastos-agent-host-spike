@@ -38,6 +38,7 @@ const publisherTrustPrompt = createPublisherTrustPrompt({
   unschedule: (timer) => window.clearInterval(timer),
   fetchJson,
   onAuthExpired: expireHomeAuthority,
+  onOwnerDenied: stopHomeCliMintWatch,
 });
 // Both pollers retire the same owner session before stopping either prompt.
 // A second in-flight refusal observes the cleared token and leaves Sign in open.
@@ -548,8 +549,10 @@ function noteOtherWaitingRequests(bound, pending) {
 }
 
 let cliMintGeneration = 0;
+let cliMintStarting = false;
 export function stopHomeCliMintWatch() {
   cliMintGeneration += 1;
+  cliMintStarting = false;
   publisherTrustStepUpHomeToken = "";
   publisherTrustPrompt.stop();
   window.clearInterval(cliMintTimer);
@@ -557,13 +560,21 @@ export function stopHomeCliMintWatch() {
   hideHomeCliMintPrompt();
 }
 
-export function startHomeCliMintWatch() {
-  publisherTrustPrompt.start();
-  if (cliMintTimer) return;
-  refreshHomeCliMintPrompt().catch(() => {});
-  cliMintTimer = window.setInterval(() => {
-    refreshHomeCliMintPrompt().catch(() => {});
-  }, 2000);
+export async function startHomeCliMintWatch() {
+  if (cliMintTimer || cliMintStarting) return;
+  cliMintStarting = true;
+  const current = cliMintGeneration;
+  try {
+    // The owner-only waiting summary proves access before either timer starts.
+    const owner = await refreshHomeCliMintPrompt();
+    if (current !== cliMintGeneration || !owner) return;
+    publisherTrustPrompt.start();
+    cliMintTimer = window.setInterval(() => {
+      refreshHomeCliMintPrompt().catch(() => {});
+    }, 2000);
+  } finally {
+    if (current === cliMintGeneration) cliMintStarting = false;
+  }
 }
 
 export async function refreshHomeCliMintPrompt() {
@@ -578,6 +589,8 @@ export async function refreshHomeCliMintPrompt() {
   } catch (error) {
     if (current === cliMintGeneration && isHomeGatewayAuthExpired(error)) {
       expireHomeAuthority();
+    } else if (current === cliMintGeneration && error?.status === 403) {
+      stopHomeCliMintWatch();
     }
     return;
   }
@@ -589,20 +602,21 @@ export async function refreshHomeCliMintPrompt() {
   const bound = boundRequestId();
   if (bound && pending.some((item) => readText(item.request_id) === bound)) {
     noteOtherWaitingRequests(bound, pending);
-    return;
+    return true;
   }
   if (bound) {
     hideHomeCliMintPrompt();
-    return;
+    return true;
   }
   if (pending.length === 0) {
     hideHomeCliMintPrompt();
-    return;
+    return true;
   }
   const picking = cliMintPrompt.dataset.mode === "pick" && !cliMintPrompt.hidden;
   const choiceKey = pending.map((item) => readText(item.request_id)).join(",");
-  if (picking && cliMintPrompt.dataset.choiceKey === choiceKey) return;
+  if (picking && cliMintPrompt.dataset.choiceKey === choiceKey) return true;
   showWaitingRequests(pending, picking);
+  return true;
 }
 
 function cliMintFailure(error) {

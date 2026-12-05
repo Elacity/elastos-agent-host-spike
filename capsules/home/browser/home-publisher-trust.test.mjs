@@ -306,3 +306,35 @@ test("approve presents the Home token captured before the passkey ceremony", asy
   assert.equal(element("#home-publisher-trust-status").textContent, "Publisher approved. Use Undo approval to remove this trust.");
   shellAuth.stopHomeCliMintWatch();
 });
+
+test("owner policy refusal stops publisher polling and keeps owner controls hidden without expiring Home", async () => {
+  const h = harness(); h.prompt.start(); await settle();
+  h.error(Object.assign(new Error("admin passkey required"), { status: 403, responseBody: '{"error":"admin passkey required"}' }));
+  await h.prompt.refresh();
+  assert.deepEqual(h.cleared, [1]);
+  assert.deepEqual(h.expired, []);
+  assert.equal(h.nodes.manage.hidden, true);
+  assert.equal(h.nodes.prompt.hidden, true);
+});
+
+test("stop resets controls and stale passkey completion cannot unlock a new session action", async () => {
+  const h = harness(); h.prompt.start(); await settle();
+  let oldProof; h.proof(() => new Promise((resolve) => { oldProof = resolve; }));
+  h.buttons()[0].click(); await settle();
+  assert.equal(h.nodes.dismiss.disabled, true);
+  h.prompt.stop();
+  assert.equal(h.nodes.dismiss.disabled, false);
+  h.prompt.start(); await settle();
+  assert.equal(h.nodes.manage.hidden, false);
+  let newProof; h.proof(() => new Promise((resolve) => { newProof = resolve; }));
+  h.buttons()[0].click(); await settle();
+  oldProof("old-proof"); await settle();
+  assert.equal(h.nodes.dismiss.disabled, true);
+  assert.equal(h.buttons()[0].disabled, true);
+  h.buttons()[0].click(); await settle();
+  assert.equal(h.proofs.length, 2, "new action stays busy after the old promise settles");
+  newProof("new-proof"); await settle();
+  assert.equal(h.nodes.dismiss.disabled, false);
+  assert.equal(h.calls.filter(([action]) => action === "approve").length, 1);
+  h.prompt.stop();
+});
