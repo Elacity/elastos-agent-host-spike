@@ -1551,14 +1551,15 @@ fn pipe_pair() -> Result<(OwnedFd, OwnedFd), BridgeError> {
     unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
 }
 
-/// The chain settings `config.rs` and `rpc.rs` used to read. Runtime copies
-/// only these names from its own environment. Empty values are left out.
-/// Nothing here is logged.
+/// The chain settings `config.rs`, `rpc.rs`, and `outbound_tls.rs` use.
+/// Runtime copies only these names from its own environment. Empty values
+/// are left out. Nothing here is logged.
 const CHAIN_OPERATOR_KEYS: &[&str] = &[
     "BASE_RPC_URL",
     "BITCOIN_REST_URL",
     "BITCOIN_RPC_USER",
     "BITCOIN_RPC_PASSWORD",
+    "ELASTOS_TLS_PQ",
 ];
 
 fn chain_operator_settings_from(lookup: impl Fn(&str) -> Option<String>) -> serde_json::Value {
@@ -7722,6 +7723,7 @@ int main(void) {
             "BASE_RPC_URL" => Some("https://base.example.test".to_string()),
             "BITCOIN_RPC_PASSWORD" => Some("secret-value".to_string()),
             "BITCOIN_REST_URL" => Some(String::new()),
+            "ELASTOS_TLS_PQ" => Some("off".to_string()),
             "OTHER" => Some("no".to_string()),
             _ => None,
         });
@@ -7736,9 +7738,15 @@ int main(void) {
                 .and_then(|value| value.as_str()),
             Some("secret-value")
         );
+        assert_eq!(
+            object
+                .get("ELASTOS_TLS_PQ")
+                .and_then(|value| value.as_str()),
+            Some("off")
+        );
         assert!(object.get("BITCOIN_REST_URL").is_none());
         assert!(object.get("OTHER").is_none());
-        assert_eq!(object.len(), 2);
+        assert_eq!(object.len(), 3);
         let source = include_str!("bridge.rs");
         let function = source
             .split("fn chain_operator_settings_from")

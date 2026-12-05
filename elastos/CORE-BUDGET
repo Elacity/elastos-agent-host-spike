@@ -115,4 +115,11 @@
 # Merged with main 2 Dec 2026: split A (13514) + KT3 c2.3 (+36) = 13550, measured on the merged tree.
 # -13: merged main (2 Dec 23:40); measured after the merge.
 # Merged confined worker, approved bundle start, and provider-fence supervision; measured 14,197 code lines on 3 Dec 2026.
-14197
+# Merge resolution retains slice 4 behavior through the non-core fence; measured on the merged tree.
+# +25: copy recovery keeps its liveness lock until content removal succeeds,
+# and explicitly unlocks a recovery descriptor before the next retry.
+# Measured 3 Dec 2026.
+# +1: forward ELASTOS_TLS_PQ in CHAIN_OPERATOR_KEYS so confined chain-provider
+# receives the TLS key-exchange kill switch through Init.
+# Merged main 5 Dec 2026 (after #1984): measured 14,198 code lines on the merged tree.
+14198

@@ -1,5 +1,5 @@
-//! Freeze both capsule call layers against docs/BUS_V2.md. Legacy and open
-//! entries preserve existing behavior; they grant no new Bus v2 scope.
+//! Freeze both capsule call layers against docs/BUS_V2.md. Legacy entries
+//! preserve v1 behavior; refused entries grant no Bus v2 scope.
 //! The independent no_tcpip_tripwire.rs keeps the no-TCP/IP boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -382,7 +382,7 @@ fn closed_list_row_error(columns: &[&str], row: &str) -> Option<String> {
     }
     if !matches!(
         columns[2],
-        "file" | "carrier" | "internal" | "legacy" | "open"
+        "file" | "carrier" | "internal" | "legacy" | "refused"
     ) {
         return Some(format!("invalid closed-list class: {row}"));
     }
@@ -579,6 +579,19 @@ fn wit_operations(wit: &str) -> Result<BTreeMap<String, BTreeSet<String>>, Strin
     } else {
         Err(errors.join("; "))
     }
+}
+
+#[test]
+fn closed_inventory_has_zero_open_rows() {
+    let contract = bus_v2_contract();
+    let open: Vec<_> = contract
+        .lines()
+        .filter(|row| row.starts_with('|'))
+        .filter(|row| table_columns(row).get(2) == Some(&"open"))
+        .collect();
+    assert!(open.is_empty(), "open host-call rows: {open:?}");
+    let row = "| mapped | open | undecided | peer | Message | gossip_send |";
+    assert!(closed_list_row_error(&table_columns(row), row).is_some());
 }
 
 #[test]

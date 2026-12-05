@@ -76,6 +76,7 @@ fn backend_client_with_socket(
     unix_socket: Option<&str>,
 ) -> std::result::Result<reqwest::Client, AdapterFault> {
     let mut builder = reqwest::Client::builder()
+        .use_preconfigured_tls(crate::outbound_tls::outbound_https_config())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(BACKEND_CONNECT_TIMEOUT_MS))
         .timeout(Duration::from_millis(timeout_ms));
@@ -5324,9 +5325,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let error = runtime
-            .block_on(reqwest::Client::new().get(&url).send())
-            .unwrap_err();
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(crate::outbound_tls::outbound_https_config())
+            .build()
+            .expect("reqwest accepts the outbound tls config");
+        let error = runtime.block_on(client.get(&url).send()).unwrap_err();
 
         let fault = map_reqwest_failure(error);
         assert_eq!(fault.error.class, ErrorClass::TransportInterrupted);
