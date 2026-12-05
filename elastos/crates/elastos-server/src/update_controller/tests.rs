@@ -6467,28 +6467,213 @@ fn linked_path_helper_unresolvable_current_keeps_controller_off() {
     assert_eq!(decision, None);
 }
 
-fn linked_ready_test_binary(repository: &Path, profile: &OsStr) -> &'static PathBuf {
+// The integration runner passes its outer selection. Direct library runs have
+// no prebuilt binary guarantee and use package shape when the variable is unset.
+fn linked_workspace_shape() -> bool {
+    std::env::var("ELASTOS_LINKED_JOURNEYS_SHAPE").as_deref() == Ok("workspace")
+}
+
+// Use the compiled lane's features: CARGO_FEATURE_* is only set for build scripts.
+fn linked_cargo_command(
+    ready_binary: bool,
+    workspace: bool,
+    profile: &OsStr,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO"));
+    command.arg(if ready_binary { "test" } else { "rustc" });
+    command
+        .arg("--manifest-path")
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(if ready_binary && workspace {
+                "../../Cargo.toml"
+            } else {
+                "Cargo.toml"
+            }),
+        );
+    if ready_binary && workspace {
+        // Include all test targets so resolver 2 includes workspace dev features.
+        command.args(["--workspace", "--no-run"]);
+    } else if ready_binary {
+        command.args(["-p", "elastos-server", "--bin", "elastos", "--no-run"]);
+    } else {
+        command.args(["-p", "elastos-server", "--example", "linked_start_fixture"]);
+    }
+    command
+        .args([
+            "--message-format=json",
+            "--locked",
+            "--offline",
+            "--jobs",
+            "1",
+        ])
+        .env_remove("CARGO_MAKEFLAGS");
+    // Cargo's package/build-script context describes this test, not the next
+    // build. ring tracks these variables and otherwise flips its fingerprint
+    // between outer and nested Cargo even when features and flags are equal.
+    for key in [
+        "CARGO_MANIFEST_DIR",
+        "CARGO_MANIFEST_PATH",
+        "CARGO_MANIFEST_LINKS",
+        "CARGO_CRATE_NAME",
+        "CARGO_BIN_NAME",
+        "CARGO_PRIMARY_PACKAGE",
+        "CARGO_TARGET_TMPDIR",
+        "OUT_DIR",
+    ] {
+        command.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if ["CARGO_PKG_", "CARGO_CFG_", "CARGO_FEATURE_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            command.env_remove(key);
+        }
+    }
+
+    if !cfg!(feature = "product-bundle") {
+        command.arg("--no-default-features");
+    }
+    if cfg!(feature = "prototype-agents") {
+        command.args([
+            "--features",
+            if ready_binary && workspace {
+                "elastos-server/prototype-agents"
+            } else {
+                "prototype-agents"
+            },
+        ]);
+    }
+    if profile != "debug" {
+        command.arg("--profile").arg(profile);
+    }
+    eprintln!("nested fixture Cargo: {command:?}; profile={profile:?}");
+    for key in [
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_BUILD_DIR",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_INCREMENTAL",
+        "RUSTC_WRAPPER",
+    ] {
+        eprintln!("{key}={:?}", std::env::var_os(key));
+    }
+    command
+}
+
+#[test]
+fn linked_cargo_commands_match_workspace_lane() {
+    for (ready_binary, workspace) in [(true, true), (true, false), (false, true), (false, false)] {
+        let command = linked_cargo_command(ready_binary, workspace, OsStr::new("debug"));
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        for flag in ["--locked", "--offline"] {
+            assert!(args.contains(&flag), "{args:?}");
+        }
+        for context in ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME", "OUT_DIR"] {
+            assert!(command
+                .get_envs()
+                .any(|(key, value)| key == context && value.is_none()));
+        }
+        assert_eq!(args.contains(&"--workspace"), ready_binary && workspace);
+        assert_eq!(args.contains(&"--no-run"), ready_binary);
+        assert_eq!(args.contains(&"--bin"), ready_binary && !workspace);
+        assert_eq!(
+            args.contains(&"--no-default-features"),
+            !cfg!(feature = "product-bundle")
+        );
+        let feature = if ready_binary && workspace {
+            "elastos-server/prototype-agents"
+        } else {
+            "prototype-agents"
+        };
+        assert_eq!(
+            args.windows(2).any(|pair| pair == ["--features", feature]),
+            cfg!(feature = "prototype-agents")
+        );
+        assert!(
+            !args.windows(2).any(|pair| pair == ["--profile", "test"]),
+            "{args:?}"
+        );
+        let custom = linked_cargo_command(ready_binary, workspace, OsStr::new("release"));
+        let args: Vec<_> = custom.get_args().collect();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == [OsStr::new("--profile"), OsStr::new("release")]));
+    }
+}
+
+fn assert_linked_dependencies_fresh(output: &std::process::Output) {
+    // Cargo prints "Compiling elastos-server" for the small example itself, too.
+    // JSON distinguishes that expected rebuild (fixture settings change) from
+    // rebuilding the large library or test executables we intend to reuse.
+    for message in String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        if message["reason"] == "compiler-artifact"
+            && message["target"]["name"] != "linked_start_fixture"
+        {
+            assert_eq!(
+                message["fresh"].as_bool(),
+                Some(true),
+                "linked fixture rebuilt a dependency: {message}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn linked_freshness_check_accepts_example_rebuild_but_rejects_library_rebuild() {
+    use std::os::unix::process::ExitStatusExt;
+    let output = |name: &str, fresh: bool| std::process::Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: serde_json::to_vec(&json!({
+            "reason": "compiler-artifact",
+            "target": { "name": name },
+            "fresh": fresh,
+        }))
+        .unwrap(),
+        stderr: Vec::new(),
+    };
+    assert_linked_dependencies_fresh(&output("linked_start_fixture", false));
+    for name in [
+        "elastos_server",
+        "elastos_runtime",
+        "elastos_provider_fence",
+        "ring",
+        "rustls",
+    ] {
+        assert_linked_dependencies_fresh(&output(name, true));
+        assert!(std::panic::catch_unwind(|| {
+            assert_linked_dependencies_fresh(&output(name, false));
+        })
+        .is_err());
+    }
+}
+
+fn linked_ready_test_binary(
+    repository: &Path,
+    workspace: bool,
+    profile: &OsStr,
+) -> &'static PathBuf {
     static BINARY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BINARY.get_or_init(|| {
-        let output = std::process::Command::new(env!("CARGO"))
+        if let Some(executable) = std::env::var_os("ELASTOS_LINKED_READY_TEST_EXE") {
+            let executable = PathBuf::from(executable);
+            assert!(
+                executable.is_absolute() && executable.is_file(),
+                "invalid ready test executable: {executable:?}"
+            );
+            return executable;
+        }
+        let output = linked_cargo_command(true, workspace, profile)
             .current_dir(repository)
-            .args(["test", "--manifest-path"])
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-            .args([
-                "-p",
-                "elastos-server",
-                "--bin",
-                "elastos",
-                "--no-run",
-                "--message-format=json",
-                "--locked",
-                "--offline",
-                "--jobs",
-                "1",
-                "--profile",
-            ])
-            .arg(profile)
-            .env_remove("CARGO_MAKEFLAGS")
             .output()
             .unwrap();
         assert!(
@@ -6496,6 +6681,10 @@ fn linked_ready_test_binary(repository: &Path, profile: &OsStr) -> &'static Path
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        print!("{}", String::from_utf8_lossy(&output.stderr));
+        if workspace {
+            assert_linked_dependencies_fresh(&output);
+        }
         String::from_utf8(output.stdout)
             .unwrap()
             .lines()
@@ -6518,7 +6707,8 @@ fn linked_ready_test_binary(repository: &Path, profile: &OsStr) -> &'static Path
 /// its signed payload fits the same Carrier content bound as a release.
 fn linked_start_binary(directory: &Path, version: &str) -> Vec<u8> {
     static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _build = BUILD.lock().unwrap();
+    let _build = BUILD.lock().unwrap_or_else(|error| error.into_inner());
+    let workspace = linked_workspace_shape();
     let harness = std::env::current_exe().unwrap();
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -6531,34 +6721,13 @@ fn linked_start_binary(directory: &Path, version: &str) -> Vec<u8> {
         .unwrap()
         .file_name()
         .unwrap();
-    let profile = if profile == "debug" {
-        OsStr::new("dev")
-    } else {
-        profile
-    };
     let test = |name: &str| format!("{}::{name}", module_path!().split_once("::").unwrap().1);
-    let output = std::process::Command::new(env!("CARGO"))
+    let output = linked_cargo_command(false, workspace, profile)
         .current_dir(repository)
-        .args(["rustc", "--manifest-path"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-        .args([
-            "-p",
-            "elastos-server",
-            "--example",
-            "linked_start_fixture",
-            "--message-format=json",
-            "--locked",
-            "--offline",
-            "--jobs",
-            "1",
-            "--profile",
-        ])
-        .arg(profile)
         .args(["--", "-C", "strip=debuginfo"])
-        .env_remove("CARGO_MAKEFLAGS")
         .env(
             "ELASTOS_LINKED_FIXTURE_READY_TEST_EXE",
-            linked_ready_test_binary(repository, profile),
+            linked_ready_test_binary(repository, workspace, profile),
         )
         .env("ELASTOS_LINKED_FIXTURE_VERSION", version)
         .env("ELASTOS_LINKED_FIXTURE_TEST_EXE", &harness)
@@ -6573,11 +6742,15 @@ fn linked_start_binary(directory: &Path, version: &str) -> Vec<u8> {
         .output()
         .unwrap();
     fs::write(directory.join("fixture-cargo.log"), &output.stderr).unwrap();
+    print!("{}", String::from_utf8_lossy(&output.stderr));
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    if workspace {
+        assert_linked_dependencies_fresh(&output);
+    }
     let executable = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
@@ -6585,6 +6758,7 @@ fn linked_start_binary(directory: &Path, version: &str) -> Vec<u8> {
         .find_map(|message| {
             if message["reason"] == "compiler-artifact"
                 && message["target"]["name"] == "linked_start_fixture"
+                && message["profile"]["test"].as_bool() == Some(false)
             {
                 message["executable"].as_str().map(PathBuf::from)
             } else {
