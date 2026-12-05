@@ -1430,7 +1430,10 @@ pub(super) async fn home_v2_frame(
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
-    if home_frame_guest(&state.data_dir, &context) {
+    // Documents is principal-scoped: a signed-in Guest reads the frame of
+    // the principal on this token. The route does not substitute another
+    // principal from the query. A proof binding that does not load is refused.
+    if home_frame_binding_unreadable(&state.data_dir, &context) {
         return (StatusCode::FORBIDDEN, "guest session").into_response();
     }
     let app = query.app.unwrap_or_default();
@@ -1443,7 +1446,8 @@ pub(super) async fn home_v2_frame(
 }
 
 /// Home submits a press as its verified principal through an attach shell.
-/// Only a refused session is retried: a lost answer can follow a consumed press.
+/// A signed-in Guest presses that same principal's frame. Only a refused
+/// session is retried: a lost answer can follow a consumed press.
 pub(super) async fn home_v2_press(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -1453,7 +1457,9 @@ pub(super) async fn home_v2_press(
         Ok(context) => context,
         Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
     };
-    if home_frame_guest(&state.data_dir, &context) {
+    // A loaded Guest presses their own frame. An unreadable proof binding
+    // is refused before the body, as a missing token is.
+    if home_frame_binding_unreadable(&state.data_dir, &context) {
         return (StatusCode::FORBIDDEN, "guest session").into_response();
     }
     let request = match crate::api::routes::read_press_request(request).await {
@@ -1501,20 +1507,17 @@ pub(super) async fn home_v2_press(
     (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response()
 }
 
-/// A token with no proof binding is the device owner. The launch-token
-/// verifier admits `proof_binding_id == None` only for schema
-/// `elastos.home.launch-token/v4`, and only as the device principal for
-/// `home` and `home-cli` (`gateway_home_token` proofless arm). Every other
-/// verified token carries a binding. A missing binding is therefore the
-/// owner, and this function returns false.
-fn home_frame_guest(data_dir: &std::path::Path, context: &HomeLaunchTokenContext) -> bool {
+/// A token with no proof binding is the device owner. Every other verified
+/// token carries a binding. Documents is not owner-only, so a loaded Guest
+/// is admitted. A binding that does not load is refused.
+fn home_frame_binding_unreadable(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> bool {
     let Some(id) = context.proof_binding_id() else {
         return false;
     };
-    !matches!(
-        crate::auth::load_principal_for_proof_binding(data_dir, id),
-        Ok(principal) if principal.role != crate::auth::RuntimePrincipalRole::Guest
-    )
+    crate::auth::load_principal_for_proof_binding(data_dir, id).is_err()
 }
 
 type FrameFlight = (tokio::sync::Notify, Mutex<Option<Option<String>>>);
@@ -11786,11 +11789,11 @@ mod service_decision_ticket_tests {
 }
 
 #[cfg(test)]
-mod home_frame_guest_tests {
-    use super::{home_frame_guest, HomeLaunchTokenContext};
+mod home_frame_binding_tests {
+    use super::{home_frame_binding_unreadable, HomeLaunchTokenContext};
 
     #[test]
-    fn a_principal_load_error_fails_closed() {
+    fn a_principal_load_error_fails_closed_and_an_unbound_owner_is_admitted() {
         let dir = tempfile::tempdir().unwrap();
         let missing = HomeLaunchTokenContext::for_test(
             "owner",
@@ -11799,7 +11802,7 @@ mod home_frame_guest_tests {
             "grant",
             crate::auth::PrincipalKind::Human,
         );
-        assert!(home_frame_guest(dir.path(), &missing));
+        assert!(home_frame_binding_unreadable(dir.path(), &missing));
         let unbound = HomeLaunchTokenContext::for_test(
             "owner",
             "session",
@@ -11807,6 +11810,6 @@ mod home_frame_guest_tests {
             "grant",
             crate::auth::PrincipalKind::Human,
         );
-        assert!(!home_frame_guest(dir.path(), &unbound));
+        assert!(!home_frame_binding_unreadable(dir.path(), &unbound));
     }
 }

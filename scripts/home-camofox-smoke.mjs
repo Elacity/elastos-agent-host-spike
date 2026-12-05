@@ -1330,7 +1330,7 @@ async function main() {
         state,
       );
 
-      // Shared-text refusal is covered by documents-entrypaths.test.mjs; the Documents web receiver is retired.
+      // Shared text opens in Library; documents-entrypaths.test.mjs covers that handoff. The Documents web receiver is retired.
     });
 
     // Removed Documents delete and unknown-DID editor steps: the web editor is retired.

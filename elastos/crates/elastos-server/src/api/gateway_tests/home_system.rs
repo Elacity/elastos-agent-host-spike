@@ -264,10 +264,13 @@ async fn home_frame_comes_from_the_managed_runtime() {
     );
 
     let (guest_status, guest_body) = frame_body(&app, &guest.home_token, &app_query).await;
-    assert_eq!(guest_status, StatusCode::FORBIDDEN, "{guest_body}");
-    assert!(
-        guest_body.contains("guest session"),
-        "a guest token can't read the route, got {guest_body}"
+    assert_eq!(guest_status, StatusCode::OK, "{guest_body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&guest_body).unwrap()["nodes"]
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "a guest reads their own frame, not this owner's, got {guest_body}"
     );
 
     let refusal = runtime_frame_refusal(&api_url, secret).await;
@@ -467,7 +470,6 @@ async fn home_press_requires_home_authority_and_preserves_press_refusals() {
     let body = json!({ "app": handle.id.0, "revision": current, "action": "save",
         "principal": owner.principal_id });
     for (token, origin) in [
-        (guest.home_token.as_str(), "http://localhost:61180"),
         (app_token.as_str(), "http://localhost:61180"),
         (app_token.as_str(), "null"),
         (gui_token.as_str(), "null"),
@@ -494,6 +496,18 @@ async fn home_press_requires_home_authority_and_preserves_press_refusals() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
     assert!(answer.contains("another principal"), "{answer}");
+    let (status, answer) = press_body(
+        &app,
+        &guest.home_token,
+        Some("http://localhost:61180"),
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(
+        answer.contains("another principal"),
+        "a guest press of another person's frame is refused: {answer}"
+    );
     let mut stale = body.clone();
     stale["revision"] = json!(old);
     let (status, answer) = press_body(
@@ -665,7 +679,7 @@ async fn home_press_refuses_guest_app_and_foreign_origin_before_runtime_access()
     let app = gateway_router(test_state(dir.path()));
     let body = json!({ "app": "documents", "revision": 1, "action": "save" });
     for (token, origin) in [
-        (guest.home_token.as_str(), Some("http://localhost:61180")),
+        (guest.home_token.as_str(), Some("http://elsewhere.invalid")),
         (app_token.as_str(), Some("http://localhost:61180")),
         (app_token.as_str(), Some("null")),
         (gui_token.as_str(), Some("null")),
@@ -720,6 +734,199 @@ async fn home_press_refuses_guest_app_and_foreign_origin_before_runtime_access()
         StatusCode::BAD_GATEWAY,
         "the owner reaches the unavailable Runtime: {answer}"
     );
+    let (guest_status, guest_answer) = press_body(
+        &app,
+        &guest.home_token,
+        Some("http://localhost:61180"),
+        &body,
+    )
+    .await;
+    assert_eq!(
+        guest_status,
+        StatusCode::BAD_GATEWAY,
+        "a signed-in guest reaches the unavailable Runtime for their own press: {guest_answer}"
+    );
+}
+
+#[cfg(unix)]
+async fn started_v2_resident(
+    provider: &Arc<elastos_compute::providers::ComponentProvider>,
+) -> elastos_compute::CapsuleHandle {
+    use elastos_compute::ComputeProvider;
+
+    let bytes = wat::parse_str(include_str!(
+        "../../../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/components/bus-v1/capsule.json");
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    let handle = provider.load_admitted(bytes, manifest).await.unwrap();
+    ComputeProvider::start(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    handle
+}
+
+#[cfg(unix)]
+async fn register_documents_resident(runtime: &crate::runtime::Runtime, id: &str, principal: &str) {
+    runtime.hold_capsule_registry_for_test().await.insert(
+        id.to_string(),
+        crate::runtime::RunningCapsuleInfo {
+            id: id.to_string(),
+            name: "documents".into(),
+            status: "running".into(),
+            capsule_type: elastos_common::CapsuleType::Wasm,
+            handle: None,
+            session_id: id.to_string(),
+            principal: Some(principal.to_string()),
+            cause: None,
+            ended_at: None,
+        },
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guest_reads_and_presses_their_own_documents_frame() {
+    use elastos_compute::providers::bus2_ui::{Block, Span};
+    use elastos_compute::ComputeProvider;
+
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let guest = passkey_authority_with_name_role(
+        dir.path(),
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
+    let owner_handle = started_v2_resident(&provider).await;
+    let guest_handle = started_v2_resident(&provider).await;
+    let note = |text: &str| {
+        vec![
+            Block::text(text),
+            Block::Button {
+                action: "save".into(),
+                spans: vec![Span::Plain("Save".into())],
+                grant: None,
+                disabled: false,
+            },
+        ]
+    };
+    provider.testing_store_v2_frame(
+        &owner_handle.id.0,
+        Some(owner.principal_id.as_str()),
+        note("owner note"),
+    );
+    provider.testing_store_v2_frame(
+        &guest_handle.id.0,
+        Some(guest.principal_id.as_str()),
+        note("guest note"),
+    );
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage.await.unwrap()),
+        Vec::new(),
+        Some(provider.clone()),
+    ));
+    register_documents_resident(&runtime, &owner_handle.id.0, &owner.principal_id).await;
+    register_documents_resident(&runtime, &guest_handle.id.0, &guest.principal_id).await;
+    let secret = "guest-documents-frame";
+    let (api_url, runtime_task, _, _, _) = spawn_frame_runtime(runtime, secret).await;
+    write_frame_coords(dir.path(), &api_url, secret);
+    let app = gateway_router(test_state(dir.path()));
+
+    let (guest_status, guest_body) = frame_body(&app, &guest.home_token, "app=documents").await;
+    assert_eq!(guest_status, StatusCode::OK, "{guest_body}");
+    assert!(
+        guest_body.contains("guest note"),
+        "the guest sees their own document, got {guest_body}"
+    );
+    assert!(
+        !guest_body.contains("owner note"),
+        "the guest does not see the owner's document, got {guest_body}"
+    );
+    let (owner_status, owner_body) = frame_body(&app, &owner.home_token, "app=documents").await;
+    assert_eq!(owner_status, StatusCode::OK, "{owner_body}");
+    assert!(owner_body.contains("owner note"), "{owner_body}");
+    assert!(!owner_body.contains("guest note"), "{owner_body}");
+    let (foreign_status, foreign_body) = frame_body(
+        &app,
+        &guest.home_token,
+        &format!("app={}", owner_handle.id.0),
+    )
+    .await;
+    assert_eq!(foreign_status, StatusCode::OK, "{foreign_body}");
+    assert!(
+        !foreign_body.contains("owner note"),
+        "naming the owner's resident does not reveal it, got {foreign_body}"
+    );
+
+    let guest_frame: serde_json::Value = serde_json::from_str(&guest_body).unwrap();
+    let revision = guest_frame["revision"].as_u64().unwrap();
+    let press = json!({ "app": "documents", "revision": revision, "action": "save" });
+    let (press_status, press_answer) = press_body(
+        &app,
+        &guest.home_token,
+        Some("http://localhost:61180"),
+        &press,
+    )
+    .await;
+    assert_eq!(press_status, StatusCode::NO_CONTENT, "{press_answer}");
+    let (again_status, again_answer) = press_body(
+        &app,
+        &guest.home_token,
+        Some("http://localhost:61180"),
+        &press,
+    )
+    .await;
+    assert_eq!(again_status, StatusCode::CONFLICT, "{again_answer}");
+    assert_eq!(again_answer, "the button was already pressed");
+    let stolen = json!({
+        "app": owner_handle.id.0,
+        "revision": revision,
+        "action": "save",
+    });
+    let (stolen_status, stolen_answer) = press_body(
+        &app,
+        &guest.home_token,
+        Some("http://localhost:61180"),
+        &stolen,
+    )
+    .await;
+    assert_eq!(stolen_status, StatusCode::CONFLICT, "{stolen_answer}");
+    assert_eq!(stolen_answer, "the frame belongs to another principal");
+    let owner_frame: serde_json::Value = serde_json::from_str(&owner_body).unwrap();
+    let owner_press = json!({
+        "app": "documents",
+        "revision": owner_frame["revision"].as_u64().unwrap(),
+        "action": "save",
+    });
+    let (owner_press_status, owner_press_answer) = press_body(
+        &app,
+        &owner.home_token,
+        Some("http://localhost:61180"),
+        &owner_press,
+    )
+    .await;
+    assert_eq!(
+        owner_press_status,
+        StatusCode::NO_CONTENT,
+        "the owner's button is still unpressed: {owner_press_answer}"
+    );
+
+    ComputeProvider::stop(provider.as_ref(), &guest_handle)
+        .await
+        .unwrap();
+    ComputeProvider::stop(provider.as_ref(), &owner_handle)
+        .await
+        .unwrap();
+    runtime_task.abort();
+    let _ = runtime_task.await;
 }
 
 #[cfg(unix)]

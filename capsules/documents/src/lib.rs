@@ -442,7 +442,6 @@ impl Session {
         if !uri.starts_with("localhost://")
             || uri.len() <= "localhost://".len()
             || control_refusal(&uri).is_some()
-            || uri.chars().any(char::is_whitespace)
         {
             return Err(BusError::Invalid(
                 "document requires a localhost URI".into(),
@@ -533,6 +532,27 @@ mod tests {
             .is_err());
         assert!(Session::default()
             .accept_uri(b"https://example.com/a.md".to_vec())
+            .is_err());
+    }
+    #[test]
+    fn a_space_in_the_file_or_folder_name_is_a_document_uri() {
+        assert_eq!(
+            Session::default()
+                .accept_uri(b"localhost://Users/self/New File.txt".to_vec())
+                .unwrap(),
+            "localhost://Users/self/New File.txt"
+        );
+        assert_eq!(
+            Session::default()
+                .accept_uri(b"localhost://Users/self/Meeting Notes/plan.md".to_vec())
+                .unwrap(),
+            "localhost://Users/self/Meeting Notes/plan.md"
+        );
+        assert!(Session::default()
+            .accept_uri(b"localhost://Users/self/bad\rname.md".to_vec())
+            .is_err());
+        assert!(Session::default()
+            .accept_uri(b"localhost://Users/self/bad\0name.md".to_vec())
             .is_err());
     }
     #[test]

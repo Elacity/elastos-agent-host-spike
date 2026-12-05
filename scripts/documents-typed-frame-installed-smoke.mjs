@@ -178,10 +178,100 @@ try {
     assert.equal(response.status(), 404);
     assert.equal(await response.text(), "web_projection_removed: documents");
   }
+  const spacedUri = await writeDocument("New File.txt", "# New File\n\nA name with a space.\n");
+  assert(spacedUri.endsWith("/New File.txt"));
+  const spaced = await launch("documents", { uri: spacedUri });
+  assert.equal(spaced.launch_status, "launched");
+  await page.locator('#home-v2-frame[data-app="documents"]').getByText("New File", { exact: true }).waitFor({ timeout: 60000 });
+  const spacedFrame = await readFrame();
+  assert(JSON.stringify(spacedFrame.nodes).includes("A name with a space."));
   await page.screenshot({ path: join(evidence, "documents-desktop.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: join(evidence, "documents-phone.png"), fullPage: true });
-  writeFileSync(join(evidence, "documents-installed.json"), JSON.stringify({ source: receipt.source, installation_receipt_sha256: sha(join(data, "receipts/source-home-installation.json")), runtime_sha256: sha(join(data, "bin/elastos")), component_sha256: sha(wasm), first_revision: before.revision, pressed_revision: after.revision, keyboard: "Tab/Enter", web_refusal: "web_projection_removed: documents" }) + "\n");
+  const system = await launch("system");
+  const systemToken = new URLSearchParams(new URL(system.route, base).hash.slice(1)).get("home_token");
+  assert.ok(systemToken, "system launch carries a Home token");
+  const enabled = await context.request.post(`${base}/api/apps/system/access/guest-registration`, {
+    headers: { "x-elastos-home-token": systemToken, origin: "null", "content-type": "application/json" },
+    data: { enabled: true },
+  });
+  assert.equal(enabled.status(), 200, await enabled.text());
+  const guestContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  let guestRole = "";
+  try {
+    const guestPage = await guestContext.newPage();
+    const guestCdp = await guestContext.newCDPSession(guestPage);
+    await guestCdp.send("WebAuthn.enable");
+    await guestCdp.send("WebAuthn.addVirtualAuthenticator", { options: {
+      protocol: "ctap2", transport: "internal", hasResidentKey: true,
+      hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
+    } });
+    assert((await guestPage.goto(`${base}/home/`)).ok());
+    await guestPage.locator("#home-unlock-create").waitFor({ state: "visible", timeout: 60000 });
+    await guestPage.locator("#home-unlock-create").click();
+    await guestPage.locator("#home-unlock-name").fill("Documents guest");
+    const registered = guestPage.waitForResponse(r => r.url().endsWith("/api/auth/passkey/register/complete"));
+    await guestPage.locator("#home-unlock-primary").click();
+    assert((await registered).ok());
+    await guestPage.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
+    const guestShell = await (await guestPage.locator("#active-shell-frame").elementHandle()).contentFrame();
+    await guestShell.locator("#desktop").waitFor({ state: "visible" });
+    if (await guestShell.locator("#setup-sheet").isVisible()) await guestShell.locator("#setup-sheet-close").click();
+    const guestHomeToken = await guestPage.locator("#active-shell-frame").evaluate((frame) => {
+      const route = frame.dataset.route || frame.getAttribute("src") || "";
+      const hash = new URL(route, location.href).hash.replace(/^#/, "");
+      return new URLSearchParams(hash).get("home_token") || "";
+    });
+    assert.ok(guestHomeToken, "guest shell keeps a Home token");
+    const guestLaunch = async (target, query = {}) => {
+      const response = guestPage.waitForResponse(r => r.url().endsWith("/api/apps/home/launch") && r.request().postDataJSON().target === target);
+      await guestShell.evaluate(({ target, query, homeToken }) => parent.postMessage({
+        type: "home:launch-target", requestId: `guest-${target}`, target, query, homeToken,
+      }, "*"), { target, query, homeToken: guestHomeToken });
+      const result = await response;
+      const text = await result.text();
+      assert.equal(result.status(), 200, text);
+      return JSON.parse(text);
+    };
+    const guestLibrary = await guestLaunch("library");
+    const guestLibraryToken = new URLSearchParams(new URL(guestLibrary.route, base).hash.slice(1)).get("home_token");
+    assert.ok(guestLibraryToken, "guest Library launch carries a Home token");
+    const guestSystem = await guestLaunch("system");
+    const guestSystemToken = new URLSearchParams(new URL(guestSystem.route, base).hash.slice(1)).get("home_token");
+    assert.ok(guestSystemToken, "guest System launch carries a Home token");
+    const guestSummary = await guestContext.request.get(`${base}/api/apps/system/summary`, {
+      headers: { "x-elastos-home-token": guestSystemToken, origin: "null" },
+    });
+    const guestSummaryText = await guestSummary.text();
+    assert.equal(guestSummary.status(), 200, guestSummaryText);
+    const guestAccess = JSON.parse(guestSummaryText).access;
+    guestRole = guestAccess.role;
+    assert.equal(guestRole, "guest");
+    assert.notEqual(guestAccess.localhost_root, home.browser_state.localhost_root);
+    const guestUri = `${guestAccess.localhost_root}/Documents/Guest Notes.md`;
+    const guestWrite = await guestContext.request.post(`${base}/api/provider/object/write`, { headers: {
+      "x-elastos-home-token": guestLibraryToken, origin: "null", referer: `${base}/apps/library/`,
+    }, data: { uri: guestUri, data: Buffer.from("# Guest Notes\n\nGuest principal file.\n").toString("base64") } });
+    assert.equal(guestWrite.status(), 200, await guestWrite.text());
+    const guestDocuments = await guestLaunch("documents", { uri: guestUri });
+    assert.equal(guestDocuments.attach_kind, "component");
+    assert.equal(guestDocuments.launch_status, "launched");
+    await guestPage.locator('#home-v2-frame[data-app="documents"]').getByText("Guest Notes", { exact: true }).waitFor({ timeout: 60000 });
+    const guestFrame = await guestPage.evaluate(async () => {
+      const { fetchJson } = await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b");
+      return fetchJson("/api/apps/home/frame?app=documents");
+    });
+    const guestText = JSON.stringify(guestFrame.nodes);
+    assert(guestText.includes("Guest principal file."));
+    assert(!guestText.includes("A name with a space."));
+    const guestPress = guestPage.waitForResponse(r => r.url().endsWith("/api/apps/home/press"));
+    await guestPage.locator("#home-v2-frame").getByRole("button", { name: "Outline", exact: true }).click();
+    assert.equal((await guestPress).status(), 204);
+    await guestPage.locator("#home-v2-frame").getByText("Document outline", { exact: true }).waitFor();
+  } finally {
+    await guestContext.close();
+  }
+  writeFileSync(join(evidence, "documents-installed.json"), JSON.stringify({ source: receipt.source, installation_receipt_sha256: sha(join(data, "receipts/source-home-installation.json")), runtime_sha256: sha(join(data, "bin/elastos")), component_sha256: sha(wasm), first_revision: before.revision, pressed_revision: after.revision, keyboard: "Tab/Enter", web_refusal: "web_projection_removed: documents", spaced_name: "New File.txt", guest_role: guestRole }) + "\n");
   console.log("[documents-typed-frame-installed] PASS");
 } finally {
   await browser.close();

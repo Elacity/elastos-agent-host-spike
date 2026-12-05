@@ -143,37 +143,13 @@ export function requestHomeSharedContent({ context, data, prompt, fetchJson }) {
 }
 
 // Read only the verified local gateway after the person chooses Open/Get.
-// Raw CID responses use application/octet-stream, so inspect a bounded sample.
-export async function openHomeSharedFile({ cid, uri, name }, { openTarget, fetchLocal = globalThis.fetch, signal } = {}) {
+// Text and binary shared files both open in Library with this cid and name.
+export async function openHomeSharedFile({ cid, name }, { openTarget, fetchLocal = globalThis.fetch, signal } = {}) {
   const response = await fetchLocal(`/content/${encodeURIComponent(cid)}`, { cache: "no-store", signal });
   if (!response.ok) throw new Error("Could not read the local file");
-  const reader = response.body.getReader();
-  const sample = new Uint8Array(4096);
-  let length = 0, complete = false;
-  try {
-    while (length < sample.length) {
-      const { value, done } = await reader.read();
-      if (done) { complete = true; break; }
-      const part = value.subarray(0, sample.length - length);
-      sample.set(part, length);
-      length += part.length;
-    }
-  } finally {
-    await reader.cancel();
-  }
-  const bytes = sample.subarray(0, length);
-  let text = false;
-  try {
-    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: !complete });
-    text = !/[\x00-\x08\x0b\x0e-\x1f\x7f]/.test(decoded) && !decoded.startsWith("%PDF-");
-  } catch (_) { /* Binary content opens in Library. */ }
+  await response.body?.cancel();
   if (signal?.aborted) return;
   const fileName = sharedFileName(name);
-  if (text) {
-    const error = new Error("Documents cannot open elastos:// shared text yet. Open the shared file in Library to download it.");
-    error.code = "documents_shared_text_unsupported";
-    throw error;
-  }
   return openTarget("library", {
     query: { cid, ...(fileName ? { name: fileName } : {}) },
   });
@@ -271,7 +247,6 @@ export function createHomeExternalLinkPrompt({
       check_failed: "Home could not check this file. Try again.",
       get_failed: "Home could not get this file. Try again.",
       open_failed: "Home could not open this file. Try again.",
-      documents_shared_text_unsupported: "Documents cannot open elastos:// shared text yet. Open the shared file in Library to download it.",
     };
     status.textContent = messages[state] || "";
     status.hidden = !status.textContent;
@@ -313,9 +288,9 @@ export function createHomeExternalLinkPrompt({
         request.result = result;
         request.state = result.state === "sender_offline" ? "available" : result.state;
       }
-    } catch (error) {
+    } catch {
       if (!current()) return;
-      request.state = error?.code === "documents_shared_text_unsupported" ? "documents_shared_text_unsupported" : state === "local" || request.state === "local" ? "open_failed"
+      request.state = state === "local" || request.state === "local" ? "open_failed"
         : state === "available" ? "get_failed" : "check_failed";
     }
     if (current()) {

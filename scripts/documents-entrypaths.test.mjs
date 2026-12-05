@@ -30,19 +30,26 @@ for (const path of ["../capsules/home/browser/home-shell-host.js", "../capsules/
 const cid = `bafybei${"a".repeat(52)}`;
 const uri = `elastos://${cid}`;
 const fetchText = async () => new Response("# Shared text");
-test("shared text refuses by name before any component launch", async () => {
-  await assert.rejects(openHomeSharedFile({ cid, uri, name: "shared.md" }, {
+test("shared text opens in Library with its cid and name", async () => {
+  let opened;
+  await openHomeSharedFile({ cid, uri, name: "shared.md" }, {
     fetchLocal: fetchText,
-    openTarget: () => assert.fail("unsupported shared text must not launch an empty component"),
-  }), error => error.code === "documents_shared_text_unsupported" && /Documents.*elastos:\/\//.test(error.message));
+    openTarget: (...args) => { opened = args; },
+  });
+  assert.equal(opened[0], "library");
+  assert.deepEqual(opened[1].query, { cid, name: "shared.md" });
 });
-test("shared-text refusal is visible in the actual Home link sheet", async () => {
+test("the Home link sheet opens shared text in Library", async () => {
   const node = () => ({ hidden: true, textContent: "", disabled: false, setAttribute() {}, addEventListener(type, fn) { this[type] = fn; }, focus() {} });
   const names = ["root", "appName", "host", "address", "openButton", "cancelButton", "eyebrow", "title", "asker", "size", "status"];
   const nodes = Object.fromEntries(names.map(name => [name, node()]));
   let now = 0;
+  let opened;
   const prompt = createHomeExternalLinkPrompt({ ...nodes, now: () => now,
-    openSharedFile: file => openHomeSharedFile(file, { fetchLocal: fetchText, openTarget: () => assert.fail("empty launch") }),
+    openSharedFile: file => openHomeSharedFile(file, {
+      fetchLocal: fetchText,
+      openTarget: (...args) => { opened = args; },
+    }),
     windowRef: { addEventListener() {} },
   });
   const request = prompt.begin({ uri, name: "shared.md", appId: "chat-room", homeToken: "fixture", kind: "shared" });
@@ -51,14 +58,21 @@ test("shared-text refusal is visible in the actual Home link sheet", async () =>
   nodes.root.pointerdown({ isTrusted: true, button: 0, pointerId: 1, pointerType: "mouse" });
   await nodes.openButton.click({ isTrusted: true, detail: 1, pointerId: 1, pointerType: "mouse" });
   await new Promise(setImmediate);
-  assert.equal(nodes.status.hidden, false);
-  assert.match(nodes.status.textContent, /Documents.*elastos:\/\//);
-  assert.equal(nodes.cancelButton.textContent, "OK");
+  assert.equal(opened[0], "library");
+  assert.deepEqual(opened[1].query, { cid, name: "shared.md" });
+  assert.equal(nodes.root.hidden, true);
 });
 test("binary shared files still open in Library", async () => {
   let opened;
   await openHomeSharedFile({ cid, uri, name: "file.pdf" }, { fetchLocal: async () => new Response("%PDF-1.7"), openTarget: (...args) => { opened = args; } });
   assert.equal(opened[0], "library");
+  assert.deepEqual(opened[1].query, { cid, name: "file.pdf" });
+});
+test("a shared file that is not on this Home does not open Library", async () => {
+  await assert.rejects(openHomeSharedFile({ cid, uri, name: "shared.md" }, {
+    fetchLocal: async () => new Response("missing", { status: 404 }),
+    openTarget: () => assert.fail("missing file must not open Library"),
+  }), /Could not read the local file/);
 });
 test("Home and Library clean a shared file name alike, within 200 UTF-8 bytes", () => {
   const cases = [
