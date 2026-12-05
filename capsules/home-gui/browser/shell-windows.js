@@ -1573,6 +1573,10 @@ export function openTarget(targetId, options = {}) {
         requireWindowHooks().requestHomeUnlock?.();
         return;
       }
+      if (error && !error.userMessage) {
+        const text = refusalText(error);
+        if (text) error.userMessage = text;
+      }
       console.error(`failed to open ${targetId}`, error);
       renderTargetLaunchError(targetId, error);
     })
@@ -1728,11 +1732,7 @@ async function createBrowserTargetWindow(targetId, options = {}) {
   launched.title = canonicalTargetTitle(launched.target, launched.title);
   if (launched.attach_kind === "component") {
     if (launchDidFail(launched)) {
-      throw new Error(
-        typeof launched.launch_detail === "string" && launched.launch_detail.trim() !== ""
-          ? launched.launch_detail.trim()
-          : `launch status: ${launched.launch_status}`,
-      );
+      throw launchFailureError(launched);
     }
     return null;
   }
@@ -1740,11 +1740,7 @@ async function createBrowserTargetWindow(targetId, options = {}) {
     throw new Error(`unsupported attach kind: ${launched.attach_kind || "unknown"}`);
   }
   if (launched.target !== SYSTEM_APP_ID && launchDidFail(launched)) {
-    throw new Error(
-      typeof launched.launch_detail === "string" && launched.launch_detail.trim() !== ""
-        ? launched.launch_detail.trim()
-        : `launch status: ${launched.launch_status}`,
-    );
+    throw launchFailureError(launched);
   }
   const offset = browserWindowEntries().length;
   const restoredPlacement = options.restoredPlacement || null;
@@ -1836,6 +1832,39 @@ export function attachAuthorizedTarget(launched) {
     authorizedLaunch: launched,
     query,
   });
+}
+
+function launchFailureError(launched) {
+  const detail = typeof launched.launch_detail === "string" && launched.launch_detail.trim() !== ""
+    ? launched.launch_detail.trim()
+    : `launch status: ${launched.launch_status}`;
+  const error = new Error(detail);
+  if (
+    launched.target === "documents"
+    && detail.includes("documents launch requires a selected document")
+  ) {
+    error.userMessage = "Open a file from Library.";
+  }
+  return error;
+}
+
+function refusalText(error) {
+  if (typeof error?.userMessage === "string" && error.userMessage.trim() !== "") {
+    return error.userMessage;
+  }
+  const message = typeof error?.message === "string" ? error.message : "";
+  const start = message.indexOf("{");
+  if (start >= 0) {
+    try {
+      const parsed = JSON.parse(message.slice(start));
+      if (typeof parsed.error === "string" && parsed.error.trim() !== "") {
+        return parsed.error.trim();
+      }
+    } catch {
+      return "";
+    }
+  }
+  return "";
 }
 
 function launchDidFail(launched) {

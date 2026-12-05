@@ -156,6 +156,23 @@ try {
   const overPress = page.waitForResponse(r => r.url().endsWith("/api/apps/home/press"));
   await page.locator("#home-v2-frame").getByRole("button", { name: "Outline", exact: true }).click();
   assert.equal((await overPress).status(), 204);
+  const close = page.locator('#home-v2-frame > [data-frame-part="close"]');
+  await close.waitFor({ state: "visible" });
+  await close.click();
+  await page.locator("#home-v2-frame").waitFor({ state: "hidden" });
+  const kept = await readFrame();
+  assert(JSON.stringify(kept.nodes).includes("over the read cap"), "Close leaves the Documents resident");
+  const again = await launch("documents", { uri: overUri });
+  assert.equal(again.launch_status, "launched");
+  await page.locator('#home-v2-frame[data-app="documents"]').getByText("over the read cap").waitFor({ timeout: 60000 });
+  await shell.locator("#desktop").click();
+  await page.keyboard.press("Escape");
+  await page.locator("#home-v2-frame").waitFor({ state: "hidden" });
+  const keptAfterEscape = await readFrame();
+  assert(
+    JSON.stringify(keptAfterEscape.nodes).includes("over the read cap"),
+    "Escape leaves the Documents resident",
+  );
   for (const path of ["/apps/documents/", "/apps/documents/documents.js"]) {
     const response = await context.request.get(base + path);
     assert.equal(response.status(), 404);

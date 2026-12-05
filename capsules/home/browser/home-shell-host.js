@@ -263,6 +263,17 @@ function dismissHomeV2Frame() {
   showV2App("");
 }
 
+function acceptDesktopEscape(context, data) {
+  if (!data || data.type !== "home:dismiss-v2-frame") return false;
+  if (!context || context.kind !== "shell-frame" || context.targetId !== "home-gui") {
+    return false;
+  }
+  const keys = Object.keys(data).sort().join(",");
+  if (keys !== "homeToken,type") return false;
+  dismissHomeV2Frame();
+  return true;
+}
+
 function onHomeV2FrameEscape(event) {
   if (!shownV2App || !homeV2Frame || homeV2Frame.hidden) return;
   if (!event || event.key !== "Escape") return;
@@ -1997,6 +2008,9 @@ window.addEventListener("message", (event) => {
     launchHomeTarget(target, query)
       .then((launched) => replyToShellRequest(event, requestId, launched))
       .catch((error) => replyToShellRequest(event, requestId, null, error));
+    return;
+  }
+  if (acceptDesktopEscape(context, data)) {
     return;
   }
   if (data.type === "home:request-unlock") {

@@ -17399,7 +17399,7 @@ async fn document_launch_home_component_opens_downloads_note() {
         )
         .unwrap();
         if selected.starts_with("elastos://") {
-            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
             assert_eq!(body["error"], "document_launch_uri_unauthorized");
             continue;
         }
@@ -17799,7 +17799,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();

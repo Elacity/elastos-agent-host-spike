@@ -16,11 +16,11 @@
     {
       "id": "elastos.documents.editor",
       "version": "0.5.0",
-      "description": "Create, edit, and save markdown and text documents",
+      "description": "Open a markdown or text document",
       "methods": [
         {
           "id": "document.open",
-          "description": "Open a markdown document",
+          "description": "Open a markdown or text document",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
@@ -42,24 +42,6 @@
               }
             ]
           }
-        },
-        {
-          "id": "document.save",
-          "description": "Save a document",
-          "risk": "write",
-          "approval": "user",
-          "audit": "event",
-          "resource": "elastos://documents/document",
-          "operation": "save"
-        },
-        {
-          "id": "document.publish",
-          "description": "Publish a document and create a shareable link",
-          "risk": "privileged",
-          "approval": "user",
-          "audit": "full",
-          "resource": "elastos://documents/publication",
-          "operation": "publish"
         }
       ]
     }

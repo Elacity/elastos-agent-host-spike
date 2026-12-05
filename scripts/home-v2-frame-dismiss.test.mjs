@@ -62,7 +62,7 @@ function host() {
   });
   vm.runInContext('let shownV2App = ""; let refreshV2Frame = null;', context);
   vm.runInContext(
-    ["showV2App", "homeV2CloseButton", "dismissHomeV2Frame", "onHomeV2FrameEscape", "bindHomeV2FrameDismiss"]
+    ["showV2App", "homeV2CloseButton", "dismissHomeV2Frame", "acceptDesktopEscape", "onHomeV2FrameEscape", "bindHomeV2FrameDismiss"]
       .map(sourceFunction)
       .join("\n"),
     context,
@@ -87,6 +87,59 @@ test("Home's Close button on the Documents frame calls showV2App(\"\")", () => {
   assert.equal(vm.runInContext("shownV2App", opened.context), "");
   assert.equal(opened.frame.hidden, true);
   assert.equal(opened.frame.dataset.app, undefined);
+});
+
+test("Escape from Desktop dismisses the frame and leaves the resident running", () => {
+  const opened = host();
+  openDocuments(opened);
+  assert.equal(opened.context.acceptDesktopEscape(
+    { kind: "shell-frame", targetId: "home-gui" },
+    { type: "home:dismiss-v2-frame", homeToken: "token" },
+  ), true);
+  assert.equal(vm.runInContext("shownV2App", opened.context), "");
+  assert.equal(opened.frame.hidden, true);
+  assert.equal(opened.context.acceptDesktopEscape(
+    { kind: "app-frame", targetId: "home-gui" },
+    { type: "home:dismiss-v2-frame", homeToken: "token" },
+  ), false);
+  assert.equal(opened.context.acceptDesktopEscape(
+    { kind: "shell-frame", targetId: "home-gui" },
+    { type: "home:dismiss-v2-frame", homeToken: "token", extra: true },
+  ), false);
+  const shell = readFileSync(new URL("../capsules/home-gui/browser/home-gui-shell.js", import.meta.url), "utf8");
+  assert.match(shell, /postToHome\(\{ type: "home:dismiss-v2-frame" \}\)/);
+  assert.match(shell, /tag === "input" \|\| tag === "textarea"/);
+  assert.match(hostSource, /function dismissHomeV2Frame\(\) \{\n  showV2App\(""\);\n\}/);
+});
+
+test("a Documents launch refusal names Library and a refused URI stays on screen", () => {
+  const windows = readFileSync(new URL("../capsules/home-gui/browser/shell-windows.js", import.meta.url), "utf8");
+  const start = windows.indexOf("function launchFailureError(");
+  assert.ok(start >= 0);
+  const refusalStart = windows.indexOf("function refusalText(");
+  assert.ok(refusalStart > start);
+  const body = windows.slice(start, windows.indexOf("\nfunction launchDidFail(", refusalStart));
+  const context = vm.createContext({});
+  vm.runInContext(body, context);
+  const missing = context.launchFailureError({
+    target: "documents",
+    launch_status: "failed",
+    launch_detail: "runtime launch failed (400 Bad Request): documents launch requires a selected document",
+  });
+  assert.equal(missing.userMessage, "Open a file from Library.");
+  const other = context.launchFailureError({
+    target: "library",
+    launch_status: "failed",
+    launch_detail: "library did not start",
+  });
+  assert.equal(other.userMessage, undefined);
+  const http = new Error('request failed: 400 Bad Request {"error":"document_launch_uri_unauthorized"}');
+  http.status = 400;
+  assert.equal(context.refusalText(http), "document_launch_uri_unauthorized");
+  assert.equal(context.refusalText(new Error("request failed: 500 Internal Server Error")), "");
+  assert.equal(missing.userMessage, "Open a file from Library.");
+  assert.match(windows, /status === 401 \|\| status === 403/);
+  assert.doesNotMatch(windows, /status === 400/);
 });
 
 test("Escape on the Documents frame calls showV2App(\"\")", () => {

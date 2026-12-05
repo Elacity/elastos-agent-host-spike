@@ -694,9 +694,19 @@ fn documents_operation_error_message(err: anyhow::Error) -> String {
     text
 }
 
+fn documents_bundle_name_reserved(file_name: &str) -> bool {
+    matches!(
+        file_name.to_ascii_lowercase().as_str(),
+        "index.html" | "_share.json" | "_elastos_object.json"
+    )
+}
+
 fn documents_static_bundle(
     export: &DocumentsPublishExport,
 ) -> anyhow::Result<(tempfile::TempDir, crate::shares::ShareMeta)> {
+    if documents_bundle_name_reserved(&export.file_name) {
+        bail!("reserved document bundle file name");
+    }
     let page = documents_static_page(&export.body)?;
     let bundle = tempfile::Builder::new()
         .prefix("elastos-documents-share-")
@@ -2946,6 +2956,43 @@ mod tests {
         }
         let valid = documents_metadata_path(dir.path(), "did:key:z6Mkdoc").unwrap();
         assert!(valid.ends_with("did:key:z6Mkdoc/document.json"));
+    }
+
+    #[test]
+    fn documents_static_bundle_rejects_reserved_file_names() {
+        let export = |file_name: &str| DocumentsPublishExport {
+            doc_did: "did:key:z6Mkdoc".to_string(),
+            title: "Notes".to_string(),
+            file_name: file_name.to_string(),
+            owner_did: "did:key:z6Mkowner".to_string(),
+            body: "<script>alert(1)</script>\n".to_string(),
+            next_version: 1,
+            latest_published_cid: None,
+            latest_published_content_digest: None,
+            latest_published_at: None,
+        };
+        for name in [
+            "index.html",
+            "Index.html",
+            "INDEX.HTML",
+            "_share.json",
+            "_Share.json",
+            "_elastos_object.json",
+            "_Elastos_Object.json",
+        ] {
+            let err = documents_static_bundle(&export(name)).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("reserved document bundle file name"),
+                "{name}: {err}"
+            );
+        }
+        let (bundle, _) = documents_static_bundle(&export("notes.md")).unwrap();
+        let page = std::fs::read_to_string(bundle.path().join("index.html")).unwrap();
+        assert!(page.contains("default-src 'none'"), "{page}");
+        assert!(!page.contains("<script"), "{page}");
+        let raw = std::fs::read_to_string(bundle.path().join("notes.md")).unwrap();
+        assert!(raw.contains("<script>alert(1)</script>"), "{raw}");
     }
 
     #[test]

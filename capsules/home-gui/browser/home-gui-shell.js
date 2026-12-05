@@ -81,6 +81,14 @@ function postToHome(message) {
   window.parent.postMessage({ ...message, homeToken }, homeOrigin);
 }
 
+window.addEventListener("keydown", (event) => {
+  if (!event || event.key !== "Escape" || event.defaultPrevented) return;
+  const target = event.target;
+  const tag = target && typeof target.tagName === "string" ? target.tagName.toLowerCase() : "";
+  if (tag === "input" || tag === "textarea" || target?.isContentEditable) return;
+  postToHome({ type: "home:dismiss-v2-frame" });
+});
+
 function requestHome(type, payload = {}, options = {}) {
   const id = requestId();
   const timeoutMs =

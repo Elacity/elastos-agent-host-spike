@@ -245,10 +245,10 @@ async fn resident_frame_body(
     principal: &str,
 ) -> axum::response::Response {
     if app.is_empty() || app.len() > 128 || principal.is_empty() || principal.len() > 256 {
-        return Json(serde_json::json!({ "nodes": [] })).into_response();
+        return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
     }
     let Some(provider) = runtime.component_guests() else {
-        return Json(serde_json::json!({ "nodes": [] })).into_response();
+        return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
     };
     let Some(app) = resident_app_id(runtime, app, principal).await else {
         return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
@@ -389,10 +389,7 @@ pub async fn launch_capsule(
                 crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
             ));
         };
-        return match runtime
-            .reuse_documents_resident(launcher.principal_str())
-            .await
-        {
+        return match runtime.reuse_documents_resident(launcher).await {
             Ok(Some(info)) => Ok(Json(LaunchResponse {
                 id: info.id.clone(),
                 name: info.name,

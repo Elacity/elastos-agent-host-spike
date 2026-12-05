@@ -135,7 +135,7 @@ const methodContracts = [
   ["people", "elastos.people.contacts", "people.summary", "read", "runtime_policy", "summary", "elastos://people", "read"],
   ["system", "elastos.system.shell", "shell.switch", "privileged", "user", "event", "elastos://home/shell", "switch"],
   ["library", "elastos.library.objects", "object.choose", "read", "user", "event"],
-  ["documents", "elastos.documents.editor", "document.publish", "privileged", "user", "full"],
+  ["documents", "elastos.documents.editor", "document.open", "read", "runtime_policy", "event"],
   ["archive-manager", "elastos.archive.viewer", "entry.extract", "write", "user", "event"],
   ["chat-room", "elastos.chat.room", "guest.approve", "privileged", "user", "full"],
   ["marketplace", "elastos.marketplace.catalog", "capsule.install", "privileged", "user", "full"],

@@ -81,7 +81,7 @@ pub(super) async fn home_launch(
             .transpose()
             .map_err(|err| {
                 (
-                    StatusCode::FORBIDDEN,
+                    StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({"error": err.to_string()})),
                 )
             })?

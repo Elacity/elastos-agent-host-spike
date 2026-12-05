@@ -5069,12 +5069,19 @@ impl Runtime {
     }
 
     async fn live_documents(&self, principal: &str) -> Vec<RunningCapsuleInfo> {
+        self.live_documents_matching(|id| id == principal).await
+    }
+
+    async fn live_documents_matching<F>(&self, matches_principal: F) -> Vec<RunningCapsuleInfo>
+    where
+        F: Fn(&str) -> bool,
+    {
         self.list_capsules()
             .await
             .into_iter()
             .filter(|capsule| {
                 capsule.name == "documents"
-                    && capsule.principal.as_deref() == Some(principal)
+                    && capsule.principal.as_deref().is_some_and(&matches_principal)
                     && capsule.ended_at.is_none()
                     && matches!(capsule.status.as_str(), "starting" | "running")
             })
@@ -5146,9 +5153,11 @@ impl Runtime {
     /// when the person already has one. Keep the one whose frame is showing.
     pub(crate) async fn reuse_documents_resident(
         &self,
-        principal: &str,
+        principal: &crate::resource_bridge::BridgePrincipal,
     ) -> Result<Option<RunningCapsuleInfo>> {
-        let live = self.live_documents(principal).await;
+        let live = self
+            .live_documents_matching(|id| principal.same_id(id))
+            .await;
         if live.is_empty() {
             return Ok(None);
         }
@@ -5156,7 +5165,7 @@ impl Runtime {
         if let Some(component) = &self.component_provider {
             for info in live.iter().rev() {
                 if component
-                    .read_v2_frame(Some(principal), &info.id)
+                    .read_v2_frame(info.principal.as_deref(), &info.id)
                     .await
                     .is_some()
                 {
@@ -10617,6 +10626,59 @@ pub(crate) mod tests {
         }
     }
 
+    /// Lima's host toolchain compiles these tests and does not install the
+    /// guest target. A Mac toolchain already has it. The build uses that
+    /// same sysroot, in its own directories, so the host test compile is left
+    /// alone.
+    #[cfg(unix)]
+    fn build_documents_component(source: &Path, out_dir: &Path) {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let sysroot = std::process::Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .current_dir(&repo)
+            .output()
+            .expect("rustc prints its sysroot");
+        assert!(
+            sysroot.status.success(),
+            "rustc --print sysroot failed: {}",
+            String::from_utf8_lossy(&sysroot.stderr)
+        );
+        let root = String::from_utf8_lossy(&sysroot.stdout);
+        let root = root.trim();
+        let installed = Path::new(root)
+            .join("lib/rustlib/wasm32-unknown-unknown")
+            .is_dir();
+        if !installed {
+            let added = std::process::Command::new("rustup")
+                .args(["target", "add", "wasm32-unknown-unknown"])
+                .current_dir(&repo)
+                .output()
+                .expect("rustup target add");
+            assert!(
+                added.status.success(),
+                "wasm32-unknown-unknown is missing from {root} and rustup could not add it\n{}",
+                String::from_utf8_lossy(&added.stderr)
+            );
+        }
+        let output = std::process::Command::new("bash")
+            .arg(source.join("../../scripts/build-component-capsule.sh"))
+            .arg(source)
+            .current_dir(&repo)
+            .env("COMPONENT_CAPSULE_OUT_DIR", out_dir)
+            .env("CARGO_TARGET_DIR", out_dir.join("cargo-target"))
+            .env("CARGO_BUILD_BUILD_DIR", out_dir.join("cargo-build"))
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC")
+            .output()
+            .expect("start the Documents component build");
+        assert!(
+            output.status.success(),
+            "Documents component build failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     /// Exercise the shipped guest against the real bridge and protected object
     /// storage, with the same per-document launch binding as Home.
     #[cfg(unix)]
@@ -10686,13 +10748,7 @@ pub(crate) mod tests {
         let before = std::fs::read(&source_wasm).ok();
         let built = temp.path().join("component-build");
         std::fs::create_dir_all(&built).unwrap();
-        let status = std::process::Command::new("bash")
-            .arg(source.join("../../scripts/build-component-capsule.sh"))
-            .arg(&source)
-            .env("COMPONENT_CAPSULE_OUT_DIR", &built)
-            .status()
-            .unwrap();
-        assert!(status.success(), "Documents component build failed");
+        build_documents_component(&source, &built);
         assert_eq!(
             std::fs::read(&source_wasm).ok(),
             before,
@@ -11136,13 +11192,7 @@ pub(crate) mod tests {
         let before = std::fs::read(&source_wasm).ok();
         let built = temp.path().join("component-build");
         std::fs::create_dir_all(&built).unwrap();
-        let status = std::process::Command::new("bash")
-            .arg(source.join("../../scripts/build-component-capsule.sh"))
-            .arg(&source)
-            .env("COMPONENT_CAPSULE_OUT_DIR", &built)
-            .status()
-            .unwrap();
-        assert!(status.success(), "Documents component build failed");
+        build_documents_component(&source, &built);
         assert_eq!(
             std::fs::read(&source_wasm).ok(),
             before,
