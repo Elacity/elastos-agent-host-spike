@@ -41,7 +41,10 @@ mod tests {
 
     #[test]
     fn a_folder_past_the_depth_limit_is_refused() {
-        assert_eq!(RELEASE_WALK.max_entries, 4_096);
+        assert_eq!(
+            RELEASE_WALK.max_entries,
+            elastos_bundle_identity::RELEASE_CAPSULE_MAX_ENTRIES
+        );
         assert_eq!(RELEASE_WALK.max_depth, 16);
         assert_eq!(RELEASE_WALK.max_path_bytes, 1_024);
         let nanos = SystemTime::now()

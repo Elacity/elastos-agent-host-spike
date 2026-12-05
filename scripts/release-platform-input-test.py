@@ -2203,6 +2203,37 @@ class SourceRecordTest(unittest.TestCase):
 
 
 
+class SharedCapsuleAccountingTest(unittest.TestCase):
+    def test_upstream_verification_counts_implicit_directories_and_receipts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "capsule.tar.gz"
+            recipe = {"root": "pkg", "format": "tar.gz", "license": {"files": []}}
+            for explicit, reverse in [(False, False), (False, True), (True, False), (True, True)]:
+                entries = [("pkg/bin/a", b"a"), ("pkg/share/b", b"b")]
+                if explicit:
+                    entries += [("pkg", None), ("pkg/bin", None), ("pkg/share", None)]
+                output = io.BytesIO()
+                with tarfile.open(fileobj=output, mode="w:gz") as archive:
+                    for name, data in reversed(entries) if reverse else entries:
+                        header = tarfile.TarInfo(name)
+                        if data is None:
+                            header.type = tarfile.DIRTYPE
+                            archive.addfile(header)
+                        else:
+                            header.size = len(data)
+                            archive.addfile(header, io.BytesIO(data))
+                path.write_bytes(output.getvalue())
+                # Two files, two explicit or implicit directories, three receipts.
+                with patch.object(inputs.signer, "MAX_CAPSULE_ENTRIES", 6), \
+                     patch.object(inputs.signer, "MAX_CAPSULE_BYTES", 1):
+                    with self.assertRaisesRegex(ValueError, "member limit"):
+                        inputs.check_upstream_archive(path, recipe, {}, "aarch64-darwin")
+                with patch.object(inputs.signer, "MAX_CAPSULE_ENTRIES", 7), \
+                     patch.object(inputs.signer, "MAX_CAPSULE_BYTES", inputs.signer.CAPSULE_RECEIPT_BYTES + 1):
+                    with self.assertRaisesRegex(ValueError, "unpacked bytes"):
+                        inputs.check_upstream_archive(path, recipe, {}, "aarch64-darwin")
+
+
 class UpstreamCapsuleAdmissionTest(unittest.TestCase):
     write_json = PlatformInputTest.write_json
     refresh = PlatformInputTest.refresh
@@ -2376,15 +2407,12 @@ class InstallerAdmissionTest(unittest.TestCase):
     def test_installer_refused_cases_run_in_the_release_source_gate(self):
         # Keep installer admission in the existing CI entry point. All Homes,
         # transports, binaries and signing seeds in this suite are unit fixtures.
-        # Wait for the suite's process exit as its completion signal. Its many
-        # Bash/Python launches and signature checks slow down under build load;
-        # an aggregate deadline can expire while cases still make progress.
-        # Keep the child suite's per-operation timeouts and require a clean exit.
+        # Allow slow fixture launches while bounding a deadlocked child suite.
         script = Path(__file__).with_name("install-bootstrap-test.py").resolve()
         result = subprocess.run(
             [sys.executable, str(script), "--bash", "/bin/bash"],
             cwd=script.parent.parent, capture_output=True, text=True,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, timeout=900,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

@@ -33,7 +33,14 @@ SCHEMA = "elastos.release-upstream-input/v1"
 CHUNK = 1024 * 1024
 MAX_BYTES = 16 * 1024**3
 METADATA_BYTES = 1024**2
-MAX_FILES = 4096
+
+
+# Keep this source-build wrapper standalone. Release tests compare these values
+# with the canonical elastos-bundle-identity constants and the signer.
+MAX_CAPSULE_BYTES = 2147483648
+MAX_FILES = 16384
+CAPSULE_RECEIPT_ENTRIES = 3
+CAPSULE_RECEIPT_BYTES = 384
 
 
 def canonical(value):
@@ -428,7 +435,7 @@ def archive_members(path, kind, root, maximum, *, source_archive=False, max_file
 def validate_recipe(recipe):
     required = {"schema", "component", "platform", "version", "source", "format", "root",
                 "entrypoint", "extract_path", "install_path", "max_unpacked_bytes", "license"}
-    optional = {"binary_path", "model_content", "notices", "build", "payload_members"}
+    optional = {"binary_path", "model_content", "notices", "build", "payload_members", "max_unpacked_entries"}
     if not isinstance(recipe, dict) or set(recipe) - required - optional or required - set(recipe):
         raise ValueError("upstream capsule recipe fields differ from the build contract")
     if recipe["schema"] != SCHEMA:
@@ -456,6 +463,10 @@ def validate_recipe(recipe):
     maximum = recipe["max_unpacked_bytes"]
     if type(maximum) is not int or not 0 < maximum <= MAX_BYTES:
         raise ValueError("capsule requires a bounded unpacked size")
+    if "max_unpacked_entries" in recipe and recipe["max_unpacked_entries"] != MAX_FILES:
+        raise ValueError("capsule entry bound differs from the installed tree contract")
+    if maximum > MAX_CAPSULE_BYTES:
+        raise ValueError("capsule byte bound exceeds the installed tree contract")
     source_spec(recipe["source"])
     license_info = recipe["license"]
     if (not isinstance(license_info, dict) or set(license_info) != {"spdx_id", "files"}
@@ -688,6 +699,14 @@ def package(recipe, cache, output):
                      "files": list(records), "content_digest": "sha256:" + value.hexdigest()}
             data = canonical(index)
             add("_elastos_object.json", io.BytesIO(data), len(data), 0o644)
+        paths = set()
+        for record in records:
+            parts = record["path"].split("/")
+            paths.update("/".join(parts[:end]) for end in range(1, len(parts) + 1))
+            if len(paths) + CAPSULE_RECEIPT_ENTRIES > MAX_FILES:
+                raise ValueError("bundle archive member limit: capsule")
+        if sum(record["size"] for record in records) + CAPSULE_RECEIPT_BYTES > MAX_CAPSULE_BYTES:
+            raise ValueError("bundle archive unpacked bytes limit: capsule")
         algorithm, expected = checksum_parts(payload_checksum)
         if digest(payload, algorithm) != expected:
             raise ValueError("upstream cache changed during packaging")

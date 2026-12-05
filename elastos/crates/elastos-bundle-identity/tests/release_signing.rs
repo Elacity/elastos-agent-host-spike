@@ -20,8 +20,14 @@ fn release_signing_uses_the_compiled_bundle_cid() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let temporary =
-        std::env::temp_dir().join(format!("release-signing-{}-{unique}", std::process::id()));
+    // The signer checks every parent, so the system temporary directory is
+    // unsuitable on hosts where it is shared and writable by other users.
+    let target_tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(target_tmp).unwrap();
+    let temporary = target_tmp
+        .canonicalize()
+        .unwrap()
+        .join(format!("release-signing-{}-{unique}", std::process::id()));
     #[cfg(unix)]
     fs::DirBuilder::new()
         .mode(0o700)
@@ -40,6 +46,22 @@ fn release_signing_uses_the_compiled_bundle_cid() {
         assert_eq!(fs::metadata(&helper).unwrap().mode() & 0o777, 0o700);
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    // Use the signer's own walk to assert protection of the folder and every
+    // parent, including ownership, permissions and refusal of symbolic links.
+    #[cfg(unix)]
+    {
+        let status = Command::new("python3")
+            .args(["-I", "-S", "-c"])
+            .arg("import os, runpy, sys; signer = runpy.run_path(sys.argv[1]); os.close(signer['directory_fd'](sys.argv[2], trusted=True))")
+            .arg(root.join("scripts/release-signer.py"))
+            .arg(&scratch.0)
+            .status()
+            .expect("check helper directory with the signer trusted-path walk");
+        assert!(
+            status.success(),
+            "helper directory and parents must be protected"
+        );
+    }
     for script in [
         "release-signer-test.py",
         "release-platform-input-test.py",
@@ -81,7 +103,13 @@ fn signer_and_runtime_walk_results_match_on_the_same_inputs() {
         ("small", 0, 0, 0, false),
         ("leaf", 174 * 262_144 + 1, 0, 0, false),
         ("total", 34 * 1024 * 1024, 0, 0, false),
-        ("entries_and_leaf", 174 * 262_144 + 1, 4096, 0, false),
+        (
+            "entries_and_leaf",
+            174 * 262_144 + 1,
+            Budget::RELEASE.max_entries,
+            0,
+            false,
+        ),
         ("depth_and_leaf", 174 * 262_144 + 1, 0, 16, false),
         ("path_and_total", 34 * 1024 * 1024, 0, 0, true),
     ] {
@@ -161,5 +189,76 @@ fn signer_and_runtime_walk_results_match_on_the_same_inputs() {
                 );
             }
         }
+    }
+}
+
+/// Nested listings can be reached before or after the byte overflow. The
+/// structural refusal wins in both creation orders, including on the CLI path.
+#[cfg(unix)]
+#[test]
+fn entry_and_byte_overflow_have_a_fixed_priority() {
+    use elastos_bundle_identity::{checked_bundle_within, folder_cid_within, Budget, Refusal};
+    use std::fs;
+    assert_eq!(
+        Budget::RELEASE.max_entries,
+        elastos_bundle_identity::RELEASE_CAPSULE_MAX_ENTRIES
+    );
+    for reverse in [false, true] {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("walk-priority-{}-{unique}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for index in if reverse { [1, 0] } else { [0, 1] } {
+            if index == 0 {
+                fs::File::create(root.join("large"))
+                    .unwrap()
+                    .set_len(65 * 1024 * 1024)
+                    .unwrap();
+            } else {
+                fs::create_dir(root.join("nested")).unwrap();
+                for name in ["a", "b", "c"] {
+                    fs::write(root.join("nested").join(name), b"").unwrap();
+                }
+            }
+        }
+        let budget = Budget {
+            max_entries: 4,
+            ..Budget::RELEASE
+        };
+        for error in [
+            checked_bundle_within(&root, budget).unwrap_err(),
+            folder_cid_within(&root, budget).unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    error,
+                    Refusal::OverBudget {
+                        limit: "entries",
+                        ref path,
+                    } if path == "nested/…"
+                ),
+                "{error}"
+            );
+        }
+        fs::remove_file(root.join("nested/c")).unwrap();
+        for error in [
+            checked_bundle_within(&root, budget).unwrap_err(),
+            folder_cid_within(&root, budget).unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    error,
+                    Refusal::OverBudget {
+                        limit: "total bytes",
+                        ref path,
+                    } if path == "large"
+                ),
+                "{error}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

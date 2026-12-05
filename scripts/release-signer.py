@@ -81,8 +81,12 @@ VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 MAX_JSON = 2 * 1024 * 1024
 MAX_FILE = 512 * 1024 * 1024
-# Runtime MAX_WHOLE_CONTENT_BYTES and Budget::RELEASE.max_entries also bound
-# archive expansion, including tar headers and padding.
+# Canonical values live in elastos-bundle-identity; the release tests pin these
+# standalone custodian constants and every upstream recipe to that definition.
+MAX_CAPSULE_BYTES = 2147483648
+MAX_CAPSULE_ENTRIES = 16384
+CAPSULE_RECEIPT_ENTRIES = 3
+CAPSULE_RECEIPT_BYTES = 384
 MAX_ARCHIVE_MEMBERS = 4_096
 CHANNELS = {"stable", "canary", "jetson-test"}
 # Manifest pins that name one release file by the raw CID of its exact bytes.
@@ -603,6 +607,64 @@ def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=Non
 PAST_WALK_BUDGET = object()
 
 
+def capsule_tar_stream_limit():
+    # Allow bounded tar headers, long names and padding in addition to payload.
+    return MAX_CAPSULE_BYTES + MAX_CAPSULE_ENTRIES * 4096 + 10240
+
+
+class CapsuleArchiveStream:
+    """Bound decompression while tarfile streams across payloads and headers."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.remaining = capsule_tar_stream_limit()
+
+    def read(self, size):
+        if size < 0:
+            size = self.remaining + 1
+        data = self.stream.read(min(size, self.remaining + 1))
+        self.remaining -= len(data)
+        require(self.remaining >= 0, "bundle archive unpacked bytes limit: capsule")
+        return data
+
+
+def capsule_member_paths(member, prefix):
+    name = member.name.rstrip("/")
+    if name == prefix:
+        return set()
+    require(name.startswith(prefix + "/"), "capsule archive member outside installed root")
+    relative = name[len(prefix) + 1:]
+    # Bound prefix expansion before retaining implicit directory names. Runtime
+    # applies the same path-byte ceiling when it lists the installed tree.
+    require(len(relative.encode("utf-8")) <= 1024, "bundle archive path byte limit: capsule")
+    require(relative.split("/")[0] not in {
+        ".elastos-cid", ".elastos-artifact-sha256", ".elastos-executable-sha256"},
+        "capsule archive contains an install receipt")
+    parts = relative.split("/")
+    return {"/".join(parts[:end]) for end in range(1, len(parts) + 1)}
+
+
+def capsule_tree_usage(members, prefix):
+    """Count implicit directories and reserve three 128-byte receipt slots.
+
+    Tar headers and padding are transport overhead, rather than installed bytes.
+    """
+    paths = set()
+    total = CAPSULE_RECEIPT_BYTES
+    for member in members:
+        paths.update(capsule_member_paths(member, prefix))
+        require(len(paths) + CAPSULE_RECEIPT_ENTRIES <= MAX_CAPSULE_ENTRIES,
+                "bundle archive member limit: capsule")
+        if member.isfile():
+            total += member.size
+    return len(paths) + CAPSULE_RECEIPT_ENTRIES, total
+
+
+def check_capsule_usage(entries, total):
+    # Fixed refusal order, shared with the folder walk and artifact verifier.
+    require(entries <= MAX_CAPSULE_ENTRIES, "bundle archive member limit: capsule")
+    require(total <= MAX_CAPSULE_BYTES, "bundle archive unpacked bytes limit: capsule")
+
+
 def walk_installed_folder(helper, archive, info, install_path, name, entry, component, capsule):
     """The helper's folder CID, ``PAST_WALK_BUDGET`` for a tree over the
     byte or per-file leaf budget, or None for an unwalkable host tool."""
@@ -611,48 +673,61 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
         if info.get("extract_path"):
             relative_path(info["extract_path"])
             # Bound decompression itself, then inspect every header before any
-            # file is extracted. Metadata and padding consume the same byte cap.
-            with gzip.GzipFile(fileobj=io.BytesIO(archive)) as compressed:
-                unpacked = compressed.read(MAX_FILE + 1)
-            if not capsule and len(unpacked) > MAX_FILE:
-                return None
-            require(len(unpacked) <= MAX_FILE, "bundle archive unpacked bytes limit: " + name)
-            with tarfile.open(fileobj=io.BytesIO(unpacked), mode="r:") as source:
-                members = []
-                total = 0
-                for member in source:
-                    if not capsule and len(members) >= MAX_ARCHIVE_MEMBERS:
-                        return None
-                    require(len(members) < MAX_ARCHIVE_MEMBERS,
-                            "bundle archive member limit: " + name)
-                    total += member.size
-                    if not capsule and total > MAX_FILE:
-                        return None
-                    require(total <= MAX_FILE,
-                            "bundle archive unpacked bytes limit: " + name)
-                    members.append(member)
-                require(shutil.disk_usage(root).free >= sum(m.size for m in members) + 2 * 1024**3,
-                        "bundle extraction needs its bytes plus 2 GiB free")
-                seen = set()
-                for member in members:
-                    member_name = member.name.rstrip("/")
-                    require(member_name and "\\" not in member_name and not member_name.startswith("/")
-                            and all(part not in ("", ".", "..") for part in member_name.split("/")),
-                            "unsafe bundle archive member")
-                    require(member_name not in seen, "duplicate bundle archive member")
-                    seen.add(member_name)
-                    if not (member.isfile() or member.isdir()):
-                        # Symlinks and other special members are host-tool archives.
-                        if capsule:
-                            require(False, "bundle archive requires regular files and directories")
-                        return None
-                    target = root / member_name
-                    if member.isdir():
-                        target.mkdir(parents=True, exist_ok=True)
-                    else:
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        with source.extractfile(member) as incoming, target.open("xb") as output:
-                            shutil.copyfileobj(incoming, output)
+            # file is extracted. Bound tar headers/padding separately from the
+            # installed payload; spool to disk to keep the memory use small.
+            stream_limit = capsule_tar_stream_limit() if capsule else MAX_FILE
+            require(shutil.disk_usage(root).free >= stream_limit + 2 * 1024**3,
+                    "bundle extraction needs its bytes plus 2 GiB free")
+            with tempfile.TemporaryFile() as unpacked:
+                length = 0
+                with gzip.GzipFile(fileobj=io.BytesIO(archive)) as compressed:
+                    while chunk := compressed.read(min(1024**2, stream_limit + 1 - length)):
+                        unpacked.write(chunk)
+                        length += len(chunk)
+                        if length > stream_limit:
+                            break
+                if not capsule and length > MAX_FILE:
+                    return None
+                require(length <= stream_limit, "bundle archive unpacked bytes limit: " + name)
+                unpacked.seek(0)
+                with tarfile.open(fileobj=unpacked, mode="r:") as source:
+                    members = []
+                    total = 0
+                    for member in source:
+                        if not capsule and len(members) >= MAX_ARCHIVE_MEMBERS:
+                            return None
+                        require(len(members) < (MAX_CAPSULE_ENTRIES + 1 if capsule else MAX_ARCHIVE_MEMBERS),
+                                "bundle archive member limit: " + name)
+                        total += member.size
+                        if not capsule and total > MAX_FILE:
+                            return None
+                        if not capsule:
+                            require(total <= MAX_FILE, "bundle archive unpacked bytes limit: " + name)
+                        members.append(member)
+                    if capsule:
+                        check_capsule_usage(*capsule_tree_usage(members, info["extract_path"]))
+                    require(shutil.disk_usage(root).free >= sum(m.size for m in members) + 2 * 1024**3,
+                            "bundle extraction needs its bytes plus 2 GiB free")
+                    seen = set()
+                    for member in members:
+                        member_name = member.name.rstrip("/")
+                        require(member_name and "\\" not in member_name and not member_name.startswith("/")
+                                and all(part not in ("", ".", "..") for part in member_name.split("/")),
+                                "unsafe bundle archive member")
+                        require(member_name not in seen, "duplicate bundle archive member")
+                        seen.add(member_name)
+                        if not (member.isfile() or member.isdir()):
+                            # Symlinks and other special members are host-tool archives.
+                            if capsule:
+                                require(False, "bundle archive requires regular files and directories")
+                            return None
+                        target = root / member_name
+                        if member.isdir():
+                            target.mkdir(parents=True, exist_ok=True)
+                        else:
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            with source.extractfile(member) as incoming, target.open("xb") as output:
+                                shutil.copyfileobj(incoming, output)
             folder = root / info["extract_path"]
             if folder.is_file():
                 # A single installed file has no setup receipt folder.

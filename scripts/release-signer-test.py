@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -44,6 +45,71 @@ def real_bundle_cid_binary():
         return path.resolve()
     built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
     return built.resolve() if built.is_file() else None
+
+
+class SharedCapsuleBudgetTest(unittest.TestCase):
+    def test_release_capsule_limits_cannot_drift(self):
+        root = SOURCE.parent.parent
+        rust = (root / "elastos/crates/elastos-bundle-identity/src/lib.rs").read_text()
+        for python, constant in [("MAX_CAPSULE_BYTES", "MAX_BYTES"),
+                                 ("MAX_CAPSULE_ENTRIES", "MAX_ENTRIES"),
+                                 ("CAPSULE_RECEIPT_ENTRIES", "RECEIPT_ENTRIES"),
+                                 ("CAPSULE_RECEIPT_BYTES", "RECEIPT_BYTES")]:
+            value = re.search(r"pub const RELEASE_CAPSULE_" + constant + r": (?:u64|usize) = ([0-9]+);", rust)
+            self.assertIsNotNone(value, constant)
+            self.assertEqual(getattr(S, python), int(value[1]), python)
+        spec = importlib.util.spec_from_file_location("capsule_wrapper_limits", SOURCE.with_name("release-upstream-input.py"))
+        upstream = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(upstream)
+        for name, expected in [("MAX_CAPSULE_BYTES", S.MAX_CAPSULE_BYTES),
+                               ("MAX_FILES", S.MAX_CAPSULE_ENTRIES),
+                               ("CAPSULE_RECEIPT_ENTRIES", S.CAPSULE_RECEIPT_ENTRIES),
+                               ("CAPSULE_RECEIPT_BYTES", S.CAPSULE_RECEIPT_BYTES)]:
+            self.assertEqual(getattr(upstream, name), expected, name)
+        recipes = json.loads((SOURCE.parent / "release-upstream-recipes.json").read_text())["recipes"]
+        for recipe in recipes:
+            self.assertEqual(recipe["max_unpacked_bytes"], S.MAX_CAPSULE_BYTES)
+            self.assertEqual(recipe["max_unpacked_entries"], S.MAX_CAPSULE_ENTRIES)
+
+    def test_streamed_tar_overhead_is_bounded_before_reading_a_huge_member(self):
+        with mock.patch.object(S, "capsule_tar_stream_limit", return_value=5):
+            stream = S.CapsuleArchiveStream(io.BytesIO(b"123456"))
+            self.assertEqual(stream.read(5), b"12345")
+            with self.assertRaisesRegex(ValueError, "unpacked bytes"):
+                stream.read(5)
+            stream = S.CapsuleArchiveStream(io.BytesIO(b"12345"))
+            self.assertEqual(stream.read(5), b"12345")
+            self.assertEqual(stream.read(5), b"")
+
+    def test_implicit_directory_expansion_is_bounded_before_retaining_paths(self):
+        member = tarfile.TarInfo("pkg/" + "d/" * 600 + "payload")
+        with self.assertRaisesRegex(ValueError, "path byte limit"):
+            S.capsule_tree_usage([member], "pkg")
+        member.name = "pkg/a/b/payload"
+        with mock.patch.object(S, "MAX_CAPSULE_ENTRIES", 5):
+            with self.assertRaisesRegex(ValueError, "member limit"):
+                S.capsule_tree_usage([member], "pkg")
+
+    def test_directories_and_three_receipts_share_the_boundary(self):
+        members = []
+        for name, size, directory in [("pkg/bin", 0, True), ("pkg/bin/tool", 7, False),
+                                      ("pkg/share/license", 5, False)]:
+            item = tarfile.TarInfo(name)
+            item.size = size
+            if directory:
+                item.type = tarfile.DIRTYPE
+            members.append(item)
+        entries, total = S.capsule_tree_usage(members, "pkg")
+        self.assertEqual(entries, 4 + 3)  # explicit bin, implicit share, two files
+        self.assertEqual(total, 12 + S.CAPSULE_RECEIPT_BYTES)
+        with mock.patch.object(S, "MAX_CAPSULE_ENTRIES", entries), \
+             mock.patch.object(S, "MAX_CAPSULE_BYTES", total):
+            S.check_capsule_usage(entries, total)
+            with self.assertRaisesRegex(ValueError, "member limit"):
+                S.check_capsule_usage(entries + 1, total + 1)
+            with self.assertRaisesRegex(ValueError, "unpacked bytes"):
+                S.check_capsule_usage(entries, total + 1)
+        self.assertEqual(S.capsule_tree_usage(list(reversed(members)), "pkg"), (entries, total))
 
 
 class FakeBackend:
@@ -1890,14 +1956,34 @@ class CapsuleRecordTests(unittest.TestCase):
 
     def test_archive_expansion_and_members_are_bounded_before_extraction(self):
         for limit, archive, message in [
-            ("MAX_FILE", self.gzip_tar([("pkg/huge", b"x" * 20_000, "file")]), "unpacked bytes"),
-            ("MAX_ARCHIVE_MEMBERS", self.gzip_tar([("pkg/a", b"x", "file"), ("pkg/b", b"y", "file")]), "member"),
+            ("MAX_CAPSULE_BYTES", self.gzip_tar([("pkg/huge", b"x" * 20_000, "file")]), "unpacked bytes"),
+            ("MAX_CAPSULE_ENTRIES", self.gzip_tar([("pkg/a", b"x", "file"), ("pkg/b", b"y", "file")]), "member"),
         ]:
             with self.subTest(limit=limit), mock.patch.object(S, limit, 1, create=True):
                 with mock.patch.object(S.shutil, "copyfileobj", side_effect=AssertionError("extracted")):
-                    with self.assertRaisesRegex(ValueError, "archive " + message + " limit: tool"):
+                    with self.assertRaisesRegex(ValueError, "archive " + message + " limit:"):
                         S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
                                                 "capsules/tool", "tool", {}, {}, True)
+
+    def test_capsule_bounds_include_directories_and_receipts_instead_of_host_caps(self):
+        archive = self.gzip_tar([("pkg/bin/a", b"a", "file"), ("pkg/share/b", b"b", "file")])
+        info = {"extract_path": "pkg", "cid": S.raw_cid(archive),
+                "checksum": "sha256:" + S.sha256(archive)}
+        helper = Path(sys.executable).resolve()
+        result = SimpleNamespace(returncode=0, stdout=info["cid"] + "\n")
+        with mock.patch.object(S, "MAX_FILE", 1), \
+             mock.patch.object(S, "MAX_ARCHIVE_MEMBERS", 1), \
+             mock.patch.object(S, "MAX_CAPSULE_ENTRIES", 7), \
+             mock.patch.object(S, "MAX_CAPSULE_BYTES", S.CAPSULE_RECEIPT_BYTES + 2), \
+             mock.patch.object(S.subprocess, "run", return_value=result):
+            self.assertEqual(S.walk_installed_folder(helper, archive, info, "capsules/tool",
+                                                     "tool", {}, {}, True), info["cid"])
+            with mock.patch.object(S, "MAX_CAPSULE_ENTRIES", 6):
+                with self.assertRaisesRegex(ValueError, "member limit"):
+                    S.walk_installed_folder(helper, archive, info, "capsules/tool", "tool", {}, {}, True)
+            with mock.patch.object(S, "MAX_CAPSULE_BYTES", S.CAPSULE_RECEIPT_BYTES + 1):
+                with self.assertRaisesRegex(ValueError, "unpacked bytes"):
+                    S.walk_installed_folder(helper, archive, info, "capsules/tool", "tool", {}, {}, True)
 
     def test_host_archive_bounds_bind_archive_identity_without_extraction(self):
         for limit, archive in [
@@ -1926,9 +2012,6 @@ class CapsuleRecordTests(unittest.TestCase):
             opened.return_value.__enter__.return_value.__iter__.side_effect = lambda: iter([SimpleNamespace(size=20_001)])
             self.assertIsNone(S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
                                                      "tools/tool", "tool", {}, {}, False))
-            with self.assertRaisesRegex(ValueError, "archive unpacked bytes limit: tool"):
-                S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
-                                        "capsules/tool", "tool", {}, {}, True)
 
     def test_metadata_executable_path_is_validated_before_read(self):
         archive = self.gzip_tar([("pkg/tool", b"binary", "file"), ("pkg/capsule.json", b"{}", "file")])

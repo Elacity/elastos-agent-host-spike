@@ -173,7 +173,10 @@ fn read_file(mut handle: File, path: &str, tally: &mut Tally) -> Result<Vec<u8>,
         .metadata()
         .map_err(|error| unreadable(path, error))?
         .len();
-    tally.file(size, path)?;
+    tally.file(size, path);
+    if tally.bytes > tally.budget.max_total_bytes {
+        return Ok(content);
+    }
     handle
         .take(size)
         .read_to_end(&mut content)

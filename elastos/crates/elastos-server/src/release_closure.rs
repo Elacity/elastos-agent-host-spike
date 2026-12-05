@@ -1,7 +1,10 @@
 //! Archive custody for the shared release dependency traversal.
 use crate::bundle_admission::{self, WalkedBundle};
 use crate::capsule_record::AdmittedRow;
-use elastos_bundle_identity::Budget;
+use elastos_bundle_identity::{
+    Budget, RELEASE_CAPSULE_MAX_BYTES, RELEASE_CAPSULE_MAX_ENTRIES, RELEASE_CAPSULE_RECEIPT_BYTES,
+    RELEASE_CAPSULE_RECEIPT_ENTRIES,
+};
 use std::path::{Path, PathBuf};
 
 pub(crate) struct Session<'a> {
@@ -284,7 +287,8 @@ type ArtifactFiles = std::collections::BTreeMap<String, (u64, [u8; 32])>;
 /// Receipt files setup writes beside an extracted capsule. A larger file is
 /// not a receipt: it must not be skipped, and it must not push the folder
 /// walk over its byte budget.
-const MARKER_MAX_BYTES: u64 = 128;
+const MARKER_MAX_BYTES: u64 =
+    RELEASE_CAPSULE_RECEIPT_BYTES / RELEASE_CAPSULE_RECEIPT_ENTRIES as u64;
 
 pub(crate) struct MarkerReceipts {
     cid: String,
@@ -396,11 +400,15 @@ pub(crate) fn artifact_files(
     use sha2::{Digest, Sha256};
     use std::io::Read;
     type Files = std::collections::BTreeMap<String, (u64, [u8; 32])>;
+    struct Usage {
+        entries: usize,
+        bytes: u64,
+    }
     fn visit(
         root: &Path,
         path: &Path,
         budget: Budget,
-        count: &mut usize,
+        usage: &mut Usage,
         files: &mut Files,
         markers: &mut std::collections::BTreeMap<String, Vec<u8>>,
         buffer: &mut [u8; 65536],
@@ -417,22 +425,28 @@ pub(crate) fn artifact_files(
             );
             return Ok(());
         }
-        *count += 1;
+        usage.entries += 1;
         anyhow::ensure!(
-            *count <= budget.max_entries
+            usage.entries <= budget.max_entries.min(RELEASE_CAPSULE_MAX_ENTRIES)
                 && Path::new(relative).components().count() <= budget.max_depth
                 && relative.len() <= budget.max_path_bytes,
             "bundle_walk_over_budget: {relative} passes the artifact metadata limits"
         );
         if metadata.is_dir() {
             for entry in std::fs::read_dir(path)? {
-                visit(root, &entry?.path(), budget, count, files, markers, buffer)?;
+                visit(root, &entry?.path(), budget, usage, files, markers, buffer)?;
             }
         } else {
             anyhow::ensure!(
                 metadata.is_file(),
                 "artifact entry is not a regular file: {relative}"
             );
+            usage.bytes = usage.bytes.saturating_add(metadata.len());
+            // Complete metadata accounting after a byte overflow, without
+            // hashing an oversized payload. Entry overflow keeps priority.
+            if usage.bytes > RELEASE_CAPSULE_MAX_BYTES {
+                return Ok(());
+            }
             let mut options = std::fs::OpenOptions::new();
             options.read(true);
             #[cfg(unix)]
@@ -477,23 +491,35 @@ pub(crate) fn artifact_files(
     );
     let mut files = Files::new();
     let mut markers = std::collections::BTreeMap::new();
-    let mut count = 0;
+    // Reserve all receipt slots for both the archive and installed tree.
+    let mut usage = Usage {
+        entries: RELEASE_CAPSULE_RECEIPT_ENTRIES,
+        bytes: RELEASE_CAPSULE_RECEIPT_BYTES,
+    };
     let mut buffer = [0u8; 65536];
     for entry in std::fs::read_dir(root)? {
         visit(
             root,
             &entry?.path(),
             budget,
-            &mut count,
+            &mut usage,
             &mut files,
             &mut markers,
             &mut buffer,
         )?;
     }
+    anyhow::ensure!(
+        usage.entries <= budget.max_entries.min(RELEASE_CAPSULE_MAX_ENTRIES),
+        "bundle_walk_over_budget: artifact passes the entries limit"
+    );
+    anyhow::ensure!(
+        usage.bytes <= RELEASE_CAPSULE_MAX_BYTES,
+        "bundle_walk_over_budget: artifact passes the total bytes limit"
+    );
     if let Some(receipts) = receipts {
         check_markers(&markers, receipts, &files)?;
     }
-    Ok((files, count))
+    Ok((files, usage.entries))
 }
 
 #[cfg(test)]
@@ -506,6 +532,63 @@ mod tests {
             cid: "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu".into(),
             sha256: "ab".repeat(32),
         }
+    }
+
+    #[test]
+    fn artifact_entries_accept_the_shared_ceiling_and_refuse_the_next_directory() {
+        use elastos_bundle_identity::{
+            RELEASE_CAPSULE_MAX_ENTRIES, RELEASE_CAPSULE_RECEIPT_ENTRIES,
+        };
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..RELEASE_CAPSULE_MAX_ENTRIES - RELEASE_CAPSULE_RECEIPT_ENTRIES {
+            std::fs::create_dir(root.path().join(format!("d{index}"))).unwrap();
+        }
+        let (files, entries) = artifact_files(root.path(), BUNDLE_WALK_BUDGET, None).unwrap();
+        assert!(files.is_empty());
+        assert_eq!(entries, RELEASE_CAPSULE_MAX_ENTRIES);
+        std::fs::create_dir(root.path().join("extra")).unwrap();
+        let error = artifact_files(root.path(), BUNDLE_WALK_BUDGET, None).unwrap_err();
+        assert!(error.to_string().contains("metadata limits"), "{error}");
+    }
+
+    #[test]
+    fn an_artifact_over_the_shared_byte_ceiling_is_refused_without_reading_it() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::File::create(root.path().join("payload"))
+            .unwrap()
+            .set_len(elastos_bundle_identity::RELEASE_CAPSULE_MAX_BYTES)
+            .unwrap();
+        let error = artifact_files(root.path(), BUNDLE_WALK_BUDGET, None).unwrap_err();
+        assert!(error.to_string().contains("total bytes"), "{error}");
+    }
+
+    #[test]
+    fn directories_and_receipt_slots_share_the_artifact_entry_bound() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("bin")).unwrap();
+        std::fs::write(root.path().join("bin/tool"), b"payload").unwrap();
+        let budget = elastos_bundle_identity::Budget {
+            max_entries: 5,
+            ..BUNDLE_WALK_BUDGET
+        };
+        assert_eq!(artifact_files(root.path(), budget, None).unwrap().1, 5);
+        let budget = elastos_bundle_identity::Budget {
+            max_entries: 4,
+            ..budget
+        };
+        assert!(artifact_files(root.path(), budget, None)
+            .unwrap_err()
+            .to_string()
+            .contains("metadata limits"));
+        // Actual receipts occupy the reserved slots and never add another charge.
+        std::fs::write(root.path().join(".elastos-cid"), b"cid\n").unwrap();
+        std::fs::write(root.path().join(".elastos-artifact-sha256"), b"hash\n").unwrap();
+        std::fs::write(root.path().join(".elastos-executable-sha256"), b"hash\n").unwrap();
+        let budget = elastos_bundle_identity::Budget {
+            max_entries: 5,
+            ..budget
+        };
+        assert_eq!(artifact_files(root.path(), budget, None).unwrap().1, 5);
     }
 
     #[test]

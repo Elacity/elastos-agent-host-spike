@@ -480,10 +480,17 @@ pub struct Budget {
     pub max_path_bytes: usize,
 }
 
+/// Installed capsule ceiling, including directories and three receipt slots.
+/// Release Python tools and upstream recipes are pinned to these by their tests.
+pub const RELEASE_CAPSULE_MAX_BYTES: u64 = 2147483648;
+pub const RELEASE_CAPSULE_MAX_ENTRIES: usize = 16384;
+pub const RELEASE_CAPSULE_RECEIPT_ENTRIES: usize = 3;
+pub const RELEASE_CAPSULE_RECEIPT_BYTES: u64 = 384;
+
 impl Budget {
     /// Release folder limits shared by the signer helper and Runtime admission.
     pub const RELEASE: Budget = Budget {
-        max_entries: 4_096,
+        max_entries: RELEASE_CAPSULE_MAX_ENTRIES,
         max_total_bytes: 64 * 1024 * 1024,
         max_depth: 16,
         max_path_bytes: 1_024,
@@ -503,6 +510,7 @@ struct Tally {
     budget: Budget,
     entries: usize,
     bytes: u64,
+    byte_overflow_path: Option<String>,
     empty_folders: Vec<String>,
 }
 
@@ -512,6 +520,7 @@ impl Tally {
             budget,
             entries: 0,
             bytes: 0,
+            byte_overflow_path: None,
             empty_folders: Vec::new(),
         }
     }
@@ -545,9 +554,17 @@ impl Tally {
     }
 
     /// A file's size, before the file is read.
-    fn file(&mut self, size: u64, path: &str) -> Result<(), Refusal> {
+    fn file(&mut self, size: u64, path: &str) {
         self.bytes = self.bytes.saturating_add(size);
-        if self.bytes > self.budget.max_total_bytes {
+        if self.bytes > self.budget.max_total_bytes && self.byte_overflow_path.is_none() {
+            self.byte_overflow_path = Some(path.to_owned());
+        }
+        // Finish structural checks even after the byte ceiling is reached.
+        // Entry overflow has priority over byte overflow in every listing order.
+    }
+
+    fn finish(&self) -> Result<(), Refusal> {
+        if let Some(path) = &self.byte_overflow_path {
             return Err(over("total bytes", path));
         }
         Ok(())
@@ -662,6 +679,7 @@ pub fn checked_bundle_within_observed(
 ) -> Result<(CheckedBundle, WalkReport), Refusal> {
     let mut tally = Tally::new(budget);
     let entries = collect_entries(bundle, &mut observe, &mut tally)?;
+    tally.finish()?;
     let manifest = entries
         .iter()
         .find(|entry| entry.path == MANIFEST_FILE)
@@ -1358,7 +1376,10 @@ fn read_file(handle: OwnedFd, path: &str, tally: &mut Tally) -> Result<Vec<u8>, 
     let size = fstat(&handle)
         .map_err(|error| unreadable(path, error))?
         .st_size as u64;
-    tally.file(size, path)?;
+    tally.file(size, path);
+    if tally.bytes > tally.budget.max_total_bytes {
+        return Ok(content);
+    }
     File::from(handle)
         .take(size)
         .read_to_end(&mut content)
@@ -1426,5 +1447,27 @@ fn unreadable(path: &str, reason: impl Into<io::Error>) -> Refusal {
     Refusal::Unreadable {
         path: shown(path),
         reason: reason.into().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tally_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_byte_refusal_names_the_first_entry_that_crossed_the_limit() {
+        let mut tally = Tally::new(Budget {
+            max_total_bytes: 10,
+            ..Budget::RELEASE
+        });
+        tally.file(10, "within-limit");
+        assert!(tally.finish().is_ok());
+        tally.file(1, "nested/ipfs");
+        tally.file(u64::MAX, "later-file");
+        assert_eq!(tally.bytes, u64::MAX);
+        assert!(matches!(
+            tally.finish(),
+            Err(Refusal::OverBudget { limit: "total bytes", path }) if path == "nested/ipfs"
+        ));
     }
 }

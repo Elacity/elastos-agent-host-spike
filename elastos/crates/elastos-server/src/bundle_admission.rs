@@ -2369,11 +2369,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_walk_budget_is_the_four_numbers_the_design_gives() {
+    fn the_walk_budget_uses_the_shared_capsule_entry_bound() {
         assert_eq!(
             BUNDLE_WALK_BUDGET,
             Budget {
-                max_entries: 4_096,
+                max_entries: elastos_bundle_identity::RELEASE_CAPSULE_MAX_ENTRIES,
                 max_total_bytes: 67_108_864,
                 max_depth: 16,
                 max_path_bytes: 1_024,
