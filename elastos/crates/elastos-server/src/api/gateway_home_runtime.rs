@@ -711,7 +711,7 @@ async fn send_runtime_capsule_launch(
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(5))
         .build()?;
     let home_token =
@@ -808,7 +808,7 @@ pub(super) async fn launch_runtime_agent(
             return Err(error);
         }
     };
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(60))
         .build()?;
     let shell =
@@ -1072,7 +1072,7 @@ async fn stop_runtime_agent_rows(
         }
         Err(error) => return Err(error),
     };
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(60))
         .build()?;
     let shell =
@@ -1156,7 +1156,7 @@ pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSum
         };
     };
 
-    let client = match reqwest::Client::builder()
+    let client = match crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -2326,7 +2326,7 @@ pub(super) async fn home_runtime_summary(data_dir: &std::path::Path) -> HomeRunt
         };
     };
 
-    let client = match reqwest::Client::builder()
+    let client = match crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     {

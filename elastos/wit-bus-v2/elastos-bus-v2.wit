@@ -26,7 +26,6 @@ interface types {
     closed,
     pressed(string),
   }
-  record credential { kind: string, signer: string, subject-sha256: string, body: list<u8> }
 }
 interface capabilities {
   use types.{grant, bus-error};
@@ -68,12 +67,11 @@ interface ui {
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }
-interface credentials { use types.{credential}; presented: func() -> list<credential>; }
 interface runtime { record runtime-info { abi: string, runtime-version: string, capsule-cid: option<string> } info: func() -> runtime-info; }
 interface identity { record identity-context { principal: option<string>, capsule: string, session: string, device: option<string> } context: func() -> identity-context; }
 interface lifecycle { use types.{event, bus-error}; run: async func(events: stream<event>) -> result<_, bus-error>; }
 world product-capsule-v2 {
   import runtime; import identity; import capabilities; import providers;
-  import clock; import random; import ui; import credentials;
+  import clock; import random; import ui;
   export lifecycle;
 }

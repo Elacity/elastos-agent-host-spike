@@ -37,11 +37,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::gateway::{
-    consume_passkey_step_up_token, home_session_cookie_header_for_token,
-    is_wallet_connector_capsule_id, issue_home_launch_token_for_auth_grant,
-    issue_home_launch_token_for_verified_grant, require_home_launch_token_binding,
-    require_runtime_wallet_authority, runtime_wallet_authority, GatewayState, RuntimeWalletAdapter,
-    RuntimeWalletAuthority, HOME_CAPSULE_ID, HOME_ROUTE,
+    consume_passkey_step_up_token, home_session_cookie_header, is_wallet_connector_capsule_id,
+    issue_home_launch_token_for_auth_grant, issue_home_launch_token_for_verified_grant,
+    require_home_launch_token_binding, require_runtime_wallet_authority, runtime_wallet_authority,
+    GatewayState, RuntimeWalletAdapter, RuntimeWalletAuthority, HOME_CAPSULE_ID, HOME_ROUTE,
 };
 
 use crate::auth::AUTH_SESSION_TTL_SECS;
@@ -488,7 +487,7 @@ pub async fn full_recovery_bundle_import(
             if let Some(home_token) = home_token {
                 let secure = super::gateway::request_uses_tls(&headers);
                 if let Ok(cookie) =
-                    home_session_cookie_header_for_token(&headers, &home_token, secure)
+                    home_session_cookie_header(&state.data_dir, &headers, &home_token, secure)
                 {
                     http_response.headers_mut().append(SET_COOKIE, cookie);
                 }
@@ -561,7 +560,7 @@ pub async fn refresh_session(State(state): State<GatewayState>, headers: HeaderM
         Ok(response) => {
             let secure = super::gateway::request_uses_tls(&headers);
             let cookie =
-                home_session_cookie_header_for_token(&headers, &response.home_token, secure);
+                home_session_cookie_header(&state.data_dir, &headers, &response.home_token, secure);
             let mut http_response = Json(response).into_response();
             if let Ok(cookie) = cookie {
                 http_response.headers_mut().append(SET_COOKIE, cookie);
@@ -638,7 +637,7 @@ pub async fn passkey_register_complete(
     }
     let local_first_owner = local_first_owner_registration(&headers, peer.map(|peer| peer.0));
     match passkey_register_complete_inner(&state, &headers, input, local_first_owner).await {
-        Ok(response) => passkey_verified_response(&headers, response),
+        Ok(response) => passkey_verified_response(&state.data_dir, &headers, response),
         Err(err) => auth_error_response(err),
     }
 }
@@ -659,7 +658,7 @@ pub async fn passkey_authenticate_complete(
     Json(input): Json<PasskeyAuthenticateCompleteRequest>,
 ) -> Response {
     match passkey_authenticate_complete_inner(&state, &headers, input).await {
-        Ok(response) => passkey_verified_response(&headers, response),
+        Ok(response) => passkey_verified_response(&state.data_dir, &headers, response),
         Err(err) => auth_error_response(err),
     }
 }
@@ -900,7 +899,7 @@ pub async fn owner_recovery_complete(
     Json(input): Json<OwnerRecoveryCompleteRequest>,
 ) -> Response {
     match owner_recovery_complete_inner(&state, &headers, input).await {
-        Ok(response) => passkey_verified_response(&headers, response),
+        Ok(response) => passkey_verified_response(&state.data_dir, &headers, response),
         Err(err) => auth_error_response(err),
     }
 }
@@ -5011,9 +5010,13 @@ fn passkey_proof_binding_id(credential: &StoredCredential) -> String {
     .id()
 }
 
-fn passkey_verified_response(headers: &HeaderMap, response: PasskeyVerifyResponse) -> Response {
+fn passkey_verified_response(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    response: PasskeyVerifyResponse,
+) -> Response {
     let secure = super::gateway::request_uses_tls(headers);
-    let cookie = home_session_cookie_header_for_token(headers, &response.home_token, secure);
+    let cookie = home_session_cookie_header(data_dir, headers, &response.home_token, secure);
     let mut http_response = Json(response).into_response();
     if let Ok(cookie) = cookie {
         http_response.headers_mut().append(SET_COOKIE, cookie);
@@ -6085,13 +6088,8 @@ mod tests {
             HeaderValue::from_str(token).unwrap(),
         );
         headers.insert("host", HeaderValue::from_static("localhost:61180"));
-        let payload: serde_json::Value = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(token)
-                .expect("decode test launch token"),
-        )
-        .expect("parse test launch token");
-        let actor = payload["payload"]["launch_context"]["executable_actor"]
+        let payload = super::super::gateway::decode_home_launch_token_payload_for_test(token);
+        let actor = payload["launch_context"]["executable_actor"]
             .as_str()
             .expect("test launch token actor");
         headers.insert(
@@ -10456,6 +10454,81 @@ mod tests {
         assert_eq!(response.principal_id, grant.principal_id);
         assert_eq!(response.session_id, grant.session_id);
         assert!(!response.home_token.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_session_cookie_is_legacy_for_the_published_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let _auth_data_dir = super::super::gateway::set_test_home_launch_auth_data_dir(temp.path());
+        let state = test_gateway_state(temp.path());
+        seed_test_passkey_principal(
+            &state,
+            &test_credential(),
+            "https://elastos.elacitylabs.com",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let credential = test_credential();
+        let grant = issue_passkey_session_grant(
+            &state,
+            "identity-test",
+            &credential,
+            "https://elastos.elacitylabs.com",
+            true,
+            "test passkey grant",
+        )
+        .unwrap();
+        let response =
+            refresh_session(State(state), home_session_cookie_headers(&grant.home_token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let set_cookie = response
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body_bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        let home_token = body["home_token"].as_str().unwrap();
+        let home_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(home_token)
+            .unwrap();
+        let home_value: serde_json::Value = serde_json::from_slice(&home_bytes).unwrap();
+        assert_eq!(home_value["v"], 1);
+        let cookie_token = set_cookie
+            .split(';')
+            .next()
+            .unwrap()
+            .split_once('=')
+            .unwrap()
+            .1;
+        assert_ne!(cookie_token, home_token);
+        let cookie_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(cookie_token)
+            .unwrap();
+        let cookie_value: serde_json::Value = serde_json::from_slice(&cookie_bytes).unwrap();
+        assert!(cookie_value.get("v").is_none());
+        assert!(cookie_value.get("payload_b64").is_none());
+        assert_eq!(
+            cookie_value["payload"]["schema"],
+            "elastos.home.launch-token/v4"
+        );
+        let body_context = super::super::gateway::require_carried_home_launch_token(
+            temp.path(),
+            home_token,
+            &[HOME_CAPSULE_ID],
+        )
+        .unwrap();
+        let cookie_context = super::super::gateway::require_carried_home_launch_token(
+            temp.path(),
+            cookie_token,
+            &[HOME_CAPSULE_ID],
+        )
+        .unwrap();
+        assert_eq!(body_context.context, cookie_context.context);
     }
 
     #[cfg(unix)]

@@ -709,7 +709,7 @@ async fn managed_runtime_carrier_bootstrap_from_coords(
             api_url,
             attach_secret,
         };
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::tls_provider::reqwest_blocking_client_builder()
             .timeout(Duration::from_secs(3))
             .build()
             .ok()?;
@@ -2034,6 +2034,16 @@ pub(super) async fn room_service_poll(
     }
 }
 
+fn chat_send_now(data_dir: &std::path::Path) -> u64 {
+    #[cfg(test)]
+    if let Some(frozen) = crate::api::gateway::gateway_tests::seams::chat_send_clock(data_dir) {
+        return frozen;
+    }
+    #[cfg(not(test))]
+    let _ = data_dir;
+    now_ts()
+}
+
 pub(super) async fn room_service_objects_send(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -2082,17 +2092,7 @@ pub(super) async fn room_service_objects_send(
             Err(err) => return room_service_error_response(err),
         },
     };
-    let now = {
-        #[cfg(test)]
-        if let Some(frozen) = crate::api::gateway::gateway_tests::seams::chat_send_clock(&data_dir)
-        {
-            frozen
-        } else {
-            now_ts()
-        }
-        #[cfg(not(test))]
-        now_ts()
-    };
+    let now = chat_send_now(&data_dir);
     match tokio::task::spawn_blocking(move || match (port, context, profile) {
         (Some(port), Some(context), Some(profile)) => {
             let operation = crate::collaboration_product::chat_message_request_binding(
@@ -2325,7 +2325,7 @@ pub(super) async fn chat_room_attach_library(
         &request_id,
         &uri,
         if_revision.as_deref(),
-        || port.check_message_allowed(&profile, now_ts()),
+        || port.check_message_allowed(&profile, chat_send_now(&data_dir)),
     )
     .await
     {
@@ -2343,7 +2343,7 @@ pub(super) async fn chat_room_attach_library(
         community_file_post(&publication.name, publication.size_bytes, &publication.cid);
     let size_bytes = publication.size_bytes;
     let principal_id = context.principal_id().to_string();
-    let now = now_ts();
+    let now = chat_send_now(&data_dir);
     let posted = tokio::task::spawn_blocking(move || {
         let operation = crate::collaboration_product::chat_message_request_binding(
             &request_id,

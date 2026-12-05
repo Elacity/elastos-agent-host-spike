@@ -320,7 +320,7 @@ pub(crate) struct ProviderHost {
 
 impl ProviderHost {
     #[cfg(unix)]
-    #[cfg(test)]
+    #[cfg(all(test, feature = "product-bundle"))]
     pub(crate) fn registry(&self) -> &Arc<ProviderRegistry> {
         &self._registry
     }

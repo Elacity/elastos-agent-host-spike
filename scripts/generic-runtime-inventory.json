@@ -3,11 +3,6 @@
   "_scope": "cargo metadata --locked --no-default-features default workspace resolution, including dev dependencies and all targets; source-name rows cover non-product workspace crate Cargo.toml and src/*.rs files. Slice numbers refer to P2-5 in m3-census.",
   "packages": [
     {
-      "name": "custody-provider",
-      "manifest": "capsules/custody-provider/Cargo.toml",
-      "slice": 4
-    },
-    {
       "name": "elastos-protected-content-contracts",
       "manifest": "elastos/crates/elastos-protected-content-contracts/Cargo.toml",
       "slice": 3
@@ -34,38 +29,6 @@
     }
   ],
   "dependencies": [
-    {
-      "from": "custody-provider",
-      "to": "elastos-protected-content-contracts",
-      "alias": "elastos_protected_content_contracts",
-      "kind": "normal",
-      "target": "all",
-      "slice": 3
-    },
-    {
-      "from": "custody-provider",
-      "to": "elastos-protected-content-custody",
-      "alias": "elastos_protected_content_custody",
-      "kind": "normal",
-      "target": "all",
-      "slice": 3
-    },
-    {
-      "from": "custody-provider",
-      "to": "elastos-protected-content-provider-contracts",
-      "alias": "elastos_protected_content_provider_contracts",
-      "kind": "normal",
-      "target": "all",
-      "slice": 3
-    },
-    {
-      "from": "custody-provider",
-      "to": "elastos-protected-content-rights",
-      "alias": "elastos_protected_content_rights",
-      "kind": "normal",
-      "target": "all",
-      "slice": 3
-    },
     {
       "from": "elastos-protected-content-custody",
       "to": "elastos-protected-content-contracts",
@@ -118,14 +81,6 @@
       "from": "elastos-protected-content-runtime",
       "to": "elastos-protected-content-provider-contracts",
       "alias": "elastos_protected_content_provider_contracts",
-      "kind": "normal",
-      "target": "all",
-      "slice": 3
-    },
-    {
-      "from": "elastos-server",
-      "to": "custody-provider",
-      "alias": "custody_provider",
       "kind": "normal",
       "target": "all",
       "slice": 3
@@ -724,6 +679,11 @@
     },
     {
       "file": "elastos/crates/elastos-server/src/protected_content_config.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/protected_content_play_receipt.rs",
       "name": "protected-content",
       "slice": 3
     },

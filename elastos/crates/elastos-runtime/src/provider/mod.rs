@@ -19,6 +19,8 @@ mod checked_executable;
 #[cfg(windows)]
 #[path = "checked_executable_windows.rs"]
 mod checked_executable;
+#[cfg(unix)]
+pub mod child;
 pub mod dispatch;
 #[cfg(all(
     not(elastos_unsupported_os_check),

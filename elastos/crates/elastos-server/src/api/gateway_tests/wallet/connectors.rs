@@ -71,24 +71,20 @@ async fn test_home_wallet_connector_bridge_rejects_invalid_authority_before_wall
     let token_for = |context: HomeLaunchTokenContext| {
         // Issuance rejects these bindings; sign isolated malformed fixtures to
         // retain coverage of the bridge's verification before provider calls.
-        let codec = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let mut envelope: serde_json::Value =
-            serde_json::from_slice(&codec.decode(&valid_connector_token).unwrap()).unwrap();
-        envelope["payload"]["principal_id"] = json!(context.principal_id());
-        envelope["payload"]["session_id"] = json!(context.session_id);
-        envelope["payload"]["proof_binding_id"] = json!(context.proof_binding_id);
-        envelope["payload"]["grant_id"] = json!(context.grant_id);
+        let mut payload = decode_home_launch_token_payload_for_test(&valid_connector_token);
+        payload["principal_id"] = json!(context.principal_id());
+        payload["session_id"] = json!(context.session_id);
+        payload["proof_binding_id"] = json!(context.proof_binding_id);
+        payload["grant_id"] = json!(context.grant_id);
         let (key, _) = elastos_identity::load_or_create_did(dir.path()).unwrap();
-        let (signature, signer) = crate::crypto::domain_separated_sign(
-            &key,
-            HOME_LAUNCH_TOKEN_DOMAIN,
-            serde_json::to_string(&envelope["payload"])
-                .unwrap()
-                .as_bytes(),
-        );
-        envelope["signature"] = json!(signature);
-        envelope["signer_did"] = json!(signer);
-        codec.encode(serde_json::to_vec(&envelope).unwrap())
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            crate::signature_envelope::sign_envelope(
+                &key,
+                &serde_json::to_vec(&payload).unwrap(),
+                HOME_LAUNCH_TOKEN_DOMAIN,
+            )
+            .unwrap(),
+        )
     };
     let wrong_principal = token_for(HomeLaunchTokenContext {
         root: crate::auth::ResolvedPrincipalRoot::for_test_principal(

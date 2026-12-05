@@ -277,6 +277,7 @@ async fn home_frame_comes_from_the_managed_runtime() {
     assert!(refusal.contains("no session"), "{refusal}");
     assert!(refusal.contains("guest session"), "{refusal}");
     assert!(refusal.contains("Home app session"), "{refusal}");
+    assert_eq!(refusal.matches("Home app session").count(), 2, "{refusal}");
 
     // The naming check above stored another person's frame. Put the owner's
     // picture back so the revoke is the owner's document.
@@ -2218,6 +2219,20 @@ async fn runtime_frame_refusal(api_url: &str, secret: &str) -> String {
         }))
         .unwrap(),
     );
+    let home_v1 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!({
+            "v": 1,
+            "payload_b64": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({
+                    "schema": "elastos.home.launch-token/v4"
+                }))
+                .unwrap(),
+            ),
+            "signatures": [],
+            "signer_did": "did:key:z"
+        }))
+        .unwrap(),
+    );
     let home_body = client
         .get(&url)
         .header(AUTHORIZATION, format!("Bearer {home_app}"))
@@ -2227,7 +2242,16 @@ async fn runtime_frame_refusal(api_url: &str, secret: &str) -> String {
         .text()
         .await
         .unwrap();
-    format!("{nobody_body}\n{guest_body}\n{home_body}")
+    let home_v1_body = client
+        .get(&url)
+        .header(AUTHORIZATION, format!("Bearer {home_v1}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    format!("{nobody_body}\n{guest_body}\n{home_body}\n{home_v1_body}")
 }
 
 async fn frame_body(app: &axum::Router, token: &str, query: &str) -> (StatusCode, String) {
@@ -3626,21 +3650,12 @@ async fn gateway_owned_home_cli_issuer_projects_non_cli_capsules_under_home_auth
     let token = issue_gateway_owned_home_cli_launch_token(dir.path(), "people")
         .unwrap()
         .unwrap();
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&token)
-        .unwrap();
-    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let payload = decode_home_launch_token_payload_for_test(&token);
 
+    assert_eq!(payload["launch_context"]["selected_resource"], "people");
+    assert_eq!(payload["launch_context"]["executable_actor"], "people");
     assert_eq!(
-        payload["payload"]["launch_context"]["selected_resource"],
-        "people"
-    );
-    assert_eq!(
-        payload["payload"]["launch_context"]["executable_actor"],
-        "people"
-    );
-    assert_eq!(
-        payload["payload"]["launch_context"]["authority_actor"],
+        payload["launch_context"]["authority_actor"],
         HOME_CAPSULE_ID
     );
     require_carried_home_launch_token(dir.path(), &token, &["people"]).unwrap();

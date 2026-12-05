@@ -3023,6 +3023,16 @@ impl ComponentState {
         if self.sealed {
             return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
         }
+        if request
+            .resource
+            .strip_prefix("elastos://")
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            == Some("peer")
+        {
+            return Err(V2BusError::Unavailable(
+                "Carrier-by-DID is not yet available".into(),
+            ));
+        }
         if request.operation != "read" {
             return Err(V2BusError::Unavailable(
                 "providers are not available in this slice".into(),
@@ -3716,12 +3726,6 @@ fn random_fill(
         );
     }
     Ok(bytes)
-}
-
-impl v2::elastos::bus::credentials::Host for ComponentState {
-    fn presented(&mut self) -> Vec<v2::elastos::bus::types::Credential> {
-        Vec::new()
-    }
 }
 
 impl v2::elastos::bus::capabilities::Host for ComponentState {}
@@ -5753,6 +5757,95 @@ mod tests {
         store.set_fuel(fuel - 1_000).unwrap();
         assert!(charge_bucket(&bucket, &mut store).unwrap());
         assert!(store.get_fuel().unwrap() > 0);
+    }
+
+    #[test]
+    fn v1_peer_calls_keep_the_legacy_bridge() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host_calls = calls.clone();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |line, _, _| {
+                let envelope: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(envelope["request"]["uri"], "elastos://peer/topic");
+                assert_eq!(envelope["request"]["operation"], "gossip_send");
+                host_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(
+                    r#"{"id":1,"response":{"type":"resource_result","result":{"status":"ok"}}}"#
+                        .into(),
+                )
+            })),
+            "capsule".into(),
+            None,
+        );
+        elastos::bus::providers::Host::invoke(
+            &mut state,
+            elastos::bus::types::InvokeRequest {
+                resource: "elastos://peer/topic".into(),
+                operation: "gossip_send".into(),
+                grant: Some("g".into()),
+                body: br#"{}"#.to_vec(),
+            },
+        )
+        .expect("legacy peer dispatch");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn v2_peer_calls_are_refused_before_the_bridge() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls = calls.clone();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |_, _, _| {
+                sync_calls.fetch_add(1, Ordering::SeqCst);
+                Err("unexpected provider or network work".into())
+            })),
+            "capsule".into(),
+            None,
+        );
+        let async_calls = calls.clone();
+        state.async_hostcall = Some(Arc::new(move |_, _, _| {
+            async_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("unexpected provider or network work".into()) })
+        }));
+        for operation in [
+            "init",
+            "get_node_id",
+            "list_peers",
+            "list_topics",
+            "list_topic_peers",
+            "gossip_join",
+            "gossip_join_peers",
+            "gossip_leave",
+            "gossip_send",
+            "gossip_recv",
+            "read",
+            "future_operation",
+        ] {
+            for resource in [
+                "elastos://peer",
+                "elastos://peer/topic",
+                "elastos://peer?topic=a",
+                "elastos://peer#topic",
+            ] {
+                for had_body in [false, true] {
+                    let request = v2::elastos::bus::types::InvokeRequest {
+                        resource: resource.into(),
+                        operation: operation.into(),
+                        grant: Some("g".into()),
+                        params: br#"{"max_bytes":8}"#.to_vec(),
+                    };
+                    let err = state
+                        .windowed_read(&request, had_body)
+                        .expect_err("refused");
+                    assert!(
+                        matches!(err, V2BusError::Unavailable(ref message)
+                        if message == "Carrier-by-DID is not yet available"),
+                        "{err:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 const CHUNK_SIZE: usize = 64 * 1024;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const ERROR_LIMIT: usize = 16 * 1024;
 
 struct IncomingFile(iroh::endpoint::RecvStream);
@@ -19,7 +19,8 @@ impl Drop for IncomingFile {
     }
 }
 
-pub(super) async fn send_file(send: &mut iroh::endpoint::SendStream, path: &Path) -> Result<u64> {
+/// The receive adapter owns stream completion and receiver acknowledgement.
+pub(super) async fn send_file<S: AsyncWrite + Unpin>(send: &mut S, path: &Path) -> Result<u64> {
     let mut file = tokio::fs::File::open(path).await?;
     let metadata = file.metadata().await?;
     ensure!(
@@ -28,10 +29,6 @@ pub(super) async fn send_file(send: &mut iroh::endpoint::SendStream, path: &Path
     );
     let len = metadata.len();
     send_body(&mut file, send, len, IDLE_TIMEOUT).await?;
-    send.finish()?;
-    tokio::time::timeout(IDLE_TIMEOUT, send.stopped())
-        .await
-        .context("Carrier file receiver acknowledgement deadline")??;
     Ok(len)
 }
 

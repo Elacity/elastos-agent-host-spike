@@ -54,7 +54,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 #[cfg(unix)]
 use tokio::io;
-#[cfg(any(unix, test))]
 use tokio::io::AsyncWriteExt;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, BufReader};
 #[cfg(unix)]
@@ -88,6 +87,8 @@ const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 const DID_MESSAGE_TARGET: &str = "did-message";
 #[path = "carrier_file.rs"]
 mod file_transfer;
+#[path = "carrier_peer_receive.rs"]
+mod peer_receive;
 #[path = "carrier_peer_route.rs"]
 mod peer_route;
 use peer_route::{CarrierPeerRoute, PeerAddressBook, RememberedPeerTicket};
@@ -1287,7 +1288,7 @@ pub fn verified_source_bootstrap_ticket(
 
 /// Fetch current endpoint coordinates from the trusted-source gateway.
 pub async fn live_source_bootstrap_ticket(source: &TrustedSource) -> Option<String> {
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(SOURCE_BOOTSTRAP_TIMEOUT)
         .build()
         .ok()?;
@@ -2018,10 +2019,14 @@ fn short_lived_endpoint_builder(
     );
     let builder = match network {
         CarrierNodeNetwork::Isolated => apply_isolated_endpoint_policy(
-            Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(secret_key),
+            Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .crypto_provider(crate::tls_provider::process_provider())
+                .secret_key(secret_key),
         ),
         CarrierNodeNetwork::Public => apply_public_relay_map(
-            Endpoint::builder(iroh::endpoint::presets::N0).secret_key(secret_key),
+            Endpoint::builder(iroh::endpoint::presets::N0)
+                .crypto_provider(crate::tls_provider::process_provider())
+                .secret_key(secret_key),
             approved_relay,
         ),
     };
@@ -2511,11 +2516,13 @@ async fn handle_file_connection(
             if let Err(e) = handle_file_stream(
                 &mut send,
                 recv,
-                &data_dir,
-                provider_registry,
-                gossip_state,
                 source_endpoint_id,
-                &transport,
+                peer_receive::CarrierPeerRequestContext {
+                    data_dir: &data_dir,
+                    provider_registry,
+                    transport: &transport,
+                    hooks: &IrohPeerRequestHooks(gossip_state),
+                },
             )
             .await
             {
@@ -2526,15 +2533,21 @@ async fn handle_file_connection(
     Ok(())
 }
 
-async fn handle_file_stream(
-    send: &mut iroh::endpoint::SendStream,
-    recv: iroh::endpoint::RecvStream,
-    data_dir: &std::path::Path,
-    provider_registry: Option<Weak<ProviderRegistry>>,
-    gossip_state: Arc<Mutex<GossipState>>,
-    source_endpoint_id: iroh::PublicKey,
-    transport: &CarrierTransportObservation,
-) -> Result<()> {
+async fn handle_file_stream<K, S, R, H>(
+    send: &mut S,
+    recv: R,
+    source_endpoint_id: K,
+    context: peer_receive::CarrierPeerRequestContext<'_, H>,
+) -> Result<()>
+where
+    K: Copy + Ord + Send + Sync,
+    S: tokio::io::AsyncWrite + Unpin + Send,
+    R: tokio::io::AsyncRead + Unpin + Send,
+    H: peer_receive::CarrierPeerRequestHooks<K, S, R>,
+{
+    let data_dir = context.data_dir;
+    let provider_registry = context.provider_registry.clone();
+    let transport = context.transport;
     let mut reader = BufReader::new(recv);
     let line = read_peer_line(
         &mut reader,
@@ -2558,11 +2571,12 @@ async fn handle_file_stream(
                     Err(_) => None,
                 };
                 let response = release_head_announcement(&head, publish_state.as_ref());
-                send_json(send, &response).await?;
+                peer_receive::reply::<K, S, R, H>(send, &response, context.hooks).await?;
             } else {
-                send_json(
+                peer_receive::reply::<K, S, R, H>(
                     send,
                     &serde_json::json!({ "ok": false, "error": "no release published" }),
+                    context.hooks,
                 )
                 .await?;
             }
@@ -2571,9 +2585,10 @@ async fn handle_file_stream(
         "file" => {
             let path = &msg.path;
             if path.is_empty() || path.contains("..") || path.starts_with('/') {
-                send_json(
+                peer_receive::reply::<K, S, R, H>(
                     send,
                     &serde_json::json!({ "ok": false, "error": "invalid path" }),
+                    context.hooks,
                 )
                 .await?;
                 return Ok(());
@@ -2588,36 +2603,40 @@ async fn handle_file_stream(
                 publisher_artifacts_path(data_dir).join(path)
             };
             if !file_path.is_file() {
-                send_json(
+                peer_receive::reply::<K, S, R, H>(
                     send,
                     &serde_json::json!({ "ok": false, "error": "not found" }),
+                    context.hooks,
                 )
                 .await?;
                 return Ok(());
             }
             let len = file_transfer::send_file(send, &file_path).await?;
+            context.hooks.finish(send, true).await?;
             info!("carrier: served file {} ({} bytes)", path, len);
         }
         "content_fetch" => {
             // Only nodes that serve publisher content answer this unscoped read.
             if !is_trusted_source_runtime(data_dir) {
-                send_json(
+                peer_receive::reply::<K, S, R, H>(
                     send,
                     &serde_json::json!({
                         "ok": false,
                         "error": "this node does not serve content_fetch",
                     }),
+                    context.hooks,
                 )
                 .await?;
                 return Ok(());
             }
             let Some(registry) = provider_registry.and_then(|registry| registry.upgrade()) else {
-                send_json(
+                peer_receive::reply::<K, S, R, H>(
                     send,
                     &serde_json::json!({
                         "ok": false,
                         "error": "content provider registry unavailable"
                     }),
+                    context.hooks,
                 )
                 .await?;
                 return Ok(());
@@ -2637,8 +2656,7 @@ async fn handle_file_stream(
                     let len = content.len() as u64;
                     send.write_all(&len.to_be_bytes()).await?;
                     send.write_all(&content).await?;
-                    send.finish()?;
-                    send.stopped().await.ok();
+                    context.hooks.finish(send, false).await?;
                     info!(
                         "carrier: served content {}{}{} ({} bytes)",
                         cid,
@@ -2648,12 +2666,13 @@ async fn handle_file_stream(
                     );
                 }
                 Err(err) => {
-                    send_json(
+                    peer_receive::reply::<K, S, R, H>(
                         send,
                         &serde_json::json!({
                             "ok": false,
                             "error": err.to_string(),
                         }),
+                        context.hooks,
                     )
                     .await?;
                 }
@@ -2661,141 +2680,223 @@ async fn handle_file_stream(
         }
         "provider_invoke" => {
             let Some(registry) = provider_registry.and_then(|registry| registry.upgrade()) else {
-                send_json(
+                peer_receive::reply::<K, S, R, H>(
                     send,
                     &serde_json::json!({
                         "ok": false,
                         "code": "provider_registry_unavailable",
                         "error": "provider registry unavailable"
                     }),
+                    context.hooks,
                 )
                 .await?;
                 return Ok(());
             };
-            let response = if msg.data["target"] == "model" {
-                let network = gossip_state.lock().await.browser_exit_network.clone();
-                crate::api::gateway::invoke_remote_model(
-                    registry.clone(),
-                    data_dir,
-                    network,
-                    source_endpoint_id,
-                    &msg.data,
-                )
-                .await
-            } else if msg.data["target"] == "browser-engine" {
-                let (network, slots, endpoint) = {
-                    let state = gossip_state.lock().await;
-                    (
-                        state.browser_exit_network.clone(),
-                        state.browser_engine_probe_slots.clone(),
-                        state.endpoint.clone(),
-                    )
-                };
-                browser_engine::invoke(
-                    registry.clone(),
-                    data_dir,
-                    network,
-                    slots,
-                    endpoint,
-                    source_endpoint_id,
-                    &msg.data,
-                )
-                .await
-            } else {
-                let (network, signing_key) = {
-                    let state = gossip_state.lock().await;
-                    (
-                        state.browser_exit_network.clone(),
-                        (msg.data["target"] == "content" && msg.data["operation"] == "fetch")
-                            .then(|| state.signing_key.clone())
-                            .flatten(),
-                    )
-                };
-                carrier_provider_invoke_registry(
-                    &registry,
-                    &msg.data,
-                    transport,
-                    CarrierProviderCaller::Peer {
-                        data_dir,
-                        network: network.as_ref(),
-                    },
-                    signing_key.as_ref(),
-                )
-                .await?
-            };
-            send_json(send, &response).await?;
+            let response = context
+                .hooks
+                .invoke(registry, data_dir, source_endpoint_id, &msg.data, transport)
+                .await?;
+            peer_receive::reply::<K, S, R, H>(send, &response, context.hooks).await?;
         }
-        "browser_engine_media" => {
+        "browser_engine_media" | "browser_exit_stream" => {
             let buffered = reader.buffer().to_vec();
-            return browser_engine_media::serve(
-                data_dir,
-                source_endpoint_id,
-                &msg.data,
-                send,
-                reader.into_inner(),
-                buffered,
-            )
-            .await;
+            return context
+                .hooks
+                .serve(
+                    &context,
+                    source_endpoint_id,
+                    msg,
+                    send,
+                    reader.into_inner(),
+                    buffered,
+                )
+                .await;
         }
         #[cfg(unix)]
         "browser_engine_egress" => {
             let buffered = reader.buffer().to_vec();
-            return browser_engine_binding::serve_egress(
-                data_dir,
-                source_endpoint_id,
-                &msg.data,
-                send,
-                reader.into_inner(),
-                buffered,
-            )
-            .await;
-        }
-        "browser_exit_stream" => {
-            let Some(registry) = provider_registry.and_then(|registry| registry.upgrade()) else {
-                send_json(
+            return context
+                .hooks
+                .serve(
+                    &context,
+                    source_endpoint_id,
+                    msg,
                     send,
-                    &serde_json::json!({
-                        "ok": false,
-                        "code": "provider_registry_unavailable",
-                        "error": "provider registry unavailable"
-                    }),
+                    reader.into_inner(),
+                    buffered,
                 )
-                .await?;
-                return Ok(());
-            };
-            let buffered = reader.buffer().to_vec();
-            let recv = reader.into_inner();
-            let (network, reservations) = {
-                let state = gossip_state.lock().await;
-                (
-                    state.browser_exit_network.clone(),
-                    state.browser_exit_reservations.clone(),
-                )
-            };
-            return handle_browser_carrier_exit_stream(
-                send,
-                recv,
-                buffered,
-                registry,
-                &msg.data,
-                data_dir,
-                BrowserExitAdmission {
-                    network,
-                    source: source_endpoint_id,
-                    reservations,
-                },
-            )
-            .await;
+                .await;
         }
         _ => {
-            send_json(
+            peer_receive::reply::<K, S, R, H>(
                 send,
                 &serde_json::json!({ "ok": false, "error": "unknown op" }),
+                context.hooks,
             )
             .await?;
         }
     }
     Ok(())
+}
+
+struct IrohPeerRequestHooks(Arc<Mutex<GossipState>>);
+
+#[async_trait::async_trait]
+impl
+    peer_receive::CarrierPeerRequestHooks<
+        iroh::PublicKey,
+        iroh::endpoint::SendStream,
+        iroh::endpoint::RecvStream,
+    > for IrohPeerRequestHooks
+{
+    async fn finish(&self, send: &mut iroh::endpoint::SendStream, file_ack: bool) -> Result<()> {
+        <CarrierProviderInvoker as peer_route::CarrierPeerRoute>::finish(send).await?;
+        if file_ack {
+            tokio::time::timeout(file_transfer::IDLE_TIMEOUT, send.stopped())
+                .await
+                .context("Carrier file receiver acknowledgement deadline")??;
+        } else {
+            send.stopped().await.ok();
+        }
+        Ok(())
+    }
+    async fn invoke(
+        &self,
+        registry: Arc<ProviderRegistry>,
+        data_dir: &std::path::Path,
+        source_endpoint_id: iroh::PublicKey,
+        data: &serde_json::Value,
+        transport: &CarrierTransportObservation,
+    ) -> Result<serde_json::Value> {
+        let gossip_state = &self.0;
+        let response = if data["target"] == "model" {
+            let network = gossip_state.lock().await.browser_exit_network.clone();
+            crate::api::gateway::invoke_remote_model(
+                registry.clone(),
+                data_dir,
+                network,
+                source_endpoint_id,
+                data,
+            )
+            .await
+        } else if data["target"] == "browser-engine" {
+            let (network, slots, endpoint) = {
+                let state = gossip_state.lock().await;
+                (
+                    state.browser_exit_network.clone(),
+                    state.browser_engine_probe_slots.clone(),
+                    state.endpoint.clone(),
+                )
+            };
+            browser_engine::invoke(
+                registry.clone(),
+                data_dir,
+                network,
+                slots,
+                endpoint,
+                source_endpoint_id,
+                data,
+            )
+            .await
+        } else {
+            let (network, signing_key) = {
+                let state = gossip_state.lock().await;
+                (
+                    state.browser_exit_network.clone(),
+                    (data["target"] == "content" && data["operation"] == "fetch")
+                        .then(|| state.signing_key.clone())
+                        .flatten(),
+                )
+            };
+            carrier_provider_invoke_registry(
+                &registry,
+                data,
+                transport,
+                CarrierProviderCaller::Peer {
+                    data_dir,
+                    network: network.as_ref(),
+                },
+                signing_key.as_ref(),
+            )
+            .await?
+        };
+        Ok(response)
+    }
+    async fn serve(
+        &self,
+        context: &peer_receive::CarrierPeerRequestContext<'_, Self>,
+        source_endpoint_id: iroh::PublicKey,
+        msg: CarrierMessage,
+        send: &mut iroh::endpoint::SendStream,
+        recv: iroh::endpoint::RecvStream,
+        buffered: Vec<u8>,
+    ) -> Result<()> {
+        let data_dir = context.data_dir;
+        let provider_registry = context.provider_registry.clone();
+        let gossip_state = &self.0;
+        match msg.op.as_str() {
+            "browser_engine_media" => {
+                browser_engine_media::serve(
+                    data_dir,
+                    source_endpoint_id,
+                    &msg.data,
+                    send,
+                    recv,
+                    buffered,
+                )
+                .await
+            }
+            #[cfg(unix)]
+            "browser_engine_egress" => {
+                browser_engine_binding::serve_egress(
+                    data_dir,
+                    source_endpoint_id,
+                    &msg.data,
+                    send,
+                    recv,
+                    buffered,
+                )
+                .await
+            }
+            "browser_exit_stream" => {
+                let Some(registry) = provider_registry.and_then(|registry| registry.upgrade())
+                else {
+                    send_json(
+                        send,
+                        &serde_json::json!({
+                            "ok": false,
+                            "code": "provider_registry_unavailable",
+                            "error": "provider registry unavailable"
+                        }),
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                let (network, reservations) = {
+                    let state = gossip_state.lock().await;
+                    (
+                        state.browser_exit_network.clone(),
+                        state.browser_exit_reservations.clone(),
+                    )
+                };
+                handle_browser_carrier_exit_stream(
+                    send,
+                    recv,
+                    buffered,
+                    registry,
+                    &msg.data,
+                    data_dir,
+                    BrowserExitAdmission {
+                        network,
+                        source: source_endpoint_id,
+                        reservations,
+                    },
+                )
+                .await
+            }
+            _ => unreachable!("receiver selects stream operations"),
+        }
+    }
 }
 
 fn release_head_announcement(
@@ -3719,8 +3820,8 @@ async fn send_json(send: &mut iroh::endpoint::SendStream, value: &serde_json::Va
     Ok(())
 }
 
-async fn write_json_line(
-    send: &mut iroh::endpoint::SendStream,
+async fn write_json_line<S: tokio::io::AsyncWrite + Unpin>(
+    send: &mut S,
     value: &serde_json::Value,
 ) -> Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
@@ -4254,7 +4355,7 @@ impl CarrierPeerAttestationExchangeEndpoint {
         &self,
         request_payload: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::reqwest_client_builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .build()
             .map_err(|err| format!("peer-attestation exchange client build failed: {err}"))?;
@@ -8597,7 +8698,7 @@ impl CarrierPeerRoute for CarrierProviderInvoker {
     async fn open(client: &CarrierClient) -> Result<(Self::Send, Self::Recv)> {
         Ok(client.conn.open_bi().await?)
     }
-    fn finish(send: &mut Self::Send) -> Result<()> {
+    async fn finish(send: &mut Self::Send) -> Result<()> {
         Ok(send.finish()?)
     }
 }

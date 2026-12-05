@@ -594,6 +594,9 @@ def package(recipe, cache, output):
                                   max_files=16384 if "payload_members" in recipe else MAX_FILES)
     if root + "/" + recipe["entrypoint"] not in members:
         raise ValueError("upstream archive has no recorded capsule entrypoint")
+    if "binary_path" in recipe and (root + "/" + recipe["binary_path"] not in members
+            or ("payload_members" in recipe and recipe["binary_path"] not in recipe["payload_members"])):
+        raise ValueError("upstream archive has no recorded executable")
     if not any(name == recipe["extract_path"] or name.startswith(recipe["extract_path"] + "/") for name in members):
         raise ValueError("upstream archive has no recorded extraction path")
     capsule = {"schema": "elastos.capsule/v1", "name": recipe["component"],
@@ -708,6 +711,8 @@ def package(recipe, cache, output):
                   "extract_path": root, "release_path": release_path}}
     if "binary_path" in recipe:
         result["binary_path"] = recipe["binary_path"]
+        result["executable_checksum"] = "sha256:" + next(
+            record["sha256"] for record in records if record["path"] == recipe["binary_path"])
     result["capsule_metadata"].update(checksum=result["checksum"], size=result["size"])
     return result
 
