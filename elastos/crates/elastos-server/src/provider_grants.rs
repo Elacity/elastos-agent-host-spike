@@ -75,6 +75,10 @@ pub(crate) struct ProviderGrantRecord {
     pub(crate) provider_capsule: String,
     pub(crate) claim_owner: String,
     pub(crate) provider_manifest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_bundle_cid: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) audit_copied: bool,
     pub(crate) requires_install_grant: bool,
     pub(crate) scheme: String,
     pub(crate) interface: String,
@@ -121,6 +125,8 @@ pub(crate) struct AuthorizedProviderInvoke {
     operation: String,
     claim_owner: String,
     requires_install_grant: bool,
+    provider_name: String,
+    bundle_cid: Option<String>,
 }
 
 impl AuthorizedProviderInvoke {
@@ -132,8 +138,22 @@ impl AuthorizedProviderInvoke {
         &self.operation
     }
 
-    pub(crate) fn claim_owner(&self) -> &str {
-        &self.claim_owner
+    pub(crate) async fn matches_live_owner(
+        &self,
+        data: &Path,
+        registry: &ProviderRegistry,
+        owner: &ClaimOwner,
+    ) -> bool {
+        owner.canonical_key().ok().as_deref() == Some(self.claim_owner.as_str())
+            && matches_bundle_cid(
+                data,
+                registry,
+                &self.scheme,
+                owner,
+                &self.provider_name,
+                self.bundle_cid.as_deref(),
+            )
+            .await
     }
 
     pub(crate) fn requires_install_grant(&self) -> bool {
@@ -149,7 +169,7 @@ pub(crate) enum ProviderGrantAuthError {
 
 struct InstalledProviderSurface {
     provider_name: String,
-    allowed_bundle_cids: Vec<String>,
+    bundle_cid: Option<String>,
     authority: ProviderAuthority,
     interfaces: Vec<CapsuleInterfaceDescriptor>,
     manifest_sha256: String,
@@ -164,21 +184,37 @@ impl InstalledProviderSurface {
         scheme: &str,
         owner: &ClaimOwner,
     ) -> bool {
-        if let Some(cid) =
-            crate::provider_install::running_bundle_cid(data, registry, scheme, owner).await
-        {
-            return self.allowed_bundle_cids.contains(&cid);
-        }
-        let ClaimOwner::Capsule { name, instance } = owner else {
-            return false;
-        };
-        if !self.allowed_bundle_cids.is_empty() {
-            self.allowed_bundle_cids.iter().any(|cid| {
-                name == cid || (name == &self.provider_name && instance == &format!("bundle:{cid}"))
-            })
-        } else {
-            name == &self.provider_name
-        }
+        matches_bundle_cid(
+            data,
+            registry,
+            scheme,
+            owner,
+            &self.provider_name,
+            self.bundle_cid.as_deref(),
+        )
+        .await
+    }
+}
+
+async fn matches_bundle_cid(
+    data: &Path,
+    registry: &ProviderRegistry,
+    scheme: &str,
+    owner: &ClaimOwner,
+    provider_name: &str,
+    expected_cid: Option<&str>,
+) -> bool {
+    if let Some(cid) =
+        crate::provider_install::running_bundle_cid(data, registry, scheme, owner).await
+    {
+        return expected_cid == Some(cid.as_str());
+    }
+    let ClaimOwner::Capsule { name, instance } = owner else {
+        return false;
+    };
+    match expected_cid {
+        Some(cid) => name == cid || (name == provider_name && instance == &format!("bundle:{cid}")),
+        None => name == provider_name,
     }
 }
 
@@ -391,6 +427,7 @@ fn validate_approval_capacity(store: &ProviderGrantStore, now: u64) -> anyhow::R
             event.signer_did = Some(identity.clone());
             event.signature = Some(identity);
             record.signed_decision = Some(event);
+            record.audit_copied = true;
         }
     }
     validate_store(&candidate).map(|_| ())
@@ -484,6 +521,10 @@ fn verify_signed_ask_with_did(
     else {
         return Err(invalid("state"));
     };
+    anyhow::ensure!(
+        !record.requires_install_grant || record.provider_bundle_cid.is_some(),
+        "bundle grant CID is missing"
+    );
     let event = record
         .signed_decision
         .as_ref()
@@ -529,6 +570,7 @@ fn verify_signed_ask_with_did(
         "method",
         "resource",
         "provider_manifest_sha256",
+        "provider_bundle_cid",
         "claim_owner",
         "requires_install_grant",
         "provider",
@@ -595,6 +637,10 @@ fn verify_signed_grant_with_did(
     else {
         anyhow::bail!("grant is not granted");
     };
+    anyhow::ensure!(
+        !record.requires_install_grant || record.provider_bundle_cid.is_some(),
+        "bundle grant CID is missing"
+    );
     let event = record
         .signed_decision
         .as_ref()
@@ -854,7 +900,7 @@ fn load_active_provider_surface(
     data_dir: &Path,
     provider_name: &str,
     scheme: &str,
-    allowed_bundle_cids: Vec<String>,
+    bundle_cid: Option<String>,
     requires_install_grant: bool,
 ) -> Option<InstalledProviderSurface> {
     let dir = crate::api::capsule_inventory::installed_active_capsule_dir(data_dir, provider_name)?;
@@ -880,7 +926,7 @@ fn load_active_provider_surface(
     }
     Some(InstalledProviderSurface {
         provider_name: name,
-        allowed_bundle_cids,
+        bundle_cid,
         authority: authority?,
         interfaces,
         manifest_sha256: hex::encode(Sha256::digest(&bytes)),
@@ -891,7 +937,6 @@ fn load_active_provider_surface(
 fn load_bundle_provider_surface(
     data_dir: &Path,
     cid_str: &str,
-    allowed_bundle_cids: Vec<String>,
     scheme: &str,
     target_provider: Option<&str>,
 ) -> Option<InstalledProviderSurface> {
@@ -916,7 +961,7 @@ fn load_bundle_provider_surface(
     };
     Some(InstalledProviderSurface {
         provider_name: admitted.manifest.name,
-        allowed_bundle_cids,
+        bundle_cid: Some(cid_str.to_string()),
         authority,
         interfaces,
         manifest_sha256: hex::encode(Sha256::digest(&manifest_bytes)),
@@ -931,14 +976,10 @@ pub(crate) fn resolve_approved_bundle_provider_affordance(
     method_id: &str,
 ) -> Option<(String, CapsuleRole, String, CapsuleAffordanceDescriptor)> {
     let approved = crate::provider_install::active_approved_bundle_cids(data_dir).ok()?;
-    for (scheme, cid, allowed_bundle_cids) in approved {
-        let Some(surface) = load_bundle_provider_surface(
-            data_dir,
-            &cid,
-            allowed_bundle_cids,
-            &scheme,
-            Some(capsule_name),
-        ) else {
+    for (scheme, cid) in approved {
+        let Some(surface) =
+            load_bundle_provider_surface(data_dir, &cid, &scheme, Some(capsule_name))
+        else {
             continue;
         };
         if surface.provider_name != capsule_name {
@@ -962,7 +1003,7 @@ fn resolve_installed_provider_surface(
     target_provider: Option<&str>,
     scheme: &str,
 ) -> Result<InstalledProviderSurface, String> {
-    let (install_cid, allowed_bundle_cids, requires_install_grant) =
+    let (install_cid, requires_install_grant) =
         match crate::provider_install::grant_for_scheme(data_dir, scheme) {
             Ok(crate::provider_install::SchemeGrantLookup::Unique(grant)) => {
                 if grant.granted_by_principal_id != principal_id {
@@ -971,13 +1012,9 @@ fn resolve_installed_provider_surface(
                             .to_string(),
                     );
                 }
-                (
-                    Some(grant.request.bundle_cid),
-                    grant.allowed_bundle_cids,
-                    true,
-                )
+                (Some(grant.request.bundle_cid), true)
             }
-            Ok(crate::provider_install::SchemeGrantLookup::None) => (None, Vec::new(), false),
+            Ok(crate::provider_install::SchemeGrantLookup::None) => (None, false),
             Ok(crate::provider_install::SchemeGrantLookup::Ambiguous) => {
                 return Err(format!("provider {scheme} has multiple install grants"));
             }
@@ -985,13 +1022,8 @@ fn resolve_installed_provider_surface(
         };
 
     if let Some(cid) = install_cid.as_deref() {
-        if let Some(surface) = load_bundle_provider_surface(
-            data_dir,
-            cid,
-            allowed_bundle_cids.clone(),
-            scheme,
-            target_provider,
-        ) {
+        if let Some(surface) = load_bundle_provider_surface(data_dir, cid, scheme, target_provider)
+        {
             return Ok(surface);
         }
     }
@@ -1001,7 +1033,7 @@ fn resolve_installed_provider_surface(
             data_dir,
             provider_name,
             scheme,
-            allowed_bundle_cids,
+            install_cid.clone(),
             requires_install_grant,
         )
         .ok_or_else(|| format!("provider {provider_name} is not installed for {scheme}"));
@@ -1015,7 +1047,7 @@ fn resolve_installed_provider_surface(
             data_dir,
             &name,
             scheme,
-            allowed_bundle_cids.clone(),
+            install_cid.clone(),
             requires_install_grant,
         ) {
             matches.push(surface);
@@ -1061,9 +1093,9 @@ impl ProviderGrantRecord {
 fn reclaim_surface_identity(
     data_dir: &Path,
     record: &ProviderGrantRecord,
-) -> anyhow::Result<Option<(String, bool)>> {
+) -> anyhow::Result<Option<(String, bool, Option<String>)>> {
     use crate::provider_install::SchemeGrantLookup;
-    let requires_install_grant =
+    let (requires_install_grant, bundle_cid) =
         match crate::provider_install::grant_for_scheme(data_dir, &record.scheme)? {
             SchemeGrantLookup::Ambiguous => anyhow::bail!("ambiguous provider install grant"),
             SchemeGrantLookup::Unique(grant) => {
@@ -1078,7 +1110,6 @@ fn reclaim_surface_identity(
                         let surface = load_bundle_provider_surface(
                             data_dir,
                             &grant.request.bundle_cid,
-                            grant.allowed_bundle_cids,
                             &record.scheme,
                             None,
                         )
@@ -1089,17 +1120,25 @@ fn reclaim_surface_identity(
                         return Ok(Some((
                             surface.manifest_sha256,
                             surface.requires_install_grant,
+                            surface.bundle_cid,
                         )));
                     }
                     // Match the resolver's native inventory fallback for a
                     // confirmed absent bundle, retaining the install boundary.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        (true, Some(grant.request.bundle_cid))
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
-            SchemeGrantLookup::None => false,
+            SchemeGrantLookup::None if record.requires_install_grant => return Ok(None),
+            SchemeGrantLookup::None => (false, None),
         };
-    let bytes = std::fs::read(data_dir.join("components.json"))?;
+    let bytes = match std::fs::read(data_dir.join("components.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
     value
         .as_object_mut()
@@ -1158,6 +1197,7 @@ fn reclaim_surface_identity(
     Ok(Some((
         hex::encode(Sha256::digest(&bytes)),
         requires_install_grant,
+        bundle_cid,
     )))
 }
 
@@ -1229,7 +1269,7 @@ struct AuditCopy {
 impl AuditCopy {
     // Invalid events can be discarded, but never passed to the audit signer.
     fn can_drop(&mut self, data: &Path, record: &ProviderGrantRecord) -> bool {
-        if record.signed_decision.is_none() {
+        if record.audit_copied || record.signed_decision.is_none() {
             return true;
         }
         let Some(did) = self
@@ -1373,13 +1413,15 @@ fn reclaim_records(
             record.principal_id.clone(),
             record.provider_capsule.clone(),
             record.scheme.clone(),
+            record.requires_install_grant,
         );
         let keep = match surfaces
             .entry(key)
             .or_insert_with(|| reclaim_surface_identity(data_dir, record))
         {
-            Ok(Some((hash, requires_install_grant))) => {
+            Ok(Some((hash, requires_install_grant, bundle_cid))) => {
                 *hash == record.provider_manifest_sha256
+                    && *bundle_cid == record.provider_bundle_cid
                     && *requires_install_grant == record.requires_install_grant
             }
             Ok(None) => false,
@@ -1484,10 +1526,7 @@ pub(crate) async fn request_grant(
     )
     .map_err(ProviderGrantRefusal::OutOfCeiling)?;
     if input.target_capsule != surface.provider_name
-        && !surface
-            .allowed_bundle_cids
-            .iter()
-            .any(|cid| cid == input.target_capsule)
+        && surface.bundle_cid.as_deref() != Some(input.target_capsule)
     {
         return Err(ProviderGrantRefusal::OutOfCeiling(format!(
             "target capsule {} is not the installed provider {}",
@@ -1578,7 +1617,7 @@ pub(crate) async fn request_grant(
         .await
     {
         return Err(ProviderGrantRefusal::OutOfCeiling(format!(
-            "scheme {normalized_scheme} is not owned by installed provider capsule {}",
+            "provider update is pending for {normalized_scheme}. Start the approved bundle for {} and ask again.",
             surface.provider_name
         )));
     }
@@ -1593,7 +1632,9 @@ pub(crate) async fn request_grant(
         &normalized_scheme,
     )
     .map_err(ProviderGrantRefusal::OutOfCeiling)?;
-    if refreshed.manifest_sha256 != surface.manifest_sha256 {
+    if refreshed.manifest_sha256 != surface.manifest_sha256
+        || refreshed.bundle_cid != surface.bundle_cid
+    {
         return Err(ProviderGrantRefusal::OutOfCeiling(
             "provider manifest changed while evaluating the grant request".to_string(),
         ));
@@ -1612,6 +1653,8 @@ pub(crate) async fn request_grant(
         provider_capsule: surface.provider_name,
         claim_owner,
         provider_manifest_sha256: surface.manifest_sha256,
+        provider_bundle_cid: surface.bundle_cid,
+        audit_copied: false,
         requires_install_grant: surface.requires_install_grant,
         scheme: normalized_scheme,
         interface: input.interface_id.to_string(),
@@ -1651,6 +1694,7 @@ pub(crate) async fn request_grant(
                 && existing.provider_capsule == record.provider_capsule
                 && existing.claim_owner == record.claim_owner
                 && existing.provider_manifest_sha256 == record.provider_manifest_sha256
+                && existing.provider_bundle_cid == record.provider_bundle_cid
                 && existing.requires_install_grant == record.requires_install_grant
                 && existing.scheme == record.scheme
                 && existing.interface == record.interface
@@ -1700,8 +1744,8 @@ pub(crate) async fn request_grant(
     .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?;
 
     match first_pass {
-        RequestStoreOutcome::Stored(stored) => {
-            copy_decision_audit(input.data_dir, &stored);
+        RequestStoreOutcome::Stored(mut stored) => {
+            copy_decision_audit(input.data_dir, &mut stored);
             Ok(stored)
         }
         RequestStoreOutcome::Full => Err(ProviderGrantRefusal::BadRequest(
@@ -2003,6 +2047,8 @@ async fn authorize_dispatch(
                 && record.target_capsule == *expected_target
                 && record.provider_capsule == surface.provider_name
                 && record.provider_manifest_sha256 == surface.manifest_sha256
+                && record.provider_bundle_cid == surface.bundle_cid
+                && record.requires_install_grant == surface.requires_install_grant
                 && record.scheme == scheme
                 && record.interface == *expected_iface
                 && record.method == *expected_mid
@@ -2055,7 +2101,8 @@ async fn authorize_dispatch(
         .await
     {
         return Err(ProviderGrantAuthError::NotGranted(
-            "live claim owner does not match the installed provider capsule. Ask the provider again.".to_string(),
+            "provider bundle or claim changed. Start the approved provider bundle and ask again."
+                .to_string(),
         ));
     }
     let live_claim_owner = owner
@@ -2074,6 +2121,8 @@ async fn authorize_dispatch(
                 scheme,
                 operation: operation.to_string(),
                 claim_owner: live_claim_owner,
+                provider_name: surface.provider_name.clone(),
+                bundle_cid: surface.bundle_cid.clone(),
                 requires_install_grant: record.requires_install_grant
                     || surface.requires_install_grant,
             });
@@ -2156,6 +2205,7 @@ fn record_matches_installed_provider(
     )
     .is_ok_and(|surface| {
         surface.manifest_sha256 == record.provider_manifest_sha256
+            && surface.bundle_cid == record.provider_bundle_cid
             && surface.requires_install_grant == record.requires_install_grant
     })
 }
@@ -2224,7 +2274,7 @@ pub(crate) async fn active_cards(
 }
 
 pub(crate) fn step_up_request_value(record: &ProviderGrantRecord) -> serde_json::Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "request_id": record.request_id,
         "app": record.executable_actor,
         "provider": record.provider_capsule,
@@ -2237,7 +2287,11 @@ pub(crate) fn step_up_request_value(record: &ProviderGrantRecord) -> serde_json:
         "operation": record.operation,
         "action": record.action,
         "approval": record.approval,
-    })
+    });
+    if let Some(cid) = &record.provider_bundle_cid {
+        value["provider_bundle_cid"] = cid.clone().into();
+    }
+    value
 }
 
 pub(crate) fn pending_step_up_request(
@@ -2284,7 +2338,7 @@ pub(crate) fn decide_pending_grant(
     ) -> anyhow::Result<()>,
 ) -> anyhow::Result<ProviderGrantRecord> {
     let now = crate::auth::now_ts();
-    let record = with_locked_store(data_dir, false, |store| {
+    let mut record = with_locked_store(data_dir, false, |store| {
         let index = store
             .records
             .iter()
@@ -2331,13 +2385,16 @@ pub(crate) fn decide_pending_grant(
                 now,
             )?,
         )?;
+        store.records[index].audit_copied = false;
         store.records[index].signed_decision = Some(event);
         let decided = store.records[index].clone();
         // Reject a decision that cannot fit even if every unrelated row is
         // reclaimed. The commit validates total capacity after audit replay.
+        let mut reserved = decided.clone();
+        reserved.audit_copied = true;
         validate_store(&ProviderGrantStore {
             schema: store.schema.clone(),
-            records: vec![decided.clone()],
+            records: vec![reserved],
         })?;
         // The callback validates passkey authority, commits this complete candidate,
         // then records token use. A grant-write failure leaves the token reusable.
@@ -2354,7 +2411,7 @@ pub(crate) fn decide_pending_grant(
         }
         Ok(decided)
     })?;
-    copy_decision_audit(data_dir, &record);
+    copy_decision_audit(data_dir, &mut record);
     Ok(record)
 }
 
@@ -2364,7 +2421,7 @@ pub(crate) fn revoke_grant(
     request_id: &str,
 ) -> anyhow::Result<ProviderGrantRecord> {
     let now = crate::auth::now_ts();
-    let record = with_store(data_dir, false, |store| {
+    let mut record = with_store(data_dir, false, |store| {
         let index = store
             .records
             .iter()
@@ -2382,6 +2439,7 @@ pub(crate) fn revoke_grant(
             "provider_grant_inactive: This grant has ended. Ask the provider again."
         );
         preserve_prior_audit(data_dir, &store.records[index])?;
+        store.records[index].audit_copied = false;
         store.records[index].state = ProviderGrantStatus::Revoked {
             by_principal_id: principal_id.to_string(),
             at: now,
@@ -2394,12 +2452,31 @@ pub(crate) fn revoke_grant(
         reclaim_records(data_dir, store, now, Some(request_id));
         Ok((decided, true))
     })?;
-    copy_decision_audit(data_dir, &record);
+    copy_decision_audit(data_dir, &mut record);
     Ok(record)
 }
 
-fn copy_decision_audit(data: &Path, record: &ProviderGrantRecord) {
-    AuditCopy::default().can_drop(data, record);
+fn copy_decision_audit(data: &Path, record: &mut ProviderGrantRecord) {
+    if !AuditCopy::default().can_drop(data, record) {
+        return;
+    }
+    let result = with_store(data, false, |store| {
+        let mut changed = false;
+        for existing in &mut store.records {
+            if existing.request_id == record.request_id
+                && existing.signed_decision == record.signed_decision
+                && !existing.audit_copied
+            {
+                existing.audit_copied = true;
+                changed = true;
+            }
+        }
+        Ok(((), changed))
+    });
+    match result {
+        Ok(()) => record.audit_copied = true,
+        Err(error) => tracing::warn!(%error, "provider grant audit marker write failed"),
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2444,7 +2521,7 @@ async fn settled_bundle_grant_matches_served_cid_with_predecessor_registry_owner
     };
     let surface = InstalledProviderSurface {
         provider_name: "example-provider".into(),
-        allowed_bundle_cids: vec!["successor-cid".into()],
+        bundle_cid: Some("successor-cid".into()),
         authority: serde_json::from_value(
             serde_json::json!({"reason": "Fixture", "capabilities": [{
             "resource": "elastos://example/*", "actions": ["read"], "operations": ["get"]
@@ -2504,6 +2581,8 @@ mod decision_capacity_tests {
             provider_capsule: "provider".into(),
             claim_owner: "owner".into(),
             provider_manifest_sha256: "a".repeat(64),
+            provider_bundle_cid: None,
+            audit_copied: false,
             requires_install_grant: false,
             scheme: "example".into(),
             interface: "example.v1".into(),
@@ -2711,6 +2790,93 @@ mod decision_capacity_tests {
     }
 
     #[test]
+    fn provider_grants_r14_reclaim_uninstalled_bundle_preserves_native_with_same_key() {
+        let home = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(home.path()).unwrap();
+        let now = crate::auth::now_ts();
+        let mut native = pending();
+        install_provider(home.path(), &mut native);
+        native.state = ProviderGrantStatus::Requested {
+            requested_at: now,
+            expires_at: now + GRANT_TTL_SECS,
+        };
+        sign_ask(home.path(), &mut native);
+        let mut bundle = native.clone();
+        bundle.request_id = "uninstalled-bundle".into();
+        bundle.requires_install_grant = true;
+        bundle.provider_bundle_cid = Some("uninstalled-cid".into());
+        sign_ask(home.path(), &mut bundle);
+        assert_eq!(
+            reclaim_surface_identity(home.path(), &bundle).unwrap(),
+            None
+        );
+        let mut store = ProviderGrantStore::empty();
+        store.records = vec![bundle.clone(), native.clone()];
+        reclaim_records(home.path(), &mut store, now, None);
+        assert_eq!(store.records, vec![native]);
+        std::fs::remove_file(home.path().join("components.json")).unwrap();
+        assert_eq!(
+            reclaim_surface_identity(home.path(), &bundle).unwrap(),
+            None
+        );
+        store.records.push(bundle);
+        reclaim_records(home.path(), &mut store, now, None);
+        assert!(store.records.is_empty());
+    }
+
+    #[test]
+    fn provider_grants_r14_optional_fields_preserve_native_signatures_and_bind_bundle() {
+        let home = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(home.path()).unwrap();
+        let mut record = pending();
+        record.state = ProviderGrantStatus::Requested {
+            requested_at: 1,
+            expires_at: 1 + GRANT_TTL_SECS,
+        };
+        sign_ask(home.path(), &mut record);
+        let value = serde_json::to_value(&record).unwrap();
+        assert!(value.get("provider_bundle_cid").is_none());
+        assert!(value.get("audit_copied").is_none());
+        let loaded: ProviderGrantRecord = serde_json::from_value(value).unwrap();
+        verify_signed_ask_decision(home.path(), &loaded).unwrap();
+        record.requires_install_grant = true;
+        record.provider_bundle_cid = Some("bundle-v1".into());
+        sign_ask(home.path(), &mut record);
+        verify_signed_ask_decision(home.path(), &record).unwrap();
+        record.provider_bundle_cid = Some("bundle-v2".into());
+        assert!(verify_signed_ask_decision(home.path(), &record).is_err());
+        record.provider_bundle_cid = None;
+        sign_ask(home.path(), &mut record);
+        assert!(verify_signed_ask_decision(home.path(), &record).is_err());
+        record.provider_bundle_cid = Some("bundle-v1".into());
+        record.state = ProviderGrantStatus::Granted {
+            granted_at: 1,
+            expires_at: 1 + GRANT_TTL_SECS,
+            by_principal_id: record.principal_id.clone(),
+            proof_binding_id: None,
+        };
+        record.signed_decision = Some(
+            crate::provider_install::sign_decision(
+                home.path(),
+                decision_event(&record, "approve", 1).unwrap(),
+            )
+            .unwrap(),
+        );
+        verify_signed_grant_decision(home.path(), &record).unwrap();
+        record.provider_bundle_cid = Some("bundle-v2".into());
+        assert!(verify_signed_grant_decision(home.path(), &record).is_err());
+        record.provider_bundle_cid = None;
+        record.signed_decision = Some(
+            crate::provider_install::sign_decision(
+                home.path(),
+                decision_event(&record, "approve", 1).unwrap(),
+            )
+            .unwrap(),
+        );
+        assert!(verify_signed_grant_decision(home.path(), &record).is_err());
+    }
+
+    #[test]
     fn provider_grants_audit_copy_deduplicates_event_id() {
         let home = tempfile::tempdir().unwrap();
         elastos_identity::load_or_create_did(home.path()).unwrap();
@@ -2726,10 +2892,10 @@ mod decision_capacity_tests {
             )
             .unwrap(),
         );
-        copy_decision_audit(home.path(), &record);
+        copy_decision_audit(home.path(), &mut record);
         let before = crate::auth::load_auth_state(home.path()).unwrap();
         assert_eq!(before.audit.len(), 1);
-        copy_decision_audit(home.path(), &record);
+        copy_decision_audit(home.path(), &mut record);
         let after = crate::auth::load_auth_state(home.path()).unwrap();
         assert_eq!(after.audit, before.audit);
         assert_eq!(after.audit_chain_state, before.audit_chain_state);

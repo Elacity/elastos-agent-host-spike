@@ -1747,14 +1747,20 @@ async fn send_authorized_third_party_provider(
             format!("provider {scheme} is not running"),
         ));
     };
-    let live_owner = crate::provider_claims::claim_owner(&registry, scheme)
-        .await
-        .and_then(|owner| owner.canonical_key().ok());
-    if live_owner.as_deref() != Some(authorized.claim_owner()) {
+    let live_owner = crate::provider_claims::claim_owner(&registry, scheme).await;
+    let matches = match live_owner {
+        Some(owner) => {
+            authorized
+                .matches_live_owner(&state.data_dir, &registry, &owner)
+                .await
+        }
+        None => false,
+    };
+    if !matches {
         return Err((
             StatusCode::FORBIDDEN,
             "grant_not_granted",
-            "provider claim changed or is no longer active".to_string(),
+            "provider bundle or claim changed. Ask the approved provider again.".to_string(),
         ));
     }
     match registry.send_raw(scheme, &request).await {

@@ -57,6 +57,7 @@ struct RouteHome {
     owner: TestPasskeyAuthority,
     inbox_token: String,
     app: Router,
+    state: GatewayState,
     registry: Arc<ProviderRegistry>,
 }
 
@@ -81,7 +82,8 @@ impl RouteHome {
             dir,
             owner,
             inbox_token,
-            app: gateway_router(state),
+            app: gateway_router(state.clone()),
+            state,
             registry,
         };
         home.install_swap_provider_manifest();
@@ -148,6 +150,51 @@ impl RouteHome {
         )
         .unwrap();
         activate_test_capsule(self.dir.path(), name);
+    }
+
+    async fn interface_request(&self, token: &str, action: &str) -> (StatusCode, Value) {
+        let mut body = json!({"capsule":"standin-swap-provider", "interface":"standin.swap.v1", "method":"quote"});
+        if action == "ask" {
+            body["reason"] = json!("Update fixture");
+        } else {
+            body["request_id"] = json!("update-fixture");
+            body["input"] = json!({"pair":"ELA/USDC"});
+        }
+        let request = test_browser_request("localhost:61180", "null")
+            .method("POST")
+            .uri(format!("/api/capsules/interfaces/{action}"))
+            .header("x-elastos-home-token", token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn assert_dispatch_refused(&self, token: &str) {
+        let (status, body) = self
+            .post_json(
+                THIRD_PARTY_SCHEME,
+                "quote",
+                token,
+                json!({"pair":"ELA/USDC"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.to_string().contains("grant_not_granted"), "{body}");
+        let (status, body) = self.interface_request(token, "invoke").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.to_string().contains("grant_not_granted"), "{body}");
+    }
+
+    async fn assert_update_refused(&self, token: &str) {
+        let (status, body) = self.interface_request(token, "ask").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        self.assert_dispatch_refused(token).await;
     }
 
     async fn grant_method(&self, app_token: &str, method: &str) -> String {
@@ -544,11 +591,37 @@ async fn duplicate_grant_refused() {
 }
 
 #[tokio::test]
-async fn update_window_pair_answers_as_one_claim() {
+async fn provider_grants_update_window_binds_both_routes_to_exact_running_bundle() {
     let home = RouteHome::new();
     let app_token = home.install_declaring_app();
     home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
         .await;
+
+    let calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    let owner = provider_claims::claim_owner(&home.registry, THIRD_PARTY_SCHEME)
+        .await
+        .unwrap();
+    let running_v1 = install::running_bundle_fixture(
+        home.dir.path(),
+        &home.registry,
+        owner.clone(),
+        THIRD_PARTY_SCHEME,
+        TEST_CIDV1,
+    )
+    .await;
+    home.grant_method(&app_token, "quote").await;
+    let authorized_v1 = crate::provider_grants::authorize_provider_route(
+        home.dir.path(),
+        Some(&home.registry),
+        &home.owner.principal_id,
+        THIRD_PARTY_APP,
+        THIRD_PARTY_SCHEME,
+        "quote",
+    )
+    .await
+    .unwrap();
 
     let successor = InstallRequest {
         bundle_cid: SECOND_CID.to_string(),
@@ -604,9 +677,43 @@ async fn update_window_pair_answers_as_one_claim() {
     })
     .unwrap();
 
-    let calls = home
-        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
-        .await;
+    // The native fixture manifest stays byte-identical across the binary update.
+    let manifest_path = home
+        .dir
+        .path()
+        .join("capsules/standin-swap-provider/capsule.json");
+    let manifest = std::fs::read(&manifest_path).unwrap();
+    home.assert_update_refused(&app_token).await;
+    assert!(calls.lock().await.is_empty());
+    drop(running_v1);
+    let running_v2 = install::running_bundle_fixture(
+        home.dir.path(),
+        &home.registry,
+        owner.clone(),
+        THIRD_PARTY_SCHEME,
+        SECOND_CID,
+    )
+    .await;
+    assert!(
+        !authorized_v1
+            .matches_live_owner(home.dir.path(), &home.registry, &owner)
+            .await
+    );
+    let stale_dispatch =
+        crate::api::gateway::gateway_provider_proxy::dispatch_third_party_provider(
+            &home.state,
+            &home.owner.principal_id,
+            &authorized_v1,
+            crate::api::gateway::gateway_provider_proxy::ThirdPartyDispatchInput::Value(
+                &json!({"pair":"ELA/USDC"}),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_dispatch.0, StatusCode::FORBIDDEN);
+    assert_eq!(stale_dispatch.1, "grant_not_granted");
+    home.assert_dispatch_refused(&app_token).await;
+    assert!(calls.lock().await.is_empty());
     home.grant_method(&app_token, "quote").await;
     home.grant_method(&app_token, "status").await;
     for op in ["quote", "status"] {
@@ -615,14 +722,28 @@ async fn update_window_pair_answers_as_one_claim() {
                 THIRD_PARTY_SCHEME,
                 op,
                 &app_token,
-                json!({ "pair": "ELA/USDC" }),
+                json!({"pair":"ELA/USDC"}),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{op}: {body}");
-        assert_eq!(body["status"], "ok");
         assert_eq!(body["data"]["op"], op);
     }
-    assert_eq!(calls.lock().await.len(), 2);
+    let (status, body) = home.interface_request(&app_token, "invoke").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(calls.lock().await.len(), 3);
+    drop(running_v2);
+    let _running_v1 = install::running_bundle_fixture(
+        home.dir.path(),
+        &home.registry,
+        owner,
+        THIRD_PARTY_SCHEME,
+        TEST_CIDV1,
+    )
+    .await;
+    // Successor-approved grants also fail if the predecessor is still served.
+    home.assert_update_refused(&app_token).await;
+    assert_eq!(calls.lock().await.len(), 3);
+    assert_eq!(std::fs::read(manifest_path).unwrap(), manifest);
 }
 
 #[tokio::test]

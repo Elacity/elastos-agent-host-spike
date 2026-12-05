@@ -2260,7 +2260,7 @@ async fn unauthenticated_bundle_provider_ask_and_invoke_do_not_walk() {
     assert!(
         approved
             .iter()
-            .any(|(scheme, approved_cid, _)| { scheme == "example" && approved_cid == &cid }),
+            .any(|(scheme, approved_cid)| { scheme == "example" && approved_cid == &cid }),
         "approved bundle provider missing: {approved:?}"
     );
 
@@ -3122,8 +3122,7 @@ async fn assert_provider_grant_field_binding(mutation: &str, remove_install: boo
 
     assert_fresh_provider_ask(&home, &token, id, mutation).await;
 
-    // Re-sign the changed authority as a positive control. The grant authorizer
-    // must accept the live state; the proxy retains its separate install gate.
+    // A valid signature still requires the current install boundary and bundle.
     let mut record: grants::ProviderGrantRecord =
         serde_json::from_value(changed["records"][0].clone()).unwrap();
     let mut event = record.signed_decision.take().unwrap();
@@ -3135,6 +3134,36 @@ async fn assert_provider_grant_field_binding(mutation: &str, remove_install: boo
     {
         event.occurred_at = *granted_at;
         *expires_at = granted_at.saturating_add(grants::GRANT_TTL_SECS);
+    }
+    if mutation == "requires_install_grant" && !remove_install {
+        event.reason = serde_json::to_string(&grants::step_up_request_value(&record)).unwrap();
+        record.signed_decision =
+            Some(install::sign_decision(home.dir.path(), event.clone()).unwrap());
+        changed["records"][0] = serde_json::to_value(&record).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        for (status, body) in [
+            home.invoke(&token, SWAP_PROVIDER, SWAP_INTERFACE, "quote", json!({}))
+                .await,
+            home.provider_route(&token, SWAP_SCHEME, "quote", json!({}))
+                .await,
+        ] {
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "signed install mismatch: {body}"
+            );
+            assert_eq!(body["code"], "grant_not_granted", "{body}");
+        }
+        assert!(calls.lock().await.is_empty());
+    }
+    // Positive controls bind all current identity fields before signing.
+    if mutation == "claim_owner" {
+        record.provider_bundle_cid = Some(SECOND_SWAP_CID.into());
+    } else if mutation == "requires_install_grant" {
+        record.requires_install_grant = !remove_install;
+        if remove_install {
+            record.provider_bundle_cid = None;
+        }
     }
     event.reason = serde_json::to_string(&grants::step_up_request_value(&record)).unwrap();
     record.signed_decision = Some(install::sign_decision(home.dir.path(), event).unwrap());
@@ -3173,8 +3202,8 @@ async fn assert_provider_grant_field_binding(mutation: &str, remove_install: boo
             );
         }
     }
-    // Cards also require the saved install flag to match the installed surface.
-    let expected_cards = usize::from(mutation != "requires_install_grant" || remove_install);
+    // A coherent signed identity appears as one current card.
+    let expected_cards = 1;
     assert_eq!(
         grants::active_cards(
             home.dir.path(),
@@ -3191,12 +3220,7 @@ async fn assert_provider_grant_field_binding(mutation: &str, remove_install: boo
         .ask(&token, SWAP_PROVIDER, SWAP_INTERFACE, "quote", "Repeat ask")
         .await;
     assert_eq!(status, StatusCode::OK, "{mutation}: {body}");
-    if expected_cards == 0 {
-        assert_eq!(body["status"], "requested", "{body}");
-        assert_ne!(body["request_id"], id);
-    } else {
-        assert_eq!(body["request_id"], id, "{mutation}: {body}");
-    }
+    assert_eq!(body["request_id"], id, "{mutation}: {body}");
 }
 
 #[tokio::test]
@@ -4423,4 +4447,86 @@ async fn provider_grants_r13_failed_step_up_leaves_uncopied_audits_and_store_unc
     assert!(audit
         .iter()
         .any(|event| event.event_id == pending.signed_decision.as_ref().unwrap().event_id));
+}
+
+#[tokio::test]
+async fn provider_grants_r14_audit_rollover_copies_each_decision_once() {
+    let home = GrantHome::new();
+    home.setup_swap_provider().await;
+    let token = home.install_app(
+        APP_A,
+        json!([{"resource":format!("elastos://{SWAP_SCHEME}/quote"),"actions":["read"]}]),
+    );
+    let (status, body) = home
+        .ask(
+            &token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "Rollover fixture",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["request_id"].as_str().unwrap();
+    assert!(
+        grants::read_grant(home.dir.path(), id)
+            .unwrap()
+            .unwrap()
+            .audit_copied
+    );
+    let (status, body) = home
+        .inbox_action(&format!("provider-grant-approve:{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let approved = grants::read_grant(home.dir.path(), id).unwrap().unwrap();
+    assert!(approved.audit_copied);
+    for index in 0..600 {
+        let mut event = approved.signed_decision.clone().unwrap();
+        event.event_id = format!("rollover-{index}");
+        event.event_type = "fixture.rollover".into();
+        event.challenge_id = None;
+        event.signature = None;
+        crate::auth::append_audit_event(home.dir.path(), event).unwrap();
+    }
+    let before = crate::auth::load_auth_state(home.dir.path()).unwrap();
+    assert_eq!(before.audit.len(), 512);
+    assert!(before
+        .audit
+        .iter()
+        .all(|row| !row.event_type.starts_with("provider.grant.")));
+    let revoked = grants::revoke_grant(home.dir.path(), &home.owner.principal_id, id).unwrap();
+    assert!(revoked.audit_copied);
+    assert!(
+        grants::read_grant(home.dir.path(), id)
+            .unwrap()
+            .unwrap()
+            .audit_copied
+    );
+    let (status, body) = home
+        .ask(
+            &token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "After rollover",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(grants::read_grant(home.dir.path(), id).unwrap().is_none());
+    let after = crate::auth::load_auth_state(home.dir.path()).unwrap();
+    let decisions: Vec<_> = after
+        .audit
+        .iter()
+        .filter(|row| row.challenge_id.as_deref() == Some(id))
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].event_type, "provider.grant.revoke");
+    assert_eq!(
+        after
+            .audit
+            .iter()
+            .filter(|row| row.event_type == "fixture.rollover")
+            .count(),
+        510
+    );
 }
