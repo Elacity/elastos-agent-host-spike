@@ -303,7 +303,7 @@ fn validate_approval_capacity(store: &ProviderGrantStore) -> anyhow::Result<()> 
                 by_principal_id: identity.clone(),
                 proof_binding_id: Some(identity.clone()),
             };
-            let mut event = decision_event(record, "approve")?;
+            let mut event = decision_event(record, "approve", u64::MAX)?;
             event.signer_did = Some(identity.clone());
             event.signature = Some(identity);
             record.signed_decision = Some(event);
@@ -346,6 +346,7 @@ pub(crate) fn fail_grant_writes_for_test(data: &Path, fail: bool) {
 fn decision_event(
     record: &ProviderGrantRecord,
     decision: &str,
+    occurred_at: u64,
 ) -> anyhow::Result<elastos_runtime::auth::RuntimeAuditEventV1> {
     let (actor, proof) = match &record.state {
         ProviderGrantStatus::Granted {
@@ -372,7 +373,7 @@ fn decision_event(
         capsule_id: Some(record.executable_actor.clone()),
         result: decision.into(),
         reason: serde_json::to_string(&step_up_request_value(record))?,
-        occurred_at: crate::auth::now_ts(),
+        occurred_at,
         signer_did: None,
         signature: None,
     })
@@ -382,7 +383,8 @@ fn verify_signed_grant_decision(data: &Path, record: &ProviderGrantRecord) -> an
     let ProviderGrantStatus::Granted {
         by_principal_id,
         proof_binding_id,
-        ..
+        granted_at,
+        expires_at,
     } = &record.state
     else {
         anyhow::bail!("grant is not granted");
@@ -396,6 +398,8 @@ fn verify_signed_grant_decision(data: &Path, record: &ProviderGrantRecord) -> an
     anyhow::ensure!(
         event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA
             && event.signer_did.as_deref() == Some(did.as_str())
+            && *granted_at == event.occurred_at
+            && *expires_at == granted_at.saturating_add(GRANT_TTL_SECS)
             && event.event_type == APPROVE_OPERATION
             && event.result == "approve"
             && event.principal_id.as_deref() == Some(by_principal_id.as_str())
@@ -1089,7 +1093,7 @@ pub(crate) async fn request_grant(
     record.signed_decision = Some(
         crate::provider_install::sign_decision(
             input.data_dir,
-            decision_event(&record, "ask")
+            decision_event(&record, "ask", now)
                 .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?,
         )
         .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?,
@@ -1165,7 +1169,6 @@ pub(crate) async fn request_grant(
                 && existing.state_proof_binding_id().is_none())
                 && validate_grant_approver(input.data_dir, &existing).is_ok();
             if approver_valid {
-                copy_decision_audit(input.data_dir, &existing);
                 return Ok(existing);
             }
             with_store(input.data_dir, |store| {
@@ -1636,12 +1639,29 @@ pub(crate) fn is_third_party_provider_candidate(
     !is_reserved_or_builtin_scheme(&sub.to_ascii_lowercase())
 }
 
+fn record_matches_installed_provider(
+    data_dir: &Path,
+    principal_id: &str,
+    record: &ProviderGrantRecord,
+) -> bool {
+    resolve_installed_provider_surface(
+        data_dir,
+        principal_id,
+        Some(&record.provider_capsule),
+        &record.scheme,
+    )
+    .is_ok_and(|surface| {
+        surface.manifest_sha256 == record.provider_manifest_sha256
+            && surface.requires_install_grant == record.requires_install_grant
+    })
+}
+
 pub(crate) fn pending_cards(
     data_dir: &Path,
     principal_id: &str,
 ) -> anyhow::Result<Vec<ProviderGrantRecord>> {
     let now = crate::auth::now_ts();
-    with_store(data_dir, |store| {
+    let pending: Vec<ProviderGrantRecord> = with_store(data_dir, |store| {
         let pending = store
             .records
             .iter()
@@ -1655,7 +1675,11 @@ pub(crate) fn pending_cards(
             .cloned()
             .collect();
         Ok((pending, false))
-    })
+    })?;
+    Ok(pending
+        .into_iter()
+        .filter(|record| record_matches_installed_provider(data_dir, principal_id, record))
+        .collect())
 }
 
 pub(crate) fn active_cards(
@@ -1682,16 +1706,7 @@ pub(crate) fn active_cards(
         .into_iter()
         .filter(|record| {
             verify_signed_grant_decision(data_dir, record).is_ok()
-                && resolve_installed_provider_surface(
-                    data_dir,
-                    principal_id,
-                    Some(&record.provider_capsule),
-                    &record.scheme,
-                )
-                .is_ok_and(|surface| {
-                    surface.manifest_sha256 == record.provider_manifest_sha256
-                        && surface.requires_install_grant == record.requires_install_grant
-                })
+                && record_matches_installed_provider(data_dir, principal_id, record)
         })
         .collect())
 }
@@ -1701,6 +1716,9 @@ pub(crate) fn step_up_request_value(record: &ProviderGrantRecord) -> serde_json:
         "request_id": record.request_id,
         "app": record.executable_actor,
         "provider": record.provider_capsule,
+        "provider_manifest_sha256": record.provider_manifest_sha256,
+        "claim_owner": record.claim_owner,
+        "requires_install_grant": record.requires_install_grant,
         "interface": record.interface,
         "method": record.method,
         "resource": record.resource,
@@ -1716,7 +1734,7 @@ pub(crate) fn pending_step_up_request(
     request_id: &str,
 ) -> anyhow::Result<serde_json::Value> {
     let now = crate::auth::now_ts();
-    with_store(data_dir, |store| {
+    let record = with_store(data_dir, |store| {
         let record = store
             .records
             .iter()
@@ -1733,8 +1751,13 @@ pub(crate) fn pending_step_up_request(
             ),
             "provider grant request is not pending"
         );
-        Ok((step_up_request_value(record), false))
-    })
+        Ok((record.clone(), false))
+    })?;
+    anyhow::ensure!(
+        record_matches_installed_provider(data_dir, principal_id, &record),
+        "provider grant request is not pending"
+    );
+    Ok(step_up_request_value(&record))
 }
 
 pub(crate) fn decide_pending_grant(
@@ -1768,6 +1791,10 @@ pub(crate) fn decide_pending_grant(
             ),
             "provider grant request is not pending"
         );
+        anyhow::ensure!(
+            record_matches_installed_provider(data_dir, principal_id, &current),
+            "provider grant request is not pending"
+        );
         if approve {
             if current.approval == AffordanceApprovalMode::User && proof_binding_id.is_none() {
                 anyhow::bail!("fresh passkey step-up required for user-approved provider grant");
@@ -1789,6 +1816,7 @@ pub(crate) fn decide_pending_grant(
             decision_event(
                 &store.records[index],
                 if approve { "approve" } else { "deny" },
+                now,
             )?,
         )?;
         store.records[index].signed_decision = Some(event);
@@ -1837,7 +1865,7 @@ pub(crate) fn revoke_grant(
         };
         store.records[index].signed_decision = Some(crate::provider_install::sign_decision(
             data_dir,
-            decision_event(&store.records[index], "revoke")?,
+            decision_event(&store.records[index], "revoke", now)?,
         )?);
         Ok((store.records[index].clone(), true))
     })?;
@@ -1847,6 +1875,14 @@ pub(crate) fn revoke_grant(
 
 fn copy_decision_audit(data: &Path, record: &ProviderGrantRecord) {
     if let Some(event) = &record.signed_decision {
+        match crate::auth::load_auth_state(data) {
+            Ok(state) if state.audit.iter().any(|row| row.event_id == event.event_id) => return,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "provider grant decision saved; audit feed read failed");
+                return;
+            }
+        }
         if let Err(error) = crate::auth::append_audit_event(data, event.clone()) {
             tracing::warn!(%error, "provider grant decision saved; audit feed copy failed");
         }
@@ -1973,12 +2009,63 @@ mod decision_capacity_tests {
         }
     }
 
+    pub(super) fn install_provider(data: &Path, record: &mut ProviderGrantRecord) {
+        let dir = data.join("capsules/provider");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({
+            "schema":"elastos.capsule/v1", "name":"provider", "version":"0.1.0",
+            "role":"provider", "type":"native-provider", "entrypoint":"provider-bin",
+            "runtime_abi":"elastos.provider-stdio/v1", "execution":"native-provider",
+            "projections":["facts", "affordances", "gates"], "provides":"elastos://example/*",
+            "authority":{"reason":"Decision fixture", "capabilities":[{
+                "resource":"elastos://example/*", "actions":["read"], "operations":["read"]
+            }], "audit_events":["example.read"]}
+        });
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let parsed: CapsuleManifest = serde_json::from_slice(&bytes).unwrap();
+        parsed.validate().unwrap();
+        std::fs::write(dir.join("capsule.json"), &bytes).unwrap();
+        std::fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "external":{"provider":{"install_path":"capsules/provider", "platforms":{}}},
+                "capsules":{}, "profiles":{}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        record.provider_manifest_sha256 = hex::encode(Sha256::digest(&bytes));
+    }
+
+    #[test]
+    fn provider_grants_audit_copy_deduplicates_event_id() {
+        let home = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(home.path()).unwrap();
+        let mut record = pending();
+        record.signed_decision = Some(
+            crate::provider_install::sign_decision(
+                home.path(),
+                decision_event(&record, "ask", 1).unwrap(),
+            )
+            .unwrap(),
+        );
+        copy_decision_audit(home.path(), &record);
+        let before = crate::auth::load_auth_state(home.path()).unwrap();
+        assert_eq!(before.audit.len(), 1);
+        copy_decision_audit(home.path(), &record);
+        let after = crate::auth::load_auth_state(home.path()).unwrap();
+        assert_eq!(after.audit, before.audit);
+        assert_eq!(after.audit_chain_state, before.audit_chain_state);
+    }
+
     #[test]
     fn provider_grants_validate_binding_and_size_before_step_up() {
         let home = tempfile::tempdir().unwrap();
         elastos_identity::load_or_create_did(home.path()).unwrap();
         let mut store = ProviderGrantStore::empty();
-        store.records.push(pending());
+        let mut record = pending();
+        install_provider(home.path(), &mut record);
+        store.records.push(record);
         with_store(home.path(), |candidate| {
             *candidate = store.clone();
             Ok(((), true))
@@ -2032,6 +2119,7 @@ fn provider_grants_audit_copy_failure_keeps_durable_decisions() {
         "state":{"status":"requested", "requested_at":1, "expires_at":u64::MAX}
     }))
     .unwrap();
+    decision_capacity_tests::install_provider(home.path(), &mut record);
     with_store(home.path(), |store| {
         store.records.push(record.clone());
         Ok(((), true))
