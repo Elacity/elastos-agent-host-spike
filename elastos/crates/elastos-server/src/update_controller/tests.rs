@@ -6607,6 +6607,7 @@ pub(crate) struct LinkedStartFixture {
     listener: tokio::net::UnixListener,
     process: Option<child::OwnedChild>,
     stream: Option<tokio::net::UnixStream>,
+    _heavy: crate::test_support::HeavyTestPermit,
 }
 
 impl Drop for LinkedStartFixture {
@@ -6618,6 +6619,7 @@ impl Drop for LinkedStartFixture {
 
 impl LinkedStartFixture {
     pub(crate) fn new(record_link: bool) -> Self {
+        let heavy = crate::test_support::enter_heavy_test_blocking();
         let fixture = PrivateFixture::new();
         let binary = linked_start_binary(&fixture.data, "0.7.0");
         crate::test_support::write_from_child(&fixture.binary, binary, 0o755);
@@ -6646,6 +6648,7 @@ impl LinkedStartFixture {
             listener,
             process: None,
             stream: None,
+            _heavy: heavy,
         }
     }
 

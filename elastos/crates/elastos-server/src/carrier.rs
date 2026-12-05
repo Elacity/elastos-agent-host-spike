@@ -11233,6 +11233,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn whole_content_reply_past_the_shared_limit_is_refused_while_reading() {
+        #[cfg(unix)]
+        let _heavy = crate::test_support::enter_heavy_test().await;
         let limit = CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES;
         let server = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .alpns(vec![CARRIER_ALPN.to_vec()])

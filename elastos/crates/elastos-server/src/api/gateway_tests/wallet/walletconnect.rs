@@ -64,7 +64,7 @@ impl Provider for Exit {
 }
 
 struct Fixture {
-    data: tempfile::TempDir,
+    data: Arc<tempfile::TempDir>,
     state: GatewayState,
     app: Router,
     connector: String,
@@ -98,6 +98,7 @@ impl Fixture {
         Self::with_data(data).await
     }
     async fn with_data(data: tempfile::TempDir) -> Self {
+        let data = Arc::new(data);
         let owner = passkey_authority(data.path());
         seed_walletconnect_connector_config(data.path());
         let connector = projection_launch_token_for_authority_context(
