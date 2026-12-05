@@ -424,13 +424,7 @@ fn cargo(dir: &Path) -> Command {
 /// The four `--remap-path-prefix` flags from `scripts/build-component-capsule.sh`,
 /// joined the way Cargo reads `CARGO_ENCODED_RUSTFLAGS`.
 fn remap_rustflags() -> anyhow::Result<String> {
-    let home = env_text("HOME")
-        .or_else(|| env_text("USERPROFILE"))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "HOME is unset; refusing to build a capsule that could embed a home path"
-            )
-        })?;
+    let home = home_folder()?;
     let cargo_home = env_text("CARGO_HOME").unwrap_or_else(|| {
         let mut path = PathBuf::from(&home);
         path.push(".cargo");
@@ -447,6 +441,92 @@ fn remap_rustflags() -> anyhow::Result<String> {
 
 fn env_text(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|value| !value.is_empty())
+}
+
+/// Folder the path remap starts from.
+///
+/// `HOME` is that folder when a caller set it. The account home is only the
+/// fallback, and it is the same fallback the build test uses.
+fn home_folder() -> anyhow::Result<String> {
+    if let Some(home) = env_text("HOME") {
+        return Ok(home);
+    }
+    account_home().ok_or_else(|| {
+        anyhow::anyhow!("HOME is unset; refusing to build a capsule that could embed a home path")
+    })
+}
+
+fn account_home() -> Option<String> {
+    #[cfg(unix)]
+    {
+        unix_account_home()
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows has no passwd entry. The profile folder is the account home,
+        // and this runs only after `HOME` was already found unset.
+        let path = dirs::home_dir()?;
+        let text = path.into_os_string().into_string().ok()?;
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_account_home() -> Option<String> {
+    let mut buf_len = passwd_buf_len();
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let mut pwd = unsafe { std::mem::zeroed::<libc::passwd>() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: getuid has no precondition. getpwuid_r writes only `pwd`,
+        // `buf`, and `result`. On success, `pw_dir` points into `buf` and the
+        // copy below finishes before `buf` is dropped.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            let next = buf_len.saturating_mul(2);
+            if next == buf_len || next > PASSWD_BUF_MAX {
+                return None;
+            }
+            buf_len = next;
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: `result` is non-null and `pw_dir` is read before `buf` drops.
+        // A null `pw_dir` is an empty account record, not a path.
+        let dir_ptr = unsafe { (*result).pw_dir };
+        if dir_ptr.is_null() {
+            return None;
+        }
+        let dir = unsafe { std::ffi::CStr::from_ptr(dir_ptr) };
+        return dir
+            .to_str()
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+}
+
+#[cfg(unix)]
+const PASSWD_BUF_MAX: usize = 1024 * 1024;
+
+#[cfg(unix)]
+fn passwd_buf_len() -> usize {
+    let configured = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    usize::try_from(configured).unwrap_or(16 * 1024).max(1024)
 }
 
 fn remap_prefix(from: &str, to: &str) -> anyhow::Result<String> {
@@ -818,6 +898,20 @@ def split_remap(flag):
             return body[: -len(suffix)], dest
     fail("remap destination is not one of the builder flags: %r" % (flag,))
 
+def home_folder():
+    home = os.environ.get("HOME") or ""
+    if home:
+        return home
+    import pwd
+
+    try:
+        account = pwd.getpwuid(os.getuid()).pw_dir or ""
+    except KeyError:
+        account = ""
+    if not account:
+        fail("HOME is unset and the account home is unknown")
+    return account
+
 def require_build_rustflags():
     raw = os.environ.get("CARGO_ENCODED_RUSTFLAGS")
     if raw is None:
@@ -830,7 +924,14 @@ def require_build_rustflags():
     if len(parts) != 4:
         fail("want 4 remap flags, got %r" % (parts,))
     parsed = [split_remap(part) for part in parts]
-    home = os.environ["HOME"]
+    home = home_folder()
+    set_home = os.environ.get("ELASTOS_TEST_REMAP_HOME") or ""
+    if set_home and home != set_home:
+        fail(
+            "home folder %r is not the directory the test set %r" % (home, set_home)
+        )
+    if set_home:
+        home = set_home
     cargo_home = os.environ.get("CARGO_HOME") or os.path.join(home, ".cargo")
     sysroot = subprocess.check_output(
         ["rustc", "--print", "sysroot"], text=True
@@ -1032,94 +1133,174 @@ fail("unexpected cargo command " + command)
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep these exact bytes");
     }
 
+    /// Runs `body` in a child whose `HOME` is a directory this test created.
+    ///
+    /// Other tests in the full suite replace `HOME` in this process. The child
+    /// keeps the directory set here, and both the build and the stand-in cargo
+    /// read that directory.
+    #[cfg(unix)]
+    fn with_set_home(child_key: &str, test_name: &str, body: impl FnOnce()) {
+        if std::env::var_os(child_key).is_some() {
+            let set = std::env::var("HOME").expect("HOME");
+            let resolved = super::home_folder().expect("home folder");
+            assert_eq!(
+                resolved, set,
+                "build home {resolved} is not the folder this test set {set}"
+            );
+            let pinned = std::env::var("ELASTOS_TEST_REMAP_HOME").expect("set home");
+            assert_eq!(pinned, set);
+            body();
+            return;
+        }
+        let _guard = build_lock();
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let home = home.into_os_string().into_string().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([test_name, "--exact", "--nocapture"])
+            .env(child_key, "1")
+            .env("HOME", &home)
+            .env("ELASTOS_TEST_REMAP_HOME", &home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "HOME {home} was the remap folder\n{stdout}{stderr}"
+        );
+    }
+
     /// The symlink appears while `cargo build` is running, after the pre-build
     /// path check. Each of these tests fails if the post-build checks in
     /// `write_component` and `write_without_following` are removed.
     #[test]
     #[cfg(unix)]
     fn build_capsule_refuses_a_symlink_planted_at_the_entrypoint_during_build() {
-        let outside = tempfile::tempdir().unwrap();
-        let victim = outside.path().join("victim.wasm");
-        std::fs::write(&victim, b"keep these exact bytes").unwrap();
-        with_fake_cargo(&bus_v2_core(), |project| {
-            let _plant = RestoreEnv::set("ELASTOS_TEST_PLANT", "entrypoint");
-            let _entry = RestoreEnv::set("ELASTOS_TEST_ENTRY", "hello.component.wasm");
-            let _victim = RestoreEnv::set("ELASTOS_TEST_VICTIM", &victim);
-            let err = run(project.to_path_buf()).unwrap_err().to_string();
-            assert!(
-                err.contains("symlink")
-                    && err.contains("hello.component.wasm")
-                    && err.contains("refusing to write outside the capsule directory"),
-                "{err}"
-            );
-            let link = project.join("hello.component.wasm");
-            assert!(
-                std::fs::symlink_metadata(&link)
-                    .unwrap()
-                    .file_type()
-                    .is_symlink(),
-                "entrypoint symlink was replaced"
-            );
-        });
-        assert_eq!(std::fs::read(&victim).unwrap(), b"keep these exact bytes");
+        const CHILD: &str = "ELASTOS_BUILD_CAPSULE_PLANT_ENTRY_CHILD";
+        with_set_home(
+            CHILD,
+            concat!(
+                "build_cmd::tests::",
+                "build_capsule_refuses_a_symlink_planted_at_the_entrypoint_during_build"
+            ),
+            || {
+                let outside = tempfile::tempdir().unwrap();
+                let victim = outside.path().join("victim.wasm");
+                std::fs::write(&victim, b"keep these exact bytes").unwrap();
+                with_fake_cargo(&bus_v2_core(), |project| {
+                    let _plant = RestoreEnv::set("ELASTOS_TEST_PLANT", "entrypoint");
+                    let _entry = RestoreEnv::set("ELASTOS_TEST_ENTRY", "hello.component.wasm");
+                    let _victim = RestoreEnv::set("ELASTOS_TEST_VICTIM", &victim);
+                    let err = run(project.to_path_buf()).unwrap_err().to_string();
+                    assert!(
+                        err.contains("symlink")
+                            && err.contains("hello.component.wasm")
+                            && err.contains("refusing to write outside the capsule directory"),
+                        "{err}"
+                    );
+                    let link = project.join("hello.component.wasm");
+                    assert!(
+                        std::fs::symlink_metadata(&link)
+                            .unwrap()
+                            .file_type()
+                            .is_symlink(),
+                        "entrypoint symlink was replaced"
+                    );
+                });
+                assert_eq!(std::fs::read(&victim).unwrap(), b"keep these exact bytes");
+            },
+        );
     }
 
     #[test]
     #[cfg(unix)]
     fn build_capsule_refuses_a_symlink_planted_at_the_parent_during_build() {
-        let outside = tempfile::tempdir().unwrap();
-        let victim = outside.path().join("app.component.wasm");
-        std::fs::write(&victim, b"keep these exact bytes").unwrap();
-        with_fake_cargo(&bus_v2_core(), |project| {
-            set_entrypoint(project, "out/app.component.wasm");
-            let _plant = RestoreEnv::set("ELASTOS_TEST_PLANT", "parent");
-            let _entry = RestoreEnv::set("ELASTOS_TEST_ENTRY", "out/app.component.wasm");
-            let _outside = RestoreEnv::set("ELASTOS_TEST_OUTSIDE", outside.path());
-            let err = run(project.to_path_buf()).unwrap_err().to_string();
-            assert!(
-                err.contains("symlink")
-                    && err.contains("out/app.component.wasm")
-                    && err.contains("refusing to write outside the capsule directory"),
-                "{err}"
-            );
-            assert!(
-                std::fs::symlink_metadata(project.join("out"))
-                    .unwrap()
-                    .file_type()
-                    .is_symlink(),
-                "parent symlink was replaced"
-            );
-        });
-        assert_eq!(std::fs::read(&victim).unwrap(), b"keep these exact bytes");
+        const CHILD: &str = "ELASTOS_BUILD_CAPSULE_PLANT_PARENT_CHILD";
+        with_set_home(
+            CHILD,
+            concat!(
+                "build_cmd::tests::",
+                "build_capsule_refuses_a_symlink_planted_at_the_parent_during_build"
+            ),
+            || {
+                let outside = tempfile::tempdir().unwrap();
+                let victim = outside.path().join("app.component.wasm");
+                std::fs::write(&victim, b"keep these exact bytes").unwrap();
+                with_fake_cargo(&bus_v2_core(), |project| {
+                    set_entrypoint(project, "out/app.component.wasm");
+                    let _plant = RestoreEnv::set("ELASTOS_TEST_PLANT", "parent");
+                    let _entry = RestoreEnv::set("ELASTOS_TEST_ENTRY", "out/app.component.wasm");
+                    let _outside = RestoreEnv::set("ELASTOS_TEST_OUTSIDE", outside.path());
+                    let err = run(project.to_path_buf()).unwrap_err().to_string();
+                    assert!(
+                        err.contains("symlink")
+                            && err.contains("out/app.component.wasm")
+                            && err.contains("refusing to write outside the capsule directory"),
+                        "{err}"
+                    );
+                    assert!(
+                        std::fs::symlink_metadata(project.join("out"))
+                            .unwrap()
+                            .file_type()
+                            .is_symlink(),
+                        "parent symlink was replaced"
+                    );
+                });
+                assert_eq!(std::fs::read(&victim).unwrap(), b"keep these exact bytes");
+            },
+        );
     }
 
     #[test]
     #[cfg(unix)]
     fn build_capsule_writes_an_entrypoint_in_a_missing_subfolder() {
-        with_fake_cargo(&bus_v2_core(), |project| {
-            assert!(!project.join("nested").exists());
-            set_entrypoint(project, "nested/app.component.wasm");
-            run(project.to_path_buf()).unwrap();
-            let output = project.join("nested/app.component.wasm");
-            let meta = std::fs::symlink_metadata(&output).unwrap();
-            assert!(meta.is_file());
-            assert!(!meta.file_type().is_symlink());
-            let bytes = std::fs::read(&output).unwrap();
-            assert_eq!(&bytes[..8], b"\0asm\x0d\x00\x01\x00");
-            let parent = std::fs::symlink_metadata(output.parent().unwrap()).unwrap();
-            assert!(parent.is_dir());
-            assert!(!parent.file_type().is_symlink());
-        });
+        const CHILD: &str = "ELASTOS_BUILD_CAPSULE_SUBFOLDER_CHILD";
+        with_set_home(
+            CHILD,
+            concat!(
+                "build_cmd::tests::",
+                "build_capsule_writes_an_entrypoint_in_a_missing_subfolder"
+            ),
+            || {
+                with_fake_cargo(&bus_v2_core(), |project| {
+                    assert!(!project.join("nested").exists());
+                    set_entrypoint(project, "nested/app.component.wasm");
+                    run(project.to_path_buf()).unwrap();
+                    let output = project.join("nested/app.component.wasm");
+                    let meta = std::fs::symlink_metadata(&output).unwrap();
+                    assert!(meta.is_file());
+                    assert!(!meta.file_type().is_symlink());
+                    let bytes = std::fs::read(&output).unwrap();
+                    assert_eq!(&bytes[..8], b"\0asm\x0d\x00\x01\x00");
+                    let parent = std::fs::symlink_metadata(output.parent().unwrap()).unwrap();
+                    assert!(parent.is_dir());
+                    assert!(!parent.file_type().is_symlink());
+                });
+            },
+        );
     }
 
     #[test]
     #[cfg(unix)]
     fn build_capsule_refuses_invalid_component_exports_by_name() {
-        with_fake_cargo(b"\0asm\x01\0\0\0", |project| {
-            let err = run(project.to_path_buf()).unwrap_err().to_string();
-            assert!(err.contains("elastos:bus/lifecycle@2.0.0"), "{err}");
-            assert!(!project.join("hello.component.wasm").is_file());
-        });
+        const CHILD: &str = "ELASTOS_BUILD_CAPSULE_EXPORTS_CHILD";
+        with_set_home(
+            CHILD,
+            concat!(
+                "build_cmd::tests::",
+                "build_capsule_refuses_invalid_component_exports_by_name"
+            ),
+            || {
+                with_fake_cargo(b"\0asm\x01\0\0\0", |project| {
+                    let err = run(project.to_path_buf()).unwrap_err().to_string();
+                    assert!(err.contains("elastos:bus/lifecycle@2.0.0"), "{err}");
+                    assert!(!project.join("hello.component.wasm").is_file());
+                });
+            },
+        );
     }
 
     #[test]
@@ -1127,6 +1308,8 @@ fail("unexpected cargo command " + command)
     fn build_capsule_on_a_generated_fixture_succeeds_without_elastos_source() {
         const CHILD: &str = "ELASTOS_BUILD_CAPSULE_FIXTURE_CHILD";
         if std::env::var_os(CHILD).is_some() {
+            let set = std::env::var("ELASTOS_TEST_REMAP_HOME").expect("set home");
+            assert_eq!(super::home_folder().expect("home folder"), set);
             assert!(std::env::var_os("ELASTOS_SOURCE").is_none());
             // Ambient values that `run` must replace. Dropping an override
             // leaves one of these and the stand-in cargo fails. The encoded
@@ -1147,6 +1330,10 @@ fail("unexpected cargo command " + command)
         }
         let _guard = build_lock();
         let dir = tempfile::tempdir().unwrap();
+        let home_root = tempfile::tempdir().unwrap();
+        let home = home_root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let home = home.into_os_string().into_string().unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 concat!(
@@ -1157,6 +1344,8 @@ fail("unexpected cargo command " + command)
                 "--nocapture",
             ])
             .env(CHILD, "1")
+            .env("HOME", &home)
+            .env("ELASTOS_TEST_REMAP_HOME", &home)
             .env("CARGO_NET_OFFLINE", "true")
             .env_remove("ELASTOS_SOURCE")
             .current_dir(dir.path())
