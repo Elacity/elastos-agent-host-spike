@@ -18,11 +18,9 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let dir = dir.canonicalize()?;
     let entry = checked_entry(&dir)?;
     contained_output(&dir, &entry)?;
-    if std::fs::read(dir.join(WIT_FILE))
-        .unwrap_or_default()
-        .as_slice()
-        != BUS_V2_WIT
-    {
+    // One byte past the embedded contract is enough to tell a longer file
+    // from a match, and the read stops there.
+    if read_wit(&dir.join(WIT_FILE)).unwrap_or_default().as_slice() != BUS_V2_WIT {
         anyhow::bail!("{WIT_FILE} does not match the embedded Bus v2 WIT");
     }
     let cdylib = one_cdylib(&dir)?;
@@ -63,6 +61,16 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
         out.display()
     );
     Ok(())
+}
+
+/// Reads at most one byte past the embedded Bus v2 WIT.
+fn read_wit(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take((BUS_V2_WIT.len() + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn checked_entry(dir: &Path) -> anyhow::Result<PathBuf> {
@@ -425,6 +433,33 @@ mod tests {
     }
 
     #[test]
+    fn build_capsule_cli_parses_a_directory() {
+        use clap::Parser;
+        let cli =
+            crate::Cli::try_parse_from(["elastos", "build-capsule", "capsules/hello"]).unwrap();
+        match cli.command {
+            Some(crate::Commands::BuildCapsule { dir }) => {
+                assert_eq!(dir, PathBuf::from("capsules/hello"));
+            }
+            _ => panic!("build-capsule did not parse the directory"),
+        }
+        assert!(crate::Cli::try_parse_from(["elastos", "build-capsule"]).is_err());
+    }
+
+    #[test]
+    fn wit_read_stops_one_byte_past_the_embedded_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("elastos-bus-v2.wit");
+        let mut bytes = super::BUS_V2_WIT.to_vec();
+        bytes.extend_from_slice(&[b'x'; 64]);
+        std::fs::write(&path, &bytes).unwrap();
+        let read = super::read_wit(&path).unwrap();
+        assert_eq!(read.len(), super::BUS_V2_WIT.len() + 1);
+        assert_eq!(&read[..super::BUS_V2_WIT.len()], super::BUS_V2_WIT);
+        assert_eq!(read.last().copied(), Some(b'x'));
+    }
+
+    #[test]
     fn build_capsule_refuses_an_edited_wit_by_name() {
         refuses(
             |project| {
@@ -472,7 +507,9 @@ mod tests {
     /// `build-capsule` runs `cargo` from `PATH`. These tests put a stand-in
     /// first so the contract check and the entrypoint write run without
     /// crates.io or a wasm32 toolchain. The stand-in copies a checked-in core
-    /// module into the scratch target directory `run` chooses.
+    /// module into the scratch target directory `run` chooses, and it refuses
+    /// a cargo invocation that drops an argument or the temporary target
+    /// directory.
     #[cfg(unix)]
     fn with_fake_cargo(core: &[u8], body: impl FnOnce(&Path)) {
         let _guard = build_lock();
@@ -545,23 +582,66 @@ mod tests {
 import json, os, sys
 from pathlib import Path
 
+def fail(message):
+    sys.exit(message)
+
 args = sys.argv[1:]
 if not args:
-    sys.exit("missing cargo command")
+    fail("missing cargo command")
+
+def require(key, value):
+    got = os.environ.get(key)
+    if got != value:
+        fail("%s=%r want %r" % (key, got, value))
+
+def manifest_arg(argv):
+    if argv.count("--manifest-path") != 1:
+        fail("cargo args need one --manifest-path: %r" % (argv,))
+    index = argv.index("--manifest-path")
+    if index + 1 >= len(argv):
+        fail("missing --manifest-path value")
+    return argv[index + 1]
+
+def args_match(actual, expected):
+    if len(actual) != len(expected):
+        return False
+    for index, (got, want) in enumerate(zip(actual, expected)):
+        if got == want:
+            continue
+        previous = actual[index - 1] if index else ""
+        if previous == "--manifest-path" and Path(got).resolve() == Path(want).resolve():
+            continue
+        return False
+    return True
+
+require("RUSTUP_AUTO_INSTALL", "0")
+if "CARGO_ENCODED_RUSTFLAGS" in os.environ:
+    fail("CARGO_ENCODED_RUSTFLAGS must be unset")
+
+manifest = manifest_arg(args)
+capsule = Path(manifest).resolve().parent
+if Path.cwd().resolve() != capsule:
+    fail("cwd %s is not the capsule %s" % (Path.cwd(), capsule))
+
+resolved_manifest = str(Path(manifest).resolve())
 command = args[0]
-manifest = None
-for index, arg in enumerate(args):
-    if arg == "--manifest-path":
-        manifest = args[index + 1]
-if manifest is None:
-    sys.exit("missing --manifest-path")
-name = os.environ["ELASTOS_TEST_CDYLIB"]
 if command == "metadata":
+    expected = [
+        "metadata",
+        "--no-deps",
+        "--format-version",
+        "1",
+        "--manifest-path",
+        resolved_manifest,
+    ]
+    if not args_match(args, expected):
+        fail("cargo metadata args %r want %r" % (args, expected))
+    name = os.environ["ELASTOS_TEST_CDYLIB"]
     json.dump(
         {
             "packages": [
                 {
-                    "manifest_path": str(Path(manifest).resolve()),
+                    "manifest_path": resolved_manifest,
                     "targets": [{"name": name, "crate_types": ["cdylib"]}],
                 }
             ]
@@ -569,20 +649,45 @@ if command == "metadata":
         sys.stdout,
     )
     sys.exit(0)
+
 if command == "build":
+    expected = [
+        "build",
+        "--locked",
+        "--lib",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--release",
+        "--manifest-path",
+        resolved_manifest,
+    ]
+    if not args_match(args, expected):
+        fail("cargo build args %r want %r" % (args, expected))
+    require("CARGO_INCREMENTAL", "0")
+    require("SOURCE_DATE_EPOCH", "0")
     target = os.environ.get("CARGO_TARGET_DIR")
     if not target:
-        sys.exit("CARGO_TARGET_DIR missing")
-    capsule = Path(manifest).resolve().parent
+        fail("CARGO_TARGET_DIR missing")
     target_dir = Path(target).resolve()
+    if not target_dir.is_dir():
+        fail("CARGO_TARGET_DIR is not a directory: %s" % target)
     if target_dir == capsule or capsule in target_dir.parents:
-        sys.exit("build directory is inside the capsule")
+        fail("build directory is inside the capsule")
+    temporary = os.environ.get("TMPDIR") or "/tmp"
+    temporary_root = Path(temporary).resolve()
+    if temporary_root not in target_dir.parents:
+        fail(
+            "CARGO_TARGET_DIR %s is not under the temporary directory %s"
+            % (target_dir, temporary_root)
+        )
+    name = os.environ["ELASTOS_TEST_CDYLIB"]
     artifact = name.replace("-", "_") + ".wasm"
     dest = target_dir / "wasm32-unknown-unknown" / "release" / artifact
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(Path(os.environ["ELASTOS_TEST_CORE_WASM"]).read_bytes())
     sys.exit(0)
-sys.exit("unexpected cargo command " + command)
+
+fail("unexpected cargo command " + command)
 "#;
 
     #[cfg(unix)]
@@ -645,6 +750,13 @@ sys.exit("unexpected cargo command " + command)
         const CHILD: &str = "ELASTOS_BUILD_CAPSULE_FIXTURE_CHILD";
         if std::env::var_os(CHILD).is_some() {
             assert!(std::env::var_os("ELASTOS_SOURCE").is_none());
+            // Ambient values that `run` must replace. Dropping an override
+            // leaves one of these and the stand-in cargo fails.
+            std::env::set_var("RUSTUP_AUTO_INSTALL", "1");
+            std::env::set_var("CARGO_ENCODED_RUSTFLAGS", "must-not-reach-cargo");
+            std::env::set_var("CARGO_INCREMENTAL", "1");
+            std::env::set_var("SOURCE_DATE_EPOCH", "1");
+            std::env::set_var("CARGO_TARGET_DIR", "not-a-temporary-target");
             let _cargo = install_fake_cargo(&bus_v2_core());
             elastos_server::init::init_bus2_capsule("hello").unwrap();
             run(PathBuf::from("hello")).unwrap();
@@ -679,5 +791,46 @@ sys.exit("unexpected cargo command " + command)
         let digest = hex::encode(sha2::Sha256::digest(&wasm));
         assert!(stdout.contains(&digest), "{stdout}");
         assert!(!dir.path().join("hello/target").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn build_capsule_refuses_a_tmpdir_inside_the_capsule() {
+        const CHILD: &str = "ELASTOS_BUILD_CAPSULE_TMPDIR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let _cargo = install_fake_cargo(&bus_v2_core());
+            elastos_server::init::init_bus2_capsule("hello").unwrap();
+            let project = std::fs::canonicalize("hello").unwrap();
+            let scratch = project.join("scratch");
+            std::fs::create_dir(&scratch).unwrap();
+            std::env::set_var("TMPDIR", &scratch);
+            let err = run(project).unwrap_err().to_string();
+            assert!(
+                err.contains("the build directory must stay outside the capsule"),
+                "{err}"
+            );
+            assert!(!Path::new("hello/hello.component.wasm").is_file());
+            return;
+        }
+        let _guard = build_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                concat!(
+                    "build_cmd::tests::",
+                    "build_capsule_refuses_a_tmpdir_inside_the_capsule"
+                ),
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("CARGO_NET_OFFLINE", "true")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(!dir.path().join("hello/hello.component.wasm").exists());
     }
 }
