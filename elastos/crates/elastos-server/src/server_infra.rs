@@ -1815,6 +1815,15 @@ async fn setup_server_infrastructure_impl(
                     };
                     match bridge_result {
                         Ok((bridge, local_sockets, confined_config, hosted_listener)) => {
+                            #[cfg(unix)]
+                            if model_config.extra["offers"] != confined_config.extra["offers"] {
+                                api::publish_model_offer_projection(
+                                    &data_dir,
+                                    confined_config.extra["offers"].as_array().ok_or_else(
+                                        || anyhow::anyhow!("model offers unavailable"),
+                                    )?,
+                                )?;
+                            }
                             model_config = confined_config;
                             #[cfg(any(target_os = "macos", target_os = "linux"))]
                             if let Some((sockets, vacant)) = local_sockets {

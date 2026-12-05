@@ -166,4 +166,6 @@
 # revoked model ownership. Measured 15,699 -> 15,892 on 5 Dec 2026; tests excluded.
 # Round 25 starts idle pressure timing at readiness and bounds watcher work
 # with a fork-local descriptor snapshot and fixed 64 KiB hash reads.
-15942
+# Round 27 keeps partial admission metadata and slots consistent, returns reconcile
+# failures to projection owners, and distinguishes warm health failures from timeouts.
+16002

@@ -412,7 +412,7 @@ pub fn model_provider_bridge_config(
 
 /// Provider metadata has its own read-only root, separate from admitted payloads.
 #[cfg(unix)]
-pub(crate) fn publish_model_offer_projection(
+pub fn publish_model_offer_projection(
     data_dir: &Path,
     offers: &[serde_json::Value],
 ) -> anyhow::Result<()> {
@@ -1721,7 +1721,7 @@ async fn refresh_registered_model_provider(
         return Ok(());
     };
     let (config, _guard) = prepare_model_provider_config(data_dir, registry).await?;
-    registry
+    let config = registry
         .refresh_local_model_configuration(&config)
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;

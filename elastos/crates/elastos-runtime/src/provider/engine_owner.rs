@@ -195,10 +195,12 @@ impl EngineOwner {
     }
     pub(super) async fn refresh(&self, config: &mut ProviderConfig) -> Result<(), String> {
         let slots = self.prepare_refresh(config).await?;
-        self.commit_refresh(slots).await;
-        Ok(())
+        self.commit_refresh(slots).await
     }
-    pub(super) async fn commit_refresh(&self, slots: BTreeMap<String, Arc<Offer>>) {
+    pub(super) async fn commit_refresh(
+        &self,
+        slots: BTreeMap<String, Arc<Offer>>,
+    ) -> Result<(), String> {
         let identities = slots
             .values()
             .map(|offer| (offer.id.clone(), offer.alias.clone()))
@@ -206,12 +208,13 @@ impl EngineOwner {
         let mut current = self.slots.write().await;
         *current = slots;
         let (reply, done) = oneshot::channel();
-        let _ = self
-            .requests
+        self.requests
             .send(Request::Reconcile(identities, reply))
-            .await;
+            .await
+            .map_err(|_| "engine reconcile refused: owner stopped")?;
         drop(current);
-        let _ = done.await;
+        done.await
+            .map_err(|_| "engine reconcile refused: owner stopped")?
     }
     pub(super) async fn prepare_refresh(
         &self,
@@ -221,7 +224,7 @@ impl EngineOwner {
         let offers = config.extra["offers"]
             .as_array()
             .ok_or("engine admission refused: offers unavailable")?;
-        let sockets: BTreeMap<String, String> =
+        let mut sockets: BTreeMap<String, String> =
             serde_json::from_value(config.extra["runtime_local_sockets"].clone())
                 .map_err(|_| "engine admission refused: slots unavailable")?;
         let previous = self.slots.read().await;
@@ -283,6 +286,19 @@ impl EngineOwner {
                     || value["id"]
                         .as_str()
                         .is_some_and(|id| aliases.contains_key(id))
+            });
+        }
+        sockets.retain(|id, _| aliases.contains_key(id));
+        config.extra["runtime_local_sockets"] = serde_json::json!(sockets);
+        if let Some(admitted) = config
+            .extra
+            .get_mut("runtime_admitted_offers")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            admitted.retain(|entry| {
+                entry["offer_id"]
+                    .as_str()
+                    .is_some_and(|id| aliases.contains_key(id))
             });
         }
         config.extra["runtime_local_aliases"] = serde_json::json!(aliases);
@@ -502,34 +518,42 @@ fn drain_output(fd: OwnedFd) -> Result<(), String> {
     Ok(())
 }
 
-async fn ready(socket: PathBuf, generation: Generation, alias: String) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum Probe {
+    Ready,
+    BusyTimeout,
+    Unhealthy,
+}
+
+async fn ready(socket: PathBuf, generation: Generation, alias: String) -> Probe {
     let Ok(mut stream) = UnixStream::connect(socket).await else {
-        return false;
+        return Probe::Unhealthy;
     };
     if !local_model_broker::matches_generation(&stream, generation) {
-        return false;
+        return Probe::Unhealthy;
     }
     if stream
         .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
         .is_err()
     {
-        return false;
+        return Probe::Unhealthy;
     }
     let mut bytes = Vec::new();
     if stream.take(16385).read_to_end(&mut bytes).await.is_err() || bytes.len() > 16384 {
-        return false;
+        return Probe::Unhealthy;
     }
-    elastos_common::local_engine::ready_response(&bytes, &alias)
+    if elastos_common::local_engine::ready_response(&bytes, &alias) {
+        Probe::Ready
+    } else {
+        Probe::Unhealthy
+    }
 }
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
-#[cfg(test)]
-const WARM_HEALTH_BUDGET: Duration = Duration::from_millis(300);
-async fn health_check(check: impl std::future::Future<Output = bool>) -> bool {
-    matches!(
-        tokio::time::timeout(HEALTH_PROBE_TIMEOUT, check).await,
-        Ok(true)
-    )
+async fn health_check(check: impl std::future::Future<Output = Probe>) -> Probe {
+    tokio::time::timeout(HEALTH_PROBE_TIMEOUT, check)
+        .await
+        .unwrap_or(Probe::BusyTimeout)
 }
 
 const MAX_DEFERRED_ENSURES: usize = 68;
@@ -551,7 +575,7 @@ async fn actor(
     let mut deferred: std::collections::VecDeque<(Arc<Offer>, EnsureReply)> =
         std::collections::VecDeque::new();
     let mut ticks = tokio::time::interval(Duration::from_millis(25));
-    let mut health: Option<std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>> =
+    let mut health: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Probe> + Send>>> =
         None;
     loop {
         if health.is_none() {
@@ -599,8 +623,7 @@ async fn actor(
                 }
             } => {
                 health = None;
-                if !healthy { tokio::time::sleep(Duration::from_millis(2)).await; }
-                if healthy || running.as_ref().is_some_and(|r| r.retry_unhealthy && local_model_broker::process_birth(r.child.payload_generation.0) == Some(r.child.payload_generation.1)) {
+                if healthy == Probe::Ready || (healthy == Probe::BusyTimeout && running.as_ref().is_some_and(|r| r.retry_unhealthy && r.child.process.exit_watch().borrow().is_none() && local_model_broker::process_birth(r.child.payload_generation.0) == Some(r.child.payload_generation.1))) {
                     if let Some(r) = running.as_mut() {
                         let warm = r.retry_unhealthy;
                         r.ready = true;
@@ -610,6 +633,25 @@ async fn actor(
                         for reply in waiters.drain(..) { delivered |= reply.send(Ok((r.socket(), r.child.payload_generation))).is_ok(); }
                         if !delivered && !warm && r.stop().await.is_ok() { running = None; health = None; }
                     }
+                } else if let Some(r) = running.as_mut().filter(|r| r.retry_unhealthy) {
+                    let offer = r.offer.clone();
+                    match r.stop().await {
+                        Ok(()) => {
+                            running = None;
+                            deferred.retain(|(_, reply)| !reply.is_closed());
+                            for reply in waiters.drain(..).filter(|reply| !reply.is_closed()) {
+                                if deferred.len() < MAX_DEFERRED_ENSURES {
+                                    deferred.push_back((offer.clone(), reply));
+                                } else {
+                                    let _ = reply.send(Err("engine ensure refused: deferred queue full".into()));
+                                }
+                            }
+                        }
+                        Err(reason) => { for reply in waiters.drain(..) { let _ = reply.send(Err(reason.clone().into())); } }
+                    }
+                } else {
+                    // A cold engine can refuse connections or report loading until its deadline.
+                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             }
 
@@ -735,14 +777,17 @@ async fn actor(
                     let expired = !r.ready && !r.retry_unhealthy && Instant::now() >= r.deadline;
                     let pressure = !failed && !r.closing && r.ready && waiters.is_empty() && active.load(std::sync::atomic::Ordering::Acquire) == 0 && Instant::now() >= pressure_check && { pressure_check = Instant::now() + Duration::from_secs(1); read_memory().is_ok_and(|memory| memory.pressure == elastos_common::local_engine::MemoryPressure::Critical) };
                     if failed || abandoned || expired || pressure || r.closing {
-                        let retry = (expired || failed) && r.retry_unhealthy && !abandoned && !r.closing && !waiters.is_empty();
+                        let retry = failed && r.retry_unhealthy && !abandoned && !r.closing && !waiters.is_empty();
                         let offer = r.offer.clone();
                         let result = r.stop().await;
                         if result.is_ok() {
                             running = None; health = None;
                             waiters.retain(|reply| !reply.is_closed());
                             if retry && !waiters.is_empty() {
-                                for reply in waiters.drain(..) { deferred.push_back((offer.clone(), reply)); }
+                                for reply in waiters.drain(..) {
+                                    if deferred.len() < MAX_DEFERRED_ENSURES { deferred.push_back((offer.clone(), reply)); }
+                                    else { let _ = reply.send(Err("engine ensure refused: deferred queue full".into())); }
+                                }
                         continue;
                             }
                         }

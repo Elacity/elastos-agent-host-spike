@@ -925,6 +925,25 @@ mod tests {
         };
         admitted.runtime_admitted_offers = vec![binding.clone()];
         admitted.validate(&bridge).unwrap();
+        if let Some(path) = std::env::var_os("ELASTOS_R27_PRUNED_CONFIG") {
+            let config: BridgeProviderConfig =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let prepared: ProviderInitExtra = serde_json::from_value(config.extra.clone()).unwrap();
+            assert_eq!(prepared.offers.len(), 1);
+            assert_eq!(prepared.runtime_admitted_offers.len(), 1);
+            assert_eq!(prepared.runtime_local_sockets.len(), 1);
+            assert_eq!(prepared.runtime_local_aliases.len(), 1);
+            prepared.validate(&config).unwrap();
+            let mut leaked = prepared;
+            leaked.runtime_admitted_offers.push(RuntimeAdmittedOffer {
+                offer_id: "bad".into(),
+            });
+            assert!(leaked
+                .validate(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("Runtime admission offer unavailable"));
+        }
         for invalid in [
             json!({}),
             json!({"offer_id": binding.offer_id, "package_cid": "unused"}),

@@ -1766,6 +1766,16 @@ impl ProviderBridge {
             .refresh(&mut config)
             .await
             .map_err(BridgeError::Refused)?;
+        let retained: BTreeMap<String, String> = serde_json::from_value(
+            config.extra["runtime_local_sockets"].clone(),
+        )
+        .map_err(|_| BridgeError::Refused("engine admission refused: slots unavailable".into()))?;
+        for (id, path) in &sockets {
+            if !retained.contains_key(id) {
+                vacant.push(path.clone());
+            }
+        }
+        sockets = retained;
         #[cfg(target_os = "macos")]
         let listener = Some({
             let hosted = ipc_path.join("hosted.sock");
@@ -3177,6 +3187,29 @@ mod tests {
     #[cfg(unix)]
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
+
+    // Both delayed-reap tests own the same process-global fence hook.
+    static REAP_TEST_LOCK: Mutex<()> = Mutex::const_new(());
+
+    fn sleeping_reap_child() -> libc::pid_t {
+        // Resolve the bound before fork: only signal-safe syscalls run in the child.
+        let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+        assert!(max_fd > 3 && max_fd <= libc::c_int::MAX.into());
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe {
+                // Inherited provider pipe writers would keep sibling reads from EOF.
+                for fd in 3..max_fd as libc::c_int {
+                    libc::close(fd);
+                }
+                loop {
+                    libc::sleep(30);
+                }
+            }
+        }
+        assert!(pid > 0, "fork");
+        pid
+    }
 
     #[cfg(unix)]
     fn write_provider_script(tempdir: &TempDir, name: &str, script: &str) -> std::path::PathBuf {
@@ -5848,12 +5881,12 @@ int main(void) {
         manifest.authority.unwrap()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn build_confined_probe(root: &Path, pid_file: &Path, mode: &str) -> PathBuf {
         build_confined_probe_reporting(root, pid_file, mode, "")
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn build_confined_probe_reporting(
         root: &Path,
         pid_file: &Path,
@@ -5885,6 +5918,64 @@ int main(void) {
             String::from_utf8_lossy(&built.stderr)
         );
         binary
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn r27_model_start_returns_rejected_offer_socket_to_vacant_pool() {
+        let fixture = super::super::engine_owner::tests::Fixture::new();
+        let base = Path::new(&fixture.config.base_path);
+        let binary = build_confined_probe(base, Path::new(""), "ok");
+        let mut config = fixture.config.clone();
+        // ModelInputs binds the provider journal, independently of the slot pool.
+        config.extra["journal_dir"] =
+            serde_json::json!(base.join("providers/model-provider/journal"));
+        let mut bad = config.extra["offers"][0].clone();
+        bad["id"] = serde_json::json!("bad");
+        bad["adapter"]["settings"]["parallel"] = serde_json::json!(0);
+        config.extra["offers"].as_array_mut().unwrap().push(bad);
+        config.extra["runtime_engine_receipts"]["bad"] =
+            config.extra["runtime_engine_receipts"]["a"].clone();
+        config.extra["runtime_admitted_offers"] =
+            serde_json::json!([{"offer_id":"a"},{"offer_id":"bad"}]);
+        config.extra["runtime_provider_authority"] =
+            serde_json::to_value(committed_authority("model")).unwrap();
+        let (bridge, sockets, vacant, accepted, listener) =
+            ProviderBridge::spawn_model_checked(&CheckedExecutable::for_test(&binary), config)
+                .await
+                .unwrap();
+        bridge.shutdown().await.unwrap();
+        drop(listener);
+        assert_eq!(sockets.len(), 1);
+        assert!(sockets.contains_key("a"));
+        assert_eq!(vacant.len(), MAX_LOCAL_MODEL_SLOTS - 1);
+        let rejected_socket = vacant
+            .iter()
+            .find(|path| path.ends_with("/1.sock"))
+            .expect("the rejected offer returns slot 1")
+            .clone();
+        assert_eq!(
+            accepted.extra["runtime_local_sockets"],
+            serde_json::json!(sockets)
+        );
+        assert_eq!(
+            accepted.extra["runtime_admitted_offers"],
+            serde_json::json!([{"offer_id":"a"}])
+        );
+
+        let registry = super::super::registry::ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(sockets.clone(), vacant)
+            .await;
+        let mut next = accepted.clone();
+        let mut offer = next.extra["offers"][0].clone();
+        offer["id"] = serde_json::json!("b");
+        next.extra["offers"].as_array_mut().unwrap().push(offer);
+        registry.apply_local_model_sockets(&mut next).await.unwrap();
+        assert_eq!(next.extra["runtime_local_sockets"]["a"], sockets["a"]);
+        assert_eq!(next.extra["runtime_local_sockets"]["b"], rejected_socket);
+        assert!(next.extra["runtime_local_sockets"].get("bad").is_none());
+        assert_eq!(next.extra["journal_dir"], accepted.extra["journal_dir"]);
     }
 
     #[cfg(target_os = "linux")]
@@ -6664,15 +6755,8 @@ int main(void) {
 
     #[tokio::test]
     async fn dropping_a_live_child_reaps_before_the_root_goes() {
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            unsafe {
-                loop {
-                    libc::sleep(30);
-                }
-            }
-        }
-        assert!(pid > 0, "fork");
+        let _reap_tests = REAP_TEST_LOCK.lock().await;
+        let pid = sleeping_reap_child();
         struct Release(libc::pid_t);
         impl Drop for Release {
             fn drop(&mut self) {
@@ -6864,15 +6948,8 @@ int main(void) {
 
     #[tokio::test]
     async fn a_second_shutdown_wait_reaps_before_it_returns() {
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            unsafe {
-                loop {
-                    libc::sleep(30);
-                }
-            }
-        }
-        assert!(pid > 0, "fork");
+        let _reap_tests = REAP_TEST_LOCK.lock().await;
+        let pid = sleeping_reap_child();
         struct Release(libc::pid_t);
         impl Drop for Release {
             fn drop(&mut self) {

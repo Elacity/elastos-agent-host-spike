@@ -572,11 +572,12 @@ pub(super) fn watch() -> Result<(), String> {
             let ready = unsafe { libc::poll(&mut poll, 1, 2) };
             if ready > 0 {
                 match std::io::stdin().read(&mut byte) {
-                    Ok(0) => return Ok(()),
+                    Ok(0) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(error.to_string()),
-                    _ => {}
+                    _ => continue,
                 }
+                return Ok(());
             }
             if ready < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                 return Err(std::io::Error::last_os_error().to_string());

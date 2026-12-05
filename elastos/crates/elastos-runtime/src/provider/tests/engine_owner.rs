@@ -111,7 +111,15 @@ impl Fixture {
             probe.to_string()
         };
         fs::write(&source, probe).unwrap();
-        fs::create_dir_all(base.join("providers/model-provider/journal")).unwrap();
+        for relative in [
+            "providers",
+            "providers/model-provider",
+            "providers/model-provider/journal",
+        ] {
+            let path = base.join(relative);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         fs::write(
             base.join("providers/model-provider/journal/canary"),
             b"journal",
@@ -1053,28 +1061,28 @@ async fn r9_refresh_stages_retirement_and_preserves_unchanged_alias() {
     owner.release(Some("slot-a")).await.unwrap();
     assert_eq!(owner.assigned("slot-a").await.unwrap().alias, old.alias);
     drop(pending_removed); // Rejected Init keeps the exact active assignment.
-    owner.commit_refresh(pending).await;
+    owner.commit_refresh(pending).await.unwrap();
     assert_eq!(owner.assigned("slot-a").await.unwrap().alias, old.alias);
     let pending_removed = owner.prepare_refresh(&mut removed).await.unwrap();
-    owner.commit_refresh(pending_removed).await;
+    owner.commit_refresh(pending_removed).await.unwrap();
     assert!(owner.release(Some("slot-a")).await.is_err());
 }
 
 #[tokio::test(start_paused = true)]
 async fn r9_warm_probe_starts_immediately_with_a_complete_timeout_budget() {
     let start = Instant::now();
-    assert!(
+    assert_eq!(
         health_check(async {
             tokio::time::sleep(Duration::from_millis(230)).await;
-            true
+            Probe::Ready
         })
-        .await
+        .await,
+        Probe::Ready
     );
     assert!(
         start.elapsed() < HEALTH_PROBE_TIMEOUT,
         "a warm probe lost its response budget to a pre-probe delay"
     );
-    assert!(WARM_HEALTH_BUDGET > HEALTH_PROBE_TIMEOUT);
 }
 
 #[tokio::test]
@@ -1137,13 +1145,14 @@ async fn r9_dynamic_engine_loads_host_libstdcpp_under_the_engine_plan() {
     let fixture = Fixture::with_dynamic_libraries(true);
     let owner = fixture.owner(authority()).await;
     let (socket, generation) = owner.ensure("slot-a").await.unwrap();
-    assert!(
+    assert_eq!(
         ready(
             socket,
             generation,
             owner.assigned("slot-a").await.unwrap().alias.clone()
         )
-        .await
+        .await,
+        Probe::Ready
     );
     owner.release(None).await.unwrap();
 }
@@ -1189,7 +1198,7 @@ async fn r9_release_cancels_deferred_ensures_before_acknowledging() {
         Arc::new(Offer::admit(&b, &receipt_digest, &first.base, "b-alias".into()).unwrap());
     let mut slots = owner.slots.read().await.clone();
     slots.insert("slot-b".into(), second.clone());
-    owner.commit_refresh(slots).await;
+    owner.commit_refresh(slots).await.unwrap();
     let (a_reply, a_done) = oneshot::channel();
     owner
         .requests
@@ -1396,7 +1405,7 @@ async fn held_launch<const N: usize>() -> HeldStart<N> {
     let b = Arc::new(Offer::admit(&b, &a.receipt.digest, &a.base, "b-alias".into()).unwrap());
     let mut slots = owner.slots.read().await.clone();
     slots.insert("slot-b".into(), b.clone());
-    owner.commit_refresh(slots).await;
+    owner.commit_refresh(slots).await.unwrap();
     let (reply, done) = oneshot::channel();
     owner
         .requests
@@ -1652,7 +1661,7 @@ async fn r24_retirement_without_provider_release_stops_runtime_engine() {
     let fixture = Fixture::new();
     let owner = fixture.owner(authority()).await;
     let (socket, generation) = owner.ensure("slot-a").await.unwrap();
-    owner.commit_refresh(BTreeMap::new()).await;
+    owner.commit_refresh(BTreeMap::new()).await.unwrap();
     absent(generation, &socket, Duration::from_secs(5)).await;
     assert!(owner.assigned("slot-a").await.is_err());
 }
@@ -1665,7 +1674,7 @@ async fn r24_changed_alias_stops_previous_runtime_generation() {
     let mut config = fixture.config.clone();
     config.extra["offers"][0]["adapter"]["settings"]["parallel"] = serde_json::json!(2);
     let slots = owner.prepare_refresh(&mut config).await.unwrap();
-    owner.commit_refresh(slots).await;
+    owner.commit_refresh(slots).await.unwrap();
     absent(generation, &socket, Duration::from_secs(5)).await;
 }
 
@@ -1674,6 +1683,11 @@ async fn r24_drifted_offer_does_not_reject_healthy_offer() {
     let fixture = Fixture::new();
     let owner = fixture.owner(authority()).await;
     let mut config = fixture.config.clone();
+    config.extra["runtime_local_sockets"]["a"] = serde_json::json!("/runtime/slot-a.sock");
+    config.extra["offers"][0].as_object_mut().unwrap().extend(
+        serde_json::json!({"title":"Local model", "operation":"text.generate", "input_modalities":["text/plain"], "output_modalities":["text/plain"], "enabled":true,
+            "policy":{"concurrency_limit":1,"input_bytes_limit":1024,"inline_output_bytes_limit":1024,"event_bytes_limit":1024,"runtime_ms_limit":1000,"retention_secs":60,"cancel_settlement_timeout_ms":1000}}).as_object().unwrap().clone()
+    );
     let mut bad = config.extra["offers"][0].clone();
     bad["id"] = serde_json::json!("bad");
     bad["adapter"]["engine"]["sha256"] = serde_json::json!(format!("sha256:{}", "0".repeat(64)));
@@ -1688,9 +1702,21 @@ async fn r24_drifted_offer_does_not_reject_healthy_offer() {
         .to_string();
     config.extra["runtime_engine_receipts"]["bad"] =
         config.extra["runtime_engine_receipts"][&id].clone();
+    config.extra["runtime_admitted_offers"] =
+        serde_json::json!([{ "offer_id": id }, { "offer_id": "bad" }]);
     let slots = owner.prepare_refresh(&mut config).await.unwrap();
+    assert_eq!(
+        config.extra["runtime_admitted_offers"],
+        serde_json::json!([{ "offer_id": id }])
+    );
+    assert!(config.extra["runtime_local_sockets"].get("bad").is_none());
+    assert!(config.extra["runtime_local_aliases"].get("bad").is_none());
+    if let Some(path) = std::env::var_os("ELASTOS_R27_PRUNED_CONFIG") {
+        // Export the exact prepared Init for the model-provider validator check.
+        fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+    }
     assert_eq!(slots.len(), 1);
-    assert!(slots.contains_key("slot-a"));
+    assert!(slots.contains_key("/runtime/slot-a.sock"));
     assert_eq!(config.extra["offers"].as_array().unwrap().len(), 1);
     owner.release(None).await.unwrap();
 }
@@ -1862,4 +1888,99 @@ async fn r24_offer_admission_yields_the_tokio_worker_while_hashing() {
     );
     task.await.unwrap();
     owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r27_warm_wrong_alias_restarts_live_generation() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let first = owner.ensure("slot-a").await.unwrap();
+    let response = broker_request(
+        first.0.to_str().unwrap(),
+        b"POST /wrong-alias HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert_eq!(
+        local_model_broker::process_birth(first.1 .0),
+        Some(first.1 .1)
+    );
+    let second = owner.ensure("slot-a").await.unwrap();
+    owner.release(None).await.unwrap();
+    assert_ne!(first.1, second.1);
+    absent(first.1, &first.0, Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn r27_reconcile_propagates_stop_failure_and_retains_cleanup_owner() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let (socket, _) = owner.ensure("slot-a").await.unwrap();
+    let parent = socket.parent().unwrap();
+    let held = parent.with_extension("held");
+    fs::rename(parent, &held).unwrap();
+    fs::write(parent, b"cleanup failure").unwrap();
+    let result = owner.commit_refresh(BTreeMap::new()).await;
+    let retry = owner.release(None).await;
+    fs::remove_file(parent).unwrap();
+    fs::rename(&held, parent).unwrap();
+    owner.release(None).await.unwrap();
+    assert!(result.is_err());
+    assert!(
+        retry.is_err(),
+        "failed reconcile must retain the generation for cleanup"
+    );
+}
+
+// A transport-level stop failure also reaches registry callers without a native launcher.
+pub(in crate::provider) fn failed_reconcile_owner() -> EngineOwner {
+    let (requests, mut receiver) = mpsc::channel(1);
+    tokio::spawn(async move {
+        while let Some(request) = receiver.recv().await {
+            match request {
+                Request::Reconcile(_, reply) => {
+                    let _ = reply.send(Err("engine release refused: reaper lost".into()));
+                }
+                Request::Release(_, reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                _ => panic!("unexpected request"),
+            }
+        }
+    });
+    EngineOwner {
+        slots: Arc::new(RwLock::new(BTreeMap::new())),
+        requests,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    }
+}
+
+#[tokio::test]
+async fn r27_reconcile_reports_owner_reply_and_transport_failure() {
+    let owner = failed_reconcile_owner();
+    assert!(owner
+        .commit_refresh(BTreeMap::new())
+        .await
+        .unwrap_err()
+        .contains("reaper lost"));
+    let (requests, receiver) = mpsc::channel(1);
+    drop(receiver);
+    let stopped = EngineOwner { requests, ..owner };
+    assert!(stopped
+        .commit_refresh(BTreeMap::new())
+        .await
+        .unwrap_err()
+        .contains("owner stopped"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn r27_health_probe_distinguishes_timeout_from_definitive_failure() {
+    assert_eq!(
+        health_check(async { Probe::Unhealthy }).await,
+        Probe::Unhealthy
+    );
+    assert_eq!(
+        health_check(std::future::pending()).await,
+        Probe::BusyTimeout
+    );
 }

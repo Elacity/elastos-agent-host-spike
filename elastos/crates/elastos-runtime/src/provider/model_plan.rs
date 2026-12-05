@@ -133,7 +133,7 @@ impl ModelInputs {
                 .ok_or("model start refused: invalid plan path")?;
             Ok(format!("\"{text}\""))
         }
-        let mut profile = String::from("(version 1)\n(deny default)\n(deny network*)\n(allow sysctl-read)\n(allow file-read-data (literal \"/\"))\n(allow file-read* (subpath \"/usr/lib\") (subpath \"/System\") (literal \"/dev/urandom\") (literal \"/dev/null\"))\n(allow file-write-data (literal \"/dev/null\"))\n");
+        let mut profile = String::from("(version 1)\n(deny default)\n(deny network*)\n(allow sysctl-read)\n(allow file-read-data (literal \"/\"))\n(allow file-read* (subpath \"/usr/lib\") (subpath \"/System/Library\") (literal \"/dev/urandom\") (literal \"/dev/null\"))\n(allow file-write-data (literal \"/dev/null\"))\n");
         profile.push_str(&format!(
             "(allow process-exec (literal {}))\n(allow file-read* (literal {}))\n",
             literal(binary)?,
@@ -191,6 +191,12 @@ mod tests {
             };
             let plan = ModelInputs::new(&config, vec![]).unwrap();
             plan.check().unwrap();
+            #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+            {
+                let profile = plan.render(&base.join("model-provider")).unwrap();
+                assert!(profile.contains("(subpath \"/System/Library\")"));
+                assert!(!profile.contains("(subpath \"/System\")"));
+            }
             for part in [
                 "providers",
                 "providers/model-provider",

@@ -1690,7 +1690,7 @@ async fn activate_admitted_model_cached(
         !stopping.load(Ordering::Acquire),
         "model activation stopped"
     );
-    registry.refresh_local_model_configuration(&config).await?;
+    let config = registry.refresh_local_model_configuration(&config).await?;
     super::super::model_provider_config::publish_model_offer_projection(
         data_dir,
         config.extra["offers"]
@@ -2120,7 +2120,7 @@ async fn start_owner_reclaim(
     revalidate()?;
     super::super::model_provider_config::verify_model_engine_receipts(data_dir, &mut config)?;
     match registry.refresh_local_model_configuration(&config).await {
-        Ok(()) => {
+        Ok(config) => {
             super::super::model_provider_config::publish_model_offer_projection(
                 data_dir,
                 config.extra["offers"]
@@ -2272,7 +2272,7 @@ async fn prepare_capacity(
                 data_dir,
                 &mut config,
             )?;
-            registry.refresh_local_model_configuration(&config).await?;
+            let config = registry.refresh_local_model_configuration(&config).await?;
             super::super::model_provider_config::publish_model_offer_projection(
                 data_dir,
                 config.extra["offers"]
@@ -3978,7 +3978,7 @@ pub async fn settle_pending_model_startup(
         .context("startup admissions unavailable")?
         .retain(|a| a["offer_id"] != activation.offer["id"]);
     super::super::model_provider_config::verify_model_engine_receipts(data_dir, &mut proposed)?;
-    registry
+    let proposed = registry
         .refresh_startup_model_configuration(bridge, &proposed)
         .await?;
     super::super::model_provider_config::publish_model_offer_projection(

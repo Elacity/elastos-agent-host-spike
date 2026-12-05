@@ -1515,7 +1515,7 @@ impl ProviderRegistry {
     pub async fn refresh_local_model_configuration(
         &self,
         config: &super::BridgeProviderConfig,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<super::BridgeProviderConfig, ProviderError> {
         self.refresh_model_configuration(config, None).await
     }
 
@@ -1524,7 +1524,7 @@ impl ProviderRegistry {
         &self,
         bridge: &Arc<super::ProviderBridge>,
         config: &super::BridgeProviderConfig,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<super::BridgeProviderConfig, ProviderError> {
         let provider = super::CapsuleProvider::with_scheme(bridge.clone(), "model");
         self.refresh_model_configuration(config, Some(Arc::new(provider)))
             .await
@@ -1534,7 +1534,7 @@ impl ProviderRegistry {
         &self,
         config: &super::BridgeProviderConfig,
         startup: Option<Arc<dyn Provider>>,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<super::BridgeProviderConfig, ProviderError> {
         let unavailable = || ProviderError::Provider("model activation pending".into());
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let refresh = self.local_model_refresh.clone().lock_owned().await;
@@ -1560,6 +1560,8 @@ impl ProviderRegistry {
             };
             (config, pending)
         };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let config = config.clone();
         // Retain registration ownership through dispatch; unregister cannot
         // replace this slot while its configuration request is in flight.
         // Serialize public dispatch until the accepted Init and owner/socket
@@ -1635,9 +1637,10 @@ impl ProviderRegistry {
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
-                if let Some((owner, slots)) = pending {
-                    owner.commit_refresh(slots).await;
-                }
+                let reconcile = match pending {
+                    Some((owner, slots)) => owner.commit_refresh(slots).await,
+                    None => Ok(()),
+                };
                 let mut pool = pool.write().await;
                 if let Some(pool) = pool.as_mut() {
                     let sockets: std::collections::BTreeMap<String, String> =
@@ -1656,8 +1659,9 @@ impl ProviderRegistry {
                     pool.vacant = all.difference(&used).cloned().collect();
                     pool.assigned = sockets;
                 }
+                reconcile.map_err(ProviderError::Provider)?;
             }
-            Ok(())
+            Ok(config)
         });
         transaction.await.map_err(|_| unavailable())?
     }
@@ -3495,6 +3499,98 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
+    async fn r27_refresh_returns_reconcile_failure_after_pool_commit() {
+        use super::super::engine_owner::tests::failed_reconcile_owner;
+        let registry = ProviderRegistry::new();
+        let owner = failed_reconcile_owner();
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                vec![],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner);
+        let provider = Arc::new(PrivateIpfsMock::default());
+        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}));
+        registry
+            .register_sub_provider("model", provider)
+            .await
+            .unwrap();
+        let config = super::super::BridgeProviderConfig {
+            extra: serde_json::json!({"offers":[]}),
+            ..Default::default()
+        };
+        let error = registry
+            .refresh_local_model_configuration(&config)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("reaper lost"), "{error}");
+        let pool = registry.local_model_sockets.read().await;
+        let pool = pool.as_ref().unwrap();
+        assert!(pool.assigned.is_empty());
+        assert_eq!(pool.vacant, vec!["slot-a"]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r27_partial_drop_commits_pruned_init_and_returns_slot_to_pool() {
+        use super::super::engine_owner::tests::{authority, Fixture};
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let registry = ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([
+                    ("a".into(), "slot-a".into()),
+                    ("bad".into(), "slot-b".into()),
+                ]),
+                vec![],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner.clone());
+        let provider = Arc::new(PrivateIpfsMock::default());
+        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":1}}));
+        registry
+            .register_sub_provider("model", provider.clone())
+            .await
+            .unwrap();
+        let mut config = fixture.config.clone();
+        let mut bad = config.extra["offers"][0].clone();
+        bad["id"] = serde_json::json!("bad");
+        bad["adapter"]["settings"]["parallel"] = serde_json::json!(0);
+        config.extra["offers"].as_array_mut().unwrap().push(bad);
+        config.extra["runtime_engine_receipts"]["bad"] =
+            config.extra["runtime_engine_receipts"]["a"].clone();
+        config.extra["runtime_admitted_offers"] =
+            serde_json::json!([{"offer_id":"a"},{"offer_id":"bad"}]);
+        let accepted = registry
+            .refresh_local_model_configuration(&config)
+            .await
+            .unwrap();
+        assert_eq!(accepted.extra["offers"].as_array().unwrap().len(), 1);
+        let requests = provider.requests.lock().await;
+        let extra = &requests[0]["config"]["extra"];
+        assert_eq!(extra["offers"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            extra["runtime_admitted_offers"],
+            serde_json::json!([{"offer_id":"a"}])
+        );
+        assert!(extra["runtime_local_sockets"].get("bad").is_none());
+        assert!(extra["runtime_local_aliases"].get("bad").is_none());
+        assert!(owner.assigned("slot-b").await.is_err());
+        let pool = registry.local_model_sockets.read().await;
+        let pool = pool.as_ref().unwrap();
+        assert_eq!(
+            pool.assigned,
+            std::collections::BTreeMap::from([("a".into(), "slot-a".into())])
+        );
+        assert_eq!(pool.vacant, vec!["slot-b"]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
     async fn r10_refresh_serializes_new_offer_dispatch_until_owner_commit() {
         use super::super::engine_owner::tests::{authority, slot_alias, Fixture};
         for cancel_caller in [false, true] {
@@ -3558,6 +3654,16 @@ mod tests {
             // The same transaction handles a private startup withdrawal before the
             // target is registered, including slot and socket retirement.
             registry.unregister_sub_provider("model").await.unwrap();
+            assert!(registry.local_model_owner.read().await.is_none());
+            assert!(registry.local_model_sockets.read().await.is_none());
+            let owner = fixture.owner(authority()).await;
+            registry
+                .set_local_model_sockets(
+                    std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                    vec!["slot-b".into()],
+                )
+                .await;
+            *registry.local_model_owner.write().await = Some(owner.clone());
             let mut empty = fixture.config.clone();
             empty.extra["offers"] = serde_json::json!([]);
             registry

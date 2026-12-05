@@ -157,7 +157,7 @@ __attribute__((noreturn)) void probe(long *stack) {
     long server=raw(SOCKET,1,1,0,0); if(server<0) finish(83);
     struct address own=address(path);
     if(raw(BIND,server,(long)&own,sizeof own,0)<0 || raw(LISTEN,server,16,0,0)<0) finish(85);
-    int exit_on_probe=0, slow_on_probe=0;
+    int exit_on_probe=0, slow_on_probe=0, wrong_alias=0;
     for(;;) {
         long client=raw(ACCEPT4,server,0,0,0); if(client<0) finish(86);
         char request[8192]; int size=0;
@@ -171,9 +171,10 @@ __attribute__((noreturn)) void probe(long *stack) {
         if(request[0]=='G' && exit_on_probe) finish(0);
         if(request[0]=='G' && slow_on_probe) { long delay[2]={0,700000000}; raw(PPOLL,0,0,(long)delay,0); slow_on_probe=0; }
         if(size>6 && request[0]=='P' && request[6]=='s') slow_on_probe=1;
+        if(size>6 && request[0]=='P' && request[6]=='w') wrong_alias=1;
         if(size>6 && request[0]=='P' && request[6]=='e') exit_on_probe=1;
         if(request[0]=='P') { char byte; for(int i=0;i<2;i++) if(raw(READ,client,(long)&byte,1,0)!=1) finish(87); }
-        int n=append(body,0,"{\"data\":[{\"id\":\"");n=append(body,n,alias);n=append(body,n,"\"}],\"answer\":\"answer\",\"probes\":");n=number(body,n,probes);n=append(body,n,",\"creation\":");n=number(body,n,process_creation_probe());n=append(body,n,"}");body[n]=0;
+        int n=append(body,0,"{\"data\":[{\"id\":\"");n=append(body,n,wrong_alias ? "wrong-alias" : alias);n=append(body,n,"\"}],\"answer\":\"answer\",\"probes\":");n=number(body,n,probes);n=append(body,n,",\"creation\":");n=number(body,n,process_creation_probe());n=append(body,n,"}");body[n]=0;
         int r=append(reply,0,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ");r=number(reply,r,n);r=append(reply,r,"\r\nConnection: close\r\n\r\n");r=append(reply,r,body);
         send_message(client,(long)reply,r,0x4000,0,0);raw(CLOSE,client,0,0,0);
     }

@@ -25,6 +25,8 @@ pub mod handlers;
 mod hosted_egress_admission;
 pub mod middleware;
 mod model_provider_config;
+#[cfg(unix)]
+pub use model_provider_config::publish_model_offer_projection;
 #[cfg(target_os = "macos")]
 pub mod model_provider_egress;
 #[cfg(unix)]
