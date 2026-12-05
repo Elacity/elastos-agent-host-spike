@@ -1251,6 +1251,8 @@ mod model;
 mod model_installed_fixture;
 #[cfg(unix)]
 pub(crate) mod provider_install;
+#[cfg(unix)]
+mod provider_route;
 mod r3_stored_roots;
 mod r8c_child_rows;
 pub(in crate::api) mod r8d_passkey_rows;

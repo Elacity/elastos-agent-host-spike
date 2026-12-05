@@ -207,6 +207,42 @@ pub(crate) fn record_staged_provider(
 pub(crate) fn pending(data: &Path) -> anyhow::Result<Vec<InstallRequest>> { with_store(data, false, |s| Ok((s.pending.values().cloned().collect(), false))) }
 #[rustfmt::skip]
 pub(crate) fn pending_step_up_request(data: &Path, cid: &str) -> anyhow::Result<serde_json::Value> { with_store(data, false, |s| Ok((serde_json::to_value(s.pending.get(cid).context("provider install request is not pending")?)?, false))) }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SchemeGrant {
+    pub request: InstallRequest,
+    pub granted_by_principal_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SchemeGrantLookup {
+    None,
+    Ambiguous,
+    Unique(SchemeGrant),
+}
+
+pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<SchemeGrantLookup> {
+    with_store(data, false, |store| {
+        let mut matches = store
+            .grants
+            .iter()
+            .filter(|(_, grant)| grant.request.scheme.eq_ignore_ascii_case(scheme));
+        let Some((cid, grant)) = matches.next() else {
+            return Ok((SchemeGrantLookup::None, false));
+        };
+        if matches.next().is_some() {
+            return Ok((SchemeGrantLookup::Ambiguous, false));
+        }
+        verify_signed_grant(data, cid, grant).context("provider_install_approval_invalid")?;
+        Ok((
+            SchemeGrantLookup::Unique(SchemeGrant {
+                request: grant.request.clone(),
+                granted_by_principal_id: grant.granted_by_principal_id.clone(),
+            }),
+            false,
+        ))
+    })
+}
 #[cfg(all(test, unix))]
 pub(crate) fn plant_pending_install_for_test(data: &Path, request: InstallRequest) {
     with_store(data, true, |s| {
@@ -526,6 +562,11 @@ fn provider_install_non_unix_custody_fails_closed() {
         error.downcast_ref::<std::io::Error>().unwrap().kind(),
         std::io::ErrorKind::Unsupported
     );
+    let grant_error = grant_for_scheme(dir.path(), "example").unwrap_err();
+    assert_eq!(
+        grant_error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::Unsupported
+    );
     let result: anyhow::Result<()> = with_store(dir.path(), true, |_| {
         panic!("unsupported custody ran a mutation")
     });
@@ -753,22 +794,43 @@ impl BundleStop {
         })
     }
 }
-#[rustfmt::skip]
+fn verify_signed_grant(data: &Path, cid: &str, grant: &Grant) -> anyhow::Result<()> {
+    anyhow::ensure!(grant.request.bundle_cid == cid, "grant cid binding");
+    let event = grant.signed_approval.as_ref().context("missing approval")?;
+    let (_, did) = elastos_identity::load_existing_did(data)?;
+    anyhow::ensure!(
+        event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA
+            && event.signer_did.as_deref() == Some(did.as_str())
+            && event.event_type == "provider.install.approved"
+            && event.result == "approved"
+            && event.principal_id.as_deref() == Some(grant.granted_by_principal_id.as_str())
+            && event.challenge_id.as_deref() == Some(cid)
+            && event.reason == serde_json::to_string(&grant.request)?,
+        "approval binding"
+    );
+    let signature = event.signature.as_deref().context("missing signature")?;
+    let mut unsigned = event.clone();
+    unsigned.signature = None;
+    crate::crypto::verify_domain_separated_signature(
+        &did,
+        "elastos.audit.event.v1",
+        &serde_json::to_vec(&unsigned)?,
+        signature,
+    )
+}
+
 fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()> {
     with_store(data, false, |store| {
-        let grant = store.grants.get(&expected.bundle_cid).context("provider_install_grant_missing")?;
-        anyhow::ensure!(grant.request == *expected, "provider_install_grant_mismatch");
-        let verify = || -> anyhow::Result<()> {
-            let event = grant.signed_approval.as_ref().context("missing approval")?;
-            let (_, did) = elastos_identity::load_existing_did(data)?;
-            anyhow::ensure!(event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA && event.signer_did.as_deref() == Some(&did)
-                && event.event_type == "provider.install.approved" && event.result == "approved"
-                && event.challenge_id.as_deref() == Some(&expected.bundle_cid) && event.reason == serde_json::to_string(expected)?, "approval binding");
-            let signature = event.signature.as_deref().context("missing signature")?;
-            let mut unsigned = event.clone(); unsigned.signature = None;
-            crate::crypto::verify_domain_separated_signature(&did, "elastos.audit.event.v1", &serde_json::to_vec(&unsigned)?, signature)
-        };
-        verify().context("provider_install_approval_invalid")?;
+        let grant = store
+            .grants
+            .get(&expected.bundle_cid)
+            .context("provider_install_grant_missing")?;
+        anyhow::ensure!(
+            grant.request == *expected,
+            "provider_install_grant_mismatch"
+        );
+        verify_signed_grant(data, &expected.bundle_cid, grant)
+            .context("provider_install_approval_invalid")?;
         Ok(((), false))
     })
 }

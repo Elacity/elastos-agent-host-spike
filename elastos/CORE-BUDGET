@@ -110,4 +110,7 @@
 # Measured 3 Dec 2026.
 # +1: forward ELASTOS_TLS_PQ in CHAIN_OPERATOR_KEYS so confined chain-provider
 # receives the TLS key-exchange kill switch through Init.
-13798
+# +7: P2-10 S6 r2: ProviderRegistry::get_with_owner, a read-only snapshot of a
+# scheme's claim owner and provider, so the Home route can check the running
+# provider is the exact granted bundle before dispatch. Measured 4 Dec 2026.
+13805
