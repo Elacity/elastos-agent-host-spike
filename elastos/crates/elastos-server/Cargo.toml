@@ -123,7 +123,7 @@ distributed-topic-tracker = "=0.3.6"
 futures-lite = "2.6"
 getrandom = "0.2"
 data-encoding = "2.6"
-custody-provider = { path = "../../../capsules/custody-provider" }
+custody-provider = { path = "../../../capsules/custody-provider", optional = true }
 
 [dev-dependencies]
 elastos-compute = { path = "../elastos-compute", features = ["test-fixtures", "test-hooks"] }
@@ -149,7 +149,8 @@ elastos-crosvm = { path = "../elastos-crosvm" }
 localhost-provider = { path = "../../capsules/localhost-provider" }
 
 [features]
-default = []
+default = ["product-bundle"]
+product-bundle = ["dep:custody-provider"]
 # Agents that belong to one person: an owner turns them on for a Home, then
 # creates, lists, renames and retires them. Off by default.
 prototype-agents = []

@@ -1138,37 +1138,51 @@ async fn apply_following_chain_init(
 }
 
 #[cfg(unix)]
-pub(crate) async fn register_chain_provider_plane(
-    provider_registry: &Arc<provider::ProviderRegistry>,
-    binary_path: &Path,
+fn chain_runtime_issuer(
     data_dir: &Path,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1> {
     // The chain plane verifies every signed Runtime release operation it
     // evaluates against one issuer. On a custody committee member that must
     // be the CLIENT Runtime the custody state was provisioned to trust (the
     // operations are signed there), never this host's own device key; a
     // host without provisioned custody state (the full Home profile, or a
     // chain-only host) is its own Runtime and keeps the device-key issuer.
-    let custody_state_root =
+    let state_root =
         elastos_server::protected_content_runtime::inactive_custody_state_root(data_dir);
-    let runtime_issuer = if custody_state_root.is_dir() {
-        let issuer = custody_provider::load_trusted_runtime_issuer(&custody_state_root).map_err(
-            |error| {
-                anyhow::anyhow!(
+    if state_root.is_dir() {
+        #[cfg(feature = "product-bundle")]
+        {
+            let issuer = match custody_provider::load_trusted_runtime_issuer(&state_root) {
+                Ok(issuer) => issuer,
+                Err(error) => anyhow::bail!(
                     "provisioned custody state names no readable trusted Runtime issuer: {error:?}"
-                )
-            },
-        )?;
-        tracing::info!(
-            issuer = %format!("0x{}", hex::encode(issuer.as_bytes())),
-            "chain plane trusts the custody state's provisioned Runtime issuer"
-        );
-        issuer
-    } else {
-        let device_key = elastos_identity::load_or_create_device_key(data_dir)
-            .context("chain-provider host identity is unavailable")?;
-        derive_protected_content_runtime_issuer(&device_key)?
-    };
+                ),
+            };
+            tracing::info!(
+                issuer = %format!("0x{}", hex::encode(issuer.as_bytes())),
+                "chain plane trusts the custody state's provisioned Runtime issuer"
+            );
+            return Ok(issuer);
+        }
+        #[cfg(not(feature = "product-bundle"))]
+        {
+            anyhow::bail!(
+                "runtime_issuer_unavailable: provisioned custody state requires product-bundle"
+            );
+        }
+    }
+    let device_key = elastos_identity::load_or_create_device_key(data_dir)
+        .context("chain-provider host identity is unavailable")?;
+    derive_protected_content_runtime_issuer(&device_key)
+}
+
+#[cfg(unix)]
+pub(crate) async fn register_chain_provider_plane(
+    provider_registry: &Arc<provider::ProviderRegistry>,
+    binary_path: &Path,
+    data_dir: &Path,
+) -> anyhow::Result<()> {
+    let runtime_issuer = chain_runtime_issuer(data_dir)?;
     let config = chain_provider_bridge_config(data_dir, &runtime_issuer)
         .context("protected-content chain configuration is invalid")?;
     if config.extra.get("protected_content_network").is_none() {
@@ -14255,11 +14269,45 @@ fn main() {
     // ---------------------------------------------------------------------
 
     #[cfg(unix)]
+    #[test]
+    fn chain_runtime_issuer_feature_boundary() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = fs::canonicalize(temp.path()).unwrap();
+        let device_key = elastos_identity::load_or_create_device_key(&data_dir).unwrap();
+        let expected = derive_protected_content_runtime_issuer(&device_key).unwrap();
+        assert_eq!(chain_runtime_issuer(&data_dir).unwrap(), expected);
+
+        #[cfg(feature = "product-bundle")]
+        {
+            let state_root =
+                elastos_server::protected_content_runtime::inactive_custody_state_root(&data_dir);
+            owner_only_test_dir(state_root.parent().unwrap());
+            let trusted = derive_protected_content_runtime_issuer(&[0x71; 32]).unwrap();
+            custody_provider::provision_state_root(&state_root, trusted).unwrap();
+            assert_eq!(chain_runtime_issuer(&data_dir).unwrap(), trusted);
+        }
+        #[cfg(not(feature = "product-bundle"))]
+        {
+            let custody_temp = TempDir::new().unwrap();
+            let custody = fs::canonicalize(custody_temp.path()).unwrap();
+            let state_root =
+                elastos_server::protected_content_runtime::inactive_custody_state_root(&custody);
+            owner_only_test_dir(&state_root);
+            let error = chain_runtime_issuer(&custody).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("runtime_issuer_unavailable"), "{message}");
+            assert!(message.contains("product-bundle"), "{message}");
+            assert!(!custody.join("identity").exists());
+        }
+    }
+
+    #[cfg(unix)]
     const PROVIDER_HOST_TEST_CUSTODY_BIN_ENV: &str = "ELASTOS_TEST_CUSTODY_PROVIDER_BIN";
 
     /// A CID the mock ipfs-provider returns for every add, so the content
     /// plane's exact import check sees a matching import.
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     const PROVIDER_HOST_TEST_CID: &str =
         "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
 
@@ -14287,6 +14335,7 @@ fn main() {
     /// provision-custody-node` leaves it: owner-only, with a provisioned
     /// inactive custody state root bound to this home's Runtime issuer.
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     fn provisioned_provider_host_data_dir(temp: &TempDir) -> PathBuf {
         let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
         owner_only_test_dir(&data_dir);
@@ -14301,6 +14350,7 @@ fn main() {
     /// Install `source` as this Home's `custody-provider` under a signed
     /// release, as `elastos setup` would.
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     fn install_signed_custody_provider(data_dir: &Path, source: &Path) -> PathBuf {
         install_signed_providers(data_dir, &[("custody-provider", source)]).remove(0)
     }
@@ -14309,6 +14359,7 @@ fn main() {
     /// signed release, as `elastos setup` would. Every native provider start
     /// admits its executable against the served Home's signed release.
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     fn install_signed_providers(data_dir: &Path, providers: &[(&str, &Path)]) -> Vec<PathBuf> {
         use sha2::{Digest as _, Sha256};
         let bin_dir = data_dir.join("bin");
@@ -14430,6 +14481,7 @@ fn main() {
     /// A stdio provider that answers every request with the fixed import CID,
     /// standing in for a kubo-backed ipfs-provider install.
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     fn write_mock_ipfs_provider(temp: &TempDir) -> PathBuf {
         let bin_dir = temp.path().join("mock-bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -14445,6 +14497,7 @@ fn main() {
     }
 
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     fn custody_status_invocation() -> ProviderInvocation {
         ProviderInvocation {
             // The Runtime is the only source the custody route accepts.
@@ -14462,6 +14515,7 @@ fn main() {
     /// The exact request a Carrier peer's `provider_invoke` dispatch hands to
     /// `ProviderRegistry::send_raw("content", ..)` for a replica receive.
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     fn carrier_replica_import_exact_request(source_endpoint_did: &str) -> serde_json::Value {
         serde_json::json!({
             "op": "import_exact",
@@ -14495,6 +14549,7 @@ fn main() {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[cfg(feature = "product-bundle")]
     async fn provider_host_registers_custody_plane_and_publishes_ready_receipt_without_http() {
         let custody_binary = required_provider_host_test_binary(PROVIDER_HOST_TEST_CUSTODY_BIN_ENV);
         let temp = TempDir::new().unwrap();
@@ -14551,6 +14606,7 @@ fn main() {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[cfg(feature = "product-bundle")]
     async fn provider_host_with_content_replica_set_answers_custody_and_content_targets() {
         let custody_binary = required_provider_host_test_binary(PROVIDER_HOST_TEST_CUSTODY_BIN_ENV);
         let temp = TempDir::new().unwrap();
