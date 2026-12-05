@@ -190,7 +190,12 @@ fn new_request_id() -> String {
 
 #[cfg(unix)]
 fn read_store_unlocked(data_dir: &Path) -> anyhow::Result<ProviderGrantStore> {
-    let path = data_dir.join(RECORD_FILE);
+    read_record_file(data_dir, RECORD_FILE)
+}
+
+#[cfg(unix)]
+fn read_record_file(data_dir: &Path, name: &str) -> anyhow::Result<ProviderGrantStore> {
+    let path = data_dir.join(name);
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1156,6 +1161,173 @@ fn reclaim_surface_identity(
     )))
 }
 
+// This queue holds prior decisions only; it never supplies grant authority.
+#[cfg(unix)]
+const AUDIT_QUEUE: &str = "ElastOS/System/Auth/provider-grant-audit.json";
+
+fn verify_signed_record_decision<'a>(
+    data: &Path,
+    record: &'a ProviderGrantRecord,
+    did: &str,
+) -> anyhow::Result<&'a elastos_runtime::auth::RuntimeAuditEventV1> {
+    match &record.state {
+        ProviderGrantStatus::Requested { .. } => {
+            verify_signed_ask_with_did(data, record, Some(did))?
+        }
+        ProviderGrantStatus::Granted { .. } => {
+            verify_signed_grant_with_did(data, record, Some(did))?
+        }
+        ProviderGrantStatus::Refused {
+            by_principal_id,
+            at,
+        }
+        | ProviderGrantStatus::Revoked {
+            by_principal_id,
+            at,
+        } => {
+            let event = record
+                .signed_decision
+                .as_ref()
+                .context("missing ended decision")?;
+            let decision = if matches!(record.state, ProviderGrantStatus::Refused { .. }) {
+                "deny"
+            } else {
+                "revoke"
+            };
+            let mut expected = decision_event(record, decision, *at)?;
+            expected.event_id = event.event_id.clone();
+            expected.signer_did = Some(did.to_string());
+            let mut unsigned = event.clone();
+            unsigned.signature = None;
+            anyhow::ensure!(
+                by_principal_id == &record.principal_id && unsigned == expected,
+                "ended grant decision binding"
+            );
+            crate::crypto::verify_domain_separated_signature(
+                did,
+                "elastos.audit.event.v1",
+                &serde_json::to_vec(&unsigned)?,
+                event
+                    .signature
+                    .as_deref()
+                    .context("missing ended signature")?,
+            )?;
+        }
+    }
+    record
+        .signed_decision
+        .as_ref()
+        .context("missing signed decision")
+}
+
+#[derive(Default)]
+struct AuditCopy {
+    did: Option<Option<String>>,
+    events: Option<Result<BTreeSet<String>, ()>>,
+}
+
+impl AuditCopy {
+    // Invalid events can be discarded, but never passed to the audit signer.
+    fn can_drop(&mut self, data: &Path, record: &ProviderGrantRecord) -> bool {
+        if record.signed_decision.is_none() {
+            return true;
+        }
+        let Some(did) = self
+            .did
+            .get_or_insert_with(|| {
+                elastos_identity::store::load_optional_existing_did(data)
+                    .ok()
+                    .flatten()
+            })
+            .as_deref()
+        else {
+            return false;
+        };
+        let Ok(event) = verify_signed_record_decision(data, record, did) else {
+            return true;
+        };
+        let Ok(events) = self.events.get_or_insert_with(|| {
+            crate::auth::load_auth_state(data)
+                .map(|state| {
+                    state
+                        .audit
+                        .into_iter()
+                        .map(|event| event.event_id)
+                        .collect()
+                })
+                .map_err(|error| {
+                    tracing::warn!(%error, "provider grant audit read failed");
+                })
+        }) else {
+            return false;
+        };
+        if events.contains(&event.event_id) {
+            return true;
+        }
+        match crate::auth::append_audit_event(data, event.clone()) {
+            Ok(_) => {
+                events.insert(event.event_id.clone());
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, "provider grant audit copy failed");
+                false
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn preserve_prior_audit(data: &Path, record: &ProviderGrantRecord) -> anyhow::Result<()> {
+    let mut copy = AuditCopy::default();
+    let mut queue = read_record_file(data, AUDIT_QUEUE)?;
+    let had_records = !queue.records.is_empty();
+    queue.records.retain(|row| !copy.can_drop(data, row));
+    if !copy.can_drop(data, record)
+        && !queue
+            .records
+            .iter()
+            .any(|row| row.signed_decision == record.signed_decision)
+    {
+        queue.records.push(record.clone());
+    }
+    if !had_records && queue.records.is_empty() {
+        return Ok(());
+    }
+    // Store the old signature before replacing enforcement state. A crash after
+    // this write leaves a duplicate event, deduplicated by event_id on retry.
+    crate::auth_state_files::write_secret_bytes_atomic(
+        &data.join(AUDIT_QUEUE),
+        &validate_store(&queue)?,
+    )?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn preserve_prior_audit(_: &Path, _: &ProviderGrantRecord) -> anyhow::Result<()> {
+    anyhow::bail!("provider grant custody is unsupported")
+}
+
+#[cfg(unix)]
+fn replay_prior_audit(data: &Path) -> anyhow::Result<()> {
+    let mut queue = read_record_file(data, AUDIT_QUEUE)?;
+    if queue.records.is_empty() {
+        return Ok(());
+    }
+    let mut copy = AuditCopy::default();
+    queue.records.retain(|row| !copy.can_drop(data, row));
+    crate::auth_state_files::write_secret_bytes_atomic(
+        &data.join(AUDIT_QUEUE),
+        &validate_store(&queue)?,
+    )?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn replay_prior_audit(_: &Path) -> anyhow::Result<()> {
+    anyhow::bail!("provider grant custody is unsupported")
+}
+
 fn reclaim_records(
     data_dir: &Path,
     store: &mut ProviderGrantStore,
@@ -1164,6 +1336,7 @@ fn reclaim_records(
 ) {
     let mut surfaces = BTreeMap::new();
     let mut did = None;
+    let mut audit = AuditCopy::default();
     store.records.retain(|record| {
         if preserve_request_id == Some(record.request_id.as_str()) {
             return true;
@@ -1173,10 +1346,10 @@ fn reclaim_records(
             | ProviderGrantStatus::Granted { expires_at, .. }
                 if expires_at <= now =>
             {
-                return false
+                return !audit.can_drop(data_dir, record)
             }
             ProviderGrantStatus::Refused { .. } | ProviderGrantStatus::Revoked { .. } => {
-                return false
+                return !audit.can_drop(data_dir, record)
             }
             _ => {}
         }
@@ -1193,7 +1366,7 @@ fn reclaim_records(
                 _ => verify_signed_grant_with_did(data_dir, record, Some(did)),
             };
             if verified.is_err() {
-                return false;
+                return !audit.can_drop(data_dir, record);
             }
         }
         let key = (
@@ -1201,7 +1374,7 @@ fn reclaim_records(
             record.provider_capsule.clone(),
             record.scheme.clone(),
         );
-        match surfaces
+        let keep = match surfaces
             .entry(key)
             .or_insert_with(|| reclaim_surface_identity(data_dir, record))
         {
@@ -1211,7 +1384,8 @@ fn reclaim_records(
             }
             Ok(None) => false,
             Err(_) => true,
-        }
+        };
+        keep || !audit.can_drop(data_dir, record)
     });
 }
 
@@ -1499,13 +1673,20 @@ pub(crate) async fn request_grant(
                 false,
             ));
         }
+        replay_prior_audit(input.data_dir)?;
+        let mut audit = AuditCopy::default();
+        let mut blocked_pending = false;
         store.records.retain(|existing| {
-            !(existing.principal_id == record.principal_id
+            let same = existing.principal_id == record.principal_id
                 && existing.executable_actor == record.executable_actor
                 && existing.target_capsule == record.target_capsule
                 && existing.interface == record.interface
-                && existing.method == record.method)
+                && existing.method == record.method;
+            let keep = same && !audit.can_drop(input.data_dir, existing);
+            blocked_pending |= keep && matches!(existing.state, ProviderGrantStatus::Requested { expires_at, .. } if expires_at > now);
+            !same || keep
         });
+        anyhow::ensure!(!blocked_pending, "provider grant audit copy is pending");
         reclaim_records(input.data_dir, store, now, None);
         if store.records.len() >= MAX_RECORDS {
             return Ok((RequestStoreOutcome::Full, false));
@@ -2005,8 +2186,9 @@ pub(crate) fn pending_cards(
         .collect())
 }
 
-pub(crate) fn active_cards(
+pub(crate) async fn active_cards(
     data_dir: &Path,
+    registry: Option<&ProviderRegistry>,
     principal_id: &str,
 ) -> anyhow::Result<Vec<ProviderGrantRecord>> {
     let now = crate::auth::now_ts();
@@ -2022,13 +2204,23 @@ pub(crate) fn active_cards(
         })
         .cloned()
         .collect();
-    Ok(active
-        .into_iter()
-        .filter(|record| {
-            verify_signed_grant_decision(data_dir, record).is_ok()
-                && record_matches_installed_provider(data_dir, principal_id, record)
-        })
-        .collect())
+    let mut cards = Vec::new();
+    for record in active {
+        if verify_signed_grant_decision(data_dir, &record).is_err()
+            || !record_matches_installed_provider(data_dir, principal_id, &record)
+        {
+            continue;
+        }
+        if let Some(registry) = registry {
+            if let Some(owner) = provider_claims::claim_owner(registry, &record.scheme).await {
+                if owner.canonical_key().ok().as_deref() != Some(record.claim_owner.as_str()) {
+                    continue;
+                }
+            }
+        }
+        cards.push(record);
+    }
+    Ok(cards)
 }
 
 pub(crate) fn step_up_request_value(record: &ProviderGrantRecord) -> serde_json::Value {
@@ -2141,15 +2333,23 @@ pub(crate) fn decide_pending_grant(
         )?;
         store.records[index].signed_decision = Some(event);
         let decided = store.records[index].clone();
-        reclaim_records(data_dir, store, now, Some(request_id));
-        validate_store(store)?;
+        // Reject a decision that cannot fit even if every unrelated row is
+        // reclaimed. The commit validates total capacity after audit replay.
+        validate_store(&ProviderGrantStore {
+            schema: store.schema.clone(),
+            records: vec![decided.clone()],
+        })?;
         // The callback validates passkey authority, commits this complete candidate,
         // then records token use. A grant-write failure leaves the token reusable.
         if approve {
             verify_step_up(&current, &step_up_request_value(&current), &mut || {
+                preserve_prior_audit(data_dir, &current)?;
+                reclaim_records(data_dir, store, now, Some(request_id));
                 write_store(data_dir, store)
             })?;
         } else {
+            preserve_prior_audit(data_dir, &current)?;
+            reclaim_records(data_dir, store, now, Some(request_id));
             write_store(data_dir, store)?;
         }
         Ok(decided)
@@ -2181,6 +2381,7 @@ pub(crate) fn revoke_grant(
             ),
             "provider_grant_inactive: This grant has ended. Ask the provider again."
         );
+        preserve_prior_audit(data_dir, &store.records[index])?;
         store.records[index].state = ProviderGrantStatus::Revoked {
             by_principal_id: principal_id.to_string(),
             at: now,
@@ -2198,19 +2399,7 @@ pub(crate) fn revoke_grant(
 }
 
 fn copy_decision_audit(data: &Path, record: &ProviderGrantRecord) {
-    if let Some(event) = &record.signed_decision {
-        match crate::auth::load_auth_state(data) {
-            Ok(state) if state.audit.iter().any(|row| row.event_id == event.event_id) => return,
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%error, "provider grant decision saved; audit feed read failed");
-                return;
-            }
-        }
-        if let Err(error) = crate::auth::append_audit_event(data, event.clone()) {
-            tracing::warn!(%error, "provider grant decision saved; audit feed copy failed");
-        }
-    }
+    AuditCopy::default().can_drop(data, record);
 }
 
 #[cfg(all(test, unix))]
@@ -2526,6 +2715,10 @@ mod decision_capacity_tests {
         let home = tempfile::tempdir().unwrap();
         elastos_identity::load_or_create_did(home.path()).unwrap();
         let mut record = pending();
+        record.state = ProviderGrantStatus::Requested {
+            requested_at: 1,
+            expires_at: 1 + GRANT_TTL_SECS,
+        };
         record.signed_decision = Some(
             crate::provider_install::sign_decision(
                 home.path(),

@@ -2675,8 +2675,16 @@ async fn provider_grants_active_cards_follow_installed_manifest() {
         .inbox_action(&format!("provider-grant-approve:{id}"), None)
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let active = || grants::active_cards(home.dir.path(), &home.owner.principal_id).unwrap();
-    assert_eq!(active().len(), 1);
+    let active = || async {
+        grants::active_cards(
+            home.dir.path(),
+            Some(&home.registry),
+            &home.owner.principal_id,
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(active().await.len(), 1);
     let manifest = home
         .dir
         .path()
@@ -2688,21 +2696,21 @@ async fn provider_grants_active_cards_follow_installed_manifest() {
     changed["description"] = json!("Updated provider");
     std::fs::write(&manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
     assert!(
-        active().is_empty(),
+        active().await.is_empty(),
         "updated manifest kept active access card"
     );
     std::fs::write(&manifest, &original).unwrap();
-    assert_eq!(active().len(), 1);
+    assert_eq!(active().await.len(), 1);
     install::uninstall_provider_bundle(home.dir.path(), TEST_CIDV1)
         .await
         .unwrap();
     assert!(
-        active().is_empty(),
+        active().await.is_empty(),
         "removed install approval kept active access card"
     );
     std::fs::remove_dir_all(manifest.parent().unwrap()).unwrap();
     assert!(
-        active().is_empty(),
+        active().await.is_empty(),
         "uninstalled provider kept active access card"
     );
     // The historic record remains available even when its card is hidden.
@@ -2793,9 +2801,14 @@ async fn provider_grants_reject_missing_tampered_and_mismatched_decisions() {
             assert_eq!(body["code"], "grant_not_granted", "{mutation}: {body}");
         }
         assert!(
-            grants::active_cards(home.dir.path(), &home.owner.principal_id)
-                .unwrap()
-                .is_empty(),
+            grants::active_cards(
+                home.dir.path(),
+                Some(&home.registry),
+                &home.owner.principal_id
+            )
+            .await
+            .unwrap()
+            .is_empty(),
             "{mutation}"
         );
         assert!(calls.lock().await.is_empty(), "{mutation}");
@@ -2815,9 +2828,14 @@ async fn provider_grants_reject_missing_tampered_and_mismatched_decisions() {
     }
     std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
     assert_eq!(
-        grants::active_cards(home.dir.path(), &home.owner.principal_id)
-            .unwrap()
-            .len(),
+        grants::active_cards(
+            home.dir.path(),
+            Some(&home.registry),
+            &home.owner.principal_id
+        )
+        .await
+        .unwrap()
+        .len(),
         1
     );
     let (status, body) = home
@@ -3075,9 +3093,14 @@ async fn assert_provider_grant_field_binding(mutation: &str, remove_install: boo
         assert_eq!(body["code"], code, "{mutation}: {body}");
     }
     assert!(
-        grants::active_cards(home.dir.path(), &home.owner.principal_id)
-            .unwrap()
-            .is_empty(),
+        grants::active_cards(
+            home.dir.path(),
+            Some(&home.registry),
+            &home.owner.principal_id
+        )
+        .await
+        .unwrap()
+        .is_empty(),
         "{mutation}"
     );
     assert!(calls.lock().await.is_empty(), "{mutation}");
@@ -3153,9 +3176,14 @@ async fn assert_provider_grant_field_binding(mutation: &str, remove_install: boo
     // Cards also require the saved install flag to match the installed surface.
     let expected_cards = usize::from(mutation != "requires_install_grant" || remove_install);
     assert_eq!(
-        grants::active_cards(home.dir.path(), &home.owner.principal_id)
-            .unwrap()
-            .len(),
+        grants::active_cards(
+            home.dir.path(),
+            Some(&home.registry),
+            &home.owner.principal_id
+        )
+        .await
+        .unwrap()
+        .len(),
         expected_cards,
         "{mutation}"
     );
@@ -3570,11 +3598,14 @@ async fn provider_grants_pending_ask_tampering_refuses_before_signing() {
                 "{method}/{mutation}"
             );
             assert_eq!(spent_count(), before_spent, "{method}/{mutation}");
-            assert!(
-                grants::active_cards(home.dir.path(), &home.owner.principal_id)
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(grants::active_cards(
+                home.dir.path(),
+                Some(&home.registry),
+                &home.owner.principal_id
+            )
+            .await
+            .unwrap()
+            .is_empty());
             assert!(calls.lock().await.is_empty());
         }
         std::fs::write(&path, &original).unwrap();
@@ -3733,7 +3764,13 @@ async fn provider_grants_reads_preserve_files_with_missing_restored_or_invalid_s
                 .unwrap();
         }
         let pending = grants::pending_cards(home.dir.path(), &home.owner.principal_id).unwrap();
-        let active = grants::active_cards(home.dir.path(), &home.owner.principal_id).unwrap();
+        let active = grants::active_cards(
+            home.dir.path(),
+            Some(&home.registry),
+            &home.owner.principal_id,
+        )
+        .await
+        .unwrap();
         let step =
             grants::pending_step_up_request(home.dir.path(), &home.owner.principal_id, &pending_id);
         let authorized = grants::authorize_provider_route(
@@ -4008,11 +4045,14 @@ async fn provider_grants_reclaim_expired_asks_before_byte_capacity_and_keep_read
                     .len(),
                 1
             );
-            assert!(
-                grants::active_cards(home.dir.path(), &home.owner.principal_id)
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(grants::active_cards(
+                home.dir.path(),
+                Some(&home.registry),
+                &home.owner.principal_id
+            )
+            .await
+            .unwrap()
+            .is_empty());
             grants::pending_step_up_request(
                 home.dir.path(),
                 &home.owner.principal_id,
@@ -4040,4 +4080,347 @@ async fn provider_grants_reclaim_expired_asks_before_byte_capacity_and_keep_read
             );
         }
     }
+}
+
+#[tokio::test]
+async fn provider_grants_r13_crash_between_decision_and_audit_retries_before_reclaim() {
+    for revoke in [false, true] {
+        for same_tuple in [false, true] {
+            let home = GrantHome::new();
+            home.setup_swap_provider().await;
+            home.install_app(
+                APP_A,
+                json!([{"resource":format!("elastos://{SWAP_SCHEME}/quote"),"actions":["read"]}]),
+            );
+            home.install_app(
+                APP_B,
+                json!([{"resource":format!("elastos://{SWAP_SCHEME}/quote"),"actions":["read"]}]),
+            );
+            let manifest: CapsuleManifest = serde_json::from_slice(
+                &std::fs::read(
+                    home.dir
+                        .path()
+                        .join("capsules")
+                        .join(SWAP_PROVIDER)
+                        .join("capsule.json"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let ask = |actor| {
+                grants::request_grant(grants::AskGrantInput {
+                    data_dir: home.dir.path(),
+                    registry: Some(&home.registry),
+                    principal_id: &home.owner.principal_id,
+                    executable_actor: actor,
+                    target_capsule: SWAP_PROVIDER,
+                    target_role: &CapsuleRole::Provider,
+                    interface_id: SWAP_INTERFACE,
+                    method: &manifest.interfaces[0].methods[0],
+                    reason: "Crash recovery",
+                })
+            };
+            let auth_path = crate::auth::auth_state_path(home.dir.path()).unwrap();
+            let saved = std::fs::read(&auth_path).unwrap();
+            std::fs::remove_file(&auth_path).unwrap();
+            std::fs::create_dir(&auth_path).unwrap();
+            // Model process death after each enforcement write and before audit copy.
+            let pending = ask(APP_A).await.unwrap();
+            let mut events = vec![pending.signed_decision.unwrap().event_id];
+            let decided = grants::decide_pending_grant(
+                home.dir.path(),
+                &home.owner.principal_id,
+                None,
+                &pending.request_id,
+                revoke,
+                |_, _, persist| persist(),
+            )
+            .unwrap();
+            events.push(decided.signed_decision.as_ref().unwrap().event_id.clone());
+            let ended = if revoke {
+                grants::revoke_grant(
+                    home.dir.path(),
+                    &home.owner.principal_id,
+                    &pending.request_id,
+                )
+                .unwrap()
+            } else {
+                decided
+            };
+            events.push(ended.signed_decision.as_ref().unwrap().event_id.clone());
+            ask(APP_B).await.unwrap();
+            assert_eq!(
+                grants::read_grant(home.dir.path(), &pending.request_id).unwrap(),
+                Some(ended)
+            );
+            let before = file_snapshot(home.dir.path());
+            grants::pending_cards(home.dir.path(), &home.owner.principal_id).unwrap();
+            grants::active_cards(
+                home.dir.path(),
+                Some(&home.registry),
+                &home.owner.principal_id,
+            )
+            .await
+            .unwrap();
+            assert_eq!(before, file_snapshot(home.dir.path()));
+            std::fs::remove_dir(&auth_path).unwrap();
+            std::fs::write(&auth_path, saved).unwrap();
+            ask(if same_tuple { APP_A } else { APP_B }).await.unwrap();
+            assert!(grants::read_grant(home.dir.path(), &pending.request_id)
+                .unwrap()
+                .is_none());
+            let audit = crate::auth::load_auth_state(home.dir.path()).unwrap().audit;
+            events.sort();
+            events.dedup();
+            for id in events {
+                assert_eq!(
+                    audit.iter().filter(|row| row.event_id == id).count(),
+                    1,
+                    "{id}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn provider_grants_r13_tampered_ended_decision_is_discarded_without_signing() {
+    let home = GrantHome::new();
+    home.setup_swap_provider().await;
+    let token = home.install_app(
+        APP_A,
+        json!([{"resource":format!("elastos://{SWAP_SCHEME}/quote"),"actions":["read"]}]),
+    );
+    let (_, body) = home
+        .ask(
+            &token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "Tampered audit",
+        )
+        .await;
+    let id = body["request_id"].as_str().unwrap();
+    grants::decide_pending_grant(
+        home.dir.path(),
+        &home.owner.principal_id,
+        None,
+        id,
+        false,
+        |_, _, _| panic!("deny needs no proof"),
+    )
+    .unwrap();
+    let path = home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-grants.json");
+    let mut store: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    store["records"][0]["signed_decision"]["event_id"] = json!("forged-audit-event");
+    std::fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+    assert_eq!(
+        home.ask(&token, SWAP_PROVIDER, SWAP_INTERFACE, "quote", "Retry")
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert!(grants::read_grant(home.dir.path(), id).unwrap().is_none());
+    assert!(crate::auth::load_auth_state(home.dir.path())
+        .unwrap()
+        .audit
+        .iter()
+        .all(|row| row.event_id != "forged-audit-event"));
+}
+
+#[tokio::test]
+async fn provider_grants_r13_guest_native_asks_leave_capacity_for_admin() {
+    let home = GrantHome::new();
+    home.setup_swap_provider().await;
+    // Keep the native installed manifest and live provider, with no scheme grant.
+    install::uninstall_provider_bundle(home.dir.path(), TEST_CIDV1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        install::grant_for_scheme(home.dir.path(), SWAP_SCHEME),
+        Ok(install::SchemeGrantLookup::None)
+    ));
+    let admin_token = home.install_app(
+        APP_A,
+        json!([{"resource":format!("elastos://{SWAP_SCHEME}/quote"),"actions":["read"]}]),
+    );
+    let guest = passkey_authority_with_name_role(
+        home.dir.path(),
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let token = app_token_for_authority(home.dir.path(), APP_A, &guest);
+    let path = home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-grants.json");
+    for _ in 0..14 {
+        let (status, body) = home
+            .ask(&token, SWAP_PROVIDER, SWAP_INTERFACE, "quote", "Guest ask")
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "provider_grant_admin_required", "{body}");
+        assert!(!path.exists());
+    }
+    let (status, body) = home
+        .ask(
+            &admin_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "Admin ask",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "requested", "{body}");
+}
+
+#[tokio::test]
+async fn provider_grants_r13_active_cards_follow_live_launch_without_writes() {
+    let home = GrantHome::new();
+    home.setup_swap_provider().await;
+    let token = home.install_app(
+        APP_A,
+        json!([{"resource":format!("elastos://{SWAP_SCHEME}/quote"),"actions":["read"]}]),
+    );
+    let (_, body) = home
+        .ask(
+            &token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "Restart fixture",
+        )
+        .await;
+    let id = body["request_id"].as_str().unwrap();
+    grants::decide_pending_grant(
+        home.dir.path(),
+        &home.owner.principal_id,
+        None,
+        id,
+        true,
+        |_, _, persist| persist(),
+    )
+    .unwrap();
+    let prior = ClaimOwner::Capsule {
+        name: SWAP_PROVIDER.into(),
+        instance: format!("bundle:{TEST_CIDV1}"),
+    };
+    provider_claims::unregister(&home.registry, &prior, SWAP_SCHEME)
+        .await
+        .unwrap();
+    let before = file_snapshot(home.dir.path());
+    assert_eq!(
+        grants::active_cards(
+            home.dir.path(),
+            Some(&home.registry),
+            &home.owner.principal_id
+        )
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
+    let next = ClaimOwner::Capsule {
+        name: SWAP_PROVIDER.into(),
+        instance: format!("bundle:{TEST_CIDV1}:launch:restart"),
+    };
+    let (provider, _) = RecordingSwapProvider::new(SWAP_SCHEME);
+    provider_claims::register_capsule(&home.registry, &next, provider)
+        .await
+        .unwrap();
+    assert!(grants::active_cards(
+        home.dir.path(),
+        Some(&home.registry),
+        &home.owner.principal_id
+    )
+    .await
+    .unwrap()
+    .is_empty());
+    assert_eq!(
+        grants::active_cards(home.dir.path(), None, &home.owner.principal_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let summary = home.inbox_summary().await;
+    assert!(
+        !summary
+            .to_string()
+            .contains(&format!("provider-grant-revoke:{id}")),
+        "{summary}"
+    );
+    assert_eq!(before, file_snapshot(home.dir.path()));
+}
+
+#[tokio::test]
+async fn provider_grants_r13_failed_step_up_leaves_uncopied_audits_and_store_unchanged() {
+    let home = GrantHome::new();
+    home.setup_swap_provider().await;
+    home.install_app(
+        APP_A,
+        json!([{"resource":format!("elastos://{SWAP_SCHEME}/quote"),"actions":["read"]}]),
+    );
+    let manifest: CapsuleManifest = serde_json::from_slice(
+        &std::fs::read(
+            home.dir
+                .path()
+                .join("capsules")
+                .join(SWAP_PROVIDER)
+                .join("capsule.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let auth_path = crate::auth::auth_state_path(home.dir.path()).unwrap();
+    let saved = std::fs::read(&auth_path).unwrap();
+    std::fs::remove_file(&auth_path).unwrap();
+    std::fs::create_dir(&auth_path).unwrap();
+    let ask = || {
+        grants::request_grant(grants::AskGrantInput {
+            data_dir: home.dir.path(),
+            registry: Some(&home.registry),
+            principal_id: &home.owner.principal_id,
+            executable_actor: APP_A,
+            target_capsule: SWAP_PROVIDER,
+            target_role: &CapsuleRole::Provider,
+            interface_id: SWAP_INTERFACE,
+            method: &manifest.interfaces[0].methods[0],
+            reason: "Uncopied pending ask",
+        })
+    };
+    let pending = ask().await.unwrap();
+    let before = file_snapshot(home.dir.path());
+    assert!(ask().await.is_err());
+    assert_eq!(before, file_snapshot(home.dir.path()));
+    std::fs::remove_dir(&auth_path).unwrap();
+    std::fs::write(&auth_path, saved).unwrap();
+    let before = file_snapshot(home.dir.path());
+    assert!(grants::decide_pending_grant(
+        home.dir.path(),
+        &home.owner.principal_id,
+        None,
+        &pending.request_id,
+        true,
+        |_, _, _| anyhow::bail!("refused step-up")
+    )
+    .is_err());
+    assert_eq!(before, file_snapshot(home.dir.path()));
+    grants::decide_pending_grant(
+        home.dir.path(),
+        &home.owner.principal_id,
+        None,
+        &pending.request_id,
+        true,
+        |_, _, persist| persist(),
+    )
+    .unwrap();
+    let audit = crate::auth::load_auth_state(home.dir.path()).unwrap().audit;
+    assert!(audit
+        .iter()
+        .any(|event| event.event_id == pending.signed_decision.as_ref().unwrap().event_id));
 }

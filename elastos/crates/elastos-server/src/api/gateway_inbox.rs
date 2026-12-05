@@ -140,7 +140,13 @@ pub(super) async fn append_inbox_requests(
             notifications.attention_count += 1;
         }
         let data_dir = &state.data_dir;
-        append_provider_grant_notifications(data_dir, context.principal_id(), notifications);
+        append_provider_grant_notifications(
+            data_dir,
+            state.provider_registry.as_deref(),
+            context.principal_id(),
+            notifications,
+        )
+        .await;
     }
     append_wallet_approval_notifications(notifications, wallet_approvals);
     let (home_asks, agent_asks) = live_pending(&state.data_dir).await;
@@ -579,8 +585,9 @@ pub(super) fn append_runtime_capability_notifications(
     }
 }
 
-fn append_provider_grant_notifications(
+async fn append_provider_grant_notifications(
     data_dir: &std::path::Path,
+    registry: Option<&elastos_runtime::provider::ProviderRegistry>,
     principal_id: &str,
     notifications: &mut HomeNotificationsSummary,
 ) {
@@ -639,7 +646,8 @@ fn append_provider_grant_notifications(
         });
     }
 
-    let active = match crate::provider_grants::active_cards(data_dir, principal_id) {
+    let active = match crate::provider_grants::active_cards(data_dir, registry, principal_id).await
+    {
         Ok(entries) => entries,
         Err(error) => {
             tracing::warn!(%error, "active provider grants could not be read");

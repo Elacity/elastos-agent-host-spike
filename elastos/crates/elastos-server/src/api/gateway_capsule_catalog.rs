@@ -329,6 +329,19 @@ pub(super) async fn capsule_interface_ask(
         }
     };
 
+    if context.root().kind() != Some(crate::auth::PrincipalKind::Human)
+        || ensure_admin_context(&state.data_dir, &context).is_err()
+    {
+        return capsule_ask_error(
+            &resolved.capsule,
+            &resolved.interface_id,
+            &resolved.method.id,
+            StatusCode::FORBIDDEN,
+            "provider_grant_admin_required",
+            "admin passkey required for provider grant",
+        );
+    }
+
     match crate::provider_grants::request_grant(crate::provider_grants::AskGrantInput {
         data_dir: &state.data_dir,
         registry: state.provider_registry.as_deref(),
