@@ -994,23 +994,36 @@ fn startup_data_dir() -> PathBuf {
     default_data_dir()
 }
 
-pub(crate) async fn setup_server_infrastructure(
+// Each composition exposes a small Send future. The startup implementation,
+// including model refresh settlement, proves Send once at this boundary.
+type InfrastructureSetup<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = anyhow::Result<ServerInfrastructure>> + Send + 'a>,
+>;
+
+pub(crate) fn setup_server_infrastructure(
     runtime: &elastos_server::runtime::Runtime,
-) -> anyhow::Result<ServerInfrastructure> {
-    setup_server_infrastructure_impl(
+) -> InfrastructureSetup<'_> {
+    Box::pin(setup_server_infrastructure_impl(
         true,
         elastos_server::ipfs::IpfsHostRole::User,
         Some(runtime),
-    )
-    .await
+    ))
 }
 
-pub(crate) async fn setup_control_plane_infrastructure() -> anyhow::Result<ServerInfrastructure> {
-    setup_server_infrastructure_impl(false, elastos_server::ipfs::IpfsHostRole::User, None).await
+pub(crate) fn setup_control_plane_infrastructure() -> InfrastructureSetup<'static> {
+    Box::pin(setup_server_infrastructure_impl(
+        false,
+        elastos_server::ipfs::IpfsHostRole::User,
+        None,
+    ))
 }
 
-pub(crate) async fn setup_gateway_infrastructure() -> anyhow::Result<ServerInfrastructure> {
-    setup_server_infrastructure_impl(false, elastos_server::ipfs::IpfsHostRole::Gateway, None).await
+pub(crate) fn setup_gateway_infrastructure() -> InfrastructureSetup<'static> {
+    Box::pin(setup_server_infrastructure_impl(
+        false,
+        elastos_server::ipfs::IpfsHostRole::Gateway,
+        None,
+    ))
 }
 
 // ---------------------------------------------------------------------------

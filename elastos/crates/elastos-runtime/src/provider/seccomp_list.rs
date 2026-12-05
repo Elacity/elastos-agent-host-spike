@@ -25,9 +25,9 @@ pub(super) const BASELINE: &str = concat!(
 
 // Linux probe rows follow the original model names. `socket` is absent from
 // this model list: the model program admits it only for AF_UNIX, in the
-// argument rules. `connect`, `sendto` and `bind` stay, because the probe
-// measured them and they do not carry an address family.
-pub(super) const ENGINE_MODEL: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rename renameat rseq accept4 bind connect dup2 getpgrp getpid getsockopt listen pipe2 readlink recvfrom rt_sigprocmask sendto setpgid waitid";
+// argument rules. The engine gets bind/listen/accept from its admitted rights;
+// the provider keeps rename/renameat for its journal publication.
+pub(super) const ENGINE_MODEL: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rseq connect getpid getsockopt readlink recvfrom rt_sigprocmask sendto";
 
 /// Names the provider declares, before an unlisted name is dropped.
 ///
@@ -52,12 +52,10 @@ pub(super) fn declared_linux_names(
         | RuntimeProviderId::Object
         | RuntimeProviderId::Chain => {}
         RuntimeProviderId::Wallet => names.extend(["rename", "renameat"]),
-        RuntimeProviderId::Model => names.extend(ENGINE_MODEL.split_whitespace().filter(|name| {
-            !matches!(
-                *name,
-                "bind" | "listen" | "accept4" | "setpgid" | "waitid" | "getpgrp" | "dup2" | "pipe2"
-            )
-        })),
+        RuntimeProviderId::Model => {
+            names.extend(ENGINE_MODEL.split_whitespace());
+            names.extend(["rename", "renameat"]);
+        }
     }
     names
 }

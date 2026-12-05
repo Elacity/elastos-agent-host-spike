@@ -354,6 +354,9 @@ mod tests {
             for name in ["bind", "listen", "accept4", "setpgid", "waitid", "getpgrp", "dup2", "pipe2"] {
                 if let Some(nr) = number(name, arch) { assert_eq!(interpret(&provider, nr, [0;6], audit), DENY, "provider {name}"); }
             }
+            for name in ["dup2", "getpgrp", "pipe2", "setpgid", "waitid", "rename", "renameat"] {
+                if let Some(nr) = number(name, arch) { assert_eq!(interpret(&engine, nr, [0;6], audit), DENY, "engine {name}"); }
+            }
             for code in [&provider, &engine] {
                 for domain in [2, 10, 16] { assert_eq!(interpret(code, number("socket", arch).unwrap(), [domain,1,0,0,0,0], audit), DENY); }
                 assert_eq!(interpret(code, number("socket", arch).unwrap(), [1,1,0,0,0,0], audit), ALLOW);

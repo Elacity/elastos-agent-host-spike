@@ -28,6 +28,7 @@ use tokio::{
 };
 
 type Generation = (u32, u64);
+type EnsureReply = oneshot::Sender<Result<(PathBuf, Generation), StartRefusal>>;
 type Launch = (
     Arc<Offer>,
     tokio::task::JoinHandle<Result<Running, StartRefusal>>,
@@ -40,10 +41,7 @@ pub(super) struct EngineOwner {
     requests: mpsc::Sender<Request>,
 }
 enum Request {
-    Ensure(
-        Arc<Offer>,
-        oneshot::Sender<Result<(PathBuf, Generation), StartRefusal>>,
-    ),
+    Ensure(Arc<Offer>, EnsureReply),
     Release(Option<String>, oneshot::Sender<Result<(), String>>),
     ProviderExited,
 }
@@ -458,17 +456,20 @@ async fn health_check(check: impl std::future::Future<Output = bool>) -> bool {
     )
 }
 
+const MAX_DEFERRED_ENSURES: usize = 68;
+
 async fn actor(
     mut requests: mpsc::Receiver<Request>,
     authority: ProviderAuthority,
     read_memory: elastos_common::local_engine::HostMemoryReader,
 ) {
     let mut running: Option<Running> = None;
-    let mut waiters: Vec<oneshot::Sender<Result<(PathBuf, Generation), StartRefusal>>> = Vec::new();
+    let mut waiters: Vec<EnsureReply> = Vec::new();
     let mut revoked = false;
     let mut launching: Option<Launch> = None;
     let mut releases: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
-    let mut deferred = std::collections::VecDeque::new();
+    let mut deferred: std::collections::VecDeque<(Arc<Offer>, EnsureReply)> =
+        std::collections::VecDeque::new();
     let mut ticks = tokio::time::interval(Duration::from_millis(10));
     let mut health: Option<std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>> =
         None;
@@ -522,6 +523,7 @@ async fn actor(
                 if healthy {
                     if let Some(r) = running.as_mut() {
                         r.ready = true;
+                        r.retry_unhealthy = false;
                         let mut delivered = false;
                         for reply in waiters.drain(..) { delivered |= reply.send(Ok((r.socket(), r.child.payload_generation))).is_ok(); }
                         if !delivered && r.stop().await.is_ok() { running = None; health = None; }
@@ -531,7 +533,7 @@ async fn actor(
 
             request = async {
                 if !launch_pending {
-                    if let Some(request) = deferred.pop_front() { return Some(request); }
+                    if let Some((offer, reply)) = deferred.pop_front() { return Some(Request::Ensure(offer, reply)); }
                 }
                 requests.recv().await
             } => match request {
@@ -542,15 +544,22 @@ async fn actor(
                         if r.stop().await.is_ok() { running = None; health = None; }
                     }
                     for reply in waiters.drain(..) { let _ = reply.send(Err("engine ensure refused: provider exited".into())); }
+                    for (_, reply) in deferred.drain(..) { let _ = reply.send(Err("engine ensure refused: provider exited".into())); }
                 }
                 Some(Request::Ensure(offer, reply)) => {
+                    if reply.is_closed() { continue; }
                     if revoked { let _ = reply.send(Err("engine ensure refused: provider exited".into())); continue; }
                     if let Some((active, _, cancelled)) = &launching {
                         if active.id == offer.id && active.alias == offer.alias && !cancelled.load(std::sync::atomic::Ordering::Acquire) {
                             waiters.push(reply);
                         } else {
+                            deferred.retain(|(_, reply)| !reply.is_closed());
+                            if deferred.len() >= MAX_DEFERRED_ENSURES {
+                                let _ = reply.send(Err("engine ensure refused: deferred queue full".into()));
+                                continue;
+                            }
                             cancelled.store(true, std::sync::atomic::Ordering::Release);
-                            deferred.push_back(Request::Ensure(offer, reply));
+                            deferred.push_back((offer, reply));
                         }
                         continue;
                     }
@@ -580,13 +589,10 @@ async fn actor(
                 }
                 Some(Request::Release(id, reply)) => {
                     let mut retained = std::collections::VecDeque::new();
-                    while let Some(request) = deferred.pop_front() {
-                        match request {
-                            Request::Ensure(offer, waiter) if id.as_ref().is_none_or(|id| *id == offer.id) => {
-                                let _ = waiter.send(Err("engine ensure refused: released".into()));
-                            }
-                            request => retained.push_back(request),
-                        }
+                    while let Some((offer, waiter)) = deferred.pop_front() {
+                        if id.as_ref().is_none_or(|id| *id == offer.id) {
+                            let _ = waiter.send(Err("engine ensure refused: released".into()));
+                        } else { retained.push_back((offer, waiter)); }
                     }
                     deferred = retained;
                     if let Some((offer, _, cancelled)) = &launching {
@@ -616,6 +622,7 @@ async fn actor(
             },
             _ = ticks.tick() => {
                 waiters.retain(|reply| !reply.is_closed());
+                deferred.retain(|(_, reply)| !reply.is_closed());
                 if waiters.is_empty() {
                     if let Some((_, _, cancelled)) = &launching { cancelled.store(true, std::sync::atomic::Ordering::Release); }
                 }
@@ -624,12 +631,13 @@ async fn actor(
                     let abandoned = !r.ready && waiters.is_empty();
                     let expired = !r.ready && Instant::now() >= r.deadline;
                     if failed || abandoned || expired || r.closing {
-                        let retry = (expired || failed) && r.retry_unhealthy && !abandoned && !r.closing;
+                        let retry = (expired || failed) && r.retry_unhealthy && !abandoned && !r.closing && !waiters.is_empty();
                         let offer = r.offer.clone();
                         let result = r.stop().await;
                         if result.is_ok() {
                             running = None; health = None;
-                            if retry {
+                            waiters.retain(|reply| !reply.is_closed());
+                            if retry && !waiters.is_empty() {
                         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let worker_cancelled = cancelled.clone();
                         let worker_offer = offer.clone();

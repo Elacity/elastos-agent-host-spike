@@ -27,7 +27,7 @@ pub(super) fn render_watch_profile(watcher: &std::path::Path) -> Result<String, 
         .ok_or("child watcher refused: unrepresentable executable path")?;
     // Birth lookup targets the child; the lifetime handshake uses inherited pipes.
     // FIFO access leaves regular files and network access under the default deny.
-    Ok(format!("{}\n(allow process-info-pidinfo (target children))\n(allow file-read-data file-write-data (vnode-type FIFO))\n(allow process-fork)\n(allow process-exec (literal \"{watcher}\") (literal \"/usr/bin/sandbox-exec\"))\n(allow signal (target children))\n(allow file-read* (literal \"{watcher}\") (subpath \"/usr/lib\") (subpath \"/System/Library\"))\n(allow file-read-data (literal \"/\"))\n(allow sysctl-read)\n", HEAD.join("\n")))
+    Ok(format!("{}\n(allow process-info-pidinfo (target children))\n(allow file-read-data file-write-data (vnode-type FIFO))\n(allow signal (target children))\n(allow file-read* (literal \"{watcher}\") (subpath \"/usr/lib\") (subpath \"/System/Library\"))\n(allow file-read-data (literal \"/\"))\n(allow sysctl-read)\n", HEAD.join("\n")))
 }
 
 /// Runtime-owned model launch inputs. Each numbered socket is a bound literal;
@@ -145,6 +145,16 @@ pub(super) fn render_path_allow_profile(
 mod tests {
     #[cfg(not(elastos_unsupported_os_check))]
     use super::*;
+
+    #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
+    #[test]
+    fn watcher_profile_owns_lifetime_without_process_creation() {
+        let profile = render_watch_profile(std::path::Path::new("/checked/runtime")).unwrap();
+        assert!(!profile.contains("process-fork"));
+        assert!(!profile.contains("process-exec"));
+        assert!(profile.contains("(allow signal (target children))"));
+        assert!(profile.contains("(vnode-type FIFO)"));
+    }
 
     #[cfg(not(elastos_unsupported_os_check))]
     #[test]

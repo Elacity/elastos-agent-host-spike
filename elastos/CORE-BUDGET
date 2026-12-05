@@ -154,4 +154,5 @@
 # reaped fork and complete engine settlement. Measured 15,506 -> 15,537 with
 # python3 scripts/core-size.py --check on 5 Dec 2026; tests are excluded.
 # +11: round 16 bounds the model Init refresh with a timeout and shutdown, publishes the admitted projection only after Init acceptance, and restarts a warm engine that dies during its probe. Measured 5 Dec 2026.
-15548
+# +5: slice 3 round 18 bounds deferred ensures, drops closed requests, and retries warm engines only for live waiters; measured 5 Dec 2026.
+15553

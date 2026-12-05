@@ -1172,3 +1172,268 @@ async fn r16_warm_engine_exit_during_health_probe_restarts() {
     assert_eq!(local_model_broker::process_birth(first.1 .0), None);
     owner.release(None).await.unwrap();
 }
+
+#[tokio::test]
+async fn r18_reused_warm_engine_idle_exit_does_not_launch_or_delay_release() {
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn memory() -> Result<
+        elastos_common::local_engine::HostMemory,
+        elastos_common::local_engine::LocalLlamaFault,
+    > {
+        READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(elastos_common::local_engine::HostMemory {
+            total: 8 << 30,
+            available: 6 << 30,
+            pressure: elastos_common::local_engine::MemoryPressure::NotReported,
+        })
+    }
+    let mut fixture = Fixture::new();
+    let (requests, receiver) = mpsc::channel(128);
+    let owner = EngineOwner {
+        slots: Arc::new(RwLock::new(BTreeMap::new())),
+        requests,
+    };
+    tokio::spawn(actor(receiver, authority(), memory));
+    owner.refresh(&mut fixture.config).await.unwrap();
+    let first = owner.ensure("slot-a").await.unwrap();
+    assert_eq!(first, owner.ensure("slot-a").await.unwrap());
+    let (reply, closed) = oneshot::channel();
+    drop(closed);
+    owner
+        .requests
+        .send(Request::Ensure(
+            owner.assigned("slot-a").await.unwrap(),
+            reply,
+        ))
+        .await
+        .unwrap();
+    actor_barrier(&owner).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        local_model_broker::process_birth(first.1 .0),
+        Some(first.1 .1),
+        "closed Ensure probed and stopped the warm engine"
+    );
+    assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(unsafe { libc::kill(first.1 .0 as i32, libc::SIGKILL) }, 0);
+    absent(first.1, &first.0, Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        READS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "idle exit launched work"
+    );
+    assert!(engine_dirs(&fixture).is_empty());
+    tokio::time::timeout(Duration::from_millis(50), owner.release(None))
+        .await
+        .expect("idle engine Release stalled")
+        .unwrap();
+}
+
+// Hold launch preparation without starting a confined child. Each test owns a
+// separate gate; Drop releases blocking work even if an assertion fails.
+static R18_ENTERED: [std::sync::atomic::AtomicUsize; 3] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+static R18_RELEASED: [std::sync::atomic::AtomicBool; 3] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+struct HeldLaunch<const N: usize>;
+impl<const N: usize> Drop for HeldLaunch<N> {
+    fn drop(&mut self) {
+        R18_RELEASED[N].store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+fn held_memory<const N: usize>(
+) -> Result<elastos_common::local_engine::HostMemory, elastos_common::local_engine::LocalLlamaFault>
+{
+    R18_ENTERED[N].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    while !R18_RELEASED[N].load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Err(elastos_common::local_engine::LocalLlamaFault::MemoryObservationUnavailable)
+}
+async fn actor_barrier(owner: &EngineOwner) {
+    let (reply, done) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Release(Some("unassigned".into()), reply))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), done)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+struct HeldStart<const N: usize> {
+    gate: HeldLaunch<N>,
+    fixture: Fixture,
+    owner: EngineOwner,
+    a: Arc<Offer>,
+    b: Arc<Offer>,
+    first: oneshot::Receiver<Result<(PathBuf, Generation), StartRefusal>>,
+}
+async fn held_launch<const N: usize>() -> HeldStart<N> {
+    let fixture = Fixture::new();
+    let (requests, receiver) = mpsc::channel(128);
+    let owner = EngineOwner {
+        slots: Arc::new(RwLock::new(BTreeMap::new())),
+        requests,
+    };
+    tokio::spawn(actor(receiver, authority(), held_memory::<N>));
+    let mut config = fixture.config.clone();
+    owner.refresh(&mut config).await.unwrap();
+    let a = owner.assigned("slot-a").await.unwrap();
+    let mut b = config.extra["offers"][0].clone();
+    b["id"] = serde_json::json!("b");
+    let b = Arc::new(Offer::admit(&b, &a.receipt.digest, &a.base, "b-alias".into()).unwrap());
+    let (reply, done) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(a.clone(), reply))
+        .await
+        .unwrap();
+    let guard = HeldLaunch::<N>;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while R18_ENTERED[N].load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    HeldStart {
+        gate: guard,
+        fixture,
+        owner,
+        a,
+        b,
+        first: done,
+    }
+}
+
+#[tokio::test]
+async fn r18_closed_ensure_preserves_active_launch_and_drops_idle_work() {
+    let HeldStart {
+        gate,
+        fixture: _fixture,
+        owner,
+        a,
+        b,
+        first,
+    } = held_launch::<0>().await;
+    let (reply, done) = oneshot::channel();
+    drop(done);
+    owner
+        .requests
+        .send(Request::Ensure(b, reply))
+        .await
+        .unwrap();
+    actor_barrier(&owner).await;
+    drop(gate);
+    let error = first.await.unwrap().unwrap_err();
+    assert_eq!(
+        error.fault,
+        Some(elastos_common::local_engine::LocalLlamaFault::MemoryObservationUnavailable),
+        "closed switch cancelled launch: {error}"
+    );
+    let (reply, done) = oneshot::channel();
+    drop(done);
+    owner
+        .requests
+        .send(Request::Ensure(a, reply))
+        .await
+        .unwrap();
+    actor_barrier(&owner).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(R18_ENTERED[0].load(std::sync::atomic::Ordering::SeqCst), 1);
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r18_tick_prunes_closed_deferred_while_launch_is_pending() {
+    let HeldStart {
+        gate,
+        fixture: _fixture,
+        owner,
+        a: _a,
+        b,
+        first,
+    } = held_launch::<1>().await;
+    let baseline = Arc::strong_count(&b);
+    let (reply, done) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(b.clone(), reply))
+        .await
+        .unwrap();
+    actor_barrier(&owner).await;
+    assert_eq!(Arc::strong_count(&b), baseline + 1);
+    drop(done);
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while Arc::strong_count(&b) != baseline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("tick retained a closed deferred ensure");
+    drop(gate);
+    owner.release(None).await.unwrap();
+    assert!(first.await.unwrap().is_err());
+    assert_eq!(R18_ENTERED[1].load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn r18_deferred_cap_prunes_before_admission_and_provider_exit_drains() {
+    let HeldStart {
+        gate,
+        fixture: _fixture,
+        owner,
+        a: _a,
+        b,
+        first,
+    } = held_launch::<2>().await;
+    let mut waiting = Vec::new();
+    for _ in 0..68 {
+        let (reply, done) = oneshot::channel();
+        owner
+            .requests
+            .send(Request::Ensure(b.clone(), reply))
+            .await
+            .unwrap();
+        waiting.push(done);
+    }
+    actor_barrier(&owner).await;
+    let (reply, overflow) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(b.clone(), reply))
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_millis(100), overflow)
+        .await
+        .expect("69th deferred Ensure was queued")
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("deferred queue full"), "{error}");
+    drop(waiting.pop());
+    let (reply, replacement) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(b, reply))
+        .await
+        .unwrap();
+    actor_barrier(&owner).await;
+    owner.requests.send(Request::ProviderExited).await.unwrap();
+    waiting.push(replacement);
+    for done in waiting {
+        let error = tokio::time::timeout(Duration::from_millis(100), done)
+            .await
+            .expect("provider exit retained deferred Ensure")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("provider exited"), "{error}");
+    }
+    drop(gate);
+    owner.release(None).await.unwrap();
+    assert!(first.await.unwrap().is_err());
+    assert_eq!(R18_ENTERED[2].load(std::sync::atomic::Ordering::SeqCst), 1);
+}
