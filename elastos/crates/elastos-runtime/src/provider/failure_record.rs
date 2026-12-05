@@ -199,6 +199,7 @@ struct Job {
     verified: PreparedExecutable,
     executable: CheckedExecutable,
     args: Vec<CString>,
+    env: Option<CString>,
     stdin: OwnedFd,
     stdout: OwnedFd,
     reply: std::sync::mpsc::SyncSender<Result<(libc::pid_t, PreparedExecutable), LaunchError>>,
@@ -222,15 +223,30 @@ pub(super) fn start_generic(
         stdio,
     } = spec;
     let executable = executable.require_private_copy();
+    let mut env = None;
     let (prepared, verified) = match engine {
-        Some((authority, inputs)) => {
+        Some((authority, inputs, staged)) => {
             let verified = executable
                 .verify_at_spawn()
                 .map_err(LaunchError::BeforeFork)?;
             let binary = std::fs::canonicalize(verified.exec_path())
                 .map_err(|error| LaunchError::BeforeFork(error.to_string()))?;
-            let inputs = super::super::engine_plan::with_copy(inputs, &binary)
+            let inputs = super::super::engine_plan::with_copy(inputs, &binary, staged)
                 .map_err(LaunchError::BeforeFork)?;
+            if !staged.entries.is_empty() {
+                let path = inputs.lib_dir.as_os_str().as_bytes();
+                if path.contains(&b':') || path.contains(&0) {
+                    return Err(LaunchError::BeforeFork(
+                        "engine start refused: invalid library path".into(),
+                    ));
+                }
+                let mut entry = b"LD_LIBRARY_PATH=".to_vec();
+                entry.extend_from_slice(path);
+                env = Some(
+                    CString::new(entry)
+                        .map_err(|error| LaunchError::BeforeFork(error.to_string()))?,
+                );
+            }
             let prepared = landlock_plan::with_interpreter_fd(verified.fd(), || {
                 preexec_installer::prepare_engine(authority, &inputs)
             })
@@ -270,6 +286,7 @@ pub(super) fn start_generic(
             verified,
             executable,
             args,
+            env,
             stdin: stdio.stdin,
             stdout: stdio.stdout,
             reply,
@@ -303,7 +320,7 @@ fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
                 NORMAL_TEST_HOOK,
                 Some(job.stdin.as_raw_fd()),
                 Some(job.stdout.as_raw_fd()),
-                None,
+                job.env.as_deref(),
             );
             OWNER_DEATH.with(|armed| armed.set(false));
             result
@@ -997,6 +1014,7 @@ mod tests {
                 verified,
                 executable,
                 args: spec.args,
+                env: None,
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
                 reply,
@@ -1053,6 +1071,7 @@ mod tests {
                 verified,
                 executable,
                 args: spec.args,
+                env: None,
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
                 reply,
@@ -1151,6 +1170,7 @@ mod tests {
                 verified,
                 executable,
                 args: spec.args,
+                env: None,
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
                 reply,

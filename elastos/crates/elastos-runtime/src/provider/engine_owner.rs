@@ -307,8 +307,28 @@ fn launch(
     let _engine = offer.engine.held()?;
     let _weight = offer.weight.held()?;
     let _receipt = offer.receipt.held()?;
-    if !offer.libraries.is_empty() {
-        return Err("engine start refused: bundled libraries are not yet supported".into());
+    let mut staged = engine_plan::StagedLibraries {
+        files: Vec::new(),
+        entries: Vec::new(),
+    };
+    let mut unique = BTreeMap::new();
+    for (name, artifact) in &offer.libraries {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("engine ensure refused: launch cancelled".into());
+        }
+        let key = (&artifact.path, &artifact.digest);
+        let index = match unique.get(&key) {
+            Some(index) => *index,
+            None => {
+                let index = staged.files.len();
+                staged
+                    .files
+                    .push((artifact.held()?, artifact.digest.clone()));
+                unique.insert(key, index);
+                index
+            }
+        };
+        staged.entries.push((name.clone(), index));
     }
     elastos_common::local_engine::admit(
         &offer.weight.path,
@@ -335,7 +355,7 @@ fn launch(
     let (from_child, stdout) = pipe()?;
     let spec = child::ChildSpec {
         model: None,
-        engine: Some((authority, &inputs)),
+        engine: Some((authority, &inputs, &staged)),
         root: os_entry::CheckedDirectory {
             path: bind.path(),
             dev: meta.dev(),

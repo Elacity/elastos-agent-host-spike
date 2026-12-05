@@ -16,6 +16,12 @@ pub struct EngineInputs {
     pub bind_dir: PathBuf,
 }
 
+/// Hash-verified descriptors and receipt-admitted names; aliases share one copy.
+pub(super) struct StagedLibraries {
+    pub files: Vec<(fs::File, String)>,
+    pub entries: Vec<(String, usize)>,
+}
+
 /// Render the checked executable and its locked private directory for both launch arms.
 #[cfg(all(
     not(elastos_unsupported_os_check),
@@ -27,7 +33,58 @@ pub struct EngineInputs {
         )
     )
 ))]
-pub(super) fn with_copy(inputs: &EngineInputs, binary: &Path) -> Result<EngineInputs, String> {
+pub(super) fn with_copy(
+    inputs: &EngineInputs,
+    binary: &Path,
+    staged: &StagedLibraries,
+) -> Result<EngineInputs, String> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::{Seek, SeekFrom},
+        os::unix::fs::OpenOptionsExt,
+    };
+    let lib_dir = binary
+        .parent()
+        .ok_or("engine start refused: copy parent unavailable")?;
+    let mut copies = std::collections::BTreeMap::new();
+    for (name, index) in &staged.entries {
+        if name.is_empty()
+            || matches!(name.as_str(), "." | ".." | "provider" | ".copy-live.lock")
+            || name.contains(['/', '\0'])
+        {
+            return Err("engine start refused: invalid library name".into());
+        }
+        let dest = lib_dir.join(name);
+        if let Some(first) = copies.get(index) {
+            fs::hard_link(first, &dest).map_err(|error| error.to_string())?;
+        } else {
+            let (held, digest) = staged
+                .files
+                .get(*index)
+                .ok_or("engine start refused: library unavailable")?;
+            let mut source = held.try_clone().map_err(|error| error.to_string())?;
+            source
+                .seek(SeekFrom::Start(0))
+                .map_err(|error| error.to_string())?;
+            let mut copy = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .mode(0o700)
+                .open(&dest)
+                .map_err(|error| error.to_string())?;
+            std::io::copy(&mut source, &mut copy).map_err(|error| error.to_string())?;
+            copy.seek(SeekFrom::Start(0))
+                .map_err(|error| error.to_string())?;
+            let mut hash = Sha256::new();
+            std::io::copy(&mut copy, &mut hash).map_err(|error| error.to_string())?;
+            if format!("sha256:{:x}", hash.finalize()) != *digest {
+                return Err("engine start refused: changed library copy digest".into());
+            }
+            copies.insert(*index, dest);
+        }
+    }
     Ok(EngineInputs {
         copy: binary.into(),
         lib_dir: binary

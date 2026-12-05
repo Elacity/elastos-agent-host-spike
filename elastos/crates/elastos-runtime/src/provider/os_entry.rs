@@ -163,6 +163,9 @@ pub(super) fn start_generic_child(
         ))
     ))]
     {
+        if let Some((_, _, staged)) = spec.engine {
+            let _ = (&staged.files, &staged.entries);
+        }
         refuse_unsupported_os(
             spec.provider,
             &spec.admitted,

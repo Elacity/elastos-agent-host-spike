@@ -67,6 +67,9 @@ impl Fixture {
         Self::with_dynamic_libraries(false)
     }
     fn with_dynamic_libraries(dynamic: bool) -> Self {
+        Self::with_bundle(dynamic, false)
+    }
+    fn with_bundle(dynamic: bool, bundled: bool) -> Self {
         let root = match std::env::var_os("ELASTOS_S3_OWNER_RECEIPT") {
             Some(receipt) => {
                 tempfile::tempdir_in(std::path::Path::new(&receipt).parent().unwrap()).unwrap()
@@ -92,6 +95,11 @@ impl Fixture {
         };
         #[cfg(not(target_os = "linux"))]
         let probe = include_str!("engine_owner_probe.c");
+        let probe = if bundled {
+            probe.replace("int main(int argc, char **argv) {", "extern int probe_value(void);\nint main(int argc, char **argv) { if (probe_value() != 42) return 89;")
+        } else {
+            probe.to_string()
+        };
         fs::write(&source, probe).unwrap();
         fs::create_dir_all(base.join("providers/model-provider/journal")).unwrap();
         fs::write(
@@ -103,7 +111,41 @@ impl Fixture {
         fs::set_permissions(base.join("b.gguf"), fs::Permissions::from_mode(0o600)).unwrap();
         fs::create_dir(base.join("bind-b")).unwrap();
         let engine = bundle.join("engine");
-        let mut compiler = std::process::Command::new("cc");
+        let compiler = || std::process::Command::new("cc");
+        #[cfg(target_os = "macos")]
+        let (library_name, alias) = ("libprobe.0.1.dylib", "libprobe.0.dylib");
+        #[cfg(not(target_os = "macos"))]
+        let (library_name, alias) = ("libprobe.so.0.1", "libprobe.so.0");
+        if bundled {
+            let library_source = bundle.join("probe.c");
+            fs::write(&library_source, "int probe_value(void) { return 42; }\n").unwrap();
+            let mut build = compiler();
+            #[cfg(target_os = "macos")]
+            build.args(["-dynamiclib", "-Wl,-install_name,@rpath/libprobe.0.dylib"]);
+            #[cfg(not(target_os = "macos"))]
+            build.args(["-shared", "-fPIC", "-Wl,-soname,libprobe.so.0"]);
+            let output = build
+                .arg(&library_source)
+                .arg("-o")
+                .arg(bundle.join(library_name))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            fs::remove_file(library_source).unwrap();
+            std::os::unix::fs::symlink(library_name, bundle.join(alias)).unwrap();
+        }
+        let mut compiler = compiler();
+        if bundled {
+            #[cfg(target_os = "linux")]
+            compiler.arg("-Wl,--no-as-needed");
+            compiler.arg(bundle.join(alias));
+            #[cfg(target_os = "macos")]
+            compiler.arg("-Wl,-rpath,@executable_path");
+        }
         #[cfg(target_os = "linux")]
         if !dynamic {
             compiler.args([
@@ -156,10 +198,15 @@ impl Fixture {
         fs::write(&license, b"Upstream license text").unwrap();
         fs::set_permissions(&license, fs::Permissions::from_mode(0o600)).unwrap();
         let receipt = bundle.join(".elastos-engine.json");
-        let library_entries = [
+        let mut library_entries = vec![
             serde_json::json!({"path":"engine","type":"file","sha256":digest(&engine)}),
             serde_json::json!({"path":"licenses/vendor/LICENSE","type":"file","sha256":digest(&license)}),
         ];
+        if bundled {
+            library_entries.push(serde_json::json!({"path":library_name,"type":"file","sha256":digest(&bundle.join(library_name))}));
+            library_entries
+                .push(serde_json::json!({"path":alias,"type":"symlink","target":library_name}));
+        }
         fs::write(&receipt, serde_json::to_vec(&serde_json::json!({"schema":"elastos.local-model-engine/v2", "entries":library_entries})).unwrap()).unwrap();
         fs::set_permissions(&receipt, fs::Permissions::from_mode(0o400)).unwrap();
         let model = base.join("a.gguf");
@@ -1449,32 +1496,64 @@ async fn r18_deferred_cap_prunes_before_admission_and_provider_exit_drains() {
 }
 
 #[tokio::test]
-async fn r21_bundled_library_receipt_refuses_before_child_start() {
-    let mut fixture = Fixture::new();
-    let bundle = PathBuf::from(&fixture.config.base_path).join("bundle");
-    let library = bundle.join("libprobe.so");
-    fs::write(&library, b"deferred bundled library").unwrap();
-    fs::set_permissions(&library, fs::Permissions::from_mode(0o600)).unwrap();
-    let receipt = bundle.join(".elastos-engine.json");
-    let mut row: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
-    row["entries"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({
-            "path": "libprobe.so", "type": "file", "sha256": digest(&library)
-        }));
-    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::write(&receipt, serde_json::to_vec(&row).unwrap()).unwrap();
-    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o400)).unwrap();
-    fixture.config.extra["runtime_engine_receipts"]["a"] = serde_json::json!(digest(&receipt));
+async fn r22_bundled_library_and_verified_alias_serve_under_engine_fence() {
+    let fixture = Fixture::with_bundle(true, true);
     let owner = fixture.owner(authority()).await;
-    assert_eq!(owner.assigned("slot-a").await.unwrap().libraries.len(), 1);
+    assert_eq!(owner.assigned("slot-a").await.unwrap().libraries.len(), 2);
+    let (socket, generation) = owner.ensure("slot-a").await.unwrap();
+    let models = broker_request(
+        socket.to_str().unwrap(),
+        b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert!(models.starts_with("HTTP/1.1 200"), "{models}");
+    let answer = broker_request(
+        socket.to_str().unwrap(),
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(answer.contains("\"answer\":\"answer\""), "{answer}");
+    let dirs = engine_dirs(&fixture);
+    assert_eq!(dirs.len(), ENGINE_COPIES);
+    let mut staged = 0;
+    for dir in dirs {
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        let libraries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("libprobe")
+            })
+            .collect();
+        if libraries.is_empty() {
+            continue;
+        }
+        assert_eq!(libraries.len(), 2);
+        let first = fs::symlink_metadata(&libraries[0]).unwrap();
+        let alias = fs::symlink_metadata(&libraries[1]).unwrap();
+        assert!(first.is_file() && alias.is_file());
+        assert_eq!(first.ino(), alias.ino());
+        assert_eq!(first.mode() & 0o777, 0o700);
+        staged += 1;
+    }
+    assert_eq!(staged, 1);
+    owner.release(None).await.unwrap();
+    absent(generation, &socket, Duration::from_secs(5)).await;
+    assert!(engine_dirs(&fixture).is_empty());
+}
+
+#[tokio::test]
+async fn r22_changed_bundle_library_refuses_before_child_start() {
+    let fixture = Fixture::with_bundle(true, true);
+    let owner = fixture.owner(authority()).await;
+    let offer = owner.assigned("slot-a").await.unwrap();
+    fs::write(&offer.libraries[0].1.path, b"changed after admission").unwrap();
     let before = child::CHECKED_STARTS.with(|starts| starts.get());
     let error = owner.ensure("slot-a").await.unwrap_err().to_string();
-    assert!(
-        error.contains("bundled libraries are not yet supported"),
-        "{error}"
-    );
+    assert!(error.contains("digest"), "{error}");
     assert_eq!(child::CHECKED_STARTS.with(|starts| starts.get()), before);
     assert!(engine_dirs(&fixture).is_empty());
     owner.release(None).await.unwrap();

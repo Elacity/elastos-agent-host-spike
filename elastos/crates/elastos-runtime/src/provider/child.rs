@@ -17,6 +17,7 @@ pub struct ChildSpec<'a> {
     pub(super) engine: Option<(
         &'a elastos_common::ProviderAuthority,
         &'a super::engine_plan::EngineInputs,
+        &'a super::engine_plan::StagedLibraries,
     )>,
     pub(super) root: CheckedDirectory<'a>,
     pub(super) provider: RuntimeProviderId,
@@ -85,7 +86,7 @@ pub fn start(spec: ChildSpec<'_>) -> Result<Child, String> {
     if let Some(inputs) = spec.model {
         inputs.check()?;
     }
-    if let Some((_, inputs)) = spec.engine {
+    if let Some((_, inputs, _)) = spec.engine {
         super::engine_plan::socket_path(&inputs.bind_dir)?;
     }
     note_checked_start();

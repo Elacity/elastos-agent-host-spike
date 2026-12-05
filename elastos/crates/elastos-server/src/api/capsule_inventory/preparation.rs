@@ -3981,7 +3981,12 @@ pub async fn settle_pending_model_startup(
     registry
         .refresh_startup_model_configuration(bridge, &proposed)
         .await?;
-    super::super::model_provider_config::pin_model_engine_receipts(data_dir, &mut proposed)?;
+    super::super::model_provider_config::publish_model_offer_projection(
+        data_dir,
+        proposed.extra["offers"]
+            .as_array()
+            .context("model offers unavailable")?,
+    )?;
     mark_model_withdrawn(data_dir, retirement)?;
     finish_model_retirement(data_dir)
 }

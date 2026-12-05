@@ -43,6 +43,64 @@ fn provider_profile(authority: &ProviderAuthority) -> String {
     macos_profile::render_macos_profile(RuntimeProviderId::Model, &admitted)
 }
 
+#[cfg(not(elastos_unsupported_os_check))]
+#[test]
+fn engine_library_staging_uses_verified_bytes_and_regular_aliases() {
+    use sha2::{Digest, Sha256};
+    let (_temp, inputs) = fixture();
+    let source = inputs.weight.clone();
+    let digest = format!("sha256:{:x}", Sha256::digest(fs::read(&source).unwrap()));
+    let staged = StagedLibraries {
+        files: vec![(fs::File::open(&source).unwrap(), digest)],
+        entries: vec![("libprobe.so.0".into(), 0), ("libprobe.so.0.1".into(), 0)],
+    };
+    // A later path replacement cannot replace the descriptor Runtime verified.
+    fs::rename(&source, source.with_extension("held")).unwrap();
+    fs::write(&source, b"unverified replacement").unwrap();
+    let copied = with_copy(&inputs, &inputs.copy, &staged).unwrap();
+    let first = copied.lib_dir.join("libprobe.so.0");
+    let alias = copied.lib_dir.join("libprobe.so.0.1");
+    assert_eq!(fs::read(&first).unwrap(), b"weight A");
+    let first_meta = fs::symlink_metadata(&first).unwrap();
+    let alias_meta = fs::symlink_metadata(&alias).unwrap();
+    assert!(first_meta.is_file() && alias_meta.is_file());
+    assert_eq!(first_meta.ino(), alias_meta.ino());
+    assert_eq!(first_meta.mode() & 0o777, 0o700);
+}
+
+#[cfg(not(elastos_unsupported_os_check))]
+#[test]
+fn engine_library_staging_rehashes_copy_and_rejects_reserved_names() {
+    for name in [
+        "",
+        ".",
+        "..",
+        "provider",
+        ".copy-live.lock",
+        "../outside",
+        "nul\0name",
+        "libprobe.so",
+    ] {
+        let (_temp, inputs) = fixture();
+        let staged = StagedLibraries {
+            files: vec![(
+                fs::File::open(&inputs.weight).unwrap(),
+                "sha256:wrong".into(),
+            )],
+            entries: vec![(name.into(), 0)],
+        };
+        let error = with_copy(&inputs, &inputs.copy, &staged).err().unwrap();
+        assert!(
+            error.contains(if name == "libprobe.so" {
+                "copy digest"
+            } else {
+                "invalid library name"
+            }),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn changed_engine_row_refuses_before_bind_creation() {
     let (_temp, inputs) = fixture();
@@ -451,7 +509,11 @@ async fn s3_p_long_socket_refuses_before_checked_start_including_restart() {
             ));
             for _restart in 0..2 {
                 let mut spec = launch_fixture.spec();
-                spec.engine = Some((&authority, &inputs));
+                let staged = super::StagedLibraries {
+                    files: vec![],
+                    entries: vec![],
+                };
+                spec.engine = Some((&authority, &inputs, &staged));
                 let before = child::CHECKED_STARTS.with(|starts| starts.get());
                 let error = child::start(spec).err().expect("long socket refused");
                 assert!(error.contains("engine socket path too long"), "{error}");

@@ -472,21 +472,6 @@ pub(crate) fn publish_model_offer_projection(
     Ok(())
 }
 
-/// Runtime receives the server's verified receipt identity for every local offer.
-#[cfg(unix)]
-pub(crate) fn pin_model_engine_receipts(
-    data_dir: &Path,
-    config: &mut provider::BridgeProviderConfig,
-) -> anyhow::Result<()> {
-    verify_model_engine_receipts(data_dir, config)?;
-    publish_model_offer_projection(
-        data_dir,
-        config.extra["offers"]
-            .as_array()
-            .context("model offers unavailable")?,
-    )
-}
-
 #[cfg(unix)]
 pub(crate) fn verify_model_engine_receipts(
     data_dir: &Path,

@@ -157,4 +157,5 @@
 # +5: slice 3 round 18 bounds deferred ensures, drops closed requests, and retries warm engines only for live waiters; measured 5 Dec 2026.
 # +20: round 19 locks library staging, drops it after start, and retains lost-reaper failures.
 # -58: round 21 defers bundled-library loading, removes staging, and explicitly refuses library offers. Measured 5 Dec 2026.
-15515
+# +93: round 22 restores held-descriptor bundle copies and hardlink aliases in the engine private directory, carries Linux loader input, and awaits the refresh transaction once. Measured 5 Dec 2026.
+15608

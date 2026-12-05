@@ -1642,10 +1642,7 @@ impl ProviderRegistry {
             }
             Ok(())
         });
-        tokio::time::timeout(super::bridge::REQUEST_TIMEOUT, transaction)
-            .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?
+        transaction.await.map_err(|_| unavailable())?
     }
 
     /// Observe offers from the exact current local model registration. Holding
@@ -3532,6 +3529,59 @@ mod tests {
             assert!(pool.assigned.is_empty());
             assert_eq!(pool.vacant.len(), 2);
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(start_paused = true)]
+    async fn r22_refresh_near_deadline_reports_committed_owner_and_sockets() {
+        use super::super::engine_owner::tests::{authority, slot_alias, Fixture};
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                vec![],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner.clone());
+        let provider = Arc::new(PrivateIpfsMock::default());
+        provider.hold.store(true, Ordering::Release);
+        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}));
+        registry
+            .register_sub_provider("model", provider.clone())
+            .await
+            .unwrap();
+        let mut config = fixture.config.clone();
+        config.extra["offers"] = serde_json::json!([]);
+        let copy = registry.clone();
+        let refresh =
+            tokio::spawn(async move { copy.refresh_local_model_configuration(&config).await });
+        provider.entered.notified().await;
+        let pool = registry.local_model_sockets.read().await;
+        tokio::time::advance(
+            super::super::bridge::REQUEST_TIMEOUT - std::time::Duration::from_millis(1),
+        )
+        .await;
+        provider.release.notify_one();
+        // The provider accepts just before its deadline; hold the socket commit
+        // beyond that deadline while the owner commits the accepted withdrawal.
+        while slot_alias(&owner, "slot-a").await.is_some() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pool.as_ref().unwrap().assigned.len(), 1);
+        tokio::time::advance(std::time::Duration::from_millis(2)).await;
+        tokio::task::yield_now().await;
+        assert!(!refresh.is_finished());
+        drop(pool);
+        refresh.await.unwrap().unwrap();
+        assert!(slot_alias(&owner, "slot-a").await.is_none());
+        let pool = registry.local_model_sockets.read().await;
+        let pool = pool.as_ref().unwrap();
+        assert!(pool.assigned.is_empty());
+        assert_eq!(pool.vacant, vec!["slot-a".to_string()]);
+        owner.release(None).await.unwrap();
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
