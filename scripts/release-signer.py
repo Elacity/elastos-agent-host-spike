@@ -658,6 +658,7 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
                 # A single installed file has no setup receipt folder.
                 selected = root / "selected-file"
                 selected.mkdir()
+                relative_path(install_path)
                 shutil.copyfile(folder, selected / Path(install_path).name)
                 folder = selected
             else:
@@ -687,6 +688,7 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
                         sha256(executable.read_bytes()) + "\n")
         else:
             folder = root
+            relative_path(install_path)
             (root / Path(install_path).name).write_bytes(archive)
         helper = Path(helper)
         require(helper.is_file() and not helper.is_symlink() and os.access(helper, os.X_OK),

@@ -3,19 +3,54 @@ use std::{path::Path, process::Command};
 
 #[test]
 fn release_signing_uses_the_compiled_bundle_cid() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temporary =
+        std::env::temp_dir().join(format!("release-signing-{}-{unique}", std::process::id()));
+    #[cfg(unix)]
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&temporary)
+        .unwrap();
+    #[cfg(not(unix))]
+    fs::create_dir(&temporary).unwrap();
+    let scratch = Scratch(temporary);
+    // Cargo can hard-link its binary into deps. The signer requires one link.
+    let helper = scratch.0.join("bundle-cid");
+    fs::copy(env!("CARGO_BIN_EXE_bundle-cid"), &helper).unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fs::metadata(&scratch.0).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&helper).unwrap().mode() & 0o777, 0o700);
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for script in [
         "release-signer-test.py",
         "release-platform-input-test.py",
         "release-fixture-records-test.py",
     ] {
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&helper).unwrap().nlink(), 1);
         let status = Command::new("python3")
             .args(["-I", "-S"])
             .arg(root.join("scripts").join(script))
-            .env(
-                "ELASTOS_REAL_BUNDLE_CID_BIN",
-                env!("CARGO_BIN_EXE_bundle-cid"),
-            )
+            .env("ELASTOS_REAL_BUNDLE_CID_BIN", &helper)
             .status()
             .expect("run release signing tests");
         assert!(

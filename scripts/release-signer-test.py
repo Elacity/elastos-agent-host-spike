@@ -1861,6 +1861,15 @@ class ModelCatalogTests(unittest.TestCase):
 
 
 class CapsuleRecordTests(unittest.TestCase):
+    def test_single_file_install_paths_are_validated_before_write(self):
+        archive = self.gzip_tar([("tool", b"binary", "file")])
+        for extract_path, contents in [(None, b"binary"), ("tool", archive)]:
+            for install_path in [".", ".."]:
+                with self.subTest(extract_path=extract_path, install_path=install_path):
+                    with self.assertRaisesRegex(ValueError, "relative path"):
+                        S.walk_installed_folder("unused", contents, {"extract_path": extract_path},
+                                                install_path, "tool", {}, {}, False)
+
     def test_custodian_requires_a_pinned_helper_before_reading_capsules(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
