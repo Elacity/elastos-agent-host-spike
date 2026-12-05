@@ -578,10 +578,13 @@ async function clickSettledControl(resolveLocator, {
   const selector = String(resolveLocator());
   let lastReason = "deadline expired";
   let lastError;
+  const hasSpecificReason = () => lastReason !== "deadline expired" && lastReason !== "frame timed out";
   while (Date.now() < deadline) {
     const remaining = () => Math.max(1, deadline - Date.now());
     const slice = Math.min(1_000, remaining());
+    const frameTimeout = Math.max(1, Math.min(500, Math.floor(slice * 0.75)));
     let inActivate = false;
+    let activateSlice = slice;
     try {
       const status = await resolveLocator().evaluate(async (control, timeout) => {
         const scope = control.closest(".store-row, #detail-content") || control;
@@ -596,30 +599,38 @@ async function clickSettledControl(resolveLocator, {
             resolveFrame(true);
           });
         });
-        if (!advanced || !control.isConnected || !scope.isConnected || scope.outerHTML !== snapshot) {
+        if (!control.isConnected || !scope.isConnected || scope.outerHTML !== snapshot) {
           return "still re-rendering";
         }
         if (!control.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return "hidden";
         if (control.matches(":disabled")) return "disabled";
         if (control.matches("[aria-disabled='true']")) return "aria-disabled";
+        if (!advanced) return "frame timed out";
         return "settled";
-      }, slice > 50 ? Math.min(500, slice - 50) : slice - 1, { timeout: slice });
+      }, frameTimeout, { timeout: slice });
       if (status !== "settled") {
-        lastReason = status;
-        lastError = undefined;
+        if (status === "frame timed out") {
+          if (lastReason === "deadline expired") lastReason = status;
+          if (remaining() < 50 && hasSpecificReason()) break;
+        } else {
+          lastReason = status;
+          lastError = undefined;
+        }
         continue;
       }
       // Leave time to resolve a replacement after a detached-element timeout.
       // Playwright still checks visibility, enabled state and actionability.
       if (Date.now() >= deadline) break;
       inActivate = true;
-      return await activate(resolveLocator(), Math.min(1_000, remaining()));
+      activateSlice = Math.min(1_000, remaining());
+      return await activate(resolveLocator(), activateSlice);
     } catch (error) {
       const detached = /element.*detached|not attached to the DOM/i.test(String(error?.message ?? ""));
       if (error?.name !== "TimeoutError" && !detached) {
         throw error;
       }
-      if (detached || inActivate || slice >= 50 || lastReason === "deadline expired") {
+      const attemptSlice = inActivate ? activateSlice : slice;
+      if (detached || attemptSlice >= 50 || !hasSpecificReason()) {
         lastReason = detached ? "still re-rendering" : inActivate ? "activate timed out" : "missing";
         lastError = error;
       }
