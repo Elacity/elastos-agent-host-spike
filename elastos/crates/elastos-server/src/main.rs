@@ -1323,6 +1323,10 @@ fn raise_nofile_soft_limit() -> Result<(libc::rlim_t, libc::rlim_t), String> {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if provider::child::watch_reexec().map_err(anyhow::Error::msg)? {
+        return Ok(());
+    }
     // Ubuntu's default umask 0002 made files a later update refuses as
     // group-writable (#279). Drop group/world write before any thread starts and
     // keep any stricter bits the caller set (for example 077).
@@ -1391,9 +1395,6 @@ async fn run() -> anyhow::Result<()> {
 
     elastos_server::update_controller::watch_parent()?;
 
-    // Install rustls crypto provider (ring)
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     // Initialize logging — uses ConditionalStderr so interactive VMs can suppress output.
     tracing_subscriber::fmt()
         .with_writer(ConditionalStderr)
@@ -1402,6 +1403,9 @@ async fn run() -> anyhow::Result<()> {
                 .add_directive("elastos=info".parse().expect("valid tracing directive")),
         )
         .init();
+
+    // aws-lc-rs for this process. ELASTOS_TLS_PQ=off keeps classical groups.
+    elastos_server::tls_provider::install_process_provider()?;
 
     // Logged once, by the Runtime-starting commands only, to keep CLI output clean.
     #[cfg(unix)]

@@ -253,7 +253,7 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
 }
 
 impl PreparedExecutable {
-    pub(super) fn exec_path(&self) -> &Path {
+    pub fn exec_path(&self) -> &Path {
         &self.exec_path
     }
 
@@ -263,7 +263,7 @@ impl PreparedExecutable {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn configure_command(&self, command: &mut tokio::process::Command) {
+    pub fn configure_command(&self, command: &mut tokio::process::Command) {
         use std::os::unix::process::CommandExt as _;
         // The kernel loads a native executable from /proc/self/fd/N before
         // close-on-exec runs, so an ELF provider inherits no extra descriptor.
@@ -325,6 +325,13 @@ impl CheckedExecutable {
             home_data_dir: None,
             private_copy_required: false,
         }
+    }
+
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    pub(super) fn home_data_dir(&self) -> Result<&Path, String> {
+        self.home_data_dir
+            .as_deref()
+            .ok_or_else(|| "child watcher refused: Home data directory unavailable".into())
     }
 
     /// Bind the verified provider's private copy to the Home it serves.

@@ -348,7 +348,7 @@ async fn run_microvm_via_operator_runtime(
     eprintln!("[run] Attaching to runtime at {}", coords.api_url);
 
     let tokens = crate::runtime_control::attach_to_runtime(&coords).await?;
-    let client = reqwest::Client::new();
+    let client = elastos_server::tls_provider::reqwest_client();
     let _ = client
         .post(format!("{}/api/supervisor/ensure-capsule", coords.api_url))
         .header("Authorization", format!("Bearer {}", tokens.shell_token))

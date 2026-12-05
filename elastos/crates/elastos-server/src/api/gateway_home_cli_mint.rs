@@ -1322,7 +1322,7 @@ where
     crate::local_http::LoopbackHttpBaseUrl::parse(api_url)
         .map_err(|_| CliMintWaitError::mismatch())?;
     let secret = fresh_requester_secret()?;
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(http_timeout)

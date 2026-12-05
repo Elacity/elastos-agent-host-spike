@@ -15,9 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use base64::Engine as _;
-use custody_provider::{
-    parse_and_verify_provisioning_output, ProvisionedCustodyProviderPublicKeys,
-};
 use ed25519_dalek::{Signer as _, SigningKey};
 use elastos_protected_content_custody::provision_custody_envelope;
 use elastos_protected_content_rights::{
@@ -112,13 +109,13 @@ use elastos_protected_content_contracts::{
     X_WING_DRAFT06_CIPHERTEXT_BYTES,
 };
 use elastos_protected_content_provider_contracts::{
-    CencFmp4MediaIdentityV1, CustodyProviderRequestV1, CustodyProviderResponseV1,
-    DecryptProviderRequestV1, DecryptProviderResponseStatusV1, DecryptProviderResponseV1,
-    ProtectProviderRequestV1, ProtectProviderResponseStatusV1, ProtectProviderResponseV1,
-    ProtectionSessionNodeV1, ProviderFailureCodeV1, RightsProviderRequestV1,
-    RightsProviderResponseV1, ValidatedClearFmp4MediaSessionLayoutV1,
-    ValidatedCustodyProviderRequestV1, ValidatedDecryptProviderRequestV1,
-    ValidatedRightsProviderRequestV1, ViewerMediaPartSelectorV1,
+    parse_and_verify_provisioning_output, CencFmp4MediaIdentityV1, CustodyProviderRequestV1,
+    CustodyProviderResponseV1, DecryptProviderRequestV1, DecryptProviderResponseStatusV1,
+    DecryptProviderResponseV1, ProtectProviderRequestV1, ProtectProviderResponseStatusV1,
+    ProtectProviderResponseV1, ProtectionSessionNodeV1, ProviderFailureCodeV1,
+    ProvisionedCustodyProviderPublicKeys, RightsProviderRequestV1, RightsProviderResponseV1,
+    ValidatedClearFmp4MediaSessionLayoutV1, ValidatedCustodyProviderRequestV1,
+    ValidatedDecryptProviderRequestV1, ValidatedRightsProviderRequestV1, ViewerMediaPartSelectorV1,
     CUSTODY_PROVIDER_REQUEST_SCHEMA_V1, CUSTODY_PROVIDER_RESPONSE_SCHEMA_V1,
     DECRYPT_PROVIDER_REQUEST_SCHEMA_V1, DECRYPT_PROVIDER_RESPONSE_SCHEMA_V1,
     MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1, PROTECT_PROVIDER_REQUEST_SCHEMA_V1,

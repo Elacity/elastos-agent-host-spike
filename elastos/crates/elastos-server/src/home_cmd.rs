@@ -664,7 +664,7 @@ async fn run_managed_dashboard() -> anyhow::Result<()> {
     let coords_override = data_dir.join("home-runtime-coords.json");
     std::env::set_var("ELASTOS_RUNTIME_COORDS_FILE", &coords_override);
     let coords = runtime_control::ensure_runtime_for_home(&data_dir).await?;
-    let client = reqwest::Client::builder()
+    let client = elastos_server::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(5))
         .build()?;
     let tokens = runtime_control::attach_to_runtime(&coords).await?;
@@ -1952,7 +1952,7 @@ async fn people_api_post(
     let data_dir = default_data_dir();
     let token = issue_capsule_launch_token(&data_dir, PEOPLE_CAPSULE_NAME)?;
     let api_url = gateway_home_cli_api_url().unwrap_or_else(|| coords.api_url.clone());
-    let client = reqwest::Client::builder()
+    let client = elastos_server::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(5))
         .build()?;
     let url = format!(
@@ -2494,7 +2494,7 @@ async fn gather_runtime_status(data_dir: &Path) -> RuntimeStatus {
         };
     };
 
-    let client = match reqwest::Client::builder()
+    let client = match elastos_server::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -2587,7 +2587,7 @@ async fn gather_home_summary_projection(
         }
         Err(_) => return Ok(None),
     };
-    let client = match reqwest::Client::builder()
+    let client = match elastos_server::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -2659,7 +2659,7 @@ async fn gather_capsule_interface_snapshot(
             return Ok(elastos_server::api::gateway::capsule_interface_registry_snapshot(data_dir));
         }
     };
-    let client = reqwest::Client::builder()
+    let client = elastos_server::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
         .build()?;
     let url = format!("{}/api/capsules/interfaces", api_url.trim_end_matches('/'));
