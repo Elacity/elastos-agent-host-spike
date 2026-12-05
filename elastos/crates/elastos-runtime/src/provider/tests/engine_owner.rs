@@ -100,6 +100,7 @@ impl Fixture {
         )
         .unwrap();
         fs::write(base.join("b.gguf"), weight()).unwrap();
+        fs::set_permissions(base.join("b.gguf"), fs::Permissions::from_mode(0o600)).unwrap();
         fs::create_dir(base.join("bind-b")).unwrap();
         let engine = bundle.join("engine");
         let mut compiler = std::process::Command::new("cc");
@@ -149,17 +150,21 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         fs::remove_file(source).unwrap();
-        fs::set_permissions(&engine, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir_all(bundle.join("licenses/vendor")).unwrap();
         let license = bundle.join("licenses/vendor/LICENSE");
         fs::write(&license, b"Upstream license text").unwrap();
+        fs::set_permissions(&license, fs::Permissions::from_mode(0o600)).unwrap();
         let receipt = bundle.join(".elastos-engine.json");
-        fs::write(&receipt, serde_json::to_vec(&serde_json::json!({"schema":"elastos.local-model-engine/v2", "entries":[{"path":"engine","type":"file","sha256":digest(&engine)},{"path":"licenses/vendor/LICENSE","type":"file","sha256":digest(&license)}]})).unwrap()).unwrap();
+        let library_entries = [
+            serde_json::json!({"path":"engine","type":"file","sha256":digest(&engine)}),
+            serde_json::json!({"path":"licenses/vendor/LICENSE","type":"file","sha256":digest(&license)}),
+        ];
+        fs::write(&receipt, serde_json::to_vec(&serde_json::json!({"schema":"elastos.local-model-engine/v2", "entries":library_entries})).unwrap()).unwrap();
         fs::set_permissions(&receipt, fs::Permissions::from_mode(0o400)).unwrap();
         let model = base.join("a.gguf");
         fs::write(&model, weight()).unwrap();
-        fs::set_permissions(&model, fs::Permissions::from_mode(0o400)).unwrap();
-        fs::create_dir_all(base.join("providers/model-provider")).unwrap();
+        fs::set_permissions(&model, fs::Permissions::from_mode(0o600)).unwrap();
         let config = ProviderConfig {
             base_path: base.to_str().unwrap().into(),
             extra: serde_json::json!({"offers":[{"id":"a","adapter":{"kind":"local_llama_cpp_text","engine":{"path":engine,"sha256":digest(&engine)},"model":{"path":model,"sha256":digest(&model)},"settings":{"context_size":256,"parallel":1,"threads":1,"batch_threads":1,"gpu_layers":0,"health_timeout_ms":HEALTH_MS,"shutdown_timeout_ms":1000,"enable_thinking":false}}}],"runtime_local_sockets":{"a":"slot-a"},"runtime_engine_receipts":{"a":digest(&receipt)}}),
@@ -306,15 +311,21 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
     assert_eq!(body["probes"], 127, "{body}");
 }
 
+const ENGINE_COPIES: usize = if cfg!(target_os = "macos") { 2 } else { 1 };
+
 fn engine_dirs(fixture: &Fixture) -> Vec<PathBuf> {
-    fs::read_dir(PathBuf::from(&fixture.config.base_path).join("providers/model-provider"))
-        .unwrap()
+    let Ok(entries) =
+        fs::read_dir(PathBuf::from(&fixture.config.base_path).join("provider-copies"))
+    else {
+        return Vec::new();
+    };
+    entries
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
             path.file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with("engine-libs-")
+                .starts_with("elastos-provider-")
         })
         .collect()
 }
@@ -351,7 +362,7 @@ async fn s3_l_switch_crash_stale_socket_and_shared_ensure() {
     assert_ne!(a.1, b.1);
     assert_eq!(
         engine_dirs(&fixture).len(),
-        1,
+        ENGINE_COPIES,
         "one engine slot across offers"
     );
     assert_eq!(unsafe { libc::kill(b.1 .0 as i32, libc::SIGKILL) }, 0);
@@ -360,7 +371,7 @@ async fn s3_l_switch_crash_stale_socket_and_shared_ensure() {
     let next = next.unwrap();
     assert_eq!(next, joined.unwrap(), "one shared generation after crash");
     assert_ne!(b.1, next.1);
-    assert_eq!(engine_dirs(&fixture).len(), 1);
+    assert_eq!(engine_dirs(&fixture).len(), ENGINE_COPIES);
     owner.release(None).await.unwrap();
     absent(next.1, &next.0, Duration::from_millis(50)).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -419,7 +430,7 @@ async fn s3_l_last_startup_waiter_cancellation_reaps_but_a_joiner_keeps_launch()
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(engine_dirs(&fixture).len(), 1);
+    assert_eq!(engine_dirs(&fixture).len(), ENGINE_COPIES);
     owner.release(None).await.unwrap();
     absent(generation.1, &generation.0, Duration::from_millis(50)).await;
 }
@@ -807,7 +818,6 @@ async fn stop_waits_for_payload_after_reap_and_cleanup_retry_keeps_owner() {
         let hold = payload.stdin.take().unwrap();
         let pid = payload.id();
         let generation = (pid, local_model_broker::process_birth(pid).unwrap());
-        let libraries = tempfile::tempdir().unwrap();
         let bind = tempfile::tempdir().unwrap();
         let socket = bind.path().join("engine.sock");
         if cleanup_error {
@@ -818,13 +828,13 @@ async fn stop_waits_for_payload_after_reap_and_cleanup_retry_keeps_owner() {
         let mut running = Running {
             offer: owner.assigned("slot-a").await.unwrap(),
             child: child::Child::with_test_reaper(process, generation),
-            _libraries: libraries,
             _bind: bind,
             socket,
             ready: true,
             closing: false,
             retry_unhealthy: false,
             reaped: false,
+            reaper_lost: false,
             deadline: Instant::now(),
         };
         let mut stop = tokio::spawn(async move {
@@ -1436,4 +1446,70 @@ async fn r18_deferred_cap_prunes_before_admission_and_provider_exit_drains() {
     owner.release(None).await.unwrap();
     assert!(first.await.unwrap().is_err());
     assert_eq!(R18_ENTERED[2].load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn r21_bundled_library_receipt_refuses_before_child_start() {
+    let mut fixture = Fixture::new();
+    let bundle = PathBuf::from(&fixture.config.base_path).join("bundle");
+    let library = bundle.join("libprobe.so");
+    fs::write(&library, b"deferred bundled library").unwrap();
+    fs::set_permissions(&library, fs::Permissions::from_mode(0o600)).unwrap();
+    let receipt = bundle.join(".elastos-engine.json");
+    let mut row: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    row["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "path": "libprobe.so", "type": "file", "sha256": digest(&library)
+        }));
+    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&receipt, serde_json::to_vec(&row).unwrap()).unwrap();
+    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o400)).unwrap();
+    fixture.config.extra["runtime_engine_receipts"]["a"] = serde_json::json!(digest(&receipt));
+    let owner = fixture.owner(authority()).await;
+    assert_eq!(owner.assigned("slot-a").await.unwrap().libraries.len(), 1);
+    let before = child::CHECKED_STARTS.with(|starts| starts.get());
+    let error = owner.ensure("slot-a").await.unwrap_err().to_string();
+    assert!(
+        error.contains("bundled libraries are not yet supported"),
+        "{error}"
+    );
+    assert_eq!(child::CHECKED_STARTS.with(|starts| starts.get()), before);
+    assert!(engine_dirs(&fixture).is_empty());
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r19_stop_keeps_lost_reaper_failure_on_retry() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let watcher = unsafe { libc::fork() };
+    assert!(watcher >= 0);
+    if watcher == 0 {
+        unsafe { libc::_exit(0) }
+    }
+    let mut process = elastos_provider_fence::ForkChild::start(watcher).unwrap();
+    // Close the receiver before its sender can complete. This models a lost reaper.
+    let (sender, receiver) = oneshot::channel();
+    drop(sender);
+    *process.status_mut() = receiver;
+    let bind = tempfile::tempdir().unwrap();
+    let mut running = Running {
+        offer: owner.assigned("slot-a").await.unwrap(),
+        child: child::Child::with_test_reaper(process, (0, 0)),
+        socket: bind.path().join("engine.sock"),
+        _bind: bind,
+        ready: true,
+        closing: false,
+        retry_unhealthy: false,
+        reaped: false,
+        reaper_lost: false,
+        deadline: Instant::now(),
+    };
+    for _ in 0..2 {
+        assert!(running.stop().await.unwrap_err().contains("reaper lost"));
+        assert!(!running.reaped);
+        assert!(!running.child.process.is_reaped());
+    }
 }

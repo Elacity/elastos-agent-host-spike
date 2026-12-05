@@ -16,8 +16,7 @@ pub struct EngineInputs {
     pub bind_dir: PathBuf,
 }
 
-/// Copy already verified private libraries beside the checked executable.
-/// Both launch arms render the resulting private directory, and rehash each copy.
+/// Render the checked executable and its locked private directory for both launch arms.
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(
@@ -29,34 +28,12 @@ pub struct EngineInputs {
     )
 ))]
 pub(super) fn with_copy(inputs: &EngineInputs, binary: &Path) -> Result<EngineInputs, String> {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::OpenOptionsExt;
-    let lib_dir = binary
-        .parent()
-        .ok_or("engine start refused: copy parent unavailable")?;
-    for entry in fs::read_dir(&inputs.lib_dir).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        checked_path("ENGINE_LIBRARY", &entry.path(), false)?;
-        let bytes = fs::read(entry.path()).map_err(|error| error.to_string())?;
-        let path = lib_dir.join(entry.file_name());
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o400)
-            .open(&path)
-            .map_err(|error| error.to_string())?;
-        use std::io::Write;
-        file.write_all(&bytes).map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
-        if Sha256::digest(fs::read(&path).map_err(|error| error.to_string())?)
-            != Sha256::digest(&bytes)
-        {
-            return Err("engine start refused: changed library copy".into());
-        }
-    }
     Ok(EngineInputs {
         copy: binary.into(),
-        lib_dir: lib_dir.into(),
+        lib_dir: binary
+            .parent()
+            .ok_or("engine start refused: copy parent unavailable")?
+            .into(),
         weight: inputs.weight.clone(),
         bind_dir: inputs.bind_dir.clone(),
     })

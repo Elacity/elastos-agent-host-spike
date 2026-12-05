@@ -424,7 +424,7 @@ pub(crate) fn start_fake_runtime(engine: &Path, model: &Path) {
 
 #[cfg(unix)]
 pub(crate) fn start_fake_runtime_socket(engine: &Path, model: &Path, socket: &Path) {
-    if socket.exists() {
+    if std::os::unix::net::UnixStream::connect(socket).is_ok() {
         return;
     }
     let root = engine.parent().unwrap().parent().unwrap();
@@ -445,17 +445,17 @@ pub(crate) fn start_fake_runtime_socket(engine: &Path, model: &Path, socket: &Pa
         .unwrap();
     TEST_ROOT_REGISTRY.with(|registry| registry.brokers.borrow_mut().push(broker));
     let deadline = std::time::Instant::now() + FIXTURE_EVENT_TIMEOUT;
-    while !socket.exists() {
+    while std::os::unix::net::UnixStream::connect(socket).is_err() {
         TEST_ROOT_REGISTRY.with(|registry| {
             let mut brokers = registry.brokers.borrow_mut();
             assert!(
                 brokers.last_mut().unwrap().try_wait().unwrap().is_none(),
-                "fixture Runtime broker exited before binding"
+                "fixture Runtime broker exited before listening"
             );
         });
         assert!(
             std::time::Instant::now() < deadline,
-            "fixture Runtime broker failed to bind"
+            "fixture Runtime broker failed to listen"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }

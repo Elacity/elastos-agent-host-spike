@@ -85,7 +85,7 @@ for name, reason in [('idle', 'idle'), ('pressure-load', 'pressure'), ('timeout'
     }[name]
     plant(name, test, [edit(M+'local_llama.rs', '    if let Some(socket) = engines.get(id) {', '    if reason == "'+reason+'" { engines.remove(id); return Ok(()); }\n    if let Some(socket) = engines.get(id) {')], provider=True)
 plant('idle-cancel', 'local_llama::tests::s3_l_idle_releases_at_60_seconds_and_a_new_run_cancels_it', [edit(M+'local_llama.rs',
-    '        self.cancel_idle_release();\n        Ok(LocalRun {', '        // plant: old idle timer retained\n        Ok(LocalRun {')], provider=True)
+    '        self.cancel_idle_release();\n        {', '        // plant: old idle timer retained\n        {')], provider=True)
 plant('run-serialization', 'local_llama::tests::s3_l_execution_permit_serializes_runs_and_cancellation_preserves_owner', [edit(M+'local_llama.rs',
     'execution: Arc::new(Semaphore::new(1))', 'execution: Arc::new(Semaphore::new(2))')], provider=True)
 plant('pressure-generation', 'adapters::tests::critical_pressure_while_generating_stops_the_run_and_its_engine', [edit(M+'adapters.rs',

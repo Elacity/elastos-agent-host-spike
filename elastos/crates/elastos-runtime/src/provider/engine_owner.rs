@@ -4,7 +4,7 @@ use super::{
     rights_table::RuntimeProviderId, CheckedExecutable,
 };
 use elastos_common::{
-    local_engine::{Artifact, Offer, StartRefusal},
+    local_engine::{Offer, StartRefusal},
     ProviderAuthority,
 };
 use std::{
@@ -12,7 +12,7 @@ use std::{
     fs,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{MetadataExt, PermissionsExt},
     },
     path::PathBuf,
     sync::Arc,
@@ -48,13 +48,13 @@ enum Request {
 struct Running {
     offer: Arc<Offer>,
     child: child::Child,
-    _libraries: tempfile::TempDir,
     _bind: tempfile::TempDir,
     socket: PathBuf,
     ready: bool,
     closing: bool,
     retry_unhealthy: bool,
     reaped: bool,
+    reaper_lost: bool,
     deadline: Instant,
 }
 fn remove_engine_socket(socket: &std::path::Path) -> Result<(), String> {
@@ -70,12 +70,15 @@ impl Running {
         self.socket.clone()
     }
     async fn stop(&mut self) -> Result<(), String> {
+        if self.reaper_lost {
+            return Err("engine release refused: reaper lost".into());
+        }
         self.closing = true;
         self.child.request_stop();
         let generation = self.child.payload_generation;
         let socket = self.socket();
         // Watcher completion and payload death are separate events. Record the
-        // consumed receiver before any cleanup can fail, then wait for both.
+        // successful reap before later cleanup can fail, then wait for both.
         let timeout = tokio::time::sleep(Duration::from_secs(5));
         tokio::pin!(timeout);
         loop {
@@ -88,9 +91,12 @@ impl Running {
             }
             tokio::select! {
                 status = self.child.process.status_mut(), if !self.reaped => {
+                    if status.is_err() {
+                        self.reaper_lost = true;
+                        return Err("engine release refused: reaper lost".into());
+                    }
                     self.reaped = true;
                     self.child.process.mark_reaped();
-                    status.map_err(|_| "engine release refused: reaper lost")?;
                 }
                 _ = &mut timeout => return Err("engine release refused: reap timeout".into()),
                 _ = tokio::time::sleep(Duration::from_millis(1)) => {}
@@ -301,6 +307,9 @@ fn launch(
     let _engine = offer.engine.held()?;
     let _weight = offer.weight.held()?;
     let _receipt = offer.receipt.held()?;
+    if !offer.libraries.is_empty() {
+        return Err("engine start refused: bundled libraries are not yet supported".into());
+    }
     elastos_common::local_engine::admit(
         &offer.weight.path,
         offer.settings.context_size,
@@ -308,31 +317,6 @@ fn launch(
         read_memory,
     )
     .map_err(StartRefusal::from)?;
-    let parent = offer.base.join("providers/model-provider");
-    let libraries = tempfile::Builder::new()
-        .prefix("engine-libs-")
-        .tempdir_in(&parent)
-        .map_err(|error| error.to_string())?;
-    for (name, artifact) in &offer.libraries {
-        use std::io::{Seek, SeekFrom};
-        let mut held = artifact.held()?;
-        held.seek(SeekFrom::Start(0))
-            .map_err(|error| error.to_string())?;
-        let target = libraries.path().join(name);
-        let mut copy = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o400)
-            .open(&target)
-            .map_err(|error| error.to_string())?;
-        std::io::copy(&mut held, &mut copy).map_err(|error| error.to_string())?;
-        copy.sync_all().map_err(|error| error.to_string())?;
-        Artifact {
-            path: target,
-            digest: artifact.digest.clone(),
-        }
-        .held()?;
-    }
     let bind = tempfile::Builder::new()
         .prefix("engine-bind-")
         .tempdir_in(fs::canonicalize("/tmp").map_err(|error| error.to_string())?)
@@ -342,7 +326,7 @@ fn launch(
     let meta = fs::metadata(bind.path()).map_err(|error| error.to_string())?;
     let inputs = engine_plan::EngineInputs {
         copy: offer.engine.path.clone(),
-        lib_dir: libraries.path().to_path_buf(),
+        lib_dir: PathBuf::new(),
         weight: offer.weight.path.clone(),
         bind_dir: fs::canonicalize(bind.path()).map_err(|error| error.to_string())?,
     };
@@ -384,13 +368,13 @@ fn launch(
     Ok(Running {
         offer,
         child,
-        _libraries: libraries,
         _bind: bind,
         socket,
         ready: false,
         closing: false,
         retry_unhealthy: false,
         reaped: false,
+        reaper_lost: false,
         deadline,
     })
 }

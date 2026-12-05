@@ -340,9 +340,10 @@ impl LocalLlamaEngines {
                 enable_thinking: settings.enable_thinking,
             })
         };
+        let mut cancelled = false;
         let result = tokio::select! {
             biased;
-            _ = stop_requested(cancel) => Err(LocalLlamaFault::Failed),
+            _ = stop_requested(cancel) => { cancelled = true; Err(LocalLlamaFault::Failed) },
             _ = critical_pressure(pressure) => Err(LocalLlamaFault::StoppedForMemoryPressure),
             result = tokio::time::timeout(timeout, ensure) => result.unwrap_or(Err(LocalLlamaFault::Timeout)),
         };
@@ -366,7 +367,7 @@ impl LocalLlamaEngines {
             // The worker owns pressure settlement and reports an unconfirmed
             // release as settlement_unknown, retaining the engine artifacts.
             if fault != LocalLlamaFault::StoppedForMemoryPressure {
-                self.close_offer_reason(offer, "fault")
+                self.close_offer_reason(offer, if cancelled { "stop" } else { "fault" })
                     .await
                     .map_err(|_| fault)?;
             }
@@ -727,6 +728,40 @@ mod tests {
             Err(LocalLlamaFault::Timeout)
         );
         assert_eq!(reasons.recv().await.unwrap(), "fault");
+        assert!(!engines.retains_artifacts().await);
+        broker.abort();
+    }
+
+    #[tokio::test]
+    async fn r19_cancel_during_load_releases_with_stop_reason() {
+        let (_root, engines, mut reasons, broker) = broker(false).await;
+        let settings = LocalLlamaSettings {
+            context_size: 256,
+            parallel: 1,
+            threads: 1,
+            batch_threads: 1,
+            gpu_layers: 0,
+            health_timeout_ms: 1000,
+            shutdown_timeout_ms: 1000,
+            enable_thinking: false,
+        };
+        let (send, mut cancel) = watch::channel(false);
+        let endpoint = engines.endpoint_with_timeout(
+            "a",
+            &settings,
+            Duration::from_secs(5),
+            Some(&mut cancel),
+            None,
+        );
+        tokio::pin!(endpoint);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut endpoint)
+                .await
+                .is_err()
+        );
+        send.send(true).unwrap();
+        assert_eq!(endpoint.await, Err(LocalLlamaFault::Failed));
+        assert_eq!(reasons.recv().await.unwrap(), "stop");
         assert!(!engines.retains_artifacts().await);
         broker.abort();
     }

@@ -67,6 +67,10 @@ impl Artifact {
     }
 }
 
+fn safe_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+}
+
 impl Offer {
     pub fn admit(
         value: &serde_json::Value,
@@ -136,73 +140,93 @@ impl Offer {
         if row["schema"] != "elastos.local-model-engine/v2" {
             return Err("engine admission refused: invalid receipt schema".into());
         }
-        let mut libraries = Vec::new();
-        for entry in row["entries"]
+        let entries = row["entries"]
             .as_array()
-            .ok_or("engine admission refused: invalid inventory")?
-        {
+            .ok_or("engine admission refused: invalid inventory")?;
+        let mut inventory = std::collections::BTreeMap::new();
+        for entry in entries {
             let name = entry["path"]
                 .as_str()
-                .ok_or("engine admission refused: library path unavailable")?;
-            if name.starts_with("licenses/") {
-                if std::path::Path::new(name)
-                    .components()
-                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
-                    || entry["type"] != "file"
-                {
-                    return Err("engine admission refused: unsafe license path".into());
-                }
-                Artifact {
-                    path: bundle.join(name),
-                    digest: entry["sha256"]
-                        .as_str()
-                        .ok_or("engine admission refused: license digest unavailable")?
-                        .into(),
-                }
-                .held()?;
-                continue;
+                .ok_or("engine admission refused: bundle path unavailable")?;
+            if inventory.insert(name, entry).is_some() {
+                return Err(format!("engine admission refused: duplicate entry: {name}"));
             }
-            if name.contains('/') || name == "." || name == ".." {
-                return Err("engine admission refused: unsupported library path".into());
-            }
-            if bundle.join(name) == engine.path {
-                continue;
-            }
-            let path = fs::canonicalize(bundle.join(name))
-                .map_err(|_| "engine admission refused: library unavailable")?;
-            if path.parent() != Some(bundle) {
-                return Err("engine admission refused: library alias escaped bundle".into());
-            }
-            let target = row["entries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|entry| {
-                    entry["path"].as_str() == path.file_name().and_then(|name| name.to_str())
-                        && entry["type"] == "file"
-                })
-                .ok_or("engine admission refused: unlisted library target")?;
-            if !(name.starts_with("lib") && (name.contains(".so") || name.ends_with(".dylib"))) {
-                Artifact {
-                    path,
-                    digest: target["sha256"]
-                        .as_str()
-                        .ok_or("engine admission refused: bundle digest unavailable")?
-                        .into(),
-                }
-                .held()?;
-                continue;
-            }
-            libraries.push((
-                name.to_string(),
-                Artifact {
-                    path,
-                    digest: target["sha256"]
-                        .as_str()
-                        .ok_or("engine admission refused: library digest unavailable")?
-                        .into(),
-                },
+        }
+        let engine_name = engine
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("engine admission refused: engine name unavailable")?;
+        if inventory.get(engine_name).is_none_or(|entry| {
+            entry["type"] != "file" || entry["sha256"].as_str() != Some(&engine.digest)
+        }) {
+            return Err(format!(
+                "engine admission refused: engine receipt mismatch: {engine_name}"
             ));
+        }
+        let mut libraries = Vec::new();
+        for (&name, entry) in &inventory {
+            let checked = || -> Result<Artifact, String> {
+                if name.starts_with("licenses/") {
+                    if Path::new(name)
+                        .components()
+                        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                        || entry["type"] != "file"
+                    {
+                        return Err("unsafe license path".into());
+                    }
+                } else if !safe_name(name) {
+                    return Err("unsupported library path".into());
+                }
+                let mut current = name;
+                let mut hops = 0;
+                loop {
+                    let entry = inventory.get(current).ok_or("unlisted library target")?;
+                    let path = bundle.join(current);
+                    let meta =
+                        fs::symlink_metadata(&path).map_err(|_| "bundle entry unavailable")?;
+                    match entry["type"].as_str() {
+                        Some("file") => {
+                            if !meta.is_file()
+                                || fs::canonicalize(&path).ok().as_ref() != Some(&path)
+                            {
+                                return Err("unsafe bundle file".into());
+                            }
+                            let artifact = Artifact {
+                                path,
+                                digest: entry["sha256"]
+                                    .as_str()
+                                    .ok_or("bundle digest unavailable")?
+                                    .into(),
+                            };
+                            artifact.held()?;
+                            return Ok(artifact);
+                        }
+                        Some("symlink") => {
+                            let target = entry["target"]
+                                .as_str()
+                                .ok_or("library target unavailable")?;
+                            if !meta.file_type().is_symlink()
+                                || !safe_name(target)
+                                || fs::read_link(&path).ok().as_deref() != Some(Path::new(target))
+                            {
+                                return Err("library symlink mismatch".into());
+                            }
+                            hops += 1;
+                            if hops > 8 {
+                                return Err("library symlink chain too long".into());
+                            }
+                            current = target;
+                        }
+                        _ => return Err("unsupported entry type".into()),
+                    }
+                }
+            };
+            let artifact = checked()
+                .map_err(|reason| format!("engine admission refused: {name}: {reason}"))?;
+            if name.starts_with("lib") && (name.contains(".so") || name.ends_with(".dylib")) {
+                libraries.push((name.to_string(), artifact));
+            }
         }
         let settings: Settings = serde_json::from_value(value["adapter"]["settings"].clone())
             .map_err(|_| "engine admission refused: invalid settings")?;
@@ -234,4 +258,81 @@ pub fn ready_response(bytes: &[u8], alias: &str) -> bool {
     body["data"]
         .as_array()
         .is_some_and(|models| models.iter().any(|model| model["id"] == alias))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn digest(path: &Path) -> String {
+        format!("sha256:{:x}", Sha256::digest(fs::read(path).unwrap()))
+    }
+    #[test]
+    fn receipt_checks_every_symlink_hop_and_entry_type_by_name() {
+        let root = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(root.path()).unwrap();
+        let engine = base.join("engine");
+        fs::write(&engine, b"engine").unwrap();
+        let library = base.join("libprobe.so.0.1");
+        fs::write(&library, b"library").unwrap();
+        fs::write(base.join("libother.so"), b"other").unwrap();
+        symlink("libprobe.so.0.1", base.join("libprobe.so.0")).unwrap();
+        symlink("libprobe.so.0", base.join("libprobe.so")).unwrap();
+        let entries = json!([
+            {"path":"engine","type":"file","sha256":digest(&engine)},
+            {"path":"libprobe.so.0.1","type":"file","sha256":digest(&library)},
+            {"path":"libother.so","type":"file","sha256":digest(&base.join("libother.so"))},
+            {"path":"libprobe.so.0","type":"symlink","target":"libprobe.so.0.1"},
+            {"path":"libprobe.so","type":"symlink","target":"libprobe.so.0"}
+        ]);
+        let value = json!({"id":"a","adapter":{
+            "engine":{"path":engine,"sha256":digest(&engine)},
+            "model":{"path":engine,"sha256":digest(&engine)},
+            "settings":{"context_size":256,"parallel":1,"threads":1,"batch_threads":1,
+                "gpu_layers":0,"health_timeout_ms":1000,"shutdown_timeout_ms":1000,"enable_thinking":false}}});
+        let admit = |entries| {
+            let receipt = base.join(".elastos-engine.json");
+            if receipt.exists() {
+                fs::remove_file(&receipt).unwrap();
+            }
+            fs::write(
+                &receipt,
+                serde_json::to_vec(
+                    &json!({"schema":"elastos.local-model-engine/v2","entries":entries}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            fs::set_permissions(&receipt, fs::Permissions::from_mode(0o400)).unwrap();
+            Offer::admit(&value, &digest(&receipt), &base, "alias".into())
+        };
+        assert_eq!(admit(entries.clone()).unwrap().libraries.len(), 4);
+        let refuses = |entries, name: &str, reason: &str| {
+            let error = admit(entries).err().expect("receipt must be refused");
+            assert!(error.contains(name) && error.contains(reason), "{error}");
+        };
+        let mut changed = entries.clone();
+        changed.as_array_mut().unwrap().remove(3);
+        refuses(changed, "libprobe.so", "unlisted");
+        fs::remove_file(base.join("libprobe.so")).unwrap();
+        symlink("libother.so", base.join("libprobe.so")).unwrap();
+        refuses(entries.clone(), "libprobe.so", "symlink mismatch");
+        let mut changed = entries.clone();
+        changed[4]["type"] = json!("file");
+        refuses(changed, "libprobe.so", "unsafe bundle file");
+        let mut changed = entries.clone();
+        changed[4]["type"] = json!("directory");
+        refuses(changed, "libprobe.so", "unsupported entry type");
+        let mut changed = entries.clone();
+        changed[4]["target"] = json!("../escape");
+        refuses(changed, "libprobe.so", "symlink mismatch");
+        let mut changed = entries.clone();
+        changed.as_array_mut().unwrap().push(entries[0].clone());
+        refuses(changed, "engine", "duplicate");
+        let mut changed = entries;
+        changed[0]["sha256"] = json!("sha256:bad");
+        refuses(changed, "engine", "receipt mismatch");
+    }
 }

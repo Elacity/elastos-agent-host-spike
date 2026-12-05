@@ -6747,6 +6747,7 @@ int main(void) {
         assert!(root.join("wrote").is_file());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn r16_concurrent_shutdown_keeps_engine_until_protocol_completes() {
         let pid = unsafe { libc::fork() };
@@ -6787,6 +6788,7 @@ int main(void) {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn r9_shutdown_retries_engine_cleanup_after_the_provider_is_reaped() {
         let pid = unsafe { libc::fork() };
@@ -6819,6 +6821,7 @@ int main(void) {
         bridge.shutdown().await.unwrap();
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn r9_unclean_shutdown_awaits_engine_owner_completion() {
         let pid = unsafe { libc::fork() };

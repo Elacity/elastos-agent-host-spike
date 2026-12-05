@@ -155,4 +155,6 @@
 # python3 scripts/core-size.py --check on 5 Dec 2026; tests are excluded.
 # +11: round 16 bounds the model Init refresh with a timeout and shutdown, publishes the admitted projection only after Init acceptance, and restarts a warm engine that dies during its probe. Measured 5 Dec 2026.
 # +5: slice 3 round 18 bounds deferred ensures, drops closed requests, and retries warm engines only for live waiters; measured 5 Dec 2026.
-15553
+# +20: round 19 locks library staging, drops it after start, and retains lost-reaper failures.
+# -58: round 21 defers bundled-library loading, removes staging, and explicitly refuses library offers. Measured 5 Dec 2026.
+15515
