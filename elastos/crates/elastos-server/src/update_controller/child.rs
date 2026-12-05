@@ -9,6 +9,8 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 
 use elastos_common::process_lifetime::{parent_pipe, pipe_identity, set_cloexec, PARENT_PIPE_ENV};
+const START_GATE_ENV: &str = "ELASTOS_UPDATE_START_GATE";
+const START_RELEASE_BYTE: u8 = b'R';
 const GRACE_PERIOD: Duration = Duration::from_secs(12);
 const REAP_PERIOD: Duration = Duration::from_secs(2);
 const POLL_PERIOD: Duration = Duration::from_millis(20);
@@ -22,20 +24,22 @@ pub(crate) struct OwnedChild {
     pid: u32,
     parent_lifetime: Option<OwnedFd>,
     status: Option<ExitStatus>,
+    start_held: bool,
 }
 
 impl OwnedChild {
     /// `command` is a fresh, single-use command for an already verified binary.
-    pub(crate) fn spawn(command: &mut Command) -> Result<Self> {
+    pub(crate) fn spawn(command: &mut Command, hold_start: bool) -> Result<Self> {
         let (reader, writer) = parent_pipe().context("create child ownership pipe")?;
         let reader_fd = reader.as_raw_fd();
         let writer_fd = writer.as_raw_fd();
         let identity = pipe_identity(reader_fd)?;
+        let pipe_marker = format!("{reader_fd}:{}:{}", identity.0, identity.1);
+        if hold_start {
+            command.env(START_GATE_ENV, &pipe_marker);
+        }
         command
-            .env(
-                PARENT_PIPE_ENV,
-                format!("{reader_fd}:{}:{}", identity.0, identity.1),
-            )
+            .env(PARENT_PIPE_ENV, &pipe_marker)
             .process_group(0)
             .kill_on_drop(false);
         #[cfg(target_os = "linux")]
@@ -67,7 +71,42 @@ impl OwnedChild {
             pid,
             parent_lifetime: Some(writer),
             status: None,
+            start_held: hold_start,
         })
+    }
+
+    /// Let Home read installation state after its process receipt is durable.
+    pub(crate) fn release_start(&mut self) -> Result<()> {
+        if !self.start_held {
+            return Ok(());
+        }
+        let writer = self
+            .parent_lifetime
+            .as_ref()
+            .context("missing start gate writer")?;
+        loop {
+            let result = unsafe {
+                libc::write(
+                    writer.as_raw_fd(),
+                    (&START_RELEASE_BYTE as *const u8).cast(),
+                    1,
+                )
+            };
+            if result == 1 {
+                self.start_held = false;
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            // An old or already-exited Home may have closed its reader.
+            if error.raw_os_error() == Some(libc::EPIPE) {
+                self.start_held = false;
+                return Ok(());
+            }
+            return Err(error).context("release update start gate");
+        }
     }
 
     pub(crate) fn pid(&self) -> u32 {
@@ -588,6 +627,9 @@ pub(crate) fn watch_parent() -> Result<()> {
     }
     set_cloexec(fd, true)?;
     let reader = unsafe { OwnedFd::from_raw_fd(fd) };
+    if std::env::var(START_GATE_ENV).as_deref() == Ok(value.as_str()) {
+        wait_for_start_release(fd, super::READY_TIMEOUT)?;
+    }
     std::thread::Builder::new()
         .name("update-parent-watch".into())
         .spawn(move || {
@@ -624,6 +666,59 @@ pub(crate) fn watch_parent() -> Result<()> {
     Ok(())
 }
 
+/// The controller retains the writer until the receipt is durable. Parent loss,
+/// a malformed release, or a stalled controller refuses startup before admission.
+fn wait_for_start_release(fd: libc::c_int, budget: Duration) -> Result<()> {
+    #[cfg(test)]
+    START_GATE_WAIT_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "update start gate timed out");
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe {
+            libc::poll(
+                &mut poll,
+                1,
+                remaining.as_millis().min(i32::MAX as u128) as i32,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error).context("wait for update start gate");
+        }
+        if result == 0 {
+            continue;
+        }
+        let mut byte = 0u8;
+        let count = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
+        if count < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        anyhow::ensure!(
+            count == 1 && byte == START_RELEASE_BYTE,
+            "update start gate closed without release"
+        );
+        return Ok(());
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static START_GATE_WAIT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,7 +753,7 @@ mod tests {
     async fn sysctl_keeps_the_birth_of_an_unreaped_child() {
         let mut command = Command::new("/bin/sleep");
         command.arg("60");
-        let child = OwnedChild::spawn(&mut command).unwrap();
+        let child = OwnedChild::spawn(&mut command, false).unwrap();
         let pid = child.pid();
         let birth = process_identity(pid).unwrap().unwrap();
         assert_eq!(
@@ -685,13 +780,13 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 60 & helper=$!; trap 'kill $helper 2>/dev/null; wait $helper 2>/dev/null; exit 0' TERM; touch \"$1\"; wait $helper", "owned-child"])
             .arg(&ready).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = OwnedChild::spawn(&mut command).unwrap();
+        let mut child = OwnedChild::spawn(&mut command, false).unwrap();
         let pid = child.pid();
         let birth = process_start(pid).unwrap();
         assert!(!generation_gone(pid, &birth).unwrap());
         let mut other_command = Command::new("sleep");
         other_command.arg("60");
-        let mut other = OwnedChild::spawn(&mut other_command).unwrap();
+        let mut other = OwnedChild::spawn(&mut other_command, false).unwrap();
         wait_for_file(&ready).await;
         child.stop().await.unwrap();
         assert!(generation_gone(pid, &birth).unwrap());
@@ -715,7 +810,7 @@ mod tests {
                 "owned-child",
             ])
             .arg(&ready);
-        let mut child = OwnedChild::spawn(&mut command).unwrap();
+        let mut child = OwnedChild::spawn(&mut command, false).unwrap();
         let pid = child.pid();
         wait_for_file(&ready).await;
         tokio::time::timeout(
@@ -739,7 +834,7 @@ mod tests {
     async fn crash_stays_unreaped_until_group_cleanup_and_drop_reaps() {
         let mut command = Command::new("sh");
         command.args(["-c", "kill -KILL $$"]);
-        let child = OwnedChild::spawn(&mut command).unwrap();
+        let child = OwnedChild::spawn(&mut command, false).unwrap();
         let pid = child.pid();
         assert_eq!(wait_for_exit(&child).await.signal(), Some(libc::SIGKILL));
         assert!(observe_exit(pid).unwrap().is_some());
@@ -762,11 +857,11 @@ mod tests {
                 command.arg("60");
                 command
             };
-            let mut child = OwnedChild::spawn(&mut command).unwrap();
+            let mut child = OwnedChild::spawn(&mut command, false).unwrap();
             let pid = child.pid();
             let mut other_command = Command::new("/bin/sleep");
             other_command.arg("60");
-            let mut other = OwnedChild::spawn(&mut other_command).unwrap();
+            let mut other = OwnedChild::spawn(&mut other_command, false).unwrap();
             if already_exited {
                 assert!(wait_for_exit(&child).await.success());
                 assert!(group_descendants(pid).unwrap().is_empty());
@@ -882,7 +977,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "sh -c 'trap \"\" TERM; touch \"$1\"; while :; do :; done' owned-helper \"$1\" & while [ ! -f \"$1\" ]; do :; done; kill -KILL $$", "owned-child"])
             .arg(&helper_ready);
-        let mut child = OwnedChild::spawn(&mut command).unwrap();
+        let mut child = OwnedChild::spawn(&mut command, false).unwrap();
         let pid = child.pid();
         assert_eq!(wait_for_exit(&child).await.signal(), Some(libc::SIGKILL));
         assert!(!group_descendants(pid).unwrap().is_empty());
@@ -932,7 +1027,83 @@ mod tests {
         let binary = temp.path().join("invalid-executable");
         std::fs::write(&binary, b"#!/elastos-test-missing-loader/interpreter\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(OwnedChild::spawn(&mut Command::new(binary)).is_err());
+        assert!(OwnedChild::spawn(&mut Command::new(binary), false).is_err());
+    }
+
+    #[test]
+    fn start_gate_refuses_eof_and_wrong_byte() {
+        for release in [None, Some(b'X'), Some(START_RELEASE_BYTE)] {
+            let (reader, writer) = parent_pipe().unwrap();
+            if let Some(byte) = release {
+                assert_eq!(
+                    unsafe { libc::write(writer.as_raw_fd(), (&byte as *const u8).cast(), 1) },
+                    1
+                );
+            }
+            drop(writer);
+            assert_eq!(
+                wait_for_start_release(reader.as_raw_fd(), Duration::from_secs(1)).is_ok(),
+                release == Some(START_RELEASE_BYTE)
+            );
+        }
+    }
+
+    #[test]
+    fn start_gate_refuses_a_stalled_controller_at_the_deadline() {
+        let (reader, _writer) = parent_pipe().unwrap();
+        let error =
+            wait_for_start_release(reader.as_raw_fd(), Duration::from_millis(10)).unwrap_err();
+        assert_eq!(error.to_string(), "update start gate timed out");
+    }
+
+    #[tokio::test]
+    async fn start_gate_holds_home_and_refuses_parent_loss_before_admission() {
+        for mode in ["release", "parent-loss", "older-controller", "descendant"] {
+            let temp = tempfile::tempdir().unwrap();
+            let ready = temp.path().join("ready");
+            let fixture = format!(
+                "{}::parent_watch_fixture",
+                module_path!().split_once("::").unwrap().1
+            );
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", &fixture, "--ignored", "--nocapture"])
+                .env("ELASTOS_UPDATE_PARENT_WATCH_TEST_READY", &ready)
+                .env("ELASTOS_UPDATE_PARENT_WATCH_GATE_TEST", "1");
+            let held = matches!(mode, "release" | "parent-loss");
+            // A descendant inherits the old gate marker with a fresh lifetime pipe.
+            let (ancestor_reader, _ancestor_writer) = parent_pipe().unwrap();
+            if mode == "descendant" {
+                let fd = ancestor_reader.as_raw_fd();
+                let (device, inode) = pipe_identity(fd).unwrap();
+                command.env(START_GATE_ENV, format!("{fd}:{device}:{inode}"));
+            }
+            let mut child = OwnedChild::spawn(&mut command, held).unwrap();
+            if held {
+                wait_for_file(&ready.with_extension("waiting")).await;
+                assert!(!ready.exists());
+                if mode == "parent-loss" {
+                    child.parent_lifetime.take();
+                } else {
+                    child.release_start().unwrap();
+                    child.release_start().unwrap();
+                }
+            }
+            let status = wait_for_exit(&child).await;
+            assert_eq!(status.success(), mode != "parent-loss", "{mode}");
+            assert_eq!(ready.exists(), mode != "parent-loss", "{mode}");
+            child.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn start_release_accepts_an_older_or_exited_home() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut child = OwnedChild::spawn(&mut command, true).unwrap();
+        assert!(wait_for_exit(&child).await.success());
+        child.release_start().unwrap();
+        child.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -949,7 +1120,7 @@ mod tests {
             .env("ELASTOS_UPDATE_PARENT_WATCH_TEST_READY", &ready)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = OwnedChild::spawn(&mut command).unwrap();
+        let mut child = OwnedChild::spawn(&mut command, false).unwrap();
         wait_for_file(&ready).await;
         child.parent_lifetime.take();
         assert!(wait_for_exit(&child).await.success());
@@ -966,10 +1137,23 @@ mod tests {
     async fn parent_watch_fixture() {
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-        watch_parent().unwrap();
         let ready = std::path::PathBuf::from(
             std::env::var_os("ELASTOS_UPDATE_PARENT_WATCH_TEST_READY").unwrap(),
         );
+        let gate_test = std::env::var_os("ELASTOS_UPDATE_PARENT_WATCH_GATE_TEST").is_some();
+        if gate_test {
+            let waiting = ready.with_extension("waiting");
+            START_GATE_WAIT_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    std::fs::write(waiting, b"waiting").unwrap()
+                }));
+            });
+        }
+        watch_parent().unwrap();
+        if gate_test {
+            std::fs::write(&ready, b"admitted").unwrap();
+            return;
+        }
         let helper_ready = ready.with_extension("helper");
         let mut helper_command = Command::new("sh");
         helper_command
@@ -979,7 +1163,7 @@ mod tests {
                 "parent-loss-helper",
             ])
             .arg(&helper_ready);
-        let mut helper = OwnedChild::spawn(&mut helper_command).unwrap();
+        let mut helper = OwnedChild::spawn(&mut helper_command, false).unwrap();
         wait_for_file(&helper_ready).await;
         std::fs::write(&ready, b"ready").unwrap();
         terminate.recv().await;

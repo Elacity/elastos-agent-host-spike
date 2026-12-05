@@ -1140,7 +1140,7 @@ impl Controller {
                 .launch
                 .command(&self.receipt.binary, generation, restarting)?;
         command.stdout(log.try_clone()?).stderr(log);
-        self.child = Some(child::OwnedChild::spawn(&mut command)?);
+        self.child = Some(child::OwnedChild::spawn(&mut command, restarting)?);
         self.generation = generation.into();
         self.host_ready = false;
         Ok(())
@@ -1638,12 +1638,19 @@ impl crate::update::RestartOwner for Controller {
                     if previous { "rollback" } else { "update" }
                 ),
             )?;
+            #[cfg(all(test, unix))]
+            if let Some(clock) = &self.test_readiness {
+                clock
+                    .before_record_started(&self.receipt.data_dir, &record.generation)
+                    .await;
+            }
             let pid = self.child.as_ref().unwrap().pid();
             transaction.record_started(
                 &record.generation,
                 pid,
                 process_start(pid).context("Home exited during start")?,
             )?;
+            self.child.as_mut().unwrap().release_start()?;
             // Tests shorten only the candidate start; the previous Home keeps its budget.
             #[cfg(all(test, unix))]
             let budget = self

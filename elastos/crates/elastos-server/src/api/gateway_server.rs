@@ -493,7 +493,7 @@ mod trusted_gateway_tests {
             .env("ELASTOS_GATEWAY_TERM_FIXTURE_ROOT", temp.path())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = OwnedChild::spawn(&mut command).unwrap();
+        let mut child = OwnedChild::spawn(&mut command, false).unwrap();
         let pid = child.pid();
         let root = temp.path().to_path_buf();
         let journey = tokio::spawn(async move {
