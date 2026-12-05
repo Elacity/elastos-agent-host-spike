@@ -14351,7 +14351,9 @@ async fn protected_content_play_receipt_binds_issuer_session_and_runtime_player_
         .unwrap(),
     )
     .unwrap();
-    let pin = super::runtime_viewer_player_pin(data_dir, "elacity-player").unwrap();
+    let pin = super::runtime_viewer_player_pin(data_dir, "elacity-player")
+        .await
+        .unwrap();
     assert_eq!(pin.1, crate::stage_cmd::bundle_cid(&player_dir).unwrap());
     let (_, issuer) =
         crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)
@@ -14415,7 +14417,9 @@ async fn protected_content_play_receipt_binds_issuer_session_and_runtime_player_
     // An open accepts only the pin resolved from the current installed bundle.
     fs::write(player_dir.join("changed.txt"), b"changed after open").unwrap();
     assert_ne!(
-        super::runtime_viewer_player_pin(data_dir, "elacity-player").unwrap(),
+        super::runtime_viewer_player_pin(data_dir, "elacity-player")
+            .await
+            .unwrap(),
         pin
     );
     let error = super::open_runtime_custody_viewer(
@@ -14436,12 +14440,15 @@ async fn protected_content_play_receipt_binds_issuer_session_and_runtime_player_
     assert_eq!(error.to_string(), "play_receipt_player_unbound");
     fs::remove_file(player_dir.join("changed.txt")).unwrap();
     assert_eq!(
-        super::runtime_viewer_player_pin(data_dir, "elacity-player").unwrap(),
+        super::runtime_viewer_player_pin(data_dir, "elacity-player")
+            .await
+            .unwrap(),
         pin
     );
     fs::remove_dir_all(&player_dir).unwrap();
     assert_eq!(
         super::runtime_viewer_player_pin(data_dir, "elacity-player")
+            .await
             .unwrap_err()
             .to_string(),
         "play_receipt_player_unbound"
@@ -14478,7 +14485,9 @@ async fn protected_content_play_receipt_concurrent_first_segments_keep_both_play
         .unwrap(),
     )
     .unwrap();
-    let pin = super::runtime_viewer_player_pin(data_dir, "elacity-player").unwrap();
+    let pin = super::runtime_viewer_player_pin(data_dir, "elacity-player")
+        .await
+        .unwrap();
     let mint = runtime_mint_journal(data_dir)
         .load(harness.mint_id)
         .unwrap();

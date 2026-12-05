@@ -2131,7 +2131,8 @@ async fn handle_runtime_custody_library_request(
             let player_pin = crate::protected_content_runtime::runtime_viewer_player_pin(
                 &data_dir,
                 authority.verified_context().actor(),
-            )?;
+            )
+            .await?;
             crate::protected_content_runtime::open_runtime_custody_viewer(
                 &data_dir,
                 registry,

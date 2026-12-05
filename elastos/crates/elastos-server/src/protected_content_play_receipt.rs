@@ -129,16 +129,12 @@ mod tests {
     #[test]
     fn play_receipt_golden_bytes_and_tamper_refusal() {
         let payload: PlayReceipt = serde_json::from_str(GOLDEN).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let missing = sign(dir.path(), payload.clone()).unwrap_err().to_string();
-        assert!(missing.contains("identity_missing"));
-        assert!(!dir.path().join("identity").exists());
-        // Reuse the device-key fixture from collaboration_profile_authority tests.
-        std::fs::create_dir(dir.path().join("identity")).unwrap();
-        std::fs::write(dir.path().join("identity/device.key"), [31; 32]).unwrap();
-        let signed = sign(dir.path(), payload.clone()).unwrap();
         assert_eq!(canonical_bytes(&payload).unwrap(), GOLDEN.as_bytes());
-        assert_eq!(signed.signature, SIGNATURE);
+        let signed = SignedPlayReceipt {
+            payload: payload.clone(),
+            signature: SIGNATURE.into(),
+            signer_did: payload.issuer_did.clone(),
+        };
         let bytes = canonical_bytes(&signed).unwrap();
         let check = |wire: &[u8]| verify(wire, &payload.issuer_did, &payload);
         assert_eq!(check(&bytes).unwrap(), signed);
@@ -190,5 +186,22 @@ mod tests {
         other = payload.clone();
         other.issuer_did = other_did;
         assert_ne!(payload.identity(), other.identity());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn play_receipt_signs_golden_bytes_with_existing_device_key() {
+        let payload: PlayReceipt = serde_json::from_str(GOLDEN).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let missing = sign(dir.path(), payload.clone()).unwrap_err().to_string();
+        assert!(missing.contains("identity_missing"));
+        assert!(!dir.path().join("identity").exists());
+        // Reuse the device-key fixture from collaboration_profile_authority tests.
+        std::fs::create_dir(dir.path().join("identity")).unwrap();
+        std::fs::write(dir.path().join("identity/device.key"), [31; 32]).unwrap();
+        let signed = sign(dir.path(), payload.clone()).unwrap();
+        assert_eq!(signed.signature, SIGNATURE);
+        assert_eq!(signed.payload, payload);
+        assert_eq!(signed.signer_did, payload.issuer_did);
     }
 }

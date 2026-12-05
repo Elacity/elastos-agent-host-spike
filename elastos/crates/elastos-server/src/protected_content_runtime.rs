@@ -6266,7 +6266,11 @@ pub(crate) async fn open_runtime_custody_viewer(
             .await;
     if let Some(pin) = &input.player_pin {
         anyhow::ensure!(
-            runtime_viewer_player_pin(data_dir, &pin.0).ok().as_ref() == Some(pin),
+            runtime_viewer_player_pin(data_dir, &pin.0)
+                .await
+                .ok()
+                .as_ref()
+                == Some(pin),
             "play_receipt_player_unbound"
         );
     }
@@ -6990,7 +6994,12 @@ pub(crate) async fn read_runtime_custody_viewer(
             .player_pin
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("play_receipt_player_unbound"))?;
-        if runtime_viewer_player_pin(data_dir, &pin.0).ok().as_ref() != Some(pin) {
+        if runtime_viewer_player_pin(data_dir, &pin.0)
+            .await
+            .ok()
+            .as_ref()
+            != Some(pin)
+        {
             anyhow::bail!("play_receipt_player_unbound");
         }
     }
@@ -7474,15 +7483,20 @@ fn validate_runtime_custody_viewer_record_identity(
     Ok((mint_id, listing))
 }
 
-pub(crate) fn runtime_viewer_player_pin(
+pub(crate) async fn runtime_viewer_player_pin(
     data_dir: &Path,
     actor: &str,
 ) -> anyhow::Result<(String, String)> {
-    let folder = crate::api::capsule_inventory::installed_active_capsule_dir(data_dir, actor)
-        .ok_or_else(|| anyhow::anyhow!("play_receipt_player_unbound"))?;
-    let cid = crate::stage_cmd::bundle_cid(&folder)
-        .map_err(|_| anyhow::anyhow!("play_receipt_player_unbound"))?;
-    Ok((actor.to_string(), cid))
+    let data_dir = data_dir.to_path_buf();
+    let actor = actor.to_string();
+    tokio::task::spawn_blocking(move || {
+        let folder = crate::api::capsule_inventory::installed_active_capsule_dir(&data_dir, &actor)
+            .ok_or_else(|| anyhow::anyhow!("play_receipt_player_unbound"))?;
+        let cid = crate::stage_cmd::bundle_cid(&folder)
+            .map_err(|_| anyhow::anyhow!("play_receipt_player_unbound"))?;
+        Ok((actor, cid))
+    })
+    .await?
 }
 
 async fn persist_runtime_play_receipt(
