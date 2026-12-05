@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 const DOMAIN: &str = "elastos.protected-content.play-receipt.v1";
 const SCHEMA: &str = "elastos.protected-content.play-receipt/v1";
 const EVENT: &str = "first-segment-release-prepared";
@@ -121,7 +121,7 @@ fn lower_hex(value: &str, size: usize) -> bool {
     value.len() == size && value.bytes().all(valid)
 }
 pub type PlayBatchCommitment = ([u8; 32], u32);
-// Leaves are ordered by the raw SHA-256 receipt hash, ascending; duplicate hashes are refused.
+// Leaves are ordered by raw SHA-256 receipt hash; each play identity occurs once.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlayBatch {
@@ -147,9 +147,14 @@ impl PlayBatch {
     pub fn freeze(receipts: &[SignedPlayReceipt], expected_did: &str) -> Result<Self> {
         ensure!((1..=256).contains(&receipts.len()), "batch count");
         let mut ordered = Vec::new();
+        let mut identities = HashSet::new();
         for receipt in receipts {
             let bytes = canonical_bytes(receipt)?;
             verify(&bytes, expected_did, &receipt.payload)?;
+            ensure!(
+                identities.insert(receipt.payload.identity()),
+                "duplicate play"
+            );
             ordered.push((receipt_hash(receipt)?, receipt.clone()));
         }
         ordered.sort_by_key(|(hash, _)| *hash);
@@ -192,6 +197,15 @@ impl PlayBatch {
             receipts,
             proofs,
         })
+    }
+    pub fn receipts(&self) -> &[SignedPlayReceipt] {
+        &self.receipts
+    }
+    pub fn proofs(&self) -> &[PlayInclusionProof] {
+        &self.proofs
+    }
+    pub fn receipt_hashes(&self) -> &[[u8; 32]] {
+        &self.receipt_hashes
     }
     pub fn commitment(&self) -> PlayBatchCommitment {
         (self.root, self.count)
@@ -245,15 +259,125 @@ pub fn verify_play_inclusion(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use serde_json::{json, Value};
     const GOLDEN: &str = r#"{"audit_request_id":"3333333333333333333333333333333333333333333333333333333333333333","content_access_id":"22222222222222222222222222222222","content_cid":"bafkreigh2akiscaildcw4535x3zjrq6z3rdgoczj3pxb5sl2jvuxv3h4iq","event":"first-segment-release-prepared","first_segment_index":0,"issuer_did":"did:key:z6MkkQpGQmMDT2ziug3UAMfkK5vdA58vyvAmypNyBRdxBNB5","nonce":"55555555555555555555555555555555","play_counter":1,"player_capsule_cid":"bafkreigh2akiscaildcw4535x3zjrq6z3rdgoczj3pxb5sl2jvuxv3h4iq","rights_id":"1111111111111111111111111111111111111111111111111111111111111111","runtime_session_binding":"4444444444444444444444444444444444444444444444444444444444444444","schema":"elastos.protected-content.play-receipt/v1","viewer_did":"did:key:z6MkkQpGQmMDT2ziug3UAMfkK5vdA58vyvAmypNyBRdxBNB5","window_end":2,"window_start":1}"#;
+    #[cfg(unix)]
     const SIGNATURE: &str = "4b3bee27588e80884b1cf31c72b0ee64c626a3b8836d954f99e44bbc6457d1c11b245ce767c142260065358d7048059919996645714224407b09c309c950720e";
+    // Public deterministic fixture; no device key store or persistent identity.
+    fn signed_fixture(payload: PlayReceipt) -> SignedPlayReceipt {
+        let (key, _) = elastos_identity::derive_did(&[31; 32]);
+        let (signature, signer_did) =
+            crate::crypto::domain_separated_sign(&key, DOMAIN, &canonical_bytes(&payload).unwrap());
+        SignedPlayReceipt {
+            payload,
+            signature,
+            signer_did,
+        }
+    }
+    fn distinct_receipts(count: usize) -> Vec<SignedPlayReceipt> {
+        (1..=count)
+            .map(|i| {
+                let mut payload: PlayReceipt = serde_json::from_str(GOLDEN).unwrap();
+                payload.audit_request_id = format!("{i:064x}");
+                signed_fixture(payload)
+            })
+            .collect()
+    }
+    #[test]
+    fn play_batch_refuses_repeated_play_with_distinct_nonce_or_window() {
+        let receipt = distinct_receipts(1).remove(0);
+        let did = &receipt.signer_did;
+        for change_window in [false, true] {
+            let mut payload = receipt.payload.clone();
+            if change_window {
+                payload.window_start += 1;
+                payload.window_end += 1;
+            } else {
+                payload.nonce = "66".repeat(16);
+            }
+            let retry = signed_fixture(payload);
+            assert_eq!(receipt.payload.identity(), retry.payload.identity());
+            assert_ne!(
+                receipt_hash(&receipt).unwrap(),
+                receipt_hash(&retry).unwrap()
+            );
+            let err = PlayBatch::freeze(&[receipt.clone(), retry], did).unwrap_err();
+            assert_eq!(err.to_string(), "duplicate play");
+        }
+    }
+    #[test]
+    fn play_batch_count_limit_uses_distinct_valid_receipts() {
+        let receipts = distinct_receipts(257);
+        let did = &receipts[0].signer_did;
+        let batch = PlayBatch::freeze(&receipts[..256], did).unwrap();
+        assert_eq!(batch.commitment().1, 256);
+        assert_eq!(batch.receipt_hashes().len(), 256);
+        assert_eq!(
+            PlayBatch::freeze(&receipts, did).unwrap_err().to_string(),
+            "batch count"
+        );
+    }
+    #[test]
+    fn play_batch_export_requires_pinned_commitment_and_canonical_bytes() {
+        let receipts = distinct_receipts(3);
+        let did = &receipts[0].signer_did;
+        let batch = PlayBatch::freeze(&receipts, did).unwrap();
+        let bytes = canonical_bytes(&batch).unwrap();
+        for pin in [
+            (batch.root.map(|b| b ^ 1), batch.count),
+            (batch.root, batch.count + 1),
+        ] {
+            assert_eq!(
+                verify_batch_export(&bytes, did, pin)
+                    .unwrap_err()
+                    .to_string(),
+                "batch commitment"
+            );
+        }
+        let mut noncanonical = bytes;
+        noncanonical.push(b'\n');
+        assert_eq!(
+            verify_batch_export(&noncanonical, did, batch.commitment())
+                .unwrap_err()
+                .to_string(),
+            "canonical batch"
+        );
+    }
+    #[test]
+    fn play_inclusion_refuses_cross_batch_roots_and_trailing_siblings() {
+        let receipts = distinct_receipts(6);
+        let did = &receipts[0].signer_did;
+        for n in [1, 3] {
+            let batch = PlayBatch::freeze(&receipts[..n], did).unwrap();
+            let other = PlayBatch::freeze(&receipts[n..2 * n], did).unwrap();
+            assert_ne!(batch.commitment(), other.commitment());
+            for (receipt, proof) in batch.receipts().iter().zip(batch.proofs()) {
+                let bytes = canonical_bytes(receipt).unwrap();
+                let check = |pin, proof: &PlayInclusionProof| {
+                    verify_play_inclusion(&bytes, did, &receipt.payload, pin, proof)
+                };
+                check(batch.commitment(), proof).unwrap();
+                assert_eq!(
+                    check(other.commitment(), proof).unwrap_err().to_string(),
+                    "proof mismatch"
+                );
+                let mut trailing = proof.clone();
+                trailing.siblings.push([0; 32]);
+                assert_eq!(
+                    check(batch.commitment(), &trailing)
+                        .unwrap_err()
+                        .to_string(),
+                    "proof mismatch"
+                );
+            }
+        }
+    }
+    #[cfg(unix)]
     #[test]
     fn play_batch_odd_tree_golden_and_duplicate_refusal() {
-        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir(dir.path().join("identity")).unwrap();
         std::fs::write(dir.path().join("identity/device.key"), [31; 32]).unwrap();
@@ -278,7 +402,7 @@ mod tests {
             assert_eq!(verify_batch_export(&wire, &did, commitment).unwrap(), batch);
             let reversed: Vec<_> = receipts[..n].iter().rev().cloned().collect();
             assert_eq!(PlayBatch::freeze(&reversed, &did).unwrap(), batch);
-            for (receipt, proof) in batch.receipts.iter().zip(&batch.proofs) {
+            for (receipt, proof) in batch.receipts().iter().zip(batch.proofs()) {
                 let bytes = canonical_bytes(receipt).unwrap();
                 let check = |p: &PlayInclusionProof| {
                     verify_play_inclusion(&bytes, &did, &receipt.payload, commitment, p)
@@ -307,13 +431,25 @@ mod tests {
             let path = dir.path().join("private/batch.json");
             batch.export_private(&path, &did).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), wire);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
         }
         assert!(PlayBatch::freeze(&[], &did).is_err());
-        assert!(PlayBatch::freeze(&vec![receipts[0].clone(); 257], &did).is_err());
         assert!(PlayBatch::freeze(&[receipts[0].clone(), receipts[0].clone()], &did).is_err());
         receipts[0].signature = "00".repeat(64);
         assert!(PlayBatch::freeze(&receipts, &did).is_err());
     }
+    #[cfg(unix)]
     #[test]
     fn play_receipt_golden_bytes_and_tamper_refusal() {
         let payload: PlayReceipt = serde_json::from_str(GOLDEN).unwrap();
