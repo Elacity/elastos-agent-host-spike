@@ -163,6 +163,8 @@ pub(super) fn start_generic_child(
         ))
     ))]
     {
+        #[cfg(any(test, not(elastos_unsupported_os_check)))]
+        let _ = &spec.args;
         if let Some((_, _, staged)) = spec.engine {
             let _ = (&staged.files, &staged.entries);
         }

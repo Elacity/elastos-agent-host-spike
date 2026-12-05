@@ -23,7 +23,7 @@ const NUMBERS: &str = concat!(
     "clone:56:220 clone3:435:435 ",
     // Linux probe rows. The measured x86-only dup2, getpgrp, and readlink
     // have no AArch64 syscall or libc::SYS_* constant; '-' excludes each there.
-    "accept4:288:242 bind:49:200 connect:42:203 dup2:33:- getpgrp:111:- getpid:39:172 getsockopt:55:209 kill:62:129 listen:50:201 pipe2:293:59 readlink:89:- recvfrom:45:207 rt_sigprocmask:14:135 sendto:44:206 setpgid:109:154 socket:41:198 waitid:247:95 ",
+    "accept:43:202 shutdown:48:210 accept4:288:242 bind:49:200 connect:42:203 dup2:33:- getpgrp:111:- getpid:39:172 getsockopt:55:209 kill:62:129 listen:50:201 pipe2:293:59 readlink:89:- recvfrom:45:207 rt_sigprocmask:14:135 sendto:44:206 setpgid:109:154 socket:41:198 waitid:247:95 ",
     // Chain network stack. `sendmmsg` is glibc DNS; `setsockopt` is argument-checked.
     // `open`, `stat`, and `lstat` are the x86_64 musl 1.2.5 forms of `openat`,
     // `statx`, and `newfstatat`. aarch64 musl has none of those three.
@@ -146,13 +146,56 @@ pub(super) fn engine_program(admitted: &AdmittedRights, arch: AuditArch) -> Vec<
         jump(0x15, number("socketpair", arch).unwrap(), 0, 1),
         stmt(6, DENY),
     ]);
-    // send() uses sendto with no destination. Check both halves of both words.
-    code.push(jump(0x15, number("sendto", arch).unwrap(), 0, 13));
+    // libc send/recv use sendto/recvfrom with no peer address.
+    for name in ["sendto", "recvfrom"] {
+        code.extend(null_peer_rule(number(name, arch).unwrap()));
+    }
+    // SOL_SOCKET: SO_ERROR for connection state; the four server options
+    // cover address reuse and receive/send deadlines.
+    code.extend([
+        jump(0x15, number("getsockopt", arch).unwrap(), 0, 6),
+        stmt(0x20, 24),
+        jump(0x15, 1, 0, 3),
+        stmt(0x20, 32),
+        jump(0x15, 4, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
+    code.extend([
+        jump(0x15, number("setsockopt", arch).unwrap(), 0, 9),
+        stmt(0x20, 24),
+        jump(0x15, 1, 0, 6),
+        stmt(0x20, 32),
+        jump(0x15, 2, 3, 0),
+        jump(0x15, 15, 2, 0),
+        jump(0x15, 20, 1, 0),
+        jump(0x15, 21, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
+    // Only a Unix stream socket can bind the admitted engine endpoint.
+    // Reload the syscall number before the frozen thread/domain rules.
+    code.extend([
+        jump(0x15, number("socket", arch).unwrap(), 0, 6),
+        stmt(0x20, 24),
+        stmt(0x54, !0x80800),
+        jump(0x15, 1, 0, 2),
+        stmt(0x20, 32),
+        jump(0x15, 0, 1, 0),
+        stmt(6, DENY),
+        stmt(0x20, 0),
+    ]);
+    code.extend(thread_argument_rules(arch));
+    code
+}
+
+#[cfg(any(all(target_os = "linux", not(elastos_unsupported_os_check)), test))]
+fn null_peer_rule(nr: u32) -> Vec<Instruction> {
+    let mut code = vec![jump(0x15, nr, 0, 13)];
     for offset in [48, 52, 56, 60] {
         code.extend([stmt(0x20, offset), jump(0x15, 0, 1, 0), stmt(6, DENY)]);
     }
     code.push(stmt(6, ALLOW));
-    code.extend(thread_argument_rules(arch));
     code
 }
 
@@ -362,7 +405,7 @@ mod tests {
         for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
             let engine = engine_program(&engine, arch);
             let provider = program(RuntimeProviderId::Model, &admit_committed(RuntimeProviderId::Model), arch);
-            for name in ["bind", "listen", "accept4", "setpgid", "waitid", "getpgrp", "dup2", "pipe2"] {
+            for name in ["bind", "listen", "accept", "accept4", "setpgid", "waitid", "getpgrp", "dup2", "pipe2"] {
                 if let Some(nr) = number(name, arch) { assert_eq!(interpret(&provider, nr, [0;6], audit), DENY, "provider {name}"); }
             }
             for name in ["dup2", "getpgrp", "pipe2", "setpgid", "waitid", "rename", "renameat"] {
@@ -400,15 +443,40 @@ mod tests {
         let admitted = super::super::rights::admit_engine(&manifest.authority.unwrap()).unwrap();
         for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
             let code = engine_program(&admitted, arch);
-            for name in ["connect", "recvfrom", "getsockopt", "socketpair"] {
+            for name in ["connect", "socketpair", "recvmsg"] {
                 assert_eq!(interpret(&code, number(name, arch).unwrap(), [1, 1, 0, 0, 0, 0], audit), DENY, "{name}");
             }
-            let sendto = number("sendto", arch).unwrap();
+            assert!(code.len() <= 256, "{arch:?}: {}", code.len());
+            let sendmsg = match arch { AuditArch::X86_64 => 46, AuditArch::Aarch64 => 211 };
+            assert_eq!(interpret(&code, sendmsg, [0;6], audit), DENY);
+            for name in ["accept", "accept4", "shutdown"] {
+                if let Some(nr) = number(name, arch) {
+                    assert_eq!(interpret(&code, nr, [0;6], audit), ALLOW);
+                }
+            }
+            for option in [2,15,20,21] {
+                assert_eq!(interpret(&code, number("setsockopt", arch).unwrap(), [1,1,option,0,0,0], audit), ALLOW);
+            }
+            for (level, option) in [(1,26),(6,1)] {
+                assert_eq!(interpret(&code, number("setsockopt", arch).unwrap(), [1,level,option,0,0,0], audit), DENY);
+            }
+            assert_eq!(interpret(&code, number("getsockopt", arch).unwrap(), [1,1,4,0,0,0], audit), ALLOW);
+            for (level, option) in [(1,2),(6,4)] {
+                assert_eq!(interpret(&code, number("getsockopt", arch).unwrap(), [1,level,option,0,0,0], audit), DENY);
+            }
+            for kind in [1, 1|0x800|0x80000] {
+                assert_eq!(interpret(&code, number("socket", arch).unwrap(), [1,kind,0,0,0,0], audit), ALLOW);
+            }
+            assert_eq!(interpret(&code, number("socket", arch).unwrap(), [1,2,0,0,0,0], audit), DENY);
+            assert_eq!(interpret(&code, number("socket", arch).unwrap(), [1,1,1,0,0,0], audit), DENY);
+            for name in ["sendto", "recvfrom"] {
+            let sendto = number(name, arch).unwrap();
             assert_eq!(interpret(&code, sendto, [0;6], audit), ALLOW);
             for index in [4,5] { for value in [1, 1 << 32] {
                 let mut args = [0;6]; args[index] = value;
-                assert_eq!(interpret(&code, sendto, args, audit), DENY, "destination word {index} {value}");
+                assert_eq!(interpret(&code, sendto, args, audit), DENY, "{name} destination word {index} {value}");
             } }
+            }
         }
     }
 

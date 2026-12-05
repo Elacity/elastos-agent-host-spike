@@ -59,6 +59,7 @@ impl Child {
     }
 
     /// The watcher retains its one reap on macOS; Linux signals its owned child.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn request_stop(&self) {
         #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
         self.stop_channel

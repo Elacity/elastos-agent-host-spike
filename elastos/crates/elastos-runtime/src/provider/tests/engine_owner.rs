@@ -909,6 +909,8 @@ async fn stop_waits_for_payload_after_reap_and_cleanup_retry_keeps_owner() {
             retry_unhealthy: false,
             reaped: false,
             reaper_lost: false,
+            retry_at: None,
+            retry_delay: Duration::from_millis(25),
             deadline: Instant::now(),
         };
         let mut stop = tokio::spawn(async move {
@@ -1147,13 +1149,19 @@ async fn r9_dynamic_engine_loads_host_libstdcpp_under_the_engine_plan() {
     let (socket, generation) = owner.ensure("slot-a").await.unwrap();
     assert_eq!(
         ready(
-            socket,
+            socket.clone(),
             generation,
             owner.assigned("slot-a").await.unwrap().alias.clone()
         )
         .await,
         Probe::Ready
     );
+    let response = broker_request(
+        socket.to_str().unwrap(),
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(response.contains("\"answer\":\"answer\""), "{response}");
     owner.release(None).await.unwrap();
 }
 
@@ -1647,6 +1655,8 @@ async fn r19_stop_keeps_lost_reaper_failure_on_retry() {
         retry_unhealthy: false,
         reaped: false,
         reaper_lost: false,
+        retry_at: None,
+        retry_delay: Duration::from_millis(25),
         deadline: Instant::now(),
     };
     for _ in 0..2 {
@@ -1766,11 +1776,18 @@ async fn r24_busy_warm_probe_and_disconnected_waiter_keep_engine_alive() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     drop(receive);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(750)).await;
     assert_eq!(
         local_model_broker::process_birth(first.1 .0),
         Some(first.1 .1)
     );
+    assert_eq!(first, owner.ensure("slot-a").await.unwrap());
+    let response = broker_request(
+        first.0.to_str().unwrap(),
+        b"POST /slow-on-probe HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"));
     assert_eq!(first, owner.ensure("slot-a").await.unwrap());
     owner.release(None).await.unwrap();
 }
@@ -1983,4 +2000,64 @@ async fn r27_health_probe_distinguishes_timeout_from_definitive_failure() {
         health_check(std::future::pending()).await,
         Probe::BusyTimeout
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn r30_closing_checks_back_off_and_release_stays_responsive_after_reaper_loss() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let watcher = unsafe { libc::fork() };
+    assert!(watcher >= 0);
+    if watcher == 0 {
+        unsafe { libc::_exit(0) }
+    }
+    let mut process = elastos_provider_fence::ForkChild::start(watcher).unwrap();
+    let (sender, receiver) = oneshot::channel();
+    *process.status_mut() = receiver;
+    let bind = tempfile::tempdir().unwrap();
+    let pid = std::process::id();
+    let mut running = Running {
+        offer: owner.assigned("slot-a").await.unwrap(),
+        child: child::Child::with_test_reaper(
+            process,
+            (pid, local_model_broker::process_birth(pid).unwrap()),
+        ),
+        socket: bind.path().join("engine.sock"),
+        _bind: bind,
+        ready: true,
+        closing: true,
+        retry_unhealthy: false,
+        reaped: false,
+        reaper_lost: false,
+        retry_at: None,
+        retry_delay: Duration::from_millis(25),
+        deadline: Instant::now(),
+    };
+    for millis in [25, 50, 100, 200, 400, 800, 1600, 3200, 5000, 5000] {
+        let now = Instant::now();
+        assert!(!running.try_finish_stop().unwrap());
+        assert_eq!(running.retry_at, Some(now + Duration::from_millis(millis)));
+        tokio::time::advance(Duration::from_millis(millis)).await;
+    }
+    let now = Instant::now();
+    assert!(running
+        .stop()
+        .await
+        .unwrap_err()
+        .contains("cleanup pending"));
+    assert_eq!(Instant::now(), now, "Release waited for a full stop budget");
+    drop(sender);
+    assert!(running
+        .try_finish_stop()
+        .unwrap_err()
+        .contains("reaper lost"));
+    let retry_at = running.retry_at;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(!running.try_finish_stop().unwrap());
+    assert_eq!(
+        running.retry_at, retry_at,
+        "lost reaper scheduled another retry"
+    );
+    assert!(running.stop().await.unwrap_err().contains("reaper lost"));
+    owner.release(None).await.unwrap();
 }

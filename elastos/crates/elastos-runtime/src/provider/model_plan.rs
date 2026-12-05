@@ -1,11 +1,15 @@
 //! The model provider owns its journal and reads a metadata projection only.
-use super::{bridge::ProviderConfig, os_entry::CheckedDirectory};
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use super::bridge::ProviderConfig;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::os_entry::CheckedDirectory;
 #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
 use std::collections::BTreeSet;
+use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::{
-    fs,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::Path,
 };
 
 pub(super) struct ModelInputs {
@@ -13,6 +17,7 @@ pub(super) struct ModelInputs {
     pub sockets: Vec<PathBuf>,
 }
 impl ModelInputs {
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(super) fn new(config: &ProviderConfig, sockets: Vec<PathBuf>) -> Result<Self, String> {
         let base = Path::new(&config.base_path);
         if fs::canonicalize(base).ok().as_deref() != Some(base) {
@@ -56,6 +61,7 @@ impl ModelInputs {
             sockets,
         })
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn root(&self) -> CheckedDirectory<'_> {
         CheckedDirectory {
             path: &self.roots[0].0,

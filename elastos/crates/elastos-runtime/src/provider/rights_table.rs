@@ -51,7 +51,7 @@ pub(super) static ENGINE_RIGHTS: &[RightRow] = &[
             r#"(allow file-read* file-write* (literal (param "ENGINE_SOCKET")))"#,
             r#"(allow network-bind (literal (param "ENGINE_SOCKET")))"#,
         ],
-        linux_syscalls: "execve execveat openat2 openat read pread64 fstat newfstatat getdents64 bind listen accept4",
+        linux_syscalls: "execve execveat openat2 openat read pread64 fstat newfstatat getdents64 bind listen accept accept4",
     },
 ];
 
@@ -200,7 +200,7 @@ mod tests {
         let row = ENGINE_RIGHTS.iter().find(|row| row.id == "engine").unwrap();
         assert_eq!(authority.engine_rights[0].id, row.id);
         assert_eq!(authority.engine_rights[0].rules, row.rules);
-        assert_eq!(row.linux_syscalls, "execve execveat openat2 openat read pread64 fstat newfstatat getdents64 bind listen accept4");
+        assert_eq!(row.linux_syscalls, "execve execveat openat2 openat read pread64 fstat newfstatat getdents64 bind listen accept accept4");
         for provider in [
             RuntimeProviderId::Did,
             RuntimeProviderId::Wallet,

@@ -57,6 +57,8 @@ struct Running {
     retry_unhealthy: bool,
     reaped: bool,
     reaper_lost: bool,
+    retry_at: Option<Instant>,
+    retry_delay: Duration,
     deadline: Instant,
 }
 fn remove_engine_socket(socket: &std::path::Path) -> Result<(), String> {
@@ -79,11 +81,52 @@ impl Running {
     fn socket(&self) -> PathBuf {
         self.socket.clone()
     }
+    fn defer_stop_check(&mut self) {
+        self.retry_at = Some(Instant::now() + self.retry_delay);
+        self.retry_delay = (self.retry_delay * 2).min(Duration::from_secs(5));
+    }
+    fn try_finish_stop(&mut self) -> Result<bool, String> {
+        if self.reaper_lost {
+            return Ok(false);
+        }
+        self.defer_stop_check();
+        let reaped = if self.reaped {
+            false
+        } else {
+            match self.child.process.status_mut().try_recv() {
+                Ok(_) => true,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.reaper_lost = true;
+                    return Err("engine release refused: reaper lost".into());
+                }
+                Err(oneshot::error::TryRecvError::Empty) => false,
+            }
+        };
+        if !reaped && !self.reaped {
+            return Ok(false);
+        }
+        self.child.process.mark_reaped();
+        self.reaped = true;
+        let generation = self.child.payload_generation;
+        if local_model_broker::process_birth(generation.0) == Some(generation.1) {
+            return Ok(false);
+        }
+        remove_engine_socket(&self.socket)?;
+        Ok(self.reaped)
+    }
     async fn stop(&mut self) -> Result<(), String> {
         if self.reaper_lost {
             return Err("engine release refused: reaper lost".into());
         }
+        if self.closing {
+            return if self.try_finish_stop()? {
+                Ok(())
+            } else {
+                Err("engine release refused: cleanup pending".into())
+            };
+        }
         self.closing = true;
+        self.defer_stop_check();
         self.child.request_stop();
         let generation = self.child.payload_generation;
         let socket = self.socket();
@@ -97,11 +140,9 @@ impl Running {
         tokio::pin!(timeout);
         loop {
             let gone = local_model_broker::process_birth(generation.0) != Some(generation.1);
-            if gone {
+            if gone && self.reaped {
                 remove_engine_socket(&socket)?;
-                if self.reaped {
-                    return Ok(());
-                }
+                return Ok(());
             }
             tokio::select! {
                 status = self.child.process.status_mut(), if !self.reaped => {
@@ -482,6 +523,8 @@ fn launch(
         retry_unhealthy: false,
         reaped: false,
         reaper_lost: false,
+        retry_at: None,
+        retry_delay: Duration::from_millis(25),
         deadline,
     })
 }
@@ -575,6 +618,7 @@ async fn actor(
     let mut deferred: std::collections::VecDeque<(Arc<Offer>, EnsureReply)> =
         std::collections::VecDeque::new();
     let mut ticks = tokio::time::interval(Duration::from_millis(25));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut health: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Probe> + Send>>> =
         None;
     loop {
@@ -765,18 +809,23 @@ async fn actor(
                     break;
                 }
             },
-            _ = ticks.tick() => {
+            _ = ticks.tick(), if !running.as_ref().is_some_and(|r| r.reaper_lost) => {
                 waiters.retain(|reply| !reply.is_closed());
                 deferred.retain(|(_, reply)| !reply.is_closed());
                 if waiters.is_empty() {
                     if let Some((_, _, cancelled)) = &launching { cancelled.store(true, std::sync::atomic::Ordering::Release); }
                 }
                 if let Some(r) = running.as_mut() {
+                    if r.reaper_lost { continue; }
+                    if r.closing {
+                        if r.retry_at.is_none_or(|at| Instant::now() >= at) && r.try_finish_stop() == Ok(true) { running = None; health = None; }
+                        continue;
+                    }
                     let failed = r.child.process.exit_watch().borrow().is_some();
                     let abandoned = !r.ready && !r.retry_unhealthy && waiters.is_empty();
                     let expired = !r.ready && !r.retry_unhealthy && Instant::now() >= r.deadline;
                     let pressure = !failed && !r.closing && r.ready && waiters.is_empty() && active.load(std::sync::atomic::Ordering::Acquire) == 0 && Instant::now() >= pressure_check && { pressure_check = Instant::now() + Duration::from_secs(1); read_memory().is_ok_and(|memory| memory.pressure == elastos_common::local_engine::MemoryPressure::Critical) };
-                    if failed || abandoned || expired || pressure || r.closing {
+                    if failed || abandoned || expired || pressure {
                         let retry = failed && r.retry_unhealthy && !abandoned && !r.closing && !waiters.is_empty();
                         let offer = r.offer.clone();
                         let result = r.stop().await;

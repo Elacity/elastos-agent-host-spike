@@ -104,18 +104,25 @@ int main(int argc, char **argv) {
     address.sun_family = AF_UNIX;
     if (strlen(socket_path) >= sizeof address.sun_path) return 84;
     strcpy(address.sun_path, socket_path);
+#ifdef __linux__
+    int enabled = 1, socket_error = -1; socklen_t option_size = sizeof socket_error;
+    if (setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof enabled) ||
+        getsockopt(server, SOL_SOCKET, SO_ERROR, &socket_error, &option_size) || socket_error) return 92;
+    int datagram = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (datagram >= 0 || errno != EACCES) return 93;
+    if (connect(server, (struct sockaddr *)&address, sizeof address) != -1 || errno != EACCES) return 94;
+    if (sendto(server, "x", 1, 0, (struct sockaddr *)&address, sizeof address) != -1 || errno != EACCES) return 95;
+    socklen_t address_size = sizeof address;
+    if (recvfrom(server, &enabled, 1, 0, (struct sockaddr *)&address, &address_size) != -1 || errno != EACCES) return 96;
+#endif
     if (bind(server, (struct sockaddr *)&address, sizeof address) || listen(server, 16)) return 85;
     int exit_on_probe = 0, slow_on_probe = 0, wrong_alias = 0;
     for (;;) {
-#ifdef __linux__
-        int client = accept4(server, 0, 0, 0);
-#else
         int client = accept(server, 0, 0);
-#endif
         if (client < 0) return 86;
         char request[8192] = {0}; int size = 0;
         while (size < (int)sizeof request - 1) {
-            int count = read(client, request + size, 1);
+            int count = recv(client, request + size, 1, 0);
             if (count <= 0) break;
             size += count; request[size] = 0;
             if (strstr(request, "\r\n\r\n")) break;
@@ -134,12 +141,14 @@ int main(int argc, char **argv) {
         if (!strncmp(request, "POST /slow-on-probe ", 20)) slow_on_probe=1;
         if (!strncmp(request, "POST /wrong-alias ", 18)) wrong_alias=1;
         if (!strncmp(request, "POST /exit-on-probe ", 20)) exit_on_probe = 1;
-        if (request[0] == 'P') { char byte; for (int i=0;i<2;i++) if (read(client,&byte,1)!=1) return 87; }
+        if (request[0] == 'P') { char byte; for (int i=0;i<2;i++) if (recv(client,&byte,1,0)!=1) return 87; }
         char body[512], reply[1024];
         if (!strncmp(request, "GET /v1/models ", 15))
             snprintf(body, sizeof body, "{\"data\":[{\"id\":\"%s\"}],\"probes\":%d,\"creation\":%d}", wrong_alias ? "wrong-alias" : alias, probes, process_creation_probe());
         else strcpy(body, "{\"answer\":\"answer\"}");
         int length = snprintf(reply, sizeof reply, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n%s", (unsigned long)strlen(body), body);
-        write(client, reply, length); close(client);
+        ssize_t sent = send(client, reply, length, 0);
+        if (sent != length && !(sent < 0 && (errno == EPIPE || errno == ECONNRESET))) return 91;
+        shutdown(client, SHUT_RDWR); close(client);
     }
 }

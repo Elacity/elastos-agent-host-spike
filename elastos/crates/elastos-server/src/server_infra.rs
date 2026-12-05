@@ -1369,6 +1369,22 @@ async fn start_did_provider_for_server(
     Ok(())
 }
 
+async fn settle_model_startup(
+    bridge: &provider::ProviderBridge,
+    registry: &provider::ProviderRegistry,
+    startup: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let result = startup.await;
+    if result.is_err() {
+        let _ = bridge.shutdown().await;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        registry.clear_local_model_ownership().await;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = registry;
+    }
+    result
+}
+
 async fn setup_server_infrastructure_impl(
     spawn_host_providers: bool,
     ipfs_role: elastos_server::ipfs::IpfsHostRole,
@@ -1816,14 +1832,8 @@ async fn setup_server_infrastructure_impl(
                     match bridge_result {
                         Ok((bridge, local_sockets, confined_config, hosted_listener)) => {
                             #[cfg(unix)]
-                            if model_config.extra["offers"] != confined_config.extra["offers"] {
-                                api::publish_model_offer_projection(
-                                    &data_dir,
-                                    confined_config.extra["offers"].as_array().ok_or_else(
-                                        || anyhow::anyhow!("model offers unavailable"),
-                                    )?,
-                                )?;
-                            }
+                            let projection_changed =
+                                model_config.extra["offers"] != confined_config.extra["offers"];
                             model_config = confined_config;
                             #[cfg(any(target_os = "macos", target_os = "linux"))]
                             if let Some((sockets, vacant)) = local_sockets {
@@ -1859,24 +1869,35 @@ async fn setup_server_infrastructure_impl(
                                     tracing::warn!(%error, "model hosted egress broker unavailable");
                                 }
                             }
-                            let startup = async {
-                                #[cfg(unix)]
-                                api::settle_pending_model_startup(
-                                    &data_dir,
-                                    &bridge,
-                                    &provider_registry,
-                                    &model_config,
-                                    worker.as_ref(),
-                                )
-                                .await?;
-                                start_model_provider(
-                                    &provider_registry,
-                                    bridge.clone(),
-                                    MODEL_PROVIDER_STATUS_TIMEOUT,
-                                )
-                                .await
-                            }
-                            .await;
+                            let startup =
+                                settle_model_startup(&bridge, &provider_registry, async {
+                                    #[cfg(unix)]
+                                    if projection_changed {
+                                        api::publish_model_offer_projection(
+                                            &data_dir,
+                                            model_config.extra["offers"].as_array().ok_or_else(
+                                                || anyhow::anyhow!("model offers unavailable"),
+                                            )?,
+                                        )?;
+                                    }
+
+                                    #[cfg(unix)]
+                                    api::settle_pending_model_startup(
+                                        &data_dir,
+                                        &bridge,
+                                        &provider_registry,
+                                        &model_config,
+                                        worker.as_ref(),
+                                    )
+                                    .await?;
+                                    start_model_provider(
+                                        &provider_registry,
+                                        bridge.clone(),
+                                        MODEL_PROVIDER_STATUS_TIMEOUT,
+                                    )
+                                    .await
+                                })
+                                .await;
                             match startup {
                                 Ok(()) => {
                                     #[cfg(unix)]
@@ -1892,9 +1913,6 @@ async fn setup_server_infrastructure_impl(
                                     tracing::info!("model-provider capsule from {}", path.display())
                                 }
                                 Err(_) => {
-                                    let _ = bridge.shutdown().await;
-                                    #[cfg(any(target_os = "macos", target_os = "linux"))]
-                                    provider_registry.clear_local_model_ownership().await;
                                     tracing::warn!("Skipping model-provider because startup failed")
                                 }
                             }
@@ -5645,6 +5663,60 @@ fn main() {
             assert_eq!(requests[0]["op"], "status");
             assert_eq!(requests[1]["op"], "shutdown");
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r30_partial_admission_projection_failure_settles_bridge_and_ownership() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join("providers"),
+            b"projection write obstruction",
+        )
+        .unwrap();
+        let registry = provider::ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("accepted".into(), "/engine.sock".into())]),
+                vec![],
+            )
+            .await;
+        let (bridge, process) =
+            test_provider_bridge(serde_json::json!({"status":"ok"}), Duration::ZERO);
+        let result = settle_model_startup(&bridge, &registry, async {
+            api::publish_model_offer_projection(
+                home.path(),
+                &[serde_json::json!({"id":"accepted"})],
+            )?;
+            panic!("provider startup reached after projection write failure");
+        })
+        .await;
+        // Home consumes this provider-local error and continues its setup.
+        assert!(result.is_err());
+        drop(bridge);
+        let requests = tokio::time::timeout(Duration::from_secs(2), process)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["op"], "shutdown");
+        let mut config = provider::BridgeProviderConfig {
+            extra: serde_json::json!({"offers":[{"id":"accepted", "adapter":{"kind":"local_llama_cpp_text"}}]}),
+            ..Default::default()
+        };
+        let original = config.extra.clone();
+        registry
+            .apply_local_model_sockets(&mut config)
+            .await
+            .unwrap();
+        assert_eq!(
+            config.extra, original,
+            "failed startup retained socket ownership"
+        );
+        assert!(registry
+            .registration_for_uri("elastos://model/offers")
+            .await
+            .is_none());
     }
 
     #[tokio::test]
