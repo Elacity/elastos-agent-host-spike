@@ -18522,10 +18522,10 @@ async fn assert_child_frame_admits(app: &axum::Router, token: &str) {
 }
 
 #[cfg(unix)]
-async fn assert_child_frame_refuses_guest_session(app: &axum::Router, token: &str) {
+async fn assert_child_frame_refuses_proof_binding(app: &axum::Router, token: &str, reason: &str) {
     let (status, body) = frame_body(app, token, "app=documents").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body, "guest session");
+    assert_eq!(body, reason);
     let (status, body) = press_body(
         app,
         token,
@@ -18534,7 +18534,7 @@ async fn assert_child_frame_refuses_guest_session(app: &axum::Router, token: &st
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body, "guest session");
+    assert_eq!(body, reason);
 }
 
 #[cfg(unix)]
@@ -18632,7 +18632,8 @@ async fn child_runtime_home_v2_frame_admits_parent_passkey() {
             .unwrap();
         principal.proof_binding_id = "proof:passkey:missing".to_string();
     });
-    assert_child_frame_refuses_guest_session(&app, &other.home_token).await;
+    assert_child_frame_refuses_proof_binding(&app, &other.home_token, "unreadable proof binding")
+        .await;
 
     let owner_id = owner.principal_id.clone();
     let guest_id = guest.principal_id.clone();
@@ -18654,6 +18655,8 @@ async fn child_runtime_home_v2_frame_admits_parent_passkey() {
         state.principals[guest_index].proof_binding = owner_binding.clone();
         state.principals[guest_index].proof_binding_id = owner_binding.id();
     });
-    assert_child_frame_refuses_guest_session(&app, &owner.home_token).await;
-    assert_child_frame_refuses_guest_session(&app, &guest.home_token).await;
+    assert_child_frame_refuses_proof_binding(&app, &owner.home_token, "mismatched proof binding")
+        .await;
+    assert_child_frame_refuses_proof_binding(&app, &guest.home_token, "mismatched proof binding")
+        .await;
 }

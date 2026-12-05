@@ -1165,6 +1165,12 @@ impl ActivationStop {
         !calls.open.is_empty()
     }
 
+    /// A stop is staged while a ticket is open, and committed once the flag
+    /// is raised. The watcher may still be writing `ended_at`.
+    fn is_stopping(&self) -> bool {
+        self.flag.requested.load(Ordering::Acquire) || self.any_open()
+    }
+
     fn withdraw(&self, id: u64) {
         let mut calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
         calls.open.remove(&id);
@@ -5096,6 +5102,20 @@ impl Runtime {
         Ok(())
     }
 
+    /// The turn this person's Documents opens share. A turn that only the map
+    /// still holds is dropped, except the principal being asked for.
+    fn documents_turn_for_principal(&self, principal: &str) -> LaunchTurn {
+        let mut turns = self
+            .documents_turns
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        turns.retain(|id, turn| id == principal || Arc::strong_count(turn) > 1);
+        turns
+            .entry(principal.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     /// The turn for this person's Documents opens, when this start is one.
     /// Other capsules do not take it. The caller holds it across replacement
     /// and registration, then drops it.
@@ -5111,17 +5131,7 @@ impl Runtime {
             return None;
         }
         let principal = principal?;
-        let mut turns = self
-            .documents_turns
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        turns.retain(|id, turn| id == principal || Arc::strong_count(turn) > 1);
-        Some(
-            turns
-                .entry(principal.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone(),
-        )
+        Some(self.documents_turn_for_principal(principal))
     }
 
     /// A document open replaces every live Documents resident for this person.
@@ -5149,21 +5159,65 @@ impl Runtime {
         self.stop_documents_residents(principal).await
     }
 
+    fn activation_is_stopping(&self, id: &str) -> bool {
+        self.activation_stops
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(id)
+            .is_some_and(|stop| stop.is_stopping())
+    }
+
+    /// A resident that is still starting or running, and whose stop is neither
+    /// open nor committed. An ended row stays listed for retention, so a
+    /// launch must not treat that row as live.
+    async fn live_unstopping_capsule(&self, id: &str) -> Option<RunningCapsuleInfo> {
+        if let Some(component) = &self.component_provider {
+            component.reap_joined_residents().await;
+        }
+        let (info, removed, stopping) = {
+            let mut capsules = self.running_capsules.write().await;
+            let removed = prune_ended(&mut capsules, std::time::Instant::now());
+            let info = capsules.get(id).cloned();
+            let stopping = self
+                .activation_stops
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(id)
+                .is_some_and(|stop| stop.is_stopping());
+            (info, removed, stopping)
+        };
+        self.purge_unknown_sessions(&removed);
+        info.filter(|info| {
+            info.ended_at.is_none()
+                && matches!(info.status.as_str(), CAPSULE_STARTING | CAPSULE_RUNNING)
+                && !stopping
+        })
+    }
+
     /// Dock and Launcher name the capsule, not a file. Keep one live resident
     /// when the person already has one. Keep the one whose frame is showing.
+    /// This holds the person's Documents turn, the same turn a file open holds
+    /// while it replaces that resident, and it will not return a resident
+    /// whose stop is open or committed.
     pub(crate) async fn reuse_documents_resident(
         &self,
         principal: &crate::resource_bridge::BridgePrincipal,
     ) -> Result<Option<RunningCapsuleInfo>> {
+        let turn = self.documents_turn_for_principal(principal.principal_str());
+        let _documents_guard = turn.lock().await;
         let live = self
             .live_documents_matching(|id| principal.same_id(id))
             .await;
-        if live.is_empty() {
+        let running: Vec<_> = live
+            .into_iter()
+            .filter(|info| !self.activation_is_stopping(&info.id))
+            .collect();
+        if running.is_empty() {
             return Ok(None);
         }
-        let mut keep = live[live.len() - 1].clone();
+        let mut keep = running[running.len() - 1].clone();
         if let Some(component) = &self.component_provider {
-            for info in live.iter().rev() {
+            for info in running.iter().rev() {
                 if component
                     .read_v2_frame(info.principal.as_deref(), &info.id)
                     .await
@@ -5174,12 +5228,12 @@ impl Runtime {
                 }
             }
         }
-        for info in &live {
+        for info in &running {
             if info.id != keep.id {
                 self.stop_capsule_with_reason(&info.id, "replaced").await?;
             }
         }
-        Ok(self.get_capsule(&keep.id).await)
+        Ok(self.live_unstopping_capsule(&keep.id).await)
     }
 
     /// The end of every start, and the one place in this file that fills a
@@ -11317,6 +11371,188 @@ pub(crate) mod tests {
         assert!(outline.contains("Document outline"), "{outline}");
         runtime.stop_capsule_by_id(&survivor).await.unwrap();
         runtime.stop_capsule_by_id(other).await.unwrap();
+    }
+
+    /// A Documents resident whose watcher is held before it records the end.
+    /// The pause is armed before the watcher starts, so `ended_at` stays empty
+    /// through a stop that is staged and then committed.
+    #[cfg(unix)]
+    async fn start_documents_resident_paused_at_outcome(
+    ) -> (Arc<Runtime>, CapsuleHandle, tempfile::TempDir, WatchHold) {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            LocalFSProvider::new(temp.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let component = Arc::new(ComponentProvider::new());
+        let runtime =
+            Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
+        let pause = runtime.arm_watch_pause_for_test("outcome");
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("documents")).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        let handle = component
+            .load_admitted(v2_home_bytes("stay"), manifest)
+            .await
+            .unwrap();
+        let id = handle.id.0.clone();
+        runtime
+            .hold_launch_context(&handle, Some("person:local:resident".into()), None)
+            .await;
+        runtime
+            .register_capsule(RunningCapsuleInfo {
+                id: id.clone(),
+                name: "documents".into(),
+                status: CAPSULE_STARTING.to_string(),
+                capsule_type: handle.manifest.capsule_type.clone(),
+                handle: Some(handle.clone()),
+                session_id: id,
+                principal: Some("person:local:resident".into()),
+                cause: None,
+                ended_at: None,
+            })
+            .await;
+        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        runtime.watch_activation(handle.id.clone(), handle.clone(), component, held);
+        (Arc::new(runtime), handle, temp, pause)
+    }
+
+    /// A direct stop, staged and then committed, is not a resident Dock can
+    /// launch. The row is still `running` with no `ended_at` in both windows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reuse_documents_resident_refuses_a_stop_in_progress() {
+        let principal = "person:local:resident";
+        let (runtime, handle, _temp, pause) = start_documents_resident_paused_at_outcome().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), pause.entered.notified())
+            .await
+            .expect("the watcher did not reach the outcome");
+        let id = handle.id.0.clone();
+        let running = runtime.get_capsule(&id).await.unwrap();
+        assert_eq!(running.status, CAPSULE_RUNNING);
+        assert!(running.ended_at.is_none());
+        let person = BridgePrincipal::for_test(principal);
+        let hold = runtime.arm_provider_stop_hold(&id);
+        let gate = runtime.arm_committed_stop_gate(&id);
+        let stopping = Arc::clone(&runtime);
+        let stop_id = id.clone();
+        let task =
+            tokio::spawn(async move { stopping.stop_capsule_with_reason(&stop_id, "user").await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered())
+            .await
+            .expect("the stop did not reach the provider");
+        let staged = runtime.get_capsule(&id).await.unwrap();
+        assert_eq!(staged.status, CAPSULE_RUNNING);
+        assert!(staged.ended_at.is_none(), "{staged:?}");
+        assert!(!runtime.activation_stop_requested_for_test(&id));
+        let reused = runtime.reuse_documents_resident(&person).await.unwrap();
+        assert!(reused.is_none(), "a staged stop was launched: {reused:?}");
+        hold.release_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered())
+            .await
+            .expect("the stop did not commit");
+        let committed = runtime.get_capsule(&id).await.unwrap();
+        assert_eq!(committed.status, CAPSULE_RUNNING);
+        assert!(committed.ended_at.is_none(), "{committed:?}");
+        assert!(runtime.activation_stop_requested_for_test(&id));
+        let reused = runtime.reuse_documents_resident(&person).await.unwrap();
+        assert!(
+            reused.is_none(),
+            "a committed stop was launched: {reused:?}"
+        );
+        gate.release();
+        pause.release.notify_one();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the stop did not finish")
+            .expect("the stop task")
+            .expect("the stop")
+            .expect("the entry");
+        assert!(ended.ended_at.is_some(), "{ended:?}");
+    }
+
+    /// A file open that is replacing resident A holds the Documents turn.
+    /// Dock reuse waits for that turn and then returns the new resident.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reuse_documents_resident_waits_for_the_replacement() {
+        let principal = "person:local:resident";
+        let (runtime, component, first, _temp) =
+            start_v2_home(v2_home_bytes("stay"), "documents", false).await;
+        let running = wait_v2_status(&runtime, first.id.as_str(), true).await;
+        assert_eq!(running.status, CAPSULE_RUNNING);
+        let hold = runtime.arm_provider_stop_hold(first.id.as_str());
+        let runtime = Arc::new(runtime);
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("documents")).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        let mut second = component
+            .load_admitted(v2_home_bytes("stay"), manifest)
+            .await
+            .unwrap();
+        let second_id = second.id.0.clone();
+        component
+            .set_launch_document(&second.id, "localhost://documents/next.md".into())
+            .await
+            .unwrap();
+        let replacing = Arc::clone(&runtime);
+        let start = tokio::spawn(async move {
+            replacing
+                .start_loaded(
+                    component,
+                    &mut second,
+                    Vec::new(),
+                    Some(principal.to_string()),
+                    None,
+                    LaunchMode::Detached,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered())
+            .await
+            .expect("the replacement did not stop the resident");
+        let during = runtime.get_capsule(first.id.as_str()).await.unwrap();
+        assert_eq!(during.status, CAPSULE_RUNNING);
+        assert!(during.ended_at.is_none(), "{during:?}");
+        let reusing = Arc::clone(&runtime);
+        let reuse_task = tokio::spawn(async move {
+            reusing
+                .reuse_documents_resident(&BridgePrincipal::for_test(principal))
+                .await
+        });
+        let answered = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            while !reuse_task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        if answered.is_ok() {
+            let early = reuse_task.await;
+            panic!("reuse returned while the replacement held the Documents turn: {early:?}");
+        }
+        hold.release_one();
+        start
+            .await
+            .expect("the replacement task")
+            .expect("the replacement");
+        let reused = reuse_task
+            .await
+            .expect("the reuse task")
+            .expect("the reuse");
+        let kept = reused.expect("the replacement stays live");
+        assert_eq!(kept.id, second_id);
+        assert_ne!(kept.id, first.id.0);
+        assert!(kept.ended_at.is_none(), "{kept:?}");
+        assert!(matches!(
+            kept.status.as_str(),
+            CAPSULE_STARTING | CAPSULE_RUNNING
+        ));
+        let ended = runtime.get_capsule(first.id.as_str()).await.unwrap();
+        assert!(ended.ended_at.is_some(), "{ended:?}");
+        runtime.stop_capsule_by_id(&second_id).await.unwrap();
     }
 
     /// Loads a v2 guest, registers it, and lets the watcher start it.

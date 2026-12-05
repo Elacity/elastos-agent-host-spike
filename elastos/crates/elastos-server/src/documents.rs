@@ -806,8 +806,8 @@ fn documents_static_page(body: &str) -> anyhow::Result<String> {
 }
 
 /// Static page for `elastos share`. One file is the same page as a published
-/// document. Several files share one [`model::MAX_BLOCKS`] cap, each under
-/// an escaped heading of its relative path. Non-UTF-8 input never reaches here.
+/// document. Several files share one [`model::MAX_BLOCKS`] cap. Each file's
+/// heading counts as one block, then its body. Non-UTF-8 input never reaches here.
 pub(crate) fn documents_static_share_page(files: &[(String, String)]) -> anyhow::Result<String> {
     if files.is_empty() {
         anyhow::bail!("No markdown files to share");
@@ -818,6 +818,10 @@ pub(crate) fn documents_static_share_page(files: &[(String, String)]) -> anyhow:
     let mut remaining = model::MAX_BLOCKS;
     let mut content = String::new();
     for (path, body) in files {
+        if remaining == 0 {
+            anyhow::bail!("Document is too long to publish.");
+        }
+        remaining -= 1;
         content.push_str("<h2>");
         content.push_str(&documents_escape_html(path));
         content.push_str("</h2>\n");
@@ -3055,6 +3059,30 @@ mod tests {
             assert!(!html.contains(forbidden), "unexpected {forbidden}: {html}");
         }
         assert!(documents_static_page(&"x\n\n".repeat(model::MAX_BLOCKS + 1)).is_err());
+    }
+
+    #[test]
+    fn documents_static_share_counts_file_headings_against_the_block_cap() {
+        let one = documents_static_share_page(&[("only.md".into(), "# Title\n\nBody.\n".into())])
+            .unwrap();
+        assert!(!one.contains("<h2>"), "{one}");
+        assert!(one.contains("<h1>Title</h1>"), "{one}");
+
+        let empty: Vec<_> = (0..model::MAX_BLOCKS)
+            .map(|index| (format!("n{index}.md"), String::new()))
+            .collect();
+        let page = documents_static_share_page(&empty).unwrap();
+        assert_eq!(page.matches("<h2>").count(), model::MAX_BLOCKS);
+        let mut over = empty;
+        over.push(("over.md".into(), String::new()));
+        let err = documents_static_share_page(&over).unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
+
+        let almost = "x\n\n".repeat(model::MAX_BLOCKS - 1);
+        let err =
+            documents_static_share_page(&[("a.md".into(), almost), ("b.md".into(), String::new())])
+                .unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
     }
 
     #[cfg(unix)]

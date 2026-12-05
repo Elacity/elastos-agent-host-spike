@@ -1433,8 +1433,8 @@ pub(super) async fn home_v2_frame(
     // Documents is principal-scoped: a signed-in Guest reads the frame of
     // the principal on this token. The route does not substitute another
     // principal from the query. A proof binding that does not load is refused.
-    if home_frame_binding_unreadable(&state.data_dir, &context) {
-        return (StatusCode::FORBIDDEN, "guest session").into_response();
+    if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
+        return (StatusCode::FORBIDDEN, reason).into_response();
     }
     let app = query.app.unwrap_or_default();
     let (revision, nodes) = if app.is_empty() || app.len() > 128 {
@@ -1459,8 +1459,8 @@ pub(super) async fn home_v2_press(
     };
     // A loaded Guest presses their own frame. An unreadable proof binding
     // is refused before the body, as a missing token is.
-    if home_frame_binding_unreadable(&state.data_dir, &context) {
-        return (StatusCode::FORBIDDEN, "guest session").into_response();
+    if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
+        return (StatusCode::FORBIDDEN, reason).into_response();
     }
     let request = match crate::api::routes::read_press_request(request).await {
         Ok(request) => request,
@@ -1511,18 +1511,19 @@ pub(super) async fn home_v2_press(
 /// token carries a binding. Documents is not owner-only, so a loaded Guest
 /// is admitted. The binding is read from the Home launch auth store. On a
 /// child Runtime that store is the parent named by
-/// `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR`. A binding that does not load,
-/// or that belongs to another principal, is refused.
-fn home_frame_binding_unreadable(
+/// `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR`. An unreadable binding and a
+/// binding for another principal are different refusals.
+fn home_frame_binding_refusal(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
-) -> bool {
-    let Some(id) = context.proof_binding_id() else {
-        return false;
-    };
+) -> Option<&'static str> {
+    let id = context.proof_binding_id()?;
     let auth_dir = home_launch_auth_data_dir(data_dir);
-    crate::auth::load_principal_for_proof_binding(&auth_dir, id)
-        .map_or(true, |record| record.principal_id != context.principal_id())
+    match crate::auth::load_principal_for_proof_binding(&auth_dir, id) {
+        Ok(record) if record.principal_id == context.principal_id() => None,
+        Ok(_) => Some("mismatched proof binding"),
+        Err(_) => Some("unreadable proof binding"),
+    }
 }
 
 type FrameFlight = (tokio::sync::Notify, Mutex<Option<Option<String>>>);
@@ -11795,7 +11796,7 @@ mod service_decision_ticket_tests {
 
 #[cfg(test)]
 mod home_frame_binding_tests {
-    use super::{home_frame_binding_unreadable, HomeLaunchTokenContext};
+    use super::{home_frame_binding_refusal, HomeLaunchTokenContext};
 
     #[test]
     fn a_principal_load_error_fails_closed_and_an_unbound_owner_is_admitted() {
@@ -11807,7 +11808,10 @@ mod home_frame_binding_tests {
             "grant",
             crate::auth::PrincipalKind::Human,
         );
-        assert!(home_frame_binding_unreadable(dir.path(), &missing));
+        assert_eq!(
+            home_frame_binding_refusal(dir.path(), &missing),
+            Some("unreadable proof binding")
+        );
         let unbound = HomeLaunchTokenContext::for_test(
             "owner",
             "session",
@@ -11815,6 +11819,6 @@ mod home_frame_binding_tests {
             "grant",
             crate::auth::PrincipalKind::Human,
         );
-        assert!(!home_frame_binding_unreadable(dir.path(), &unbound));
+        assert_eq!(home_frame_binding_refusal(dir.path(), &unbound), None);
     }
 }

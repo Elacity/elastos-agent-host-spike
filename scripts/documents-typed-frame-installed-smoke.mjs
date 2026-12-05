@@ -156,12 +156,17 @@ try {
   const overPress = page.waitForResponse(r => r.url().endsWith("/api/apps/home/press"));
   await page.locator("#home-v2-frame").getByRole("button", { name: "Outline", exact: true }).click();
   assert.equal((await overPress).status(), 204);
+  await page.locator("#home-v2-frame").getByText("Document outline", { exact: true }).waitFor({ timeout: 60000 });
+  const overOutline = await readFrame();
+  assert(overOutline.revision > overFrame.revision, "Outline press paints a later frame");
+  assert(JSON.stringify(overOutline.nodes).includes("Document outline"));
   const close = page.locator('#home-v2-frame > [data-frame-part="close"]');
   await close.waitFor({ state: "visible" });
   await close.click();
   await page.locator("#home-v2-frame").waitFor({ state: "hidden" });
   const kept = await readFrame();
-  assert(JSON.stringify(kept.nodes).includes("over the read cap"), "Close leaves the Documents resident");
+  assert.equal(kept.revision, overOutline.revision);
+  assert(JSON.stringify(kept.nodes).includes("Document outline"), "Close leaves the Documents resident");
   const again = await launch("documents", { uri: overUri });
   assert.equal(again.launch_status, "launched");
   await page.locator('#home-v2-frame[data-app="documents"]').getByText("over the read cap").waitFor({ timeout: 60000 });
