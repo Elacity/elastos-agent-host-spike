@@ -1653,21 +1653,21 @@ async fn pinned_client(
     if !approved_destination_addresses(class, &addresses) {
         return Err(invalid_request());
     }
-    let mut builder = reqwest::Client::builder()
+    let builder = if class == DestinationClass::Fixture && url.scheme() == "https" {
+        let pem = ca_pem.ok_or_else(invalid_request)?;
+        crate::tls_provider::reqwest_client_builder_with_ca_pem(pem)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid fixture CA"))?
+    } else {
+        crate::tls_provider::reqwest_client_builder()
+    };
+    builder
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host, &addresses)
         .connect_timeout(Duration::from_secs(5))
-        .timeout(STREAM_TIMEOUT);
-    if class == DestinationClass::Fixture && url.scheme() == "https" {
-        let pem = ca_pem.ok_or_else(invalid_request)?;
-        let certificate = reqwest::Certificate::from_pem(pem.as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid fixture CA"))?;
-        builder = builder
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(certificate);
-    }
-    builder.build().map_err(io::Error::other)
+        .timeout(STREAM_TIMEOUT)
+        .build()
+        .map_err(io::Error::other)
 }
 
 fn approved_destination_addresses(class: DestinationClass, addresses: &[SocketAddr]) -> bool {

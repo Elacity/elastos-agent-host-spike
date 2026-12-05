@@ -72,10 +72,16 @@ export const extractTable = (source, tableName) => {
 };
 
 function checkBusWit() {
-  assert.deepEqual(
-    readFileSync(resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit")),
-    readFileSync(resolve(repoRoot, "examples/bus2-proof/wit/bus2.wit")),
-    "Bus v2 runtime WIT must match the proof WIT byte for byte",
+  // The isolated proof host supplies test credentials. Product launch admission
+  // supplies actor identity and authority bounds, so its WIT omits that extension.
+  const proofWit = readFileSync(resolve(repoRoot, "examples/bus2-proof/wit/bus2.wit"), "utf8")
+    .replace("  record credential { kind: string, signer: string, subject-sha256: string, body: list<u8> }\n", "")
+    .replace("interface credentials { use types.{credential}; presented: func() -> list<credential>; }\n", "")
+    .replace("import ui; import credentials;", "import ui;");
+  assert.equal(
+    readFileSync(resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit"), "utf8"),
+    proofWit,
+    "Bus v2 runtime WIT must match the proof WIT except its test credential extension",
   );
   const witPath = resolve(repoRoot, "elastos/wit/elastos-bus-v1.wit");
   const fixtureRoot = resolve(repoRoot, "elastos/tests/fixtures/components/bus-v1");
@@ -161,7 +167,7 @@ function checkBusWit() {
   const v2Wit = readFileSync(v2WitPath, "utf8");
   includes(v2Wit, "package elastos:bus@2.0.0;", "v2 WIT package declaration missing");
   const v2World = section(v2Wit, "world", "product-capsule-v2");
-  const v2WorldImports = ["runtime", "identity", "capabilities", "providers", "clock", "random", "ui", "credentials"];
+  const v2WorldImports = ["runtime", "identity", "capabilities", "providers", "clock", "random", "ui"];
 
   // The world must carry exactly these items: an extra import or export would
   // silently widen the authority the runtime binds.
@@ -198,7 +204,6 @@ function checkBusWit() {
     clock: ["now-ms: func() -> u64;", "sleep-until-ms: async func(deadline: u64);"],
     random: ["fill: func(len: u32) -> list<u8>;"],
     ui: ["present: async func(document: list<block>) -> result<_, bus-error>;"],
-    credentials: ["presented: func() -> list<credential>;"],
     lifecycle: ["run: async func(events: stream<event>) -> result<_, bus-error>;"],
   };
   for (const [interfaceName, required] of Object.entries(v2RequiredInterfaces)) {
@@ -206,8 +211,8 @@ function checkBusWit() {
     for (const value of required) includes(body, value, `v2 ${interfaceName} must define ${value}`);
   }
 
-  // Guests import the eight world interfaces plus the types interface for the
-  // shared record and variant definitions, so all nine names form the authority
+  // Guests import the seven world interfaces plus the types interface for the
+  // shared record and variant definitions, so all eight names form the authority
   // table. The componentize tool and the runtime validator must both carry it.
   const expectedV2Table = [...v2WorldImports, "types"].map((name) => `elastos:bus/${name}@2.0.0`).sort();
   const componentizeTool = readFileSync(

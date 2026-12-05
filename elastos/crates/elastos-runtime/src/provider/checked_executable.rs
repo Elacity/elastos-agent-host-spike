@@ -253,7 +253,7 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
 }
 
 impl PreparedExecutable {
-    pub(super) fn exec_path(&self) -> &Path {
+    pub fn exec_path(&self) -> &Path {
         &self.exec_path
     }
 
@@ -263,7 +263,7 @@ impl PreparedExecutable {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn configure_command(&self, command: &mut tokio::process::Command) {
+    pub fn configure_command(&self, command: &mut tokio::process::Command) {
         use std::os::unix::process::CommandExt as _;
         // The kernel loads a native executable from /proc/self/fd/N before
         // close-on-exec runs, so an ELF provider inherits no extra descriptor.

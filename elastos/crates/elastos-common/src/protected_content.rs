@@ -16,13 +16,15 @@ pub const RIGHTS_DECISION_RECEIPT_SCHEMA: &str = "elastos.rights.decision.receip
 pub const PROTECTED_CONTENT_ACTIONS: &[&str] = &["view", "stream", "download", "execute"];
 pub const PROTECTED_CONTENT_OUTPUTS: &[&str] = &["rendered", "stream", "working_copy"];
 pub const DEFAULT_PROTECTED_CONTENT_CIPHER: &str = "aes-256-gcm";
-pub const DEFAULT_PROTECTED_CONTENT_SIGNATURES: &[&str] = &["ed25519", "ml-dsa-65"];
+pub const DEFAULT_PROTECTED_CONTENT_SIGNATURES: &[&str] = &["ed25519"];
 pub const DEFAULT_PROTECTED_CONTENT_KEMS: &[&str] = &["x25519", "ml-kem-768"];
 pub const DEFAULT_PROTECTED_CONTENT_SHARE_SCHEME: &str = "shamir-t-of-n";
 pub const ALLOWED_PROTECTED_CONTENT_CIPHERS: &[&str] = &["aes-256-gcm", "chacha20-poly1305"];
+/// Signature labels declare intent only; PQ signatures are not implemented yet,
+/// so the default is classical Ed25519 and no record may rely on a PQ signature
+/// label for security.
 pub const ALLOWED_PROTECTED_CONTENT_SIGNATURES: &[&str] =
     &["ed25519", "ml-dsa-65", "slh-dsa-sha2-256s"];
-pub const REQUIRED_PROTECTED_CONTENT_PQ_SIGNATURES: &[&str] = &["ml-dsa-65", "slh-dsa-sha2-256s"];
 pub const REQUIRED_PROTECTED_CONTENT_HYBRID_KEMS: &[&str] = &["x25519", "ml-kem-768"];
 pub const ALLOWED_PROTECTED_CONTENT_SHARE_SCHEMES: &[&str] = &["shamir-t-of-n"];
 
@@ -76,11 +78,6 @@ pub fn validate_protected_content_key_envelope_algorithms(
         ALLOWED_PROTECTED_CONTENT_SIGNATURES,
         "key_envelope.algorithms.signature",
     )?;
-    require_any_algorithm(
-        &algorithms.signature,
-        REQUIRED_PROTECTED_CONTENT_PQ_SIGNATURES,
-        "key_envelope.algorithms.signature",
-    )?;
     require_all_required_algorithms(
         &algorithms.kem,
         REQUIRED_PROTECTED_CONTENT_HYBRID_KEMS,
@@ -116,17 +113,6 @@ fn require_all_allowed_algorithms(
         require_allowed_algorithm(value, allowed, field)?;
     }
     Ok(())
-}
-
-fn require_any_algorithm(values: &[String], required: &[&str], field: &str) -> Result<(), String> {
-    if values
-        .iter()
-        .any(|value| required.contains(&value.as_str()))
-    {
-        Ok(())
-    } else {
-        Err(format!("{field} must include a post-quantum algorithm"))
-    }
 }
 
 fn require_all_required_algorithms(
@@ -329,6 +315,7 @@ mod tests {
             share_scheme: DEFAULT_PROTECTED_CONTENT_SHARE_SCHEME.to_string(),
         };
 
+        assert_eq!(algorithms.signature, vec!["ed25519".to_string()]);
         validate_protected_content_key_envelope_algorithms(&algorithms).unwrap();
 
         algorithms.cipher = "aes-128-gcm".to_string();
@@ -340,11 +327,7 @@ mod tests {
 
         algorithms.cipher = DEFAULT_PROTECTED_CONTENT_CIPHER.to_string();
         algorithms.signature = vec!["ed25519".to_string()];
-        assert!(
-            validate_protected_content_key_envelope_algorithms(&algorithms)
-                .unwrap_err()
-                .contains("post-quantum")
-        );
+        validate_protected_content_key_envelope_algorithms(&algorithms).unwrap();
 
         algorithms.signature = DEFAULT_PROTECTED_CONTENT_SIGNATURES
             .iter()
@@ -355,6 +338,40 @@ mod tests {
             validate_protected_content_key_envelope_algorithms(&algorithms)
                 .unwrap_err()
                 .contains("ml-kem-768")
+        );
+    }
+
+    #[test]
+    fn key_envelope_algorithm_policy_accepts_legacy_ml_dsa_65_signature_label() {
+        let algorithms = KeyEnvelopeAlgorithmsV1 {
+            cipher: DEFAULT_PROTECTED_CONTENT_CIPHER.to_string(),
+            signature: vec!["ed25519".to_string(), "ml-dsa-65".to_string()],
+            kem: DEFAULT_PROTECTED_CONTENT_KEMS
+                .iter()
+                .map(|algorithm| algorithm.to_string())
+                .collect(),
+            share_scheme: DEFAULT_PROTECTED_CONTENT_SHARE_SCHEME.to_string(),
+        };
+
+        validate_protected_content_key_envelope_algorithms(&algorithms).unwrap();
+    }
+
+    #[test]
+    fn key_envelope_algorithm_policy_rejects_unknown_signature_label() {
+        let algorithms = KeyEnvelopeAlgorithmsV1 {
+            cipher: DEFAULT_PROTECTED_CONTENT_CIPHER.to_string(),
+            signature: vec!["ed25519".to_string(), "unknown-sig".to_string()],
+            kem: DEFAULT_PROTECTED_CONTENT_KEMS
+                .iter()
+                .map(|algorithm| algorithm.to_string())
+                .collect(),
+            share_scheme: DEFAULT_PROTECTED_CONTENT_SHARE_SCHEME.to_string(),
+        };
+
+        assert!(
+            validate_protected_content_key_envelope_algorithms(&algorithms)
+                .unwrap_err()
+                .contains("unsupported algorithm")
         );
     }
 

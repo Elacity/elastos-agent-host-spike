@@ -277,7 +277,7 @@ async fn run_native_chat_with_runtime(
     data_dir: &Path,
 ) -> anyhow::Result<()> {
     let tokens = crate::runtime_control::attach_to_runtime(&coords).await?;
-    let client = reqwest::Client::new();
+    let client = elastos_server::tls_provider::reqwest_client();
     let api = &coords.api_url;
     let client_token = &tokens.client_token;
     let shell_token = tokens.shell_token.clone();

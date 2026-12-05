@@ -24,7 +24,6 @@ const ALLOWED_BUS_V2_IMPORTS: &[&str] = &[
     "elastos:bus/clock@2.0.0",
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
-    "elastos:bus/credentials@2.0.0",
 ];
 
 /// Exact core builtins for the generated Bus v2 async guest, by module and name.
@@ -1135,6 +1134,25 @@ mod tests {
     }
 
     #[test]
+    fn v2_refuses_the_removed_credentials_interface() {
+        let err = validate_component_imports_for_contract(
+            &wat_imports(&["elastos:bus/credentials@2.0.0"]),
+            ELASTOS_BUS_V2_CONTRACT,
+        )
+        .unwrap_err();
+        assert!(err.contains("elastos:bus/credentials@2.0.0"), "{err}");
+        let err = validate_component_imports_for_contract(
+            &v2_generated_shape(0, &[("elastos:bus/credentials@2.0.0", "presented")]),
+            ELASTOS_BUS_V2_CONTRACT,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("elastos:bus/credentials@2.0.0::presented"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn v2_refuses_a_mix_with_v1() {
         let v2_imports = &[
             "elastos:bus/types@2.0.0",
@@ -1145,7 +1163,6 @@ mod tests {
             "elastos:bus/clock@2.0.0",
             "elastos:bus/random@2.0.0",
             "elastos:bus/ui@2.0.0",
-            "elastos:bus/credentials@2.0.0",
         ];
         assert_eq!(ALLOWED_BUS_V2_IMPORTS, v2_imports);
         validate_component_imports_for_contract(&wat_imports(v2_imports), ELASTOS_BUS_V2_CONTRACT)
@@ -1220,7 +1237,6 @@ mod tests {
         ("elastos:bus/providers@2.0.0", "[stream-new-0]invoke"),
         ("elastos:bus/capabilities@2.0.0", "[async-lower]request"),
         ("elastos:bus/ui@2.0.0", "[async-lower]present"),
-        ("elastos:bus/credentials@2.0.0", "presented"),
         ("", "0"),
         ("", "1"),
         ("", "2"),
@@ -1246,7 +1262,6 @@ mod tests {
             "elastos:bus/capabilities@2.0.0",
             "elastos:bus/providers@2.0.0",
             "elastos:bus/ui@2.0.0",
-            "elastos:bus/credentials@2.0.0",
         ] {
             wat.push_str(&format!("  (import \"{name}\" (instance))\n"));
         }
@@ -1592,6 +1607,15 @@ mod tests {
         let err =
             validate_component_imports(&component_with_canonical_functions(&[40, 25])).unwrap_err();
         assert_eq!(err, "component has more than 64 canonical functions");
+    }
+
+    #[test]
+    fn v2_random_fill_guest_passes_the_product_import_gate() {
+        let source = include_str!("../../../tests/fixtures/components/v2-random.wat");
+        for len in [64, 65_536, 65_537, 131_072] {
+            let bytes = wat::parse_str(source.replace("$requested", &len.to_string())).unwrap();
+            validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT).unwrap();
+        }
     }
 
     #[test]

@@ -1301,6 +1301,19 @@ fn prepare_installed_component(
     path: &Path,
     manifest: &[u8],
 ) -> anyhow::Result<verified_executable::VerifiedExecutable> {
+    let (path, checksum) = installed_component_pin(data_dir, name, path, manifest)?;
+    verified_executable::VerifiedExecutable::prepare(&path, &checksum)
+        .context("Installed component binary verification failed")
+}
+
+/// Resolve the release-owned path and digest without making an executable copy.
+/// The caller holds and verifies these bytes when it prepares the process.
+fn installed_component_pin(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+    manifest: &[u8],
+) -> anyhow::Result<(PathBuf, String)> {
     let entry = installed_component_entry(data_dir, name, path, Some(manifest))
         .context("Installed component manifest verification failed")?;
     let checksum = if entry.platform_info.extract_path.is_some() {
@@ -1309,7 +1322,7 @@ fn prepare_installed_component(
         if name == "home-cli" && path == entry.install_root.join("capsules/home-cli/bin/home-cli") {
             verify_home_cli_receipts(&entry)
                 .context("Installed component binary verification failed")?;
-        } else {
+        } else if name != "node" {
             anyhow::bail!("Installed component binary verification failed: installed archive executable has no signed digest");
         }
         signed_executable_checksum(&entry.platform_info)
@@ -1317,8 +1330,50 @@ fn prepare_installed_component(
     } else {
         &entry.checksum
     };
-    verified_executable::VerifiedExecutable::prepare(path, checksum)
-        .context("Installed component binary verification failed")
+    let resolved;
+    let path = if name == "node" {
+        resolved = fs::canonicalize(path)?;
+        let relative = entry
+            .platform_info
+            .install_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Node install path is missing"))?;
+        let binary = entry.platform_info.binary_path.as_deref().unwrap_or("");
+        anyhow::ensure!(
+            resolved
+                == entry
+                    .install_root
+                    .canonicalize()?
+                    .join(relative)
+                    .join(binary),
+            "Node executable differs from its signed install path"
+        );
+        resolved.as_path()
+    } else {
+        path
+    };
+    Ok((path.to_path_buf(), checksum.to_owned()))
+}
+
+#[cfg(unix)]
+fn checked_installed_component_start(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
+    let source = installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
+    let runtime = fs::canonicalize(&source.install_path)?;
+    let (_, manifest) =
+        crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
+    let (path, checksum) = installed_component_pin(data_dir, name, path, &manifest)?;
+    anyhow::ensure!(
+        file_matches_checksum(&path, &checksum)?,
+        "installed executable differs from signed release digest"
+    );
+    let checked = elastos_runtime::provider::CheckedExecutable::pinned(&path, &checksum)
+        .map_err(anyhow::Error::msg)?
+        .with_home_data_dir(data_dir);
+    Ok(checked)
 }
 
 fn verify_installed_component_with_entry(
@@ -2490,7 +2545,18 @@ fn write_cache_metadata(
         let (version, checksum, binary) =
             local_model_engine_receipt_args(component, platform_info.unwrap())?;
         if platform == "linux-arm64" && platform_info.unwrap().release_path.is_some() {
-            probe_arm64_model_engine(&dest.join(binary))?;
+            let executable_checksum = signed_executable_checksum(platform_info.unwrap())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("ARM64 model engine signed executable digest is missing")
+                })?;
+            let checked = elastos_runtime::provider::CheckedExecutable::pinned(
+                &dest.join(binary),
+                executable_checksum,
+            )
+            .map_err(anyhow::Error::msg)?;
+            #[cfg(not(target_os = "linux"))]
+            let checked = checked.with_home_data_dir(dest);
+            probe_arm64_model_engine(&checked)?;
         }
         local_model_engine_receipt::write(dest, version, platform, checksum, binary)?;
         let install_path = resolve_install_path(component, platform_info)
@@ -2629,12 +2695,16 @@ pub(crate) fn verify_arm64_model_host(platform: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn probe_arm64_model_engine(path: &Path) -> anyhow::Result<()> {
+fn probe_arm64_model_engine(
+    checked: &elastos_runtime::provider::CheckedExecutable,
+) -> anyhow::Result<()> {
+    let prepared = checked.verify_at_spawn().map_err(anyhow::Error::msg)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::process::Stdio;
         use std::time::{Duration, Instant};
 
+        let path = checked.path();
         verify_arm64_model_host("linux-arm64")?;
         let check_elf = |file: &Path| -> anyhow::Result<()> {
             let mut header = [0_u8; 20];
@@ -2661,15 +2731,17 @@ fn probe_arm64_model_engine(path: &Path) -> anyhow::Result<()> {
             libraries += 1;
         }
         anyhow::ensure!(libraries > 0, "ARM64 model engine libraries are missing");
-        let mut command = std::process::Command::new(path);
+        let mut command = tokio::process::Command::new(prepared.exec_path());
         command
             .arg("--version")
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = crate::install_transaction::retry_text_file_busy(|| command.spawn())
-            .map_err(|error| anyhow::anyhow!("ARM64 model engine cannot start: {error}"))?;
+        prepared.configure_command(&mut command);
+        let mut child =
+            crate::install_transaction::retry_text_file_busy(|| command.as_std_mut().spawn())
+                .map_err(|error| anyhow::anyhow!("ARM64 model engine cannot start: {error}"))?;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(status) = child.try_wait()? {
@@ -2689,7 +2761,7 @@ fn probe_arm64_model_engine(path: &Path) -> anyhow::Result<()> {
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
-        let _ = path;
+        let _ = prepared;
         Ok(())
     }
 }
@@ -12283,6 +12355,7 @@ pub(crate) mod tests {
                 "release_path": if fault == "url-only" { None } else { Some("llama-fixture.tar.gz") },
                 "url":"http://127.0.0.1:1/refused-upstream",
                 "checksum":format!("sha256:{:x}", sha2::Sha256::digest(&bytes)),
+                "executable_checksum":format!("sha256:{:x}", sha2::Sha256::digest(&engine)),
                 "size":bytes.len(), "extract_path":"llama-fixture", "binary_path":"llama-server",
                 "install_path":relative
             }}
@@ -14380,5 +14453,105 @@ pub(crate) mod tests {
             fs::write(path, bytes).unwrap();
         }
         pack_tree(&folder, "pkg")
+    }
+}
+
+#[cfg(all(test, unix))]
+mod checked_bytes_swap_tests {
+    use super::*;
+
+    fn arm64_metadata_digest_check(executable_checksum: Option<&str>, expected: Option<&str>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("libexec/llama.cpp/fixture/linux-arm64");
+        fs::create_dir_all(&dest).unwrap();
+        let executable = dest.join("llama-server");
+        crate::test_support::write_from_child(&executable, b"#!/bin/sh\nexit 0\n", 0o700);
+        let mut info = serde_json::json!({
+            "release_path": "llama-fixture.tar.gz",
+            "checksum": format!("sha256:{}", "a".repeat(64)),
+            "binary_path": "llama-server",
+            "install_path": "libexec/llama.cpp/fixture/linux-arm64"
+        });
+        if let Some(checksum) = executable_checksum {
+            info["executable_checksum"] = checksum.into();
+        }
+        let manifest: ComponentsManifest = serde_json::from_value(serde_json::json!({
+            "external": {"llama-server": {
+                "version": "fixture", "platforms": {"linux-arm64": info}
+            }},
+            "profiles": {}
+        }))
+        .unwrap();
+        let info = &manifest.external["llama-server"].platforms["linux-arm64"];
+        let result =
+            write_cache_metadata(&manifest, Some(info), "linux-arm64", "llama-server", &dest);
+        // Restore the sealed fixture directories so TempDir can remove them.
+        use std::os::unix::fs::PermissionsExt;
+        for path in dest.join("provider-copies").ancestors() {
+            if path.starts_with(temp.path()) && path.is_dir() {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        if let Some(expected) = expected {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            assert!(!dest.join(".elastos-engine.json").exists());
+        } else {
+            result.unwrap();
+            assert!(dest.join(".elastos-engine.json").is_file());
+        }
+    }
+
+    #[test]
+    fn arm64_cache_metadata_refuses_missing_executable_checksum() {
+        arm64_metadata_digest_check(None, Some("signed executable digest is missing"));
+    }
+
+    #[test]
+    fn arm64_cache_metadata_refuses_mismatched_executable_checksum() {
+        arm64_metadata_digest_check(
+            Some(&format!("sha256:{}", "b".repeat(64))),
+            Some("differs from verified release checksum"),
+        );
+    }
+
+    // Other hosts verify the digest without executing the ARM64 engine probe.
+    // On macOS this also exercises the required private executable copy.
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn arm64_cache_metadata_accepts_matching_executable_checksum() {
+        use sha2::Digest;
+        let checksum = format!("sha256:{:x}", sha2::Sha256::digest(b"#!/bin/sh\nexit 0\n"));
+        arm64_metadata_digest_check(Some(&checksum), None);
+    }
+
+    #[test]
+    fn swapped_program_refuses_before_spawn() {
+        crate::test_support::assert_prepared_spawn(
+            include_str!("setup.rs"),
+            "probe_arm64_model_engine",
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("program");
+        let marker = temp.path().join("started");
+        crate::test_support::write_from_child(&path, b"#!/bin/sh\nexit 0\n", 0o700);
+        let checked =
+            crate::test_support::fixture_executable(&path).with_home_data_dir(temp.path());
+        // Replace the directory entry after admission, before the production spawn.
+        let replacement = temp.path().join("replacement");
+        crate::test_support::write_from_child(
+            &replacement,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+            0o700,
+        );
+        std::fs::rename(replacement, &path).unwrap();
+        let error = probe_arm64_model_engine(&checked).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("differs from verified release checksum"),
+            "{error:#}"
+        );
+        assert!(!marker.exists(), "replaced executable started");
     }
 }

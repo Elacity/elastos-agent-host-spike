@@ -42,7 +42,11 @@ bindgen!({
 });
 
 mod v2 {
-    wasmtime::component::bindgen!({ path: "../../wit-bus-v2", world: "product-capsule-v2" });
+    wasmtime::component::bindgen!({
+        path: "../../wit-bus-v2",
+        world: "product-capsule-v2",
+        imports: { "elastos:bus/random.fill": store | trappable },
+    });
 }
 
 type V2BusError = v2::elastos::bus::types::BusError;
@@ -150,7 +154,18 @@ impl TestGate {
     }
 }
 
+#[derive(Clone, Default)]
+struct LaunchContext {
+    cid: Option<String>,
+    session: String,
+    device: Option<String>,
+    document_uri: Option<String>,
+}
+
 struct ComponentActivation {
+    launch: LaunchContext,
+    #[cfg(test)]
+    observed_context: Option<(Option<String>, String, Option<String>)>,
     engine: Engine,
     component: Component,
     status: CapsuleStatus,
@@ -388,6 +403,7 @@ struct ComponentState {
     hostcall: Option<BridgeHostcall>,
     capsule_id: String,
     principal_id: Option<String>,
+    launch: LaunchContext,
     limits: StoreLimits,
     fuel: u64,
     run_deadline: Duration,
@@ -785,6 +801,46 @@ impl ComponentProvider {
             .insert(capsule_id.clone(), principal_id);
     }
 
+    /// Runtime binds the admitted launch before the activation can start.
+    pub async fn set_launch_context(
+        &self,
+        id: &CapsuleId,
+        cid: Option<String>,
+        device: Option<String>,
+    ) -> Result<()> {
+        let mut entries = self.instances.write().await;
+        let instance = entries
+            .get_mut(id)
+            .ok_or_else(|| ElastosError::CapsuleNotFound(id.0.clone()))?;
+        if instance.status != CapsuleStatus::Loading || instance.starting {
+            return Err(ElastosError::Compute(
+                "launch context is already in use".into(),
+            ));
+        }
+        instance.launch = LaunchContext {
+            cid,
+            session: id.0.clone(),
+            device,
+            document_uri: None,
+        };
+        Ok(())
+    }
+
+    /// Runtime supplies only the document selected by its verified launch grant.
+    pub async fn set_launch_document(&self, id: &CapsuleId, uri: String) -> Result<()> {
+        let mut entries = self.instances.write().await;
+        let instance = entries
+            .get_mut(id)
+            .ok_or_else(|| ElastosError::CapsuleNotFound(id.0.clone()))?;
+        if instance.status != CapsuleStatus::Loading || instance.starting {
+            return Err(ElastosError::Compute(
+                "launch context is already in use".into(),
+            ));
+        }
+        instance.launch.document_uri = Some(uri);
+        Ok(())
+    }
+
     pub async fn clear_bridge_principal(&self, capsule_id: &CapsuleId) {
         self.bridge_principals.write().await.remove(capsule_id);
     }
@@ -1056,6 +1112,12 @@ impl ComponentProvider {
         self.instances.write().await.insert(
             id.clone(),
             ComponentActivation {
+                launch: LaunchContext {
+                    session: id.0.clone(),
+                    ..LaunchContext::default()
+                },
+                #[cfg(test)]
+                observed_context: None,
                 engine,
                 component,
                 status: CapsuleStatus::Loading,
@@ -1145,6 +1207,14 @@ impl ComponentProvider {
                 "v2 component is already running".into(),
             ));
         }
+        // Queue the launch before the worker or any app event producer exists.
+        if let Some(uri) = &instance.launch.document_uri {
+            sender
+                .send(v2::elastos::bus::types::Event::Message(
+                    uri.as_bytes().to_vec(),
+                ))
+                .expect("resident event receiver");
+        }
         let reads = self.read_budget.clone();
         let async_hostcall = self.bus_hostcall_async.read().unwrap().clone();
         #[cfg(test)]
@@ -1154,6 +1224,7 @@ impl ComponentProvider {
         #[cfg(test)]
         let exit_gate = instance.exit_gate.clone();
         let state = ComponentState {
+            launch: instance.launch.clone(),
             sealed: instance.sealed,
             grants: instance.grants.clone(),
             frames,
@@ -1172,6 +1243,14 @@ impl ComponentProvider {
             host_deadline_tail_ms: instance.host_deadline_tail_ms.clone(),
             ui_events: Some(sender.downgrade()),
             ..ComponentState::new(hostcall, handle.id.0.clone(), principal_id)
+        };
+        #[cfg(test)]
+        let state = {
+            let mut state = state;
+            let info = v2::elastos::bus::runtime::Host::info(&mut state);
+            let identity = v2::elastos::bus::identity::Host::context(&mut state);
+            instance.observed_context = Some((info.capsule_cid, identity.session, identity.device));
+            state
         };
         let (engine, component) = (instance.engine.clone(), instance.component.clone());
         let control = V2RunControl {
@@ -2673,9 +2752,13 @@ fn encode_b64(bytes: &[u8]) -> String {
 fn bus_error(code: &str, message: impl Into<String>) -> elastos::bus::types::BusError {
     let message = message.into();
     match code {
-        "denied" | "capability_denied" | "missing_token" | "invalid_token" => {
-            elastos::bus::types::BusError::Denied(message)
-        }
+        // The hosted owner gate refuses before any provider dispatch. The
+        // guest keeps this sentence only when the bridge calls it a denial.
+        "denied"
+        | "capability_denied"
+        | "missing_token"
+        | "invalid_token"
+        | "hosted_agent_run_refused" => elastos::bus::types::BusError::Denied(message),
         "not_found" => elastos::bus::types::BusError::NotFound(message),
         "timeout" => elastos::bus::types::BusError::Timeout(message),
         "unavailable" => elastos::bus::types::BusError::Unavailable(message),
@@ -2751,6 +2834,10 @@ impl ComponentState {
         Self {
             sealed: false,
             hostcall,
+            launch: LaunchContext {
+                session: capsule_id.clone(),
+                ..LaunchContext::default()
+            },
             capsule_id,
             principal_id,
             limits: ComponentProvider::store_limits(),
@@ -2832,6 +2919,16 @@ impl ComponentState {
     ) -> V2Result<PendingRead> {
         if self.sealed {
             return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
+        }
+        if request
+            .resource
+            .strip_prefix("elastos://")
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            == Some("peer")
+        {
+            return Err(V2BusError::Unavailable(
+                "Carrier-by-DID is not yet available".into(),
+            ));
         }
         if request.operation != "read" {
             return Err(V2BusError::Unavailable(
@@ -3337,7 +3434,7 @@ impl v2::elastos::bus::runtime::Host for ComponentState {
         v2::elastos::bus::runtime::RuntimeInfo {
             abi: ELASTOS_BUS_V2_CONTRACT.into(),
             runtime_version: env!("CARGO_PKG_VERSION").into(),
-            capsule_cid: None,
+            capsule_cid: self.launch.cid.clone(),
         }
     }
 }
@@ -3347,8 +3444,8 @@ impl v2::elastos::bus::identity::Host for ComponentState {
         v2::elastos::bus::identity::IdentityContext {
             principal: self.principal_id.clone(),
             capsule: self.capsule_id.clone(),
-            session: self.capsule_id.clone(),
-            device: None,
+            session: self.launch.session.clone(),
+            device: self.launch.device.clone(),
         }
     }
 }
@@ -3469,16 +3566,54 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
     }
 }
 
-impl v2::elastos::bus::random::Host for ComponentState {
-    fn fill(&mut self, _: u32) -> Vec<u8> {
-        Vec::new()
+// WIT returns a list without an error variant: trap above 64 KiB.
+const V2_RANDOM_MAX_BYTES: u32 = 64 * 1024;
+
+impl v2::elastos::bus::random::Host for ComponentState {}
+impl v2::elastos::bus::random::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+    fn fill(
+        mut host: wasmtime::component::Access<'_, ComponentState, Self>,
+        len: u32,
+    ) -> wasmtime::Result<Vec<u8>> {
+        random_fill(&mut host, len)
     }
 }
 
-impl v2::elastos::bus::credentials::Host for ComponentState {
-    fn presented(&mut self) -> Vec<v2::elastos::bus::types::Credential> {
-        Vec::new()
+fn random_fill(
+    store: &mut impl wasmtime::AsContextMut<Data = ComponentState>,
+    len: u32,
+) -> wasmtime::Result<Vec<u8>> {
+    if len > V2_RANDOM_MAX_BYTES {
+        return Err(wasmtime::format_err!(
+            "random.fill request of {len} bytes exceeds the {V2_RANDOM_MAX_BYTES} byte limit"
+        ));
     }
+    // Output is outside Wasmtime's input-byte budget. Charge one instruction
+    // per byte plus one per call, including empty calls, to the guest's loan.
+    let remaining = store.as_context().get_fuel()?;
+    let Some(left) = remaining.checked_sub(u64::from(len) + 1) else {
+        store.as_context_mut().set_fuel(0)?;
+        return Err(Trap::OutOfFuel.into());
+    };
+    store.as_context_mut().set_fuel(left)?;
+    if let Some(bucket) = store.as_context().data().fuel_bucket.clone() {
+        settle_guest_burn(&bucket, store);
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    while bytes.len() < len as usize {
+        // uuid's existing v4 dependency uses getrandom (the OS CSPRNG).
+        // Discard both bytes with UUID version/variant bits; every retained
+        // byte is unmodified OS randomness. RNG failure propagates as a panic.
+        let random = uuid::Uuid::new_v4().into_bytes();
+        bytes.extend(
+            random
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, byte)| (i != 6 && i != 8).then_some(byte))
+                .take(len as usize - bytes.len()),
+        );
+    }
+    Ok(bytes)
 }
 
 impl v2::elastos::bus::capabilities::Host for ComponentState {}
@@ -3825,6 +3960,137 @@ mod tests {
     }
     use std::sync::Mutex;
 
+    fn random_store(fuel: u64) -> Store<ComponentState> {
+        let mut store = Store::new(
+            &quiet_v2_engine(),
+            ComponentState::new(None, "random-test".into(), None),
+        );
+        store.set_fuel(fuel).unwrap();
+        store
+    }
+
+    fn call_random_fill(store: &mut Store<ComponentState>, len: u32) -> wasmtime::Result<Vec<u8>> {
+        use v2::elastos::bus::random::HostWithStore;
+        use wasmtime::AsContextMut;
+        HasSelf::<ComponentState>::fill(
+            wasmtime::component::Access::new(store.as_context_mut(), |state| state),
+            len,
+        )
+    }
+
+    fn assert_random_fill(bytes: &[u8], len: usize) {
+        assert_eq!(bytes.len(), len, "permitted fill is exact");
+        if len >= 32 {
+            assert!(
+                bytes.iter().any(|&byte| byte != 0),
+                "zero-filled placeholder"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_random_fill_is_exact_and_distinct() {
+        let mut store = random_store(1_000_000);
+        for len in [0, 1, 13, 14, 15, 32, 257, V2_RANDOM_MAX_BYTES] {
+            let before = store.get_fuel().unwrap();
+            let bytes = call_random_fill(&mut store, len).unwrap();
+            assert_random_fill(&bytes, len as usize);
+            assert_eq!(store.get_fuel().unwrap(), before - u64::from(len) - 1);
+        }
+        let first = call_random_fill(&mut store, 64).unwrap();
+        let second = call_random_fill(&mut store, 64).unwrap();
+        assert_ne!(first, second, "each call draws fresh OS randomness");
+    }
+
+    #[test]
+    fn v2_random_fill_refuses_large_requests_and_traps_without_fuel() {
+        let mut store = random_store(1_000_000);
+        for len in [V2_RANDOM_MAX_BYTES + 1, u32::MAX] {
+            let before = store.get_fuel().unwrap();
+            let err = call_random_fill(&mut store, len).unwrap_err();
+            assert!(err.to_string().contains("exceeds the 65536 byte limit"));
+            assert_eq!(store.get_fuel().unwrap(), before);
+        }
+        store.set_fuel(64).unwrap();
+        let err = call_random_fill(&mut store, 64).unwrap_err();
+        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
+        assert_eq!(store.get_fuel().unwrap(), 0);
+        assert!(
+            call_random_fill(&mut store, 0).is_err(),
+            "empty calls also cost fuel"
+        );
+    }
+
+    fn assert_no_uuid_metadata(bytes: &[u8]) {
+        for (offset, mask, fixed) in [(6, 0xf0, 0x40), (8, 0xc0, 0x80)] {
+            assert!(
+                bytes
+                    .chunks_exact(16)
+                    .any(|chunk| chunk[offset] & mask != fixed),
+                "random bytes retain UUID metadata at offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_random_fill_discards_uuid_metadata() {
+        let mut store = random_store(100_000);
+        let bytes = call_random_fill(&mut store, V2_RANDOM_MAX_BYTES).unwrap();
+        assert_no_uuid_metadata(&bytes);
+        let raw: Vec<_> = (0..4096)
+            .flat_map(|_| uuid::Uuid::new_v4().into_bytes())
+            .collect();
+        assert!(std::panic::catch_unwind(|| assert_no_uuid_metadata(&raw)).is_err());
+    }
+
+    #[tokio::test]
+    async fn v2_random_fill_guest_checks_bytes_refusal_and_execution_bound() {
+        let engine = quiet_v2_engine();
+        let source = include_str!("../../../../tests/fixtures/components/v2-random.wat");
+        for (len, fuel, expected) in [
+            (64, 10_000_000, "returned"),
+            (65_536, 10_000_000, "returned"),
+            (65_537, 100_000, "exceeds the 65536 byte limit"),
+            (131_072, 100_000, "exceeds the 65536 byte limit"),
+            (65_536, 10_000, ENDING_EXECUTION_BOUND),
+        ] {
+            let bytes = wat::parse_str(source.replace("$requested", &len.to_string())).unwrap();
+            let component = Component::new(&engine, bytes).unwrap();
+            let ending = drive_v2_guest(&engine, component, fuel, fuel, 100, false).await;
+            assert!(
+                ending.contains(expected),
+                "len={len}, fuel={fuel}: {ending}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_random_fill_settles_the_guest_bucket_without_parking() {
+        let mut store = random_store(100_000);
+        // Keep refill at zero for this settlement, independent of test scheduling.
+        let mut bucket = super::super::fuel_bucket::FuelBucket::full(
+            100_000,
+            Instant::now() + Duration::from_secs(60),
+        );
+        bucket.window_ticks = 17;
+        let bucket = Arc::new(Mutex::new(bucket));
+        store.data_mut().fuel_bucket = Some(bucket.clone());
+        assert_random_fill(&call_random_fill(&mut store, 64).unwrap(), 64);
+        assert_eq!(store.get_fuel().unwrap(), 100_000 - 65);
+        let bucket = bucket.lock().unwrap();
+        assert_eq!(bucket.lent, 100_000 - 65);
+        assert_eq!(bucket.window_ticks, 17, "a sync call keeps the tick budget");
+        assert!(!bucket.open);
+        assert!(!bucket.parked);
+    }
+
+    #[test]
+    fn v2_random_fill_falsifier_rejects_zero_and_short_results() {
+        for bad in [vec![], vec![0; 64], vec![1; 63]] {
+            assert!(std::panic::catch_unwind(|| assert_random_fill(&bad, 64)).is_err());
+        }
+    }
+
     /// Linux counts the tasks in this directory. A missing directory is the
     /// macOS path, which uses `ps -M` instead.
     fn task_threads(dir: &std::path::Path) -> Option<usize> {
@@ -4043,6 +4309,199 @@ mod tests {
         drop(instances);
         provider.stop(&handle).await.unwrap();
         assert!(provider.instances.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn v2_launch_context_is_isolated_and_detects_a_copied_identity() {
+        for copy_identity in [false, true] {
+            let provider = ComponentProvider::new();
+            let bytes = v2_variant(&[]);
+            let first = load_v2_fixture(&provider, bytes.clone()).await;
+            let second = load_v2_fixture(&provider, bytes).await;
+            let device = Some("did:key:existing-device".to_string());
+            let mut expected = Vec::new();
+            for (handle, cid) in [(&first, "cid-first"), (&second, "cid-second")] {
+                provider
+                    .set_bridge_principal(&handle.id, Some("same-owner".into()))
+                    .await;
+                provider
+                    .set_launch_context(&handle.id, Some(cid.into()), device.clone())
+                    .await
+                    .unwrap();
+                expected.push((Some(cid.to_string()), handle.id.0.clone(), device.clone()));
+            }
+            assert_ne!(first.id, second.id);
+            if copy_identity {
+                let mut entries = provider.instances.write().await;
+                let copied = entries[&first.id].launch.clone();
+                entries.get_mut(&second.id).unwrap().launch = copied;
+            }
+            provider.start(&first).await.unwrap();
+            provider.start(&second).await.unwrap();
+            let observed = {
+                let entries = provider.instances.read().await;
+                [&first, &second]
+                    .map(|handle| entries[&handle.id].observed_context.clone().unwrap())
+            };
+            // The same equality check rejects CID/session state copied from A to B.
+            let isolation = std::panic::catch_unwind(|| assert_eq!(observed.as_slice(), expected));
+            assert_eq!(isolation.is_err(), copy_identity);
+            assert_eq!(observed[0], expected[0]);
+            assert!(provider
+                .set_launch_context(&first.id, None, None)
+                .await
+                .is_err());
+            provider.stop(&first).await.unwrap();
+            provider.stop(&second).await.unwrap();
+
+            // Repeat the isolation check with actual guest-observed bytes. This
+            // path imports both interfaces and returns across Wasmtime's ABI.
+            let bytes = wat::parse_str(include_str!(
+                "../../../../tests/fixtures/components/v2-context.wat"
+            ))
+            .unwrap();
+            let first = load_v2_fixture(&provider, bytes.clone()).await;
+            let second = load_v2_fixture(&provider, bytes).await;
+            for (handle, cid) in [(&first, "cid-first"), (&second, "cid-second")] {
+                provider
+                    .set_launch_context(&handle.id, Some(cid.into()), device.clone())
+                    .await
+                    .unwrap();
+            }
+            let expected = [&first, &second].map(|handle| handle.id.0.clone());
+            if copy_identity {
+                let mut entries = provider.instances.write().await;
+                let copied = entries[&first.id].launch.clone();
+                entries.get_mut(&second.id).unwrap().launch = copied;
+            }
+            let mut observed = Vec::new();
+            for handle in [&first, &second] {
+                provider.start(handle).await.unwrap();
+            }
+            for handle in [&first, &second] {
+                provider
+                    .deliver_grant_revoked(&handle.id, "context-probe")
+                    .await
+                    .unwrap();
+            }
+            for handle in [&first, &second] {
+                observed.push(v2_ending(&provider, handle).await);
+            }
+            for (index, handle) in [&first, &second].into_iter().enumerate() {
+                let report = format!(
+                    "cid-{}|{}|{}|{}",
+                    if index == 0 { "first" } else { "second" },
+                    handle.id.0,
+                    expected[index],
+                    device.as_deref().unwrap()
+                );
+                assert_eq!(
+                    observed[index].contains(&report),
+                    !(copy_identity && index == 1),
+                    "guest report: {}",
+                    observed[index]
+                );
+            }
+            if copy_identity {
+                let copied = format!(
+                    "cid-first|{}|{}|{}",
+                    second.id.0,
+                    first.id.0,
+                    device.as_deref().unwrap()
+                );
+                assert!(
+                    observed[1].contains(&copied),
+                    "guest report: {}",
+                    observed[1]
+                );
+            }
+            provider.stop(&first).await.unwrap();
+            provider.stop(&second).await.unwrap();
+        }
+    }
+
+    /// The Wasm guest reports every Message in stream order, then ends on a
+    /// grant-revoked marker. This exercises the same stream the Documents guest reads.
+    #[tokio::test]
+    async fn v2_launch_document_is_the_first_message_exactly_once() {
+        for document in [Some("localhost://home/Documents/note.md"), None] {
+            let provider = ComponentProvider::new();
+            let source = include_str!("../../../../tests/fixtures/components/v2-resident.wat")
+                .replace(
+                    "    ;; A blocked async read",
+                    r#"    (global $out (mut i32) (i32.const 4096))
+    (func $observe (result i32)
+      i32.const 128 i32.load8_u i32.const 2 i32.eq
+      if
+        global.get $out i32.const 77 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+        global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
+        global.get $out i32.const 136 i32.load i32.add global.set $out
+        global.get $out i32.const 124 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+      end
+      i32.const 128 i32.load8_u i32.const 3 i32.eq
+      if
+        i32.const 1 i32.const 0 i32.const 4096
+        global.get $out i32.const 4096 i32.sub call $done
+        i32.const 1 return
+      end
+      i32.const 0)
+    ;; A blocked async read"#,
+                )
+                .replace(
+                    "        local.get $code i32.const 15 i32.and i32.eqz br_if $again)",
+                    r#"        local.get $code i32.const 15 i32.and i32.eqz
+        if
+          call $observe if i32.const 0 return end
+          br $again
+        end)"#,
+                )
+                .replace(
+                    "          call $next return",
+                    "          call $observe if i32.const 0 return end call $next return",
+                );
+            let mut handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
+            // Raw caller arguments are not the authorized launch selection.
+            handle.args = vec!["localhost://home/Documents/unapproved.md".into()];
+            if let Some(uri) = document {
+                provider
+                    .set_launch_document(&handle.id, uri.into())
+                    .await
+                    .unwrap();
+            }
+            provider.start_resident(&handle).await.unwrap();
+            assert!(provider
+                .set_launch_document(&handle.id, "late".into())
+                .await
+                .is_err());
+            let sender = provider.instances.read().await[&handle.id]
+                .events
+                .clone()
+                .unwrap();
+            sender
+                .send(v2::elastos::bus::types::Event::Message(b"later".to_vec()))
+                .unwrap();
+            sender
+                .send(v2::elastos::bus::types::Event::GrantRevoked("end".into()))
+                .unwrap();
+            let ending = v2_ending(&provider, &handle).await;
+            let expected =
+                document.map_or_else(|| "Mlater|".to_string(), |uri| format!("M{uri}|Mlater|"));
+            assert!(
+                ending.ends_with(&format!("Denied({expected:?})")),
+                "guest report: {ending}"
+            );
+            if let Some(uri) = document {
+                assert_eq!(
+                    ending.matches(&format!("M{uri}|")).count(),
+                    1,
+                    "guest report: {ending}"
+                );
+            }
+            assert!(!ending.contains("unapproved"), "guest report: {ending}");
+            provider.stop(&handle).await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -5156,6 +5615,95 @@ mod tests {
         store.set_fuel(fuel - 1_000).unwrap();
         assert!(charge_bucket(&bucket, &mut store).unwrap());
         assert!(store.get_fuel().unwrap() > 0);
+    }
+
+    #[test]
+    fn v1_peer_calls_keep_the_legacy_bridge() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host_calls = calls.clone();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |line, _, _| {
+                let envelope: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(envelope["request"]["uri"], "elastos://peer/topic");
+                assert_eq!(envelope["request"]["operation"], "gossip_send");
+                host_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(
+                    r#"{"id":1,"response":{"type":"resource_result","result":{"status":"ok"}}}"#
+                        .into(),
+                )
+            })),
+            "capsule".into(),
+            None,
+        );
+        elastos::bus::providers::Host::invoke(
+            &mut state,
+            elastos::bus::types::InvokeRequest {
+                resource: "elastos://peer/topic".into(),
+                operation: "gossip_send".into(),
+                grant: Some("g".into()),
+                body: br#"{}"#.to_vec(),
+            },
+        )
+        .expect("legacy peer dispatch");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn v2_peer_calls_are_refused_before_the_bridge() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls = calls.clone();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |_, _, _| {
+                sync_calls.fetch_add(1, Ordering::SeqCst);
+                Err("unexpected provider or network work".into())
+            })),
+            "capsule".into(),
+            None,
+        );
+        let async_calls = calls.clone();
+        state.async_hostcall = Some(Arc::new(move |_, _, _| {
+            async_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("unexpected provider or network work".into()) })
+        }));
+        for operation in [
+            "init",
+            "get_node_id",
+            "list_peers",
+            "list_topics",
+            "list_topic_peers",
+            "gossip_join",
+            "gossip_join_peers",
+            "gossip_leave",
+            "gossip_send",
+            "gossip_recv",
+            "read",
+            "future_operation",
+        ] {
+            for resource in [
+                "elastos://peer",
+                "elastos://peer/topic",
+                "elastos://peer?topic=a",
+                "elastos://peer#topic",
+            ] {
+                for had_body in [false, true] {
+                    let request = v2::elastos::bus::types::InvokeRequest {
+                        resource: resource.into(),
+                        operation: operation.into(),
+                        grant: Some("g".into()),
+                        params: br#"{"max_bytes":8}"#.to_vec(),
+                    };
+                    let err = state
+                        .windowed_read(&request, had_body)
+                        .expect_err("refused");
+                    assert!(
+                        matches!(err, V2BusError::Unavailable(ref message)
+                        if message == "Carrier-by-DID is not yet available"),
+                        "{err:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -8398,6 +8946,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(json_line(&line), json_line(&expected));
+    }
+
+    /// The hosted owner gate answers the bridge with this code and sentence.
+    /// The guest must see a denial that still carries that sentence.
+    #[test]
+    fn hosted_agent_run_refused_reaches_the_guest_as_denied() {
+        const SENTENCE: &str = "An agent's hosted run needs its stored owner to be an admin with a current approval of this offer.";
+        let mut state = ComponentState {
+            hostcall: Some(Arc::new(|_line, _capsule, _principal| {
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "error",
+                        "code": "hosted_agent_run_refused",
+                        "message": SENTENCE
+                    }
+                })
+                .to_string())
+            })),
+            capsule_id: "capsule-1".into(),
+            principal_id: Some("person:local:test".into()),
+            ..ComponentState::new(None, String::new(), None)
+        };
+
+        let err = elastos::bus::providers::Host::invoke(
+            &mut state,
+            elastos::bus::types::InvokeRequest {
+                resource: "elastos://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs"
+                    .into(),
+                operation: "runs_create".into(),
+                body: b"{}".to_vec(),
+                grant: Some("grant-token".into()),
+            },
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                elastos::bus::types::BusError::Denied(ref message) if message == SENTENCE
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

@@ -8,10 +8,12 @@
 //! semantics, not host process or transport details.
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::setup::verified_executable::VerifiedExecutable;
 use elastos_runtime::provider::{
     EntryType, Provider, ProviderError, ResourceAction, ResourceEntry, ResourceRequest,
     ResourceResponse,
@@ -27,15 +29,23 @@ const CARRIER_SERVICE_READ_TIMEOUT: Duration = Duration::from_secs(15);
 struct CarrierServiceBridge {
     init_config: serde_json::Value,
     io: Mutex<Option<ChildIo>>,
-    /// Binary path and env vars for spawning.
-    binary_path: String,
+    binary_path: PathBuf,
+    data_dir: PathBuf,
+    component: String,
     env_vars: Vec<(String, String)>,
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<(Child, VerifiedExecutable)>>,
 }
 
 impl CarrierServiceBridge {
+    fn refused(error: anyhow::Error) -> ProviderError {
+        ProviderError::Provider(format!("carrier service executable refused: {error:#}"))
+    }
+
+    #[cfg(unix)]
     fn new(
-        binary_path: String,
+        binary_path: PathBuf,
+        data_dir: PathBuf,
+        component: String,
         env_vars: Vec<(String, String)>,
         init_config: serde_json::Value,
     ) -> Self {
@@ -43,23 +53,37 @@ impl CarrierServiceBridge {
             init_config,
             io: Mutex::new(None),
             binary_path,
+            data_dir,
+            component,
             env_vars,
             child: Mutex::new(None),
         }
     }
 
     fn spawn(&self) -> Result<ChildIo, ProviderError> {
-        let mut cmd = Command::new(&self.binary_path);
+        let prepared = crate::setup::verify_installed_component_start(
+            &self.data_dir,
+            &self.component,
+            &self.binary_path,
+        )
+        .map_err(Self::refused)?;
+        // A source Home's dev_mode start is held but has no signed digest.
+        prepared.signed_checksum().map_err(Self::refused)?;
+        let mut cmd = Command::new(prepared.exec_path());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         for (k, v) in &self.env_vars {
             cmd.env(k, v);
         }
+        prepared
+            .attach_std(&mut cmd, false)
+            .map_err(Self::refused)?;
         let mut child = cmd.spawn().map_err(|e| {
             ProviderError::Provider(format!(
                 "failed to spawn carrier service '{}': {}",
-                self.binary_path, e
+                self.binary_path.display(),
+                e
             ))
         })?;
 
@@ -73,7 +97,7 @@ impl CarrierServiceBridge {
             .ok_or_else(|| ProviderError::Provider("carrier service stdout unavailable".into()))?;
 
         if let Ok(mut guard) = self.child.lock() {
-            *guard = Some(child);
+            *guard = Some((child, prepared));
         }
 
         Ok(ChildIo {
@@ -115,7 +139,10 @@ impl CarrierServiceBridge {
                     init_resp
                 )));
             }
-            tracing::info!("carrier service '{}' initialized", self.binary_path);
+            tracing::info!(
+                "carrier service '{}' initialized",
+                self.binary_path.display()
+            );
         }
 
         let io = guard
@@ -188,7 +215,7 @@ impl CarrierServiceBridge {
 impl Drop for CarrierServiceBridge {
     fn drop(&mut self) {
         if let Ok(mut child_guard) = self.child.lock() {
-            if let Some(ref mut child) = *child_guard {
+            if let Some((child, _prepared)) = child_guard.as_mut() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -203,9 +230,12 @@ pub struct CarrierServiceProvider {
 }
 
 impl CarrierServiceProvider {
-    pub fn new(
+    #[cfg(unix)]
+    pub(crate) fn new(
         scheme: impl Into<String>,
-        binary_path: String,
+        binary_path: PathBuf,
+        data_dir: PathBuf,
+        component: String,
         env_vars: Vec<(String, String)>,
         init_config: serde_json::Value,
     ) -> Self {
@@ -215,6 +245,8 @@ impl CarrierServiceProvider {
             scheme,
             bridge: Arc::new(CarrierServiceBridge::new(
                 binary_path,
+                data_dir,
+                component,
                 env_vars,
                 init_config,
             )),
@@ -376,5 +408,120 @@ impl Provider for CarrierServiceProvider {
             .map_err(|e| {
                 ProviderError::Provider(format!("carrier service bridge task join failed: {e}"))
             })?
+    }
+}
+
+#[cfg(all(test, unix))]
+mod checked_start_tests {
+    use super::CarrierServiceProvider;
+    use elastos_runtime::provider::Provider;
+    use sha2::Digest;
+    use std::path::{Path, PathBuf};
+
+    const SERVICE: &str = "carrier-service";
+    const SERVICE_SCRIPT: &[u8] = br#"#!/bin/sh
+while IFS= read -r line; do
+printf x >> "$REQUESTS"
+printf '%s\n' '{"status":"ok"}'
+done
+"#;
+    const SWAPPED_SCRIPT: &[u8] = br#"#!/bin/sh
+printf x >> "$REQUESTS"
+printf '%s\n' '{"status":"ok"}'
+"#;
+
+    fn home() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(root.path()).unwrap();
+        (root, data)
+    }
+
+    fn service_path(data: &Path) -> PathBuf {
+        data.join("capsules").join(SERVICE).join(SERVICE)
+    }
+
+    fn install_signed(data: &Path, script: &[u8]) -> PathBuf {
+        let binary = service_path(data);
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        crate::test_support::write_from_child(&binary, script, 0o755);
+        let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(script)));
+        let platform = crate::setup::detect_platform();
+        let relative = format!("capsules/{SERVICE}/{SERVICE}");
+        let manifest = serde_json::json!({
+            "external": {
+                SERVICE: {
+                    "install_path": relative,
+                    "platforms": {
+                        platform: {
+                            "checksum": checksum,
+                            "install_path": relative.clone()
+                        }
+                    }
+                }
+            },
+            "capsules": {},
+            "profiles": {}
+        });
+        std::fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        crate::installed_release::tests::sign_test_install(data);
+        binary
+    }
+
+    fn provider(data: &Path, binary: &Path, requests: &Path) -> CarrierServiceProvider {
+        CarrierServiceProvider::new(
+            "carrier",
+            binary.to_path_buf(),
+            data.to_path_buf(),
+            SERVICE.to_string(),
+            vec![("REQUESTS".into(), requests.display().to_string())],
+            serde_json::json!({}),
+        )
+    }
+
+    #[tokio::test]
+    async fn swapped_bytes_after_admission_make_zero_service_requests() {
+        let (_root, data) = home();
+        let binary = install_signed(&data, SERVICE_SCRIPT);
+        let admitted = data.join("admitted-requests");
+        let started = provider(&data, &binary, &admitted);
+        let response = started
+            .send_raw(&serde_json::json!({"op": "ping"}))
+            .await
+            .unwrap();
+        assert_eq!(response["status"], "ok");
+        assert_eq!(std::fs::read(&admitted).unwrap(), b"xx");
+        drop(started);
+
+        let swapped = data.join("swapped-requests");
+        crate::test_support::write_from_child(&binary, SWAPPED_SCRIPT, 0o755);
+        let error = provider(&data, &binary, &swapped)
+            .send_raw(&serde_json::json!({"op": "ping"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("differs"), "{error}");
+        assert!(!swapped.exists(), "swapped service handled a request");
+    }
+
+    #[tokio::test]
+    async fn source_home_dev_mode_makes_zero_service_requests() {
+        let (_root, data) = home();
+        std::fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
+        let binary = service_path(&data);
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        crate::test_support::write_from_child(&binary, SERVICE_SCRIPT, 0o755);
+        let requests = data.join("dev-requests");
+        let error = provider(&data, &binary, &requests)
+            .send_raw(&serde_json::json!({"op": "ping"}))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("no signed release digest"),
+            "{error}"
+        );
+        assert!(!requests.exists());
     }
 }
