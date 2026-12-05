@@ -14235,7 +14235,10 @@ fn protected_content_play_receipt_storage_bounds_and_safe_reopen() {
         })
     };
     write().unwrap();
-    write().unwrap();
+    let stale = root.join(".one.json.tmp-0123456789abcdef");
+    fs::write(&stale, b"crashed write").unwrap();
+    write().unwrap(); // Recovery also removes interrupted writes under the lock.
+    assert!(!stale.exists());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(write().is_err(), "public receipt refused");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -14263,6 +14266,8 @@ fn protected_content_play_receipt_storage_bounds_and_safe_reopen() {
         super::write_owner_only_bytes(&root.join(format!("{index}.json")), b"receipt").unwrap();
     }
     write().unwrap();
+    // Interrupted writes do not consume the last slot, even if oversized.
+    fs::write(&stale, vec![0; MAX_RUNTIME_PLAY_RECEIPT_BYTES as usize + 1]).unwrap();
     // Two different plays race for the last slot under the folder lock.
     let barrier = std::sync::Barrier::new(2);
     let admitted = std::thread::scope(|scope| {
@@ -14283,6 +14288,7 @@ fn protected_content_play_receipt_storage_bounds_and_safe_reopen() {
         usize::from(first.join().unwrap()) + usize::from(second.join().unwrap())
     });
     assert_eq!(admitted, 1);
+    assert!(!stale.exists());
     write().unwrap(); // Existing evidence still recovers at capacity.
     let new_path = root.join("new.json");
     assert!(
@@ -14363,8 +14369,8 @@ async fn protected_content_play_receipt_binds_issuer_session_and_runtime_player_
         super::load_runtime_custody_viewer_record(data_dir, principal, harness.mint_id)
             .unwrap()
             .unwrap();
-    record.player_pin = Some(pin.clone());
-    record.play_receipt_issuer = Some(issuer.clone());
+    record.play_binding.player_pin = Some(pin.clone());
+    record.play_binding.play_receipt_issuer = Some(issuer.clone());
     record.next_media_part_index = 1;
     super::persist_runtime_custody_viewer_record(data_dir, principal, harness.mint_id, &record)
         .unwrap();
@@ -14520,8 +14526,8 @@ async fn protected_content_play_receipt_concurrent_first_segments_keep_both_play
                 .unwrap()
                 .unwrap();
         record.audit_request_id = hex::encode(digest(0x91 + index as u8).as_bytes());
-        record.player_pin = Some(pin.clone());
-        record.play_receipt_issuer = Some(
+        record.play_binding.player_pin = Some(pin.clone());
+        record.play_binding.play_receipt_issuer = Some(
             crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)
                 .unwrap()
                 .unwrap()
@@ -14659,7 +14665,7 @@ async fn protected_content_play_receipt_concurrent_first_segments_keep_both_play
 }
 
 #[test]
-fn protected_content_play_receipt_terminal_record_parses_with_previous_shape() {
+fn protected_content_play_receipt_record_parses_with_previous_shape() {
     use elastos_protected_content_runtime::RuntimeViewerSessionCloseResult;
     // The previous reader rejects unknown fields. Keep its full field set here,
     // including pending_release, which predates the receipt bindings.
@@ -14714,13 +14720,25 @@ fn protected_content_play_receipt_terminal_record_parses_with_previous_shape() {
         100,
     )
     .unwrap();
-    for result in [
-        RuntimeViewerSessionCloseResult::Closed,
-        RuntimeViewerSessionCloseResult::AlreadyAbsent,
+    for status in [
+        super::RuntimeCustodyViewerLifecycleStatus::Active,
+        super::RuntimeCustodyViewerLifecycleStatus::OpenPending,
+        super::RuntimeCustodyViewerLifecycleStatus::Closed,
+        super::RuntimeCustodyViewerLifecycleStatus::AlreadyAbsent,
     ] {
-        record.player_pin = Some(("elacity-player".into(), "installed-player-cid".into()));
-        record.play_receipt_issuer = Some("runtime-issuer".into());
-        record.mark_terminal(result, 101);
+        record.lifecycle_status = status;
+        record.play_binding.player_pin =
+            Some(("elacity-player".into(), "installed-player-cid".into()));
+        record.play_binding.play_receipt_issuer = Some("runtime-issuer".into());
+        match status {
+            super::RuntimeCustodyViewerLifecycleStatus::Closed => {
+                record.mark_terminal(RuntimeViewerSessionCloseResult::Closed, 101)
+            }
+            super::RuntimeCustodyViewerLifecycleStatus::AlreadyAbsent => {
+                record.mark_terminal(RuntimeViewerSessionCloseResult::AlreadyAbsent, 101)
+            }
+            _ => {}
+        }
         super::persist_runtime_custody_viewer_record(
             dir.path(),
             &record.principal_id,
@@ -14728,12 +14746,50 @@ fn protected_content_play_receipt_terminal_record_parses_with_previous_shape() {
             &record,
         )
         .unwrap();
-        let bytes = fs::read(super::runtime_viewer_path(
+        let path = super::runtime_viewer_path(dir.path(), &record.principal_id, digest(0x41));
+        let bytes = fs::read(&path).unwrap();
+        let binding_path = super::runtime_viewer_play_binding_path(&path, &record).unwrap();
+        let loaded = super::load_runtime_custody_viewer_record(
             dir.path(),
             &record.principal_id,
             digest(0x41),
-        ))
+        )
+        .unwrap()
         .unwrap();
+        assert!(loaded == record);
+        if matches!(
+            status,
+            super::RuntimeCustodyViewerLifecycleStatus::Active
+                | super::RuntimeCustodyViewerLifecycleStatus::OpenPending
+        ) {
+            assert_eq!(fs::metadata(&binding_path).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(binding_path.parent().unwrap()).unwrap().mode() & 0o777,
+                0o700
+            );
+            let binding: super::RuntimeViewerPlayBinding =
+                serde_json::from_slice(&fs::read(&binding_path).unwrap()).unwrap();
+            assert!(binding == record.play_binding);
+            // Each identity component selects a separate sidecar.
+            for field in ["principal", "mint", "audit"] {
+                let mut other = record.clone();
+                match field {
+                    "principal" => other.principal_id.push('x'),
+                    "mint" => other.mint_id.push('x'),
+                    _ => other.audit_request_id.push('x'),
+                }
+                assert_ne!(
+                    super::runtime_viewer_play_binding_path(&path, &other).unwrap(),
+                    binding_path
+                );
+                assert!(
+                    super::load_runtime_viewer_play_binding(&path, &other).unwrap()
+                        == super::RuntimeViewerPlayBinding::default()
+                );
+            }
+        } else {
+            assert!(!binding_path.exists());
+        }
         let old: PreviousViewerRecord = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             serde_json::to_value(old).unwrap(),
