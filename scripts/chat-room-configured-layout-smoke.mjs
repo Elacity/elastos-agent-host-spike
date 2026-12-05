@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { importProductSmokePlaywright, launchPersistentContextWithRetry, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { browserWaitTimeoutMs } from "./lib/browser-wait-timeout.mjs";
 
 // A DOM wait fails on a wrong page, not on a slow runner: same predicate, more time.
@@ -995,7 +995,7 @@ async function runScenario(scenario) {
   const profile = await mkdtemp(join(tmpdir(), "elastos-chat-layout-"));
   const port = server.address().port;
   const url = `http://127.0.0.1:${port}/fixture`;
-  const context = await chromium.launchPersistentContext(profile, {
+  const context = await launchPersistentContextWithRetry(chromium, profile, {
     ...productSmokeLaunchOptions(),
     headless: true,
     viewport: { width: scenario.endsWith("-phone") ? 375 : 1280, height: 900 },

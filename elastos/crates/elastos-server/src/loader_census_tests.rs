@@ -173,6 +173,42 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // macos_start checks the storage root identity and spec.executable via
+        // verify_at_spawn, renders the Seatbelt plan from admitted rights, and
+        // re-execs a private copy pinned to a fresh hash of current_exe() on
+        // disk. The owner-pipe watcher has copy integrity, without a separately
+        // trusted Runtime identity.
+        row(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "command",
+            "Runtime watcher re-exec; no capsule bytes",
+            "none",
+            "B3 S10",
+            1,
+        ),
+        row(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "spawn()",
+            "Runtime watcher re-exec; no capsule bytes",
+            "none",
+            "B3 S10",
+            1,
+        ),
+        // The re-execed elastos watcher installs its own Seatbelt profile and
+        // execs /usr/bin/sandbox-exec with the Seatbelt plan and verified
+        // CheckedExecutable copy built by macos_start. watch itself does not
+        // verify the executable bytes.
+        row(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "watch",
+            "command",
+            "confined provider",
+            "none",
+            "B3 S10",
+            1,
+        ),
         row(
             "elastos-server/src/agent_admission.rs",
             "verify_agent_host",

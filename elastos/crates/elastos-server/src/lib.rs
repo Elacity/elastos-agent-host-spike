@@ -106,6 +106,7 @@ pub(crate) mod page_launch;
 pub mod protected_content_config;
 pub(crate) mod protected_content_elacity_metadata;
 pub(crate) mod protected_content_market;
+pub mod protected_content_play_receipt;
 pub(crate) mod protected_content_pool_open;
 pub mod protected_content_runtime;
 pub mod provider_resource;

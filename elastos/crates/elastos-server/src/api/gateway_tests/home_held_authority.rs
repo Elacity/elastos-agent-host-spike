@@ -1268,6 +1268,13 @@ fn rows() -> Vec<HeldRow> {
         mark("dkm", "custody policy key", "custody nodes", "A policy authority signature reads the policy authority key"),
     ),
     row(
+        "elastos-server/src/protected_content_play_receipt.rs",
+        "sign",
+        "load_existing_did",
+        1,
+        mark("dkm", "play receipt signer", "viewer", "A protected-content play receipt is signed by this device key"),
+    ),
+    row(
         "elastos-server/src/protected_content_runtime/viewer.rs",
         "assemble_protected_content_runtime_release_operation",
         "load_existing_device_signing_key",
