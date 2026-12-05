@@ -470,20 +470,14 @@ class ShellTests(unittest.TestCase):
             pid_file = Path(directory, "sleeper")
             with mock.patch.object(subprocess, "Popen", record), \
                     self.assertRaises(subprocess.TimeoutExpired):
-                shell_on_terminal(f'sleep {int(math.ceil(timeouts.scaled_timeout(3))) + 30} &\nprintf %s "$!" > "$1"\nwait\n', pid_file, timeout=3)
+                shell_on_terminal(f'sleep {int(math.ceil(timeouts.scaled_timeout(3))) + 30} &\nprintf %s "$!" > "$1.tmp" && mv "$1.tmp" "$1"\nwait\n', pid_file, timeout=3)
             sleeper = int(pid_file.read_text())
         # The script is killed and reaped, its reader thread is joined, and the
         # process it started in the background is stopped too.
         self.assertEqual(started[0].returncode, -signal.SIGKILL)
         self.assertEqual(set(threading.enumerate()), threads)
-        for _ in range(50):
-            try:
-                os.kill(sleeper, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.1)
-        else:
-            self.fail(f"background process {sleeper} still runs")
+        self.assertTrue(timeouts.wait_process_stopped(sleeper, timeout=5),
+                        f"background process {sleeper} still runs")
 
     def test_installed_version_reads_sources_and_rejects_control_text(self):
         with tempfile.TemporaryDirectory(prefix="installer-version-") as directory:

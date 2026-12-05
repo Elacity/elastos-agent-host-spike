@@ -68,6 +68,30 @@ def stop_subprocess(proc):
         return error.output, error.stderr
 
 
+def wait_process_stopped(pid, timeout=5):
+    """Wait for exit or a stopped orphan, including Linux reaping races."""
+    deadline = time.monotonic() + scaled_timeout(timeout)
+    has_proc = os.path.isdir("/proc/self")
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        if has_proc:
+            try:
+                with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as stat:
+                    text = stat.read()
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            _, separator, state = text.rpartition(") ")
+            if separator and state[:1] in ("Z", "X", "x"):
+                return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.05, remaining))
+
+
 def run_subprocess(cmd, *, timeout, label=None, **kwargs):
     ceiling = scaled_timeout(timeout)
     scale = ceiling / timeout

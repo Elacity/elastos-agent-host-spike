@@ -2,6 +2,7 @@
 """Exercise test subprocess ceilings, diagnostics, and descendant cleanup."""
 
 import importlib.util
+import math
 import os
 from pathlib import Path
 import signal
@@ -21,18 +22,42 @@ spec.loader.exec_module(timeouts)
 
 class SubprocessTimeoutTests(unittest.TestCase):
     def test_sleep_ceiling_and_scale(self):
-        cmd = [sys.executable, "-I", "-S", "-c", "import time; time.sleep(1.4)", "sleep-fixture"]
-        with mock.patch.dict(os.environ, {timeouts.SCALE_ENV: "1"}):
-            with self.assertRaises(timeouts.SubprocessTimeoutError) as caught:
-                timeouts.run_subprocess(cmd, timeout=1, label="sleeping-child.py", capture_output=True)
+        result = timeouts.run_subprocess(
+            [sys.executable, "-I", "-S", "-c", "import time; time.sleep(0.2)"],
+            timeout=5, capture_output=True)
+        self.assertEqual(result.returncode, 0)
+        ceiling = timeouts.scaled_timeout(1)
+        sleep_secs = math.ceil(ceiling) + 30
+        cmd = [sys.executable, "-I", "-S", "-c",
+               f"import time; time.sleep({sleep_secs})", "sleep-fixture"]
+        with self.assertRaises(timeouts.SubprocessTimeoutError) as caught:
+            timeouts.run_subprocess(cmd, timeout=1, label="sleeping-child.py", capture_output=True)
         error = caught.exception
         self.assertIsInstance(error, subprocess.TimeoutExpired)
-        self.assertGreaterEqual(error.elapsed, 1)
-        for value in ("sleeping-child.py", "sleep-fixture", "ceiling 1.00s", f"{error.elapsed:.2f}s"):
+        self.assertEqual(error.timeout, ceiling)
+        self.assertGreaterEqual(error.elapsed, ceiling)
+        self.assertLess(error.elapsed, sleep_secs)
+        for value in ("sleeping-child.py", "sleep-fixture", f"ceiling {ceiling:.2f}s",
+                      f"{error.elapsed:.2f}s"):
             self.assertIn(value, str(error))
-        with mock.patch.dict(os.environ, {timeouts.SCALE_ENV: "2"}):
-            result = timeouts.run_subprocess(cmd, timeout=1, capture_output=True)
-        self.assertEqual(result.returncode, 0)
+
+    def test_run_subprocess_applies_timeout_scale(self):
+        for expires in (False, True):
+            with self.subTest(expires=expires), \
+                    mock.patch.dict(os.environ, {timeouts.SCALE_ENV: "4"}), \
+                    mock.patch.object(subprocess, "Popen") as popen, \
+                    mock.patch.object(timeouts, "stop_subprocess", return_value=(b"", b"")):
+                proc = popen.return_value
+                proc.returncode = 0
+                if expires:
+                    proc.communicate.side_effect = subprocess.TimeoutExpired(["fixture"], 12)
+                    with self.assertRaises(timeouts.SubprocessTimeoutError) as caught:
+                        timeouts.run_subprocess(["fixture"], timeout=3)
+                    self.assertIn("ceiling 12.00s (3 * 4)", str(caught.exception))
+                else:
+                    proc.communicate.return_value = (b"", b"")
+                    timeouts.run_subprocess(["fixture"], timeout=3)
+                proc.communicate.assert_called_once_with(input=None, timeout=12.0)
 
     def test_scale_validation(self):
         for value in ("0", "-1", "0.5", "abc", "nan", "inf", "999"):
@@ -48,9 +73,13 @@ class SubprocessTimeoutTests(unittest.TestCase):
     def test_timeout_kills_group_even_after_parent_exit(self):
         with tempfile.TemporaryDirectory() as directory:
             pid_file = Path(directory, "grandchild.pid")
-            code = ("import subprocess, sys; from pathlib import Path; "
+            base = 2
+            sleep_secs = math.ceil(timeouts.scaled_timeout(base)) + 60
+            code = ("import os, subprocess, sys; from pathlib import Path; "
                     "p = subprocess.Popen([sys.executable, '-I', '-S', '-c', "
-                    "'import time; time.sleep(60)']); Path(sys.argv[1]).write_text(str(p.pid))")
+                    f"'import time; time.sleep({sleep_secs})']); "
+                    "target = Path(sys.argv[1]); temporary = target.with_suffix('.tmp'); "
+                    "temporary.write_text(str(p.pid)); os.replace(temporary, target)")
             real_popen = subprocess.Popen
             children = []
 
@@ -59,31 +88,56 @@ class SubprocessTimeoutTests(unittest.TestCase):
                 children.append(child)
                 return child
 
-            with mock.patch.dict(os.environ, {timeouts.SCALE_ENV: "1"}), \
-                    mock.patch.object(subprocess, "Popen", record):
+            with mock.patch.object(subprocess, "Popen", record):
                 with self.assertRaises(timeouts.SubprocessTimeoutError):
                     timeouts.run_subprocess([sys.executable, "-I", "-S", "-c", code, str(pid_file)],
-                                            timeout=1, capture_output=True)
+                                            timeout=base, capture_output=True)
             self.assertIsNotNone(children[0].returncode)
             pid = int(pid_file.read_text())
             try:
-                for _ in range(50):
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
-                        break
-                    # Linux can retain a stopped orphan as a zombie until init reaps it.
-                    stat = Path(f"/proc/{pid}/stat")
-                    if stat.exists() and stat.read_text().split(") ", 1)[1].startswith("Z"):
-                        break
-                    time.sleep(0.1)
-                else:
-                    self.fail("grandchild survived the group timeout")
+                self.assertTrue(timeouts.wait_process_stopped(pid, timeout=5),
+                                "grandchild survived the group timeout")
             finally:
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+    def test_wait_process_stopped_handles_reap_races_and_non_proc_hosts(self):
+        cases = (
+            ("gone", False, ProcessLookupError(), None, True),
+            ("zombie", True, None, "123 (comm with ) delimiter) Z rest", True),
+            ("dead", True, None, "123 (comm) X rest", True),
+            ("dead-lowercase", True, None, "123 (comm) x rest", True),
+            ("stat-vanished", True, None, FileNotFoundError(), True),
+            ("stat-process-gone", True, None, ProcessLookupError(), True),
+            ("linux-live", True, None, "123 (comm) S rest", False),
+            ("mac-live", False, None, FileNotFoundError(), False),
+        )
+        for name, has_proc, kill_error, stat_result, expected in cases:
+            with self.subTest(name=name), \
+                    mock.patch.object(os, "kill", side_effect=kill_error), \
+                    mock.patch.object(os.path, "isdir", return_value=has_proc) as isdir, \
+                    mock.patch("builtins.open", mock.mock_open()) as stat, \
+                    mock.patch.object(time, "monotonic", side_effect=[0, 1000]), \
+                    mock.patch.object(time, "sleep") as sleep:
+                if isinstance(stat_result, Exception):
+                    stat.side_effect = stat_result
+                else:
+                    stat.return_value.__enter__.return_value.read.return_value = stat_result
+                self.assertEqual(timeouts.wait_process_stopped(123), expected)
+                isdir.assert_called_once_with("/proc/self")
+                if not has_proc:
+                    stat.assert_not_called()
+                sleep.assert_not_called()
+
+    def test_wait_process_stopped_polls_until_exit(self):
+        with mock.patch.object(os, "kill", side_effect=[None, ProcessLookupError()]), \
+                mock.patch.object(os.path, "isdir", return_value=False), \
+                mock.patch.object(time, "monotonic", side_effect=[0, 0]), \
+                mock.patch.object(time, "sleep") as sleep:
+            self.assertTrue(timeouts.wait_process_stopped(123))
+        sleep.assert_called_once_with(0.05)
 
     def test_post_kill_drain_is_bounded(self):
         proc = mock.Mock(pid=12345)
