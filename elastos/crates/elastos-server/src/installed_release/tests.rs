@@ -69,6 +69,13 @@ use serde_json::{json, Value};
 /// `fixture-runtime-bin` so it does not collide with a `runtime` directory.
 #[cfg(unix)]
 pub(crate) fn sign_test_install(data_dir: &Path) {
+    sign_recorded_test_install(data_dir, None);
+}
+
+pub(crate) fn sign_recorded_test_install(
+    data_dir: &Path,
+    capsule_records: Option<serde_json::Value>,
+) {
     use ed25519_dalek::SigningKey;
     use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
     let cid = |bytes: &[u8]| {
@@ -100,15 +107,16 @@ pub(crate) fn sign_test_install(data_dir: &Path) {
     let runtime_bytes = b"fixture runtime";
     std::fs::write(&runtime, runtime_bytes).unwrap();
     let components = std::fs::read(data_dir.join("components.json")).unwrap();
-    let release = signed(
-        serde_json::json!({
-            "schema":"elastos.release/v1", "version":"0.7.0", "channel":"stable",
-            "platforms":{(crate::update::detect_release_platform()):{
-                "binary":descriptor(runtime_bytes), "components":descriptor(&components)
-            }}
-        }),
-        "elastos.release.v1",
-    );
+    let mut payload = serde_json::json!({
+        "schema":"elastos.release/v1", "version":"0.7.0", "channel":"stable",
+        "platforms":{(crate::update::detect_release_platform()):{
+            "binary":descriptor(runtime_bytes), "components":descriptor(&components)
+        }}
+    });
+    if let Some(records) = capsule_records {
+        payload["capsule_records"] = records;
+    }
+    let release = signed(payload, "elastos.release.v1");
     let head = signed(
         serde_json::json!({
             "schema":"elastos.release.head/v1", "version":"0.7.0", "channel":"stable",

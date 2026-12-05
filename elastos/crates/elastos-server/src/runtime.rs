@@ -4269,6 +4269,20 @@ impl Runtime {
             let pins = crate::setup::installed_launch_release_pins(data)
                 .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
             if let Some(pins) = pins.filter(|pins| pins.member(data, path)) {
+                let row = pins
+                    .resolve(&manifest.name, false)
+                    .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+                let expected = pins
+                    .record(&row)
+                    .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?
+                    .bundle_cid
+                    .clone();
+                if cid.to_string() != expected {
+                    return Err(ElastosError::InvalidManifest(format!(
+                        "installed folder differs from the signed capsule record bundle CID for {}",
+                        manifest.name
+                    )));
+                }
                 bundle_admission::judge_release_closure(
                     &cid.to_string(),
                     &manifest.name,
@@ -7742,7 +7756,6 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn installed_release_refuses_unsigned_and_foreign_signed_local_capsules() {
-        let mut home = crate::installed_release::tests::Fixture::new();
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/components/bus-v1");
         let manifest_json = std::fs::read(fixture.join("capsule.json")).unwrap();
@@ -7754,28 +7767,19 @@ pub(crate) mod tests {
             std::fs::write(dir.join("capsule.json"), &manifest_json).unwrap();
             std::fs::write(dir.join(&manifest.entrypoint), entrypoint).unwrap();
         };
-        let (cid, sha256) = ("bafkreirelease", "ab".repeat(32));
-        std::fs::write(
-            home.data.join("components.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "external": {(&name): {
-                    "install_path": format!("capsules/{name}"),
-                    "platforms": {(crate::setup::detect_platform()): {
-                        "cid": cid, "checksum": format!("sha256:{sha256}"),
-                        "extract_path": format!("capsules/{name}")
-                    }}
-                }},
-                "capsules": {(&name): {"cid": cid, "sha256": sha256}},
-                "profiles": {}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        home.bind_components();
+        let archive = crate::setup::tests::pack_manifest(
+            &serde_json::from_slice(&manifest_json).unwrap(),
+            &[(&manifest.entrypoint, entrypoint)],
+        );
+        let (home, admission, _) = crate::setup::release_closure_tests::signed_closure_with_seed(
+            &[(name.clone(), archive.clone())],
+            &[],
+            &[],
+            Some([71; 32]),
+        );
+        crate::setup::release_closure_tests::install_row(&home, &admission, &name, &archive, true)
+            .await;
         let release_dir = home.data.join("capsules").join(&name);
-        install(&release_dir);
-        std::fs::write(release_dir.join(".elastos-cid"), cid).unwrap();
-        std::fs::write(release_dir.join(".elastos-artifact-sha256"), &sha256).unwrap();
         let local_dir = home.data.join("local").join(&name);
         install(&local_dir);
 

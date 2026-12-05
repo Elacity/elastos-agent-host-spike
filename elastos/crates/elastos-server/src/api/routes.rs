@@ -3214,26 +3214,6 @@ pub(crate) mod tests {
             &hash_content(&wasm),
         )
         .unwrap();
-        let sha256 = "ab".repeat(32);
-        let cid = "bafkreiagenthost";
-        std::fs::write(
-            home.data.join("components.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "external": {"agent-host": {
-                    "install_path": "capsules/agent-host",
-                    "platforms": {(crate::setup::detect_platform()): {
-                        "cid": cid,
-                        "checksum": format!("sha256:{sha256}"),
-                        "extract_path": "capsules/agent-host"
-                    }}
-                }},
-                "capsules": {"agent-host": {"cid": cid, "sha256": sha256}},
-                "profiles": {}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        home.bind_components();
         let dir = home.data.join("capsules").join("agent-host");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -3242,8 +3222,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(dir.join(&manifest.entrypoint), &wasm).unwrap();
-        std::fs::write(dir.join(".elastos-cid"), format!("{cid}\n")).unwrap();
-        std::fs::write(dir.join(".elastos-artifact-sha256"), &sha256).unwrap();
+        crate::agent_admission::tests::publish_agent_folders(&mut home);
         let admitted = crate::agent_admission::verify_agent_host(&home.data, "agent-host")
             .expect("the installed probe is an admitted Agent Host");
         assert_eq!(admitted.package().name, "agent-host");

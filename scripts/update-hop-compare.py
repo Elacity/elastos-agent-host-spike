@@ -170,6 +170,14 @@ import zlib
 from types import SimpleNamespace
 
 
+def fixture_records_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("release_fixture_records", Path(__file__).with_name("release-fixture-records.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def digest(path):
     h = hashlib.sha256()
     with Path(path).open("rb") as stream:
@@ -2336,9 +2344,15 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         # As releases publish (release-platform-input.py): an empty capsules map; web capsules
         # are external archives. A capsules entry makes `update` evict capsules/<name> after
         # refreshing it, which no released Home does.
-        components = add(prefix + "components.json", {"schema": "elastos.components/v1", "capsules": {}, "external": external,
+        component_manifest = {"schema": "elastos.components/v1", "capsules": {}, "external": external,
                          "profiles": {"home": {"description": "Qualified fixture Home", "components": list(current["setup_components"])}},
-                         "model_catalog": {"head_cid": manifest["files"][catalogue]["cid"], "publisher_dids": [manifest["signer_did"]]}})
+                         "model_catalog": {"head_cid": manifest["files"][catalogue]["cid"], "publisher_dids": [manifest["signer_did"]]}}
+        if not prefix:
+            artifact_paths = {**setup["artifacts"], "custody-provider": custody}
+            component_manifest = fixture_records.bind(component_manifest,
+                lambda path: Path(artifact_paths[path]).read_bytes() if Path(artifact_paths[path]).is_absolute()
+                else (root / artifact_paths[path]).read_bytes(), helper)
+        components = add(prefix + "components.json", component_manifest)
         content(components)
         if not prefix:
             value = cli_json(root / components)
@@ -2387,6 +2401,8 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         content(catalogue, raw=True)
         opener = add("home-opener", Path("/usr/bin/true"), 0o700)
         content(opener)
+        fixture_records = fixture_records_module()
+        helper = fixture_records.bundle_helper()
         new = package_support("", sets["new"], catalogue)
         old = package_support("previous/", sets["old"], catalogue)
         manifest["setup"], manifest["qualified_capsules"] = new["setup"], new["qualified_capsules"]
@@ -2449,6 +2465,9 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             release_payload = {"schema": "elastos.release/v1", "channel": "canary", "version": version,
                                "source": manifest["old" if phase == "old" else "new"]["source"], "changes": ["Fixture " + phase],
                                "platforms": {phase_platform: {"binary": binary_binding, "components": binding(components)}}}
+            if phase != "old":
+                release_payload["capsule_records"] = fixture_records.records(cli_json(root / components), version,
+                    lambda payload, domain: sign(payload, domain, keys[phase == "wrong-signer-release"]))
             release = add(phase + "/release.json", sign(release_payload, "elastos.release.v1", keys[phase == "wrong-signer-release"]))
             content(release)
             head_payload = {"schema": "elastos.release.head/v1", "channel": "canary", "version": version,

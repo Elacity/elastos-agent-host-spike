@@ -445,6 +445,7 @@ def public_upstream_recipe(recipe):
 def check_upstream_archive(path, recipe, receipt, platform):
     root = recipe["root"]
     records, metadata, headers, seen = {}, {}, {}, set()
+    tree_paths = set()
     metadata_names = {"capsule.json", "PROVENANCE.json", "_elastos_object.json"}
     if recipe.get("build", {}).get("kind") == "python-standalone-v1":
         metadata_names.add("PYTHON-BUILD.json")
@@ -456,17 +457,25 @@ def check_upstream_archive(path, recipe, receipt, platform):
                                   *[(d["root"], d["source"]) for d in recipe["build"]["dependencies"]]]:
             notices["sources/" + root_name + ".tar.gz"] = {"source": source}
     total = 0
-    with tarfile.open(path, "r|gz") as archive:
+    with gzip.open(path, "rb") as compressed, tarfile.open(
+            fileobj=signer.CapsuleArchiveStream(compressed), mode="r|") as archive:
         for member in archive:
-            name = member.name
-            if (not member.isfile() or member.pax_headers or "\\" in name or name in seen
-                    or not name.startswith(root + "/") or any(part in {"", ".", ".."} for part in name.split("/"))):
+            name = member.name.rstrip("/")
+            if (not (member.isfile() or member.isdir()) or member.pax_headers or "\\" in name or name in seen
+                    or (name != root and not name.startswith(root + "/"))
+                    or (name == root and not member.isdir())
+                    or any(part in {"", ".", ".."} for part in name.split("/"))):
                 raise ValueError("upstream capsule contains unsafe, duplicate or nonregular members")
             seen.add(name)
+            tree_paths.update(signer.capsule_member_paths(member, root))
+            if len(tree_paths) + signer.CAPSULE_RECEIPT_ENTRIES > signer.MAX_CAPSULE_ENTRIES:
+                raise ValueError("bundle archive member limit: capsule")
+            if member.size < 0:
+                raise ValueError("upstream capsule has a negative member size")
+            if member.isdir():
+                continue
             short = name[len(root) + 1:]
             total += member.size
-            if member.size < 0 or total > recipe["max_unpacked_bytes"] + 64 * 1024**2 or len(seen) > 4131:
-                raise ValueError("upstream capsule exceeds its reviewed unpacked bound")
             stream = archive.extractfile(member)
             header = stream.read(64)
             value, license_hash = hashlib.sha256(header), None
@@ -498,6 +507,8 @@ def check_upstream_archive(path, recipe, receipt, platform):
             headers[short] = (header, member.mode)
             if short != "_elastos_object.json":
                 records[short] = {"path": short, "sha256": value.hexdigest(), "size": member.size}
+    signer.check_capsule_usage(len(tree_paths) + signer.CAPSULE_RECEIPT_ENTRIES,
+                               total + signer.CAPSULE_RECEIPT_BYTES)
     if not metadata_names <= set(metadata) or not set(notices) <= set(records):
         raise ValueError("upstream capsule metadata, licence or notice is missing")
     if "binary_path" in recipe and recipe["binary_path"] not in records:
@@ -1246,7 +1257,9 @@ def prepared_components_bytes(stage, record, cids):
     if set(cids) != set(record["files"]) or any(
             not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9]+", cid) for cid in cids.values()):
         raise ValueError("upload results must bind every admitted artifact to a nonempty CID")
-    manifest = signer.bind_component_cids(json.loads((stage / "components.json").read_text()), cids)
+    manifest = signer.bind_bundle_cids(
+        signer.bind_component_cids(json.loads((stage / "components.json").read_text()), cids),
+        lambda name: regular_file(stage / "artifacts", name).read_bytes())
     # Each selected platform gets the same complete manifest. Descriptors were
     # replaced as units during staging; each release descriptor names admitted bytes.
     output_bytes = (json.dumps(manifest, indent=2) + "\n").encode()

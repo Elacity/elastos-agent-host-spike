@@ -839,7 +839,8 @@ async fn admit_for_update(
         crate::setup::CatalogueRepair::Required(fetch),
         crate::setup::FirstPartyCarrierContext::Runtime,
     )
-    .await?;
+    .await
+    .or_else(crate::update::allow_pre_records_update)?;
     Ok(crate::installed_release::load_or_migrate(data, binary, source, &writer)?.binary_sha256)
 }
 

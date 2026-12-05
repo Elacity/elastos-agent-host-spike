@@ -30,6 +30,11 @@ import unittest
 from unittest import mock
 
 
+# These timeouts bound hangs on a loaded machine.
+HANG_GUARD_SECONDS = 120
+STOP_WAIT_SECONDS = 30
+
+
 INSTALLER = Path(__file__).with_name("install.sh")
 SANDBOX_BASE = Path(__file__).resolve().parent.parent / "target/installer-sandboxes"
 SOURCE = INSTALLER.read_text()
@@ -203,11 +208,11 @@ def shell(script, *args):
     return subprocess.run(
         [OPTIONS.bash, "--noprofile", "--norc", "-s", "--", *map(str, args)],
         input=HELPERS + "\n" + script,
-        text=True, capture_output=True, timeout=15,
+        text=True, capture_output=True, timeout=HANG_GUARD_SECONDS,
     )
 
 
-def shell_on_terminal(script, *args, timeout=30):
+def shell_on_terminal(script, *args, timeout=HANG_GUARD_SECONDS):
     """shell() with stdout on a pseudo-terminal, as a person running curl | bash sees it."""
     master, slave = os.openpty()
     chunks = []
@@ -454,7 +459,7 @@ class ShellTests(unittest.TestCase):
         # process it started in the background is stopped too.
         self.assertEqual(started[0].returncode, -signal.SIGKILL)
         self.assertEqual(set(threading.enumerate()), threads)
-        for _ in range(50):
+        for _ in range(STOP_WAIT_SECONDS * 10):
             try:
                 os.kill(sleeper, 0)
             except ProcessLookupError:
@@ -729,7 +734,7 @@ class CompletionTests(unittest.TestCase):
                     proc.stdin.close()
                     import select
                     chunks = []
-                    deadline = time.monotonic() + 10
+                    deadline = time.monotonic() + HANG_GUARD_SECONDS
                     while proc.poll() is None and time.monotonic() < deadline:
                         if select.select([master], [], [], 0.1)[0]:
                             chunks.append(os.read(master, 65536))
@@ -744,7 +749,7 @@ class CompletionTests(unittest.TestCase):
                     os.close(slave)
             else:
                 result = subprocess.run(argv, input="remaining curl input\n", text=True,
-                                        capture_output=True, env=env, timeout=10)
+                                        capture_output=True, env=env, timeout=HANG_GUARD_SECONDS)
                 status, output = result.returncode, result.stdout
             return status, calls.read_text().splitlines() if calls.exists() else [], output
 
@@ -2182,7 +2187,7 @@ source "$1"
 [[ "$options" == "$(set +o)" && "$MAINTAINER_DID" == kept && "${GATEWAYS[0]}" == kept ]]
 declare -F installer_data_dir >/dev/null
 declare -F installer_runtime_control >/dev/null
-''', text=True, capture_output=True, timeout=10)
+''', text=True, capture_output=True, timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
 
@@ -2191,7 +2196,7 @@ declare -F installer_runtime_control >/dev/null
 
     def test_stdin_entry_still_executes_help(self):
         result = subprocess.run([OPTIONS.bash, "--noprofile", "--norc", "-s", "--", "--help"],
-                                input=SOURCE, text=True, capture_output=True, timeout=10)
+                                input=SOURCE, text=True, capture_output=True, timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ElastOS Installer", result.stdout)
 
@@ -2225,10 +2230,10 @@ class NativeProcessTests(unittest.TestCase):
             if child.poll() is None:
                 child.terminate()
             try:
-                child.wait(timeout=5)
+                child.wait(timeout=STOP_WAIT_SECONDS)
             except subprocess.TimeoutExpired:
                 child.kill()
-                child.wait(timeout=5)
+                child.wait(timeout=STOP_WAIT_SECONDS)
         for pid, expected in self.fixture_descendants:
             if PROCESSES["process_snapshot"](pid) == expected:
                 os.kill(pid, signal.SIGKILL)
@@ -2241,7 +2246,7 @@ class NativeProcessTests(unittest.TestCase):
 
     def start_descendant_fixture(self, stops_child):
         self.child.terminate()
-        self.child.wait(timeout=5)
+        self.child.wait(timeout=STOP_WAIT_SECONDS)
         self.binary.unlink()
         self.binary.symlink_to("/bin/sh")
         script = self.root / "serve"
@@ -2271,7 +2276,7 @@ class NativeProcessTests(unittest.TestCase):
         result = shell('HOME="$1"\nXDG_DATA_HOME="$1/xdg-data"\nINSTALL_DIR="$1/.local/bin"\n'
                        'DATA_DIR="$(installer_data_dir "$HOME" "$XDG_DATA_HOME")"\n' + block, self.home)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.child.wait(timeout=5)
+        self.child.wait(timeout=STOP_WAIT_SECONDS)
         self.assertIsNone(PROCESSES["process_snapshot"](self.child.pid))
         self.assertFalse(self.coords.exists())
         self.assertTrue(self.binary.is_file())
@@ -2280,7 +2285,7 @@ class NativeProcessTests(unittest.TestCase):
         # Installed Home: the update controller (its own Runtime copy in the data
         # root) owns the `home --browser` host named by gateway coordinates.
         self.child.terminate()
-        self.child.wait(timeout=5)
+        self.child.wait(timeout=STOP_WAIT_SECONDS)
         self.coords.unlink()
         self.binary.unlink()
         self.binary.symlink_to("/bin/sh")
@@ -2311,7 +2316,7 @@ class NativeProcessTests(unittest.TestCase):
         result = shell('HOME="$1"\nXDG_DATA_HOME="$1/xdg-data"\nINSTALL_DIR="$1/.local/bin"\n'
                        'DATA_DIR="$(installer_data_dir "$HOME" "$XDG_DATA_HOME")"\n' + block, self.home)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(controller.wait(timeout=5), 0)
+        self.assertEqual(controller.wait(timeout=STOP_WAIT_SECONDS), 0)
         self.assertIsNone(PROCESSES["process_snapshot"](host))
         self.assertFalse(gateway.exists())
 
@@ -2325,7 +2330,7 @@ class NativeProcessTests(unittest.TestCase):
     def test_uninstall_stops_the_recorded_runtime_before_removing_it(self):
         result = self.uninstall("false")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.child.wait(timeout=5)
+        self.child.wait(timeout=STOP_WAIT_SECONDS)
         self.assertIsNone(PROCESSES["process_snapshot"](self.child.pid))
         self.assertFalse(self.coords.exists())
         self.assertFalse(self.binary.is_symlink())
@@ -2353,7 +2358,7 @@ cleanup_elastos_runtime_home "$2" "$3" "$2/.local/bin/elastos"
 rm -rf "$2"
 ''', INSTALLER.resolve().parent.parent, self.home, self.data)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.child.wait(timeout=5)
+        self.child.wait(timeout=STOP_WAIT_SECONDS)
         self.assertIsNone(PROCESSES["process_snapshot"](descendant))
         self.assertFalse(self.home.exists())
 
@@ -2369,7 +2374,7 @@ HOME_DIR="$2" DATA_DIR="$3" RUN_BIN="$4"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("child remains active", result.stderr)
         self.assertIn("preserved", result.stderr)
-        self.child.wait(timeout=5)
+        self.child.wait(timeout=STOP_WAIT_SECONDS)
         self.assertEqual(PROCESSES["process_snapshot"](descendant), snapshot)
         self.assertEqual(self.coords.read_bytes(), original)
         self.assertTrue(self.home.is_dir())
@@ -2441,7 +2446,7 @@ sys.exit(result.returncode)
                 "LC_TIME": "de_DE.UTF-8" if language == "German" else "es_CO.UTF-8",
             }):
                 PROCESSES["stop_installation"](str(self.data), str(self.binary), True)
-                self.child.wait(timeout=5)
+                self.child.wait(timeout=STOP_WAIT_SECONDS)
                 self.assertFalse(self.coords.exists())
 
     def test_numeric_process_age_formats_and_invalid_values(self):
@@ -2481,7 +2486,7 @@ sys.exit(result.returncode)
             sent = [call.args[1] for call in signals.call_args_list]
             self.assertIn(signal.SIGTERM, sent)
             self.assertIn(signal.SIGKILL, sent)
-        child.wait(timeout=5)
+        child.wait(timeout=STOP_WAIT_SECONDS)
 
     def test_permission_and_ambiguous_observation_preserve_state(self):
         with mock.patch.object(os, "kill", side_effect=PermissionError):
@@ -2517,14 +2522,14 @@ sys.exit(result.returncode)
     def test_dead_and_zombie_processes_leave_no_stale_coords(self):
         self.child.terminate()
         # Poll ps without reaping first, so an exited child is a zombie.
-        for _ in range(100):
+        for _ in range(STOP_WAIT_SECONDS * 100):
             if PROCESSES["process_snapshot"](self.child.pid) is None:
                 break
             time.sleep(0.01)
         self.assertIsNone(PROCESSES["process_snapshot"](self.child.pid))
         PROCESSES["stop_installation"](str(self.data), str(self.binary), False)
         self.assertFalse(self.coords.exists())
-        self.child.wait(timeout=5)
+        self.child.wait(timeout=STOP_WAIT_SECONDS)
 
     def test_branch_override_cleanup_preserves_other_home_process(self):
         other = subprocess.Popen([str(self.binary), "serve"], cwd=self.root,
@@ -2536,7 +2541,7 @@ source "$1/scripts/lib/runtime-cleanup.sh"
 cleanup_elastos_runtime_home "$2/override-home" "$3" "$4"
 ''', INSTALLER.resolve().parent.parent, self.home, self.data, self.binary)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.child.wait(timeout=5)
+        self.child.wait(timeout=STOP_WAIT_SECONDS)
         self.assertIsNone(other.poll())
         self.assertFalse(self.coords.exists())
 
@@ -2578,7 +2583,7 @@ HOME_DIR="$2" DATA_DIR="$3" RUN_BIN="$4"
 
     def test_changed_coords_are_preserved(self):
         self.child.terminate()
-        self.child.wait(timeout=5)
+        self.child.wait(timeout=STOP_WAIT_SECONDS)
         recorded = PROCESSES["read_coords"](self.coords)
         value = json.loads(self.coords.read_text())
         value["new_state"] = True

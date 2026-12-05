@@ -281,16 +281,30 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    a worktree, takes Kubo from the Mac build, checks the public bootstrap against
    the independent delivery approval, copies the seed's
    current `publish-state.json` and runs `scripts/publish-release.sh
-   --prepare-only` in an isolated data directory. It then binds the Community
+   --prepare-only` in an isolated data directory. Before that, build the folder
+   identity helper from this clone:
+
+   ```sh
+   (cd elastos && cargo build --locked -p elastos-bundle-identity --bin bundle-cid)
+   ```
+
+   prepare passes `elastos/target/debug/bundle-cid` into the clean worktree as
+   `ELASTOS_BUNDLE_CID_BIN`. Set `ELASTOS_BUNDLE_CID_BIN` when that helper is
+   installed outside this clone. prepare refuses when the file is missing, so
+   the worktree's empty `target/` directory is not used as the helper.
+   `publish-release.sh` requires the same helper before it attaches CIDs. Prepare then binds the Community
    network: with `RELEASE_COMMUNITY_DIR`, the custodian's pin must equal the
    source pin and name the exact startup-file bytes, network ID and signer set
    the release carries, and the package's own `aarch64-darwin` Runtime must
    accept the file with `elastos collaboration-config verify`; the signer
    refuses a pin whose file, network ID or signer set differ.
-3. **Sign.** `scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL`
-   writes the exact signer policy (with the current `develop` head and the
-   independent approval file's path and SHA-256) and prints the `release-signer.py`
-   command. The installed signer verifies W/tree/ref and that W's
+3. **Sign.** `scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL BUNDLE_CID`
+   writes the exact signer policy (with the current `develop` head, the
+   independent approval file's path and SHA-256, and `bundle_cid` as
+   `{path, sha256}`) and prints the `release-signer.py` command. `BUNDLE_CID`
+   is the helper prepare printed, the same file it passed as
+   `ELASTOS_BUNDLE_CID_BIN`. The signer refuses a policy without that pin, and
+   it refuses to invent a folder CID when the helper file is missing. The installed signer verifies W/tree/ref and that W's
    `release-package.yml` equals `develop`'s, the GitHub-hosted certificate
    identity, event, run and exact proof attempt, then binds each receipt to its
    selected native artifact ID, digest and name suffix and the frozen
@@ -313,15 +327,18 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    first release that carries `collaboration-network-release-v1.json` needs a
    seed Runtime with Community network admission, so run `seed-upgrade` from a
    package that has it before this import; an older seed Runtime's preflight
-   refuses the file before it imports anything. Releases from 0.8.0 list per-capsule records
-   (`capsule_records`, each `elastos.capsule.record/v1` signed under its own
-   domain `elastos.capsule.record.v1`). `release-signer.py` derives one record
-   per released archive from the verified components and signs it; a record
-   names the capsule's bytes and declared version, never the release version,
-   so it stays byte-identical while the capsule is unchanged. Seed Runtimes
-   before 0.8.0 accept these releases and do not check the records; a 0.8.0
-   seed checks each record against its components row. Homes check records when
-   a release lists them; the release after 0.8.0 makes them required.
+   refuses the file before it imports anything. A release lists `capsule_records`.
+   Each record uses schema `elastos.capsule.record/v2` and is signed under the
+   domain `elastos.capsule.record.v1`. `release-signer.py` derives one record
+   per released archive from the verified components and signs it. A record
+   names the archive CID, the installed folder's bundle CID, and the capsule's
+   declared version, never the release version, so it stays byte-identical
+   while the capsule is unchanged. A capsule tree whose files exceed the 64 MiB
+   walk budget or the 174-leaf per-file UnixFS limit records the archive CID as
+   its bundle CID. Launch applies the same limits and verifies the archive. An empty `capsule_records` list is a release
+   with no capsule rows. A release that omits `capsule_records` is refused, and
+   a Home on that release needs an update before it can launch capsules. Schema
+   `elastos.capsule.record/v1` is refused.
 5. **Pin for CI.** Run `python3 scripts/update-hop-compare.py pin-previous-release`
    and merge the updated `scripts/update-hop-previous-release.json` into `develop`.
    It checks the signed head and release the seed now serves. Every pull

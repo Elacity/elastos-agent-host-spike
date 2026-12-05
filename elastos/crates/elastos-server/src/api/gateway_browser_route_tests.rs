@@ -10951,7 +10951,12 @@ async fn browser_open_repairs_helpers_after_viewer_load(
     if enabled {
         // Admit helper repair through a signed release without installing an
         // image: host refusal must follow repair before image preparation.
-        crate::installed_release::tests::sign_test_install(&data);
+        let components = std::fs::read(data.join("components.json")).unwrap();
+        let records = crate::capsule_record::records_matching_components(
+            &components,
+            &elastos_runtime::signature::SigningKey::from_bytes(&[0x71; 32]),
+        );
+        crate::installed_release::tests::sign_recorded_test_install(&data, Some(records));
     }
     let source = if enabled {
         crate::sources::load_trusted_sources(&data)

@@ -53,6 +53,9 @@ revision and signer set. The existing maintainer PEM stays with OpenSSL.
 """
 
 import argparse
+import io
+import gzip
+import tarfile
 import base64
 import copy
 from dataclasses import dataclass
@@ -63,12 +66,20 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import ssl
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+
+
+try:
+    import grp
+    import pwd
+except ImportError:
+    grp = pwd = None
 
 
 REPOSITORY = "elastos/elastos-runtime"
@@ -78,6 +89,13 @@ VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 MAX_JSON = 2 * 1024 * 1024
 MAX_FILE = 512 * 1024 * 1024
+# Canonical values live in elastos-bundle-identity; the release tests pin these
+# standalone custodian constants and every upstream recipe to that definition.
+MAX_CAPSULE_BYTES = 2147483648
+MAX_CAPSULE_ENTRIES = 16384
+CAPSULE_RECEIPT_ENTRIES = 3
+CAPSULE_RECEIPT_BYTES = 384
+MAX_ARCHIVE_MEMBERS = 4_096
 CHANNELS = {"stable", "canary", "jetson-test"}
 # Manifest pins that name one release file by the raw CID of its exact bytes.
 PINNED_RELEASE_FILES = (("model_catalog", "model-catalog.json", "model catalog"),
@@ -98,7 +116,7 @@ MODEL_CATALOG_DOMAIN = "elastos.model.catalog.v1"
 MODEL_CATALOG_SCHEMA = "elastos.model.catalog/v1"
 MAX_MODEL_CATALOG = 128 * 1024
 CAPSULE_RECORD_DOMAIN = "elastos.capsule.record.v1"
-CAPSULE_RECORD_SCHEMA = "elastos.capsule.record/v1"
+CAPSULE_RECORD_SCHEMA = "elastos.capsule.record/v2"
 # A release is one UnixFS chunk; Runtime refuses larger release metadata.
 MAX_RELEASE_METADATA = 256 * 1024
 
@@ -247,24 +265,58 @@ def relative_path(value):
     return value
 
 
-def protected(info):
-    require(info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
-            "trusted path has unprotected ownership or permissions")
+def user_private_group(uid, gid):
+    """Accept only a primary group owned exclusively by this named user."""
+    if grp is None or pwd is None:
+        return False
+    try:
+        user = pwd.getpwuid(uid)
+        group = grp.getgrgid(gid)
+        accounts = pwd.getpwall()
+        return (gid == user.pw_gid and group.gr_name == user.pw_name
+                and all(member == user.pw_name for member in group.gr_mem)
+                and any(account.pw_uid == uid for account in accounts)
+                and all(account.pw_uid == uid for account in accounts if account.pw_gid == gid))
+    except (KeyError, OSError):
+        return False
+
+
+def trusted_path_protected(info):
+    # Root or the current user owns each component. Group writes require a
+    # current-user-owned directory with a verified user-private primary group.
+    return (info.st_uid in (0, os.getuid()) and not info.st_mode & 0o002
+            and (not info.st_mode & 0o020
+                 or (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                     and user_private_group(os.getuid(), info.st_gid))))
+
+
+def protected(info, path=None):
+    if trusted_path_protected(info):
+        return
+    location = shlex.quote(str(path)) if path is not None else '<path>'
+    writes = info.st_mode & 0o022
+    fix = {0o022: 'go-w', 0o020: 'g-w', 0o002: 'o-w'}.get(writes)
+    remedy = "restore root or current-user ownership"
+    if fix:
+        remedy += f" and run chmod {fix} {location}"
+    require(False, f"trusted path {location} has unprotected ownership or permissions; {remedy}")
 
 
 def directory_fd(path, trusted=False):
     path = Path(path)
     require(path.is_absolute() and ".." not in path.parts, "canonical absolute path required")
+    current = Path("/")
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         if trusted:
-            protected(os.fstat(fd))
+            protected(os.fstat(fd), current)
         for part in path.parts[1:]:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
+            current = current / part
             if trusted:
-                protected(os.fstat(fd))
+                protected(os.fstat(fd), current)
         return fd
     except Exception:
         os.close(fd)
@@ -288,7 +340,7 @@ def file_fd(path, trusted=False, root_fd=None):
         result = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         if trusted:
             try:
-                protected(os.fstat(result))
+                protected(os.fstat(result), path)
             except Exception:
                 os.close(result)
                 raise
@@ -512,8 +564,274 @@ def bind_component_cids(manifest, cids):
     return manifest
 
 
+def capsule_install(path):
+    """A launch walks this folder. Host tools and the Browser image do not."""
+    text = str(path).replace("\\", "/").lstrip("./")
+    return text == "capsules" or text.startswith("capsules/")
+
+
+def bind_archive_cid(info, name):
+    """The signed archive CID, for a row whose folder the walker cannot name."""
+    require(type(info.get("cid")) is str and info["cid"], "unwalkable row has no archive CID: " + name)
+    info["bundle_cid"] = info["cid"]
+    cid_info(info["bundle_cid"])
+
+
+def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=None):
+    """Name installed folder bytes, including setup's deterministic receipts.
+
+    A walkable row gets its folder CID, including the receipts setup writes.
+    ``home-cli`` gets ``.elastos-executable-sha256`` for ``bin/home-cli``. A
+    tree whose files exceed the total-byte or per-file leaf budget keeps the
+    archive CID, and launch verifies that archive. A symlink, a
+    file the walker cannot name, or an archive over the custodian read bound
+    keeps the archive CID. A capsule tree may use that fallback only for the
+    walk budget.
+    """
+    if input_root is not None:
+        require(type(helper_pin) is dict and set(helper_pin) == {"path", "sha256"}, "bundle CID helper pin required")
+        helper = Path(helper_pin["path"])
+        require(helper.is_absolute() and helper == helper.resolve() and not helper.is_relative_to(input_root),
+                "bundle CID helper must be outside candidate inputs")
+        require(sha256(regular_bytes(helper, MAX_FILE, trusted=True)) == checked_hash(helper_pin["sha256"]),
+                "bundle CID helper hash differs")
+    else:
+        helper = os.environ.get("ELASTOS_BUNDLE_CID_BIN", str(Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"))
+    manifest = copy.deepcopy(manifest)
+    for name, component in manifest["external"].items():
+        require(type(component) is dict, "component refused: " + str(name))
+        metadata = component.get("capsule_metadata")
+        # The capsule metadata folder owns the bundle identity of a shared
+        # archive. Executable/libexec rows select bytes from that same archive.
+        entries = [metadata, component] if type(metadata) is dict else [component]
+        shared = {}
+        for entry in entries:
+            platforms = entry.get("platforms", {})
+            require(type(platforms) is dict, "component refused: " + str(name))
+            for info in platforms.values():
+                if type(info) is not dict or not info.get("release_path"):
+                    continue
+                if entry is component and info["release_path"] in shared:
+                    info["bundle_cid"] = shared[info["release_path"]]
+                    continue
+                install_path = info.get("install_path") or entry.get("install_path") or component.get("install_path") or info["release_path"]
+                capsule = capsule_install(install_path)
+                declared = info.get("size")
+                # The Browser image and any archive over the read bound are not walked.
+                if not capsule and (
+                    info.get("strategy") == "browser-vm-image"
+                    or (type(declared) is int and declared > MAX_FILE)
+                ):
+                    bind_archive_cid(info, str(name))
+                    continue
+                archive = read_artifact(info["release_path"])
+                require(info.get("checksum") == "sha256:" + sha256(archive)
+                        and info.get("size") == len(archive),
+                        "bundle archive digest or size differs: " + str(name))
+                if not capsule and len(archive) > MAX_FILE:
+                    bind_archive_cid(info, str(name))
+                    continue
+                walked = walk_installed_folder(helper, archive, info, install_path, str(name), entry, component, capsule)
+                if walked is PAST_WALK_BUDGET or walked is None:
+                    require(walked is PAST_WALK_BUDGET or not capsule,
+                            "capsule tree has no folder CID: " + str(name))
+                    bind_archive_cid(info, str(name))
+                else:
+                    info["bundle_cid"] = walked
+                if entry is metadata:
+                    shared[info["release_path"]] = info["bundle_cid"]
+                cid_info(info["bundle_cid"])
+    return manifest
+
+
+# Returned when a tree is past the runtime byte or per-file leaf budget. The caller
+# binds the archive CID after the shared Rust walk returns exit 2.
+PAST_WALK_BUDGET = object()
+
+
+def capsule_tar_stream_limit():
+    # Allow bounded tar headers, long names and padding in addition to payload.
+    return MAX_CAPSULE_BYTES + MAX_CAPSULE_ENTRIES * 4096 + 10240
+
+
+class CapsuleArchiveStream:
+    """Bound decompression while tarfile streams across payloads and headers."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.remaining = capsule_tar_stream_limit()
+
+    def read(self, size):
+        if size < 0:
+            size = self.remaining + 1
+        data = self.stream.read(min(size, self.remaining + 1))
+        self.remaining -= len(data)
+        require(self.remaining >= 0, "bundle archive unpacked bytes limit: capsule")
+        return data
+
+
+def capsule_member_paths(member, prefix):
+    name = member.name.rstrip("/")
+    if name == prefix:
+        return set()
+    require(name.startswith(prefix + "/"), "capsule archive member outside installed root")
+    relative = name[len(prefix) + 1:]
+    # Bound prefix expansion before retaining implicit directory names. Runtime
+    # applies the same path-byte ceiling when it lists the installed tree.
+    require(len(relative.encode("utf-8")) <= 1024, "bundle archive path byte limit: capsule")
+    require(relative.split("/")[0] not in {
+        ".elastos-cid", ".elastos-artifact-sha256", ".elastos-executable-sha256"},
+        "capsule archive contains an install receipt")
+    parts = relative.split("/")
+    return {"/".join(parts[:end]) for end in range(1, len(parts) + 1)}
+
+
+def capsule_tree_usage(members, prefix):
+    """Count implicit directories and reserve three 128-byte receipt slots.
+
+    Tar headers and padding are transport overhead, rather than installed bytes.
+    """
+    paths = set()
+    total = CAPSULE_RECEIPT_BYTES
+    for member in members:
+        require(type(member.size) is int and member.size >= 0, "negative bundle archive member size")
+        paths.update(capsule_member_paths(member, prefix))
+        require(len(paths) + CAPSULE_RECEIPT_ENTRIES <= MAX_CAPSULE_ENTRIES,
+                "bundle archive member limit: capsule")
+        if member.isfile():
+            total += member.size
+    return len(paths) + CAPSULE_RECEIPT_ENTRIES, total
+
+
+def check_capsule_usage(entries, total):
+    # Fixed refusal order, shared with the folder walk and artifact verifier.
+    require(entries <= MAX_CAPSULE_ENTRIES, "bundle archive member limit: capsule")
+    require(total <= MAX_CAPSULE_BYTES, "bundle archive unpacked bytes limit: capsule")
+
+
+def walk_installed_folder(helper, archive, info, install_path, name, entry, component, capsule):
+    """The helper's folder CID, ``PAST_WALK_BUDGET`` for a tree over the
+    byte or per-file leaf budget, or None for an unwalkable host tool."""
+    with tempfile.TemporaryDirectory(prefix="elastos-bundle-cid-") as temporary:
+        root = Path(temporary)
+        if info.get("extract_path"):
+            relative_path(info["extract_path"])
+            # Bound decompression itself, then inspect every header before any
+            # file is extracted. Bound tar headers/padding separately from the
+            # installed payload; spool to disk to keep the memory use small.
+            stream_limit = capsule_tar_stream_limit() if capsule else MAX_FILE
+            require(shutil.disk_usage(root).free >= stream_limit + 2 * 1024**3,
+                    "bundle extraction needs its bytes plus 2 GiB free")
+            with tempfile.TemporaryFile() as unpacked:
+                length = 0
+                with gzip.GzipFile(fileobj=io.BytesIO(archive)) as compressed:
+                    while chunk := compressed.read(min(1024**2, stream_limit + 1 - length)):
+                        unpacked.write(chunk)
+                        length += len(chunk)
+                        if length > stream_limit:
+                            break
+                if not capsule and length > MAX_FILE:
+                    return None
+                require(length <= stream_limit, "bundle archive unpacked bytes limit: " + name)
+                unpacked.seek(0)
+                with tarfile.open(fileobj=unpacked, mode="r:") as source:
+                    members = []
+                    total = 0
+                    for member in source:
+                        if not capsule and len(members) >= MAX_ARCHIVE_MEMBERS:
+                            return None
+                        require(len(members) < (MAX_CAPSULE_ENTRIES + 1 if capsule else MAX_ARCHIVE_MEMBERS),
+                                "bundle archive member limit: " + name)
+                        require(type(member.size) is int and member.size >= 0, "negative bundle archive member size")
+                        total += member.size
+                        if not capsule and total > MAX_FILE:
+                            return None
+                        if not capsule:
+                            require(total <= MAX_FILE, "bundle archive unpacked bytes limit: " + name)
+                        members.append(member)
+                    if capsule:
+                        check_capsule_usage(*capsule_tree_usage(members, info["extract_path"]))
+                    require(shutil.disk_usage(root).free >= sum(m.size for m in members) + 2 * 1024**3,
+                            "bundle extraction needs its bytes plus 2 GiB free")
+                    seen = set()
+                    for member in members:
+                        member_name = member.name.rstrip("/")
+                        require(member_name and "\\" not in member_name and not member_name.startswith("/")
+                                and all(part not in ("", ".", "..") for part in member_name.split("/")),
+                                "unsafe bundle archive member")
+                        require(member_name not in seen, "duplicate bundle archive member")
+                        seen.add(member_name)
+                        if not (member.isfile() or member.isdir()):
+                            # Symlinks and other special members are host-tool archives.
+                            if capsule:
+                                require(False, "bundle archive requires regular files and directories")
+                            return None
+                        target = root / member_name
+                        if member.isdir():
+                            target.mkdir(parents=True, exist_ok=True)
+                        else:
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            with source.extractfile(member) as incoming, target.open("xb") as output:
+                                shutil.copyfileobj(incoming, output)
+            folder = root / info["extract_path"]
+            if folder.is_file():
+                # A single installed file has no setup receipt folder.
+                selected = root / "selected-file"
+                selected.mkdir()
+                relative_path(install_path)
+                shutil.copyfile(folder, selected / Path(install_path).name)
+                folder = selected
+            else:
+                require(folder.is_dir(), "bundle extraction root is missing")
+                (folder / ".elastos-cid").write_text(info["cid"] + "\n")
+                (folder / ".elastos-artifact-sha256").write_text(info["checksum"].removeprefix("sha256:") + "\n")
+                if entry is component.get("capsule_metadata"):
+                    executables = set()
+                    prefix = info["extract_path"] + "/"
+                    for binary in component.get("platforms", {}).values():
+                        path = binary.get("extract_path", "")
+                        if (not binary.get("binary_path") and binary.get("checksum") == info["checksum"]
+                                and path.startswith(prefix)):
+                            relative_path(path)
+                            executable = folder / relative_path(path[len(prefix):])
+                            require(executable.is_file() and not executable.is_symlink(),
+                                    "metadata executable is not a regular file: " + name)
+                            executables.add(sha256(executable.read_bytes()))
+                    require(len(executables) <= 1, "metadata executable receipts differ across platforms")
+                    if executables:
+                        (folder / ".elastos-executable-sha256").write_text(executables.pop() + "\n")
+                if name == "home-cli":
+                    executable = folder / "bin" / "home-cli"
+                    require(executable.is_file() and not executable.is_symlink(),
+                            "Home CLI executable missing from signed archive")
+                    (folder / ".elastos-executable-sha256").write_text(
+                        sha256(executable.read_bytes()) + "\n")
+        else:
+            folder = root
+            relative_path(install_path)
+            (root / Path(install_path).name).write_bytes(archive)
+        helper = Path(helper)
+        require(helper.is_file() and not helper.is_symlink() and os.access(helper, os.X_OK),
+                "bundle CID helper is missing")
+        result = subprocess.run(
+            [str(helper), str(folder)],
+            check=False,
+            capture_output=True,
+            text=True,
+            env={},
+            cwd=root,
+            timeout=60,
+        )
+        if result.returncode == 2:
+            return PAST_WALK_BUDGET
+        if result.returncode != 0:
+            if capsule:
+                require(False, "bundle CID helper refused the capsule tree: " + result.stderr.strip())
+            return None
+        return result.stdout.strip()
+
+
 def capsule_record_payloads(manifest, publisher_did, release_version):
-    """One `elastos.capsule.record/v1` payload per released row of an
+    """One `elastos.capsule.record/v2` payload per released row of an
     `elastos.components/v1` manifest whose CIDs are bound: each component's own
     platform rows and its capsule metadata rows. The payload names only the
     capsule's bytes and declared version, never the release version, so it stays
@@ -538,9 +856,11 @@ def capsule_record_payloads(manifest, publisher_did, release_version):
                 require(type(info.get("size")) is int and info["size"] > 0, "capsule record size refused: " + name)
                 require(type(info.get("cid")) is str, "capsule record CID refused: " + name)
                 cid_info(info["cid"])
+                require(type(info.get("bundle_cid")) is str, "capsule record bundle CID refused: " + name)
+                cid_info(info["bundle_cid"])
                 payload = {"schema": CAPSULE_RECORD_SCHEMA, "name": name, "platform": platform,
                            "capsule_version": version, "sha256": checked_hash(checksum[len("sha256:"):]),
-                           "size": info["size"], "cid": info["cid"], "release_path": relative_path(info["release_path"]),
+                           "size": info["size"], "cid": info["cid"], "bundle_cid": info["bundle_cid"], "release_path": relative_path(info["release_path"]),
                            "signer_did": publisher_did}
                 key = (name, payload["release_path"])
                 require(records.setdefault(key, payload) == payload, f"conflicting capsule record: {name} ({payload['release_path']})")
@@ -759,16 +1079,28 @@ def verify_release_provenance(policy, manifest, records, root_fd, fetch, scratch
     # the attested platform manifests; every other file is attested bytes.
     template = git_blob(tree_blob(approval["source"]["tree"], "components.json", fetch), fetch)
     require(templates == {(sha256(template), len(template))}, "attested components template differs from approved source")
-    derived = json_bytes(bind_component_cids(merge_components(parse_json(template), platform_components),
-                                             {name: record["cid"] for name, record in records.items()}))
     generated = {f"components-{platform}.json" for platform in platforms}
+    for name, record in records.items():
+        require(name in generated or covered.get(name) == (record["sha256"], record["size"]),
+                "publication bytes lack approved producer proof: " + name)
+
+    def read_attested_artifact(name):
+        name = relative_path(name)
+        data = regular_bytes(name, MAX_FILE, root_fd=root_fd)
+        require(covered.get(name) == (sha256(data), len(data)),
+                "bundle archive differs from attested bytes: " + name)
+        return data
+
+    derived = json_bytes(bind_bundle_cids(
+        bind_component_cids(merge_components(parse_json(template), platform_components),
+                            {name: record["cid"] for name, record in records.items()}),
+        read_attested_artifact,
+        helper_pin=policy.get("bundle_cid"), input_root=input_root))
     for name in generated:
         require(name in records, "release components required: " + name)
         data = regular_bytes(relative_path(name), MAX_JSON, root_fd=root_fd)
         require(sha256(data) == records[name]["sha256"] and json_bytes(parse_json(data)) == derived,
                 "release components differ from attested inputs: " + name)
-    for name, record in records.items():
-        require(name in generated or covered.get(name) == (record["sha256"], record["size"]), "publication bytes lack approved producer proof: " + name)
     for platform, descriptor in manifest["release"]["platforms"].items():
         name = f"elastos-{platform}"
         require(name in records and descriptor["binary"]["sha256"] == records[name]["sha256"], "release Runtime differs from attested platform")
@@ -1383,7 +1715,8 @@ class OpenSSLBackend:
         require(self.key_path.is_absolute() and self.key_path == self.key_path.resolve() and not self.key_path.is_relative_to(input_root), "custodian key must be outside input root")
         for path in (*self.key_path.parents, self.key_path):
             info = path.lstat()
-            require(not stat.S_ISLNK(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022, "custodian key path protection refused")
+            require(not stat.S_ISLNK(info.st_mode), f"unprotected custodian key path {path}; replace the symlink with a protected path")
+            protected(info, path)
         info = self.key_path.stat()
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid() and not info.st_mode & 0o077, "custodian key ownership/permissions refused")
         # Key bytes stay in OpenSSL. No Python key read or key creation exists.
@@ -1469,10 +1802,8 @@ def main():
     require(policy.get("operation", "release") == args.operation, "policy operation differs from command")
     pinned_tools(policy, args.input_root)
     require(not args.output_root.exists(), "output root already exists")
-    for path in (args.output_root.parent, *args.output_root.parent.parents):
-        info = path.stat()
-        require(info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
-                "output parent protection refused")
+    parent_fd = directory_fd(args.output_root.parent, trusted=True)
+    os.close(parent_fd)
     with tempfile.TemporaryDirectory(prefix=".elastos-signing-", dir=args.output_root.parent) as scratch:
         if args.model_catalog is not None:
             did = policy["publisher_did"]

@@ -57,6 +57,9 @@ function fixture(t, changes = {}) {
   const [installVersion, updateVersion] = changes.versions || ['1.2.3-alpha.1', '1.2.3-alpha.2'];
   mkdirSync(join(repo, 'elastos'));
   writeFileSync(join(repo, 'elastos/Cargo.toml'), `[workspace.package]\nversion = "${changes.cargoVersion || installVersion}"\n`);
+  const helperDir = join(repo, 'elastos/target/debug');
+  mkdirSync(helperDir, { recursive: true });
+  writeFileSync(join(helperDir, 'bundle-cid'), '#!/bin/sh\nprintf "bafybei-fixture\\n"\n', { mode: 0o755 });
   const config = { root, repo, commit, tree, artifacts: {}, ciRuns: [ciRun], requiredJobs,
     ciJobs: requiredJobs.map(name => ({ name, status: 'completed', conclusion: 'success' })),
     packageRun, workflowCommit, workflowTree, delivery, trees: {}, updatePin, oldestPin,
@@ -252,6 +255,11 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.writeFileSync(process.env.ARGUMENT_LOG, JSON.stringify(args));
 fs.writeFileSync(process.env.ARGUMENT_LOG + '.delivery', JSON.stringify({ gateway: process.env.ELASTOS_PUBLISHER_GATEWAY, ipns: process.env.ELASTOS_IPNS_NAME }));
+fs.writeFileSync(process.env.ARGUMENT_LOG + '.helper', process.env.ELASTOS_BUNDLE_CID_BIN || '');
+if (!process.env.ELASTOS_BUNDLE_CID_BIN) {
+  console.error('fixture publish-release: ELASTOS_BUNDLE_CID_BIN was not passed');
+  process.exit(86);
+}
 const output = args[args.indexOf('--prepare-only') + 1];
 fs.mkdirSync(output, { recursive: true });
 const c = JSON.parse(fs.readFileSync(${JSON.stringify(join(root, 'config.json'))}));
@@ -277,6 +285,8 @@ fs.writeFileSync(output + '/signing-input.json', JSON.stringify({ source: { comm
     RELEASE_SEED_USER: 'fixture-user',
     RELEASE_SEED_RUNTIME: '/fixture/elastos', VERIFY_LOG: join(root, 'verify.jsonl'),
     ARGUMENT_LOG: join(root, 'arguments.json') };
+  delete env.ELASTOS_BUNDLE_CID_BIN;
+  delete env.ELASTOS_REAL_BUNDLE_CID_BIN;
   const ciScript = join(repo, 'scripts/checked-ci-fixture.sh');
   writeFileSync(ciScript, readFileSync(join(repo, 'scripts/release-publish.sh'), 'utf8')
     .split('\npublication_record() {')[0] + '\nchecked_ci "$1"\n');
@@ -574,12 +584,15 @@ test('prepare refuses an exact queue source outside develop before unsigned prep
 });
 
 function policy(f, version) {
-  const signer = join(f.root, 'signer.py');
-  const key = join(f.root, 'fixture-key');
-  writeFileSync(signer, '# fixture signer');
-  writeFileSync(key, 'fixture key');
+  const signerPath = join(f.root, 'signer.py');
+  const keyPath = join(f.root, 'fixture-key');
+  writeFileSync(signerPath, '# fixture signer');
+  writeFileSync(keyPath, 'fixture key');
+  const signer = realpathSync(signerPath);
+  const key = realpathSync(keyPath);
   const openssl = run('which', ['openssl']).stdout.trim();
-  return spawnSync('bash', [f.script, 'policy', version, signer, key, openssl], { encoding: 'utf8', env: f.env });
+  const helper = realpathSync(join(f.root, 'repo/elastos/target/debug/bundle-cid'));
+  return spawnSync('bash', [f.script, 'policy', version, signer, key, openssl, helper], { encoding: 'utf8', env: f.env });
 }
 
 test('policy prints the prepared source, package run and develop CI run', t => {
@@ -592,6 +605,46 @@ test('policy prints the prepared source, package run and develop CI run', t => {
   assert.match(result.stdout, /Develop CI run: 456 https:\/\/github.com\/elastos\/elastos-runtime\/actions\/runs\/456/);
   const pinned = JSON.parse(readFileSync(join(f.root, 'work/1.2.3-alpha.1/policy.json')));
   assert.deepEqual([pinned.channel, pinned.develop_oid, pinned.tag], ['canary', commit, undefined]);
+  const helper = realpathSync(join(f.root, 'repo/elastos/target/debug/bundle-cid'));
+  assert.equal(readFileSync(f.env.ARGUMENT_LOG + '.helper', 'utf8'), helper);
+  assert.deepEqual(pinned.bundle_cid, { path: helper, sha256: sha(readFileSync(helper)) });
+});
+
+test('prepare refuses a missing bundle CID helper before unsigned preparation', t => {
+  const f = fixture(t);
+  rmSync(join(f.root, 'repo/elastos/target/debug/bundle-cid'));
+  const result = f.prepare();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /bundle CID helper is missing/);
+  assert.throws(() => f.args(), { code: 'ENOENT' });
+});
+
+test('prepare passes an operator helper into unsigned preparation', t => {
+  const f = fixture(t);
+  const custom = join(f.root, 'custom-bundle-cid');
+  writeFileSync(custom, '#!/bin/sh\nprintf "bafybei-custom\\n"\n', { mode: 0o755 });
+  const result = f.prepare('1.2.3-alpha.1', ['aarch64-darwin'], { ELASTOS_BUNDLE_CID_BIN: custom });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(f.env.ARGUMENT_LOG + '.helper', 'utf8'), realpathSync(custom));
+  const record = JSON.parse(readFileSync(join(f.root, 'work/1.2.3-alpha.1/run.json')));
+  assert.deepEqual(record.bundle_cid, { path: realpathSync(custom), sha256: sha(readFileSync(custom)) });
+});
+
+test('policy refuses a helper prepare did not use', t => {
+  const f = fixture(t);
+  const prepared = f.prepare();
+  assert.equal(prepared.status, 0, prepared.stderr);
+  const other = join(f.root, 'other-bundle-cid');
+  writeFileSync(other, '#!/bin/sh\nprintf "other\\n"\n', { mode: 0o755 });
+  const signerPath = join(f.root, 'signer.py');
+  const keyPath = join(f.root, 'fixture-key');
+  writeFileSync(signerPath, '# fixture signer');
+  writeFileSync(keyPath, 'fixture key');
+  const openssl = run('which', ['openssl']).stdout.trim();
+  const result = spawnSync('bash', [f.script, 'policy', '1.2.3-alpha.1', realpathSync(signerPath), realpathSync(keyPath), openssl, realpathSync(other)],
+    { encoding: 'utf8', env: f.env });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /BUNDLE_CID differs/);
 });
 
 // A final version is one stable head: canary Homes accept it, so nothing else is signed.
@@ -948,7 +1001,8 @@ test('prepare admits the custodian Community output the approved source pins and
 function assertUnsignable(f) {
   const manifest = JSON.parse(readFileSync(join(f.root, 'work/1.2.3-alpha.1/unsigned/signing-input.json')));
   assert.equal('provenance' in manifest, false);
-  const policy = spawnSync('bash', [f.script, 'policy', '1.2.3-alpha.1', '/fixture/signer.py', '/fixture/key', '/fixture/openssl'],
+  const helper = realpathSync(join(f.root, 'repo/elastos/target/debug/bundle-cid'));
+  const policy = spawnSync('bash', [f.script, 'policy', '1.2.3-alpha.1', '/fixture/signer.py', '/fixture/key', '/fixture/openssl', helper],
     { encoding: 'utf8', env: f.env });
   assert.notEqual(policy.status, 0);
   assert.match(policy.stderr, /prepare 1\.2\.3-alpha\.1 did not finish/);
@@ -1028,11 +1082,14 @@ test('the printed seed download and signing commands keep the GitHub token out o
     { encoding: 'utf8', cwd: f.root, input: '', env: { ...env, GH_TOKEN: token } });
 
   // The signing launch: run the printed command with the recording env, gh and pinned Python.
-  const signer = join(f.root, 'fixture-signer.py');
-  const key = join(f.root, 'fixture-key');
-  writeFileSync(signer, '# fixture signer');
-  writeFileSync(key, 'fixture key');
-  const printedPolicy = run('bash', [f.script, 'policy', '1.2.3-alpha.1', signer, key, run('which', ['openssl']).stdout.trim()], { env }).stdout;
+  const signerPath = join(f.root, 'fixture-signer.py');
+  const keyPath = join(f.root, 'fixture-key');
+  writeFileSync(signerPath, '# fixture signer');
+  writeFileSync(keyPath, 'fixture key');
+  const signer = realpathSync(signerPath);
+  const key = realpathSync(keyPath);
+  const helper = realpathSync(join(f.root, 'repo/elastos/target/debug/bundle-cid'));
+  const printedPolicy = run('bash', [f.script, 'policy', '1.2.3-alpha.1', signer, key, run('which', ['openssl']).stdout.trim(), helper], { env }).stdout;
   const launch = printedPolicy.trim().split('\n').at(-1);
   const signed = spawnSync('bash', ['-c', launch], { encoding: 'utf8', cwd: f.root, env });
   assert.equal(signed.status, 0, signed.stderr);

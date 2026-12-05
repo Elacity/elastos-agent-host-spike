@@ -1191,8 +1191,17 @@ mod tests {
             ] {
                 std::fs::write(input.join(name), data).unwrap();
             }
+            let record = crate::capsule_record::signed_record(
+                &key,
+                json!({
+                    "schema":"elastos.capsule.record/v2", "name":"home", "platform":"*",
+                    "capsule_version":null, "sha256":digest(support), "size":support.len(),
+                    "cid":raw_cid(support), "bundle_cid":raw_cid(b"fixture folder"),
+                    "release_path":"home.tar.gz", "signer_did":did
+                }),
+            );
             let release = json!({"schema":"elastos.release/v1","version":"0.7.1","channel":"canary",
-                "source":{"commit":"a".repeat(40),"tree":"b".repeat(40)},
+                "capsule_records":[record], "source":{"commit":"a".repeat(40),"tree":"b".repeat(40)},
                 "released_at":1,"prev_release_cid":null,"installer_sha256":digest(installer),
                 "platforms":{"aarch64-darwin":{"binary":descriptor(binary),"components":descriptor(&components)}}});
             let fixture = Self {
@@ -1751,7 +1760,7 @@ mod tests {
     fn signed_capsule_records_are_admitted_only_when_each_matches_its_row() {
         let support = b"public qualified support archive";
         let record = |key: &SigningKey, did: &str, change: Value| {
-            let mut payload = json!({"schema":"elastos.capsule.record/v1","name":"home",
+            let mut payload = json!({"schema":"elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu","name":"home",
                 "platform":"*","capsule_version":null,"sha256":digest(support),
                 "size":support.len(),"cid":raw_cid(support),"release_path":"home.tar.gz",
                 "signer_did":did});

@@ -1456,7 +1456,7 @@ mod on {
         unlisted["agent_host"] = json!("other-host");
         assert_eq!(
             call(&app, CREATE, token, Some(unlisted)).await,
-            conflict("agent host 'other-host' has no entry in the signed components record")
+            conflict("agent host 'other-host' is not in the signed release: other-host is not in the signed release")
         );
         assert_eq!(std::fs::read(agent_file(&home.data)).unwrap(), written);
 

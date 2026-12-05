@@ -9,10 +9,13 @@ import importlib.util
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -31,6 +34,150 @@ COMMIT, TREE, MAIN, SCRIPTS, TAG = (digit * 40 for digit in "abcde")
 DEVELOP = "1" * 40
 WORKFLOW, WORKFLOW_TREE = "9" * 40, "8" * 40
 DEVELOP_TREE, WORKFLOW_BLOB = "f" * 40, "7" * 40
+
+
+def real_bundle_cid_binary():
+    """The built folder-CID helper. A missing path is a refusal, not a stand-in."""
+    explicit = os.environ.get("ELASTOS_REAL_BUNDLE_CID_BIN")
+    if explicit:
+        path = Path(explicit)
+        if not path.is_file():
+            raise AssertionError("explicit real bundle-cid binary is missing")
+        return path.resolve()
+    built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
+    return built.resolve() if built.is_file() else None
+
+
+def private_group(uid=None, gid=None):
+    uid = os.getuid() if uid is None else uid
+    gid = os.getgid() if gid is None else gid
+    user = SimpleNamespace(pw_uid=uid, pw_gid=gid, pw_name="custodian")
+    group = SimpleNamespace(gr_name="custodian", gr_mem=[])
+    return mock.patch.multiple(S,
+        pwd=SimpleNamespace(getpwuid=mock.Mock(return_value=user),
+                            getpwall=mock.Mock(return_value=[user])),
+        grp=SimpleNamespace(getgrgid=mock.Mock(return_value=group)))
+
+
+class TrustedGroupTests(unittest.TestCase):
+    def test_private_group_matrix(self):
+        uid, gid = 1001, 1001
+        cases = ["private", "own_member", "shared_member", "shared_primary", "staff",
+                 "non_primary", "empty_accounts", "missing_pwd", "missing_grp",
+                 "key_error", "os_error", "world", "sticky_world", "non_owner",
+                 "non_owner_group", "file", "executable_file"]
+        for case in cases:
+            with self.subTest(case=case), private_group(uid, gid), \
+                 mock.patch.object(S.os, "getuid", return_value=uid):
+                info = SimpleNamespace(st_uid=uid, st_gid=gid, st_mode=stat.S_IFDIR | 0o775)
+                if case == "own_member":
+                    S.grp.getgrgid.return_value.gr_mem = ["custodian"]
+                if case == "shared_member":
+                    S.grp.getgrgid.return_value.gr_mem = ["other"]
+                if case == "shared_primary":
+                    S.pwd.getpwall.return_value.append(SimpleNamespace(pw_uid=1002, pw_gid=gid))
+                if case == "staff":
+                    S.grp.getgrgid.return_value.gr_name = "staff"
+                if case == "non_primary":
+                    info.st_gid += 1
+                if case == "empty_accounts":
+                    S.pwd.getpwall.return_value = []
+                if case == "missing_pwd":
+                    S.pwd = None
+                if case == "missing_grp":
+                    S.grp = None
+                if case in ("key_error", "os_error"):
+                    error = KeyError if case == "key_error" else OSError
+                    S.grp.getgrgid.side_effect = error("lookup failed")
+                if case in ("world", "sticky_world"):
+                    info.st_mode = stat.S_IFDIR | (0o777 if case == "world" else 0o1777)
+                if case in ("non_owner", "non_owner_group"):
+                    info.st_uid += 1
+                    info.st_mode = stat.S_IFDIR | (0o755 if case == "non_owner" else 0o775)
+                if case in ("file", "executable_file"):
+                    info.st_mode = stat.S_IFREG | (0o664 if case == "file" else 0o775)
+                self.assertEqual(S.trusted_path_protected(info), case in ("private", "own_member"))
+
+    def test_each_account_lookup_failure_refuses(self):
+        for lookup in ("getpwuid", "getpwall", "getgrgid"):
+            for error in (KeyError, OSError):
+                with self.subTest(lookup=lookup, error=error), private_group(1001, 1001):
+                    source = S.grp if lookup == "getgrgid" else S.pwd
+                    getattr(source, lookup).side_effect = error("lookup failed")
+                    self.assertFalse(S.user_private_group(1001, 1001))
+
+    def test_permission_remedies(self):
+        for mode, remedy in ((0o775, "g-w"), (0o777, "go-w"), (0o757, "o-w")):
+            with self.subTest(mode=mode), private_group(), \
+                 mock.patch.object(S.grp, "getgrgid", return_value=SimpleNamespace(gr_name="staff", gr_mem=[])):
+                info = SimpleNamespace(st_uid=os.getuid(), st_gid=os.getgid(), st_mode=stat.S_IFDIR | mode)
+                with self.assertRaisesRegex(ValueError, "unprotected.*chmod " + remedy + " '/custodian/shared folder'"):
+                    S.protected(info, Path("/custodian/shared folder"))
+
+
+class SharedCapsuleBudgetTest(unittest.TestCase):
+    def test_release_capsule_limits_cannot_drift(self):
+        root = SOURCE.parent.parent
+        rust = (root / "elastos/crates/elastos-bundle-identity/src/lib.rs").read_text()
+        for python, constant in [("MAX_CAPSULE_BYTES", "MAX_BYTES"),
+                                 ("MAX_CAPSULE_ENTRIES", "MAX_ENTRIES"),
+                                 ("CAPSULE_RECEIPT_ENTRIES", "RECEIPT_ENTRIES"),
+                                 ("CAPSULE_RECEIPT_BYTES", "RECEIPT_BYTES")]:
+            value = re.search(r"pub const RELEASE_CAPSULE_" + constant + r": (?:u64|usize) = ([0-9]+);", rust)
+            self.assertIsNotNone(value, constant)
+            self.assertEqual(getattr(S, python), int(value[1]), python)
+        spec = importlib.util.spec_from_file_location("capsule_wrapper_limits", SOURCE.with_name("release-upstream-input.py"))
+        upstream = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(upstream)
+        for name, expected in [("MAX_CAPSULE_BYTES", S.MAX_CAPSULE_BYTES),
+                               ("MAX_FILES", S.MAX_CAPSULE_ENTRIES),
+                               ("CAPSULE_RECEIPT_ENTRIES", S.CAPSULE_RECEIPT_ENTRIES),
+                               ("CAPSULE_RECEIPT_BYTES", S.CAPSULE_RECEIPT_BYTES)]:
+            self.assertEqual(getattr(upstream, name), expected, name)
+        recipes = json.loads((SOURCE.parent / "release-upstream-recipes.json").read_text())["recipes"]
+        for recipe in recipes:
+            self.assertEqual(recipe["max_unpacked_bytes"], S.MAX_CAPSULE_BYTES)
+            self.assertEqual(recipe["max_unpacked_entries"], S.MAX_CAPSULE_ENTRIES)
+
+    def test_streamed_tar_overhead_is_bounded_before_reading_a_huge_member(self):
+        with mock.patch.object(S, "capsule_tar_stream_limit", return_value=5):
+            stream = S.CapsuleArchiveStream(io.BytesIO(b"123456"))
+            self.assertEqual(stream.read(5), b"12345")
+            with self.assertRaisesRegex(ValueError, "unpacked bytes"):
+                stream.read(5)
+            stream = S.CapsuleArchiveStream(io.BytesIO(b"12345"))
+            self.assertEqual(stream.read(5), b"12345")
+            self.assertEqual(stream.read(5), b"")
+
+    def test_implicit_directory_expansion_is_bounded_before_retaining_paths(self):
+        member = tarfile.TarInfo("pkg/" + "d/" * 600 + "payload")
+        with self.assertRaisesRegex(ValueError, "path byte limit"):
+            S.capsule_tree_usage([member], "pkg")
+        member.name = "pkg/a/b/payload"
+        with mock.patch.object(S, "MAX_CAPSULE_ENTRIES", 5):
+            with self.assertRaisesRegex(ValueError, "member limit"):
+                S.capsule_tree_usage([member], "pkg")
+
+    def test_directories_and_three_receipts_share_the_boundary(self):
+        members = []
+        for name, size, directory in [("pkg/bin", 0, True), ("pkg/bin/tool", 7, False),
+                                      ("pkg/share/license", 5, False)]:
+            item = tarfile.TarInfo(name)
+            item.size = size
+            if directory:
+                item.type = tarfile.DIRTYPE
+            members.append(item)
+        entries, total = S.capsule_tree_usage(members, "pkg")
+        self.assertEqual(entries, 4 + 3)  # explicit bin, implicit share, two files
+        self.assertEqual(total, 12 + S.CAPSULE_RECEIPT_BYTES)
+        with mock.patch.object(S, "MAX_CAPSULE_ENTRIES", entries), \
+             mock.patch.object(S, "MAX_CAPSULE_BYTES", total):
+            S.check_capsule_usage(entries, total)
+            with self.assertRaisesRegex(ValueError, "member limit"):
+                S.check_capsule_usage(entries + 1, total + 1)
+            with self.assertRaisesRegex(ValueError, "unpacked bytes"):
+                S.check_capsule_usage(entries, total + 1)
+        self.assertEqual(S.capsule_tree_usage(list(reversed(members)), "pkg"), (entries, total))
 
 
 class FakeBackend:
@@ -66,6 +213,19 @@ class SignerTests(unittest.TestCase):
         self.root.mkdir()
         self.snapshot = self.base / "snapshot"
         self.snapshot.mkdir(mode=0o700)
+        built = real_bundle_cid_binary()
+        if built is not None and not built.is_symlink():
+            self.helper = built
+            self.real_helper = True
+        else:
+            # The compile-free gate has no bundle-cid binary. This file exits
+            # without printing a CID. Host rows then keep the archive CID, and
+            # the folder-CID proof skips. A missing helper in production is a
+            # refusal, covered without this file.
+            self.helper = self.base / "bundle-cid-refuse"
+            self.helper.write_text("#!/bin/sh\necho 'bundle CID helper refused' >&2\nexit 1\n")
+            self.helper.chmod(0o755)
+            self.real_helper = False
         self.marker = self.base / "executed"
         self.binary = f"#!/bin/sh\ncat /custodian/unopened-signing.pem > {self.marker}\n".encode()
         (self.root / "elastos-x86_64-linux").write_bytes(self.binary)
@@ -93,7 +253,8 @@ class SignerTests(unittest.TestCase):
         self.policy = {"repository": S.REPOSITORY, "tag": "v1.2.3", "tag_oid": COMMIT, "commit": COMMIT,
                        "tree": TREE, "version": "1.2.3", "channel": "stable", "publisher_did": DID,
                        "max_file_bytes": 1024 * 1024, "max_snapshot_bytes": 4 * 1024 * 1024,
-                       "key_path": "/custodian/unopened-signing.pem"}
+                       "key_path": "/custodian/unopened-signing.pem",
+                       "bundle_cid": {"path": str(self.helper), "sha256": S.sha256(self.helper.read_bytes())}}
         self.approval = {"schema": S.APPROVAL_SCHEMA, "repository": S.REPOSITORY,
                          "source": {"commit": COMMIT, "tree": TREE},
                          "workflow": {"commit": WORKFLOW, "tree": WORKFLOW_TREE, "ref": "refs/heads/develop"},
@@ -131,7 +292,16 @@ class SignerTests(unittest.TestCase):
         for tree in (TREE, WORKFLOW_TREE, DEVELOP_TREE):
             self.workflow_blob(tree, WORKFLOW_BLOB)
         self.requests = []
-        self.no_process = mock.patch.object(S.subprocess, "run", side_effect=AssertionError("real subprocess refused in tests"))
+        real_run = subprocess.run
+        helper = os.path.realpath(self.helper)
+
+        def guarded_run(*args, **kwargs):
+            command = args[0] if args else kwargs.get("args")
+            if command and os.path.realpath(command[0]) == helper:
+                return real_run(*args, **kwargs)
+            raise AssertionError("real subprocess refused in tests")
+
+        self.no_process = mock.patch.object(S.subprocess, "run", side_effect=guarded_run)
         self.no_process.start()
         self.addCleanup(self.no_process.stop)
         self.proof = mock.patch.object(S, "attestation_result", side_effect=self.verified_receipt)
@@ -162,8 +332,11 @@ class SignerTests(unittest.TestCase):
         attested = {platform: S.json_bytes(self.platform_components.get(platform, {"schema": "elastos.components/v1", "external": {}}))
                     for platform in platforms}
         cids = {name: record["cid"] for name, record in self.manifest["files"].items()}
-        generated = S.json_bytes(S.bind_component_cids(S.merge_components(
-            S.parse_json(self.source_components), {p: S.parse_json(data) for p, data in attested.items()}), cids))
+        merged = S.bind_component_cids(S.merge_components(
+            S.parse_json(self.source_components), {p: S.parse_json(data) for p, data in attested.items()}), cids)
+        generated = S.json_bytes(S.bind_bundle_cids(
+            merged, lambda name: (self.root / name).read_bytes(),
+            helper_pin=self.policy["bundle_cid"], input_root=self.root))
         for platform in platforms:
             name = f"components-{platform}.json"
             (self.root / name).write_bytes(generated)
@@ -312,6 +485,12 @@ class SignerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "package run differs"):
             S.checked_package_run({**self.approval, "workflow": {**self.approval["workflow"], "ref": "refs/heads/develop"}}, 123, self.fetch)
 
+    def test_release_provenance_requires_the_pinned_bundle_cid_helper(self):
+        pin = self.policy.pop("bundle_cid")
+        with self.assertRaisesRegex(ValueError, "bundle CID helper pin required"):
+            self.prepare()
+        self.policy["bundle_cid"] = pin
+
     def test_independent_approval_and_tool_pins_are_required(self):
         pin = self.policy.pop("approval")
         with self.assertRaisesRegex(ValueError, "approval pin"):
@@ -376,8 +555,20 @@ class SignerTests(unittest.TestCase):
         data = S.json_bytes(self.manifest)
         (self.root / "signing-input.json").write_bytes(data)
         self.policy["manifest_sha256"] = S.sha256(data)
-        with self.assertRaisesRegex(ValueError, "lack approved producer proof"):
-            self.prepare()
+        with mock.patch.object(S, "bind_bundle_cids", side_effect=AssertionError("walk before attestation")):
+            with self.assertRaisesRegex(ValueError, "lack approved producer proof"):
+                self.prepare()
+
+    def test_bundle_reader_rechecks_attested_bytes_before_a_walk(self):
+        def changed_staging(manifest, read_artifact, **kwargs):
+            name = "elastos-x86_64-linux"
+            (self.root / name).write_bytes(b"x" * len(self.binary))
+            read_artifact(name)
+            self.fail("changed staging bytes reached the bundle walk")
+
+        with mock.patch.object(S, "bind_bundle_cids", side_effect=changed_staging):
+            with self.assertRaisesRegex(ValueError, "bundle archive differs from attested bytes"):
+                self.prepare()
 
     def test_wrong_receipt_subject_digest_is_refused(self):
         def altered(*args):
@@ -942,15 +1133,19 @@ class SignerTests(unittest.TestCase):
         # Exercise constructor through fake public OpenSSL output and fake key
         # metadata. No key file exists or is read.
         key_path = "/custodian/unopened-signing.pem"
+        self.snapshot.chmod(0o700)
         actual_lstat = Path.lstat
         actual_stat = Path.stat
-        info = SimpleNamespace(st_mode=0o100600, st_uid=os.getuid(), st_nlink=1)
+        info = SimpleNamespace(st_mode=0o100600, st_uid=os.getuid(), st_gid=os.getgid(), st_nlink=1)
+        directory_info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o775, st_uid=os.getuid(), st_gid=os.getgid())
         def fake_lstat(path, *args, **kwargs):
-            return info if str(path) in (key_path, "/custodian") else actual_lstat(path, *args, **kwargs)
+            if str(path) == "/custodian":
+                return directory_info
+            return info if str(path) == key_path else actual_lstat(path, *args, **kwargs)
         def fake_stat(path, *args, **kwargs):
             return info if str(path) == key_path else actual_stat(path, *args, **kwargs)
         der = bytes.fromhex("302a300506032b6570032100") + PUBLIC
-        with mock.patch.dict(os.environ, {"TMPDIR": str(self.root), "TEMP": str(self.root), "TMP": str(self.root)}), \
+        with private_group(), mock.patch.dict(os.environ, {"TMPDIR": str(self.root), "TEMP": str(self.root), "TMP": str(self.root)}), \
              mock.patch.object(Path, "lstat", fake_lstat), mock.patch.object(Path, "stat", fake_stat), \
              mock.patch.object(S.OpenSSLBackend, "run", side_effect=[b"OpenSSL 3.6.3", der]):
             backend = S.OpenSSLBackend({"openssl": {"path": "/custodian/pinned/openssl"}, "key_path": key_path}, self.root, self.snapshot)
@@ -988,6 +1183,110 @@ class SignerTests(unittest.TestCase):
         path.chmod(0o666)
         with self.assertRaisesRegex(ValueError, "unprotected"):
             S.regular_bytes(path, S.MAX_JSON, trusted=True)
+
+    def test_trusted_checkout_allows_current_user_group_writable_directory(self):
+        checkout = self.base / "checkout"
+        checkout.mkdir()
+        checkout.chmod(0o775)
+        helper = checkout / "helper"
+        helper.write_bytes(b"trusted checkout helper")
+        for mode in (0o600, 0o755):
+            with self.subTest(mode=oct(mode)):
+                helper.chmod(mode)
+                with private_group(gid=checkout.stat().st_gid):
+                    self.assertEqual(S.regular_bytes(helper, S.MAX_FILE, trusted=True),
+                                     b"trusted checkout helper")
+
+    def test_shared_group_ancestor_refused_by_file_backend_and_cli(self):
+        parent = self.base / "shared custodian"
+        parent.mkdir()
+        parent.chmod(0o775)
+        key = parent / "key.pem"
+        key.write_bytes(b"inert fixture")
+        key.chmod(0o600)
+        policy = self.base / "operator-policy.json"
+        policy.write_bytes(S.json_bytes(self.policy))
+        policy.chmod(0o600)
+        output = parent / "publication"
+        argv = [str(SOURCE), "--policy", str(policy), "--input-root", str(self.root),
+                "--output-root", str(output)]
+        with private_group(), mock.patch.object(S.grp, "getgrgid", return_value=SimpleNamespace(gr_name="staff", gr_mem=[])), \
+             mock.patch.object(S, "pinned_tools"), mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(S.OpenSSLBackend, "run") as openssl, \
+             mock.patch.object(S.subprocess, "run") as process:
+            actions = [lambda: S.regular_bytes(key, S.MAX_FILE, trusted=True),
+                       lambda: S.OpenSSLBackend({"openssl": {"path": "/unused/openssl"},
+                                                 "key_path": str(key)}, self.root, self.snapshot),
+                       S.main]
+            for action in actions:
+                with self.subTest(action=action), self.assertRaises(ValueError) as refused:
+                    action()
+                self.assertIn(str(parent), str(refused.exception))
+                self.assertIn("chmod g-w", str(refused.exception))
+            openssl.assert_not_called()
+            process.assert_not_called()
+        self.assertFalse(output.exists())
+
+    def test_trusted_paths_refuse_world_writable_directories_and_writable_files(self):
+        checkout = self.base / "checkout"
+        checkout.mkdir()
+        helper = checkout / "helper"
+        helper.write_bytes(b"trusted checkout helper")
+        helper.chmod(0o600)
+        for mode in (0o777, 0o1777):
+            with self.subTest(directory_mode=oct(mode)):
+                checkout.chmod(mode)
+                with self.assertRaisesRegex(ValueError, "unprotected"):
+                    S.regular_bytes(helper, S.MAX_FILE, trusted=True)
+        checkout.chmod(0o755)
+        for mode in (0o666, 0o664, 0o775):
+            with self.subTest(file_mode=oct(mode)):
+                helper.chmod(mode)
+                with self.assertRaisesRegex(ValueError, "unprotected"):
+                    S.regular_bytes(helper, S.MAX_FILE, trusted=True)
+
+    def test_trusted_path_ownership_matrix_including_root_caller(self):
+        # Metadata cases need no chown privilege and cover root-run fixtures too.
+        for caller in (0, 1001):
+            cases = ((0, stat.S_IFDIR | 0o755, True),
+                     (caller, stat.S_IFDIR | 0o775, True),
+                     (0, stat.S_IFDIR | 0o775, caller == 0),
+                     (caller + 1, stat.S_IFDIR | 0o755, False),
+                     (caller + 1, stat.S_IFREG | 0o600, False),
+                     (caller, stat.S_IFDIR | 0o1777, False),
+                     (caller, stat.S_IFREG | 0o664, False),
+                     (caller, stat.S_IFREG | 0o775, False))
+            for owner, mode, allowed in cases:
+                with self.subTest(caller=caller, owner=owner, mode=oct(mode)), \
+                     mock.patch.object(S.os, "getuid", return_value=caller), private_group(caller, caller):
+                    info = SimpleNamespace(st_uid=owner, st_gid=caller, st_mode=mode)
+                    if allowed:
+                        S.protected(info)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "unprotected"):
+                            S.protected(info)
+
+    def test_cli_allows_current_user_group_writable_output_parent(self):
+        parent = self.base / "checkout"
+        parent.mkdir()
+        parent.chmod(0o775)
+        policy = self.base / "operator-policy.json"
+        policy.write_bytes(S.json_bytes(self.policy))
+        policy.chmod(0o600)
+        output = parent / "publication"
+        argv = [str(SOURCE), "--policy", str(policy), "--input-root", str(self.root),
+                "--output-root", str(output)]
+        with private_group(gid=parent.stat().st_gid), mock.patch.object(sys, "argv", argv), mock.patch.object(S, "pinned_tools"), \
+             mock.patch.object(S, "github_json", side_effect=self.fetch), \
+             mock.patch.object(sys, "stdin", io.StringIO("\n")), \
+             mock.patch.object(sys, "stderr", io.StringIO()), \
+             mock.patch.object(S, "OpenSSLBackend") as backend:
+            # Cancellation proves all path checks passed, before key use.
+            with self.assertRaisesRegex(ValueError, "cancelled"):
+                S.main()
+            backend.assert_not_called()
+        self.assertFalse(output.exists())
+        self.assertEqual(list(parent.iterdir()), [])
 
     def test_cid_supported_forms_preserve_approved_dag_pb_and_refuse_bad_encoding(self):
         root_digest = bytes.fromhex("12" * 32)
@@ -1040,7 +1339,7 @@ class SignerTests(unittest.TestCase):
         catalog_record = add("model-catalog.json", catalog)
         def external_ref(record, name):
             return {"cid": record["cid"], "checksum": "sha256:" + record["sha256"], "size": record["size"],
-                    "release_path": name, "install_path": "bin/localhost-provider"}
+                    "release_path": name, "install_path": "bin/localhost-provider", "bundle_cid": record["cid"]}
         components = {"schema": "elastos.components/v1", "capsules": {}, "external": {"localhost-provider": {
             "platforms": {"linux-amd64": external_ref(provider_record, "localhost-provider-linux-amd64")},
             "capsule_metadata": {"platforms": {"*": external_ref(metadata_record, "localhost-provider-capsule-metadata.tar.gz")}}}},
@@ -1094,8 +1393,8 @@ class SignerTests(unittest.TestCase):
         for field, value in (("checksum", "sha256:" + "0" * 64), ("release_path", "model-catalog.json"), ("size", 0)):
             components = copy.deepcopy(original)
             components["external"]["localhost-provider"]["platforms"]["linux-amd64"][field] = value
-            self.reapprove_components(components)
             with self.subTest(field=field), self.assertRaises(ValueError):
+                self.reapprove_components(components)
                 self.prepare()
             for path in self.snapshot.iterdir():
                 path.unlink()
@@ -1512,18 +1811,30 @@ class SignerTests(unittest.TestCase):
                 S.unixfs_metadata_cid(value)
 
     def test_each_released_archive_is_signed_on_its_own_and_listed_at_the_release_top_level(self):
+        if not self.real_helper:
+            self.skipTest("folder CID proof needs the built bundle-cid binary")
         self.current_shape()
         backend = FakeBackend()
         publication = dict(S.sign_publication(self.prepare(), backend))
         release = S.parse_json(publication["release.json"])["payload"]
         files = self.manifest["files"]
+        components = S.parse_json(publication["components-x86_64-linux.json"].read_bytes())
+        external = components["external"]["localhost-provider"]
+        def bundle_for(name):
+            if name.endswith(".tar.gz"):
+                return external["capsule_metadata"]["platforms"]["*"]["bundle_cid"]
+            return external["platforms"]["linux-amd64"]["bundle_cid"]
         def expected(name):
-            return {"schema": "elastos.capsule.record/v1", "name": "localhost-provider", "platform": platform[name],
+            return {"schema": "elastos.capsule.record/v2", "name": "localhost-provider", "platform": platform[name],
                     "capsule_version": None, "sha256": files[name]["sha256"], "size": files[name]["size"],
-                    "cid": files[name]["cid"], "release_path": name, "signer_did": DID}
+                    "cid": files[name]["cid"], "bundle_cid": bundle_for(name), "release_path": name, "signer_did": DID}
         platform = {"localhost-provider-capsule-metadata.tar.gz": "*", "localhost-provider-linux-amd64": "linux-amd64"}
         records = release["capsule_records"]
         self.assertEqual([record["payload"] for record in records], [expected(name) for name in sorted(platform)])
+        for name in platform:
+            self.assertNotEqual(bundle_for(name), files[name]["cid"])
+            self.assertEqual(S.cid_info(bundle_for(name))[0], 0x70)
+            self.assertTrue(bundle_for(name).startswith("bafybei"))
         self.assertEqual({record["signer_did"] for record in records}, {DID})
         signed = [call[1] for call in backend.calls if isinstance(call, tuple) and call[0] == "sign"]
         record_digests = [hashlib.sha256(b"elastos.capsule.record.v1\0" + S.json_bytes(record["payload"])).digest()
@@ -1564,6 +1875,8 @@ class SignerTests(unittest.TestCase):
             ("size refused", lambda c: row(c).update(size=True)),
             ("size refused", lambda c: row(c).update(size=0)),
             ("CID refused", lambda c: row(c).update(cid=None)),
+            ("bundle CID refused", lambda c: row(c).pop("bundle_cid")),
+            ("CID|base32", lambda c: row(c).update(bundle_cid="bad")),
             ("unsafe relative path", lambda c: row(c).update(release_path="../escape")),
             ("conflicting capsule record", lambda c: c["external"]["localhost-provider"]["platforms"].update(
                 {"linux-arm64": {**row(c), "size": row(c)["size"] + 1}})),
@@ -1577,9 +1890,10 @@ class SignerTests(unittest.TestCase):
     def test_records_beyond_one_chunk_are_refused_before_key_use(self):
         def payload(index):
             data = str(index).encode()
-            return {"schema": "elastos.capsule.record/v1", "name": f"content-block-graph-provider-{index:03}",
+            return {"schema": "elastos.capsule.record/v2", "name": f"content-block-graph-provider-{index:03}",
                     "platform": "darwin-arm64", "capsule_version": None, "sha256": S.sha256(data), "size": 1,
-                    "cid": "Qm" + "a" * 44, "release_path": f"content-block-graph-provider-{index:03}-capsule-metadata.tar.gz",
+                    "cid": "Qm" + "a" * 44, "bundle_cid": S.raw_cid(data),
+                    "release_path": f"content-block-graph-provider-{index:03}-capsule-metadata.tar.gz",
                     "signer_did": DID}
         release = S.json_bytes(self.manifest["release"])
         # 0.8.0-alpha.14 published 123 distinct archives; records leave room for twice that.
@@ -1789,12 +2103,130 @@ class ModelCatalogTests(unittest.TestCase):
 
 
 class CapsuleRecordTests(unittest.TestCase):
+    def test_single_file_install_paths_are_validated_before_write(self):
+        archive = self.gzip_tar([("tool", b"binary", "file")])
+        for extract_path, contents in [(None, b"binary"), ("tool", archive)]:
+            for install_path in [".", ".."]:
+                with self.subTest(extract_path=extract_path, install_path=install_path):
+                    with self.assertRaisesRegex(ValueError, "relative path"):
+                        S.walk_installed_folder("unused", contents, {"extract_path": extract_path},
+                                                install_path, "tool", {}, {}, False)
+
+    def test_custodian_requires_a_pinned_helper_before_reading_capsules(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(ValueError, "helper pin required"):
+                S.bind_bundle_cids({"external": {}}, lambda name: self.fail("candidate read"), input_root=root)
+            with self.assertRaisesRegex(ValueError, "helper hash differs"):
+                S.bind_bundle_cids({"external": {}}, lambda name: self.fail("candidate read"), input_root=root,
+                    helper_pin={"path": str(SOURCE.resolve()), "sha256": "0" * 64})
+
+    def test_archive_digest_is_checked_before_decompression(self):
+        archive = b"unattested and not gzip"
+        manifest = {"external": {"tool": {"install_path": "capsules/tool", "platforms": {"*": {
+            "release_path": "tool.tar.gz", "extract_path": "pkg", "cid": S.raw_cid(archive),
+            "checksum": "sha256:" + "0" * 64, "size": len(archive)}}}}}
+        with mock.patch.object(S, "walk_installed_folder", side_effect=AssertionError("archive opened")):
+            with self.assertRaisesRegex(ValueError, "digest or size differs: tool"):
+                S.bind_bundle_cids(manifest, lambda _: archive)
+
+    def test_archive_expansion_and_members_are_bounded_before_extraction(self):
+        for limit, archive, message in [
+            ("MAX_CAPSULE_BYTES", self.gzip_tar([("pkg/huge", b"x" * 20_000, "file")]), "unpacked bytes"),
+            ("MAX_CAPSULE_ENTRIES", self.gzip_tar([("pkg/a", b"x", "file"), ("pkg/b", b"y", "file")]), "member"),
+        ]:
+            with self.subTest(limit=limit), mock.patch.object(S, limit, 1, create=True):
+                with mock.patch.object(S.shutil, "copyfileobj", side_effect=AssertionError("extracted")):
+                    with self.assertRaisesRegex(ValueError, "archive " + message + " limit:"):
+                        S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
+                                                "capsules/tool", "tool", {}, {}, True)
+
+    def test_capsule_bounds_include_directories_and_receipts_instead_of_host_caps(self):
+        archive = self.gzip_tar([("pkg/bin/a", b"a", "file"), ("pkg/share/b", b"b", "file")])
+        info = {"extract_path": "pkg", "cid": S.raw_cid(archive),
+                "checksum": "sha256:" + S.sha256(archive)}
+        helper = Path(sys.executable).resolve()
+        result = SimpleNamespace(returncode=0, stdout=info["cid"] + "\n")
+        with mock.patch.object(S, "MAX_FILE", 1), \
+             mock.patch.object(S, "MAX_ARCHIVE_MEMBERS", 1), \
+             mock.patch.object(S, "MAX_CAPSULE_ENTRIES", 7), \
+             mock.patch.object(S, "MAX_CAPSULE_BYTES", S.CAPSULE_RECEIPT_BYTES + 2), \
+             mock.patch.object(S.subprocess, "run", return_value=result):
+            self.assertEqual(S.walk_installed_folder(helper, archive, info, "capsules/tool",
+                                                     "tool", {}, {}, True), info["cid"])
+            with mock.patch.object(S, "MAX_CAPSULE_ENTRIES", 6):
+                with self.assertRaisesRegex(ValueError, "member limit"):
+                    S.walk_installed_folder(helper, archive, info, "capsules/tool", "tool", {}, {}, True)
+            with mock.patch.object(S, "MAX_CAPSULE_BYTES", S.CAPSULE_RECEIPT_BYTES + 1):
+                with self.assertRaisesRegex(ValueError, "unpacked bytes"):
+                    S.walk_installed_folder(helper, archive, info, "capsules/tool", "tool", {}, {}, True)
+
+    def test_host_archive_bounds_bind_archive_identity_without_extraction(self):
+        for limit, archive in [
+            ("MAX_FILE", self.gzip_tar([("pkg/huge", b"x" * 20_000, "file")])),
+            ("MAX_ARCHIVE_MEMBERS", self.gzip_tar([("pkg/a", b"x", "file"), ("pkg/b", b"y", "file")])),
+        ]:
+            row = {"release_path": "tool.tar.gz", "extract_path": "pkg", "cid": S.raw_cid(archive),
+                   "checksum": "sha256:" + S.sha256(archive), "size": len(archive)}
+            manifest = {"external": {"tool": {"install_path": "tools/tool", "platforms": {"*": row}}}}
+            # Keep the compressed archive within the read bound so this reaches
+            # the unpacked-byte check rather than the earlier compressed cap.
+            cap = len(archive) if limit == "MAX_FILE" else 1
+            with self.subTest(limit=limit), mock.patch.object(S, limit, cap):
+                with mock.patch.object(S.shutil, "copyfileobj", side_effect=AssertionError("extracted")), \
+                     mock.patch.object(S.subprocess, "run", side_effect=AssertionError("helper ran")):
+                    bound = S.bind_bundle_cids(manifest, lambda _: archive)
+                    self.assertEqual(bound["external"]["tool"]["platforms"]["*"]["bundle_cid"], row["cid"])
+
+    def test_invalid_member_sizes_refused_before_extraction(self):
+        archive = self.gzip_tar([("pkg/a", b"x", "file")])
+        for sizes in ([-1], [100, -50], [1.5], [True], ["1"]):
+            members = []
+            for index, size in enumerate(sizes):
+                member = tarfile.TarInfo(f"pkg/file{index}")
+                member.size = size
+                members.append(member)
+            with self.subTest(sizes=sizes):
+                with self.assertRaisesRegex(ValueError, "negative bundle archive member size"):
+                    S.capsule_tree_usage(members, "pkg")
+            for capsule in (True, False):
+                with self.subTest(sizes=sizes, capsule=capsule), \
+                     mock.patch.object(S.tarfile, "open") as opened, \
+                     mock.patch.object(S.shutil, "copyfileobj", side_effect=AssertionError("extracted")), \
+                     mock.patch.object(S.subprocess, "run", side_effect=AssertionError("helper ran")):
+                    source = opened.return_value.__enter__.return_value
+                    source.__iter__.side_effect = lambda: iter(members)
+                    with self.assertRaisesRegex(ValueError, "negative bundle archive member size"):
+                        S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
+                                                "tools/tool", "tool", {}, {}, capsule)
+                    source.extractfile.assert_not_called()
+
+    def test_declared_member_bytes_are_bounded_before_extraction(self):
+        archive = self.gzip_tar([("pkg/a", b"x", "file")])
+        # An inconsistent header total exercises the second byte check without
+        # allocating a large archive or weakening the decompression bound.
+        with mock.patch.object(S, "MAX_FILE", 20_000), \
+             mock.patch.object(S.tarfile, "open") as opened, \
+             mock.patch.object(S.subprocess, "run", side_effect=AssertionError("helper ran")):
+            opened.return_value.__enter__.return_value.__iter__.side_effect = lambda: iter([SimpleNamespace(size=20_001)])
+            self.assertIsNone(S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
+                                                     "tools/tool", "tool", {}, {}, False))
+
+    def test_metadata_executable_path_is_validated_before_read(self):
+        archive = self.gzip_tar([("pkg/tool", b"binary", "file"), ("pkg/capsule.json", b"{}", "file")])
+        info = {"extract_path": "pkg", "cid": S.raw_cid(archive), "checksum": "sha256:" + S.sha256(archive)}
+        metadata = {}
+        component = {"capsule_metadata": metadata, "platforms": {"*": {
+            "extract_path": "pkg/../pkg/tool", "checksum": info["checksum"]}}}
+        with self.assertRaisesRegex(ValueError, "relative path"):
+            S.walk_installed_folder("unused", archive, info, "capsules/tool", "tool", metadata, component, True)
+
     def test_signs_runtime_verified_fixture_byte_for_byte(self):
         fixture = RECORD_FIXTURE.read_bytes()
         envelope = json.loads(fixture)
         did, payload = envelope["signer_did"], envelope["payload"]
         components = {"external": {"system": {"install_path": "capsules/system", "platforms": {"*": {
-            "checksum": "sha256:" + payload["sha256"], "size": payload["size"], "cid": payload["cid"],
+            "checksum": "sha256:" + payload["sha256"], "size": payload["size"], "cid": payload["cid"], "bundle_cid": payload["bundle_cid"],
             "release_path": "system.tar.gz", "install_path": "capsules/system", "extract_path": "system"}}}}}
         self.assertEqual(S.capsule_record_payloads(components, did, "0.8.0"), (payload,))
         backend = FakeBackend()
@@ -1803,6 +2235,194 @@ class CapsuleRecordTests(unittest.TestCase):
         self.assertEqual(S.signed_envelope(S.CAPSULE_RECORD_DOMAIN, payload, did, backend), fixture)
         digest = hashlib.sha256(b"elastos.capsule.record.v1\0" + S.json_bytes(payload)).digest()
         self.assertEqual(backend.calls, [("sign", digest), ("verify", digest, backend.signature)])
+
+    def bundle_cid_binary(self):
+        helper = real_bundle_cid_binary()
+        if helper is None:
+            self.skipTest("folder CID proof needs the built bundle-cid binary")
+        return helper
+
+    def gzip_tar(self, members):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            for name, data, kind in members:
+                info = tarfile.TarInfo(name)
+                if kind == "dir":
+                    info.type = tarfile.DIRTYPE
+                    info.mode = 0o755
+                    archive.addfile(info)
+                    continue
+                if kind == "symlink":
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = data
+                    archive.addfile(info)
+                    continue
+                payload = data if isinstance(data, bytes) else data.encode()
+                info.size = len(payload)
+                info.mode = 0o644
+                archive.addfile(info, io.BytesIO(payload))
+        return buffer.getvalue()
+
+    def test_dual_upstream_rows_share_the_metadata_bundle_identity(self):
+        helper = self.bundle_cid_binary()
+        for name, install, size in (("cloudflared", "bin/cloudflared", 1),
+                                    ("python3", "libexec/python3", 66 * 1024**2),
+                                    ("llama-server", "libexec/llama-server", 46 * 1024**2)):
+            with self.subTest(name=name):
+                payloads = [("pkg/tool", b"x" * size, "file")]
+                if name == "python3":
+                    payloads = [("pkg/tool", b"x" * (size // 2), "file"),
+                                ("pkg/library", b"y" * (size // 2), "file")]
+                raw = self.gzip_tar([("pkg", b"", "dir"),
+                    ("pkg/capsule.json", '{"name":"' + name + '"}', "file"), *payloads])
+                row = {"release_path": name + ".tar.gz", "extract_path": "pkg",
+                       "cid": S.raw_cid(raw), "checksum": "sha256:" + S.sha256(raw), "size": len(raw)}
+                binary = {**row, "install_path": install}
+                if install.startswith("bin/"):
+                    binary["extract_path"] = "pkg/tool"
+                manifest = {"external": {name: {"platforms": {"linux-amd64": binary},
+                    "capsule_metadata": {"platforms": {"linux-amd64": {**row, "install_path": "capsules/" + name}}}}}}
+                with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
+                    bound = S.bind_bundle_cids(manifest, lambda _: raw)
+                records = S.capsule_record_payloads(bound, DID, "2.0.1-rc.1")
+                self.assertEqual(len(records), 1)
+                cid = records[0]["bundle_cid"]
+                self.assertEqual(cid, bound["external"][name]["platforms"]["linux-amd64"]["bundle_cid"])
+                if size > 1:
+                    self.assertEqual(cid, row["cid"])
+                else:
+                    self.assertNotEqual(cid, row["cid"])
+
+    def test_real_bundle_cid_matches_home_cli_and_provider_receipts(self):
+        helper = self.bundle_cid_binary()
+        binary = b"home-cli-bytes"
+        archive = self.gzip_tar([
+            ("home-cli", b"", "dir"),
+            ("home-cli/bin", b"", "dir"),
+            ("home-cli/bin/home-cli", binary, "file"),
+            ("home-cli/capsule.json", b'{"name":"home-cli"}', "file"),
+        ])
+        cid = S.raw_cid(archive)
+        checksum = "sha256:" + S.sha256(archive)
+        manifest = {"external": {"home-cli": {"install_path": "capsules/home-cli", "platforms": {"darwin-arm64": {
+            "release_path": "home-cli-darwin-arm64.tar.gz", "extract_path": "home-cli",
+            "install_path": "capsules/home-cli", "cid": cid, "checksum": checksum, "size": len(archive)}}}}}
+        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
+            bound = S.bind_bundle_cids(manifest, lambda name: archive)
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        installed = Path(scratch.name) / "home-cli"
+        installed.mkdir()
+        (installed / "bin").mkdir()
+        (installed / "bin" / "home-cli").write_bytes(binary)
+        (installed / "capsule.json").write_bytes(b'{"name":"home-cli"}')
+        (installed / ".elastos-cid").write_text(cid + "\n")
+        (installed / ".elastos-artifact-sha256").write_text(S.sha256(archive) + "\n")
+        (installed / ".elastos-executable-sha256").write_text(S.sha256(binary) + "\n")
+        expected = subprocess.run(
+            [str(helper), str(installed)], check=True, capture_output=True, text=True,
+            env={}, cwd=scratch.name, timeout=60,
+        ).stdout.strip()
+        actual = bound["external"]["home-cli"]["platforms"]["darwin-arm64"]["bundle_cid"]
+        self.assertEqual(actual, expected)
+        self.assertNotEqual(actual, cid)
+        self.assertEqual(S.cid_info(actual)[0], 0x70)
+        self.assertTrue(actual.startswith("bafybei"))
+        provider = self.gzip_tar([
+            ("provider", b"", "dir"),
+            ("provider/capsule.json", b'{"name":"shell"}', "file"),
+            ("provider/tool", b"provider-bytes", "file"),
+        ])
+        provider_cid = S.raw_cid(provider)
+        provider_manifest = {"external": {"shell": {"install_path": "capsules/shell", "platforms": {"*": {
+            "release_path": "shell.tar.gz", "extract_path": "provider", "install_path": "capsules/shell",
+            "cid": provider_cid, "checksum": "sha256:" + S.sha256(provider), "size": len(provider)}}}}}
+        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
+            provider_bound = S.bind_bundle_cids(provider_manifest, lambda name: provider)
+        provider_folder = Path(scratch.name) / "provider"
+        provider_folder.mkdir()
+        (provider_folder / "capsule.json").write_bytes(b'{"name":"shell"}')
+        (provider_folder / "tool").write_bytes(b"provider-bytes")
+        (provider_folder / ".elastos-cid").write_text(provider_cid + "\n")
+        (provider_folder / ".elastos-artifact-sha256").write_text(S.sha256(provider) + "\n")
+        provider_expected = subprocess.run(
+            [str(helper), str(provider_folder)], check=True, capture_output=True, text=True,
+            env={}, cwd=scratch.name, timeout=60,
+        ).stdout.strip()
+        self.assertEqual(
+            provider_bound["external"]["shell"]["platforms"]["*"]["bundle_cid"],
+            provider_expected,
+        )
+
+    def test_missing_bundle_cid_helper_is_refused_and_over_budget_keeps_the_archive_cid(self):
+        with mock.patch.dict(os.environ, {"ELASTOS_REAL_BUNDLE_CID_BIN": "/nonexistent/bundle-cid"}):
+            with self.assertRaisesRegex(AssertionError, "explicit real bundle-cid binary is missing"):
+                real_bundle_cid_binary()
+        binary = b"home-cli-bytes"
+        archive = self.gzip_tar([
+            ("home-cli", b"", "dir"),
+            ("home-cli/bin", b"", "dir"),
+            ("home-cli/bin/home-cli", binary, "file"),
+            ("home-cli/capsule.json", b'{"name":"home-cli"}', "file"),
+        ])
+        cid = S.raw_cid(archive)
+        checksum = "sha256:" + S.sha256(archive)
+        manifest = {"external": {"home-cli": {"install_path": "capsules/home-cli", "platforms": {"darwin-arm64": {
+            "release_path": "home-cli-darwin-arm64.tar.gz", "extract_path": "home-cli",
+            "install_path": "capsules/home-cli", "cid": cid, "checksum": checksum, "size": len(archive)}}}}}
+        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": "/nonexistent/bundle-cid"}):
+            with self.assertRaisesRegex(ValueError, "bundle CID helper is missing"):
+                S.bind_bundle_cids(manifest, lambda name: archive)
+        over = self.gzip_tar([
+            ("pkg", b"", "dir"),
+            ("pkg/capsule.json", b'{"name":"large"}', "file"),
+            ("pkg/payload.bin", b"k" * (174 * 262_144 + 1), "file"),
+        ])
+        over_cid = S.raw_cid(over)
+        over_manifest = {"external": {"large": {"install_path": "capsules/large", "platforms": {"*": {
+            "release_path": "large.tar.gz", "extract_path": "pkg", "install_path": "capsules/large",
+            "cid": over_cid, "checksum": "sha256:" + S.sha256(over), "size": len(over)}}}}}
+        helper = real_bundle_cid_binary()
+        if helper is None:
+            self.skipTest("build bundle-cid for the real walk budget proof")
+        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
+            over_bound = S.bind_bundle_cids(over_manifest, lambda name: over)
+        self.assertEqual(
+            over_bound["external"]["large"]["platforms"]["*"]["bundle_cid"],
+            over_cid,
+        )
+
+    def test_unwalkable_host_rows_keep_the_archive_cid(self):
+        archive = self.gzip_tar([
+            ("node", b"", "dir"),
+            ("node/bin", b"", "dir"),
+            ("node/bin/node", b"node-bytes", "file"),
+            ("node/bin/nodejs", "node", "symlink"),
+        ])
+        cid = S.raw_cid(archive)
+        row = {
+            "release_path": "node.tar.gz", "extract_path": "node",
+            "install_path": "libexec/browser/node/24.22.1/darwin-arm64",
+            "cid": cid, "checksum": "sha256:" + S.sha256(archive), "size": len(archive),
+        }
+        manifest = {"external": {"node": {"install_path": row["install_path"], "platforms": {"darwin-arm64": row}}}}
+        bound = S.bind_bundle_cids(manifest, lambda name: archive)
+        self.assertEqual(bound["external"]["node"]["platforms"]["darwin-arm64"]["bundle_cid"], cid)
+        huge_cid = S.raw_cid(b"browser-image-identity")
+        huge = {"external": {"browser-vm-image": {"install_path": "browser-vm/image-set", "platforms": {"darwin-arm64": {
+            "strategy": "browser-vm-image", "release_path": "browser-vm-image-arm64.tar.gz",
+            "extract_path": "browser-vm-image", "install_path": "browser-vm/image-set",
+            "cid": huge_cid, "checksum": "sha256:" + "ab" * 32, "size": S.MAX_FILE + 1}}}}}
+        bound = S.bind_bundle_cids(huge, lambda name: self.fail("large archive was read: " + name))
+        self.assertEqual(
+            bound["external"]["browser-vm-image"]["platforms"]["darwin-arm64"]["bundle_cid"],
+            huge_cid,
+        )
+        capsule = {"external": {"home": {"install_path": "capsules/home", "platforms": {"*": {
+            "release_path": "home.tar.gz", "extract_path": "node", "install_path": "capsules/home",
+            "cid": cid, "checksum": "sha256:" + S.sha256(archive), "size": len(archive)}}}}}
+        with self.assertRaisesRegex(ValueError, "regular files and directories"):
+            S.bind_bundle_cids(capsule, lambda name: archive)
 
 
 if __name__ == "__main__":

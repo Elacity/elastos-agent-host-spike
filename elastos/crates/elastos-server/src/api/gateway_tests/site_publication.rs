@@ -55,13 +55,23 @@ impl SignedGatewayPublication {
             "external":{"home":{"platforms":{"*":support_ref}}}}),
         )
         .unwrap();
+        let record = crate::capsule_record::signed_record(
+            &key,
+            json!({
+                "schema":"elastos.capsule.record/v2", "name":"home", "platform":"*",
+                "capsule_version":null, "sha256":gateway_fixture_digest(support),
+                "size":support.len(), "cid":gateway_fixture_cid(support),
+                "bundle_cid":gateway_fixture_cid(b"fixture folder"),
+                "release_path":"home.tar.gz", "signer_did":did
+            }),
+        );
         let release = gateway_fixture_envelope(
             &key,
             "elastos.release.v1",
             json!({
             "schema":"elastos.release/v1","version":"0.7.1","channel":"canary",
             "source":{"commit":"a".repeat(40),"tree":"b".repeat(40)},"released_at":1,
-            "prev_release_cid":null,"installer_sha256":gateway_fixture_digest(&installer),
+            "capsule_records":[record],"prev_release_cid":null,"installer_sha256":gateway_fixture_digest(&installer),
             "platforms":{"aarch64-darwin":{"binary":gateway_fixture_descriptor(&binary),
                 "components":gateway_fixture_descriptor(&components)}}}),
         );

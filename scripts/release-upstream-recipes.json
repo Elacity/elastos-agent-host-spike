@@ -20,6 +20,7 @@
       "extract_path": "kubo/ipfs",
       "install_path": "bin/kubo",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "license": {
         "spdx_id": "MIT AND (MIT OR Apache-2.0)",
         "files": [
@@ -69,6 +70,7 @@
       "extract_path": "kubo/ipfs",
       "install_path": "bin/kubo",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "license": {
         "spdx_id": "MIT AND (MIT OR Apache-2.0)",
         "files": [
@@ -118,6 +120,7 @@
       "extract_path": "kubo/ipfs",
       "install_path": "bin/kubo",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "license": {
         "spdx_id": "MIT AND (MIT OR Apache-2.0)",
         "files": [
@@ -164,6 +167,7 @@
       "extract_path": "llama-b10516",
       "install_path": "libexec/llama.cpp/b10516/linux-amd64",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "license": {
         "spdx_id": "MIT",
         "files": [
@@ -195,6 +199,7 @@
       "extract_path": "llama-b10516",
       "install_path": "libexec/llama.cpp/b10516/linux-arm64",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "license": {
         "spdx_id": "MIT",
         "files": [
@@ -230,6 +235,7 @@
       "extract_path": "llama-b10516",
       "install_path": "libexec/llama.cpp/b10516/darwin-arm64",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "license": {
         "spdx_id": "MIT",
         "files": [
@@ -265,6 +271,7 @@
       "extract_path": "cloudflared/cloudflared",
       "install_path": "bin/cloudflared",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "license": {
         "spdx_id": "Apache-2.0",
         "files": [
@@ -299,6 +306,7 @@
       "extract_path": "cloudflared/cloudflared",
       "install_path": "bin/cloudflared",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "license": {
         "spdx_id": "Apache-2.0",
         "files": [
@@ -360,7 +368,8 @@
       "schema": "elastos.release-upstream-input/v1",
       "root": "coturn-4.13.1",
       "extract_path": "coturn-4.13.1",
-      "max_unpacked_bytes": 536870912,
+      "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "build": {
         "kind": "coturn-static-v1",
         "dependencies": [
@@ -451,7 +460,8 @@
       "schema": "elastos.release-upstream-input/v1",
       "root": "coturn-4.13.1",
       "extract_path": "coturn-4.13.1",
-      "max_unpacked_bytes": 536870912,
+      "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "build": {
         "kind": "coturn-static-v1",
         "dependencies": [
@@ -512,7 +522,8 @@
       "extract_path": "node-v24.22.1-darwin-arm64",
       "install_path": "libexec/browser/node/24.22.1/darwin-arm64",
       "binary_path": "bin/node",
-      "max_unpacked_bytes": 536870912,
+      "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "license": {
         "spdx_id": "MIT",
         "files": [
@@ -543,7 +554,8 @@
       "extract_path": "node-v24.22.1-linux-arm64",
       "install_path": "libexec/browser/node/24.22.1/linux-arm64",
       "binary_path": "bin/node",
-      "max_unpacked_bytes": 536870912,
+      "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "license": {
         "spdx_id": "MIT",
         "files": [
@@ -599,6 +611,7 @@
       "version": "3.12.14",
       "format": "tar.gz",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "build": {
         "kind": "python-standalone-v1",
         "dependencies": [
@@ -669,6 +682,7 @@
       "version": "3.12.14",
       "format": "tar.gz",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "build": {
         "kind": "python-standalone-v1",
         "dependencies": [
@@ -731,6 +745,7 @@
       "version": "1.47.3",
       "format": "tar.gz",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "notices": [
         {
           "name": "sources/browser-upstream-build.py",
@@ -776,6 +791,7 @@
       "version": "1.47.3",
       "format": "tar.gz",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "notices": [
         {
           "name": "sources/browser-upstream-build.py",
@@ -856,6 +872,7 @@
       "version": "0.1.0-2ac141082d17.elastos.2",
       "format": "tar.gz",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "notices": [
         {
           "name": "sources/browser-upstream-build.py",
@@ -892,6 +909,7 @@
       "install_path": "libexec/browser/vhost-device-vsock/0.3.0/linux-arm64",
       "binary_path": "bin/vhost-device-vsock",
       "max_unpacked_bytes": 2147483648,
+      "max_unpacked_entries": 16384,
       "build": {
         "kind": "vhost-device-vsock-static-v1",
         "dependencies": []

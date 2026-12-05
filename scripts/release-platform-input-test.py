@@ -22,6 +22,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 
+# These timeouts bound hangs on a loaded machine.
+HANG_GUARD_SECONDS = 120
+
+
 spec = importlib.util.spec_from_file_location("platform_input", Path(__file__).with_name("release-platform-input.py"))
 inputs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inputs)
@@ -75,6 +79,13 @@ class PlatformInputTest(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.root = Path(self.scratch.name)
+        # The source-only suite uses a deterministic test helper. When the
+        # Runtime's bundle-cid binary is already built, the suite uses that
+        # walk, including its entry, depth and path limits.
+        self.helper = PlatformInputTest.bundle_cid_helper(self)
+        context = patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(self.helper)})
+        context.start()
+        self.addCleanup(context.stop)
         self.app = archive_bytes()
         self.metadata = archive_bytes([
             ("shell/capsule.json", json.dumps({"name": "shell", "role": "provider", "icon": "icon"}).encode(), None),
@@ -100,6 +111,29 @@ class PlatformInputTest(unittest.TestCase):
                         patch.object(inputs, "source_identity", return_value=source)):
             context.start()
             self.addCleanup(context.stop)
+
+    def bundle_cid_helper(self):
+        explicit = os.environ.get("ELASTOS_REAL_BUNDLE_CID_BIN")
+        if explicit:
+            self.assertTrue(Path(explicit).is_file(), "explicit real bundle-cid binary is missing")
+            return Path(explicit)
+        built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
+        if not explicit and built.is_file():
+            return built
+        # Trusted helpers need protected ancestors; the input scratch may be
+        # under world-writable /tmp, so keep this executable in the checkout.
+        scratch = tempfile.TemporaryDirectory(prefix=".bundle-cid-helper-",
+                                              dir=Path(__file__).resolve().parent.parent)
+        self.addCleanup(scratch.cleanup)
+        helper = Path(scratch.name) / "folder-helper"
+        helper.write_text("#!" + sys.executable + "\n" +
+            "import base64, hashlib, json, sys\nfrom pathlib import Path\n" +
+            "root = Path(sys.argv[1])\n" +
+            "files = [(str(p.relative_to(root)), p.read_bytes().hex()) for p in sorted(root.rglob('*')) if p.is_file()]\n" +
+            "digest = hashlib.sha256(json.dumps(files, separators=(',', ':')).encode()).digest()\n" +
+            "print('b' + base64.b32encode(bytes.fromhex('01551220') + digest).decode().lower().rstrip('='))\n")
+        helper.chmod(0o700)
+        return helper
 
     def write_json(self, path, data):
         path.write_text(json.dumps(data, sort_keys=True))
@@ -393,7 +427,7 @@ class PlatformInputTest(unittest.TestCase):
     def test_support_reuse_refuses_nested_origin_and_low_disk(self):
         args = self.reuse_fixture()
         with patch.object(inputs.shutil, "disk_usage", return_value=SimpleNamespace(total=100_000, free=1)), \
-                self.assertRaisesRegex(ValueError, "needs free space for its copy"):
+                self.assertRaisesRegex(ValueError, "needs free space for its copy|bundle extraction needs"):
             inputs.copy_support(args)
         self.assertEqual(list(args.root.iterdir()), [])
         inputs.copy_support(args)
@@ -549,6 +583,39 @@ class PlatformInputTest(unittest.TestCase):
             self.assertTrue(descriptor["cid"].startswith("bafy"))
             self.assertEqual(descriptor["size"], 64)
         self.assertNotIn("cid", merged["external"]["home"]["platforms"]["*"])
+
+    def test_bundle_cid_names_the_installed_extraction_root_and_receipts(self):
+        archive = self.bundles["aarch64-darwin"] / "artifacts/home.tar.gz"
+        cid = signer.raw_cid(archive.read_bytes())
+        info = {"release_path": "home.tar.gz", "extract_path": "home",
+                "cid": cid, "checksum": "sha256:" + inputs.digest(archive), "size": archive.stat().st_size}
+        manifest = {"external": {"home": {"platforms": {"*": info}}}}
+        bound = inputs.signer.bind_bundle_cids(manifest, lambda name: archive.read_bytes())
+        installed = self.root / "installed-home"
+        installed.mkdir()
+        (installed / "index.html").write_bytes(b"Home")
+        (installed / ".elastos-cid").write_text(cid + "\n")
+        (installed / ".elastos-artifact-sha256").write_text(inputs.digest(archive) + "\n")
+        expected = subprocess.check_output([str(self.helper), str(installed)], text=True).strip()
+        actual = bound["external"]["home"]["platforms"]["*"]["bundle_cid"]
+        self.assertEqual(actual, expected)
+        self.assertNotEqual(actual, cid)
+        self.assertNotIn("bundle_cid", info)
+        (installed / "index.html").write_bytes(b"different installed bytes")
+        changed = subprocess.check_output([str(self.helper), str(installed)], text=True).strip()
+        self.assertNotEqual(actual, changed)
+
+    def test_single_file_bundle_cid_uses_the_inherited_install_name(self):
+        data = b"native support bytes"
+        manifest = {"external": {"helper": {"install_path": "bin/installed-helper", "platforms": {"*": {
+            "release_path": "helper-platform", "cid": signer.raw_cid(data),
+            "checksum": "sha256:" + signer.sha256(data), "size": len(data)}}}}}
+        bound = inputs.signer.bind_bundle_cids(manifest, lambda name: data)
+        folder = self.root / "single-file"
+        folder.mkdir()
+        (folder / "installed-helper").write_bytes(data)
+        expected = subprocess.check_output([str(self.helper), str(folder)], text=True).strip()
+        self.assertEqual(bound["external"]["helper"]["platforms"]["*"]["bundle_cid"], expected)
 
     def test_input_staging_refuses_checksummed_cid_without_release_file(self):
         # The signer requires release_path on checksum-bearing CID descriptors; prepare fails first.
@@ -1527,7 +1594,9 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
         policy = {"repository": signer.REPOSITORY, "develop_oid": commit, "commit": commit, "tree": tree,
                   "version": "0.7.1", "channel": "canary", "publisher_did": fixture.stamps["MAINTAINER_DID"],
                   "manifest_sha256": signer.sha256(signer.json_bytes(manifest)), "approval": approval_pin,
-                  "max_file_bytes": 1024 * 1024, "max_snapshot_bytes": 8 * 1024 * 1024}
+                  "max_file_bytes": 1024 * 1024, "max_snapshot_bytes": 8 * 1024 * 1024,
+                  "bundle_cid": {"path": str(self.helper.resolve()),
+                                 "sha256": signer.sha256(self.helper.read_bytes())}}
         snapshot = (self.root / "custodian-public-snapshot").resolve()
         snapshot.mkdir(mode=0o700)
         with patch.object(signer, "attestation_result", side_effect=verified_attestation) as verifier:
@@ -1545,6 +1614,9 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
                 approved = manifest["files"][record["release_path"]]
                 self.assertEqual((record["sha256"], record["size"], record["cid"], record["signer_did"]),
                                  (approved["sha256"], approved["size"], approved["cid"], policy["publisher_did"]))
+                self.assertEqual(record["schema"], "elastos.capsule.record/v2")
+                self.assertTrue(signer.cid_info(record["bundle_cid"]))
+                self.assertNotEqual(record["bundle_cid"], record["cid"])
                 self.assertIsNone(record["capsule_version"])
             self.assertEqual(verifier.call_count, 1)
             self.assertEqual(verifier.call_args.args[0], approval)
@@ -1627,7 +1699,7 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
         platform = "aarch64-darwin"
         with patch.object(inputs.shutil, "disk_usage", return_value=SimpleNamespace(total=100_000, free=1)), \
                 patch.object(inputs.shutil, "copyfile", side_effect=AssertionError("low-disk stage copied")):
-            with self.assertRaisesRegex(ValueError, "needs free space for its copy"):
+            with self.assertRaisesRegex(ValueError, "needs free space for its copy|bundle extraction needs"):
                 inputs.stage_inputs([f"{platform}={self.bundles[platform]}"], "0.7.1", output,
                                     preview_platform=platform)
         self.assertFalse(output.exists())
@@ -1769,12 +1841,112 @@ prepare_release_signing_input "$6/native-inputs" "$7" "$8"
             self.prepare_signing_fixture(fixture, channel="stable")
         with patch.object(inputs.shutil, "disk_usage", return_value=SimpleNamespace(total=100_000, free=1)), \
                 patch.object(inputs.shutil, "copyfile", side_effect=AssertionError("low-disk input copied")):
-            with self.assertRaisesRegex(ValueError, "needs free space for its copy"):
+            with self.assertRaisesRegex(ValueError, "needs free space for its copy|bundle extraction needs"):
                 self.prepare_signing_fixture(fixture)
         self.assertFalse(fixture.output.exists())
         self.assertFalse(list(self.root.glob(".signing-input-*")))
 
 
+
+    def test_publish_scripts_pin_the_bundle_cid_helper_and_refuse_a_missing_one(self):
+        repo = Path(__file__).resolve().parent.parent
+        output = self.root / "unsigned-out"
+        env = os.environ.copy()
+        env["ELASTOS_BUNDLE_CID_BIN"] = str(self.root / "missing-bundle-cid")
+        refused = subprocess.run(
+            ["bash", str(repo / "scripts/publish-release.sh"),
+             "--version", "1.2.3-alpha.1", "--channel", "canary",
+             "--prepare-only", str(output),
+             "--publisher-did", "did:key:fixture",
+             "--platform-input", f"aarch64-darwin={self.root}"],
+            cwd=repo, env=env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+        )
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("bundle CID helper is missing", refused.stderr)
+        self.assertFalse(output.exists())
+        usage = subprocess.run(
+            ["bash", str(repo / "scripts/release-publish.sh"), "policy", "1.2.3-alpha.1"],
+            cwd=repo, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+        )
+        self.assertNotEqual(usage.returncode, 0)
+        self.assertIn("usage: policy VERSION SIGNER KEY OPENSSL BUNDLE_CID", usage.stderr)
+
+        planted = Path(tempfile.mkdtemp(prefix="release-publish-policy-", dir=repo))
+        self.addCleanup(shutil.rmtree, planted, True)
+        helper = self.helper.resolve()
+        self.assertTrue(helper.is_file() and not helper.is_symlink())
+        helper_sha = signer.sha256(helper.read_bytes())
+        did = signer.public_did(bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+        node = "4" * 64
+        ticket = base64.b32encode(signer.json_bytes({"endpoints": [{"id": node, "addrs": []}]})).decode().lower().rstrip("=")
+        stamps = {"MAINTAINER_DID": did, "SOURCE_CONNECT_TICKET": ticket,
+                  "PUBLISHER_NODE_ID": node, "PUBLISHER_GATEWAY": "https://staging.invalid", "IPNS_NAME": ""}
+        gh = planted / "gh"
+        gh.write_text("#!/bin/sh\nprintf '%s\\n' '" + "a" * 40 + "'\n")
+        gh.chmod(0o755)
+        gh = gh.resolve()
+        approval = {"schema": signer.APPROVAL_SCHEMA, "repository": signer.REPOSITORY,
+                    "source": {"commit": "b" * 40, "tree": "c" * 40},
+                    "workflow": {"commit": "d" * 40, "tree": "e" * 40, "ref": "refs/heads/develop"},
+                    "delivery": stamps,
+                    "gh": {"path": str(gh), "sha256": signer.sha256(gh.read_bytes())}}
+        approval_path = planted / "approval.json"
+        approval_path.write_bytes(signer.json_bytes(approval))
+        approval_path.chmod(0o600)
+        approval_path = approval_path.resolve()
+        approval_sha = signer.sha256(approval_path.read_bytes())
+        version = "1.2.3-alpha.1"
+        work = planted / "work" / version
+        unsigned = work / "unsigned"
+        unsigned.mkdir(parents=True)
+        archive = archive_bytes([
+            ("home/capsule.json", b'{"name":"home"}', None),
+            ("home/index.html", b"Home", None),
+        ])
+        manifest = {"source": {"commit": "b" * 40, "tree": "c" * 40},
+                    "version": version, "channel": "canary", "provenance": {},
+                    "files": {"home.tar.gz": {"size": len(archive)}},
+                    "installer": {"stamps": {"MAINTAINER_DID": did}}}
+        (unsigned / "signing-input.json").write_bytes(signer.json_bytes(manifest))
+        self.write_json(work / "run.json", {
+            "run": "123",
+            "approval": {"path": str(approval_path), "sha256": approval_sha},
+            "ci_run": {"id": 456, "url": "https://github.com/elastos/elastos-runtime/actions/runs/456"},
+            "channel": "canary", "tag": None,
+            "bundle_cid": {"path": str(helper), "sha256": helper_sha},
+        })
+        signer_path = (planted / "signer.py").resolve()
+        key_path = (planted / "key").resolve()
+        signer_path.write_text("# fixture signer\n")
+        key_path.write_bytes(b"fixture key")
+        openssl = subprocess.run(["bash", "-c", "realpath \"$(command -v openssl)\""],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        policy_env = os.environ.copy()
+        policy_env["PATH"] = str(planted) + os.pathsep + policy_env.get("PATH", "")
+        policy_env["RELEASE_WORK"] = str((planted / "work").resolve())
+        policy_env["RELEASE_APPROVAL"] = str(approval_path)
+        signed = subprocess.run(
+            ["bash", str(repo / "scripts/release-publish.sh"), "policy", version,
+             str(signer_path), str(key_path), openssl, str(helper)],
+            cwd=repo, env=policy_env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+        )
+        self.assertEqual(signed.returncode, 0, signed.stderr)
+        policy = json.loads((work / "policy.json").read_text())
+        self.assertEqual(policy["bundle_cid"], {"path": str(helper), "sha256": helper_sha})
+        self.assertIn("--policy", signed.stdout)
+        row = {"release_path": "home.tar.gz", "extract_path": "home", "install_path": "capsules/home",
+               "cid": signer.raw_cid(archive), "checksum": "sha256:" + signer.sha256(archive), "size": len(archive)}
+        components = {"external": {"home": {"install_path": "capsules/home", "platforms": {"*": row}}}}
+        bound = signer.bind_bundle_cids(
+            components, lambda name: archive, helper_pin=policy["bundle_cid"], input_root=unsigned.resolve())
+        actual = bound["external"]["home"]["platforms"]["*"]["bundle_cid"]
+        self.assertNotEqual(actual, row["cid"])
+        magic = helper.read_bytes()[:4]
+        if magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\x7fELF"):
+            self.assertEqual(signer.cid_info(actual)[0], 0x70)
+            self.assertTrue(actual.startswith("bafybei"))
+        with self.assertRaisesRegex(ValueError, "bundle CID helper pin required"):
+            signer.bind_bundle_cids(components, lambda name: archive, input_root=unsigned.resolve())
 # Release-notes rules (#507). System shows every bullet of a release's Added,
 # Changed, Fixed, Removed and Security subsections, without its heading, to the
 # person deciding whether to update. Sections dated from NOTES_RULES_FROM on must
@@ -2040,6 +2212,37 @@ class SourceRecordTest(unittest.TestCase):
 
 
 
+class SharedCapsuleAccountingTest(unittest.TestCase):
+    def test_upstream_verification_counts_implicit_directories_and_receipts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "capsule.tar.gz"
+            recipe = {"root": "pkg", "format": "tar.gz", "license": {"files": []}}
+            for explicit, reverse in [(False, False), (False, True), (True, False), (True, True)]:
+                entries = [("pkg/bin/a", b"a"), ("pkg/share/b", b"b")]
+                if explicit:
+                    entries += [("pkg", None), ("pkg/bin", None), ("pkg/share", None)]
+                output = io.BytesIO()
+                with tarfile.open(fileobj=output, mode="w:gz") as archive:
+                    for name, data in reversed(entries) if reverse else entries:
+                        header = tarfile.TarInfo(name)
+                        if data is None:
+                            header.type = tarfile.DIRTYPE
+                            archive.addfile(header)
+                        else:
+                            header.size = len(data)
+                            archive.addfile(header, io.BytesIO(data))
+                path.write_bytes(output.getvalue())
+                # Two files, two explicit or implicit directories, three receipts.
+                with patch.object(inputs.signer, "MAX_CAPSULE_ENTRIES", 6), \
+                     patch.object(inputs.signer, "MAX_CAPSULE_BYTES", 1):
+                    with self.assertRaisesRegex(ValueError, "member limit"):
+                        inputs.check_upstream_archive(path, recipe, {}, "aarch64-darwin")
+                with patch.object(inputs.signer, "MAX_CAPSULE_ENTRIES", 7), \
+                     patch.object(inputs.signer, "MAX_CAPSULE_BYTES", inputs.signer.CAPSULE_RECEIPT_BYTES + 1):
+                    with self.assertRaisesRegex(ValueError, "unpacked bytes"):
+                        inputs.check_upstream_archive(path, recipe, {}, "aarch64-darwin")
+
+
 class UpstreamCapsuleAdmissionTest(unittest.TestCase):
     write_json = PlatformInputTest.write_json
     refresh = PlatformInputTest.refresh
@@ -2215,7 +2418,7 @@ class ReleaseSignerInputTest(unittest.TestCase):
         script = Path(__file__).with_name("release-signer-test.py").resolve()
         result = subprocess.run(
             [sys.executable, "-I", "-S", str(script)],
-            cwd=script.parent.parent, capture_output=True, text=True, timeout=90,
+            cwd=script.parent.parent, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -2233,11 +2436,12 @@ class InstallerAdmissionTest(unittest.TestCase):
     def test_installer_refused_cases_run_in_the_release_source_gate(self):
         # Keep installer admission in the existing CI entry point. All Homes,
         # transports, binaries and signing seeds in this suite are unit fixtures.
+        # Allow slow fixture launches while bounding a deadlocked child suite.
         script = Path(__file__).with_name("install-bootstrap-test.py").resolve()
         result = subprocess.run(
             [sys.executable, str(script), "--bash", "/bin/bash"],
-            cwd=script.parent.parent, capture_output=True, text=True, timeout=180,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            cwd=script.parent.parent, capture_output=True, text=True,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, timeout=HANG_GUARD_SECONDS,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
