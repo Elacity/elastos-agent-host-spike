@@ -755,10 +755,20 @@ fn documents_static_spans(spans: &[model::Span]) -> String {
         .collect()
 }
 
-fn documents_static_page(body: &str) -> anyhow::Result<String> {
+fn documents_static_html(content: &str) -> String {
+    include_str!("documents-static.html").replace("{{content}}", content)
+}
+
+/// Renders one Markdown body and counts its blocks against `remaining`.
+/// The shared cap is [`model::MAX_BLOCKS`] across every file in one page.
+fn documents_static_blocks(body: &str, remaining: &mut usize) -> anyhow::Result<String> {
     use model::Block;
     let blocks = model::blocks(model::Kind::Markdown, body)
         .map_err(|_| anyhow!("Document is too long to publish."))?;
+    if blocks.len() > *remaining {
+        anyhow::bail!("Document is too long to publish.");
+    }
+    *remaining -= blocks.len();
     let mut content = String::new();
     for block in blocks {
         content.push_str(&match block {
@@ -786,7 +796,34 @@ fn documents_static_page(body: &str) -> anyhow::Result<String> {
         });
         content.push('\n');
     }
-    Ok(include_str!("documents-static.html").replace("{{content}}", &content))
+    Ok(content)
+}
+
+fn documents_static_page(body: &str) -> anyhow::Result<String> {
+    let mut remaining = model::MAX_BLOCKS;
+    let content = documents_static_blocks(body, &mut remaining)?;
+    Ok(documents_static_html(&content))
+}
+
+/// Static page for `elastos share`. One file is the same page as a published
+/// document. Several files share one [`model::MAX_BLOCKS`] cap, each under
+/// an escaped heading of its relative path. Non-UTF-8 input never reaches here.
+pub(crate) fn documents_static_share_page(files: &[(String, String)]) -> anyhow::Result<String> {
+    if files.is_empty() {
+        anyhow::bail!("No markdown files to share");
+    }
+    if files.len() == 1 {
+        return documents_static_page(&files[0].1);
+    }
+    let mut remaining = model::MAX_BLOCKS;
+    let mut content = String::new();
+    for (path, body) in files {
+        content.push_str("<h2>");
+        content.push_str(&documents_escape_html(path));
+        content.push_str("</h2>\n");
+        content.push_str(&documents_static_blocks(body, &mut remaining)?);
+    }
+    Ok(documents_static_html(&content))
 }
 
 fn now_ts() -> u64 {

@@ -18504,3 +18504,156 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         task.await.unwrap_err();
     }
 }
+
+#[cfg(unix)]
+async fn assert_child_frame_admits(app: &axum::Router, token: &str) {
+    let (status, body) = frame_body(app, token, "app=documents").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let frame: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(frame["revision"], json!(1), "{body}");
+    let (status, body) = press_body(
+        app,
+        token,
+        Some("http://localhost:61180"),
+        &json!({ "app": "documents", "revision": 1, "action": "save" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[cfg(unix)]
+async fn assert_child_frame_refuses_guest_session(app: &axum::Router, token: &str) {
+    let (status, body) = frame_body(app, token, "app=documents").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "guest session");
+    let (status, body) = press_body(
+        app,
+        token,
+        Some("http://localhost:61180"),
+        &json!({ "app": "documents", "revision": 1, "action": "save" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "guest session");
+}
+
+#[cfg(unix)]
+fn save_auth_principals(
+    data_dir: &std::path::Path,
+    edit: impl FnOnce(&mut crate::auth::AuthState),
+) {
+    let mut state = crate::auth::load_auth_state(data_dir).unwrap();
+    edit(&mut state);
+    crate::auth::save_auth_state(data_dir, &state, None).unwrap();
+}
+
+/// A child Runtime keeps an empty sign-in file. Home's frame and press read
+/// the passkey binding from the parent store named by
+/// `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR`.
+#[cfg(unix)]
+#[tokio::test]
+async fn child_runtime_home_v2_frame_admits_parent_passkey() {
+    if !crate::binaries::run_isolated(
+        "api::gateway::gateway_tests::home_system::child_runtime_home_v2_frame_admits_parent_passkey",
+    ) {
+        return;
+    }
+    assert!(
+        std::env::var_os("ELASTOS_TEST_ISOLATED").is_some(),
+        "ELASTOS_HOME_LAUNCH_TRUSTED_* env vars are process-global; run in an isolated child"
+    );
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("home");
+    let child = root
+        .path()
+        .join("managed-runtimes/home/home/.local/share/elastos");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::create_dir_all(&child).unwrap();
+    let owner = passkey_authority(&parent);
+    let guest = passkey_authority_with_name_role(
+        &parent,
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let other = passkey_authority_with_name_role_credential(
+        &parent,
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Guest,
+        "child-runtime-other-passkey",
+    );
+    let (_, home_did) = elastos_identity::load_or_create_did(&parent).unwrap();
+    let _auth = EnvRestore::set(
+        HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
+        parent.to_str().unwrap().to_string(),
+    );
+    let _signer = EnvRestore::set(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, home_did);
+    let parent_auth = crate::auth::auth_state_path(&parent).unwrap();
+    let child_auth = crate::auth::auth_state_path(&child).unwrap();
+    assert!(!child_auth.exists(), "child sign-in store stays empty");
+    assert!(parent_auth.is_file(), "parent holds the passkey store");
+    assert_eq!(home_launch_auth_data_dir(&child), parent);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let runtime = Router::new()
+        .route(
+            "/api/auth/attach",
+            post(|| async { Json(json!({ "token": "shell-token" })) }),
+        )
+        .route(
+            "/api/residents/frame",
+            get(|| async { Json(json!({ "revision": 1, "nodes": [] })) }),
+        )
+        .route(
+            "/api/residents/press",
+            post(|| async { StatusCode::NO_CONTENT }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, runtime).await.unwrap();
+    });
+    write_frame_coords(&child, &api_url, "child-frame-secret");
+    let app = gateway_router(test_state(&child));
+
+    assert_child_frame_admits(&app, &owner.home_token).await;
+    assert_child_frame_admits(&app, &guest.home_token).await;
+    assert_child_frame_admits(&app, &other.home_token).await;
+    assert!(
+        !child_auth.exists(),
+        "frame and press leave the child store empty"
+    );
+
+    let other_id = other.principal_id.clone();
+    save_auth_principals(&parent, |state| {
+        let principal = state
+            .principals
+            .iter_mut()
+            .find(|principal| principal.principal_id == other_id)
+            .unwrap();
+        principal.proof_binding_id = "proof:passkey:missing".to_string();
+    });
+    assert_child_frame_refuses_guest_session(&app, &other.home_token).await;
+
+    let owner_id = owner.principal_id.clone();
+    let guest_id = guest.principal_id.clone();
+    save_auth_principals(&parent, |state| {
+        let owner_index = state
+            .principals
+            .iter()
+            .position(|principal| principal.principal_id == owner_id)
+            .unwrap();
+        let guest_index = state
+            .principals
+            .iter()
+            .position(|principal| principal.principal_id == guest_id)
+            .unwrap();
+        let owner_binding = state.principals[owner_index].proof_binding.clone();
+        let guest_binding = state.principals[guest_index].proof_binding.clone();
+        state.principals[owner_index].proof_binding = guest_binding.clone();
+        state.principals[owner_index].proof_binding_id = guest_binding.id();
+        state.principals[guest_index].proof_binding = owner_binding.clone();
+        state.principals[guest_index].proof_binding_id = owner_binding.id();
+    });
+    assert_child_frame_refuses_guest_session(&app, &owner.home_token).await;
+    assert_child_frame_refuses_guest_session(&app, &guest.home_token).await;
+}

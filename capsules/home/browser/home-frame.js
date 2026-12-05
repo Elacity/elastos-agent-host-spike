@@ -28,6 +28,15 @@ export function paintFrame(root, frame, readImage, press) {
   }
   if ((last && last.app !== app) || app === "") clearStatus(root, doc);
   const activeEl = doc && doc.activeElement ? doc.activeElement : null;
+  const activeClose = Boolean(
+    activeEl &&
+      activeEl.dataset &&
+      activeEl.dataset.framePart === "close" &&
+      containsNode(root, activeEl),
+  );
+  const hadNodes = Boolean(
+    last && last.app === app && Array.isArray(last.items) && last.items.length > 0,
+  );
   const activeAction =
     activeEl &&
     activeEl.dataset &&
@@ -132,6 +141,22 @@ export function paintFrame(root, frame, readImage, press) {
         match.focus({ preventScroll: true });
       }
     }
+  } else if (nodes.length > 0) {
+    // An empty poll hides the frame, and the first region detaches Close.
+    // Either drop happens before this paint; put Close back when it had the
+    // frame, or when this is the first document and focus is still in it.
+    const nowActive = doc && doc.activeElement ? doc.activeElement : null;
+    const focusStillHere =
+      nowActive == null ||
+      nowActive === doc.body ||
+      nowActive === doc.documentElement ||
+      containsNode(root, nowActive);
+    if (activeClose || (!hadNodes && focusStillHere)) {
+      const close = frameCloseButton(root);
+      if (close && close.disabled !== true && typeof close.focus === "function") {
+        close.focus({ preventScroll: true });
+      }
+    }
   }
 }
 
@@ -183,6 +208,14 @@ function forgetUrl(url) {
 
 // The region stays. A poll replaces the document, not the heading, and
 // aria-live stays off so the panel is not read again every tick.
+function frameCloseButton(root) {
+  if (!root || !root.children) return null;
+  for (const child of root.children) {
+    if (child && child.dataset && child.dataset.framePart === "close") return child;
+  }
+  return null;
+}
+
 function takeFrameClose(root) {
   const kept = [];
   if (!root || !root.children) return kept;

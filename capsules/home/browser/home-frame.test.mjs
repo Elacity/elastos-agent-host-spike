@@ -735,3 +735,98 @@ test("a new revision with identical nodes updates the press revision without rep
   button.click();
   assert.deepEqual(presses, [{ app: "docs-v2", revision: 9, action: "save" }]);
 });
+
+function closeButton(panel) {
+  const close = panel.ownerDocument.createElement("button");
+  close.dataset.framePart = "close";
+  close.textContent = "Close";
+  panel.appendChild(close);
+  return close;
+}
+
+const hello = {
+  revision: 1,
+  nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "Hello" }] }],
+};
+
+test("Close regains focus when an empty frame paints its first document", () => {
+  const panel = root();
+  panel.dataset.app = "documents";
+  panel.id = "home-v2-frame";
+  const close = closeButton(panel);
+  close.focus();
+  paintFrame(panel, { revision: 0, nodes: [] });
+  assert.equal(panel.hidden, "");
+  // A browser blurs the focused control when the frame is hidden.
+  panel.ownerDocument.activeElement = null;
+  paintFrame(panel, hello);
+  assert.equal(panel.hidden, undefined);
+  assert.equal(panel.ownerDocument.activeElement, close);
+  assert.deepEqual(close.focusCalls.at(-1), { preventScroll: true });
+});
+
+test("Close stays focused when the first paint opens the region", () => {
+  const panel = root();
+  panel.dataset.app = "documents";
+  panel.id = "home-v2-frame";
+  const close = closeButton(panel);
+  close.focus();
+  paintFrame(panel, hello);
+  assert.equal(panel.children[0], close);
+  assert.equal(panel.ownerDocument.activeElement, close);
+  assert.deepEqual(close.focusCalls.at(-1), { preventScroll: true });
+});
+
+test("a later paint leaves focus on an action or outside the frame", () => {
+  const panel = root();
+  panel.dataset.app = "documents";
+  panel.id = "home-v2-frame";
+  const close = closeButton(panel);
+  paintFrame(panel, hello);
+  const body = panel.children[2];
+  paintFrame(panel, {
+    revision: 2,
+    nodes: [
+      {
+        kind: "button",
+        action: "save",
+        spans: [{ style: "plain", text: "Save" }],
+        disabled: false,
+      },
+      { kind: "paragraph", spans: [{ style: "plain", text: "Draft" }] },
+    ],
+  });
+  const button = body.children[0];
+  button.focus();
+  paintFrame(panel, {
+    revision: 3,
+    nodes: [
+      {
+        kind: "button",
+        action: "save",
+        spans: [{ style: "plain", text: "Save" }],
+        disabled: false,
+      },
+      { kind: "paragraph", spans: [{ style: "plain", text: "Draft 2" }] },
+    ],
+  });
+  assert.equal(panel.ownerDocument.activeElement, button);
+  assert.notEqual(panel.ownerDocument.activeElement, close);
+
+  const outside = panel.ownerDocument.createElement("button");
+  outside.textContent = "Library";
+  outside.focus();
+  paintFrame(panel, {
+    revision: 4,
+    nodes: [
+      {
+        kind: "button",
+        action: "save",
+        spans: [{ style: "plain", text: "Save" }],
+        disabled: false,
+      },
+      { kind: "paragraph", spans: [{ style: "plain", text: "Draft 3" }] },
+    ],
+  });
+  assert.equal(panel.ownerDocument.activeElement, outside);
+});

@@ -1509,7 +1509,10 @@ pub(super) async fn home_v2_press(
 
 /// A token with no proof binding is the device owner. Every other verified
 /// token carries a binding. Documents is not owner-only, so a loaded Guest
-/// is admitted. A binding that does not load is refused.
+/// is admitted. The binding is read from the Home launch auth store. On a
+/// child Runtime that store is the parent named by
+/// `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR`. A binding that does not load,
+/// or that belongs to another principal, is refused.
 fn home_frame_binding_unreadable(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
@@ -1517,7 +1520,9 @@ fn home_frame_binding_unreadable(
     let Some(id) = context.proof_binding_id() else {
         return false;
     };
-    crate::auth::load_principal_for_proof_binding(data_dir, id).is_err()
+    let auth_dir = home_launch_auth_data_dir(data_dir);
+    crate::auth::load_principal_for_proof_binding(&auth_dir, id)
+        .map_or(true, |record| record.principal_id != context.principal_id())
 }
 
 type FrameFlight = (tokio::sync::Notify, Mutex<Option<Option<String>>>);
