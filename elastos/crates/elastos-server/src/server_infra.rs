@@ -13228,6 +13228,7 @@ fn main() {
             return;
         }
 
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let device_key = [0x26; 32];
         let _guard = LocalAppsGuard::lock();
         let file_key = expected_localhost_file_key(&device_key);
@@ -13721,6 +13722,7 @@ fn main() {
             return;
         }
 
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let key = [0x5c; 32];
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("sealed.bin");
@@ -13790,6 +13792,7 @@ fn main() {
             return;
         }
 
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let key = [0x61; 32];
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("sealed.bin");

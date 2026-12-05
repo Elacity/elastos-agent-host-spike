@@ -1308,6 +1308,7 @@ async fn runtime_custody_registry_adapter_invokes_selected_custody_endpoint_for_
 #[cfg(unix)]
 #[tokio::test]
 async fn runtime_custody_registry_adapter_process_happy_path_uses_public_provision_receipt() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
     let temp = tempfile::tempdir().unwrap();
     let temp_root = fs::canonicalize(temp.path()).unwrap();
@@ -1318,6 +1319,7 @@ async fn runtime_custody_registry_adapter_process_happy_path_uses_public_provisi
     let provisioned = provision_custody_node_public_receipt(&binary, &state_root, 0x21);
 
     let registry = Arc::new(ProviderRegistry::new());
+    settle_registry_on_test_release(&_heavy, &registry, &[CUSTODY_PROVIDER_ID]);
     crate::host_trust::seed_wci_host_for_test(&data_dir);
     register_custody_provider(&registry, &binary, &data_dir)
         .await
@@ -1509,6 +1511,7 @@ async fn guard_a_share_write_cancelled_after_dispatch_keeps_the_host_lock_until_
 #[cfg(unix)]
 #[tokio::test]
 async fn runtime_release_coordinator_process_two_of_three_success_stops_before_third_node() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
     let temp = tempfile::tempdir().unwrap();
     let temp_root = fs::canonicalize(temp.path()).unwrap();
@@ -1517,6 +1520,9 @@ async fn runtime_release_coordinator_process_two_of_three_success_stops_before_t
     let node2 = provisioned_process_custody_node(&binary, &temp_root, "node-2", 0x21, digest(0xa2));
     let node3 = provisioned_process_custody_node(&binary, &temp_root, "node-3", 0x21, digest(0xa3));
 
+    for node in [&node1, &node2, &node3] {
+        settle_registry_on_test_release(&_heavy, &node.registry, &[CUSTODY_PROVIDER_ID]);
+    }
     crate::host_trust::seed_wci_host_for_test(&temp_root.join("node-1"));
     register_custody_provider(&node1.registry, &binary, &temp_root.join("node-1"))
         .await
@@ -1894,6 +1900,7 @@ async fn runtime_release_coordinator_process_two_of_three_success_stops_before_t
 #[tokio::test]
 async fn runtime_decrypt_registry_adapter_process_reconstructs_for_prepared_recipient_and_closes_cleanly(
 ) {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let custody_binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
     let decrypt_binary = required_test_binary_path(TEST_DECRYPT_PROVIDER_BIN_ENV);
     let protect_binary = required_test_binary_path(TEST_PROTECT_PROVIDER_BIN_ENV);
@@ -1907,6 +1914,9 @@ async fn runtime_decrypt_registry_adapter_process_reconstructs_for_prepared_reci
     let node3 =
         provisioned_process_custody_node(&custody_binary, &temp_root, "node-3", 0x21, digest(0xa3));
 
+    for node in [&node1, &node2, &node3] {
+        settle_registry_on_test_release(&_heavy, &node.registry, &[CUSTODY_PROVIDER_ID]);
+    }
     crate::host_trust::seed_wci_host_for_test(&temp_root.join("node-1"));
     register_custody_provider(&node1.registry, &custody_binary, &temp_root.join("node-1"))
         .await
@@ -1961,6 +1971,7 @@ async fn runtime_decrypt_registry_adapter_process_reconstructs_for_prepared_reci
     );
     let (clear_init_segment, clear_segments) = clear_media_components(0x11);
     let protect_registry = Arc::new(ProviderRegistry::new());
+    settle_registry_on_test_release(&_heavy, &protect_registry, &[PROTECT_PROVIDER_ID]);
     let protect_bridge = ProviderBridge::spawn(
         &crate::test_support::fixture_executable(&protect_binary),
         ProviderConfig {
@@ -2228,6 +2239,11 @@ async fn runtime_decrypt_registry_adapter_process_reconstructs_for_prepared_reci
     assert_eq!(preliminary_buy.action(), RightsActionV1::View);
 
     let decrypt_registry = Arc::new(ProviderRegistry::new());
+    settle_registry_on_test_release(
+        &_heavy,
+        &decrypt_registry,
+        &[PROTECTED_CONTENT_DECRYPT_PROVIDER_ID],
+    );
     register_protected_content_decrypt_provider(
         &decrypt_registry,
         &decrypt_binary,

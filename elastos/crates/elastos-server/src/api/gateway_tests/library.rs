@@ -15920,7 +15920,7 @@ async fn test_runtime_custody_two_runtime_portable_listing_gateway_journey() {
         )
         .await
         .unwrap();
-    crate::protected_content_runtime::tests::attach_runtime_custody_process_providers_for_buyer_runtime(
+    let _buyer_permit = crate::protected_content_runtime::tests::attach_runtime_custody_process_providers_for_buyer_runtime(
         &process_fixture,
         runtime_b.path(),
         &registry_b,
@@ -16470,6 +16470,7 @@ struct AdoptionBuyer {
     /// trust only this Home's Runtime, as every Home's own pool does.
     _own_pool:
         Option<crate::protected_content_runtime::tests::RuntimeCustodyProcessProviderFixture>,
+    _permit: Option<crate::test_support::HeavyTestPermit>,
 }
 
 /// The two-Runtime tests' buyer Home: it shares the creator's custody pool,
@@ -16547,6 +16548,7 @@ async fn adoption_buyer_on(asset: &TwoRuntimeMarketAsset, pool: BuyerPool<'_>) -
         )
         .await
         .unwrap();
+    let mut buyer_permit = None;
     let own_pool = match pool {
         BuyerPool::None => { enable_protected_content(runtime.path()); None },
         BuyerPool::Own => Some(
@@ -16557,12 +16559,12 @@ async fn adoption_buyer_on(asset: &TwoRuntimeMarketAsset, pool: BuyerPool<'_>) -
             .await,
         ),
         BuyerPool::SharedWith(fixture) => {
-            crate::protected_content_runtime::tests::attach_runtime_custody_process_providers_for_buyer_runtime(
+            buyer_permit = Some(crate::protected_content_runtime::tests::attach_runtime_custody_process_providers_for_buyer_runtime(
                 fixture,
                 runtime.path(),
                 &registry,
             )
-            .await;
+            .await);
             None
         }
     };
@@ -16610,6 +16612,7 @@ async fn adoption_buyer_on(asset: &TwoRuntimeMarketAsset, pool: BuyerPool<'_>) -
         revert_receipts,
         kid_binding_unavailable,
         _own_pool: own_pool,
+        _permit: buyer_permit,
     }
 }
 

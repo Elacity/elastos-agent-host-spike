@@ -3812,10 +3812,42 @@ pub(super) fn custody_runtime_envelope(op: &str, transport: &str) -> Value {
 }
 
 #[cfg(unix)]
+pub(super) fn settle_registry_on_test_release(
+    permit: &crate::test_support::HeavyTestPermit,
+    registry: &Arc<ProviderRegistry>,
+    targets: &[&'static str],
+) {
+    for &target in targets {
+        let registry = registry.clone();
+        permit.on_release(async move {
+            // Shutdown can report a protocol refusal after it reaps the child.
+            // The registry owns retries for a target already being settled.
+            let _ = registry.unregister_runtime_provider_target(target).await;
+        });
+    }
+}
+
+#[cfg(unix)]
+pub(super) struct CustodyWrapperForTest {
+    provider: InactiveCustodyProvider,
+    _permit: crate::test_support::HeavyTestPermit,
+}
+
+#[cfg(unix)]
+impl std::ops::Deref for CustodyWrapperForTest {
+    type Target = InactiveCustodyProvider;
+
+    fn deref(&self) -> &Self::Target {
+        &self.provider
+    }
+}
+
+#[cfg(unix)]
 pub(super) async fn spawn_custody_wrapper_for_test(
     binary: &Path,
     data_dir: &Path,
-) -> InactiveCustodyProvider {
+) -> CustodyWrapperForTest {
+    let _permit = crate::test_support::enter_heavy_test().await;
     let state_root = inactive_custody_state_root(data_dir);
     let bridge = ProviderBridge::spawn(
         &crate::test_support::fixture_executable(binary),
@@ -3826,13 +3858,19 @@ pub(super) async fn spawn_custody_wrapper_for_test(
     )
     .await
     .unwrap();
-    InactiveCustodyProvider::new(InactiveCustodyProviderParts {
-        bridge: Arc::new(bridge),
+    let bridge = Arc::new(bridge);
+    let settling = bridge.clone();
+    _permit.on_release(async move {
+        let _ = settling.shutdown().await;
+    });
+    let provider = InactiveCustodyProvider::new(InactiveCustodyProviderParts {
+        bridge,
         registry: Arc::downgrade(&Arc::new(ProviderRegistry::new())),
         // #388 A1: these wrapper tests run as a WCI-operated host.
         host_trusted: true,
         data_dir: std::env::temp_dir(),
-    })
+    });
+    CustodyWrapperForTest { provider, _permit }
 }
 
 #[cfg(unix)]
@@ -3880,12 +3918,14 @@ pub(crate) struct PoolShareWrapperForTest {
     pub(super) answer_path: PathBuf,
     pub(super) registry: Arc<ProviderRegistry>,
     pub(super) provider: Arc<InactiveCustodyProvider>,
+    _permit: crate::test_support::HeavyTestPermit,
 }
 
 #[cfg(unix)]
 impl PoolShareWrapperForTest {
     /// The capsule answers a pool share write with `answer` (its `data`).
     pub(crate) async fn start(data_dir: &Path, delay_secs: u64, answer: &Value) -> Self {
+        let _permit = crate::test_support::enter_heavy_test().await;
         let temp = tempfile::tempdir().unwrap();
         let state_root = temp.path().join("state");
         owner_only_dir(&state_root);
@@ -3926,8 +3966,13 @@ done
         )
         .await
         .unwrap();
+        let bridge = Arc::new(bridge);
+        let settling = bridge.clone();
+        _permit.on_release(async move {
+            let _ = settling.shutdown().await;
+        });
         let provider = Arc::new(InactiveCustodyProvider::new(InactiveCustodyProviderParts {
-            bridge: Arc::new(bridge),
+            bridge,
             registry: Arc::downgrade(&registry),
             host_trusted: true,
             data_dir: data_dir.to_path_buf(),
@@ -3941,6 +3986,7 @@ done
             answer_path,
             registry,
             provider,
+            _permit,
         }
     }
 
@@ -3993,6 +4039,7 @@ pub(super) struct ScriptedCustodyWrapper {
     pub(super) chain: Arc<RecordingProvider>,
     pub(super) request_log: PathBuf,
     pub(super) prepare_refusal: PathBuf,
+    _permit: crate::test_support::HeavyTestPermit,
 }
 
 #[cfg(unix)]
@@ -4000,6 +4047,7 @@ impl ScriptedCustodyWrapper {
     /// A wrapper over the scripted capsule, with a counting fake chain
     /// provider in a registry that stays alive for the test.
     pub(super) async fn start() -> Self {
+        let _permit = crate::test_support::enter_heavy_test().await;
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("data");
         owner_only_dir(&data_dir);
@@ -4024,8 +4072,13 @@ impl ScriptedCustodyWrapper {
         )
         .await
         .unwrap();
+        let bridge = Arc::new(bridge);
+        let settling = bridge.clone();
+        _permit.on_release(async move {
+            let _ = settling.shutdown().await;
+        });
         let provider = InactiveCustodyProvider::new(InactiveCustodyProviderParts {
-            bridge: Arc::new(bridge),
+            bridge,
             registry: Arc::downgrade(&registry),
             host_trusted: true,
             data_dir: temp.path().to_path_buf(),
@@ -4037,6 +4090,7 @@ impl ScriptedCustodyWrapper {
             chain,
             request_log,
             prepare_refusal,
+            _permit,
         }
     }
 
@@ -4153,11 +4207,13 @@ pub(super) struct HostShareWriteFixture {
     pub(super) pid_file: PathBuf,
     pub(super) node_public_key: NodePublicKey,
     pub(super) custody_epoch: SignedCustodyEpochV1,
+    _permit: crate::test_support::HeavyTestPermit,
 }
 
 #[cfg(unix)]
 impl HostShareWriteFixture {
     pub(super) async fn start(max_storage_bytes: Option<u64>) -> Self {
+        let _permit = crate::test_support::enter_heavy_test().await;
         let binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
         let temp = tempfile::tempdir().unwrap();
         let temp_root = fs::canonicalize(temp.path()).unwrap();
@@ -4189,8 +4245,13 @@ impl HostShareWriteFixture {
         )
         .await
         .unwrap();
+        let bridge = Arc::new(bridge);
+        let settling = bridge.clone();
+        _permit.on_release(async move {
+            let _ = settling.shutdown().await;
+        });
         let provider = Arc::new(InactiveCustodyProvider::new(InactiveCustodyProviderParts {
-            bridge: Arc::new(bridge),
+            bridge,
             registry: Arc::downgrade(&Arc::new(ProviderRegistry::new())),
             host_trusted: true,
             data_dir: data_dir.clone(),
@@ -4205,6 +4266,7 @@ impl HostShareWriteFixture {
                 provisioned.node_public_key,
                 provisioned.node_custody_public_key,
             ),
+            _permit,
         }
     }
 
@@ -5667,6 +5729,7 @@ pub(crate) struct RuntimeCustodyProcessProviderFixture {
     pub(super) composition: RuntimeCustodyCompositionConfigFile,
     pub(super) node_refusals: Arc<AtomicUsize>,
     pub(super) built_refusals: Arc<AtomicUsize>,
+    _permit: crate::test_support::HeavyTestPermit,
 }
 
 #[cfg(unix)]
@@ -5806,6 +5869,12 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
     data_dir: &Path,
     registry: &Arc<ProviderRegistry>,
 ) -> RuntimeCustodyProcessProviderFixture {
+    let _permit = crate::test_support::enter_heavy_test().await;
+    settle_registry_on_test_release(
+        &_permit,
+        registry,
+        &[PROTECT_PROVIDER_ID, PROTECTED_CONTENT_DECRYPT_PROVIDER_ID],
+    );
     let protect_binary = required_test_binary_path(TEST_PROTECT_PROVIDER_BIN_ENV);
     let custody_binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
     let nodes_temp = tempfile::tempdir().unwrap();
@@ -5836,6 +5905,7 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
         digest(0xa3),
     );
     for fixture in [&node1, &node2, &node3] {
+        settle_registry_on_test_release(&_permit, &fixture.registry, &[CUSTODY_PROVIDER_ID]);
         fixture
             .registry
             .register_sub_provider(
@@ -5947,6 +6017,7 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
         composition,
         node_refusals,
         built_refusals,
+        _permit,
     }
 }
 
@@ -5955,7 +6026,12 @@ pub(crate) async fn attach_runtime_custody_process_providers_for_buyer_runtime(
     fixture: &RuntimeCustodyProcessProviderFixture,
     data_dir: &Path,
     registry: &Arc<ProviderRegistry>,
-) {
+) -> crate::test_support::HeavyTestPermit {
+    settle_registry_on_test_release(
+        &fixture._permit,
+        registry,
+        &[PROTECTED_CONTENT_DECRYPT_PROVIDER_ID],
+    );
     owner_only_dir(data_dir);
     write_owner_only_custody_composition_config(data_dir, &fixture.composition);
     let (runtime_device_key, _) = elastos_identity::load_or_create_did(data_dir).unwrap();
@@ -5979,6 +6055,7 @@ pub(crate) async fn attach_runtime_custody_process_providers_for_buyer_runtime(
         }))
         .await;
     register_test_decrypt_provider(registry, runtime_issuer).await;
+    fixture._permit.clone()
 }
 
 /// Make `fixture`'s pool the custody composition this Home runs, as a Home
@@ -8006,6 +8083,7 @@ pub(crate) async fn assert_same_epoch_custody_wrapper_boundary_for_test(
     envelope: &CustodyEnvelopeV1,
     now: u64,
 ) {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     use elastos_protected_content_contracts::test_fixtures as fixture;
     use elastos_protected_content_contracts::{
         RuntimeReleaseOperationAnyV1, RuntimeReleaseOperationStatementV2,
@@ -8164,6 +8242,7 @@ pub(crate) async fn assert_same_epoch_custody_wrapper_boundary_for_test(
             .unwrap());
         crate::host_trust::seed_wci_host_for_test(&home);
         let registry = Arc::new(ProviderRegistry::new());
+        settle_registry_on_test_release(&_heavy, &registry, &[CUSTODY_PROVIDER_ID]);
         let request = RightsProviderRequestV1::new_evaluate_any(node, &operation).unwrap();
         registry
             .register_sub_provider(
