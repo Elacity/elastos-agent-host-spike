@@ -1794,6 +1794,8 @@ async fn managed_frame_nodes(
 
 fn accepted_frame_nodes(bytes: &[u8]) -> Vec<serde_json::Value> {
     elastos_compute::providers::bus2_ui::accept_frame(bytes, crate::component::V2_FRAME_ANSWER_MAX)
+        .map(|frame| frame.nodes)
+        .unwrap_or_default()
 }
 
 #[cfg(unix)]

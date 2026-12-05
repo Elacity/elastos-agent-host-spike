@@ -118,7 +118,7 @@ CASES = [
     (
         "the guest stops on stop-requested",
         "guests/resident/src/lib.rs",
-        [("                Event::StopRequested | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}", "                Event::StopRequested => return Ok(()),\n                Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}")],
+        [("                Event::Pressed(_)\n                | Event::StopRequested\n                | Event::GrantRevoked(_)\n                | Event::Opened\n                | Event::Closed => {}", "                Event::StopRequested => return Ok(()),\n                Event::Pressed(_) | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}")],
         [("lifecycle", "stop_requested_adds_nothing_the_close_cannot_do")],
     ),
     (

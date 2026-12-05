@@ -81,6 +81,7 @@ fn pieces_value(spans: &[bus2_host::Piece]) -> Vec<serde_json::Value> {
 /// no grant id. Compared with `fixtures/trip-frame.json`.
 fn frame_value(nodes: &[Node]) -> serde_json::Value {
     serde_json::json!({
+        "revision": 0,
         "nodes": nodes.iter().map(node_value).collect::<Vec<_>>()
     })
 }
@@ -106,6 +107,13 @@ fn node_value(node: &Node) -> serde_json::Value {
             "ordered": ordered,
             "items": items.iter().map(item_value).collect::<Vec<_>>(),
         }),
+        Node::Button {
+            action,
+            spans,
+            disabled,
+        } => {
+            serde_json::json!({ "kind":"button", "action":action, "spans":pieces_value(spans), "disabled":disabled })
+        }
         Node::Rule => serde_json::json!({ "kind": "rule" }),
         Node::Image { resource, alt, .. } => serde_json::json!({
             "kind": "image",
@@ -131,7 +139,9 @@ fn piece_text(spans: &[bus2_host::Piece]) -> String {
 
 fn node_line(node: &Node) -> String {
     match node {
-        Node::Heading { spans, .. } | Node::Paragraph { spans } => piece_text(spans),
+        Node::Button { spans, .. } | Node::Heading { spans, .. } | Node::Paragraph { spans } => {
+            piece_text(spans)
+        }
         Node::Code { text } => text.clone(),
         Node::Quote { paragraphs } => paragraphs
             .iter()
