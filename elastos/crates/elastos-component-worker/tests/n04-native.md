@@ -46,6 +46,10 @@ pass a row. The Mac worker reads Home's PID with getppid before it accepts
 launch input, then registers Home's exit watch. The environment stays empty.
 Its dedicated watchdog owns the queue and terminates the process on Home exit.
 The startup-race unit test kills Home before and after watch registration.
+The real-worker bootstrap test kills Home before sending any launch input, while
+the observer keeps stdin open. It requires both the worker PID and its process
+group to reach ESRCH within 2 seconds of the kill. Native acceptance requires this test to
+fail when main removes its watch or registers it after the launch-input read.
 Native acceptance also requires the wedge test to fail with the watchdog removed.
 `wasmtime_fence` runs before the wedge. A failed row is recorded, the remaining
 rows still run, and the block exits non-zero at the end.
@@ -115,6 +119,13 @@ with lease.open('a') as lock:
                '-p', 'elastos-component-worker', '--test', 'wasmtime_fence', '--',
                '--nocapture', '--test-threads=1'])
         if platform.system() == 'Darwin':
+            bootstrap = ['cargo', 'test', '--locked', '--offline', '--target', target,
+                         '-p', 'elastos-component-worker', '--test', 'bootstrap',
+                         'parent_loss::real_worker_dies_before_launch_input', '--']
+            listed = subprocess.check_output(bootstrap + ['--exact', '--list'],
+                                             cwd=repo / 'elastos', env=env, text=True)
+            assert 'parent_loss::real_worker_dies_before_launch_input: test' in listed
+            check(bootstrap + ['--exact', '--nocapture', '--test-threads=1'])
             check(['cargo', 'test', '--locked', '--offline', '--target', target,
                    '-p', 'elastos-component-worker', '--lib',
                    'parent_watch::tests::startup_parent_loss',
