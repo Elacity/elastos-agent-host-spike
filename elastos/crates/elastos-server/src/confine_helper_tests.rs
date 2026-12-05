@@ -17,6 +17,40 @@
 ))]
 use std::path::{Path, PathBuf};
 
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+async fn spawn_confined_for_test(
+    heavy: &crate::test_support::HeavyTestPermit,
+    holds: &[std::sync::Arc<tempfile::TempDir>],
+    component: &str,
+    authority: &elastos_common::ProviderAuthority,
+    binary: &elastos_runtime::provider::CheckedExecutable,
+    data: &Path,
+    config: elastos_runtime::provider::BridgeProviderConfig,
+) -> Result<elastos_runtime::provider::Confined, elastos_runtime::provider::bridge::BridgeError> {
+    let confined = crate::test_support::on_provider_runtime(
+        elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+            component, authority, binary, data, config,
+        ),
+    )
+    .await?;
+    let bridge = confined.bridge().clone();
+    let holds = holds.to_vec();
+    heavy.on_release(async move {
+        let _ = bridge.shutdown().await;
+        drop(holds);
+    });
+    Ok(confined)
+}
+
 /// The binary Cargo would hand an integration test of this package, or the
 /// binary `just prepare-providers` built. This function does not run Cargo.
 ///
@@ -109,6 +143,7 @@ fn a_missing_helper_binary_names_prepare_providers() {
 ))]
 #[tokio::test]
 async fn localhost_and_object_providers_work_inside_their_fences() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     use base64::Engine;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -130,8 +165,8 @@ async fn localhost_and_object_providers_work_inside_their_fences() {
             .with_home_data_dir(data_dir)
     }
 
-    fn data_root() -> (tempfile::TempDir, PathBuf) {
-        let temp = tempfile::tempdir().unwrap();
+    fn data_root() -> (std::sync::Arc<tempfile::TempDir>, PathBuf) {
+        let temp = std::sync::Arc::new(tempfile::tempdir().unwrap());
         let path = std::fs::canonicalize(temp.path()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         for name in elastos_common::localhost::FILE_BACKED_ROOTS {
@@ -161,7 +196,9 @@ async fn localhost_and_object_providers_work_inside_their_fences() {
     std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let binary = provider_binary("localhost-provider");
     let checked = pinned(&binary, &data);
-    let confined = elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+    let confined = spawn_confined_for_test(
+        &heavy,
+        std::slice::from_ref(&_local_hold),
         "localhost-provider",
         &helper_authority(),
         &checked,
@@ -267,7 +304,9 @@ async fn localhost_and_object_providers_work_inside_their_fences() {
     let object_secret_hex = hex::encode(&object_secret);
     let object_bin = provider_binary("object-provider");
     let object_checked = pinned(&object_bin, &object_data);
-    let object = elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+    let object = spawn_confined_for_test(
+        &heavy,
+        std::slice::from_ref(&_object_hold),
         "object-provider",
         &helper_authority(),
         &object_checked,
@@ -342,7 +381,7 @@ async fn localhost_and_object_providers_work_inside_their_fences() {
         "the confined helper must not create a runtime-did file"
     );
     object_bridge.shutdown().await.unwrap();
-    recovery_kit_touch(&object_bin).await;
+    recovery_kit_touch(&heavy, &object_bin).await;
 }
 
 /// An old data directory has no helper capsule.json. The helpers still start
@@ -360,6 +399,7 @@ async fn localhost_and_object_providers_work_inside_their_fences() {
 ))]
 #[tokio::test]
 async fn an_updated_home_reads_existing_files_through_the_fence() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -408,11 +448,17 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
             .unwrap_or_else(|err| panic!("{request}: {err}"))
     }
 
-    async fn read_localhost(data: &Path) {
+    async fn read_localhost(
+        heavy: &crate::test_support::HeavyTestPermit,
+        holds: &[std::sync::Arc<tempfile::TempDir>],
+        data: &Path,
+    ) {
         let file = data.join("ElastOS/kept.txt");
         let before = std::fs::symlink_metadata(&file).unwrap();
         let binary = provider_binary("localhost-provider");
-        let confined = elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+        let confined = spawn_confined_for_test(
+            heavy,
+            holds,
             "localhost-provider",
             &authority(include_str!(
                 "../../../capsules/localhost-provider/capsule.json"
@@ -446,9 +492,9 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
         bridge.shutdown().await.unwrap();
     }
 
-    let held = tempfile::tempdir().unwrap();
+    let held = std::sync::Arc::new(tempfile::tempdir().unwrap());
     let data = old_home(held.path());
-    read_localhost(&data).await;
+    read_localhost(&heavy, std::slice::from_ref(&held), &data).await;
 
     let principal = "person:local:ada";
     let record = crate::auth::store_test_human_principal(&data, principal);
@@ -460,7 +506,9 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
     let object_before = std::fs::symlink_metadata(&object_file).unwrap();
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
     let object_bin = provider_binary("object-provider");
-    let object = elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+    let object = spawn_confined_for_test(
+        &heavy,
+        std::slice::from_ref(&held),
         "object-provider",
         &authority(include_str!(
             "../../../../capsules/object-provider/capsule.json"
@@ -494,7 +542,9 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
     let chain_file = data.join("chain-provider/kept.txt");
     let chain_before = std::fs::symlink_metadata(&chain_file).unwrap();
     let chain_bin = provider_binary("chain-provider");
-    let chain = elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+    let chain = spawn_confined_for_test(
+        &heavy,
+        std::slice::from_ref(&held),
         "chain-provider",
         &authority(include_str!(
             "../../../../capsules/chain-provider/capsule.json"
@@ -525,14 +575,14 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
     );
     chain_bridge.shutdown().await.unwrap();
 
-    let link_hold = tempfile::tempdir().unwrap();
+    let link_hold = std::sync::Arc::new(tempfile::tempdir().unwrap());
     let link = std::fs::canonicalize(link_hold.path())
         .unwrap()
         .join("home");
     std::os::unix::fs::symlink(&data, &link).unwrap();
-    read_localhost(&link).await;
+    read_localhost(&heavy, &[held.clone(), link_hold.clone()], &link).await;
 
-    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let tmp = std::sync::Arc::new(tempfile::tempdir_in("/tmp").unwrap());
     let tmp_data = old_home(tmp.path());
     let canonical = std::fs::canonicalize(&tmp_data).unwrap();
     assert!(
@@ -540,7 +590,7 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
         "{}",
         canonical.display()
     );
-    read_localhost(&tmp_data).await;
+    read_localhost(&heavy, std::slice::from_ref(&tmp), &tmp_data).await;
 
     let root_dev = std::fs::metadata("/").unwrap().dev();
     let mut other = None;
@@ -581,14 +631,15 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
         }
     }
     if let Some(dir) = other {
+        let dir = std::sync::Arc::new(dir);
         let data = old_home(dir.path());
         assert_ne!(std::fs::metadata(&data).unwrap().dev(), root_dev);
-        read_localhost(&data).await;
+        read_localhost(&heavy, std::slice::from_ref(&dir), &data).await;
         eprintln!("other-volume-read used {}", data.display());
     } else {
         eprintln!("other-volume-read none");
     }
-    recovery_kit_touch(&provider_binary("object-provider")).await;
+    recovery_kit_touch(&heavy, &provider_binary("object-provider")).await;
 }
 
 /// Source and installed Homes both run `setup_server_infrastructure_impl`.
@@ -673,6 +724,7 @@ fn file_backed_roots_exist_before_the_first_helper_spawn() {
 ))]
 #[tokio::test]
 async fn fresh_data_dir_auth_ready_then_object_roots_answer() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     let (_hold, data) = helper_data_root();
     assert!(
         !data.join("ElastOS/System/Auth").exists(),
@@ -687,7 +739,14 @@ async fn fresh_data_dir_auth_ready_then_object_roots_answer() {
     let principal = "person:local:ada";
     crate::auth::store_test_human_principal(&data, principal);
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
-    let object = spawn_object(&provider_binary("object-provider"), &data, &did).await;
+    let object = spawn_object(
+        &heavy,
+        &_hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
     let roots = exchange_ok(
         object.bridge(),
         serde_json::json!({"op": "roots", "principal_id": principal}),
@@ -719,6 +778,7 @@ async fn fresh_data_dir_auth_ready_then_object_roots_answer() {
 ))]
 #[tokio::test]
 async fn capsule_install_while_home_runs_writes_under_users_fence() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     use base64::Engine;
     let (_hold, data) = helper_data_root();
     crate::auth::verify_auth_audit_chain_ready(&data)
@@ -727,7 +787,14 @@ async fn capsule_install_while_home_runs_writes_under_users_fence() {
     let protection = crate::auth::store_test_principal_root_protection(&data, principal);
     let root = protection.localhost_root;
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
-    let object = spawn_object(&provider_binary("object-provider"), &data, &did).await;
+    let object = spawn_object(
+        &heavy,
+        &_hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
     let bridge = object.bridge();
 
     let capsule = data.join("capsules/notes");
@@ -874,6 +941,7 @@ async fn capsule_install_while_home_runs_writes_under_users_fence() {
 ))]
 #[tokio::test]
 async fn fenced_object_library_list_gets_viewers_from_the_runtime() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
 
@@ -887,7 +955,7 @@ async fn fenced_object_library_list_gets_viewers_from_the_runtime() {
         .expect("full grant authority")
     }
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = std::sync::Arc::new(tempfile::tempdir().unwrap());
     let data = std::fs::canonicalize(temp.path()).unwrap();
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
     for name in elastos_common::localhost::FILE_BACKED_ROOTS {
@@ -947,7 +1015,9 @@ async fn fenced_object_library_list_gets_viewers_from_the_runtime() {
         elastos_runtime::provider::CheckedExecutable::pinned(&binary, &format!("sha256:{digest}"))
             .unwrap()
             .with_home_data_dir(&data);
-    let started = elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+    let started = spawn_confined_for_test(
+        &heavy,
+        std::slice::from_ref(&temp),
         "object-provider",
         &authority(),
         &checked,
@@ -1035,7 +1105,7 @@ async fn fenced_object_library_list_gets_viewers_from_the_runtime() {
         "capabilities lost a field: {before:?} -> {after:?}"
     );
     started.bridge().shutdown().await.unwrap();
-    recovery_kit_touch(&provider_binary("object-provider")).await;
+    recovery_kit_touch(&heavy, &provider_binary("object-provider")).await;
 }
 
 /// Deleting the object fill after a provider send turns this red, including
@@ -1099,6 +1169,7 @@ async fn musl_release_helpers_start_under_the_fence() {
     if std::env::var_os("ELASTOS_MUSL_HELPER_FENCE").is_none() {
         return;
     }
+    let heavy = crate::test_support::enter_heavy_test().await;
     use base64::Engine as _;
     use sha2::{Digest, Sha256};
     use std::io::Write as _;
@@ -1142,7 +1213,7 @@ async fn musl_release_helpers_start_under_the_fence() {
     let object_bin = binary("ELASTOS_MUSL_OBJECT");
     let chain_bin = binary("ELASTOS_MUSL_CHAIN");
 
-    let home = tempfile::tempdir().unwrap();
+    let home = std::sync::Arc::new(tempfile::tempdir().unwrap());
     let data = std::fs::canonicalize(home.path()).unwrap();
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
     for name in elastos_common::localhost::FILE_BACKED_ROOTS {
@@ -1151,7 +1222,9 @@ async fn musl_release_helpers_start_under_the_fence() {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     std::fs::write(data.join("ElastOS/musl-note.txt"), b"musl-localhost").unwrap();
-    let localhost = elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+    let localhost = spawn_confined_for_test(
+        &heavy,
+        std::slice::from_ref(&home),
         "localhost-provider",
         &authority(),
         &pinned(&localhost_bin, &data),
@@ -1275,7 +1348,9 @@ async fn musl_release_helpers_start_under_the_fence() {
         !data.join("ElastOS/System").exists(),
         "the object proof starts with no ElastOS/System directory"
     );
-    let object = elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+    let object = spawn_confined_for_test(
+        &heavy,
+        std::slice::from_ref(&home),
         "object-provider",
         &authority(),
         &pinned(&object_bin, &data),
@@ -1401,7 +1476,9 @@ async fn musl_release_helpers_start_under_the_fence() {
     let _ = renamed_uri;
     bridge.shutdown().await.unwrap();
 
-    let chain = elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+    let chain = spawn_confined_for_test(
+        &heavy,
+        std::slice::from_ref(&home),
         "chain-provider",
         &authority(),
         &pinned(&chain_bin, &data),
@@ -1461,7 +1538,7 @@ async fn musl_release_helpers_start_under_the_fence() {
         );
     }
     chain.bridge().shutdown().await.unwrap();
-    recovery_kit_round_trip(&object_bin).await;
+    recovery_kit_round_trip(&heavy, &object_bin).await;
     eprintln!("musl helper fence: started");
 }
 
@@ -1507,9 +1584,9 @@ fn pinned_helper(path: &Path, data_dir: &Path) -> elastos_runtime::provider::Che
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-fn helper_data_root() -> (tempfile::TempDir, PathBuf) {
+fn helper_data_root() -> (std::sync::Arc<tempfile::TempDir>, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = std::sync::Arc::new(tempfile::tempdir().unwrap());
     let path = std::fs::canonicalize(temp.path()).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     for name in elastos_common::localhost::FILE_BACKED_ROOTS {
@@ -1592,11 +1669,15 @@ async fn exchange_ok(
     )
 ))]
 async fn spawn_object(
+    heavy: &crate::test_support::HeavyTestPermit,
+    hold: &std::sync::Arc<tempfile::TempDir>,
     binary: &Path,
     data: &Path,
     did: &str,
 ) -> elastos_runtime::provider::Confined {
-    elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+    spawn_confined_for_test(
+        heavy,
+        std::slice::from_ref(hold),
         "object-provider",
         &helper_authority(),
         &pinned_helper(binary, data),
@@ -1625,6 +1706,7 @@ async fn spawn_object(
 ))]
 #[tokio::test]
 async fn fenced_library_publish_rename_move_share_survive_restart() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     use async_trait::async_trait;
     use base64::Engine;
     use elastos_runtime::provider::{
@@ -1714,7 +1796,7 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
     let binary = provider_binary("object-provider");
-    let object = spawn_object(&binary, &data, &did).await;
+    let object = spawn_object(&heavy, &_hold, &binary, &data, &did).await;
     let library = data.join("ElastOS/SystemServices/Library");
     assert_eq!(
         file_mode(&library),
@@ -1892,7 +1974,7 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
     for cid in &cids {
         assert!(!crate::library::cid_is_published_here(&data, cid), "{cid}");
     }
-    let restarted = spawn_object(&binary, &data, &did).await;
+    let restarted = spawn_object(&heavy, &_hold, &binary, &data, &did).await;
     crate::library::reconcile_published_cids(&data);
     let again = restarted.bridge();
     for (cid, dest) in cids.iter().zip(withdrawn_at.iter()) {
@@ -1920,7 +2002,7 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-async fn recovery_kit_touch(binary: &Path) {
+async fn recovery_kit_touch(heavy: &crate::test_support::HeavyTestPermit, binary: &Path) {
     use base64::Engine;
     use std::os::unix::fs::PermissionsExt;
     let (_hold, data) = helper_data_root();
@@ -1930,7 +2012,7 @@ async fn recovery_kit_touch(binary: &Path) {
     assert!(key.is_file(), "the kit stores recovery-archive.key");
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
-    let object = spawn_object(binary, &data, &did).await;
+    let object = spawn_object(heavy, &_hold, binary, &data, &did).await;
     let bridge = object.bridge();
     let uri = format!("{}/kit.txt", protection.localhost_root);
     let payload = base64::engine::general_purpose::STANDARD.encode(b"kit");
@@ -1972,7 +2054,7 @@ async fn recovery_kit_touch(binary: &Path) {
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-async fn recovery_kit_round_trip(binary: &Path) {
+async fn recovery_kit_round_trip(heavy: &crate::test_support::HeavyTestPermit, binary: &Path) {
     use base64::Engine;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -1985,7 +2067,7 @@ async fn recovery_kit_round_trip(binary: &Path) {
     assert_eq!(key_before.len(), 32);
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
-    let object = spawn_object(binary, &data, &did).await;
+    let object = spawn_object(heavy, &_hold, binary, &data, &did).await;
     let bridge = object.bridge();
     let payload = base64::engine::general_purpose::STANDARD.encode(b"protected");
     let note = format!("{root}/note.txt");
@@ -2172,7 +2254,8 @@ async fn recovery_kit_round_trip(binary: &Path) {
 ))]
 #[tokio::test]
 async fn protected_root_with_a_recovery_kit_round_trip() {
-    recovery_kit_round_trip(&provider_binary("object-provider")).await;
+    let heavy = crate::test_support::enter_heavy_test().await;
+    recovery_kit_round_trip(&heavy, &provider_binary("object-provider")).await;
 }
 
 /// The object helper does not repair a sign-in file that is ahead of its
@@ -2189,6 +2272,7 @@ async fn protected_root_with_a_recovery_kit_round_trip() {
 ))]
 #[tokio::test]
 async fn object_helper_leaves_a_split_sign_in_record_unchanged() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     let (_hold, data) = helper_data_root();
     let ada = "person:local:ada";
     crate::auth::store_test_human_principal(&data, ada);
@@ -2204,7 +2288,14 @@ async fn object_helper_leaves_a_split_sign_in_record_unchanged() {
     let auth_before = std::fs::read(&auth_path).unwrap();
     let audit_before = std::fs::read(&audit_path).ok();
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
-    let object = spawn_object(&provider_binary("object-provider"), &data, &did).await;
+    let object = spawn_object(
+        &heavy,
+        &_hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
     let bridge = object.bridge();
     let answer = exchange_ok(
         bridge,
@@ -2247,7 +2338,14 @@ async fn object_helper_leaves_a_split_sign_in_record_unchanged() {
     crate::auth::verify_auth_audit_chain_ready(&data)
         .unwrap_or_else(|err| panic!("a second Home start did not stay clean: {err:#}"));
     let (_, did_again) = elastos_identity::load_or_create_did(&data).unwrap();
-    let restarted = spawn_object(&provider_binary("object-provider"), &data, &did_again).await;
+    let restarted = spawn_object(
+        &heavy,
+        &_hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did_again,
+    )
+    .await;
     let again = exchange_ok(
         restarted.bridge(),
         serde_json::json!({"op": "list", "principal_id": ada}),
@@ -2279,11 +2377,19 @@ async fn object_helper_leaves_a_split_sign_in_record_unchanged() {
 ))]
 #[tokio::test]
 async fn object_helper_reads_beside_runtime_saves_are_not_refused() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     let (_hold, data) = helper_data_root();
     let ada = "person:local:ada";
     crate::auth::store_test_human_principal(&data, ada);
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
-    let object = spawn_object(&provider_binary("object-provider"), &data, &did).await;
+    let object = spawn_object(
+        &heavy,
+        &_hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
     let bridge = object.bridge();
     let saves = 150u64;
     let saver = std::thread::spawn({
@@ -2361,12 +2467,20 @@ async fn object_helper_reads_beside_runtime_saves_are_not_refused() {
 ))]
 #[tokio::test]
 async fn object_helper_uses_the_runtime_did_and_names_an_unknown_principal() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     let (_hold, data) = helper_data_root();
     crate::auth::store_test_human_principal(&data, "person:local:ada");
     let key = data.join("identity/device.key");
     let key_before = std::fs::read(&key).unwrap();
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
-    let object = spawn_object(&provider_binary("object-provider"), &data, &did).await;
+    let object = spawn_object(
+        &heavy,
+        &_hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
     let bridge = object.bridge();
     let device_id = format!("device:{did}");
     let device = exchange_ok(
@@ -2417,6 +2531,7 @@ async fn object_helper_uses_the_runtime_did_and_names_an_unknown_principal() {
 ))]
 #[tokio::test]
 async fn fenced_object_refuses_a_capsule_storage_root_at_depth_16() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     use base64::Engine;
     let (_hold, data) = helper_data_root();
     let capsule = data.join("capsules/notes");
@@ -2470,7 +2585,14 @@ async fn fenced_object_refuses_a_capsule_storage_root_at_depth_16() {
             .unwrap_or_else(|err| panic!("Home did not start: {err:#}"));
     };
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
-    let object = spawn_object(&provider_binary("object-provider"), &data, &did).await;
+    let object = spawn_object(
+        &heavy,
+        &_hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
     let bridge = object.bridge();
     let kept = exchange_ok(
         bridge,

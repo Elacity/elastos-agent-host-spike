@@ -507,6 +507,8 @@ fn classifier_binding_reasons() {
 #[cfg(unix)]
 #[test]
 fn read_path_blocks_damage_and_opens_authentic_noncanonical_envelopes() {
+    #[cfg(unix)]
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     let fixture = Fixture::new("person:local:classifier-read");
     let uri = fixture.uri("Documents/read.txt");
     let path = fixture.path(&uri);

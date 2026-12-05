@@ -2904,6 +2904,8 @@ fn recovery_status_reports_pending_journal_and_damage() {
 #[cfg(unix)]
 #[test]
 fn recovery_status_reads_headers_only() {
+    #[cfg(unix)]
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     let dir = tempfile::tempdir().unwrap();
     let principal_id = "person:local:status-headers";
     let protection = crate::auth::store_test_principal_root_protection(dir.path(), principal_id);

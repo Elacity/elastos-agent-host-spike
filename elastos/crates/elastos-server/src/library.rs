@@ -12158,6 +12158,8 @@ mod tests {
     /// past the limit, then refused.
     #[test]
     fn archive_expansion_stops_reading_an_entry_larger_than_it_declares() {
+        #[cfg(unix)]
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let mut expansion = ArchiveExpansion::new("Lies.zip");
         let mut body = std::io::Read::take(std::io::repeat(0), MAX_ARCHIVE_ENTRY_BYTES + 10);
         let message = expansion

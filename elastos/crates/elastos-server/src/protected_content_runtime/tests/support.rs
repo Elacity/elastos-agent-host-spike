@@ -7803,6 +7803,8 @@ pub(super) struct ObjectMintFixture {
     pub(super) sealed: UnprovisionedSealedPayloadV1,
     pub(super) plaintext: Vec<u8>,
     pub(super) max_framed_chunk: usize,
+    // Fields above release their large buffers before admission is released.
+    _heavy: Option<crate::test_support::HeavyTestPermit>,
 }
 
 /// A mint of `plaintext_bytes` through an honest, scripted object protect
@@ -7814,6 +7816,11 @@ pub(super) async fn object_mint_fixture(
     plaintext_bytes: usize,
     fail_at_chunk: Option<usize>,
 ) -> ObjectMintFixture {
+    let heavy = if plaintext_bytes >= 64 * 1024 * 1024 {
+        Some(crate::test_support::enter_heavy_test().await)
+    } else {
+        None
+    };
     let harness = library_mint_harness(principal, &[(DASH_VIDEO, 1)]).await;
     let plaintext: Vec<u8> = (0..plaintext_bytes)
         .map(|index| (index % 251) as u8)
@@ -7900,6 +7907,7 @@ pub(super) async fn object_mint_fixture(
         sealed,
         plaintext,
         max_framed_chunk,
+        _heavy: heavy,
     }
 }
 

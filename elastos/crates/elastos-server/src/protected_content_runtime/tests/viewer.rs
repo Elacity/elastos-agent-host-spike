@@ -4221,6 +4221,7 @@ async fn dash_open_denies_a_reader_actor_on_a_media_mint() {
 #[cfg(unix)]
 #[tokio::test]
 async fn object_read_fallback_restages_once() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let fixture = object_mint_fixture("person:local:object-restage", 80 * 1024 * 1024, None).await;
     let facts = publish_runtime_custody_library_object_content(
         &fixture.harness.data_dir,

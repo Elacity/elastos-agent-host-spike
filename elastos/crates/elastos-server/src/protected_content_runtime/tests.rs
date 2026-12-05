@@ -1486,6 +1486,7 @@ async fn runtime_custody_library_publish_rejects_a_header_written_by_a_retired_s
 #[cfg(unix)]
 #[test]
 fn object_source_above_the_old_cap_is_read() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);

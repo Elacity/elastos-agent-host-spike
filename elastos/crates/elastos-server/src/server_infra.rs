@@ -15765,6 +15765,7 @@ fn main() {
     /// Startup reports the refusal and leaves ElastOS absent.
     #[test]
     fn refused_prepare_leaves_elastos_absent_on_startup() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         use sha2::Digest as _;
         use std::os::unix::fs::PermissionsExt;
         let _guard = ENV_LOCK.lock().unwrap();
