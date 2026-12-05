@@ -42,6 +42,17 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_home_projection_launch_token_context", (true, "")),
         ("require_home_viewer_launch_token_context", (true, "")),
         (
+            "require_resident_owner",
+            (false, "Human admin principal check only"),
+        ),
+        (
+            "require_internal_shell_resident_principal",
+            (
+                false,
+                "home-shell actor only; CID-bound human owner grant capped at 60 seconds",
+            ),
+        ),
+        (
             "require_internal_shell_content_open_context",
             (false, "home-shell actor only"),
         ),
@@ -330,6 +341,13 @@ fn rows() -> Vec<AuthorityRow> {
             "require_home_page_or_cli_launch_context",
             1,
             "home-own:Home page or home-cli grant; conditional model+peer via Inbox services sync",
+        ),
+        row(
+            FRONTDOOR,
+            "home_resident_owner_context",
+            "require_home_page_or_cli_launch_context",
+            1,
+            "runtime-admin:Home page via home_admin_context or home-cli grant via require_resident_owner; human owner required",
         ),
         row(
             FRONTDOOR,
