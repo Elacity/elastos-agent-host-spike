@@ -14449,3 +14449,317 @@ async fn protected_content_play_receipt_binds_issuer_session_and_runtime_player_
     assert_eq!(fs::read(&record_path).unwrap(), before_record);
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn protected_content_play_receipt_concurrent_first_segments_keep_both_plays() {
+    use crate::protected_content_play_receipt::{verify, SignedPlayReceipt};
+    use std::os::fd::AsRawFd;
+
+    let harness = runtime_custody_prebuy_availability_harness(
+        0x61,
+        ContentAvailabilityTestConfig::accepted(),
+    )
+    .await;
+    let data_dir = &harness.data_dir;
+    let player_dir = data_dir.join("capsules/elacity-player");
+    fs::create_dir_all(&player_dir).unwrap();
+    fs::write(
+        player_dir.join("capsule.json"),
+        include_bytes!("../../../../../capsules/elacity-player/capsule.json"),
+    )
+    .unwrap();
+    fs::write(
+        data_dir.join("components.json"),
+        serde_json::to_vec(&json!({
+            "external": {"elacity-player": {
+                "install_path": "capsules/elacity-player", "platforms": {}
+            }}, "profiles": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let pin = super::runtime_viewer_player_pin(data_dir, "elacity-player").unwrap();
+    let mint = runtime_mint_journal(data_dir)
+        .load(harness.mint_id)
+        .unwrap();
+    let mint_hex = hex::encode(harness.mint_id.as_bytes());
+    let mut plays = Vec::new();
+    for (index, principal) in ["person:local:play-a", "person:local:play-b"]
+        .into_iter()
+        .enumerate()
+    {
+        let (proof, _) = install_profile_authority_keeping_device_key(data_dir, principal);
+        let purchase = persist_runtime_custody_purchase_for_mint(
+            data_dir,
+            &mint,
+            principal,
+            &load_profile_did_for_test(data_dir, principal),
+            crate::auth::now_ts(),
+        );
+        persist_runtime_custody_active_viewer_for_purchase(
+            data_dir,
+            &mint,
+            &purchase,
+            &proof,
+            "runtime-session:play",
+            "grant:play",
+            opaque_handle(0x21 + index as u8),
+            crate::auth::now_ts() + 3600,
+        );
+        let mut record =
+            super::load_runtime_custody_viewer_record(data_dir, principal, harness.mint_id)
+                .unwrap()
+                .unwrap();
+        record.audit_request_id = hex::encode(digest(0x91 + index as u8).as_bytes());
+        record.player_pin = Some(pin.clone());
+        record.play_receipt_issuer = Some(
+            crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)
+                .unwrap()
+                .unwrap()
+                .1,
+        );
+        record.next_media_part_index = 1;
+        super::persist_runtime_custody_viewer_record(data_dir, principal, harness.mint_id, &record)
+            .unwrap();
+        let mut responses = Vec::new();
+        for segment_index in 0..2 {
+            let encrypted = crate::content::fetch_bytes_via_provider(
+                harness.registry.as_ref(),
+                &purchase.cid,
+                Some(&super::protected_content_segment_path(segment_index)),
+            )
+            .await
+            .unwrap();
+            let selector =
+                ViewerMediaPartSelectorV1::segment(segment_index as u32, encrypted).unwrap();
+            responses.push(Ok(ok_provider_response(
+                serde_json::to_value(
+                    DecryptProviderResponseV1::new_viewer_media_part(
+                        RuntimeReleaseAuditIdV1::new(record.audit_request_id().unwrap()).unwrap(),
+                        record.viewer_session_handle_bytes().unwrap(),
+                        selector,
+                        vec![0x10, 0x11, 0x12],
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            )));
+        }
+        let decrypt = SequencedProvider::new("decrypt", responses);
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider("content", harness.content_provider.clone())
+            .await
+            .unwrap();
+        registry
+            .register_runtime_provider_target(
+                PROTECTED_CONTENT_DECRYPT_PROVIDER_ID,
+                decrypt.clone(),
+            )
+            .await
+            .unwrap();
+        plays.push((
+            principal,
+            proof,
+            record.viewer_session_handle,
+            registry,
+            decrypt,
+        ));
+    }
+    // Hold the shared write lock until both decrypt reads finish. On a single
+    // async worker this also proves that waiting receipt writers yield to it.
+    let root = data_dir.join("protected-content/play-receipts");
+    super::ensure_owner_only_runtime_storage_parent(&root).unwrap();
+    let lock = fs::File::open(&root).unwrap();
+    // SAFETY: lock owns a valid directory descriptor throughout this test.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let read = |index: usize| {
+        let (principal, proof, handle, registry, _) = &plays[index];
+        super::read_runtime_custody_viewer(
+            data_dir,
+            registry.clone(),
+            principal,
+            &mint_hex,
+            handle,
+            Some(TEST_VIEWER_LAUNCH_ID),
+            Some(proof),
+            Some("runtime-session:play"),
+            Some("grant:play"),
+            Some(0),
+        )
+    };
+    let release = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while plays[0].4.requests().await.is_empty() || plays[1].4.requests().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(lock);
+    };
+    let (first, second, ()) = tokio::join!(read(0), read(1), release);
+    for result in [first, second] {
+        let result = result.unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(result["data"].as_str().unwrap())
+                .unwrap(),
+            vec![0x10, 0x11, 0x12]
+        );
+    }
+    let mut audits = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(&root).unwrap() {
+        let bytes = fs::read(entry.unwrap().path()).unwrap();
+        let receipt: SignedPlayReceipt = serde_json::from_slice(&bytes).unwrap();
+        verify(&bytes, &receipt.payload.issuer_did, &receipt.payload).unwrap();
+        audits.insert(receipt.payload.audit_request_id);
+    }
+    assert_eq!(audits.len(), 2);
+    for (principal, proof, handle, registry, decrypt) in plays {
+        let record =
+            super::load_runtime_custody_viewer_record(data_dir, principal, harness.mint_id)
+                .unwrap()
+                .unwrap();
+        assert!(record.lifecycle_status == super::RuntimeCustodyViewerLifecycleStatus::Active);
+        assert_eq!(record.next_media_part_index, 2);
+        assert_eq!(decrypt.requests().await.len(), 1, "each session stays open");
+        assert!(audits.contains(&record.audit_request_id));
+        let next = super::read_runtime_custody_viewer(
+            data_dir,
+            registry,
+            principal,
+            &mint_hex,
+            &handle,
+            Some(TEST_VIEWER_LAUNCH_ID),
+            Some(&proof),
+            Some("runtime-session:play"),
+            Some("grant:play"),
+            Some(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(next["data"].as_str().unwrap())
+                .unwrap(),
+            vec![0x10, 0x11, 0x12]
+        );
+        assert_eq!(decrypt.requests().await.len(), 2);
+    }
+}
+
+#[test]
+fn protected_content_play_receipt_terminal_record_parses_with_previous_shape() {
+    use elastos_protected_content_runtime::RuntimeViewerSessionCloseResult;
+    // The previous reader rejects unknown fields. Keep its full field set here,
+    // including pending_release, which predates the receipt bindings.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousViewerRecord {
+        schema: String,
+        principal_id: String,
+        profile_did: String,
+        mint_id: String,
+        content_id: String,
+        runtime_session_binding_digest: String,
+        audit_request_id: String,
+        viewer_session_handle: String,
+        expires_at: u64,
+        #[serde(default)]
+        next_media_part_index: u32,
+        lifecycle_status: super::RuntimeCustodyViewerLifecycleStatus,
+        pending_close_result: Option<super::RuntimeCustodyOpenPendingCloseResult>,
+        pending_cancel_result: Option<super::RuntimeCustodyOpenPendingCancelResult>,
+        #[serde(default)]
+        pending_release: Option<super::RuntimeCustodyPendingRelease>,
+        created_at: u64,
+        updated_at: u64,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let session = RuntimeViewerSession::from_persisted_parts(
+        digest(0x91),
+        opaque_handle(0x21),
+        media_identity(0x41).encrypted_content().clone(),
+        RightsActionV1::View,
+        200,
+    )
+    .unwrap();
+    let mut record = super::RuntimeCustodyViewerRecord::from_active_session(
+        "person:local:downgrade",
+        "profile",
+        digest(0x41),
+        "content",
+        super::derive_runtime_custody_session_binding(
+            "person:local:downgrade",
+            "profile",
+            TEST_VIEWER_LAUNCH_ID,
+            "proof",
+            "session",
+            "grant",
+            digest(0x41),
+        )
+        .unwrap(),
+        &session,
+        100,
+    )
+    .unwrap();
+    for result in [
+        RuntimeViewerSessionCloseResult::Closed,
+        RuntimeViewerSessionCloseResult::AlreadyAbsent,
+    ] {
+        record.player_pin = Some(("elacity-player".into(), "installed-player-cid".into()));
+        record.play_receipt_issuer = Some("runtime-issuer".into());
+        record.mark_terminal(result, 101);
+        super::persist_runtime_custody_viewer_record(
+            dir.path(),
+            &record.principal_id,
+            digest(0x41),
+            &record,
+        )
+        .unwrap();
+        let bytes = fs::read(super::runtime_viewer_path(
+            dir.path(),
+            &record.principal_id,
+            digest(0x41),
+        ))
+        .unwrap();
+        let old: PreviousViewerRecord = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_value(old).unwrap(),
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        );
+    }
+}
+
+#[test]
+fn protected_content_play_receipt_storage_concurrent_parent_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    // Several missing parents widen the creation race on a fresh Home.
+    let root = (0..32).fold(dir.path().to_path_buf(), |path, _| path.join("new"));
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let mut writers = Vec::new();
+        for index in 0..8 {
+            let root = &root;
+            let barrier = &barrier;
+            writers.push(scope.spawn(move || {
+                barrier.wait();
+                super::with_runtime_play_receipt_storage(
+                    root,
+                    &root.join(format!("{index}.json")),
+                    |old| {
+                        assert!(old.is_none());
+                        Ok(Some(b"receipt".to_vec()))
+                    },
+                )
+            }));
+        }
+        for writer in writers {
+            writer.join().unwrap().unwrap();
+        }
+    });
+    assert_eq!(fs::read_dir(root).unwrap().count(), 8);
+}

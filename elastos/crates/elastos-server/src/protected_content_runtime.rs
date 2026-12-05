@@ -5611,10 +5611,10 @@ pub(crate) struct RuntimeCustodyViewerOpenInput {
 #[serde(deny_unknown_fields)]
 struct RuntimeCustodyViewerRecord {
     /// Runtime-resolved executable actor and installed bundle CID.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     player_pin: Option<(String, String)>,
     /// Runtime signer of the verified release.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     play_receipt_issuer: Option<String>,
     schema: String,
     principal_id: String,
@@ -5953,6 +5953,9 @@ impl RuntimeCustodyViewerRecord {
         self.pending_close_result = None;
         self.pending_cancel_result = None;
         self.updated_at = now;
+        // Settled records use the field set understood by earlier Runtime builds.
+        self.player_pin = None;
+        self.play_receipt_issuer = None;
     }
 }
 
@@ -7018,22 +7021,23 @@ pub(crate) async fn read_runtime_custody_viewer(
     )
     .await
     .map_err(|_| anyhow::anyhow!(RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE))?;
-    let prepared = (|| -> anyhow::Result<()> {
+    let prepared = async {
         if segment_index == Some(0) {
-            persist_runtime_play_receipt(data_dir, &record, &purchase, &asset).map_err(
-                |error| {
+            persist_runtime_play_receipt(data_dir.to_path_buf(), record.clone(), purchase, asset)
+                .await
+                .map_err(|error| {
                     anyhow::anyhow!(if error.to_string() == "play_receipt_conflict" {
                         "play_receipt_conflict"
                     } else {
                         "play_receipt_unavailable"
                     })
-                },
-            )?;
+                })?;
         }
         record.mark_media_part_read(crate::auth::now_ts())?;
         persist_runtime_custody_viewer_record(data_dir, principal_id, mint_id, &record)
             .map_err(|_| anyhow::anyhow!("Runtime custody viewer session is unavailable"))
-    })();
+    }
+    .await;
     if let Err(error) = prepared {
         let _ = settle_runtime_custody_viewer_cleanup(
             data_dir,
@@ -7481,13 +7485,23 @@ pub(crate) fn runtime_viewer_player_pin(
     Ok((actor.to_string(), cid))
 }
 
-fn persist_runtime_play_receipt(
-    data_dir: &Path,
-    record: &RuntimeCustodyViewerRecord,
-    purchase: &RuntimeCustodyPurchaseRecord,
-    asset: &DecodedRuntimePortableAsset,
+async fn persist_runtime_play_receipt(
+    data_dir: PathBuf,
+    record: RuntimeCustodyViewerRecord,
+    purchase: RuntimeCustodyPurchaseRecord,
+    asset: DecodedRuntimePortableAsset,
 ) -> anyhow::Result<()> {
-    persist_runtime_play_receipt_at(data_dir, record, purchase, asset, crate::auth::now_ts())
+    // Receipt locking, signing, scans and durable writes run off the async worker.
+    tokio::task::spawn_blocking(move || {
+        persist_runtime_play_receipt_at(
+            &data_dir,
+            &record,
+            &purchase,
+            &asset,
+            crate::auth::now_ts(),
+        )
+    })
+    .await?
 }
 
 // A retained receipt is immutable. At capacity, existing plays can recover;
@@ -7587,16 +7601,10 @@ fn with_runtime_play_receipt_storage(
         sync_runtime_storage_parent(parent)?;
     }
     // Serialize all plays, including separate Runtime processes, for the cap
-    // and immutable create. A busy folder fails closed without blocking the
-    // async worker. Closing this descriptor releases the lock.
+    // and immutable create. Blocking workers wait for other plays to finish.
+    // Closing this descriptor releases the lock.
     // SAFETY: directory owns a valid descriptor for the duration of flock.
-    if unsafe {
-        libc::flock(
-            std::os::fd::AsRawFd::as_raw_fd(&directory),
-            libc::LOCK_EX | libc::LOCK_NB,
-        )
-    } != 0
-    {
+    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&directory), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     let existing = match fs::OpenOptions::new()
@@ -8517,8 +8525,12 @@ fn ensure_owner_only_runtime_storage_parent(path: &Path) -> anyhow::Result<()> {
             .ok_or_else(|| runtime_storage_write_error("parent path is unavailable".to_string()))?;
     }
     for dir in missing.iter().rev() {
-        fs::create_dir(dir)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::DirBuilderExt as _;
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     for dir in missing {
         let metadata = fs::symlink_metadata(&dir)
