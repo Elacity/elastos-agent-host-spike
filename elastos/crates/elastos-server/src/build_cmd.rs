@@ -424,7 +424,13 @@ fn cargo(dir: &Path) -> Command {
 /// The four `--remap-path-prefix` flags from `scripts/build-component-capsule.sh`,
 /// joined the way Cargo reads `CARGO_ENCODED_RUSTFLAGS`.
 fn remap_rustflags() -> anyhow::Result<String> {
-    let home = home_folder()?;
+    remap_rustflags_with(home_folder)
+}
+
+fn remap_rustflags_with(
+    resolve_home: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    let home = resolve_home()?;
     let cargo_home = env_text("CARGO_HOME").unwrap_or_else(|| {
         let mut path = PathBuf::from(&home);
         path.push(".cargo");
@@ -448,85 +454,32 @@ fn env_text(key: &str) -> Option<String> {
 /// `HOME` is that folder when a caller set it. The account home is only the
 /// fallback, and it is the same fallback the build test uses.
 fn home_folder() -> anyhow::Result<String> {
-    if let Some(home) = env_text("HOME") {
-        return Ok(home);
-    }
-    account_home().ok_or_else(|| {
+    let home = match std::env::var("HOME") {
+        Ok(value) => Some(value).filter(|value| !value.is_empty()),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!(
+                "HOME is not UTF-8; refusing to build a capsule that could embed a home path"
+            )
+        }
+    };
+    home_folder_with(home, account_home)
+}
+
+fn home_folder_with(
+    env_home: Option<String>,
+    fallback: impl FnOnce() -> Option<String>,
+) -> anyhow::Result<String> {
+    env_home.or_else(fallback).ok_or_else(|| {
         anyhow::anyhow!("HOME is unset; refusing to build a capsule that could embed a home path")
     })
 }
 
 fn account_home() -> Option<String> {
-    #[cfg(unix)]
-    {
-        unix_account_home()
-    }
-    #[cfg(not(unix))]
-    {
-        // Windows has no passwd entry. The profile folder is the account home,
-        // and this runs only after `HOME` was already found unset.
-        let path = dirs::home_dir()?;
-        let text = path.into_os_string().into_string().ok()?;
-        if text.is_empty() {
-            None
-        } else {
-            Some(text)
-        }
-    }
-}
-
-#[cfg(unix)]
-fn unix_account_home() -> Option<String> {
-    let mut buf_len = passwd_buf_len();
-    loop {
-        let mut buf = vec![0u8; buf_len];
-        let mut pwd = unsafe { std::mem::zeroed::<libc::passwd>() };
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        // SAFETY: getuid has no precondition. getpwuid_r writes only `pwd`,
-        // `buf`, and `result`. On success, `pw_dir` points into `buf` and the
-        // copy below finishes before `buf` is dropped.
-        let rc = unsafe {
-            libc::getpwuid_r(
-                libc::getuid(),
-                &mut pwd,
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == libc::ERANGE {
-            let next = buf_len.saturating_mul(2);
-            if next == buf_len || next > PASSWD_BUF_MAX {
-                return None;
-            }
-            buf_len = next;
-            continue;
-        }
-        if rc != 0 || result.is_null() {
-            return None;
-        }
-        // SAFETY: `result` is non-null and `pw_dir` is read before `buf` drops.
-        // A null `pw_dir` is an empty account record, not a path.
-        let dir_ptr = unsafe { (*result).pw_dir };
-        if dir_ptr.is_null() {
-            return None;
-        }
-        let dir = unsafe { std::ffi::CStr::from_ptr(dir_ptr) };
-        return dir
-            .to_str()
-            .ok()
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-    }
-}
-
-#[cfg(unix)]
-const PASSWD_BUF_MAX: usize = 1024 * 1024;
-
-#[cfg(unix)]
-fn passwd_buf_len() -> usize {
-    let configured = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
-    usize::try_from(configured).unwrap_or(16 * 1024).max(1024)
+    // Unix falls back to passwd when HOME is unset/empty; Windows uses the profile folder.
+    let path = dirs::home_dir()?;
+    let text = path.into_os_string().into_string().ok()?;
+    (!text.is_empty()).then_some(text)
 }
 
 fn remap_prefix(from: &str, to: &str) -> anyhow::Result<String> {
@@ -602,7 +555,6 @@ fn cargo_failed(verb: &str, output: &std::process::Output) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    #[cfg(unix)]
     use std::process::Command;
 
     use super::{run, WIT_FILE};
@@ -1131,6 +1083,106 @@ fail("unexpected cargo command " + command)
             );
         });
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep these exact bytes");
+    }
+
+    /// Isolate HOME changes from the other tests in this executable.
+    fn with_home_env(test_name: &str, home: Option<&std::ffi::OsStr>, body: impl FnOnce()) {
+        const CHILD: &str = "ELASTOS_BUILD_CAPSULE_HOME_CHILD";
+        if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(test_name)) {
+            assert_eq!(std::env::var_os("HOME").as_deref(), home);
+            assert!(std::env::var_os("ELASTOS_TEST_REMAP_HOME").is_none());
+            body();
+            return;
+        }
+        let _guard = build_lock();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([test_name, "--exact", "--nocapture"])
+            .env(CHILD, test_name)
+            .env_remove("HOME")
+            .env_remove("ELASTOS_TEST_REMAP_HOME")
+            .env("CARGO_NET_OFFLINE", "true");
+        if let Some(home) = home {
+            command.env("HOME", home);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "child selected no test: {stdout}"
+        );
+    }
+
+    fn assert_account_home_remap() {
+        let expected = dirs::home_dir().expect("account home");
+        assert!(expected.is_absolute(), "{expected:?}");
+        let home = super::home_folder().expect("home folder");
+        assert!(!home.is_empty());
+        assert_eq!(Path::new(&home), expected);
+        let flags = super::remap_rustflags().expect("account home remap");
+        assert_eq!(
+            flags.split('\u{1f}').next().unwrap(),
+            format!("--remap-path-prefix={home}=/home/builder")
+        );
+        #[cfg(unix)]
+        with_fake_cargo(&bus_v2_core(), |project| {
+            run(project.to_path_buf()).unwrap()
+        });
+    }
+
+    #[test]
+    fn home_folder_and_remap_use_account_home_when_home_is_unset() {
+        with_home_env(
+            "build_cmd::tests::home_folder_and_remap_use_account_home_when_home_is_unset",
+            None,
+            assert_account_home_remap,
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn home_folder_uses_account_home_when_home_is_empty() {
+        with_home_env(
+            "build_cmd::tests::home_folder_uses_account_home_when_home_is_empty",
+            Some(std::ffi::OsStr::new("")),
+            assert_account_home_remap,
+        );
+    }
+
+    #[test]
+    fn home_folder_prefers_set_home_without_calling_fallback() {
+        assert_eq!(
+            super::home_folder_with(Some("/set".into()), || panic!("unexpected fallback")).unwrap(),
+            "/set"
+        );
+    }
+
+    #[test]
+    fn remap_rustflags_refuses_by_name_when_home_and_account_home_are_missing() {
+        let err = super::remap_rustflags_with(|| super::home_folder_with(None, || None))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "HOME is unset; refusing to build a capsule that could embed a home path"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn home_folder_refuses_non_utf8_home() {
+        use std::os::unix::ffi::OsStrExt;
+        with_home_env(
+            "build_cmd::tests::home_folder_refuses_non_utf8_home",
+            Some(std::ffi::OsStr::from_bytes(b"/home/invalid-\xff")),
+            || {
+                let err = super::remap_rustflags().unwrap_err().to_string();
+                assert!(err.contains("HOME is not UTF-8"), "{err}");
+                assert!(err.contains("refusing to build a capsule"), "{err}");
+            },
+        );
     }
 
     /// Runs `body` in a child whose `HOME` is a directory this test created.
