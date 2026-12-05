@@ -1807,7 +1807,6 @@ dependencies = [
  "elastos-auth",
  "elastos-bundle-identity",
  "elastos-common",
- "elastos-component-worker",
  "elastos-compute",
  "elastos-crosvm",
  "elastos-identity",

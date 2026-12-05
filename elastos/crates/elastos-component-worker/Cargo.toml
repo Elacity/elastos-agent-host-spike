@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# Shared codec source only; Home and worker keep separate dependency graphs.
 [lib]
 path = "../elastos-server/src/worker_bus/codec/mod.rs"
 

@@ -6,7 +6,8 @@
 //! proof; these types alone establish neither worker isolation nor UI delivery.
 
 mod calls;
-use elastos_component_worker as codec;
+// Both crates compile this shared source module; neither depends on the other.
+pub mod codec;
 mod grants;
 
 #[cfg(test)]
@@ -23,9 +24,9 @@ pub use calls::{
     start_call, RunningCall,
 };
 pub use codec::{
-    decode_body, decode_with, legal_activation, CodecError, FrameDecoder, Message, Op, PipeBudget,
-    Session, ACTIVATION_QUEUE, CODE_CAP, CONTROL_RESERVE, HOME_QUEUE, MAX_CALLS, MAX_CHUNK_FRAME,
-    MAX_ENCODED_FRAME, REPLY_CAP,
+    decode_body, decode_with, legal_activation, CodecError, FrameDecoder, Message, Op, Phase,
+    PhaseGuard, PipeBudget, Session, ACTIVATION_QUEUE, CODE_CAP, CONTROL_RESERVE, HOME_QUEUE,
+    MAX_CALLS, MAX_CHUNK_FRAME, MAX_ENCODED_FRAME, REPLY_CAP,
 };
 pub use grants::{
     authority, session_holds_token, worker_capability_line, CompleteGrant, EventOutcome, GrantDeny,

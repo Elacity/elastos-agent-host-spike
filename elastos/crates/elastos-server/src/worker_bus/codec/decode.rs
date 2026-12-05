@@ -43,8 +43,9 @@ pub fn decode_with(bytes: &[u8], mut build: impl FnMut(&[u8])) -> Result<Message
     if op.is_chunk() && bytes.len() > MAX_CHUNK_FRAME {
         return Err(CodecError::Oversize);
     }
-    // Typed metadata screening keeps unknown nested fields out of JSON values.
-    // Other root fields were screened above and retain their scalar readers.
+    // Typed metadata checks precede build. Manifest schemas and provider maps
+    // remain open JSON values, bounded by the frame, depth and duplicate checks.
+    // Home owns component manifest validation before admission (N07).
     let metadata: Metadata =
         serde_json::from_slice(bytes).map_err(|err| CodecError::Json(err.to_string()))?;
     build(bytes);

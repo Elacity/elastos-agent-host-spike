@@ -2006,12 +2006,12 @@ fn r4_m2_plan_wait_held_helper_follows_its_unix_callers() {
 }
 
 #[test]
-fn p213_home_and_worker_share_codec_and_bounds() {
+fn p213_home_codec_round_trip_and_bounds() {
     assert_eq!(CODE_CAP, elastos_compute::providers::COMPONENT_MAX_BYTES);
     assert_eq!(HOME_QUEUE, elastos_compute::providers::HOST_MAX_READ_BYTES);
     let home = blank(Op::Ready, "act", 1, 1);
     let wire = super::codec::encode_message(&home).unwrap();
-    let worker = elastos_component_worker::decode_body(&wire[4..]).unwrap();
+    let worker = super::codec::decode_body(&wire[4..]).unwrap();
     assert_eq!(worker.op, home.op);
     assert_eq!(worker.activation, home.activation);
 }

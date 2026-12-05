@@ -223,6 +223,9 @@ pub enum Phase {
     Ended,
 }
 
+/// Stop marks the post-drain boundary. The caller completes in-flight replies
+/// and revocations before admitting Stop; only Ended follows it. N07/N08 own
+/// that drain when they connect this guard to the worker pipe.
 #[derive(Debug, Default)]
 pub struct PhaseGuard {
     phase: Phase,

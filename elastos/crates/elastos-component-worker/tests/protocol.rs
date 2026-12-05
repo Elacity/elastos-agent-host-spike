@@ -1,5 +1,5 @@
 use elastos_component_worker::{
-    decode_body, decode_with, encode_message, CodecError, Message, PhaseGuard,
+    decode_body, decode_with, encode_message, CodecError, Message, Phase, PhaseGuard,
 };
 use serde_json::{json, Value};
 
@@ -168,4 +168,124 @@ fn nested_manifest_and_metadata_types_are_closed() {
         body["admitted"][field] = value;
         assert!(decode_body(body.to_string().as_bytes()).is_err());
     }
+}
+
+#[test]
+fn p213_admitted_metadata_binds_only_the_first_chunk() {
+    let mut first = load_body();
+    first["total"] = json!(4);
+    let mut missing = first.clone();
+    missing.as_object_mut().unwrap().remove("admitted");
+    let mut guard = PhaseGuard::default();
+    assert_eq!(
+        guard.admit(&decode_body(missing.to_string().as_bytes()).unwrap()),
+        Err(CodecError::Field("admitted"))
+    );
+    guard
+        .admit(&decode_body(first.to_string().as_bytes()).unwrap())
+        .unwrap();
+    first["index"] = json!(1);
+    assert_eq!(
+        guard.admit(&decode_body(first.to_string().as_bytes()).unwrap()),
+        Err(CodecError::Field("admitted"))
+    );
+    first.as_object_mut().unwrap().remove("admitted");
+    guard
+        .admit(&decode_body(first.to_string().as_bytes()).unwrap())
+        .unwrap();
+    guard.admit(&message("run")).unwrap();
+}
+
+#[test]
+fn p213_phase_boundaries_refuse_out_of_order_operations() {
+    let operations = [
+        "ready",
+        "loaded",
+        "started",
+        "call",
+        "reply-begin",
+        "reply-chunk",
+        "reply-end",
+        "stream-open",
+        "stream-pull",
+        "stream-chunk",
+        "stream-end",
+        "ui-present",
+        "ui-result",
+        "cancel",
+        "revoke",
+        "event",
+    ];
+    for phase in [Phase::Fresh, Phase::Loading, Phase::Loaded, Phase::Stopping] {
+        let mut guard = PhaseGuard::default();
+        if phase != Phase::Fresh {
+            let mut load = load_body();
+            if phase == Phase::Loading {
+                load["total"] = json!(4);
+            }
+            guard
+                .admit(&decode_body(load.to_string().as_bytes()).unwrap())
+                .unwrap();
+            if phase == Phase::Stopping {
+                guard.admit(&message("run")).unwrap();
+                guard.admit(&message("stop")).unwrap();
+            }
+        }
+        for op in operations {
+            if (phase == Phase::Fresh && op == "ready")
+                || (phase == Phase::Loaded && op == "loaded")
+            {
+                guard.admit(&message(op)).unwrap();
+                continue;
+            }
+            let frame = message(op);
+            assert_eq!(
+                guard.admit(&frame),
+                Err(CodecError::Phase {
+                    phase,
+                    op: frame.op
+                })
+            );
+        }
+        if phase == Phase::Stopping {
+            let frame = message("stop");
+            assert_eq!(
+                guard.admit(&frame),
+                Err(CodecError::Phase {
+                    phase,
+                    op: frame.op
+                })
+            );
+        }
+        guard.admit(&message("ended")).unwrap();
+    }
+    let mut guard = PhaseGuard::default();
+    guard
+        .admit(&decode_body(load_body().to_string().as_bytes()).unwrap())
+        .unwrap();
+    guard.admit(&message("run")).unwrap();
+    for op in ["ready", "loaded"] {
+        let frame = message(op);
+        assert_eq!(
+            guard.admit(&frame),
+            Err(CodecError::Phase {
+                phase: Phase::Running,
+                op: frame.op
+            })
+        );
+    }
+    guard.admit(&message("stop")).unwrap();
+    guard.admit(&message("ended")).unwrap();
+}
+
+#[test]
+fn p213_execution_limits_refuse_unknown_fields_before_build() {
+    let mut body = load_body();
+    body["admitted"]["limits"]["unknown"] = json!(1);
+    let mut built = false;
+    assert!(matches!(
+        decode_with(body.to_string().as_bytes(), |_| built = true),
+        Err(CodecError::Json(_))
+    ));
+    assert!(!built);
 }
