@@ -52,8 +52,14 @@ pub mod verified_executable;
 #[cfg(windows)]
 #[path = "setup/verified_executable_windows.rs"]
 pub mod verified_executable;
+#[cfg(unix)]
+mod vm_image;
+#[cfg(windows)]
+#[path = "setup/vm_image_windows.rs"]
+mod vm_image;
 pub(crate) use browser_vm_image::start_background_verification as start_browser_image_verification;
 pub(crate) use browser_vm_image::verified_seed_identity as verified_browser_vm_seed_identity;
+pub use vm_image::{checked_vm_image, CheckedVmImage};
 #[cfg(unix)]
 mod local_model_engine_receipt;
 mod progress;
@@ -1527,9 +1533,11 @@ fn installed_component_root_for_path(data_dir: &Path, name: &str, path: &Path) -
     if name == "home-cli" && path == data_dir.join("capsules/home-cli/bin/home-cli") {
         return Some(data_dir.to_path_buf());
     }
-    // Browser host setup executes this exact release-owned script through Python.
-    if name == "browser-vm-linux-network"
-        && path == data_dir.join("scripts/browser-vm-linux-network.py")
+    // Browser host helpers consume these exact release-owned script paths.
+    if (name == "browser-vm-linux-network"
+        && path == data_dir.join("scripts/browser-vm-linux-network.py"))
+        || (name == "browser-selkies-control-service"
+            && path == data_dir.join("scripts/browser-selkies-control-service.mjs"))
     {
         return Some(data_dir.to_path_buf());
     }

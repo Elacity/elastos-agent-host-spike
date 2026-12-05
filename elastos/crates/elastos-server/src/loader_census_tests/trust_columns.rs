@@ -747,11 +747,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/serve_cmd.rs",
             function: "load_microvm_capsule",
-            call: "provider.load",
+            call: "provider.load_verified",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: [".load(capsule_", "dir, manifest)"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-overlay-creation",
+            evidence: "checked_image.kernel".into(),
             os_path: "",
         },
         TrustColumn {
@@ -759,8 +759,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_serve",
             call: "vm_provider.start",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: "release-signature",
+            verified_when: "at-overlay-creation",
             evidence: [".start(", "&handle)"].concat(),
             os_path: "",
         },
@@ -1100,8 +1100,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "handle_request",
             call: "launch_capsule",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: "release-signature",
+            verified_when: "at-overlay-creation",
             evidence: ["launch_", "capsule"].concat(),
             os_path: "",
         },
@@ -1110,8 +1110,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "launch_capsule",
             call: "vm.start",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: "release-signature",
+            verified_when: "at-overlay-creation",
             evidence: ["vm.s", "tart"].concat(),
             os_path: "",
         },
@@ -1895,13 +1895,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&42));
-        assert_eq!(roots.get("release-signature"), Some(&41));
+        assert_eq!(roots.get("none"), Some(&38));
+        assert_eq!(roots.get("release-signature"), Some(&45));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&47));
-        assert_eq!(roots.get("release-signature"), Some(&36));
+        assert_eq!(roots.get("none"), Some(&43));
+        assert_eq!(roots.get("release-signature"), Some(&40));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -1917,17 +1917,20 @@ fn trust_column_counts_and_chokepoint_queue() {
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }
+    assert_eq!(times.get("at-overlay-creation"), Some(&4));
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&42));
+    assert_eq!(times.get("never"), Some(&38));
     assert_eq!(to_gate, 22);
 }
 
 #[test]
-fn slice_4b_vm_image_rows_are_still_unchecked_at_load() {
+fn slice_4b2_vm_image_rows_bind_checked_overlay_at_start() {
     let vm_rows: Vec<_> = rows()
         .into_iter()
-        .filter(|row| row.kind == "VM capsule; image check pending 4b-2")
+        .filter(|row| {
+            row.kind == "VM rootfs and kernel: signed digests checked, descriptors held at start"
+        })
         .collect();
     assert_eq!(vm_rows.len(), 4);
     let columns = columns();
@@ -1939,8 +1942,8 @@ fn slice_4b_vm_image_rows_are_still_unchecked_at_load() {
                     == (row.file, row.function, row.call.as_str())
             })
             .unwrap();
-        assert_eq!(column.trust_root, "none");
-        assert_eq!(column.verified_when, "never");
+        assert_eq!(column.trust_root, "release-signature");
+        assert_eq!(column.verified_when, "at-overlay-creation");
     }
 }
 
