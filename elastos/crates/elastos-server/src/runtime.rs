@@ -2928,7 +2928,7 @@ impl Runtime {
         self.run_signer(
             path,
             args,
-            (principal_id, None),
+            (principal_id, None, None),
             None,
             LaunchMode::Bounded,
             (|_| {}, |_| {}),
@@ -2952,7 +2952,7 @@ impl Runtime {
         self.run_signer(
             path,
             args,
-            (None, None),
+            (None, None, None),
             None,
             LaunchMode::Bounded,
             (before_folder_walk, after_folder_walk),
@@ -2970,11 +2970,12 @@ impl Runtime {
         args: Vec<String>,
         principal_id: Option<crate::resource_bridge::BridgePrincipal>,
         grant_name: Option<&str>,
+        document_uri: Option<String>,
     ) -> Result<(CapsuleHandle, Signer)> {
         self.run_signer(
             path,
             args,
-            (principal_id, grant_name),
+            (principal_id, grant_name, document_uri),
             None,
             LaunchMode::Detached,
             (|_| {}, |_| {}),
@@ -4219,7 +4220,7 @@ impl Runtime {
         self.run_signer(
             path,
             args,
-            (Some(actor), None),
+            (Some(actor), None, None),
             Some(AdmittedComponentStart {
                 manifest,
                 entrypoint,
@@ -4242,7 +4243,7 @@ impl Runtime {
         &self,
         path: &Path,
         args: Vec<String>,
-        launch: (Option<BridgePrincipal>, Option<&str>),
+        launch: (Option<BridgePrincipal>, Option<&str>, Option<String>),
         admitted: Option<AdmittedComponentStart>,
         mode: LaunchMode,
         walk_hooks: (
@@ -4250,7 +4251,7 @@ impl Runtime {
             impl FnOnce(&CheckedBundle) + Send,
         ),
     ) -> Result<(CapsuleHandle, Signer)> {
-        let (principal_id, grant_name) = launch;
+        let (principal_id, grant_name, document_uri) = launch;
         let (before_folder_walk, after_folder_walk) = walk_hooks;
         let admitted_launch = admitted.is_some();
         if !admitted_launch {
@@ -4328,6 +4329,15 @@ impl Runtime {
         if let Some(start) = &folder_start {
             manifest = start.manifest.clone();
             manifest_bytes = start.manifest_bytes.clone();
+        }
+        if document_uri.is_some()
+            && (manifest.name != "documents"
+                || manifest.bus_contract.as_deref()
+                    != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT))
+        {
+            return Err(ElastosError::InvalidManifest(
+                "document launch requires the Documents Bus v2 capsule".into(),
+            ));
         }
         if grant_name.is_some_and(|name| manifest.name != name) {
             return Err(ElastosError::InvalidManifest(
@@ -4507,6 +4517,9 @@ impl Runtime {
                 folder_data_dir.as_deref(),
             )
             .await?;
+            if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
+                component.set_launch_document(&handle.id, uri).await?;
+            }
         }
         self.start_loaded(
             provider,
@@ -8626,12 +8639,18 @@ pub(crate) mod tests {
         assert_eq!(handle.manifest.name, "installed-folder");
 
         let (_handle, signer) = runtime
-            .start_local_with_signer(&capsule_dir, Vec::new(), None, None)
+            .start_local_with_signer(&capsule_dir, Vec::new(), None, None, None)
             .await
             .expect("the route starts an installed folder");
         assert_eq!(signer, Signer::Key { did });
         assert!(runtime
-            .start_local_with_signer(&capsule_dir, Vec::new(), None, Some("another-capsule"))
+            .start_local_with_signer(
+                &capsule_dir,
+                Vec::new(),
+                None,
+                Some("another-capsule"),
+                None
+            )
             .await
             .is_err());
     }
@@ -8750,7 +8769,7 @@ pub(crate) mod tests {
             .expect_err("the CLI refuses a folder no install recorded")
             .to_string();
         let route = runtime
-            .start_local_with_signer(&capsule_dir, Vec::new(), None, None)
+            .start_local_with_signer(&capsule_dir, Vec::new(), None, None, None)
             .await
             .map(|_| ())
             .expect_err("the route refuses a folder no install recorded")
@@ -8822,7 +8841,7 @@ pub(crate) mod tests {
             .expect_err("the CLI refuses it")
             .to_string();
         let route = runtime
-            .start_local_with_signer(&capsule_dir, Vec::new(), None, None)
+            .start_local_with_signer(&capsule_dir, Vec::new(), None, None, None)
             .await
             .map(|_| ())
             .expect_err("the route refuses it")
@@ -11189,7 +11208,7 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::write(folder.join("app.component.wasm"), quiet_component()).unwrap();
         let (handle, _) = runtime
-            .start_local_with_signer(&folder, Vec::new(), None, None)
+            .start_local_with_signer(&folder, Vec::new(), None, None, None)
             .await
             .expect("the quiet guest starts");
         handle.id.0
@@ -11317,7 +11336,7 @@ pub(crate) mod tests {
         std::fs::write(folder.join("capsule.json"), component_manifest_json(name)).unwrap();
         std::fs::write(folder.join("app.component.wasm"), bytes).unwrap();
         let (handle, _) = runtime
-            .start_local_with_signer(&folder, Vec::new(), None, None)
+            .start_local_with_signer(&folder, Vec::new(), None, None, None)
             .await
             .expect("the guest starts");
         handle.id.0
@@ -11563,7 +11582,7 @@ pub(crate) mod tests {
         std::fs::write(folder.join("capsule.json"), component_manifest_json(name)).unwrap();
         std::fs::write(folder.join("app.component.wasm"), bytes).unwrap();
         runtime
-            .start_local_with_signer(&folder, Vec::new(), None, None)
+            .start_local_with_signer(&folder, Vec::new(), None, None, None)
             .await
             .expect("the guest starts")
             .0

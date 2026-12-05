@@ -1548,14 +1548,15 @@ fn pipe_pair() -> Result<(OwnedFd, OwnedFd), BridgeError> {
     unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
 }
 
-/// The chain settings `config.rs` and `rpc.rs` used to read. Runtime copies
-/// only these names from its own environment. Empty values are left out.
-/// Nothing here is logged.
+/// The chain settings `config.rs`, `rpc.rs`, and `outbound_tls.rs` use.
+/// Runtime copies only these names from its own environment. Empty values
+/// are left out. Nothing here is logged.
 const CHAIN_OPERATOR_KEYS: &[&str] = &[
     "BASE_RPC_URL",
     "BITCOIN_REST_URL",
     "BITCOIN_RPC_USER",
     "BITCOIN_RPC_PASSWORD",
+    "ELASTOS_TLS_PQ",
 ];
 
 fn chain_operator_settings_from(lookup: impl Fn(&str) -> Option<String>) -> serde_json::Value {
@@ -1928,7 +1929,17 @@ impl ProviderBridge {
             .clone()
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     pub(super) fn chain_resolver_restarts(&self) -> u64 {
         self.chain_resolver()
             .map(|resolver| resolver.restarts())
@@ -2088,6 +2099,10 @@ impl ProviderBridge {
         config.extra["runtime_hosted_socket"] = serde_json::json!(hosted_socket);
         let mut command = Command::new("/usr/bin/sandbox-exec");
         command.arg("-p").arg(policy).arg(prepared.exec_path());
+        // The unsupported-OS check build compiles this path without the macOS launch helpers.
+        #[cfg(not(elastos_unsupported_os_check))]
+        super::os_entry::macos_close_descriptors(command.as_std_mut())
+            .map_err(BridgeError::Refused)?;
         let mut bridge = Self::spawn_command(
             prepared,
             command,
@@ -6014,6 +6029,12 @@ int main(void) {
             .status()
             .unwrap();
         assert!(canonicalized.success());
+        // Plant an inheritable regular descriptor. The old launch leaked it
+        // even when every file opened by Rust already had CLOEXEC set.
+        let leak = std::fs::File::open(&model).unwrap();
+        let leak_fd = unsafe { libc::fcntl(leak.as_raw_fd(), libc::F_DUPFD, 20) };
+        assert!(leak_fd >= 20);
+        let leak = unsafe { OwnedFd::from_raw_fd(leak_fd) };
         let (bridge, sockets, vacant, confined_config, _hosted_listener) =
             ProviderBridge::spawn_confined_model(&CheckedExecutable::for_test(&script), config)
                 .await
@@ -6074,6 +6095,7 @@ int main(void) {
         assert_eq!(data["base_canonical_errno"], 0);
         assert_eq!(data["inherited_regular_fds"], 0);
         assert_eq!(data["inherited_writable_regular_fds"], 0);
+        drop(leak);
         bridge.shutdown().await.unwrap();
         assert!(!Path::new(&sockets["fixture-local"]).exists());
         std::fs::write(&listed_library, b"changed fixture library").unwrap();
@@ -7619,6 +7641,7 @@ int main(void) {
             "BASE_RPC_URL" => Some("https://base.example.test".to_string()),
             "BITCOIN_RPC_PASSWORD" => Some("secret-value".to_string()),
             "BITCOIN_REST_URL" => Some(String::new()),
+            "ELASTOS_TLS_PQ" => Some("off".to_string()),
             "OTHER" => Some("no".to_string()),
             _ => None,
         });
@@ -7633,9 +7656,15 @@ int main(void) {
                 .and_then(|value| value.as_str()),
             Some("secret-value")
         );
+        assert_eq!(
+            object
+                .get("ELASTOS_TLS_PQ")
+                .and_then(|value| value.as_str()),
+            Some("off")
+        );
         assert!(object.get("BITCOIN_REST_URL").is_none());
         assert!(object.get("OTHER").is_none());
-        assert_eq!(object.len(), 2);
+        assert_eq!(object.len(), 3);
         let source = include_str!("bridge.rs");
         let function = source
             .split("fn chain_operator_settings_from")

@@ -35,3 +35,21 @@ pub(crate) fn write_from_child(path: &Path, contents: impl AsRef<[u8]>, mode: u3
     assert!(writer.wait().unwrap().success());
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
+
+/// Guard the production spawn even when its target-specific branch cannot run here.
+pub(crate) fn assert_prepared_spawn(source: &str, function: &str) {
+    let signature = format!("fn {function}(");
+    let body = source
+        .split_once(&signature)
+        .expect("production function")
+        .1;
+    let body = body.split_once("\n}").expect("function end").0;
+    assert!(
+        body.contains("Command::new(prepared.exec_path())"),
+        "{function} must start the prepared executable"
+    );
+    assert!(
+        body.contains("prepared.configure_command(&mut command)"),
+        "{function} must retain the script descriptor on Linux"
+    );
+}

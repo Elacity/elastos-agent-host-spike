@@ -1502,7 +1502,7 @@ fn read_owner_only(path: &Path) -> Option<Vec<u8>> {
 
 #[cfg(unix)]
 async fn health(url: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(2))
         .build()
     else {

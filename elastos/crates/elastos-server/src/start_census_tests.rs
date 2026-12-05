@@ -193,6 +193,15 @@ fn places() -> Vec<Place> {
             1,
             "B3 S10: admitted rights, checked root identity, bound executable",
         ),
+        // The macOS watcher re-execs the running elastos binary itself; the
+        // child runs only CheckedExecutable bytes under the admitted Seatbelt plan.
+        place(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "spawn()".to_string(),
+            1,
+            "self-pinned elastos watcher re-exec; no capsule bytes",
+        ),
         place(
             "elastos-runtime/src/provider/chain_resolver.rs",
             "restart_once",

@@ -1437,7 +1437,7 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/server_infra.rs",
-        "register_chain_provider_plane",
+        "chain_runtime_issuer",
         "load_or_create_device_key",
         1,
         mark(
@@ -2163,9 +2163,7 @@ fn localhost_object_and_chain_start_on_the_path_allow_list() {
         from = pos + spawn.len();
     }
     for row in rows() {
-        if (row.function, row.mechanism)
-            == ("register_chain_provider_plane", "load_or_create_device_key")
-        {
+        if (row.function, row.mechanism) == ("chain_runtime_issuer", "load_or_create_device_key") {
             assert_eq!(row.status, "home-own");
             assert_eq!(row.behalf, "Home");
             assert!(
