@@ -14925,7 +14925,7 @@ fn main() {
 
     /// Prove the real Linux startup path starts the model provider through the
     /// egress-filtered spawn: the child it starts reports NO_NEW_PRIVS=1, SECCOMP
-    /// mode 2, and an AF_INET socket refused with EPERM. Falsifier B swaps the
+    /// mode 2, and an AF_INET socket refused with EACCES. Falsifier B swaps the
     /// call at server_infra.rs:1082 for the plain `spawn`, which installs no
     /// filter, and this test then fails at its `no_new_privs` assertion.
     ///
@@ -15002,7 +15002,7 @@ fn main() {
         );
         assert_eq!(
             inherited.get("inet_socket"),
-            Some(&"EPERM"),
+            Some(&"EACCES"),
             "startup child could open an Internet socket: {report}"
         );
     }

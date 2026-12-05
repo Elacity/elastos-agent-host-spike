@@ -413,12 +413,34 @@ mod tests {
                 .await
                 .unwrap();
             let mut reply = String::new();
-            tokio::time::timeout(Duration::from_secs(1), client.read_to_string(&mut reply))
-                .await
-                .unwrap()
-                .unwrap();
+            let result =
+                tokio::time::timeout(Duration::from_secs(1), client.read_to_string(&mut reply))
+                    .await
+                    .unwrap();
+            // Denial closes before reading the untrusted body. Linux can
+            // report ECONNRESET after delivering the complete refusal.
+            #[cfg(target_os = "linux")]
+            {
+                if let Err(error) = result {
+                    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                result.unwrap();
+            }
             assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
-            assert!(reply.contains("model route denied"), "{reply}");
+            let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            assert_eq!(body.len(), length, "truncated refusal: {reply}");
+            let refusal: elastos_common::local_engine::StartRefusal =
+                serde_json::from_str(body).unwrap();
+            assert_eq!(refusal.refusal, "model route denied");
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(100), observed.recv())

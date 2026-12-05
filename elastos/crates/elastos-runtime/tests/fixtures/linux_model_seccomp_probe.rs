@@ -13,7 +13,7 @@ const SYS_SOCKET: i64 = if cfg!(target_arch = "x86_64") { 41 } else { 198 };
 const SYS_CLOSE: i64 = if cfg!(target_arch = "x86_64") { 3 } else { 57 };
 const AF_INET: i64 = 2;
 const SOCK_STREAM: i64 = 1;
-const EPERM: i64 = 1;
+const EACCES: i64 = 13;
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn syscall(number: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
@@ -52,14 +52,14 @@ unsafe fn syscall(number: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
 }
 
 /// The three kernel observations, each as `<name>=<value>`. A refused AF_INET
-/// socket reports `EPERM`; any other errno or an open socket reports its number.
+/// socket reports `EACCES`; any other errno or an open socket reports its number.
 fn observations() -> String {
     let fd = unsafe { syscall(SYS_SOCKET, AF_INET, SOCK_STREAM, 0, 0) };
     if fd >= 0 {
         unsafe { syscall(SYS_CLOSE, fd, 0, 0, 0) };
     }
-    let inet = if fd == -EPERM {
-        "EPERM".to_string()
+    let inet = if fd == -EACCES {
+        "EACCES".to_string()
     } else {
         fd.to_string()
     };

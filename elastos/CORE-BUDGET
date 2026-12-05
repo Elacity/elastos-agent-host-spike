@@ -129,7 +129,7 @@
 # Slice 3 round 3 preserves merged storage refusals, validates engine sockets before
 # checked launch, and removes process creation from engine and provider payloads.
 # Measured with the unchanged filesystem counter; Git enumeration is user-forbidden.
-15506
+15537
 
 # +4: slice 3 round 4 grants inbound accept only at the validated engine socket.
 # The signed engine row and watcher fork authority stay unchanged. Measured 5 Dec 2026.
@@ -146,3 +146,11 @@
 
 # +193: slice 3 round 9 stages Init admission, keeps launch preparation off the
 # owner actor, retains cancellation ownership and pins explicit model/engine roots.
+
+# +37: slice 3 round 10 retains refresh transaction ownership through provider
+# acceptance and owner/socket commit, serializes model dispatch, and secures
+# storage ancestors. Measured 15,469 -> 15,506; round 11 adds zero core lines.
+# +31: slice 3 round 12 gives model dispatch, refresh and registration a dedicated
+# slot lock so other providers remain available; shutdown retries remember the
+# reaped fork and complete engine settlement. Measured 15,506 -> 15,537 with
+# python3 scripts/core-size.py --check on 5 Dec 2026; tests are excluded.

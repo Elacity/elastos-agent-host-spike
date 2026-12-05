@@ -131,6 +131,8 @@ pub struct BridgeTail {
     /// protocol shutdown was delivered on a childless bridge). Later
     /// shutdown() calls are idempotent no-ops.
     shutdown_completed: std::sync::atomic::AtomicBool,
+    /// Provider transport has ended; retries only owe engine settlement.
+    fork_reaped: std::sync::atomic::AtomicBool,
     /// Timeout applied to each shutdown settle stage (protocol request,
     /// child wait, force reap). Tests inject a short value.
     shutdown_timeout: std::time::Duration,
@@ -2757,6 +2759,8 @@ impl ProviderBridge {
                     }
                 };
             drop(fork);
+            self.fork_reaped
+                .store(true, std::sync::atomic::Ordering::Release);
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             self.stop_model_engine().await?;
             // The fork is reaped. The verified copy the confined start held
@@ -2773,6 +2777,13 @@ impl ProviderBridge {
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.stop_model_engine().await?;
+        if self.fork_reaped.load(std::sync::atomic::Ordering::Acquire) {
+            #[cfg(target_os = "macos")]
+            self.executable_copy.lock().await.take();
+            self.shutdown_completed
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Ok(());
+        }
         let mut child_guard = self.child.lock().await;
         let Some(child) = child_guard.as_mut() else {
             if self
@@ -5796,7 +5807,7 @@ int main(void) {
         );
         assert!(status.lines().any(|line| line == "Seccomp:\t2"), "{status}");
         assert_eq!(inherited["provider_pid"].parse::<u32>().unwrap(), pid);
-        assert_eq!(inherited.get("inet_socket"), Some(&"EPERM"), "{report:?}");
+        assert_eq!(inherited.get("inet_socket"), Some(&"EACCES"), "{report:?}");
         assert_eq!(sockets.len(), 1);
         assert!(sockets["fixture-local"].ends_with("/0.sock"));
         assert_eq!(vacant.len(), MAX_LOCAL_MODEL_SLOTS - 1);
@@ -6761,7 +6772,7 @@ int main(void) {
         assert!(!bridge
             .shutdown_completed
             .load(std::sync::atomic::Ordering::Acquire));
-        let _ = bridge.shutdown().await;
+        bridge.shutdown().await.unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         bridge.shutdown().await.unwrap();
     }

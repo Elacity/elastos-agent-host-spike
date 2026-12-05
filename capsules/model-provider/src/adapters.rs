@@ -1777,17 +1777,13 @@ async fn run_local_text_worker_with_timing(
     // Keep the execution permit until exit classification has consumed the cause.
     let mut local_run = None;
     let result = run_local_text_worker_run(task, timing, &mut local_run).await;
-    match result {
-        Err(_)
-            if local_run
-                .as_ref()
-                .is_some_and(LocalRun::stopped_for_memory_pressure) =>
-        {
-            Err(map_local_llama_fault(
-                LocalLlamaFault::StoppedForMemoryPressure,
-            ))
-        }
-        result => result,
+    let exit_fault = match local_run.as_ref() {
+        Some(run) => run.exit_fault().await,
+        None => None,
+    };
+    match (result, exit_fault) {
+        (Err(_), Some(fault)) => Err(map_local_llama_fault(fault)),
+        (result, _) => result,
     }
 }
 
@@ -2084,7 +2080,7 @@ async fn run_local_text_worker_run(
                         return stop_text_worker_for_memory_pressure(&task.backend).await;
                     }
                     flushed = flush_local_text_delta(&task.offer, &task.run_id, task.generation,
-                        &task.updates, &mut stream_state.delta_buffer, timing) => flushed?,
+                        &task.updates, &mut stream_state.delta_buffer, timing) => local_text_delta_flush_result(flushed, local_run.as_ref()).await?,
                 }
                 timed_flushes += 1;
                 continue;
@@ -2178,7 +2174,7 @@ async fn run_local_text_worker_run(
                                     &task.updates,
                                     &mut stream_state.delta_buffer,
                                     timing,
-                                ) => flushed?,
+                                ) => local_text_delta_flush_result(flushed, local_run.as_ref()).await?,
                             }
                         }
                     }
@@ -2228,7 +2224,7 @@ async fn run_local_text_worker_run(
             &task.updates,
             &mut stream_state.delta_buffer,
             timing,
-        ) => flushed?,
+        ) => local_text_delta_flush_result(flushed, local_run.as_ref()).await?,
     }
     let output = json!({
         "schema": RUN_OUTPUT_TEXT_SCHEMA,
@@ -2617,6 +2613,24 @@ fn local_text_chunk_end(text: &str, limit: u64) -> std::result::Result<usize, Ad
         ));
     }
     Ok(low)
+}
+
+/// An acknowledgement can fail when release closes the engine. Wait for the
+/// release owner to publish its cause before returning that failure.
+async fn local_text_delta_flush_result(
+    result: std::result::Result<(), AdapterFault>,
+    local_run: Option<&LocalRun>,
+) -> std::result::Result<(), AdapterFault> {
+    match result {
+        Err(fault) => {
+            let cause = match local_run {
+                Some(run) => run.exit_fault().await,
+                None => None,
+            };
+            Err(cause.map(map_local_llama_fault).unwrap_or(fault))
+        }
+        Ok(()) => Ok(()),
+    }
 }
 
 async fn flush_local_text_delta(
@@ -3949,7 +3963,11 @@ mod tests {
         let engines = crate::local_llama::fixture_engines(&LocalArtifactConfig {
             path: model_path.to_string_lossy().into_owned(),
             sha256: sha256_file(&model_path),
-        });
+        })
+        .with_memory_pressure(
+            || crate::local_memory::MemoryPressure::Normal,
+            Duration::from_secs(1),
+        );
         let (update_tx, mut update_rx) = mpsc::channel(1);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let mut task = LocalTextWorkerTask {
@@ -3987,10 +4005,14 @@ mod tests {
             updates: update_tx,
         };
 
-        let error = run_local_text_worker_inner(&mut task)
-            .await
-            .unwrap_err()
-            .error;
+        // A failed release must retain the startup cause and ownership. Wait
+        // for the engine's own failure signal rather than a startup delay.
+        std::fs::write(model_path.with_extension("release-error"), b"refuse").unwrap();
+        let (result, ()) = tokio::join!(
+            run_local_text_worker_inner(&mut task),
+            fake_engine_event(&events, "loader_failure"),
+        );
+        let error = result.unwrap_err().error;
         assert_eq!(error.class, ErrorClass::BackendFailed);
         assert_eq!(error.code, "backend_failed");
         assert_eq!(
@@ -4002,6 +4024,8 @@ mod tests {
             .unwrap()
             .contains("loader_failure"));
         assert!(update_rx.try_recv().is_err());
+        assert!(engines.retains_artifacts().await);
+        std::fs::remove_file(model_path.with_extension("release-error")).unwrap();
         engines.shutdown().await.unwrap();
         assert!(!engines.retains_artifacts().await);
     }
@@ -4118,6 +4142,74 @@ mod tests {
     #[cfg(unix)]
     fn process_exists(pid: i32) -> bool {
         (unsafe { libc::kill(pid, 0) }) == 0
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_engine_start_failure_survives_failed_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let engines = LocalLlamaEngines::with_runtime_sockets(
+            std::collections::BTreeMap::from([(
+                "local-text".into(),
+                root.path()
+                    .join("absent.sock")
+                    .to_string_lossy()
+                    .into_owned(),
+            )]),
+            std::collections::BTreeMap::from([("local-text".into(), "fixture-alias".into())]),
+        )
+        .with_memory_pressure(
+            || crate::local_memory::MemoryPressure::Normal,
+            Duration::from_secs(1),
+        );
+        let artifact = LocalArtifactConfig {
+            path: "unused".into(),
+            sha256: "unused".into(),
+        };
+        let (mut task, _cancel, _updates) =
+            fake_engine_task(&engines, &artifact, &artifact, "hello");
+        let error = run_local_text_worker_inner(&mut task)
+            .await
+            .unwrap_err()
+            .error;
+        assert_eq!(
+            error.message,
+            "The local model engine could not start. Check its installation and try again."
+        );
+        assert!(engines.retains_artifacts().await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r12_critical_pressure_start_release_failure_keeps_settlement_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let engines = LocalLlamaEngines::with_runtime_sockets(
+            std::collections::BTreeMap::from([(
+                "local-text".into(),
+                root.path()
+                    .join("absent.sock")
+                    .to_string_lossy()
+                    .into_owned(),
+            )]),
+            std::collections::BTreeMap::from([("local-text".into(), "fixture-alias".into())]),
+        )
+        .with_memory_pressure(
+            || crate::local_memory::MemoryPressure::Critical,
+            Duration::from_millis(1),
+        );
+        let artifact = LocalArtifactConfig {
+            path: "unused".into(),
+            sha256: "unused".into(),
+        };
+        let (mut task, _cancel, _updates) =
+            fake_engine_task(&engines, &artifact, &artifact, "hello");
+        let result = run_local_text_worker_inner(&mut task).await.unwrap();
+        let ReconcileResult::Terminal { status, error, .. } = result else {
+            panic!("expected terminal result")
+        };
+        assert_eq!(status, RunStatus::SettlementUnknown);
+        assert_eq!(error.unwrap().code, "settlement_unknown");
+        assert!(engines.retains_artifacts().await);
     }
 
     #[cfg(unix)]

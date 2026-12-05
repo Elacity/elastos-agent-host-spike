@@ -85,7 +85,7 @@ pub(crate) struct LocalLlamaEngines {
     runtime_sockets: Arc<RwLock<BTreeMap<String, String>>>,
     runtime_aliases: Arc<RwLock<BTreeMap<String, String>>>,
     execution: Arc<Semaphore>,
-    pressure_stopped: Arc<std::sync::atomic::AtomicBool>,
+    exit_fault: Arc<std::sync::Mutex<Option<LocalLlamaFault>>>,
     idle_release: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     idle_delay: Duration,
     read_memory_pressure: crate::local_memory::MemoryPressureReader,
@@ -104,10 +104,15 @@ pub(crate) struct LocalRun {
 }
 
 impl LocalRun {
-    pub(crate) fn stopped_for_memory_pressure(&self) -> bool {
-        self.engines
-            .pressure_stopped
-            .load(std::sync::atomic::Ordering::Acquire)
+    pub(crate) async fn exit_fault(&self) -> Option<LocalLlamaFault> {
+        // Release owns this lock before publishing its cause and ending I/O.
+        // Wait for that owner before classifying a concurrent engine exit.
+        let _engines = self.engines.engines.lock().await;
+        *self
+            .engines
+            .exit_fault
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// The run's pressure watch, for its loading and generating waits.
@@ -195,7 +200,7 @@ impl LocalLlamaEngines {
             runtime_sockets: Arc::new(RwLock::new(sockets)),
             runtime_aliases: Arc::new(RwLock::new(aliases)),
             execution: Arc::new(Semaphore::new(1)),
-            pressure_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            exit_fault: Arc::new(std::sync::Mutex::new(None)),
             idle_release: Arc::new(std::sync::Mutex::new(None)),
             idle_delay: IDLE_RELEASE_DELAY,
             read_memory_pressure: crate::local_memory::memory_pressure,
@@ -228,8 +233,10 @@ impl LocalLlamaEngines {
             .await
             .map_err(|_| LocalLlamaFault::Failed)?;
         self.cancel_idle_release();
-        self.pressure_stopped
-            .store(false, std::sync::atomic::Ordering::Release);
+        {
+            let _engines = self.engines.lock().await;
+            *self.exit_fault.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
         Ok(LocalRun {
             engines: self.clone(),
             pressure: PressureWatch::new(self.read_memory_pressure, self.pressure_interval),
@@ -345,12 +352,24 @@ impl LocalLlamaEngines {
             Err(_) => LocalTimingStage::EngineFailed,
         });
         if let Err(fault) = result {
-            let reason = if fault == LocalLlamaFault::StoppedForMemoryPressure {
-                "pressure"
-            } else {
-                "fault"
-            };
-            self.close_offer_reason(offer, reason).await?;
+            // Cleanup can end pending engine I/O or fail itself. Keep the
+            // startup cause before either path can classify that exit.
+            if fault != LocalLlamaFault::Failed
+                && fault != LocalLlamaFault::StoppedForMemoryPressure
+            {
+                let _engines = self.engines.lock().await;
+                self.exit_fault
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_or_insert(fault);
+            }
+            // The worker owns pressure settlement and reports an unconfirmed
+            // release as settlement_unknown, retaining the engine artifacts.
+            if fault != LocalLlamaFault::StoppedForMemoryPressure {
+                self.close_offer_reason(offer, "fault")
+                    .await
+                    .map_err(|_| fault)?;
+            }
             return Err(fault);
         }
         result
@@ -366,8 +385,10 @@ impl LocalLlamaEngines {
         let mut engines = self.engines.lock().await;
         // Publish the cause before release can close a pending request's stream.
         if reason == "pressure" && engines.contains_key(offer) {
-            self.pressure_stopped
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.exit_fault
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert(LocalLlamaFault::StoppedForMemoryPressure);
         }
         release(&mut engines, offer, reason).await
     }
@@ -495,6 +516,24 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
+    async fn critical_pressure_exit_waits_for_release_owner_to_publish_cause() {
+        let engines = LocalLlamaEngines::default();
+        let run = engines.begin_run().await.unwrap();
+        let release_owner = engines.engines.lock().await;
+        let exit = run.exit_fault();
+        tokio::pin!(exit);
+        tokio::select! {
+            biased;
+            cause = &mut exit => panic!("exit classified before release owner: {cause:?}"),
+            () = std::future::ready(()) => {},
+        }
+        // The release owner records its cause before it closes engine I/O.
+        *engines.exit_fault.lock().unwrap() = Some(LocalLlamaFault::StoppedForMemoryPressure);
+        drop(release_owner);
+        assert_eq!(exit.await, Some(LocalLlamaFault::StoppedForMemoryPressure));
+    }
+
+    #[tokio::test]
     async fn critical_pressure_cause_is_recorded_before_release_and_reset_for_next_run() {
         let engines = LocalLlamaEngines::default();
         let run = engines.begin_run().await.unwrap();
@@ -505,13 +544,86 @@ mod tests {
             .lock()
             .await
             .insert("a".into(), String::new());
-        assert!(!run.stopped_for_memory_pressure());
+        assert_eq!(run.exit_fault().await, None);
         assert!(engines.close_offer_reason("a", "pressure").await.is_err());
-        assert!(run.stopped_for_memory_pressure());
+        assert_eq!(
+            run.exit_fault().await,
+            Some(LocalLlamaFault::StoppedForMemoryPressure)
+        );
         engines.engines.lock().await.clear();
         drop(run);
         let next = engines.begin_run().await.unwrap();
-        assert!(!next.stopped_for_memory_pressure());
+        assert_eq!(next.exit_fault().await, None);
+    }
+
+    #[tokio::test]
+    async fn local_engine_start_failure_is_recorded_before_release() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = root.path().join("broker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let engines = LocalLlamaEngines::with_runtime_sockets(
+            BTreeMap::from([("a".into(), socket.to_string_lossy().into_owned())]),
+            BTreeMap::from([("a".into(), "runtime-alias".into())]),
+        );
+        let run = engines.begin_run().await.unwrap();
+        let broker = async {
+            for expected in ["GET /v1/models ", "POST /release "] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(stream.read_u8().await.unwrap());
+                }
+                let headers = String::from_utf8(headers).unwrap();
+                assert!(headers.starts_with(expected), "{headers}");
+                if expected.starts_with("POST") {
+                    // The release request owns the engine lock here. Observe
+                    // publication directly, before replying to that owner.
+                    assert_eq!(
+                        *engines.exit_fault.lock().unwrap(),
+                        Some(LocalLlamaFault::StartFailed)
+                    );
+                }
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|n| n.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                stream.read_exact(&mut vec![0; length]).await.unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 2\r\n\r\n{}")
+                    .await
+                    .unwrap();
+            }
+        };
+        let settings = LocalLlamaSettings {
+            context_size: 256,
+            parallel: 1,
+            threads: 1,
+            batch_threads: 1,
+            gpu_layers: 0,
+            health_timeout_ms: 1000,
+            shutdown_timeout_ms: 1000,
+            enable_thinking: false,
+        };
+        let start =
+            engines.endpoint_with_timeout("a", &settings, Duration::from_secs(5), None, None);
+        let (result, ()) =
+            tokio::time::timeout(crate::test_support::FIXTURE_EVENT_TIMEOUT, async {
+                tokio::join!(start, broker)
+            })
+            .await
+            .unwrap();
+        // Release failed, but its generic fault cannot replace startup's cause.
+        assert_eq!(result, Err(LocalLlamaFault::StartFailed));
+        assert_eq!(run.exit_fault().await, Some(LocalLlamaFault::StartFailed));
+        assert!(engines.retains_artifacts().await);
+        engines.engines.lock().await.clear();
+        drop(run);
+        let next = engines.begin_run().await.unwrap();
+        assert_eq!(next.exit_fault().await, None);
     }
 
     async fn broker(

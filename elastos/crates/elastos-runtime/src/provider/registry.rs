@@ -766,6 +766,8 @@ pub struct ProviderRegistry {
     providers: RwLock<HashMap<String, SchemeClaim>>,
     /// Sub-providers for elastos:// hierarchical dispatch (e.g., elastos://peer/...)
     sub_providers: Arc<RwLock<HashMap<String, SubProviderRegistration>>>,
+    /// Model registration and accepted Init share one dispatch boundary.
+    model_slot: Arc<RwLock<()>>,
     /// Optional Carrier transport for Runtime-mediated provider invocation.
     carrier_invoker: RwLock<Option<Arc<dyn ProviderCarrierInvoker>>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -831,6 +833,7 @@ impl ProviderRegistry {
         Self {
             providers: RwLock::new(HashMap::new()),
             sub_providers: Arc::new(RwLock::new(HashMap::new())),
+            model_slot: Arc::new(RwLock::new(())),
             carrier_invoker: RwLock::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             local_model_sockets: Arc::new(RwLock::new(None)),
@@ -1058,6 +1061,11 @@ impl ProviderRegistry {
         visibility: ProviderTargetVisibility,
     ) -> Result<(), ProviderError> {
         Self::refused_scheme(provider.as_ref())?;
+        let _model_slot = if name == "model" {
+            Some(self.model_slot.write().await)
+        } else {
+            None
+        };
         let mut sub_providers = self.sub_providers.write().await;
         if sub_providers.contains_key(&name) {
             let label = match visibility {
@@ -1122,6 +1130,11 @@ impl ProviderRegistry {
 
     async fn unregister_provider_target(&self, name: &str) -> Result<(), ProviderError> {
         let key = name.to_lowercase();
+        let _model_slot = if key == "model" {
+            Some(self.model_slot.write().await)
+        } else {
+            None
+        };
         let (provider, visibility) = {
             let mut sub_providers = self.sub_providers.write().await;
             let Some(entry) = sub_providers.get_mut(&key) else {
@@ -1534,8 +1547,11 @@ impl ProviderRegistry {
         // replace this slot while its configuration request is in flight.
         // Serialize public dispatch until the accepted Init and owner/socket
         // commit agree. The private startup bridge uses this same transaction.
-        let slots = self.sub_providers.clone().write_owned().await;
-        let registered = slots
+        let slot = self.model_slot.clone().write_owned().await;
+        let registered = self
+            .sub_providers
+            .read()
+            .await
             .get("model")
             .and_then(SubProviderRegistration::ready_provider);
         let provider = startup.or(registered).ok_or_else(unavailable)?;
@@ -1552,7 +1568,7 @@ impl ProviderRegistry {
         // The transport owns an uncancelled task. Keep the whole acceptance
         // transaction with it if the caller times out or disconnects.
         let transaction = tokio::spawn(async move {
-            let _slots = slots;
+            let _slot = slot;
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let _refresh = refresh;
             let response = provider.send_raw(&request).await.map_err(|error| {
@@ -1625,8 +1641,11 @@ impl ProviderRegistry {
     pub async fn local_model_offers(&self) -> Result<Vec<serde_json::Value>, ProviderError> {
         let unavailable = || ProviderError::Provider("model offers unavailable".into());
         let read = async {
-            let slots = self.sub_providers.read().await;
-            let provider = slots
+            let _slot = self.model_slot.read().await;
+            let provider = self
+                .sub_providers
+                .read()
+                .await
                 .get("model")
                 .and_then(SubProviderRegistration::ready_provider)
                 .ok_or_else(unavailable)?;
@@ -1879,6 +1898,11 @@ impl ProviderRegistry {
             }
         }
 
+        let _model_slot = if scheme == "model" {
+            Some(self.model_slot.read().await)
+        } else {
+            None
+        };
         // Try main providers first (clone Arc to avoid holding lock across await)
         {
             let providers = self.providers.read().await;
@@ -1899,9 +1923,7 @@ impl ProviderRegistry {
                     entry.capsule_resource_provider()
                 }
             }) {
-                if scheme != "model" {
-                    drop(sub);
-                }
+                drop(sub);
                 return provider
                     .send_raw_fenced(request, super::dispatch::current())
                     .await;
@@ -3406,10 +3428,10 @@ mod tests {
         let reading = registry.clone();
         let read = tokio::spawn(async move { reading.local_model_offers().await });
         provider.entered.notified().await;
-        assert!(registry.sub_providers.try_write().is_err());
+        assert!(registry.model_slot.try_write().is_err());
         tokio::time::advance(super::super::bridge::REQUEST_TIMEOUT).await;
         assert!(read.await.unwrap().is_err());
-        assert!(registry.sub_providers.try_write().is_ok());
+        assert!(registry.model_slot.try_write().is_ok());
         assert!(Arc::ptr_eq(
             &registry.get_sub_provider("model").await.unwrap(),
             &(provider.clone() as Arc<dyn Provider>)
@@ -3455,7 +3477,7 @@ mod tests {
             }
             assert!(slot_alias(&owner, "slot-b").await.is_none());
             assert!(
-                registry.sub_providers.try_read().is_err(),
+                registry.model_slot.try_read().is_err(),
                 "Init must exclude dispatch through commit"
             );
             let copy = registry.clone();
@@ -3649,6 +3671,47 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn r12_model_refresh_leaves_unrelated_provider_dispatch_available() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let model = Arc::new(PrivateIpfsMock::default());
+        model.hold.store(true, Ordering::Release);
+        registry
+            .register_sub_provider("model", model.clone())
+            .await
+            .unwrap();
+        let did = Arc::new(PrivateIpfsMock::default());
+        *did.response.lock().await = Some(serde_json::json!({"status":"ok"}));
+        registry
+            .register_sub_provider("did", did.clone())
+            .await
+            .unwrap();
+        let copy = registry.clone();
+        let pending = tokio::spawn(async move {
+            copy.refresh_local_model_configuration(&super::super::BridgeProviderConfig::default())
+                .await
+        });
+        model.entered.notified().await;
+        for after_timeout in [false, true] {
+            if after_timeout {
+                tokio::time::advance(super::super::bridge::REQUEST_TIMEOUT).await;
+                tokio::task::yield_now().await;
+            }
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                registry.send_raw("did", &serde_json::json!({"op":"resolve"})),
+            )
+            .await
+            .expect("model Init leaves did available")
+            .unwrap();
+        }
+        assert_eq!(did.requests.lock().await.len(), 2);
+        assert!(pending.await.unwrap().is_err());
+        *model.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}));
+        model.release.notify_one();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn model_refresh_withheld_init_reply_is_bounded_and_keeps_slot() {
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(PrivateIpfsMock::default());
@@ -3664,11 +3727,11 @@ mod tests {
                 .await
         });
         provider.entered.notified().await;
-        assert!(registry.sub_providers.try_write().is_err());
+        assert!(registry.model_slot.try_write().is_err());
         tokio::time::advance(super::super::bridge::REQUEST_TIMEOUT).await;
         assert!(pending.await.unwrap().is_err());
         assert!(
-            registry.sub_providers.try_read().is_err(),
+            registry.model_slot.try_read().is_err(),
             "timed out Init retains its transaction"
         );
         *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{

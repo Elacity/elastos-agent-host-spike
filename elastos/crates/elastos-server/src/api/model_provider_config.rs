@@ -412,7 +412,7 @@ pub fn model_provider_bridge_config(
 
 /// Provider metadata has its own read-only root, separate from admitted payloads.
 #[cfg(unix)]
-fn publish_model_offer_projection(
+pub(crate) fn publish_model_offer_projection(
     data_dir: &Path,
     offers: &[serde_json::Value],
 ) -> anyhow::Result<()> {
@@ -431,10 +431,11 @@ fn publish_model_offer_projection(
             meta.is_dir()
                 && !meta.file_type().is_symlink()
                 && meta.uid() == unsafe { libc::geteuid() }
-                && meta.mode() & 0o077 == 0
+                && meta.mode() & 0o022 == 0
                 && root.canonicalize()? == root,
             "model projection root is unsafe"
         );
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
     }
     // A crash leaves scratch files outside the provider's read-only projection.
     let staging = tempfile::Builder::new()
@@ -2712,6 +2713,54 @@ mod validate_fixture_tests {
 #[cfg(all(test, unix))]
 mod projection_recovery_tests {
     use super::*;
+    #[tokio::test]
+    async fn r12_existing_0755_home_starts_model_configuration() {
+        let home = tempfile::tempdir().unwrap();
+        for part in ["", "providers", "providers/model-provider"] {
+            let path = home.path().join(part);
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let registry = provider::ProviderRegistry::new();
+        model_provider_config(home.path(), &registry).await.unwrap();
+        for part in [
+            "providers",
+            "providers/model-provider",
+            "providers/model-provider/admitted",
+        ] {
+            assert_eq!(
+                fs::metadata(home.path().join(part)).unwrap().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r12_model_configuration_refuses_writable_storage_ancestors() {
+        for mode in [0o702, 0o720, 0o777] {
+            for unsafe_part in ["providers", "providers/model-provider"] {
+                let home = tempfile::tempdir().unwrap();
+                fs::create_dir_all(home.path().join("providers/model-provider")).unwrap();
+                for part in ["providers", "providers/model-provider"] {
+                    fs::set_permissions(
+                        home.path().join(part),
+                        fs::Permissions::from_mode(if part == unsafe_part { mode } else { 0o700 }),
+                    )
+                    .unwrap();
+                }
+                let registry = provider::ProviderRegistry::new();
+                assert!(
+                    model_provider_config(home.path(), &registry).await.is_err(),
+                    "{unsafe_part}: {mode:o}"
+                );
+                assert_eq!(
+                    fs::metadata(home.path().join(unsafe_part)).unwrap().mode() & 0o777,
+                    mode
+                );
+            }
+        }
+    }
+
     #[test]
     fn projection_recovers_interrupted_write_and_prunes_retired_offers() {
         let home = tempfile::tempdir().unwrap();

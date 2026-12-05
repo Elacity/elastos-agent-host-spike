@@ -1915,7 +1915,7 @@ fn withdrawal_config(
         }
     }
     config.extra["runtime_admitted_offers"] = serde_json::json!(admitted);
-    super::super::model_provider_config::pin_model_engine_receipts(data_dir, &mut config)?;
+    super::super::model_provider_config::verify_model_engine_receipts(data_dir, &mut config)?;
     Ok(config)
 }
 
@@ -2112,9 +2112,15 @@ async fn start_owner_reclaim(
     }
     config.extra["owner_reclaim"] = serde_json::json!(true);
     revalidate()?;
-    super::super::model_provider_config::pin_model_engine_receipts(data_dir, &mut config)?;
+    super::super::model_provider_config::verify_model_engine_receipts(data_dir, &mut config)?;
     match registry.refresh_local_model_configuration(&config).await {
         Ok(()) => {
+            super::super::model_provider_config::publish_model_offer_projection(
+                data_dir,
+                config.extra["offers"]
+                    .as_array()
+                    .context("model offers unavailable")?,
+            )?;
             mark_model_withdrawn(data_dir, &retirement)?;
             finish_model_retirement(data_dir)?;
             Ok(load_operation(data_dir, &owner.operation_id)?.projection())
@@ -2256,8 +2262,17 @@ async fn prepare_capacity(
                 withdrawal_config(data_dir, &state, &retirement, &live)?
             };
             revalidate()?;
-            super::super::model_provider_config::pin_model_engine_receipts(data_dir, &mut config)?;
+            super::super::model_provider_config::verify_model_engine_receipts(
+                data_dir,
+                &mut config,
+            )?;
             registry.refresh_local_model_configuration(&config).await?;
+            super::super::model_provider_config::publish_model_offer_projection(
+                data_dir,
+                config.extra["offers"]
+                    .as_array()
+                    .context("model offers unavailable")?,
+            )?;
             mark_model_withdrawn(data_dir, &retirement)?;
         }
         finish_model_retirement(data_dir)?;
@@ -6794,6 +6809,45 @@ done
                 .is_none());
         }
 
+        fn projection_bytes(
+            root: &Path,
+        ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+            std::fs::read_dir(root.join("providers/model-provider/admitted"))
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    let bytes = std::fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn r12_withdrawal_proposal_keeps_accepted_projection() {
+            let f = retirement_fixture().await;
+            let state = Inventory::open(f.root.path(), false)
+                .unwrap()
+                .load()
+                .unwrap();
+            let before = projection_bytes(f.root.path());
+            assert_eq!(before.len(), 1);
+            let retirement = ModelRetirement {
+                operation_id: f.pending.operation_id.clone(),
+                admission_id: f.old.admission_id.clone(),
+                phase: RetirementPhase::WithdrawalPending,
+                reclaim_principal: None,
+            };
+            let proposed = withdrawal_config(
+                f.root.path(),
+                &state,
+                &retirement,
+                &[f.old.activation.as_ref().unwrap().summary()],
+            )
+            .unwrap();
+            assert!(proposed.extra["offers"].as_array().unwrap().is_empty());
+            assert_eq!(projection_bytes(f.root.path()), before);
+        }
+
         #[tokio::test]
         async fn r9_preserved_and_withdrawal_offers_carry_receipt_pins() {
             let f = retirement_fixture().await;
@@ -6889,6 +6943,7 @@ done
             f.model.busy.store(true, Ordering::Release);
             let path = admitted_weights(f.root.path(), &f.old.operation_id);
             let original = std::fs::read(&path).unwrap();
+            let projection_before = projection_bytes(f.root.path());
             let err = test_owner()
                 .invoke_fixture(
                     f.root.path(),
@@ -6917,6 +6972,7 @@ done
                 PreparationState::Admitted
             );
             assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(projection_bytes(f.root.path()), projection_before);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7241,6 +7297,7 @@ done
         async fn model_retirement_failure_pins_exact_victim_until_withdrawal_and_removal() {
             for lost_reply in [false, true] {
                 let f = retirement_fixture().await;
+                let projection_before = projection_bytes(f.root.path());
                 f.model.busy.store(!lost_reply, Ordering::Release);
                 f.model.lose_reply.store(lost_reply, Ordering::Release);
                 let path = f.root.path().join(format!(
@@ -7271,6 +7328,7 @@ done
                 let retirement = state.retirement.clone().unwrap();
                 assert_eq!(retirement.admission_id, f.old.operation_id);
                 assert_eq!(retirement.phase, RetirementPhase::WithdrawalPending);
+                assert_eq!(projection_bytes(f.root.path()), projection_before);
                 assert_eq!(state.records[0], f.old);
                 assert_eq!(std::fs::read(&path).unwrap(), bytes);
                 assert!(
