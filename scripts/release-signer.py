@@ -257,8 +257,18 @@ def relative_path(value):
     return value
 
 
+def trusted_path_protected(info):
+    # Root or the current user owns each component; world writes are refused.
+    # Allow group writes only on current-user-owned directories, as in a 0775
+    # checkout. Group membership is not portable to check; regular files and
+    # other owners' directories retain protection against group writes.
+    return (info.st_uid in (0, os.getuid()) and not info.st_mode & 0o002
+            and (not info.st_mode & 0o020
+                 or (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid())))
+
+
 def protected(info):
-    require(info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
+    require(trusted_path_protected(info),
             "trusted path has unprotected ownership or permissions")
 
 
@@ -1671,7 +1681,7 @@ class OpenSSLBackend:
         require(self.key_path.is_absolute() and self.key_path == self.key_path.resolve() and not self.key_path.is_relative_to(input_root), "custodian key must be outside input root")
         for path in (*self.key_path.parents, self.key_path):
             info = path.lstat()
-            require(not stat.S_ISLNK(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022, "custodian key path protection refused")
+            require(not stat.S_ISLNK(info.st_mode) and trusted_path_protected(info), "custodian key path protection refused")
         info = self.key_path.stat()
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid() and not info.st_mode & 0o077, "custodian key ownership/permissions refused")
         # Key bytes stay in OpenSSL. No Python key read or key creation exists.
@@ -1759,7 +1769,7 @@ def main():
     require(not args.output_root.exists(), "output root already exists")
     for path in (args.output_root.parent, *args.output_root.parent.parents):
         info = path.stat()
-        require(info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
+        require(trusted_path_protected(info),
                 "output parent protection refused")
     with tempfile.TemporaryDirectory(prefix=".elastos-signing-", dir=args.output_root.parent) as scratch:
         if args.model_catalog is not None:

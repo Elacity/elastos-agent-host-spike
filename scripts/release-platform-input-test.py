@@ -120,7 +120,12 @@ class PlatformInputTest(unittest.TestCase):
         built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
         if not explicit and built.is_file():
             return built
-        helper = self.root / "folder-helper"
+        # Trusted helpers need protected ancestors; the input scratch may be
+        # under world-writable /tmp, so keep this executable in the checkout.
+        scratch = tempfile.TemporaryDirectory(prefix=".bundle-cid-helper-",
+                                              dir=Path(__file__).resolve().parent.parent)
+        self.addCleanup(scratch.cleanup)
+        helper = Path(scratch.name) / "folder-helper"
         helper.write_text("#!" + sys.executable + "\n" +
             "import base64, hashlib, json, sys\nfrom pathlib import Path\n" +
             "root = Path(sys.argv[1])\n" +

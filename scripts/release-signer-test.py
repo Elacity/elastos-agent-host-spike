@@ -12,6 +12,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -1065,11 +1066,15 @@ class SignerTests(unittest.TestCase):
         # Exercise constructor through fake public OpenSSL output and fake key
         # metadata. No key file exists or is read.
         key_path = "/custodian/unopened-signing.pem"
+        self.snapshot.chmod(0o775)
         actual_lstat = Path.lstat
         actual_stat = Path.stat
         info = SimpleNamespace(st_mode=0o100600, st_uid=os.getuid(), st_nlink=1)
+        directory_info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o775, st_uid=os.getuid())
         def fake_lstat(path, *args, **kwargs):
-            return info if str(path) in (key_path, "/custodian") else actual_lstat(path, *args, **kwargs)
+            if str(path) == "/custodian":
+                return directory_info
+            return info if str(path) == key_path else actual_lstat(path, *args, **kwargs)
         def fake_stat(path, *args, **kwargs):
             return info if str(path) == key_path else actual_stat(path, *args, **kwargs)
         der = bytes.fromhex("302a300506032b6570032100") + PUBLIC
@@ -1111,6 +1116,79 @@ class SignerTests(unittest.TestCase):
         path.chmod(0o666)
         with self.assertRaisesRegex(ValueError, "unprotected"):
             S.regular_bytes(path, S.MAX_JSON, trusted=True)
+
+    def test_trusted_checkout_allows_current_user_group_writable_directory(self):
+        checkout = self.base / "checkout"
+        checkout.mkdir()
+        checkout.chmod(0o775)
+        helper = checkout / "helper"
+        helper.write_bytes(b"trusted checkout helper")
+        for mode in (0o600, 0o755):
+            with self.subTest(mode=oct(mode)):
+                helper.chmod(mode)
+                self.assertEqual(S.regular_bytes(helper, S.MAX_FILE, trusted=True),
+                                 b"trusted checkout helper")
+
+    def test_trusted_paths_refuse_world_writable_directories_and_writable_files(self):
+        checkout = self.base / "checkout"
+        checkout.mkdir()
+        helper = checkout / "helper"
+        helper.write_bytes(b"trusted checkout helper")
+        helper.chmod(0o600)
+        for mode in (0o777, 0o1777):
+            with self.subTest(directory_mode=oct(mode)):
+                checkout.chmod(mode)
+                with self.assertRaisesRegex(ValueError, "unprotected"):
+                    S.regular_bytes(helper, S.MAX_FILE, trusted=True)
+        checkout.chmod(0o775)
+        for mode in (0o666, 0o664, 0o775):
+            with self.subTest(file_mode=oct(mode)):
+                helper.chmod(mode)
+                with self.assertRaisesRegex(ValueError, "unprotected"):
+                    S.regular_bytes(helper, S.MAX_FILE, trusted=True)
+
+    def test_trusted_path_ownership_matrix_including_root_caller(self):
+        # Metadata cases need no chown privilege and cover root-run fixtures too.
+        for caller in (0, 1001):
+            cases = ((0, stat.S_IFDIR | 0o755, True),
+                     (caller, stat.S_IFDIR | 0o775, True),
+                     (0, stat.S_IFDIR | 0o775, caller == 0),
+                     (caller + 1, stat.S_IFDIR | 0o755, False),
+                     (caller + 1, stat.S_IFREG | 0o600, False),
+                     (caller, stat.S_IFDIR | 0o1777, False),
+                     (caller, stat.S_IFREG | 0o664, False),
+                     (caller, stat.S_IFREG | 0o775, False))
+            for owner, mode, allowed in cases:
+                with self.subTest(caller=caller, owner=owner, mode=oct(mode)), \
+                     mock.patch.object(S.os, "getuid", return_value=caller):
+                    info = SimpleNamespace(st_uid=owner, st_mode=mode)
+                    if allowed:
+                        S.protected(info)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "unprotected"):
+                            S.protected(info)
+
+    def test_cli_allows_current_user_group_writable_output_parent(self):
+        parent = self.base / "checkout"
+        parent.mkdir()
+        parent.chmod(0o775)
+        policy = self.base / "operator-policy.json"
+        policy.write_bytes(S.json_bytes(self.policy))
+        policy.chmod(0o600)
+        output = parent / "publication"
+        argv = [str(SOURCE), "--policy", str(policy), "--input-root", str(self.root),
+                "--output-root", str(output)]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(S, "pinned_tools"), \
+             mock.patch.object(S, "github_json", side_effect=self.fetch), \
+             mock.patch.object(sys, "stdin", io.StringIO("\n")), \
+             mock.patch.object(sys, "stderr", io.StringIO()), \
+             mock.patch.object(S, "OpenSSLBackend") as backend:
+            # Cancellation proves all path checks passed, before key use.
+            with self.assertRaisesRegex(ValueError, "cancelled"):
+                S.main()
+            backend.assert_not_called()
+        self.assertFalse(output.exists())
+        self.assertEqual(list(parent.iterdir()), [])
 
     def test_cid_supported_forms_preserve_approved_dag_pb_and_refuse_bad_encoding(self):
         root_digest = bytes.fromhex("12" * 32)
