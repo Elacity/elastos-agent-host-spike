@@ -59,6 +59,7 @@ struct RouteHome {
     app: Router,
     state: GatewayState,
     registry: Arc<ProviderRegistry>,
+    running: std::sync::Mutex<Vec<crate::provider_install::RunningBundleProviders>>,
 }
 
 impl RouteHome {
@@ -85,6 +86,7 @@ impl RouteHome {
             app: gateway_router(state.clone()),
             state,
             registry,
+            running: Default::default(),
         };
         home.install_swap_provider_manifest();
         home
@@ -325,6 +327,15 @@ impl RouteHome {
         provider_claims::register_capsule(&self.registry, &owner, provider)
             .await
             .unwrap();
+        let running = crate::provider_install::running_bundle_fixture(
+            self.dir.path(),
+            &self.registry,
+            owner,
+            scheme,
+            cid,
+        )
+        .await;
+        self.running.lock().unwrap().push(running);
         calls
     }
 
@@ -696,7 +707,12 @@ async fn provider_grants_update_window_binds_both_routes_to_exact_running_bundle
     .await;
     assert!(
         !authorized_v1
-            .matches_live_owner(home.dir.path(), &home.registry, &owner)
+            .matches_live_owner(
+                home.dir.path(),
+                &home.registry,
+                &owner,
+                &home.registry.get(THIRD_PARTY_SCHEME).await.unwrap()
+            )
             .await
     );
     let stale_dispatch =
@@ -919,4 +935,64 @@ async fn ungranted_and_revoked_method_grant_refused_on_provider_route() {
     assert_eq!(revoked_status, StatusCode::FORBIDDEN, "{revoked_body}");
     assert_eq!(revoked_body["code"], "grant_not_granted");
     assert!(calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn provider_grants_r15_dispatch_uses_verified_snapshot_across_registry_swap() {
+    use crate::api::gateway::gateway_provider_proxy as proxy;
+    let home = RouteHome::new();
+    let token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+    let old_calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    home.grant_method(&token, "quote").await;
+    let authorized = crate::provider_grants::authorize_provider_route(
+        home.dir.path(),
+        Some(&home.registry),
+        &home.owner.principal_id,
+        THIRD_PARTY_APP,
+        THIRD_PARTY_SCHEME,
+        "quote",
+    )
+    .await
+    .unwrap();
+    let (verified, resume) = proxy::pause_provider_dispatch_for_test(home.dir.path());
+    let state = home.state.clone();
+    let principal = home.owner.principal_id.clone();
+    let dispatch = tokio::spawn(async move {
+        proxy::dispatch_third_party_provider(
+            &state,
+            &principal,
+            &authorized,
+            proxy::ThirdPartyDispatchInput::Value(&json!({"pair":"ELA/USDC"})),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), verified.notified())
+        .await
+        .unwrap();
+    let owner = provider_claims::claim_owner(&home.registry, THIRD_PARTY_SCHEME)
+        .await
+        .unwrap();
+    let (provider, new_calls) = RecordingProvider::new(THIRD_PARTY_SCHEME);
+    provider_claims::register_capsule(&home.registry, &owner, provider)
+        .await
+        .unwrap();
+    let _successor = install::running_bundle_fixture(
+        home.dir.path(),
+        &home.registry,
+        owner,
+        THIRD_PARTY_SCHEME,
+        SECOND_CID,
+    )
+    .await;
+    resume.notify_one();
+    assert!(dispatch.await.unwrap().is_ok());
+    assert_eq!(old_calls.lock().await.len(), 1);
+    assert!(
+        new_calls.lock().await.is_empty(),
+        "v1 grant dispatched on v2"
+    );
 }

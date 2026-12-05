@@ -617,7 +617,7 @@ async fn append_provider_grant_notifications(
             )
         } else {
             format!(
-                "{} asks {} to run {} on {} ({} access): {}",
+                "{} asks {} to run {} on {} ({} access).\nReason: {}",
                 record.executable_actor,
                 record.provider_capsule,
                 record.operation,
@@ -671,7 +671,7 @@ async fn append_provider_grant_notifications(
             )
         } else {
             format!(
-                "{} can run {} on {} via {} ({} access): {}",
+                "{} can run {} on {} via {} ({} access).\nReason: {}",
                 record.executable_actor,
                 record.operation,
                 record.resource,
@@ -1737,7 +1737,7 @@ fn provider_grant_answer(
         approve,
         |record, step_request, persist| {
             provider_grant_owner(data, launch)?;
-            if record.approval == elastos_common::AffordanceApprovalMode::User {
+            if crate::provider_grants::requires_step_up(record) {
                 let step_token =
                     token
                         .filter(|value| !value.trim().is_empty())

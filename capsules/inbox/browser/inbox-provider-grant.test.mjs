@@ -150,7 +150,7 @@ function pendingGrantCard({
     source_app: "inbox",
     kind: "capability_request",
     title: action === "write" ? "Write access request" : "Read access request",
-    body: `standin-swap-app-a asks standin-swap-provider to run ${operation} on ${resource} (${action} access): ${reason}`,
+    body: `standin-swap-app-a asks standin-swap-provider to run ${operation} on ${resource} (${action} access).\nReason: ${reason}`,
     action_ref: {
       app: "inbox",
       action_id: `provider-grant-approve:${requestId}`,
@@ -160,6 +160,8 @@ function pendingGrantCard({
       app: "standin-swap-app-a",
       provider: "standin-swap-provider",
       provider_manifest_sha256: "a".repeat(64),
+      app_manifest_sha256: "b".repeat(64),
+      reason,
       claim_owner: "capsule:standin-swap-provider:bundle:fixture",
       requires_install_grant: true,
       interface: "standin.swap.v1",
@@ -182,7 +184,7 @@ function activeGrantCard({ requestId, operation, action, reason }) {
     source_app: "inbox",
     kind: "provider_grant",
     title: action === "write" ? "Write access granted" : "Read access granted",
-    body: `standin-swap-app-a can run ${operation} on ${resource} via standin-swap-provider (${action} access): ${reason}`,
+    body: `standin-swap-app-a can run ${operation} on ${resource} via standin-swap-provider (${action} access).\nReason: ${reason}`,
     action_ref: {
       app: "inbox",
       action_id: `provider-grant-revoke:${requestId}`,
@@ -194,7 +196,7 @@ function activeGrantCard({ requestId, operation, action, reason }) {
   };
 }
 
-function mountInbox({ presentation = "window", initialEntries = [], onStepUp = null, inactiveRevoke = false } = {}) {
+function mountInbox({ presentation = "window", initialEntries = [], onStepUp = null, inactiveRevoke = false, approvalError = null } = {}) {
   const inboxScript = loadShippedInboxScript();
   let entries = structuredClone(initialEntries);
   const actionCalls = [];
@@ -333,6 +335,7 @@ function mountInbox({ presentation = "window", initialEntries = [], onStepUp = n
           actionCalls.push(body);
         }
         if (actionId.startsWith("provider-grant-approve:")) {
+          if (approvalError) return { ok: false, status: 400, async text() { return approvalError; } };
           const reqId = actionId.slice("provider-grant-approve:".length);
           const idx = entries.findIndex((item) => item.id === `provider-grant-request:${reqId}`);
           if (idx >= 0) {
@@ -587,3 +590,34 @@ for (const presentation of ["window", "rail"]) {
     assert.equal(ui.nodes.get("entry-rows").children.length, 0);
   });
 }
+
+for (const [approval, action] of [["none", "read"], ["runtime_policy", "write"], ["runtime_policy", "unknown"]]) {
+  test(`Runtime approval floor consumes passkey for ${approval}/${action}`, async () => {
+    const card = pendingGrantCard({ requestId: "floor", method: "quote", operation: "quote", approval, action, reason: "Owner reason" });
+    const ui = mountInbox({ initialEntries: [card], onStepUp(message) {
+      assert.equal(message.request.app_manifest_sha256, "b".repeat(64));
+      assert.equal(message.request.reason, "Owner reason");
+      return { type: "elastos.home.passkey-step-up.result/v1", requestId: message.requestId, stepUpToken: "floor-token" };
+    } });
+    await settle();
+    ui.detailButtons()[0].click();
+    await settle();
+    assert.equal(ui.topMessages.filter(e => e.message?.type === "elastos.home.passkey-step-up.request/v1").length, 1);
+    assert.equal(ui.actionCalls[0]?.step_up_token, "floor-token");
+  });
+}
+
+test("Inbox isolates the signed reason and maps stale ask errors", async () => {
+  const ui = mountInbox({ initialEntries: [pendingGrantCard({ requestId: "stale", method: "quote", operation: "quote", action: "read", approval: "runtime_policy", reason: "Untrusted app reason" })], approvalError: "provider_grant_ask_invalid: pending grant ask reason changed before Inbox approval" });
+  await settle();
+  const labels = descendants(ui.nodes.get("entry-detail")).filter(n => n.className === "entry-fact-label");
+  assert(labels.some(n => n.textContent === "Reason: "));
+  const rail = mountInbox({ presentation: "rail", initialEntries: [pendingGrantCard({ requestId: "rail-reason", method: "quote", operation: "quote", action: "read", approval: "runtime_policy", reason: "The full app reason stays visible" })] });
+  await settle();
+  const railNodes = descendants(rail.nodes.get("entry-rows"));
+  assert(railNodes.some(n => n.className === "entry-fact-label" && n.textContent === "Reason: "));
+  assert(!railNodes.some(n => n.className === "entry-row-snippet"), "approval facts use the full body instead of the clamped preview");
+  ui.detailButtons()[0].click();
+  await settle();
+  assert.equal(ui.nodes.get("status-text").textContent, "This access request has changed. Refresh Inbox and review the current request.");
+});

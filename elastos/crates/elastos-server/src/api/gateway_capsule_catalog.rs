@@ -411,7 +411,11 @@ pub(super) async fn capsule_interface_ask(
                 &resolved.capsule,
                 &resolved.interface_id,
                 &resolved.method.id,
-                StatusCode::BAD_REQUEST,
+                match code {
+                    "grant_store_full" | "grant_pending_limit" => StatusCode::CONFLICT,
+                    "grant_audit_pending" => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::BAD_REQUEST,
+                },
                 code,
                 &message,
             )

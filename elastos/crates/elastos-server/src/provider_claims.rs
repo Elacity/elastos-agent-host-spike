@@ -52,6 +52,13 @@ fn withdraw_live_claim(scheme: &str, prior: Option<&Arc<dyn Provider>>) {
 }
 
 pub(crate) async fn claim_owner(registry: &ProviderRegistry, scheme: &str) -> Option<ClaimOwner> {
+    live_claim(registry, scheme).await.map(|(owner, _)| owner)
+}
+
+pub(crate) async fn live_claim(
+    registry: &ProviderRegistry,
+    scheme: &str,
+) -> Option<(ClaimOwner, Arc<dyn Provider>)> {
     if scheme.is_empty() || scheme.trim() != scheme {
         return None;
     }
@@ -62,7 +69,7 @@ pub(crate) async fn claim_owner(registry: &ProviderRegistry, scheme: &str) -> Op
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     claims.get(&normalized)?.iter().find_map(|(weak, owner)| {
         let held = weak.upgrade()?;
-        Arc::ptr_eq(&held, &live).then(|| owner.clone())
+        Arc::ptr_eq(&held, &live).then(|| (owner.clone(), live.clone()))
     })
 }
 

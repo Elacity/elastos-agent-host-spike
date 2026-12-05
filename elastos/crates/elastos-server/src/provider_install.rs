@@ -88,6 +88,59 @@ pub(crate) fn with_store<T>(data: &Path, create: bool, effect: impl FnOnce(&mut 
     }
     Ok(result)
 }
+// Atomic replacement gives readers one complete snapshot without creating a lock file.
+#[cfg(unix)]
+fn read_store<T>(
+    data: &Path,
+    effect: impl FnOnce(&mut Store) -> anyhow::Result<(T, bool)>,
+) -> anyhow::Result<T> {
+    use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt};
+    let path = data.join("ElastOS/System/Auth/provider-install-grants.json");
+    crate::provider_grants::verify_existing_auth_parent(
+        data,
+        path.parent().context("provider install parent missing")?,
+    )?;
+    let mut store = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => {
+            anyhow::ensure!(
+                file.metadata()?.is_file(),
+                "provider install store must be regular"
+            );
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = file.metadata()?;
+            anyhow::ensure!(
+                metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o777 == 0o600,
+                "provider install store requires owner custody and mode 0600"
+            );
+            let mut bytes = Vec::new();
+            file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() <= MAX_BYTES, "provider install store is full");
+            serde_json::from_slice::<Store>(&bytes)?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty(),
+        Err(e) => return Err(e.into()),
+    };
+    anyhow::ensure!(store.schema == SCHEMA, "invalid provider install store");
+    validate_store(&store)?;
+    effect(&mut store).map(|(result, _)| result)
+}
+
+#[cfg(not(unix))]
+fn read_store<T>(
+    _: &Path,
+    _: impl FnOnce(&mut Store) -> anyhow::Result<(T, bool)>,
+) -> anyhow::Result<T> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "provider install custody is unsupported",
+    )
+    .into())
+}
+
 // A retained predecessor and its approved successor occupy one provider slot.
 // The byte limit still reserves both signed grants until settlement.
 #[cfg(unix)]
@@ -335,7 +388,7 @@ pub(crate) fn pending_cards(data: &Path) -> anyhow::Result<Vec<PendingCard>> {
         Fallback(InstallRequest),
     }
 
-    let entries = with_store(data, false, |s| {
+    let entries = read_store(data, |s| {
         let entries = s
             .pending
             .values()
@@ -440,9 +493,9 @@ pub(crate) fn record_staged_provider(
 }
 #[cfg(test)]
 #[rustfmt::skip]
-pub(crate) fn pending(data: &Path) -> anyhow::Result<Vec<InstallRequest>> { with_store(data, false, |s| Ok((s.pending.values().cloned().collect(), false))) }
+pub(crate) fn pending(data: &Path) -> anyhow::Result<Vec<InstallRequest>> { read_store(data, |s| Ok((s.pending.values().cloned().collect(), false))) }
 #[rustfmt::skip]
-pub(crate) fn pending_step_up_request(data: &Path, cid: &str) -> anyhow::Result<serde_json::Value> { with_store(data, false, |s| Ok((serde_json::to_value(s.pending.get(cid).context("provider install request is not pending")?)?, false))) }
+pub(crate) fn pending_step_up_request(data: &Path, cid: &str) -> anyhow::Result<serde_json::Value> { read_store(data, |s| Ok((serde_json::to_value(s.pending.get(cid).context("provider install request is not pending")?)?, false))) }
 
 fn claims<'a>(store: &'a Store, scheme: &str) -> Vec<(&'a str, &'a Grant)> {
     store
@@ -518,7 +571,7 @@ pub(crate) enum SchemeGrantLookup {
 }
 
 pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<SchemeGrantLookup> {
-    with_store(data, false, |store| {
+    read_store(data, |store| {
         let mut matches = claims(store, scheme).into_iter();
         let Some((cid, grant)) = matches.next() else {
             return Ok((SchemeGrantLookup::None, false));
@@ -538,7 +591,7 @@ pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<Sche
 }
 
 pub(crate) fn active_approved_bundle_cids(data: &Path) -> anyhow::Result<Vec<(String, String)>> {
-    with_store(data, false, |store| {
+    read_store(data, |store| {
         let schemes: std::collections::BTreeSet<String> = store
             .grants
             .values()
@@ -831,6 +884,11 @@ mod tests {
         );
         // An atomic save owns its inode mode even when a previous file was widened.
         fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(pending(dir.path()).is_err());
+        assert_eq!(
+            fs::metadata(&record).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
         with_store(dir.path(), false, |_| Ok(((), true))).unwrap();
         assert_eq!(
             fs::metadata(&record).unwrap().permissions().mode() & 0o777,
@@ -840,7 +898,7 @@ mod tests {
         pending(dir.path()).unwrap();
         assert_eq!(
             fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
-            0o600
+            0o644
         );
         let outside = dir.path().join("outside");
         fs::rename(&record, &outside).unwrap();
@@ -850,7 +908,10 @@ mod tests {
         fs::rename(&outside, &record).unwrap();
         fs::remove_file(&lock).unwrap();
         symlink(&outside, &lock).unwrap();
-        assert!(pending(dir.path()).is_err());
+        assert!(
+            pending(dir.path()).is_ok(),
+            "lockless readers leave unused lock paths alone"
+        );
         fs::remove_file(&lock).unwrap();
         fs::rename(record.parent().unwrap(), &outside).unwrap();
         symlink(&outside, record.parent().unwrap()).unwrap();
@@ -1192,6 +1253,17 @@ pub(crate) async fn running_bundle_cid(
     scheme: &str,
     owner: &ClaimOwner,
 ) -> Option<String> {
+    let provider = registry.get(scheme).await?;
+    running_bundle_cid_for_provider(data, registry, scheme, owner, &provider).await
+}
+
+pub(crate) async fn running_bundle_cid_for_provider(
+    data: &Path,
+    registry: &ProviderRegistry,
+    scheme: &str,
+    owner: &ClaimOwner,
+    provider: &Arc<dyn elastos_runtime::provider::Provider>,
+) -> Option<String> {
     let hosts = lifecycle(data).lock_owned().await;
     for (running, registered) in hosts.iter() {
         let (Some(running), Some(registered)) = (running.upgrade(), registered.upgrade()) else {
@@ -1201,7 +1273,13 @@ pub(crate) async fn running_bundle_cid(
             continue;
         }
         let entries = running.lock().await;
-        if let Some(entry) = entries.get(scheme).filter(|entry| &entry.owner == owner) {
+        if let Some(entry) = entries.get(scheme).filter(|entry| {
+            &entry.owner == owner
+                && entry
+                    .provider
+                    .upgrade()
+                    .is_some_and(|held| Arc::ptr_eq(&held, provider))
+        }) {
             return Some(entry.cid.clone());
         }
     }
@@ -1216,6 +1294,28 @@ pub(crate) async fn running_bundle_fixture(
     scheme: &str,
     cid: &str,
 ) -> RunningBundleProviders {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    let (client, server) = tokio::io::duplex(4096);
+    let (client_read, client_write) = tokio::io::split(client);
+    tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(server);
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            write.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+            if request["op"] == "shutdown" {
+                break;
+            }
+        }
+    });
+    let mut hosts = lifecycle(data).lock_owned().await;
+    for (running, registered) in hosts.iter() {
+        if let (Some(running), Some(registered)) = (running.upgrade(), registered.upgrade()) {
+            if Arc::ptr_eq(&registered, registry) {
+                running.lock().await.remove(scheme);
+            }
+        }
+    }
     let running: RunningBundleProviders = Default::default();
     running.lock().await.insert(
         scheme.into(),
@@ -1224,18 +1324,16 @@ pub(crate) async fn running_bundle_fixture(
             publisher_did: "fixture".into(),
             launch_id: 2,
             owner,
+            provider: Arc::downgrade(&registry.get(scheme).await.expect("fixture provider")),
             bridge: Arc::new(ProviderBridge::from_io(
-                tokio::io::empty(),
-                tokio::io::sink(),
+                tokio::io::BufReader::new(client_read),
+                client_write,
             )),
             watcher: None,
             stop: BundleStop::new(),
         },
     );
-    lifecycle(data)
-        .lock_owned()
-        .await
-        .push((Arc::downgrade(&running), Arc::downgrade(registry)));
+    hosts.push((Arc::downgrade(&running), Arc::downgrade(registry)));
     running
 }
 
@@ -1306,6 +1404,7 @@ pub async fn uninstall_provider_bundle(data: &Path, cid: &str) -> anyhow::Result
     with_store(data, false, |store| {
         Ok(((), remove_cids_from_store(store, cids)))
     })?;
+    crate::provider_grants::revoke_grants_for_bundles(data, cids)?;
     stop_hosts(hosts, cids).await?;
     remove_bundle_slot(data, &parsed)
 }
@@ -1375,6 +1474,7 @@ pub(crate) async fn revoke_publisher(
             }
         }
     }
+    crate::provider_grants::revoke_grants_for_bundles(data, &cids)?;
     let saved = persist();
     let stopped = stop_hosts(hosts, &cids).await;
     let mut removed = Ok(());
@@ -1392,11 +1492,22 @@ pub(crate) async fn revoke_publisher(
     saved.and(stopped).and(removed)
 }
 
+fn boot_nonce() -> &'static str {
+    static NONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NONCE.get_or_init(|| {
+        use rand::RngCore as _;
+        let mut bytes = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        hex::encode(bytes)
+    })
+}
+
 pub(crate) struct RunningBundleProvider {
     cid: String,
     publisher_did: String,
     launch_id: u64,
     owner: ClaimOwner,
+    provider: Weak<dyn elastos_runtime::provider::Provider>,
     bridge: Arc<ProviderBridge>,
     watcher: Option<tokio::task::JoinHandle<()>>,
     /// One stop holds this gate through shutdown and withdraw. A later stop
@@ -1463,7 +1574,7 @@ fn verify_signed_grant(data: &Path, cid: &str, grant: &Grant) -> anyhow::Result<
 }
 
 fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()> {
-    with_store(data, false, |store| {
+    read_store(data, |store| {
         let grant = store
             .grants
             .get(&expected.bundle_cid)
@@ -1617,9 +1728,7 @@ pub async fn start_approved_provider_bundle(
     #[cfg(unix)]
     let checked = checked.require_private_copy();
     let mut running = runtime.running_bundle_providers.lock().await;
-    let replacement = with_store(data_dir, false, |s| {
-        Ok((s.replacements.get(&cid).cloned(), false))
-    })?;
+    let replacement = read_store(data_dir, |s| Ok((s.replacements.get(&cid).cloned(), false)))?;
     let predecessor = running
         .get(&scheme)
         .filter(|entry| Some(&entry.cid) == replacement.as_ref());
@@ -1642,7 +1751,7 @@ pub async fn start_approved_provider_bundle(
         .map(|entry| entry.owner.clone())
         .unwrap_or_else(|| ClaimOwner::Capsule {
             name: cid.clone(),
-            instance: launch_id.to_string(),
+            instance: format!("{}:{launch_id}", boot_nonce()),
         });
     let storage_root = data_dir.join(format!("provider-{cid}"));
     let config = ProviderConfig {
@@ -1659,15 +1768,10 @@ pub async fn start_approved_provider_bundle(
     .await?;
     let bridge = confined.bridge().clone();
     let exit_watch = bridge.clone_exit_watch().await;
-    if let Err(error) = provider_claims::register_capsule(
-        registry,
-        &owner,
-        Arc::new(CapsuleProvider::with_elastos_namespace(
-            bridge.clone(),
-            &scheme,
-        )),
-    )
-    .await
+    let provider: Arc<dyn elastos_runtime::provider::Provider> = Arc::new(
+        CapsuleProvider::with_elastos_namespace(bridge.clone(), &scheme),
+    );
+    if let Err(error) = provider_claims::register_capsule(registry, &owner, provider.clone()).await
     {
         let _ = bridge.shutdown().await;
         return Err(error.into());
@@ -1689,6 +1793,7 @@ pub async fn start_approved_provider_bundle(
         scheme,
         RunningBundleProvider {
             cid,
+            provider: Arc::downgrade(&provider),
             publisher_did: accepted.signer_did,
             launch_id,
             owner,
@@ -1952,10 +2057,10 @@ async fn reconcile_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>
         return false;
     }
     let mut healthy = true;
-    match with_store(data_dir, false, |store| Ok((approved_start_candidates(store, updates_only), false))) {
+    match read_store(data_dir, |store| Ok((approved_start_candidates(store, updates_only), false))) {
         Ok(candidates) => for cid in candidates {
             if stop.is_some_and(|stop| *stop.borrow()) { break; }
-            let old = match with_store(data_dir, false, |s| Ok((s.replacements.get(&cid).cloned(), false))) { Ok(old) => old, Err(error) => { healthy = false; tracing::warn!(%error, "Provider update store refused"); continue; } };
+            let old = match read_store(data_dir, |s| Ok((s.replacements.get(&cid).cloned(), false))) { Ok(old) => old, Err(error) => { healthy = false; tracing::warn!(%error, "Provider update store refused"); continue; } };
             let started = runtime.running_bundle_providers.lock().await.values().any(|entry| entry.cid == cid);
             if !started {
                 if let Err(error) = start_approved_provider_bundle(runtime, registry, data_dir, &cid).await {
@@ -2082,7 +2187,7 @@ pub fn watch_updates(
 
 #[rustfmt::skip]
 pub fn approved_providers_present(data: &Path) -> bool {
-    with_store(data, false, |store| Ok((!store.grants.is_empty(), false))).unwrap_or_else(|error| { tracing::warn!(%error, "Approved provider store refused"); false })
+    read_store(data, |store| Ok((!store.grants.is_empty(), false))).unwrap_or_else(|error| { tracing::warn!(%error, "Approved provider store refused"); false })
 }
 
 #[cfg(all(test, unix))]
@@ -2198,6 +2303,7 @@ mod lifecycle_tests {
                 publisher_did: "fixture".into(),
                 launch_id: 2,
                 owner,
+                provider: Arc::downgrade(&registry.get("example").await.unwrap()),
                 bridge: Arc::new(ProviderBridge::from_io(
                     tokio::io::empty(),
                     tokio::io::sink(),
@@ -2370,6 +2476,15 @@ mod stop_gate_tests {
                 cid: cid.clone(),
                 publisher_did: "fixture".into(),
                 launch_id: 7,
+                provider: Arc::downgrade(
+                    &(Arc::new(CapsuleProvider::with_elastos_namespace(
+                        Arc::new(ProviderBridge::from_io(
+                            tokio::io::empty(),
+                            tokio::io::sink(),
+                        )),
+                        "example",
+                    )) as Arc<dyn elastos_runtime::provider::Provider>),
+                ),
                 owner: ClaimOwner::Capsule {
                     name: cid.clone(),
                     instance: "7".into(),
@@ -2724,4 +2839,56 @@ mod unsupported_tests {
             std::io::ErrorKind::Unsupported
         );
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn provider_install_r15_reads_create_no_lock_and_boot_nonce_is_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    with_store(dir.path(), true, |_| Ok(((), true))).unwrap();
+    let lock = dir
+        .path()
+        .join("ElastOS/System/Auth/provider-install-grants.json.lock");
+    std::fs::remove_file(&lock).unwrap();
+    assert!(pending(dir.path()).unwrap().is_empty());
+    assert!(active_approved_bundle_cids(dir.path()).unwrap().is_empty());
+    assert!(matches!(
+        grant_for_scheme(dir.path(), "example").unwrap(),
+        SchemeGrantLookup::None
+    ));
+    assert!(pending_cards(dir.path()).unwrap().is_empty());
+    assert!(!approved_providers_present(dir.path()));
+    assert!(pending_step_up_request(dir.path(), "absent").is_err());
+    assert!(!lock.exists());
+    assert_eq!(boot_nonce(), boot_nonce());
+    assert_eq!(boot_nonce().len(), 32);
+    assert!(hex::decode(boot_nonce()).is_ok());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn provider_install_r15_boot_nonce_fixture() {
+    println!("launch-boot={}", boot_nonce());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn provider_install_r15_boot_nonce_changes_across_home_processes() {
+    let read = || {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "provider_install::provider_install_r15_boot_nonce_fixture",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("launch-boot=").map(str::to_string))
+            .unwrap()
+    };
+    assert_ne!(read(), read());
 }

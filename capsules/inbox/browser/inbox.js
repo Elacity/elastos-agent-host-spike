@@ -116,6 +116,7 @@
         "fresh passkey step-up required for user-approved provider grant": "Confirm with your passkey to approve this request.",
         "admin passkey required for provider grant": "Sign in with an owner passkey to manage access requests.",
       };
+      if (text.startsWith("provider_grant_ask_invalid:")) return "This access request has changed. Refresh Inbox and review the current request.";
       if (text.startsWith("provider_grant_inactive:")) return installErrors.provider_grant_inactive;
       if (Object.hasOwn(installErrors, text)) return installErrors[text];
       if (text.startsWith("Nothing ran.")) {
@@ -489,6 +490,11 @@
       return row;
     }
 
+    function isProviderGrantEntry(entry) {
+      return entry.kind === "provider_grant"
+        || String(entry.action_ref?.action_id || "").startsWith("provider-grant-");
+    }
+
     function createRailCard(entry) {
       const card = document.createElement("article");
       card.className = "entry-rail-card";
@@ -506,9 +512,12 @@
       time.textContent = entry.created_at ? formatInboxTime(entry.created_at) : "";
       top.append(title, time);
 
-      const snippet = document.createElement("span");
-      snippet.className = "entry-row-snippet";
-      snippet.textContent = inboxEntryText(entry, "body", "This request needs your review.");
+      const grantFacts = isProviderGrantEntry(entry);
+      const snippet = document.createElement(grantFacts ? "div" : "span");
+      snippet.className = grantFacts ? "entry-body" : "entry-row-snippet";
+      const snippetText = inboxEntryText(entry, "body", "This request needs your review.");
+      if (grantFacts) snippet.appendChild(createFactList(snippetText));
+      else snippet.textContent = snippetText;
 
       const actions = document.createElement("div");
       actions.className = "entry-actions";
@@ -707,7 +716,7 @@
       }
 
       const bodyText = inboxEntryText(entry, "body", "This request needs your review.");
-      const body = entry.kind === "provider_install_request" || entry.kind === "hosted_route_decision" || entry.kind === "hosted_route_history" || entry.kind === "agent_plan"
+      const body = isProviderGrantEntry(entry) || entry.kind === "provider_install_request" || entry.kind === "hosted_route_decision" || entry.kind === "hosted_route_history" || entry.kind === "agent_plan"
         ? createFactList(bodyText) : document.createElement("p");
       body.classList.add("entry-body");
       if (body.tagName === "P") body.textContent = bodyText;
@@ -849,7 +858,7 @@
       }
       setButtonsDisabled(true);
       try {
-        if (binding.approval === "runtime_policy") {
+        if (binding.approval === "runtime_policy" && binding.action === "read") {
           await inboxAction(actionId);
         } else {
           setStatus("Confirm with your passkey to approve this request.");

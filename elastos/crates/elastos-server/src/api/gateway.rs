@@ -1681,7 +1681,9 @@ fn inbox_error_response(err: anyhow::Error) -> Response {
         || text.contains("provider_grant_inactive")
     {
         StatusCode::CONFLICT
-    } else if text.contains("service access request delivery failed") {
+    } else if text.contains("service access request delivery failed")
+        || text.contains("provider grant audit copy is pending")
+    {
         StatusCode::SERVICE_UNAVAILABLE
     } else if text.contains("unknown inbox action")
         || text.contains("Open Wallet")

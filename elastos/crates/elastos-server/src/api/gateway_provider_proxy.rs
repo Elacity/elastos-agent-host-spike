@@ -1734,6 +1734,30 @@ fn preflight_third_party_provider(
     Ok((scheme, request))
 }
 
+#[cfg(all(test, unix))]
+type DispatchPause = (
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+);
+#[cfg(all(test, unix))]
+static DISPATCH_PAUSES: std::sync::Mutex<Vec<(std::path::PathBuf, DispatchPause)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+pub(in crate::api::gateway) fn pause_provider_dispatch_for_test(
+    data: &std::path::Path,
+) -> DispatchPause {
+    let pause = (
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+    );
+    DISPATCH_PAUSES
+        .lock()
+        .unwrap()
+        .push((data.to_path_buf(), pause.clone()));
+    pause
+}
+
 async fn send_authorized_third_party_provider(
     state: &GatewayState,
     authorized: &crate::provider_grants::AuthorizedProviderInvoke,
@@ -1747,11 +1771,19 @@ async fn send_authorized_third_party_provider(
             format!("provider {scheme} is not running"),
         ));
     };
-    let live_owner = crate::provider_claims::claim_owner(&registry, scheme).await;
+    if !registry.has_provider(scheme).await {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_not_running",
+            format!("provider {scheme} is not running"),
+        ));
+    }
+    let live_owner = crate::provider_claims::live_claim(&registry, scheme).await;
+    let provider = live_owner.as_ref().map(|(_, provider)| provider.clone());
     let matches = match live_owner {
-        Some(owner) => {
+        Some((owner, provider)) => {
             authorized
-                .matches_live_owner(&state.data_dir, &registry, &owner)
+                .matches_live_owner(&state.data_dir, &registry, &owner, &provider)
                 .await
         }
         None => false,
@@ -1763,7 +1795,24 @@ async fn send_authorized_third_party_provider(
             "provider bundle or claim changed. Ask the approved provider again.".to_string(),
         ));
     }
-    match registry.send_raw(scheme, &request).await {
+    #[cfg(all(test, unix))]
+    {
+        let pause = {
+            let mut pauses = DISPATCH_PAUSES.lock().unwrap();
+            pauses
+                .iter()
+                .position(|(data, _)| data == &state.data_dir)
+                .map(|index| pauses.remove(index).1)
+        };
+        if let Some((verified, resume)) = pause {
+            verified.notify_one();
+            resume.notified().await;
+        }
+    }
+    let Some(provider) = provider else {
+        unreachable!("matched live provider required")
+    };
+    match provider.send_raw(&request).await {
         Ok(value) => Ok(value),
         Err(elastos_runtime::provider::ProviderError::NoProvider(_)) => Err((
             StatusCode::SERVICE_UNAVAILABLE,
