@@ -292,6 +292,7 @@ async fn s3_j_owned_generation_stop_and_restart() {
         Arc::new(std::sync::atomic::AtomicU64::new(
             local_model_broker::process_birth(pid).unwrap(),
         )),
+        local_model_broker::BrokerBudget::new(),
     )
     .unwrap();
     let (first, joined) = tokio::join!(owner.ensure(slot), owner.ensure(slot));
@@ -968,6 +969,7 @@ async fn broker_preserves_low_memory_admission_code_and_byte_counts() {
             Arc::new(std::sync::atomic::AtomicU64::new(
                 local_model_broker::process_birth(pid).unwrap(),
             )),
+            local_model_broker::BrokerBudget::new(),
         )
         .unwrap();
         let before = child::CHECKED_STARTS.with(|starts| starts.get());

@@ -223,7 +223,7 @@ impl EngineOwner {
             .remove("runtime_engine_receipts");
         Ok(slots)
     }
-    async fn assigned(&self, socket: &str) -> Result<Arc<Offer>, String> {
+    pub(super) async fn assigned(&self, socket: &str) -> Result<Arc<Offer>, String> {
         self.slots
             .read()
             .await

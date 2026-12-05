@@ -1728,6 +1728,7 @@ impl ProviderBridge {
         let mut vacant = Vec::new();
         let mut paths = Vec::new();
         let mut brokers = BrokerTasks::default();
+        let budget = super::local_model_broker::BrokerBudget::new();
         for index in 0..MAX_LOCAL_MODEL_SLOTS {
             let socket = ipc_path.join(format!("{index}.sock"));
             let path = socket
@@ -1740,7 +1741,11 @@ impl ProviderBridge {
                 ));
             }
             if let Some(id) = local_ids.get(index) {
-                sockets.insert(id.to_string(), path.clone());
+                if sockets.insert(id.to_string(), path.clone()).is_some() {
+                    return Err(BridgeError::Refused(
+                        "duplicate local model offer ID".into(),
+                    ));
+                }
             } else {
                 vacant.push(path.clone());
             }
@@ -1750,6 +1755,7 @@ impl ProviderBridge {
                     owner.clone(),
                     provider_pid.clone(),
                     provider_birth.clone(),
+                    budget.clone(),
                 )
                 .map_err(BridgeError::Spawn)?,
             );
