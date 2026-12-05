@@ -4,6 +4,7 @@ use super::*;
 use crate::provider_claims::{self, ClaimOwner};
 use crate::provider_grants::{self as grants, ProviderGrantStatus};
 use crate::provider_install::{self as install, InstallRequest};
+use elastos_common::{CapsuleManifest, CapsuleRole};
 
 const SWAP_SCHEME: &str = "standin-swap";
 const SWAP_PROVIDER: &str = "standin-swap-provider";
@@ -2712,4 +2713,248 @@ async fn provider_grants_active_cards_follow_installed_manifest() {
             .state,
         ProviderGrantStatus::Granted { .. }
     ));
+}
+
+#[tokio::test]
+async fn provider_grants_reject_missing_tampered_and_mismatched_decisions() {
+    let home = GrantHome::new();
+    let calls = home.setup_swap_provider().await;
+    let token = home.install_app(
+        APP_A,
+        json!([
+            {"resource": format!("elastos://{SWAP_SCHEME}/quote"), "actions": ["read"]}
+        ]),
+    );
+    let (status, body) = home
+        .ask(
+            &token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "Signature fixture",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["request_id"].as_str().unwrap();
+    let (status, body) = home
+        .inbox_action(&format!("provider-grant-approve:{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let path = home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-grants.json");
+    let original: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for mutation in [
+        "missing",
+        "missing_signature",
+        "signature",
+        "signer",
+        "request",
+        "principal",
+        "actor",
+        "value",
+        "type",
+        "proof",
+    ] {
+        let mut changed = original.clone();
+        let decision = &mut changed["records"][0]["signed_decision"];
+        match mutation {
+            "missing" => *decision = Value::Null,
+            "missing_signature" => decision["signature"] = Value::Null,
+            "signature" => decision["signature"] = json!("invalid"),
+            "signer" => decision["signer_did"] = json!("did:elastos:foreign"),
+            field => {
+                // A valid Home signature on a different decision still conveys no authority.
+                let key = match field {
+                    "request" => "challenge_id",
+                    "principal" => "principal_id",
+                    "actor" => "capsule_id",
+                    "value" => "reason",
+                    "type" => "event_type",
+                    "proof" => "proof_binding_id",
+                    _ => unreachable!(),
+                };
+                decision[key] = json!("different");
+                let event = serde_json::from_value(decision.clone()).unwrap();
+                *decision =
+                    serde_json::to_value(install::sign_decision(home.dir.path(), event).unwrap())
+                        .unwrap();
+            }
+        }
+        std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        for (status, body) in [
+            home.invoke(&token, SWAP_PROVIDER, SWAP_INTERFACE, "quote", json!({}))
+                .await,
+            home.provider_route(&token, SWAP_SCHEME, "quote", json!({}))
+                .await,
+            home.ask(&token, SWAP_PROVIDER, SWAP_INTERFACE, "quote", "Repeat ask")
+                .await,
+        ] {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{mutation}: {body}");
+            assert_eq!(body["code"], "grant_not_granted", "{mutation}: {body}");
+        }
+        assert!(
+            grants::active_cards(home.dir.path(), &home.owner.principal_id)
+                .unwrap()
+                .is_empty(),
+            "{mutation}"
+        );
+        assert!(calls.lock().await.is_empty(), "{mutation}");
+    }
+    std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+    assert_eq!(
+        grants::active_cards(home.dir.path(), &home.owner.principal_id)
+            .unwrap()
+            .len(),
+        1
+    );
+    let (status, body) = home
+        .invoke(&token, SWAP_PROVIDER, SWAP_INTERFACE, "quote", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn provider_grants_ask_audit_copy_failure_keeps_durable_decision() {
+    let home = GrantHome::new();
+    home.setup_swap_provider().await;
+    home.install_app(
+        APP_A,
+        json!([
+            {"resource": format!("elastos://{SWAP_SCHEME}/quote"), "actions": ["read"]}
+        ]),
+    );
+    let manifest: CapsuleManifest = serde_json::from_slice(
+        &std::fs::read(
+            home.dir
+                .path()
+                .join("capsules")
+                .join(SWAP_PROVIDER)
+                .join("capsule.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let method = &manifest.interfaces[0].methods[0];
+    let auth_path = crate::auth::auth_state_path(home.dir.path()).unwrap();
+    let saved = std::fs::read(&auth_path).unwrap();
+    std::fs::remove_file(&auth_path).unwrap();
+    std::fs::create_dir(&auth_path).unwrap();
+    let record = grants::request_grant(grants::AskGrantInput {
+        data_dir: home.dir.path(),
+        registry: Some(&home.registry),
+        principal_id: &home.owner.principal_id,
+        executable_actor: APP_A,
+        target_capsule: SWAP_PROVIDER,
+        target_role: &CapsuleRole::Provider,
+        interface_id: SWAP_INTERFACE,
+        method,
+        reason: "Ask audit failure fixture",
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        record.state,
+        ProviderGrantStatus::Requested { .. }
+    ));
+    assert_eq!(
+        grants::read_grant(home.dir.path(), &record.request_id)
+            .unwrap()
+            .unwrap(),
+        record
+    );
+    let event = record
+        .signed_decision
+        .as_ref()
+        .expect("durable ask signature");
+    assert_eq!(event.event_type, "provider.grant.ask");
+    assert_eq!(
+        event.challenge_id.as_deref(),
+        Some(record.request_id.as_str())
+    );
+    let (_, did) = elastos_identity::load_existing_did(home.dir.path()).unwrap();
+    let mut unsigned = event.clone();
+    unsigned.signature = None;
+    crate::crypto::verify_domain_separated_signature(
+        &did,
+        "elastos.audit.event.v1",
+        &serde_json::to_vec(&unsigned).unwrap(),
+        event.signature.as_deref().unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_dir(&auth_path).unwrap();
+    std::fs::write(&auth_path, saved).unwrap();
+    assert!(
+        grants::pending_cards(home.dir.path(), &home.owner.principal_id)
+            .unwrap()
+            .iter()
+            .any(|card| card.request_id == record.request_id)
+    );
+}
+
+#[tokio::test]
+async fn provider_grants_repeat_ask_audit_copy_failure_preserves_approval() {
+    let home = GrantHome::new();
+    home.setup_swap_provider().await;
+    let token = home.install_app(
+        APP_A,
+        json!([
+            {"resource": format!("elastos://{SWAP_SCHEME}/quote"), "actions": ["read"]}
+        ]),
+    );
+    let (status, body) = home
+        .ask(
+            &token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "Repeat ask fixture",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["request_id"].as_str().unwrap();
+    // Runtime-policy approval needs no passkey binding. Keep the fault limited
+    // to the audit copy rather than the separate approver revalidation read.
+    let approved = grants::decide_pending_grant(
+        home.dir.path(),
+        &home.owner.principal_id,
+        None,
+        id,
+        true,
+        |_, _, persist| persist(),
+    )
+    .unwrap();
+    let manifest: CapsuleManifest = serde_json::from_slice(
+        &std::fs::read(
+            home.dir
+                .path()
+                .join("capsules")
+                .join(SWAP_PROVIDER)
+                .join("capsule.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let auth_path = crate::auth::auth_state_path(home.dir.path()).unwrap();
+    std::fs::remove_file(&auth_path).unwrap();
+    std::fs::create_dir(&auth_path).unwrap();
+    let repeated = grants::request_grant(grants::AskGrantInput {
+        data_dir: home.dir.path(),
+        registry: Some(&home.registry),
+        principal_id: &home.owner.principal_id,
+        executable_actor: APP_A,
+        target_capsule: SWAP_PROVIDER,
+        target_role: &CapsuleRole::Provider,
+        interface_id: SWAP_INTERFACE,
+        method: &manifest.interfaces[0].methods[0],
+        reason: "Repeat ask fixture",
+    })
+    .await
+    .unwrap();
+    assert_eq!(repeated, approved);
+    assert_eq!(
+        grants::read_grant(home.dir.path(), id).unwrap().unwrap(),
+        approved
+    );
 }

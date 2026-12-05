@@ -110,6 +110,7 @@ impl ProviderGrantStore {
 pub(crate) enum ProviderGrantRefusal {
     ManifestDenied(serde_json::Value),
     OutOfCeiling(String),
+    NotGranted(String),
     BadRequest(&'static str, String),
     Internal(String),
 }
@@ -377,8 +378,46 @@ fn decision_event(
     })
 }
 
-fn audit_decision(data: &Path, record: &ProviderGrantRecord, decision: &str) -> anyhow::Result<()> {
-    crate::auth::append_audit_event(data, decision_event(record, decision)?)
+fn verify_signed_grant_decision(data: &Path, record: &ProviderGrantRecord) -> anyhow::Result<()> {
+    let ProviderGrantStatus::Granted {
+        by_principal_id,
+        proof_binding_id,
+        ..
+    } = &record.state
+    else {
+        anyhow::bail!("grant is not granted");
+    };
+    let event = record
+        .signed_decision
+        .as_ref()
+        .context("missing grant decision")?;
+    let did = elastos_identity::store::load_optional_existing_did(data)?
+        .context("Home identity is missing")?;
+    anyhow::ensure!(
+        event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA
+            && event.signer_did.as_deref() == Some(did.as_str())
+            && event.event_type == APPROVE_OPERATION
+            && event.result == "approve"
+            && event.principal_id.as_deref() == Some(by_principal_id.as_str())
+            && event.principal_id.as_deref() == Some(record.principal_id.as_str())
+            && event.challenge_id.as_deref() == Some(record.request_id.as_str())
+            && event.capsule_id.as_deref() == Some(record.executable_actor.as_str())
+            && event.proof_binding_id == *proof_binding_id
+            && event.reason == serde_json::to_string(&step_up_request_value(record))?,
+        "grant decision binding"
+    );
+    let signature = event
+        .signature
+        .as_deref()
+        .context("missing grant signature")?;
+    let mut unsigned = event.clone();
+    unsigned.signature = None;
+    crate::crypto::verify_domain_separated_signature(
+        &did,
+        "elastos.audit.event.v1",
+        &serde_json::to_vec(&unsigned)?,
+        signature,
+    )
 }
 
 fn sanitize_reason(raw: &str) -> Result<String, ProviderGrantRefusal> {
@@ -1023,7 +1062,7 @@ pub(crate) async fn request_grant(
     let operation_owned = operation.to_string();
     let approval = provider_method.approval.clone();
     let now = crate::auth::now_ts();
-    let record = ProviderGrantRecord {
+    let mut record = ProviderGrantRecord {
         request_id: new_request_id(),
         principal_id: input.principal_id.to_string(),
         executable_actor: input.executable_actor.to_string(),
@@ -1046,6 +1085,15 @@ pub(crate) async fn request_grant(
             expires_at: now.saturating_add(GRANT_TTL_SECS),
         },
     };
+
+    record.signed_decision = Some(
+        crate::provider_install::sign_decision(
+            input.data_dir,
+            decision_event(&record, "ask")
+                .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?,
+        )
+        .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?,
+    );
 
     enum RequestStoreOutcome {
         ExistingGranted(ProviderGrantRecord),
@@ -1103,8 +1151,7 @@ pub(crate) async fn request_grant(
 
     match first_pass {
         RequestStoreOutcome::Stored(stored) => {
-            audit_decision(input.data_dir, &stored, "ask")
-                .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?;
+            copy_decision_audit(input.data_dir, &stored);
             Ok(stored)
         }
         RequestStoreOutcome::Full => Err(ProviderGrantRefusal::BadRequest(
@@ -1112,12 +1159,13 @@ pub(crate) async fn request_grant(
             "provider grant store has reached its approval capacity".to_string(),
         )),
         RequestStoreOutcome::ExistingGranted(existing) => {
+            verify_signed_grant_decision(input.data_dir, &existing)
+                .map_err(|err| ProviderGrantRefusal::NotGranted(err.to_string()))?;
             let approver_valid = !(existing.approval == AffordanceApprovalMode::User
                 && existing.state_proof_binding_id().is_none())
                 && validate_grant_approver(input.data_dir, &existing).is_ok();
             if approver_valid {
-                audit_decision(input.data_dir, &existing, "ask")
-                    .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?;
+                copy_decision_audit(input.data_dir, &existing);
                 return Ok(existing);
             }
             with_store(input.data_dir, |store| {
@@ -1147,10 +1195,8 @@ pub(crate) async fn request_grant(
                     "provider grant store has reached its approval capacity".to_string(),
                 )
             })
-            .and_then(|stored| {
-                audit_decision(input.data_dir, &stored, "ask")
-                    .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?;
-                Ok(stored)
+            .inspect(|stored| {
+                copy_decision_audit(input.data_dir, stored);
             })
         }
     }
@@ -1204,6 +1250,9 @@ fn record_matches_static_ceiling(
     ctx: &StaticCeilingContext<'_>,
     record: &ProviderGrantRecord,
 ) -> bool {
+    if verify_signed_grant_decision(ctx.data_dir, record).is_err() {
+        return false;
+    }
     if is_system_only_backend_resource(&record.resource) || record.resource.contains('*') {
         return false;
     }
@@ -1632,16 +1681,17 @@ pub(crate) fn active_cards(
     Ok(active
         .into_iter()
         .filter(|record| {
-            resolve_installed_provider_surface(
-                data_dir,
-                principal_id,
-                Some(&record.provider_capsule),
-                &record.scheme,
-            )
-            .is_ok_and(|surface| {
-                surface.manifest_sha256 == record.provider_manifest_sha256
-                    && surface.requires_install_grant == record.requires_install_grant
-            })
+            verify_signed_grant_decision(data_dir, record).is_ok()
+                && resolve_installed_provider_surface(
+                    data_dir,
+                    principal_id,
+                    Some(&record.provider_capsule),
+                    &record.scheme,
+                )
+                .is_ok_and(|surface| {
+                    surface.manifest_sha256 == record.provider_manifest_sha256
+                        && surface.requires_install_grant == record.requires_install_grant
+                })
         })
         .collect())
 }
