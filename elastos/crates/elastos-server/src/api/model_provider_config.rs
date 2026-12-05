@@ -24,6 +24,18 @@ const MODEL_PROVIDER_SECRETS_DIR_NAME: &str = "secrets";
 const HOSTED_DISPLAY_NAME_MAX_BYTES: usize = 80;
 const HOSTED_SECRET_REF_PREFIX: &str = "runtime:model-provider:";
 static MODEL_PROVIDER_CONFIG_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+static MODEL_REFRESH_GATES: OnceLock<HostedHomeGates> = OnceLock::new();
+#[cfg(unix)]
+static MODEL_PROJECTION_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+// Serialize prepare, provider Init and projection publication for one Home.
+// Canonical paths give filesystem aliases the same gate; Weak entries are pruned.
+pub(in crate::api) fn model_refresh_gate(data_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    hosted_home_gate(
+        &MODEL_REFRESH_GATES,
+        &fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()),
+    )
+}
 
 pub(super) type HostedHomeGates = Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>;
 
@@ -418,6 +430,11 @@ pub fn publish_model_offer_projection(
 ) -> anyhow::Result<()> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::DirBuilderExt;
+    // Leaf lock: direct startup publishers share staging-directory ownership.
+    let _projection = MODEL_PROJECTION_MUTEX
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let mut root = data_dir.canonicalize()?;
     for part in ["providers", "model-provider", "admitted"] {
         root.push(part);
@@ -543,6 +560,7 @@ pub async fn model_provider_config(
     provider::BridgeProviderConfig,
     Option<crate::host_lock::FileLock>,
 )> {
+    let _refresh = model_refresh_gate(data_dir).lock_owned().await;
     let (config, worker) = prepare_model_provider_config(data_dir, registry).await?;
     #[cfg(unix)]
     publish_model_offer_projection(
@@ -1720,6 +1738,7 @@ async fn refresh_registered_model_provider(
     let Some(registry) = registry else {
         return Ok(());
     };
+    let _refresh = model_refresh_gate(data_dir).lock_owned().await;
     let (config, _guard) = prepare_model_provider_config(data_dir, registry).await?;
     let config = registry
         .refresh_local_model_configuration(&config)
@@ -2738,6 +2757,320 @@ mod validate_fixture_tests {
 #[cfg(all(test, unix))]
 mod projection_recovery_tests {
     use super::*;
+    #[derive(Default)]
+    struct RecordingInit {
+        calls: std::sync::atomic::AtomicUsize,
+        pause: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+        offers: Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl provider::Provider for RecordingInit {
+        fn name(&self) -> &'static str {
+            "recording-init"
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            vec![]
+        }
+        async fn handle(
+            &self,
+            _: provider::ResourceRequest,
+        ) -> Result<provider::ResourceResponse, provider::ProviderError> {
+            Err(provider::ProviderError::Provider("fixture raw only".into()))
+        }
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, provider::ProviderError> {
+            assert_eq!(request["op"], "init");
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.pause.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+            let offers = request["config"]["extra"]["offers"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let count = offers.len();
+            *self.offers.lock().unwrap() = offers;
+            Ok(serde_json::json!({"status":"ok", "data":{
+                "provider":"model-provider", "protocol_version":"elastos.model-provider/v1",
+                "offers_ready":count
+            }}))
+        }
+    }
+
+    async fn save_fixture(
+        home: &Path,
+        registry: &provider::ProviderRegistry,
+        id: &str,
+    ) -> anyhow::Result<AiProviderStatus> {
+        save_hosted_offer(
+            home,
+            Some(registry),
+            HostedOfferSave {
+                provider: HostedAiProvider::OpenRouter,
+                api_key: "fixture-key",
+                model: "fixture/model",
+                expected_response_model: None,
+                privacy: None,
+                name: "Fixture",
+                instance_id: Some(id),
+            },
+        )
+        .await
+    }
+
+    fn assert_projection_matches_config(home: &Path, recorder: &RecordingInit) {
+        let ids = |offers: &[serde_json::Value]| -> std::collections::BTreeSet<String> {
+            offers
+                .iter()
+                .map(|o| o["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let expected = ids(&load_model_provider_operator_offers(home).unwrap());
+        assert_eq!(ids(&recorder.offers.lock().unwrap()), expected);
+        let root = home.join("providers/model-provider");
+        let projected: std::collections::BTreeSet<_> = fs::read_dir(root.join("admitted"))
+            .unwrap()
+            .map(|entry| {
+                let value: serde_json::Value =
+                    serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap();
+                value["offer_id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(projected, expected);
+        assert!(fs::read_dir(root).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("projection-")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_hosted_refresh_keeps_projection_and_init_in_config_order() {
+        for remove in [false, true] {
+            for alias in [false, true] {
+                let home = tempfile::tempdir().unwrap();
+                let links = tempfile::tempdir().unwrap();
+                let canonical = home.path().canonicalize().unwrap();
+                let other = if alias {
+                    let link = links.path().join("home");
+                    std::os::unix::fs::symlink(&canonical, &link).unwrap();
+                    link
+                } else {
+                    canonical.clone()
+                };
+                let registry = Arc::new(provider::ProviderRegistry::new());
+                let recorder = Arc::new(RecordingInit::default());
+                registry
+                    .register_sub_provider("model", recorder.clone())
+                    .await
+                    .unwrap();
+                save_fixture(
+                    &canonical,
+                    &registry,
+                    "model:hosted-00000000000000000000000000000001",
+                )
+                .await
+                .unwrap();
+                recorder
+                    .pause
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let first = tokio::spawn({
+                    let registry = registry.clone();
+                    let home = canonical.clone();
+                    async move {
+                        save_fixture(
+                            &home,
+                            &registry,
+                            "model:hosted-00000000000000000000000000000002",
+                        )
+                        .await
+                    }
+                });
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    recorder.entered.notified(),
+                )
+                .await
+                .unwrap();
+                // Hold publication on a separate thread, so the async test can
+                // observe whether a second Init overtakes the first projection.
+                let (release, hold) = std::sync::mpsc::channel::<()>();
+                let (ready, waiting) = tokio::sync::oneshot::channel();
+                let publisher = std::thread::spawn(move || {
+                    let _projection = MODEL_PROJECTION_MUTEX
+                        .get_or_init(|| Mutex::new(()))
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let _ = ready.send(());
+                    // A failed assertion also releases this fixture's lock.
+                    let _ = hold.recv_timeout(std::time::Duration::from_secs(5));
+                });
+                waiting.await.unwrap();
+                let second = tokio::spawn({
+                    let registry = registry.clone();
+                    async move {
+                        if remove {
+                            remove_hosted_offer(
+                                &other,
+                                Some(&registry),
+                                "model:hosted-00000000000000000000000000000001",
+                            )
+                            .await
+                        } else {
+                            save_fixture(
+                                &other,
+                                &registry,
+                                "model:hosted-00000000000000000000000000000003",
+                            )
+                            .await
+                        }
+                    }
+                });
+                // The second writer changes config while first Init is in flight.
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let offers = load_model_provider_operator_offers(&canonical).unwrap();
+                        let changed = if remove {
+                            !offers
+                                .iter()
+                                .any(|o| o["id"] == "model:hosted-00000000000000000000000000000001")
+                        } else {
+                            offers
+                                .iter()
+                                .any(|o| o["id"] == "model:hosted-00000000000000000000000000000003")
+                        };
+                        if changed {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                recorder.resume.notify_one();
+                let overtook = tokio::time::timeout(std::time::Duration::from_millis(100), async {
+                    while recorder.calls.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .is_ok();
+                drop(release);
+                publisher.join().unwrap();
+                first.await.unwrap().unwrap();
+                second.await.unwrap().unwrap();
+                assert!(!overtook, "second Init overtook the first projection");
+                assert_projection_matches_config(&canonical, &recorder);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_hosted_saves_and_removals_without_or_with_idle_inventory() {
+        for inventory in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let home = Arc::new(home);
+            if inventory {
+                let dir = home.path().join("model-preparation");
+                fs::create_dir(&dir).unwrap();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(dir.join("lock"))
+                    .unwrap();
+            }
+            let registry = Arc::new(provider::ProviderRegistry::new());
+            let recorder = Arc::new(RecordingInit::default());
+            registry
+                .register_sub_provider("model", recorder.clone())
+                .await
+                .unwrap();
+            let barrier = Arc::new(tokio::sync::Barrier::new(4));
+            let mut workers = Vec::new();
+            for worker in 0..4 {
+                let home = home.clone();
+                let registry = registry.clone();
+                let barrier = barrier.clone();
+                workers.push(tokio::spawn(async move {
+                    let id = format!("model:hosted-{:032x}", worker + 16);
+                    barrier.wait().await;
+                    for _ in 0..8 {
+                        save_fixture(home.path(), &registry, &id).await.unwrap();
+                        remove_hosted_offer(home.path(), Some(&registry), &id)
+                            .await
+                            .unwrap();
+                    }
+                    save_fixture(home.path(), &registry, &id).await.unwrap();
+                }));
+            }
+            for worker in workers {
+                worker.await.unwrap();
+            }
+            assert_projection_matches_config(home.path(), &recorder);
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_preparation_worker_preserves_projection_and_pending_error() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = provider::ProviderRegistry::new();
+        let recorder = Arc::new(RecordingInit::default());
+        registry
+            .register_sub_provider("model", recorder.clone())
+            .await
+            .unwrap();
+        save_fixture(
+            home.path(),
+            &registry,
+            "model:hosted-00000000000000000000000000000001",
+        )
+        .await
+        .unwrap();
+        let admitted = home.path().join("providers/model-provider/admitted");
+        let path = fs::read_dir(&admitted)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let before = fs::read(&path).unwrap();
+        let dir = home.path().join("model-preparation");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("lock"))
+            .unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("worker"))
+            .unwrap();
+        let _worker = crate::host_lock::FileLock::try_exclusive(file).unwrap();
+        let error = save_fixture(
+            home.path(),
+            &registry,
+            "model:hosted-00000000000000000000000000000004",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "model activation pending");
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(fs::read_dir(admitted).unwrap().count(), 1);
+    }
+
     struct RefusedInit;
     #[async_trait::async_trait]
     impl provider::Provider for RefusedInit {

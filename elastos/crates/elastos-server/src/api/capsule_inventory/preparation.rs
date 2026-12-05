@@ -1684,6 +1684,24 @@ async fn activate_admitted_model_cached(
     current_entry(data_dir, &record)?;
     let mut config = crate::api::model_provider_bridge_config(data_dir)?;
     append_admitted_model_offers_cached(data_dir, registry, &mut config, worker, verified).await?;
+    let _refresh = super::super::model_provider_config::model_refresh_gate(data_dir)
+        .lock_owned()
+        .await;
+    // Hashing stays outside refresh ownership. Compose the verified local
+    // descriptors with the latest operator offers after taking the gate.
+    let current = crate::api::model_provider_bridge_config(data_dir)?;
+    let admitted = config.extra["runtime_admitted_offers"]
+        .as_array()
+        .context("model admissions unavailable")?;
+    let local: Vec<_> = config.extra["offers"]
+        .as_array()
+        .context("model offers unavailable")?
+        .iter()
+        .filter(|offer| admitted.iter().any(|a| a["offer_id"] == offer["id"]))
+        .cloned()
+        .collect();
+    config.extra["offers"] = current.extra["offers"].clone();
+    config.extra["offers"].as_array_mut().unwrap().extend(local);
     preserve_active_model_offers(data_dir, registry, &mut config).await?;
     revalidate()?;
     ensure!(
@@ -2086,6 +2104,9 @@ async fn start_owner_reclaim(
     }
     let retirement = state.retirement.clone().unwrap();
     drop(inventory);
+    let _refresh = super::super::model_provider_config::model_refresh_gate(data_dir)
+        .lock_owned()
+        .await;
     let live = registry.local_model_offers().await?;
     ensure!(
         live.iter()
@@ -2248,6 +2269,9 @@ async fn prepare_capacity(
             }
         };
         if retirement.phase == RetirementPhase::WithdrawalPending {
+            let _refresh = super::super::model_provider_config::model_refresh_gate(data_dir)
+                .lock_owned()
+                .await;
             let mut config = {
                 let inventory = Inventory::open(data_dir, false)?;
                 let state = inventory.load()?;
@@ -3960,6 +3984,9 @@ pub async fn settle_pending_model_startup(
     );
     let activation = owner.activation.as_ref().unwrap();
     activation.check_root(data_dir, owner)?;
+    let _refresh = super::super::model_provider_config::model_refresh_gate(data_dir)
+        .lock_owned()
+        .await;
     let mut proposed = config.clone();
     let offers = proposed.extra["offers"]
         .as_array_mut()
