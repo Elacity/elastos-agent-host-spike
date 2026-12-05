@@ -825,6 +825,9 @@ async fn an_update_closes_over_the_next_release_in_private_staging() {
         fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
             Ok(())
         }
+        fn download_plan(&self, _completed: u64, _total: Option<u64>) -> anyhow::Result<()> {
+            Ok(())
+        }
         fn plan(
             &self,
             _: String,
@@ -942,6 +945,9 @@ fn root_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
 struct IdleOwner;
 impl crate::update::RestartOwner for IdleOwner {
     fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn download_plan(&self, _completed: u64, _total: Option<u64>) -> anyhow::Result<()> {
         Ok(())
     }
     fn plan(

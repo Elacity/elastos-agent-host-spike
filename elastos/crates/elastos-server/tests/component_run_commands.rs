@@ -203,6 +203,8 @@ fn documented_stage_then_run_and_explicit_development_commands() {
 
 /// Operator coordinates the CLI accepts as live: a loopback health answer and
 /// this test's own pid, as home_storage_default's Component row writes them.
+/// Since v2.0.2 a blank attach secret never proves a Runtime, so the file
+/// names one and the stand-in answers the attach call with 200 as well.
 fn live_operator_coords(data_dir: &Path) {
     use std::io::Read;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -215,7 +217,7 @@ fn live_operator_coords(data_dir: &Path) {
             let _ = stream.write_all(ok);
         }
     });
-    let coords = serde_json::json!({"api_url": api_url, "attach_secret": "",
+    let coords = serde_json::json!({"api_url": api_url, "attach_secret": "component-run-row",
         "pid": std::process::id(), "runtime_kind": "operator"});
     fs::write(data_dir.join("runtime-coords.json"), coords.to_string()).unwrap();
 }

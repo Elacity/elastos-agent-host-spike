@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-bundle-identity"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "elastos-bundle-identity-windows-handle",
  "elastos-common",
@@ -415,17 +415,19 @@ dependencies = [
 
 [[package]]
 name = "elastos-bundle-identity-windows-handle"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "elastos-common"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
+ "errno",
  "hex",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -434,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-identity"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -686,9 +688,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "linux-raw-sys"

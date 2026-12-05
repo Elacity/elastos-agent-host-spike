@@ -726,7 +726,8 @@ fn closed_list_rejects_bad_rows() {
 
 /// OPEN (P2-3 and P2-10): report both directions of manifest/action drift.
 /// The manifest scan walks the repository (see `manifests`); today it finds
-/// 19 first-party provider manifests, including
+/// 15 first-party provider manifests (v2.0.2 deleted the four legacy
+/// decrypt, drm, key and rights provider manifests), including
 /// `elastos/capsules/localhost-provider/capsule.json` with its seven
 /// localhost operations.
 #[test]
@@ -742,7 +743,9 @@ fn declared_versus_mapped_open() {
     println!("OPEN mapped-only {}: {mapped_only:?}", mapped_only.len());
     assert_eq!(declared_only.len(), 0);
     // connect, get_ticket, and remember_peer are crate-private and unmapped.
-    assert_eq!(mapped_only.len(), 68);
+    // v2.0.2: the 24 mapped-only legacy decrypt/drm/key/rights pairs left
+    // with their schemes; `object/download_owned_copy` is new and mapped-only.
+    assert_eq!(mapped_only.len(), 45);
 }
 
 fn is_file_operation(scheme: &str, op: &str) -> bool {
@@ -750,7 +753,8 @@ fn is_file_operation(scheme: &str, op: &str) -> bool {
         "localhost" | "webspace" => op != "ping",
         "object" => !matches!(op, "status" | "events" | "buy" | "list_runtime_custody"),
         "content" => op != "status",
-        "ipfs" => !matches!(op, "status" | "health"),
+        // `ensure_started` starts the IPFS node; it reads or stores no file.
+        "ipfs" => !matches!(op, "status" | "health" | "ensure_started"),
         "block-graph" | "operator-drive-adapter" => op != "status",
         "launch" => true,
         _ => false,
@@ -772,8 +776,11 @@ fn file_operations_first() {
         all.len(),
         all.len() - file.len()
     );
-    assert_eq!(file.len(), 61);
-    assert_eq!(all.len() - file.len(), 129);
+    // v2.0.2: `object/download_owned_copy` joins the file operations;
+    // `ipfs/ensure_started` and the 36 retired legacy pairs are not file
+    // operations.
+    assert_eq!(file.len(), 62);
+    assert_eq!(all.len() - file.len(), 94);
 }
 
 /// OPEN (P2-10): today the proxy refuses a scheme/operation without a Runtime
@@ -1026,9 +1033,10 @@ fn not_dispatchable(
 /// provider_resource.rs, and prints the count next to layer 2's total so the
 /// headline number is not over-read.
 ///
-/// Today's 40: `drm` 7, `key` 7, `decrypt` 6 and `rights` 4 share the
-/// nine-operation `read_only_provider_action` helper, but each scheme's
-/// builder accepts fewer (provider_resource.rs:808-846) — 24 pairs. `did` 6
+/// Today's 16. (Until v2.0.2 it was 40: `drm` 7, `key` 7, `decrypt` 6 and
+/// `rights` 4 shared the nine-operation `read_only_provider_action` helper
+/// with smaller builders; v2.0.2 retired those four schemes from both the
+/// action map and the builder, so those 24 pairs are gone.) `did` 6
 /// are operations in `execute_op_required_action` that `did_resource` does
 /// not build (chat_completions, health, list_backends, list_models, ping,
 /// status); the did manifest declares only the eight buildable ones.
@@ -1063,18 +1071,6 @@ fn mapped_but_not_dispatchable_today() {
     let expected: BTreeMap<String, BTreeSet<String>> = [
         ("browser-engine", ["readiness"].as_slice()),
         (
-            "decrypt",
-            [
-                "can_download",
-                "can_stream",
-                "has_access_by_content_id",
-                "is_subscription_active",
-                "open",
-                "release",
-            ]
-            .as_slice(),
-        ),
-        (
             "did",
             [
                 "chat_completions",
@@ -1085,36 +1081,6 @@ fn mapped_but_not_dispatchable_today() {
                 "status",
             ]
             .as_slice(),
-        ),
-        (
-            "drm",
-            [
-                "can_download",
-                "can_stream",
-                "has_access_by_content_id",
-                "is_subscription_active",
-                "open_session",
-                "release",
-                "render",
-            ]
-            .as_slice(),
-        ),
-        (
-            "key",
-            [
-                "can_download",
-                "can_stream",
-                "has_access_by_content_id",
-                "is_subscription_active",
-                "open",
-                "open_session",
-                "render",
-            ]
-            .as_slice(),
-        ),
-        (
-            "rights",
-            ["open", "open_session", "release", "render"].as_slice(),
         ),
         (
             "webspace",
@@ -1132,7 +1098,7 @@ fn mapped_but_not_dispatchable_today() {
         )
     })
     .collect();
-    assert_eq!(pairs(&table).len(), 190);
-    assert_eq!(total, 40);
+    assert_eq!(pairs(&table).len(), 156);
+    assert_eq!(total, 16);
     assert_eq!(gap, expected);
 }
