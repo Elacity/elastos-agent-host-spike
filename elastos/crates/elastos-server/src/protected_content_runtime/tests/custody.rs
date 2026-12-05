@@ -14,22 +14,8 @@ async fn protected_provider_startup_timeout_sends_shutdown_and_reaps_child() {
         let (binary, pid_file, request_log, status_signal, status_release) =
             write_blocking_protected_status_provider(temp.path(), provider);
         let registry = Arc::new(ProviderRegistry::new());
-        settle_registry_on_test_release(
-            &_heavy,
-            &registry,
-            &[
-                CUSTODY_PROVIDER_ID,
-                PROTECT_PROVIDER_ID,
-                PROTECTED_CONTENT_DECRYPT_PROVIDER_ID,
-            ],
-        );
-        let task_registry = registry.clone();
-        let task_data_dir = data_dir.clone();
-        let registration = tokio::spawn(async move {
-            provider
-                .register(&task_registry, &binary, &task_data_dir)
-                .await
-        });
+        let registration = provider.register_on_current_runtime(&registry, &binary, &data_dir);
+        tokio::pin!(registration);
 
         let mut signal = fs::OpenOptions::new()
             .read(true)
@@ -37,7 +23,7 @@ async fn protected_provider_startup_timeout_sends_shutdown_and_reaps_child() {
             .open(&status_signal)
             .unwrap();
         let mut marker = [0u8; 1];
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let status_seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 match signal.read(&mut marker) {
                     Ok(1) => break,
@@ -47,8 +33,16 @@ async fn protected_provider_startup_timeout_sends_shutdown_and_reaps_child() {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        })
-        .await
+        });
+        tokio::select! {
+            result = status_seen => result,
+            result = &mut registration => {
+                if result.is_ok() {
+                    registry.unregister_runtime_provider_target(provider.target()).await.unwrap();
+                }
+                panic!("{provider:?}: registration finished before status was released: {result:?}");
+            }
+        }
         .unwrap_or_else(|_| panic!("{provider:?}: child did not signal its status request"));
         assert_eq!(marker, [b'x']);
         let mut release = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -68,28 +62,40 @@ async fn protected_provider_startup_timeout_sends_shutdown_and_reaps_child() {
         })
         .await
         .unwrap_or_else(|_| panic!("{provider:?}: child did not open its status release pipe"));
-        // Setup uses the persistent I/O clock. Wait on that clock's real
-        // deadline; advancing the caller's virtual clock cannot expire it.
-        let release_status = tokio::spawn(async move {
-            let elapsed = tokio::time::timeout(
-                PROTECTED_CONTENT_PROVIDER_STATUS_TIMEOUT + std::time::Duration::from_millis(1),
-                std::future::pending::<()>(),
-            )
-            .await;
-            assert!(elapsed.is_err());
-            release.write_all(b"x").unwrap();
-        });
-        tokio::task::yield_now().await;
-        tokio::time::timeout(std::time::Duration::from_secs(10), release_status)
-            .await
-            .unwrap_or_else(|_| panic!("{provider:?}: status release task did not finish"))
-            .unwrap();
+        // The child has received status and is blocked on the FIFO. Both the
+        // status deadline and this clock now belong to the test executor.
+        tokio::time::pause();
+        tokio::time::advance(
+            PROTECTED_CONTENT_PROVIDER_STATUS_TIMEOUT + std::time::Duration::from_millis(1),
+        )
+        .await;
+        // Poll registration ourselves so the expired status deadline is observed
+        // before the child can answer; executor scheduling cannot reverse it.
+        let premature = futures_lite::future::poll_once(registration.as_mut()).await;
+        // Shutdown must use real time while the child is released and reaped.
+        tokio::time::resume();
+        release.write_all(b"x").unwrap();
+        drop(release);
+        if let Some(result) = premature {
+            if result.is_ok() {
+                registry
+                    .unregister_runtime_provider_target(provider.target())
+                    .await
+                    .unwrap();
+            }
+            panic!("{provider:?}: registration finished before status release: {result:?}");
+        }
 
         let error = tokio::time::timeout(std::time::Duration::from_secs(20), registration)
             .await
-            .unwrap_or_else(|_| panic!("{provider:?}: startup shutdown/reap did not finish"))
-            .unwrap()
-            .unwrap_err();
+            .unwrap_or_else(|_| panic!("{provider:?}: startup shutdown/reap did not finish"));
+        if error.is_ok() {
+            registry
+                .unregister_runtime_provider_target(provider.target())
+                .await
+                .unwrap();
+        }
+        let error = error.unwrap_err();
         assert!(
             error.to_string().contains("status timed out"),
             "{provider:?}: {error}"
@@ -113,7 +119,6 @@ async fn protected_provider_startup_timeout_sends_shutdown_and_reaps_child() {
 #[cfg(unix)]
 #[test]
 fn runtime_custody_composition_loads_valid_owner_only_config_with_local_and_carrier_routes() {
-    let _heavy = crate::test_support::enter_heavy_test_blocking();
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
@@ -179,15 +184,6 @@ fn runtime_custody_composition_loads_valid_owner_only_config_with_local_and_carr
     ));
 
     let registry = Arc::new(ProviderRegistry::new());
-    settle_registry_on_test_release(
-        &_heavy,
-        &registry,
-        &[
-            CUSTODY_PROVIDER_ID,
-            PROTECT_PROVIDER_ID,
-            PROTECTED_CONTENT_DECRYPT_PROVIDER_ID,
-        ],
-    );
     let composition = load_runtime_custody_composition(&data_dir, registry)
         .unwrap()
         .unwrap();

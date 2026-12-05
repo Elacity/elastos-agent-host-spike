@@ -3438,28 +3438,30 @@ impl ProtectedStartupProvider {
         binary: &Path,
         data_dir: &Path,
     ) -> anyhow::Result<()> {
+        crate::test_support::on_provider_runtime(
+            self.register_on_current_runtime(registry, binary, data_dir),
+        )
+        .await
+    }
+
+    pub(super) async fn register_on_current_runtime(
+        self,
+        registry: &Arc<ProviderRegistry>,
+        binary: &Path,
+        data_dir: &Path,
+    ) -> anyhow::Result<()> {
         match self {
-            Self::Protect => {
-                crate::test_support::on_provider_runtime(register_protect_provider(
-                    registry, binary,
-                ))
-                .await
-            }
+            Self::Protect => register_protect_provider(registry, binary).await,
             Self::Custody => {
                 // #388 A1: a custody node Home is a WCI-operated host.
                 crate::host_trust::seed_for_test(data_dir, true);
-                crate::test_support::on_provider_runtime(register_custody_provider(
-                    registry, binary, data_dir,
-                ))
-                .await
+                register_custody_provider(registry, binary, data_dir).await
             }
             Self::Decrypt => {
-                crate::test_support::on_provider_runtime(
-                    register_protected_content_decrypt_provider(
-                        registry,
-                        binary,
-                        runtime_operation_issuer_for_seed(0x41),
-                    ),
+                register_protected_content_decrypt_provider(
+                    registry,
+                    binary,
+                    runtime_operation_issuer_for_seed(0x41),
                 )
                 .await
             }

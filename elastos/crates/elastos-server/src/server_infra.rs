@@ -7529,6 +7529,8 @@ fn main() {
             return;
         }
 
+        #[cfg(unix)]
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let _guard = LocalAppsGuard::lock();
         let device_key = [0x52; 32];
         let file_key = expected_localhost_file_key(&device_key);
@@ -14767,14 +14769,14 @@ fn main() {
     /// standing in for a kubo-backed ipfs-provider install.
     #[cfg(unix)]
     #[cfg(feature = "product-bundle")]
-    fn write_mock_ipfs_provider(temp: &TempDir) -> PathBuf {
-        let bin_dir = temp.path().join("mock-bin");
+    fn write_mock_ipfs_provider(temp: &Path) -> PathBuf {
+        let bin_dir = temp.join("mock-bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let path = bin_dir.join("ipfs-provider");
         crate::test_support::write_from_child(
             &path,
             format!(
-                "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '{{\"status\":\"ok\",\"data\":{{\"cid\":\"%s\"}}}}\\n' '{PROVIDER_HOST_TEST_CID}'\ndone\n"
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in *'\"op\":\"shutdown\"'*) printf '{{\"status\":\"ok\"}}\\n'; exit 0 ;; esac\n  printf '{{\"status\":\"ok\",\"data\":{{\"cid\":\"%s\"}}}}\\n' '{PROVIDER_HOST_TEST_CID}'\ndone\n"
             ),
             0o700,
         );
@@ -14832,6 +14834,112 @@ fn main() {
         })
     }
 
+    #[cfg(all(unix, feature = "product-bundle"))]
+    async fn settle_provider_host_registry(
+        registry: &Arc<provider::ProviderRegistry>,
+    ) -> anyhow::Result<()> {
+        let mut errors = Vec::new();
+        for target in ["custody", "custody-pool"] {
+            if let Err(error) = registry.unregister_runtime_provider_target(target).await {
+                errors.push(format!("{target}: {error}"));
+            }
+        }
+        for target in ["content", "ipfs"] {
+            if let Err(error) = registry.unregister_sub_provider(target).await {
+                errors.push(format!("{target}: {error}"));
+            }
+        }
+        anyhow::ensure!(
+            errors.is_empty(),
+            "provider host cleanup: {}",
+            errors.join("; ")
+        );
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "product-bundle"))]
+    #[tokio::test]
+    async fn provider_host_cleanup_reports_errors_and_reaps_all_sub_providers() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        for fail_content_shutdown in [false, true] {
+            let temp = Arc::new(TempDir::new().unwrap());
+            let registry = Arc::new(provider::ProviderRegistry::new());
+            let settling = registry.clone();
+            let temp_hold = temp.clone();
+            heavy.on_release(async move {
+                let result = settle_provider_host_registry(&settling).await;
+                drop(temp_hold);
+                result.unwrap();
+            });
+            let mut pids = Vec::new();
+            for target in ["content", "ipfs"] {
+                let root = temp.path().join(target);
+                fs::create_dir_all(&root).unwrap();
+                let binary = write_mock_ipfs_provider(&root);
+                let pid_file = temp.path().join(format!("{target}.pid"));
+                let mut script = fs::read_to_string(&binary).unwrap().replacen(
+                    "#!/bin/sh\n",
+                    &format!(
+                        "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\n",
+                        pid_file.display()
+                    ),
+                    1,
+                );
+                if fail_content_shutdown && target == "content" {
+                    script = script.replace(
+                        r#"{"status":"ok"}"#,
+                        r#"{"status":"error","code":"shutdown_failed","message":"denied"}"#,
+                    );
+                }
+                crate::test_support::write_from_child(&binary, script, 0o700);
+                let bridge = Arc::new(
+                    crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
+                        &crate::test_support::fixture_executable(&binary),
+                        Default::default(),
+                    ))
+                    .await
+                    .unwrap(),
+                );
+                registry
+                    .register_sub_provider(
+                        target,
+                        Arc::new(provider::CapsuleProvider::with_scheme(bridge, target)),
+                    )
+                    .await
+                    .unwrap();
+                registry
+                    .send_raw(target, &serde_json::json!({"op":"status"}))
+                    .await
+                    .unwrap();
+                pids.push(read_pid(&pid_file));
+            }
+            let result = settle_provider_host_registry(&registry).await;
+            let reaped_by_helper = pids.iter().all(|pid| {
+                let result = unsafe { libc::kill(*pid, 0) };
+                result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            });
+            // Preserve process cleanup even when a regression breaks the helper.
+            for target in ["content", "ipfs"] {
+                registry.unregister_sub_provider(target).await.unwrap();
+            }
+            for pid in pids {
+                assert_pid_absent(pid);
+            }
+            assert!(
+                reaped_by_helper,
+                "cleanup must reap every child before returning"
+            );
+            if fail_content_shutdown {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("content"), "{error}");
+                assert!(error.contains("shutdown_failed"), "{error}");
+            } else {
+                result.unwrap();
+            }
+            settle_provider_host_registry(&registry).await.unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[cfg(feature = "product-bundle")]
@@ -14839,7 +14947,7 @@ fn main() {
         let _heavy = crate::test_support::enter_heavy_test().await;
         let custody_binary = required_provider_host_test_binary(PROVIDER_HOST_TEST_CUSTODY_BIN_ENV);
         for config in [None, Some("protected_content = false\n")] {
-            let temp = TempDir::new().unwrap();
+            let temp = Arc::new(TempDir::new().unwrap());
             let data_dir = provisioned_provider_host_data_dir(&temp);
             let config_path = data_dir.join("config.toml");
             match config {
@@ -14858,15 +14966,19 @@ fn main() {
                     .await
                     .unwrap();
             let settling = host.registry().clone();
+            let temp_hold = temp.clone();
             _heavy.on_release(async move {
-                for target in ["custody", "content", "ipfs"] {
-                    let _ = settling.unregister_runtime_provider_target(target).await;
-                }
+                let result = settle_provider_host_registry(&settling).await;
+                drop(temp_hold);
+                result.unwrap();
             });
             let status = host
                 .registry()
                 .invoke_provider(custody_status_invocation())
                 .await;
+            settle_provider_host_registry(host.registry())
+                .await
+                .unwrap();
             host.shutdown().await.unwrap();
             assert!(matches!(
                 status,
@@ -14881,7 +14993,7 @@ fn main() {
     async fn provider_host_registers_custody_plane_and_publishes_ready_receipt_without_http() {
         let _heavy = crate::test_support::enter_heavy_test().await;
         let custody_binary = required_provider_host_test_binary(PROVIDER_HOST_TEST_CUSTODY_BIN_ENV);
-        let temp = TempDir::new().unwrap();
+        let temp = Arc::new(TempDir::new().unwrap());
         let data_dir = provisioned_provider_host_data_dir(&temp);
         let custody_binary = install_signed_custody_provider(&data_dir, &custody_binary);
 
@@ -14898,10 +15010,11 @@ fn main() {
             .await
             .unwrap();
         let settling = host.registry().clone();
+        let temp_hold = temp.clone();
         _heavy.on_release(async move {
-            for target in ["custody", "content", "ipfs"] {
-                let _ = settling.unregister_runtime_provider_target(target).await;
-            }
+            let result = settle_provider_host_registry(&settling).await;
+            drop(temp_hold);
+            result.unwrap();
         });
         let receipt_path = host.receipt_path().to_path_buf();
 
@@ -14937,6 +15050,9 @@ fn main() {
         assert!(!data_dir.join("ca.pem").exists());
         assert!(!data_dir.join("runtime-coords.json").exists());
 
+        settle_provider_host_registry(host.registry())
+            .await
+            .unwrap();
         host.shutdown().await.unwrap();
         assert!(!receipt_path.exists());
     }
@@ -14947,9 +15063,9 @@ fn main() {
     async fn provider_host_with_content_replica_set_answers_custody_and_content_targets() {
         let _heavy = crate::test_support::enter_heavy_test().await;
         let custody_binary = required_provider_host_test_binary(PROVIDER_HOST_TEST_CUSTODY_BIN_ENV);
-        let temp = TempDir::new().unwrap();
+        let temp = Arc::new(TempDir::new().unwrap());
         let data_dir = provisioned_provider_host_data_dir(&temp);
-        let ipfs_binary = write_mock_ipfs_provider(&temp);
+        let ipfs_binary = write_mock_ipfs_provider(temp.path());
         let installed = install_signed_providers(
             &data_dir,
             &[
@@ -14975,10 +15091,11 @@ fn main() {
             .await
             .unwrap();
         let settling = host.registry().clone();
+        let temp_hold = temp.clone();
         _heavy.on_release(async move {
-            for target in ["custody", "content", "ipfs"] {
-                let _ = settling.unregister_runtime_provider_target(target).await;
-            }
+            let result = settle_provider_host_registry(&settling).await;
+            drop(temp_hold);
+            result.unwrap();
         });
         let receipt: serde_json::Value =
             serde_json::from_slice(&fs::read(host.receipt_path()).unwrap()).unwrap();
@@ -15016,6 +15133,9 @@ fn main() {
             "carrier_exact_import"
         );
 
+        settle_provider_host_registry(host.registry())
+            .await
+            .unwrap();
         host.shutdown().await.unwrap();
     }
 
@@ -15317,6 +15437,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_model_startup_starts_provider_through_the_egress_filtered_spawn() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         let probe = staged_model_probe();
         let root = probe.root.clone();
         let Output {

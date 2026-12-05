@@ -2593,6 +2593,7 @@ fn dash_directory_check_accepts_the_package_and_refuses_every_deviation() {
 #[cfg(unix)]
 #[tokio::test]
 async fn object_publish_streams_an_object_above_the_old_cap() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let fixture = object_mint_fixture("person:local:object-80mib", 80 * 1024 * 1024, None).await;
     let facts = publish_runtime_custody_library_object_content(
         &fixture.harness.data_dir,
