@@ -11,6 +11,7 @@ import {
   armSmokeDeadline,
   behaviourInputsDir,
   classifyBrowserCrash,
+  launchPersistentContextWithRetry,
   parsePositiveMs,
   playwrightCoreDir,
   productSmokeLaunchOptions,
@@ -424,4 +425,63 @@ test("the smoke runs through a symlinked path instead of exiting 0 silently", as
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+for (const reason of ["process exit signal=SIGSEGV", "Target page, context or browser has been closed"]) {
+  test(`persistent launch retries once after ${reason}`, async (t) => {
+    const profile = mkdtempSync(join(tmpdir(), "persistent-launch-retry-"));
+    t.after(() => rmSync(profile, { recursive: true, force: true }));
+    const logs = [];
+    t.mock.method(console, "error", (message) => logs.push(message));
+    const context = {};
+    const options = { headless: true };
+    let calls = 0;
+    let failedAt;
+    const chromium = {
+      async launchPersistentContext(actualProfile, actualOptions) {
+        calls += 1;
+        assert.equal(actualProfile, profile);
+        assert.equal(actualOptions, options);
+        if (calls === 1) {
+          writeFileSync(join(profile, "crashed-profile"), "stale");
+          failedAt = Date.now();
+          throw new Error(reason);
+        }
+        assert.ok(Date.now() - failedAt >= 2000);
+        assert.deepEqual(readdirSync(profile), []);
+        return context;
+      },
+    };
+    assert.equal(await launchPersistentContextWithRetry(chromium, profile, options), context);
+    assert.equal(calls, 2);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /Retrying/);
+    assert.ok(logs[0].includes(reason.includes("SIGSEGV") ? "signal=SIGSEGV" : reason));
+  });
+}
+
+test("persistent launch throws the second crash unchanged", async (t) => {
+  const profile = mkdtempSync(join(tmpdir(), "persistent-launch-retry-"));
+  t.after(() => rmSync(profile, { recursive: true, force: true }));
+  const logs = [];
+  t.mock.method(console, "error", (message) => logs.push(message));
+  const errors = [new Error("signal=SIGSEGV"), new Error("signal=SIGSEGV")];
+  let calls = 0;
+  const chromium = { async launchPersistentContext() { throw errors[calls++]; } };
+  await assert.rejects(launchPersistentContextWithRetry(chromium, profile, {}), (error) => error === errors[1]);
+  assert.equal(calls, 2);
+  assert.equal(logs.length, 1);
+});
+
+test("persistent launch throws other errors unchanged without retry", async (t) => {
+  const profile = mkdtempSync(join(tmpdir(), "persistent-launch-retry-"));
+  t.after(() => rmSync(profile, { recursive: true, force: true }));
+  const logs = [];
+  t.mock.method(console, "error", (message) => logs.push(message));
+  const original = new Error("Timeout 30000ms exceeded");
+  let calls = 0;
+  const chromium = { async launchPersistentContext() { calls += 1; throw original; } };
+  await assert.rejects(launchPersistentContextWithRetry(chromium, profile, {}), (error) => error === original);
+  assert.equal(calls, 1);
+  assert.deepEqual(logs, []);
 });

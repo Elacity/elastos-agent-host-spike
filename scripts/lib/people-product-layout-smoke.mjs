@@ -3,7 +3,7 @@
 // assertions. scripts/people-product-layout-smoke.mjs is the executable entry;
 // the unit tests import runLayoutSmokeAttempt from this module.
 import { createServer } from "node:http";
-import { productSmokeLaunchOptions, requireProductSmokePlaywright, armSmokeDeadline, parsePositiveMs, runWithBrowserCrashRetry, watchBrowserDisconnect, SmokeAssertionError } from "../product-smoke-browser.mjs";
+import { launchPersistentContextWithRetry, productSmokeLaunchOptions, requireProductSmokePlaywright, armSmokeDeadline, parsePositiveMs, runWithBrowserCrashRetry, watchBrowserDisconnect, SmokeAssertionError } from "../product-smoke-browser.mjs";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
@@ -922,7 +922,7 @@ export async function runLayoutSmokeAttempt({
   trace,
   markCrashed,
   active,
-  launchPersistentContext = (profile, options) => productSmokeChromium().launchPersistentContext(profile, options),
+  launchPersistentContext = (profile, options) => launchPersistentContextWithRetry(productSmokeChromium(), profile, options),
 }) {
   const profile = await mkdtemp(join(tmpdir(), "elastos-people-layout-"));
   active.profile = profile;

@@ -7,6 +7,7 @@
 
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -75,6 +76,22 @@ export function productSmokeLaunchOptions(env = process.env, resolveChromium = p
   if (executablePath && existsSync(executablePath)) return { executablePath };
   return {};
 }
+// Retry only a failed launch. Keep the profile path so callers retain ownership
+// of teardown, but recreate it empty after Chromium dies during startup.
+export async function launchPersistentContextWithRetry(chromium, profile, options) {
+  try {
+    return await chromium.launchPersistentContext(profile, options);
+  } catch (error) {
+    const reason = /signal=SIGSEGV|Target page, context or browser has been closed/.exec(String(error?.message ?? ""))?.[0];
+    if (!reason) throw error;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    await rm(profile, { recursive: true, force: true });
+    await mkdir(profile, { recursive: true });
+    console.error(`Retrying Chromium persistent context launch once after: ${reason}`);
+    return chromium.launchPersistentContext(profile, options);
+  }
+}
+
 // A failure of the smoke's own assertions, never a browser fault.
 // Crash classification must never mistake this text for a Chromium signal:
 // assertion messages carry page text, DIDs and words like "DESIGN" or
