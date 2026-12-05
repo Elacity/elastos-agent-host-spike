@@ -1,6 +1,6 @@
 //! Launch-identity provider method asks, Inbox decisions, revocations, and invoke checks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 use std::io::Read;
 use std::path::Path;
@@ -368,12 +368,13 @@ fn with_locked_store<T>(
     .into())
 }
 
-fn validate_approval_capacity(store: &ProviderGrantStore) -> anyhow::Result<()> {
+fn validate_approval_capacity(store: &ProviderGrantStore, now: u64) -> anyhow::Result<()> {
     let mut candidate = store.clone();
     // Reserve all pending approvals together. Runtime identity/proof fields fit
     // 512 bytes; control bytes also cover their worst-case JSON escaping.
     for record in &mut candidate.records {
-        if matches!(record.state, ProviderGrantStatus::Requested { .. }) {
+        if matches!(record.state, ProviderGrantStatus::Requested { expires_at, .. } if expires_at > now)
+        {
             let identity = "\0".repeat(512);
             record.state = ProviderGrantStatus::Granted {
                 granted_at: u64::MAX,
@@ -458,6 +459,14 @@ fn decision_event(
 }
 
 fn verify_signed_ask_decision(data: &Path, record: &ProviderGrantRecord) -> anyhow::Result<()> {
+    verify_signed_ask_with_did(data, record, None)
+}
+
+fn verify_signed_ask_with_did(
+    data: &Path,
+    record: &ProviderGrantRecord,
+    existing_did: Option<&str>,
+) -> anyhow::Result<()> {
     let invalid = |cause: &str| {
         anyhow::anyhow!(
             "provider_grant_ask_invalid: pending grant ask {cause} changed before Inbox approval"
@@ -474,9 +483,12 @@ fn verify_signed_ask_decision(data: &Path, record: &ProviderGrantRecord) -> anyh
         .signed_decision
         .as_ref()
         .ok_or_else(|| invalid("signed_decision"))?;
-    let did = elastos_identity::store::load_optional_existing_did(data)
-        .map_err(|_| invalid("Home identity"))?
-        .ok_or_else(|| invalid("Home identity"))?;
+    let did = match existing_did {
+        Some(did) => did.to_string(),
+        None => elastos_identity::store::load_optional_existing_did(data)
+            .map_err(|_| invalid("Home identity"))?
+            .ok_or_else(|| invalid("Home identity"))?,
+    };
     for (matches, field) in [
         (
             event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA,
@@ -561,6 +573,14 @@ fn verify_signed_ask_decision(data: &Path, record: &ProviderGrantRecord) -> anyh
 }
 
 fn verify_signed_grant_decision(data: &Path, record: &ProviderGrantRecord) -> anyhow::Result<()> {
+    verify_signed_grant_with_did(data, record, None)
+}
+
+fn verify_signed_grant_with_did(
+    data: &Path,
+    record: &ProviderGrantRecord,
+    existing_did: Option<&str>,
+) -> anyhow::Result<()> {
     let ProviderGrantStatus::Granted {
         by_principal_id,
         proof_binding_id,
@@ -574,8 +594,11 @@ fn verify_signed_grant_decision(data: &Path, record: &ProviderGrantRecord) -> an
         .signed_decision
         .as_ref()
         .context("missing grant decision")?;
-    let did = elastos_identity::store::load_optional_existing_did(data)?
-        .context("Home identity is missing")?;
+    let did = match existing_did {
+        Some(did) => did.to_string(),
+        None => elastos_identity::store::load_optional_existing_did(data)?
+            .context("Home identity is missing")?,
+    };
     anyhow::ensure!(
         event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA
             && event.signer_did.as_deref() == Some(did.as_str())
@@ -671,6 +694,16 @@ fn risk_primary_action(risk: &AffordanceRisk) -> &'static str {
     }
 }
 
+fn risk_min_rank(risk: &AffordanceRisk) -> u8 {
+    match risk {
+        AffordanceRisk::Read => action_rank("read"),
+        AffordanceRisk::Write => action_rank("message"),
+        AffordanceRisk::Payment | AffordanceRisk::Rights => action_rank("write"),
+        AffordanceRisk::Launch | AffordanceRisk::Actuator => action_rank("execute"),
+        AffordanceRisk::Privileged => action_rank("admin"),
+    }
+}
+
 fn canonical_action_str(value: &str) -> Option<&'static str> {
     match value {
         "read" => Some("read"),
@@ -712,13 +745,7 @@ fn declared_provider_action(
     if actions.contains(preferred) {
         return Some(preferred);
     }
-    if actions.len() == 1 {
-        let only = actions.into_iter().next()?;
-        if action_rank(only) >= action_rank(preferred) {
-            return Some(only);
-        }
-    }
-    None
+    strictest_action(&actions).filter(|action| action_rank(action) >= risk_min_rank(risk))
 }
 
 fn synthesize_bundle_provider_interfaces(
@@ -1022,14 +1049,170 @@ impl ProviderGrantRecord {
             _ => None,
         }
     }
+}
 
-    fn is_reclaimable(&self, now: u64) -> bool {
-        match self.state {
-            ProviderGrantStatus::Requested { expires_at, .. }
-            | ProviderGrantStatus::Granted { expires_at, .. } => expires_at <= now,
-            ProviderGrantStatus::Refused { .. } | ProviderGrantStatus::Revoked { .. } => true,
+// A failed lookup is uncertain evidence: retain live records. Native inventory
+// reads preserve I/O errors instead of using the display-oriented Option loaders.
+fn reclaim_surface_identity(
+    data_dir: &Path,
+    record: &ProviderGrantRecord,
+) -> anyhow::Result<Option<(String, bool)>> {
+    use crate::provider_install::SchemeGrantLookup;
+    let requires_install_grant =
+        match crate::provider_install::grant_for_scheme(data_dir, &record.scheme)? {
+            SchemeGrantLookup::Ambiguous => anyhow::bail!("ambiguous provider install grant"),
+            SchemeGrantLookup::Unique(grant) => {
+                if grant.granted_by_principal_id != record.principal_id {
+                    return Ok(None);
+                }
+                let cid = grant.request.bundle_cid.parse()?;
+                match std::fs::metadata(crate::bundle_admission::bundle_slot(data_dir, &cid)) {
+                    Ok(_) => {
+                        // The loader collapses walk/I/O failures to None. Keep
+                        // uncertain records; a successful walk can prove drift.
+                        let surface = load_bundle_provider_surface(
+                            data_dir,
+                            &grant.request.bundle_cid,
+                            grant.allowed_bundle_cids,
+                            &record.scheme,
+                            None,
+                        )
+                        .context("provider bundle surface unavailable")?;
+                        if surface.provider_name != record.provider_capsule {
+                            return Ok(None);
+                        }
+                        return Ok(Some((
+                            surface.manifest_sha256,
+                            surface.requires_install_grant,
+                        )));
+                    }
+                    // Match the resolver's native inventory fallback for a
+                    // confirmed absent bundle, retaining the install boundary.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            SchemeGrantLookup::None => false,
+        };
+    let bytes = std::fs::read(data_dir.join("components.json"))?;
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    value
+        .as_object_mut()
+        .context("invalid component inventory")?
+        .remove("model_catalog");
+    let manifest: crate::setup::ComponentsManifest = serde_json::from_value(value)?;
+    let Some(component) = manifest.external.get(&record.provider_capsule) else {
+        return Ok(None);
+    };
+    let platform = crate::setup::detect_platform();
+    let platform_info = crate::setup::resolve_platform_info(component, &platform);
+    let Some(install_path) = crate::setup::resolve_install_path(component, platform_info) else {
+        return Ok(None);
+    };
+    let install_path = Path::new(install_path);
+    if install_path.is_absolute()
+        || install_path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Ok(None);
+    }
+    for path in [
+        data_dir.join(install_path),
+        crate::api::capsule_inventory::installed_capsules_root(data_dir)
+            .join(&record.provider_capsule),
+    ] {
+        match std::fs::metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
         }
     }
+    let path = crate::api::capsule_inventory::installed_capsules_root(data_dir)
+        .join(&record.provider_capsule)
+        .join("capsule.json");
+    let bytes = match elastos_common::capsule_manifest_file::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let manifest: CapsuleManifest = serde_json::from_slice(&bytes)?;
+    if manifest.validate().is_err()
+        || manifest.name != record.provider_capsule
+        || manifest.role != CapsuleRole::Provider
+        || manifest
+            .provides
+            .as_deref()
+            .and_then(parse_provides_scheme)
+            .as_deref()
+            != Some(record.scheme.as_str())
+        || manifest.authority.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some((
+        hex::encode(Sha256::digest(&bytes)),
+        requires_install_grant,
+    )))
+}
+
+fn reclaim_records(
+    data_dir: &Path,
+    store: &mut ProviderGrantStore,
+    now: u64,
+    preserve_request_id: Option<&str>,
+) {
+    let mut surfaces = BTreeMap::new();
+    let mut did = None;
+    store.records.retain(|record| {
+        if preserve_request_id == Some(record.request_id.as_str()) {
+            return true;
+        }
+        match record.state {
+            ProviderGrantStatus::Requested { expires_at, .. }
+            | ProviderGrantStatus::Granted { expires_at, .. }
+                if expires_at <= now =>
+            {
+                return false
+            }
+            ProviderGrantStatus::Refused { .. } | ProviderGrantStatus::Revoked { .. } => {
+                return false
+            }
+            _ => {}
+        }
+        let did = did.get_or_insert_with(|| {
+            elastos_identity::store::load_optional_existing_did(data_dir)
+                .ok()
+                .flatten()
+        });
+        if let Some(did) = did.as_deref() {
+            let verified = match record.state {
+                ProviderGrantStatus::Requested { .. } => {
+                    verify_signed_ask_with_did(data_dir, record, Some(did))
+                }
+                _ => verify_signed_grant_with_did(data_dir, record, Some(did)),
+            };
+            if verified.is_err() {
+                return false;
+            }
+        }
+        let key = (
+            record.principal_id.clone(),
+            record.provider_capsule.clone(),
+            record.scheme.clone(),
+        );
+        match surfaces
+            .entry(key)
+            .or_insert_with(|| reclaim_surface_identity(data_dir, record))
+        {
+            Ok(Some((hash, requires_install_grant))) => {
+                *hash == record.provider_manifest_sha256
+                    && *requires_install_grant == record.requires_install_grant
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    });
 }
 
 pub(crate) struct AskGrantInput<'a> {
@@ -1323,16 +1506,12 @@ pub(crate) async fn request_grant(
                 && existing.interface == record.interface
                 && existing.method == record.method)
         });
-        if store.records.len() >= MAX_RECORDS {
-            store
-                .records
-                .retain(|existing| !existing.is_reclaimable(now));
-        }
+        reclaim_records(input.data_dir, store, now, None);
         if store.records.len() >= MAX_RECORDS {
             return Ok((RequestStoreOutcome::Full, false));
         }
         store.records.push(record.clone());
-        if validate_approval_capacity(store).is_err() {
+        if validate_approval_capacity(store, now).is_err() {
             return Ok((RequestStoreOutcome::Full, false));
         }
         Ok((RequestStoreOutcome::Stored(record.clone()), true))
@@ -1961,6 +2140,8 @@ pub(crate) fn decide_pending_grant(
             )?,
         )?;
         store.records[index].signed_decision = Some(event);
+        let decided = store.records[index].clone();
+        reclaim_records(data_dir, store, now, Some(request_id));
         validate_store(store)?;
         // The callback validates passkey authority, commits this complete candidate,
         // then records token use. A grant-write failure leaves the token reusable.
@@ -1971,7 +2152,7 @@ pub(crate) fn decide_pending_grant(
         } else {
             write_store(data_dir, store)?;
         }
-        Ok(store.records[index].clone())
+        Ok(decided)
     })?;
     copy_decision_audit(data_dir, &record);
     Ok(record)
@@ -2008,7 +2189,9 @@ pub(crate) fn revoke_grant(
             data_dir,
             decision_event(&store.records[index], "revoke", now)?,
         )?);
-        Ok((store.records[index].clone(), true))
+        let decided = store.records[index].clone();
+        reclaim_records(data_dir, store, now, Some(request_id));
+        Ok((decided, true))
     })?;
     copy_decision_audit(data_dir, &record);
     Ok(record)
@@ -2177,6 +2360,167 @@ mod decision_capacity_tests {
         record.provider_manifest_sha256 = hex::encode(Sha256::digest(&bytes));
     }
 
+    fn sign_ask(data: &Path, record: &mut ProviderGrantRecord) {
+        let ProviderGrantStatus::Requested { requested_at, .. } = record.state else {
+            panic!("not an ask")
+        };
+        record.signed_decision = Some(
+            crate::provider_install::sign_decision(
+                data,
+                decision_event(record, "ask", requested_at).unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+
+    #[test]
+    fn provider_grants_capacity_reserves_only_live_asks() {
+        let mut store = ProviderGrantStore::empty();
+        for index in 0..14 {
+            let mut record = pending();
+            record.request_id = format!("request-{index}");
+            record.state = ProviderGrantStatus::Requested {
+                requested_at: 1,
+                expires_at: 1801,
+            };
+            store.records.push(record);
+        }
+        assert!(validate_approval_capacity(&store, 1800).is_err());
+        assert!(validate_approval_capacity(&store, 1801).is_ok());
+    }
+
+    #[test]
+    fn provider_grants_decisions_reclaim_other_rows_and_preserve_target() {
+        for operation in ["approve", "deny", "revoke"] {
+            let home = tempfile::tempdir().unwrap();
+            elastos_identity::load_or_create_did(home.path()).unwrap();
+            let now = crate::auth::now_ts();
+            let mut target = pending();
+            install_provider(home.path(), &mut target);
+            target.state = ProviderGrantStatus::Requested {
+                requested_at: now,
+                expires_at: now + GRANT_TTL_SECS,
+            };
+            sign_ask(home.path(), &mut target);
+            with_store(home.path(), true, |store| {
+                store.records.push(target.clone());
+                Ok(((), true))
+            })
+            .unwrap();
+            if operation == "revoke" {
+                decide_pending_grant(
+                    home.path(),
+                    "owner",
+                    Some("proof".into()),
+                    "request",
+                    true,
+                    |_, _, commit| commit(),
+                )
+                .unwrap();
+            }
+            with_store(home.path(), false, |store| {
+                for kind in ["expired", "revoked", "refused", "stale", "tampered"] {
+                    let mut record = target.clone();
+                    record.request_id = kind.into();
+                    match kind {
+                        "expired" => {
+                            record.state = ProviderGrantStatus::Requested {
+                                requested_at: 1,
+                                expires_at: 1 + GRANT_TTL_SECS,
+                            }
+                        }
+                        "revoked" => {
+                            record.state = ProviderGrantStatus::Revoked {
+                                by_principal_id: "owner".into(),
+                                at: now,
+                            }
+                        }
+                        "refused" => {
+                            record.state = ProviderGrantStatus::Refused {
+                                by_principal_id: "owner".into(),
+                                at: now,
+                            }
+                        }
+                        "stale" => record.provider_manifest_sha256 = "b".repeat(64),
+                        _ => {}
+                    }
+                    if matches!(record.state, ProviderGrantStatus::Requested { .. }) {
+                        sign_ask(home.path(), &mut record);
+                    }
+                    if kind == "tampered" {
+                        record.signed_decision.as_mut().unwrap().signature =
+                            Some("tampered".into());
+                    }
+                    store.records.insert(0, record);
+                }
+                Ok(((), true))
+            })
+            .unwrap();
+            if operation == "approve" {
+                let path = home.path().join(RECORD_FILE);
+                let before = std::fs::read(&path).unwrap();
+                let error = decide_pending_grant(
+                    home.path(),
+                    "owner",
+                    Some("proof".into()),
+                    "request",
+                    true,
+                    |_, _, _| anyhow::bail!("step-up refused"),
+                )
+                .unwrap_err();
+                assert_eq!(error.to_string(), "step-up refused");
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+            let decided = if operation == "revoke" {
+                revoke_grant(home.path(), "owner", "request").unwrap()
+            } else {
+                decide_pending_grant(
+                    home.path(),
+                    "owner",
+                    Some("proof".into()),
+                    "request",
+                    operation == "approve",
+                    |_, _, commit| commit(),
+                )
+                .unwrap()
+            };
+            let store = read_store(home.path()).unwrap();
+            assert_eq!(store.records.len(), 1, "{operation}");
+            assert_eq!(
+                serde_json::to_value(&store.records[0]).unwrap(),
+                serde_json::to_value(&decided).unwrap()
+            );
+            assert_eq!(decided.signed_decision.unwrap().result, operation);
+        }
+    }
+
+    #[test]
+    fn provider_grants_reclaim_keeps_live_rows_on_uncertain_io() {
+        let home = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(home.path()).unwrap();
+        let now = crate::auth::now_ts();
+        let mut record = pending();
+        install_provider(home.path(), &mut record);
+        record.state = ProviderGrantStatus::Requested {
+            requested_at: now,
+            expires_at: now + GRANT_TTL_SECS,
+        };
+        sign_ask(home.path(), &mut record);
+        let mut store = ProviderGrantStore::empty();
+        store.records.push(record);
+        let path = home.path().join("capsules/provider/capsule.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        reclaim_records(home.path(), &mut store, now, None);
+        assert_eq!(store.records.len(), 1, "I/O uncertainty deleted a live ask");
+        std::fs::remove_dir(&path).unwrap();
+        reclaim_records(home.path(), &mut store, now, None);
+        assert!(
+            store.records.is_empty(),
+            "confirmed missing provider retained a stale ask"
+        );
+    }
+
     #[test]
     fn provider_grants_audit_copy_deduplicates_event_id() {
         let home = tempfile::tempdir().unwrap();
@@ -2231,7 +2575,7 @@ mod decision_capacity_tests {
         store.records[0].reason =
             "x".repeat(MAX_STORE_BYTES - validate_store(&store).unwrap().len());
         assert_eq!(validate_store(&store).unwrap().len(), MAX_STORE_BYTES);
-        assert!(validate_approval_capacity(&store).is_err());
+        assert!(validate_approval_capacity(&store, now).is_err());
         with_store(home.path(), true, |candidate| {
             *candidate = store;
             Ok(((), true))
@@ -2326,4 +2670,53 @@ fn provider_grants_audit_copy_failure_keeps_durable_decisions() {
         record.signed_decision.unwrap().event_type,
         "provider.grant.revoke"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn provider_grants_declared_actions_follow_risk_and_strictest_fallback() {
+    let actions = ["read", "message", "write", "delete", "execute", "admin"];
+    for (risk, preferred, minimum) in [
+        (AffordanceRisk::Read, "read", 0),
+        (AffordanceRisk::Write, "write", 1),
+        (AffordanceRisk::Payment, "write", 2),
+        (AffordanceRisk::Rights, "write", 2),
+        (AffordanceRisk::Launch, "execute", 4),
+        (AffordanceRisk::Actuator, "execute", 4),
+        (AffordanceRisk::Privileged, "admin", 5),
+    ] {
+        for mask in 0..64 {
+            let declared: Vec<_> = actions
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, action)| *action)
+                .collect();
+            let authority: ProviderAuthority = serde_json::from_value(serde_json::json!({
+                "reason":"Action matrix", "capabilities":[{"resource":"elastos://example/*", "operations":["get"], "actions":declared}], "audit_events":[]
+            })).unwrap();
+            let expected = if declared.contains(&preferred) {
+                Some(preferred)
+            } else {
+                declared
+                    .last()
+                    .copied()
+                    .filter(|word| actions.iter().position(|a| a == word).unwrap() >= minimum)
+            };
+            assert_eq!(
+                declared_provider_action(&authority, "elastos://example/get", "get", &risk),
+                expected,
+                "{risk:?}: {declared:?}"
+            );
+            let synthesized = synthesize_bundle_provider_interfaces("example", &authority);
+            assert_eq!(
+                synthesized
+                    .iter()
+                    .flat_map(|interface| &interface.methods)
+                    .count(),
+                usize::from(mask != 0),
+                "{declared:?}"
+            );
+        }
+    }
 }

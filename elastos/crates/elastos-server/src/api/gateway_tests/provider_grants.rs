@@ -3626,34 +3626,7 @@ async fn assert_fresh_provider_ask(home: &GrantHome, token: &str, prior_id: &str
 
 #[tokio::test]
 async fn provider_grants_reads_preserve_files_with_missing_restored_or_invalid_store() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    fn file_snapshot(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, (u32, Vec<u8>)> {
-        fn visit(
-            root: &std::path::Path,
-            path: &std::path::Path,
-            out: &mut BTreeMap<std::path::PathBuf, (u32, Vec<u8>)>,
-        ) {
-            for entry in std::fs::read_dir(path).unwrap() {
-                let path = entry.unwrap().path();
-                let metadata = std::fs::symlink_metadata(&path).unwrap();
-                let bytes = if metadata.is_file() {
-                    std::fs::read(&path).unwrap()
-                } else {
-                    Vec::new()
-                };
-                out.insert(
-                    path.strip_prefix(root).unwrap().to_path_buf(),
-                    (metadata.mode(), bytes),
-                );
-                if metadata.is_dir() {
-                    visit(root, &path, out);
-                }
-            }
-        }
-        let mut snapshot = BTreeMap::new();
-        visit(root, root, &mut snapshot);
-        snapshot
-    }
+    use std::os::unix::fs::PermissionsExt;
     for scenario in ["missing", "restored", "tampered", "stale", "loose_lock"] {
         let home = GrantHome::new();
         home.setup_swap_provider().await;
@@ -3892,4 +3865,179 @@ async fn provider_grants_reads_reject_symlink_and_fifo_paths_without_repair() {
     assert!(grants::pending_cards(home.dir.path(), &home.owner.principal_id).is_err());
     std::fs::remove_file(parent).unwrap();
     std::fs::rename(saved, parent).unwrap();
+}
+
+fn file_snapshot(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, (u32, Vec<u8>)> {
+    use std::os::unix::fs::MetadataExt;
+    fn visit(
+        root: &std::path::Path,
+        path: &std::path::Path,
+        out: &mut BTreeMap<std::path::PathBuf, (u32, Vec<u8>)>,
+    ) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            let bytes = if metadata.is_file() {
+                std::fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            out.insert(
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                (metadata.mode(), bytes),
+            );
+            if metadata.is_dir() {
+                visit(root, &path, out);
+            }
+        }
+    }
+    let mut snapshot = BTreeMap::new();
+    visit(root, root, &mut snapshot);
+    snapshot
+}
+
+#[tokio::test]
+async fn provider_grants_reclaim_expired_asks_before_byte_capacity_and_keep_reads_pure() {
+    for expired in [true, false] {
+        let home = GrantHome::new();
+        home.setup_swap_provider().await;
+        let token = home.install_app(
+            APP_A,
+            json!([{
+                "resource":format!("elastos://{SWAP_SCHEME}/quote"),"actions":["read"]
+            }]),
+        );
+        let (status, body) = home
+            .ask(
+                &token,
+                SWAP_PROVIDER,
+                SWAP_INTERFACE,
+                "quote",
+                "Capacity fixture",
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let path = home
+            .dir
+            .path()
+            .join("ElastOS/System/Auth/provider-grants.json");
+        let mut store: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let seed: grants::ProviderGrantRecord =
+            serde_json::from_value(store["records"][0].clone()).unwrap();
+        let now = crate::auth::now_ts();
+        let requested_at = if expired {
+            now - grants::GRANT_TTL_SECS - 1
+        } else {
+            now
+        };
+        let mut rows = Vec::new();
+        for index in 0..13 {
+            let mut record = seed.clone();
+            record.request_id = format!("capacity-request-{index}");
+            record.executable_actor = format!("capacity-app-{index}");
+            record.state = ProviderGrantStatus::Requested {
+                requested_at,
+                expires_at: requested_at + grants::GRANT_TTL_SECS,
+            };
+            let mut event = record.signed_decision.take().unwrap();
+            event.challenge_id = Some(record.request_id.clone());
+            event.capsule_id = Some(record.executable_actor.clone());
+            event.occurred_at = requested_at;
+            event.reason = serde_json::to_string(&grants::step_up_request_value(&record)).unwrap();
+            record.signed_decision = Some(install::sign_decision(home.dir.path(), event).unwrap());
+            rows.push(serde_json::to_value(record).unwrap());
+        }
+        store["records"] = json!(rows);
+        std::fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+        let before = file_snapshot(home.dir.path());
+        assert_eq!(
+            grants::pending_cards(home.dir.path(), &home.owner.principal_id)
+                .unwrap()
+                .len(),
+            if expired { 0 } else { 13 }
+        );
+        home.inbox_summary().await;
+        assert_eq!(before, file_snapshot(home.dir.path()));
+        let (status, body) = home
+            .ask(
+                &token,
+                SWAP_PROVIDER,
+                SWAP_INTERFACE,
+                "quote",
+                "New ask after capacity fixture",
+            )
+            .await;
+        if expired {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["records"].as_array().unwrap().len(), 1);
+            assert_eq!(saved["records"][0]["request_id"], body["request_id"]);
+            let before = file_snapshot(home.dir.path());
+            for (uri, caller) in [
+                ("/api/apps/home/summary", &home.owner.home_token),
+                ("/api/apps/inbox/summary", &home.inbox_token),
+                ("/api/apps/home/events?wait_ms=0", &home.owner.home_token),
+            ] {
+                let response = home
+                    .app
+                    .clone()
+                    .oneshot(
+                        test_browser_request(
+                            "localhost:61180",
+                            if uri.starts_with("/api/apps/home/") {
+                                "http://localhost:61180"
+                            } else {
+                                "null"
+                            },
+                        )
+                        .uri(uri)
+                        .header("x-elastos-home-token", caller)
+                        .body(Body::empty())
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                grants::pending_cards(home.dir.path(), &home.owner.principal_id)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(
+                grants::active_cards(home.dir.path(), &home.owner.principal_id)
+                    .unwrap()
+                    .is_empty()
+            );
+            grants::pending_step_up_request(
+                home.dir.path(),
+                &home.owner.principal_id,
+                body["request_id"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert!(grants::authorize_provider_route(
+                home.dir.path(),
+                Some(&home.registry),
+                &home.owner.principal_id,
+                APP_A,
+                SWAP_SCHEME,
+                "quote"
+            )
+            .await
+            .is_err());
+            assert_eq!(before, file_snapshot(home.dir.path()));
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["code"], "grant_store_full", "{body}");
+            assert_eq!(
+                before,
+                file_snapshot(home.dir.path()),
+                "refusal changed files"
+            );
+        }
+    }
 }
