@@ -39,10 +39,12 @@ type Launch = (
 pub(super) struct EngineOwner {
     slots: Arc<RwLock<BTreeMap<String, Arc<Offer>>>>,
     requests: mpsc::Sender<Request>,
+    active: Arc<std::sync::atomic::AtomicUsize>,
 }
 enum Request {
     Ensure(Arc<Offer>, EnsureReply),
     Release(Option<String>, oneshot::Sender<Result<(), String>>),
+    Reconcile(Vec<(String, String)>, oneshot::Sender<Result<(), String>>),
     ProviderExited,
 }
 struct Running {
@@ -58,7 +60,15 @@ struct Running {
     deadline: Instant,
 }
 fn remove_engine_socket(socket: &std::path::Path) -> Result<(), String> {
-    match fs::remove_file(socket) {
+    let removal = match fs::symlink_metadata(socket) {
+        Ok(meta) if meta.is_dir() => match fs::remove_dir(socket) {
+            Ok(()) => Ok(()),
+            Err(_) => fs::set_permissions(socket, fs::Permissions::from_mode(0o700))
+                .and_then(|()| fs::remove_dir_all(socket)),
+        },
+        _ => fs::remove_file(socket),
+    };
+    match removal {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("engine release refused: socket cleanup: {error}")),
@@ -79,7 +89,11 @@ impl Running {
         let socket = self.socket();
         // Watcher completion and payload death are separate events. Record the
         // successful reap before later cleanup can fail, then wait for both.
-        let timeout = tokio::time::sleep(Duration::from_secs(5));
+        let stop_budget = Duration::from_millis(self.offer.settings.shutdown_timeout_ms);
+        let timeout = tokio::time::sleep(stop_budget);
+        let escalation = tokio::time::sleep((stop_budget / 2).min(Duration::from_secs(1)));
+        tokio::pin!(escalation);
+        let mut escalated = false;
         tokio::pin!(timeout);
         loop {
             let gone = local_model_broker::process_birth(generation.0) != Some(generation.1);
@@ -98,13 +112,25 @@ impl Running {
                     self.reaped = true;
                     self.child.process.mark_reaped();
                 }
+                _ = &mut escalation, if !escalated => { self.child.process.force_kill(); escalated = true; }
                 _ = &mut timeout => return Err("engine release refused: reap timeout".into()),
-                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(2)) => {}
             }
         }
     }
 }
+pub(super) struct EngineActivity(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for EngineActivity {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
 impl EngineOwner {
+    pub(super) fn activity(&self) -> EngineActivity {
+        self.active
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        EngineActivity(self.active.clone())
+    }
     #[cfg(test)]
     pub(super) fn release_barrier_for_test() -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (requests, mut receiver) = mpsc::channel(1);
@@ -121,6 +147,7 @@ impl EngineOwner {
             Self {
                 slots: Arc::new(RwLock::new(BTreeMap::new())),
                 requests,
+                active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             },
             receive,
             resume,
@@ -145,6 +172,7 @@ impl EngineOwner {
             Self {
                 slots: Arc::new(RwLock::new(BTreeMap::new())),
                 requests,
+                active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             },
             calls,
         )
@@ -152,12 +180,18 @@ impl EngineOwner {
     pub(super) fn new(authority: ProviderAuthority) -> Self {
         let slots = Arc::new(RwLock::new(BTreeMap::new()));
         let (requests, receiver) = mpsc::channel(128);
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         tokio::spawn(actor(
             receiver,
             authority,
             elastos_common::local_engine::host_memory,
+            active.clone(),
         ));
-        Self { slots, requests }
+        Self {
+            slots,
+            requests,
+            active,
+        }
     }
     pub(super) async fn refresh(&self, config: &mut ProviderConfig) -> Result<(), String> {
         let slots = self.prepare_refresh(config).await?;
@@ -165,7 +199,19 @@ impl EngineOwner {
         Ok(())
     }
     pub(super) async fn commit_refresh(&self, slots: BTreeMap<String, Arc<Offer>>) {
-        *self.slots.write().await = slots;
+        let identities = slots
+            .values()
+            .map(|offer| (offer.id.clone(), offer.alias.clone()))
+            .collect();
+        let mut current = self.slots.write().await;
+        *current = slots;
+        let (reply, done) = oneshot::channel();
+        let _ = self
+            .requests
+            .send(Request::Reconcile(identities, reply))
+            .await;
+        drop(current);
+        let _ = done.await;
     }
     pub(super) async fn prepare_refresh(
         &self,
@@ -179,12 +225,15 @@ impl EngineOwner {
             serde_json::from_value(config.extra["runtime_local_sockets"].clone())
                 .map_err(|_| "engine admission refused: slots unavailable")?;
         let previous = self.slots.read().await;
+        let mut admission_error = None;
+        let mut local_count = 0;
         let mut slots = BTreeMap::new();
         let mut aliases = BTreeMap::new();
         for value in offers
             .iter()
             .filter(|value| value["adapter"]["kind"] == "local_llama_cpp_text")
         {
+            local_count += 1;
             let id = value["id"]
                 .as_str()
                 .ok_or("engine admission refused: offer unavailable")?;
@@ -206,14 +255,35 @@ impl EngineOwner {
                 })
                 .map(|old| old.alias.clone())
                 .unwrap_or_else(|| format!("engine-{}", uuid::Uuid::new_v4()));
-            aliases.insert(id.to_string(), alias.clone());
             let receipt_digest = config.extra["runtime_engine_receipts"][id]
                 .as_str()
                 .ok_or("engine admission refused: receipt pin unavailable")?;
-            slots.insert(
-                path.clone(),
-                Arc::new(Offer::admit(value, receipt_digest, &base, alias)?),
-            );
+            let (value, receipt_digest, base) =
+                (value.clone(), receipt_digest.to_string(), base.clone());
+            let admitted_alias = alias.clone();
+            let admitted = tokio::task::spawn_blocking(move || {
+                Offer::admit(&value, &receipt_digest, &base, admitted_alias)
+            })
+            .await
+            .map_err(|_| "engine admission worker failed")?;
+            match admitted {
+                Ok(offer) => {
+                    aliases.insert(id.to_string(), alias);
+                    slots.insert(path.clone(), Arc::new(offer));
+                }
+                Err(reason) => admission_error = Some(reason),
+            }
+        }
+        if local_count > 0 && slots.is_empty() {
+            return Err(admission_error.unwrap_or_else(|| "engine admission refused".into()));
+        }
+        if let Some(offers) = config.extra["offers"].as_array_mut() {
+            offers.retain(|value| {
+                value["adapter"]["kind"] != "local_llama_cpp_text"
+                    || value["id"]
+                        .as_str()
+                        .is_some_and(|id| aliases.contains_key(id))
+            });
         }
         config.extra["runtime_local_aliases"] = serde_json::json!(aliases);
         config
@@ -304,9 +374,9 @@ fn launch(
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<Running, StartRefusal> {
     let admitted = rights::admit_engine(authority)?;
-    let _engine = offer.engine.held()?;
-    let _weight = offer.weight.held()?;
-    let _receipt = offer.receipt.held()?;
+    let _engine = offer.engine.held_cancellable(cancelled)?;
+    let _weight = offer.weight.held_cancellable(cancelled)?;
+    let _receipt = offer.receipt.held_cancellable(cancelled)?;
     let mut staged = engine_plan::StagedLibraries {
         files: Vec::new(),
         entries: Vec::new(),
@@ -321,9 +391,10 @@ fn launch(
             Some(index) => *index,
             None => {
                 let index = staged.files.len();
-                staged
-                    .files
-                    .push((artifact.held()?, artifact.digest.clone()));
+                staged.files.push((
+                    artifact.held_cancellable(cancelled)?,
+                    artifact.digest.clone(),
+                ));
                 unique.insert(key, index);
                 index
             }
@@ -452,6 +523,7 @@ async fn ready(socket: PathBuf, generation: Generation, alias: String) -> bool {
     elastos_common::local_engine::ready_response(&bytes, &alias)
 }
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+#[cfg(test)]
 const WARM_HEALTH_BUDGET: Duration = Duration::from_millis(300);
 async fn health_check(check: impl std::future::Future<Output = bool>) -> bool {
     matches!(
@@ -466,15 +538,19 @@ async fn actor(
     mut requests: mpsc::Receiver<Request>,
     authority: ProviderAuthority,
     read_memory: elastos_common::local_engine::HostMemoryReader,
+    active: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let mut running: Option<Running> = None;
     let mut waiters: Vec<EnsureReply> = Vec::new();
     let mut revoked = false;
+    let mut committed: Option<Vec<(String, String)>> = None;
+    let mut launches = std::collections::VecDeque::new();
+    let mut pressure_check = Instant::now();
     let mut launching: Option<Launch> = None;
     let mut releases: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
     let mut deferred: std::collections::VecDeque<(Arc<Offer>, EnsureReply)> =
         std::collections::VecDeque::new();
-    let mut ticks = tokio::time::interval(Duration::from_millis(10));
+    let mut ticks = tokio::time::interval(Duration::from_millis(25));
     let mut health: Option<std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>> =
         None;
     loop {
@@ -511,7 +587,7 @@ async fn actor(
                     for reply in waiters.drain(..) { let _ = reply.send(Err("engine ensure refused: launch cancelled".into())); }
                 } else {
                     match result {
-                        Ok(child) => running = Some(child),
+                        Ok(child) => { running = Some(child); }
                         Err(reason) => { for reply in waiters.drain(..) { let _ = reply.send(Err(reason.clone())); } }
                     }
                 }
@@ -523,14 +599,16 @@ async fn actor(
                 }
             } => {
                 health = None;
-                if !healthy { tokio::time::sleep(Duration::from_millis(1)).await; }
-                if healthy {
+                if !healthy { tokio::time::sleep(Duration::from_millis(2)).await; }
+                if healthy || running.as_ref().is_some_and(|r| r.retry_unhealthy && local_model_broker::process_birth(r.child.payload_generation.0) == Some(r.child.payload_generation.1)) {
                     if let Some(r) = running.as_mut() {
+                        let warm = r.retry_unhealthy;
                         r.ready = true;
                         r.retry_unhealthy = false;
+                        pressure_check = Instant::now() + Duration::from_secs(1);
                         let mut delivered = false;
                         for reply in waiters.drain(..) { delivered |= reply.send(Ok((r.socket(), r.child.payload_generation))).is_ok(); }
-                        if !delivered && r.stop().await.is_ok() { running = None; health = None; }
+                        if !delivered && !warm && r.stop().await.is_ok() { running = None; health = None; }
                     }
                 }
             }
@@ -541,6 +619,22 @@ async fn actor(
                 }
                 requests.recv().await
             } => match request {
+                Some(Request::Reconcile(identities, reply)) => {
+                    let valid = |offer: &Offer| identities.iter().any(|(id, alias)| *id == offer.id && *alias == offer.alias);
+                    deferred.retain(|(offer, _)| valid(offer));
+                    let retire_running = running.as_ref().is_some_and(|r| !valid(&r.offer));
+                    let retire_launch = launching.as_ref().is_some_and(|(offer, _, _)| !valid(offer));
+                    committed = Some(identities);
+                    if retire_launch {
+                        launching.as_ref().unwrap().2.store(true, std::sync::atomic::Ordering::Release);
+                        releases.push(reply);
+                    } else {
+                        let result = if retire_running { running.as_mut().unwrap().stop().await } else { Ok(()) };
+                        if retire_running && result.is_ok() { running = None; health = None; }
+                        let _ = reply.send(result);
+                    }
+                    if retire_running || retire_launch { for waiter in waiters.drain(..) { let _ = waiter.send(Err("engine ensure refused: retired".into())); } }
+                }
                 Some(Request::ProviderExited) => {
                     revoked = true;
                     if let Some((_, _, cancelled)) = &launching { cancelled.store(true, std::sync::atomic::Ordering::Release); }
@@ -552,6 +646,7 @@ async fn actor(
                 }
                 Some(Request::Ensure(offer, reply)) => {
                     if reply.is_closed() { continue; }
+                    if committed.as_ref().is_some_and(|ids| !ids.iter().any(|(id, alias)| *id == offer.id && *alias == offer.alias)) { let _ = reply.send(Err("engine ensure refused: retired".into())); continue; }
                     if revoked { let _ = reply.send(Err("engine ensure refused: provider exited".into())); continue; }
                     if let Some((active, _, cancelled)) = &launching {
                         if active.id == offer.id && active.alias == offer.alias && !cancelled.load(std::sync::atomic::Ordering::Acquire) {
@@ -575,6 +670,10 @@ async fn actor(
                         for reply in waiters.drain(..) { let _ = reply.send(Err("engine ensure refused: switched generation".into())); }
                     }
                     if running.is_none() {
+                        let now = Instant::now();
+                        while launches.front().is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(10)) { launches.pop_front(); }
+                        if launches.len() >= 3 { let _ = reply.send(Err("engine ensure refused: launch rate exceeded".into())); continue; }
+                        launches.push_back(now);
                         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let worker_cancelled = cancelled.clone();
                         let worker_offer = offer.clone();
@@ -587,7 +686,7 @@ async fn actor(
                     if r.ready {
                         r.ready = false;
                         r.retry_unhealthy = true;
-                        r.deadline = Instant::now() + WARM_HEALTH_BUDGET;
+                        // A warm probe timeout leaves the live generation and its streams intact.
                     }
                     waiters.push(reply);
                 }
@@ -632,9 +731,10 @@ async fn actor(
                 }
                 if let Some(r) = running.as_mut() {
                     let failed = r.child.process.exit_watch().borrow().is_some();
-                    let abandoned = !r.ready && waiters.is_empty();
-                    let expired = !r.ready && Instant::now() >= r.deadline;
-                    if failed || abandoned || expired || r.closing {
+                    let abandoned = !r.ready && !r.retry_unhealthy && waiters.is_empty();
+                    let expired = !r.ready && !r.retry_unhealthy && Instant::now() >= r.deadline;
+                    let pressure = !failed && !r.closing && r.ready && waiters.is_empty() && active.load(std::sync::atomic::Ordering::Acquire) == 0 && Instant::now() >= pressure_check && { pressure_check = Instant::now() + Duration::from_secs(1); read_memory().is_ok_and(|memory| memory.pressure == elastos_common::local_engine::MemoryPressure::Critical) };
+                    if failed || abandoned || expired || pressure || r.closing {
                         let retry = (expired || failed) && r.retry_unhealthy && !abandoned && !r.closing && !waiters.is_empty();
                         let offer = r.offer.clone();
                         let result = r.stop().await;
@@ -642,11 +742,7 @@ async fn actor(
                             running = None; health = None;
                             waiters.retain(|reply| !reply.is_closed());
                             if retry && !waiters.is_empty() {
-                        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        let worker_cancelled = cancelled.clone();
-                        let worker_offer = offer.clone();
-                        let worker_authority = authority.clone();
-                        launching = Some((offer, tokio::task::spawn_blocking(move || launch(worker_offer, &worker_authority, read_memory, &worker_cancelled)), cancelled));
+                                for reply in waiters.drain(..) { deferred.push_back((offer.clone(), reply)); }
                         continue;
                             }
                         }

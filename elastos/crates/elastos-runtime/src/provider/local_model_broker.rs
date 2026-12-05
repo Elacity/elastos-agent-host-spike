@@ -69,7 +69,14 @@ pub(super) fn start(
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
-                    let Ok((mut client, _)) = accepted else { break };
+                    let (mut client, _) = match accepted {
+                        Ok(client) => client,
+                        Err(error) if transient_accept_error(&error) => {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
                     if owner.assigned(&slot).await.is_err() { continue; }
                     let Ok(permit) = budget.connections.clone().try_acquire_owned() else { continue };
                     let budget = budget.clone();
@@ -98,6 +105,13 @@ pub(super) fn start(
             }
         }
     }))
+}
+
+fn transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ECONNABORTED | libc::EINTR)
+    ) || error.kind() == io::ErrorKind::WouldBlock
 }
 
 async fn finish_response(client: &mut UnixStream, result: io::Result<()>, response_started: bool) {
@@ -185,6 +199,7 @@ async fn forward(
             Err(reason) => refusal(client, &reason).await,
         };
     }
+    let _activity = owner.activity();
     let mut disconnect = [0; 1];
     let ensure = tokio::select! {
         result = owner.ensure(slot) => result,
@@ -206,8 +221,11 @@ async fn forward(
     }
     // Make the engine close after this response so the stream has an exact
     // boundary, while keeping the request side open for SSE generation.
-    engine.write_all(&request[..request.len() - 2]).await?;
-    engine.write_all(b"Connection: close\r\n\r\n").await?;
+    let serialization_permit = budget.reserve(request.len() + 32)?;
+    engine
+        .write_all(&serialized_request(&request, route)?)
+        .await?;
+    drop(serialization_permit);
     drop(request);
     drop(header_permits);
     let _copy_permit = budget.reserve(COPY_BUFFER_BYTES)?;
@@ -217,7 +235,49 @@ async fn forward(
     Ok(())
 }
 
+fn serialized_request(headers: &[u8], route: &[u8]) -> io::Result<Vec<u8>> {
+    request_body_length(headers, route)?;
+    let mut result = Vec::with_capacity(headers.len() + 32);
+    result.extend_from_slice(route);
+    result.extend_from_slice(b"\r\n");
+    for line in std::str::from_utf8(headers)
+        .map_err(io::Error::other)?
+        .split("\r\n")
+        .skip(1)
+        .filter(|line| !line.is_empty())
+    {
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| io::Error::other("invalid header"))?;
+        if ["host", "content-type", "content-length", "accept"]
+            .iter()
+            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        {
+            result.extend_from_slice(name.as_bytes());
+            result.extend_from_slice(b":");
+            result.extend_from_slice(value.as_bytes());
+            result.extend_from_slice(b"\r\n");
+        }
+    }
+    result.extend_from_slice(b"Connection: close\r\n\r\n");
+    Ok(result)
+}
+
 fn request_body_length(headers: &[u8], route: &[u8]) -> io::Result<usize> {
+    for (index, byte) in headers.iter().copied().enumerate() {
+        let valid = match byte {
+            b'\r' => headers.get(index + 1) == Some(&b'\n'),
+            b'\n' => index > 0 && headers[index - 1] == b'\r',
+            0..=31 | 127 => false,
+            _ => true,
+        };
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid header byte",
+            ));
+        }
+    }
     let header = std::str::from_utf8(headers)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid model headers"))?;
     let mut length = None;
@@ -226,6 +286,16 @@ fn request_body_length(headers: &[u8], route: &[u8]) -> io::Result<usize> {
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid model header"))?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid header name",
+            ));
+        }
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1157,5 +1227,39 @@ mod tests {
         for headers in ["Content-Length: 0\r\nContent-Type: application/json", "Content-Length: 65\r\nContent-Type: application/json", "Content-Type: application/json", "Content-Length: 17", "Content-Length: 17\r\nContent-Length: 17\r\nContent-Type: application/json", "Content-Length: 17\r\nContent-Type: application/json\r\nConnection: close", "Content-Length: 17\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked", "Content-Length: 17\r\nContent-Type: application/json\r\nContent-Type: application/json"] {
             assert!(request_body_length(format!("POST /release HTTP/1.1\r\n{headers}\r\n\r\n").as_bytes(), route).is_err(), "{headers}");
         }
+    }
+}
+
+#[cfg(test)]
+mod r24_tests {
+    use super::*;
+    #[test]
+    fn r24_rejects_lf_smuggling_and_invalid_header_names() {
+        for bad in [
+            "X: a\n\r\nGET /props?x=: HTTP/1.1",
+            "X: a\rb",
+            "X: a\0b",
+            "X : b",
+            "X(): b",
+            ": b",
+            "X: a\u{7f}",
+        ] {
+            let request = format!("GET /v1/models HTTP/1.1\r\n{bad}\r\n\r\n");
+            assert!(
+                request_body_length(request.as_bytes(), b"GET /v1/models HTTP/1.1").is_err(),
+                "{bad:?}"
+            );
+        }
+        let headers = b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nX-Hidden: foo\r\nAccept: application/json\r\n\r\n";
+        assert_eq!(serialized_request(headers, b"GET /v1/models HTTP/1.1").unwrap(), b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+    }
+    #[test]
+    fn r24_accept_resource_pressure_is_recoverable() {
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ECONNABORTED, libc::EINTR] {
+            assert!(transient_accept_error(&io::Error::from_raw_os_error(errno)));
+        }
+        assert!(!transient_accept_error(&io::Error::from_raw_os_error(
+            libc::EBADF
+        )));
     }
 }

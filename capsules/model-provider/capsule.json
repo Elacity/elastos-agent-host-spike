@@ -49,7 +49,7 @@
           "(allow process-exec (literal (param \"ENGINE_COPY\")))",
           "(allow file-read* (subpath (param \"ENGINE_LIB_DIR\")))",
           "(allow file-read* (literal (param \"ENGINE_WEIGHT\")))",
-          "(allow file-read* file-write* (subpath (param \"ENGINE_BIND\")))",
+          "(allow file-read* file-write* (literal (param \"ENGINE_SOCKET\")))",
           "(allow network-bind (literal (param \"ENGINE_SOCKET\")))"
         ]
       }

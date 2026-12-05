@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,13 +130,18 @@ fn lock_reap(reap: &std::sync::Mutex<ForkReap>) -> std::sync::MutexGuard<'_, For
 }
 
 /// Observe exit while retaining the leader's identity. Linux waits on an
-/// owned duplicate pidfd; macOS serializes each nonblocking observation with
-/// force_kill so a reaped numeric pid is never inspected again.
+/// owned duplicate pidfd; macOS registers its exit event under the reap lock
+/// so a reaped numeric pid is never inspected again.
 fn wait_for_leader(
     reap: &std::sync::Mutex<ForkReap>,
     pid: libc::pid_t,
     #[cfg(target_os = "linux")] pidfd: &OwnedFd,
 ) -> bool {
+    #[cfg(target_os = "macos")]
+    let mut exit_queue = match unsafe { libc::kqueue() } {
+        fd if fd >= 0 => Some(unsafe { OwnedFd::from_raw_fd(fd) }),
+        _ => None,
+    };
     loop {
         let guard = lock_reap(reap);
         if guard.reaped {
@@ -170,6 +175,54 @@ fn wait_for_leader(
                 Ok(true) => return true,
                 Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return false,
                 _ => {}
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(queue) = exit_queue.as_ref() {
+                let event = libc::kevent {
+                    ident: pid as libc::uintptr_t,
+                    filter: libc::EVFILT_PROC,
+                    flags: libc::EV_ADD | libc::EV_ONESHOT,
+                    fflags: libc::NOTE_EXIT,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                };
+                // The unreaped child reserves this pid throughout registration.
+                let registered = unsafe {
+                    libc::kevent(
+                        queue.as_raw_fd(),
+                        &event,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if registered == 0 {
+                    drop(guard);
+                    let mut event = event;
+                    let timeout = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 25_000_000,
+                    };
+                    let ready = unsafe {
+                        libc::kevent(
+                            queue.as_raw_fd(),
+                            std::ptr::null(),
+                            0,
+                            &mut event,
+                            1,
+                            &timeout,
+                        )
+                    };
+                    if ready < 0
+                        && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                        || ready > 0 && event.flags & libc::EV_ERROR != 0
+                    {
+                        exit_queue = None;
+                    }
+                    continue;
+                }
+                exit_queue = None;
             }
             drop(guard);
         }

@@ -17,6 +17,16 @@ const START_WAIT: Duration = Duration::from_secs(5);
 const FIXTURE_READY: Duration = Duration::from_secs(60);
 #[cfg(not(target_os = "macos"))]
 const FIXTURE_READY: Duration = Duration::from_secs(30);
+fn ample_memory(
+) -> Result<elastos_common::local_engine::HostMemory, elastos_common::local_engine::LocalLlamaFault>
+{
+    Ok(elastos_common::local_engine::HostMemory {
+        total: 8 << 30,
+        available: 6 << 30,
+        pressure: elastos_common::local_engine::MemoryPressure::NotReported,
+    })
+}
+
 pub(in crate::provider) fn authority() -> ProviderAuthority {
     let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -181,6 +191,10 @@ impl Fixture {
                 "-DOTHER_BIND={}",
                 serde_json::to_string(base.join("bind-b/other.sock").to_str().unwrap()).unwrap()
             ))
+            .arg(format!(
+                "-DOUTSIDE_CONNECT={}",
+                serde_json::to_string(base.join("bind-b/outside.sock").to_str().unwrap()).unwrap()
+            ))
             .arg(&source)
             .arg("-o")
             .arg(&engine)
@@ -223,22 +237,18 @@ impl Fixture {
         }
     }
     pub(in crate::provider) async fn owner(&self, authority: ProviderAuthority) -> EngineOwner {
-        fn ample_memory() -> Result<
-            elastos_common::local_engine::HostMemory,
-            elastos_common::local_engine::LocalLlamaFault,
-        > {
-            Ok(elastos_common::local_engine::HostMemory {
-                total: 8 << 30,
-                available: 6 << 30,
-                pressure: elastos_common::local_engine::MemoryPressure::NotReported,
-            })
-        }
         let (requests, receiver) = mpsc::channel(128);
         let owner = EngineOwner {
             slots: Arc::new(RwLock::new(BTreeMap::new())),
             requests,
+            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
-        tokio::spawn(actor(receiver, authority, ample_memory));
+        tokio::spawn(actor(
+            receiver,
+            authority,
+            ample_memory,
+            owner.active.clone(),
+        ));
         let mut config = self.config.clone();
         owner.refresh(&mut config).await.unwrap();
         owner
@@ -340,6 +350,8 @@ async fn s3_l_vacant_slot_is_closed_and_unassigned_release_refuses() {
 #[tokio::test]
 async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
     let fixture = Fixture::new();
+    let outside = PathBuf::from(&fixture.config.base_path).join("bind-b/outside.sock");
+    let _outside_listener = std::os::unix::net::UnixListener::bind(&outside).unwrap();
     let owner = fixture.owner(authority()).await;
     let (socket, generation) = owner.ensure("slot-a").await.unwrap();
     let mut stream = UnixStream::connect(socket).await.unwrap();
@@ -356,7 +368,11 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&response[at + 4..]).unwrap();
     owner.release(Some("slot-a")).await.unwrap();
-    assert_eq!(body["probes"], 127, "{body}");
+    assert_eq!(
+        body["probes"],
+        if cfg!(target_os = "linux") { 1023 } else { 511 },
+        "{body}"
+    );
 }
 
 const ENGINE_COPIES: usize = if cfg!(target_os = "macos") { 2 } else { 1 };
@@ -870,6 +886,8 @@ async fn stop_waits_for_payload_after_reap_and_cleanup_retry_keeps_owner() {
         let socket = bind.path().join("engine.sock");
         if cleanup_error {
             fs::create_dir(&socket).unwrap();
+            fs::write(socket.join("junk"), b"hostile directory").unwrap();
+            fs::set_permissions(&socket, fs::Permissions::from_mode(0o000)).unwrap();
         } else {
             fs::write(&socket, b"stale socket name").unwrap();
         }
@@ -911,12 +929,11 @@ async fn stop_waits_for_payload_after_reap_and_cleanup_retry_keeps_owner() {
             "the consumed receiver stays recorded through cleanup failure"
         );
         assert!(running.child.process.is_reaped());
-        if cleanup_error {
-            assert!(result.unwrap_err().contains("socket cleanup"));
-            fs::remove_dir(&running.socket).unwrap();
-        } else {
-            result.unwrap();
-        }
+        result.unwrap();
+        assert!(
+            !running.socket.exists(),
+            "socket directory cleanup must finish"
+        );
         running.stop().await.unwrap();
     }
     owner.release(None).await.unwrap();
@@ -958,8 +975,14 @@ async fn broker_preserves_low_memory_admission_code_and_byte_counts() {
         let owner = EngineOwner {
             slots: Arc::new(RwLock::new(BTreeMap::new())),
             requests,
+            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
-        tokio::spawn(actor(receiver, authority(), read_memory));
+        tokio::spawn(actor(
+            receiver,
+            authority(),
+            read_memory,
+            owner.active.clone(),
+        ));
         owner.refresh(&mut fixture.config).await.unwrap();
         let pid = std::process::id();
         let broker = local_model_broker::start(
@@ -1070,8 +1093,14 @@ async fn r9_launch_work_keeps_the_owner_responsive() {
     let owner = EngineOwner {
         slots: Arc::new(RwLock::new(BTreeMap::new())),
         requests,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
-    tokio::spawn(actor(receiver, authority(), slow_memory));
+    tokio::spawn(actor(
+        receiver,
+        authority(),
+        slow_memory,
+        owner.active.clone(),
+    ));
     owner.refresh(&mut fixture.config).await.unwrap();
     let copy = owner.clone();
     let ensure = tokio::spawn(async move { copy.ensure("slot-a").await });
@@ -1143,8 +1172,14 @@ async fn r9_release_cancels_deferred_ensures_before_acknowledging() {
     let owner = EngineOwner {
         slots: Arc::new(RwLock::new(BTreeMap::new())),
         requests,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
-    tokio::spawn(actor(receiver, authority(), slow_memory));
+    tokio::spawn(actor(
+        receiver,
+        authority(),
+        slow_memory,
+        owner.active.clone(),
+    ));
     owner.refresh(&mut fixture.config).await.unwrap();
     let first = owner.assigned("slot-a").await.unwrap();
     let mut b = fixture.config.extra["offers"][0].clone();
@@ -1152,6 +1187,9 @@ async fn r9_release_cancels_deferred_ensures_before_acknowledging() {
     let receipt_digest = first.receipt.digest.clone();
     let second =
         Arc::new(Offer::admit(&b, &receipt_digest, &first.base, "b-alias".into()).unwrap());
+    let mut slots = owner.slots.read().await.clone();
+    slots.insert("slot-b".into(), second.clone());
+    owner.commit_refresh(slots).await;
     let (a_reply, a_done) = oneshot::channel();
     owner
         .requests
@@ -1187,10 +1225,10 @@ pub(in crate::provider) async fn broker_sink_owner(
     let owner = EngineOwner {
         slots: Arc::new(RwLock::new(BTreeMap::new())),
         requests,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let mut config = fixture.config.clone();
     config.extra["runtime_local_sockets"]["a"] = serde_json::json!(broker);
-    owner.refresh(&mut config).await.unwrap();
     tokio::spawn(async move {
         while let Some(request) = receive.recv().await {
             match request {
@@ -1204,10 +1242,14 @@ pub(in crate::provider) async fn broker_sink_owner(
                 Request::Release(_, reply) => {
                     let _ = reply.send(Ok(()));
                 }
+                Request::Reconcile(_, reply) => {
+                    let _ = reply.send(Ok(()));
+                }
                 Request::ProviderExited => break,
             }
         }
     });
+    owner.refresh(&mut config).await.unwrap();
     owner
 }
 
@@ -1251,8 +1293,9 @@ async fn r18_reused_warm_engine_idle_exit_does_not_launch_or_delay_release() {
     let owner = EngineOwner {
         slots: Arc::new(RwLock::new(BTreeMap::new())),
         requests,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
-    tokio::spawn(actor(receiver, authority(), memory));
+    tokio::spawn(actor(receiver, authority(), memory, owner.active.clone()));
     owner.refresh(&mut fixture.config).await.unwrap();
     let first = owner.ensure("slot-a").await.unwrap();
     assert_eq!(first, owner.ensure("slot-a").await.unwrap());
@@ -1337,14 +1380,23 @@ async fn held_launch<const N: usize>() -> HeldStart<N> {
     let owner = EngineOwner {
         slots: Arc::new(RwLock::new(BTreeMap::new())),
         requests,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
-    tokio::spawn(actor(receiver, authority(), held_memory::<N>));
+    tokio::spawn(actor(
+        receiver,
+        authority(),
+        held_memory::<N>,
+        owner.active.clone(),
+    ));
     let mut config = fixture.config.clone();
     owner.refresh(&mut config).await.unwrap();
     let a = owner.assigned("slot-a").await.unwrap();
     let mut b = config.extra["offers"][0].clone();
     b["id"] = serde_json::json!("b");
     let b = Arc::new(Offer::admit(&b, &a.receipt.digest, &a.base, "b-alias".into()).unwrap());
+    let mut slots = owner.slots.read().await.clone();
+    slots.insert("slot-b".into(), b.clone());
+    owner.commit_refresh(slots).await;
     let (reply, done) = oneshot::channel();
     owner
         .requests
@@ -1593,4 +1645,221 @@ async fn r19_stop_keeps_lost_reaper_failure_on_retry() {
         assert!(!running.reaped);
         assert!(!running.child.process.is_reaped());
     }
+}
+
+#[tokio::test]
+async fn r24_retirement_without_provider_release_stops_runtime_engine() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let (socket, generation) = owner.ensure("slot-a").await.unwrap();
+    owner.commit_refresh(BTreeMap::new()).await;
+    absent(generation, &socket, Duration::from_secs(5)).await;
+    assert!(owner.assigned("slot-a").await.is_err());
+}
+
+#[tokio::test]
+async fn r24_changed_alias_stops_previous_runtime_generation() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let (socket, generation) = owner.ensure("slot-a").await.unwrap();
+    let mut config = fixture.config.clone();
+    config.extra["offers"][0]["adapter"]["settings"]["parallel"] = serde_json::json!(2);
+    let slots = owner.prepare_refresh(&mut config).await.unwrap();
+    owner.commit_refresh(slots).await;
+    absent(generation, &socket, Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn r24_drifted_offer_does_not_reject_healthy_offer() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let mut config = fixture.config.clone();
+    let mut bad = config.extra["offers"][0].clone();
+    bad["id"] = serde_json::json!("bad");
+    bad["adapter"]["engine"]["sha256"] = serde_json::json!(format!("sha256:{}", "0".repeat(64)));
+    config.extra["offers"].as_array_mut().unwrap().push(bad);
+    config.extra["runtime_local_sockets"]["bad"] = serde_json::json!("slot-b");
+    config.extra["runtime_engine_receipts"]["bad"] =
+        config.extra["runtime_engine_receipts"]["a"].clone();
+    // Fixture IDs can change independently of this test.
+    let id = config.extra["offers"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    config.extra["runtime_engine_receipts"]["bad"] =
+        config.extra["runtime_engine_receipts"][&id].clone();
+    let slots = owner.prepare_refresh(&mut config).await.unwrap();
+    assert_eq!(slots.len(), 1);
+    assert!(slots.contains_key("slot-a"));
+    assert_eq!(config.extra["offers"].as_array().unwrap().len(), 1);
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r24_failed_launches_have_a_bounded_rate() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let offer = owner.assigned("slot-a").await.unwrap();
+    fs::write(&offer.engine.path, b"drift").unwrap();
+    for _ in 0..3 {
+        assert!(owner
+            .ensure("slot-a")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("digest"));
+    }
+    assert!(owner
+        .ensure("slot-a")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("rate"));
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r24_busy_warm_probe_and_disconnected_waiter_keep_engine_alive() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let first = owner.ensure("slot-a").await.unwrap();
+    let response = broker_request(
+        first.0.to_str().unwrap(),
+        b"POST /slow-on-probe HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    let (reply, receive) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(
+            owner.assigned("slot-a").await.unwrap(),
+            reply,
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(receive);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        local_model_broker::process_birth(first.1 .0),
+        Some(first.1 .1)
+    );
+    assert_eq!(first, owner.ensure("slot-a").await.unwrap());
+    owner.release(None).await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn r24_sigstopped_watcher_is_killed_and_reaped_within_configured_timeout() {
+    let mut fixture = Fixture::new();
+    fixture.config.extra["offers"][0]["adapter"]["settings"]["shutdown_timeout_ms"] =
+        serde_json::json!(1000);
+    let owner = fixture.owner(authority()).await;
+    let offer = owner.assigned("slot-a").await.unwrap();
+    let mut running = tokio::task::spawn_blocking(move || {
+        launch(
+            offer,
+            &authority(),
+            ample_memory,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let watcher = running.child.process.pid().get();
+    assert_eq!(unsafe { libc::kill(watcher, libc::SIGSTOP) }, 0);
+    let before = Instant::now();
+    let generation = running.child.payload_generation;
+    let socket = running.socket();
+    running.stop().await.unwrap();
+    assert!(before.elapsed() < Duration::from_millis(900));
+    assert!(running.child.process.is_reaped());
+    absent(generation, &socket, Duration::from_secs(5)).await;
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r24_idle_critical_pressure_releases_engine_after_active_stream_closes() {
+    static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn memory() -> Result<
+        elastos_common::local_engine::HostMemory,
+        elastos_common::local_engine::LocalLlamaFault,
+    > {
+        Ok(elastos_common::local_engine::HostMemory {
+            total: 8 << 30,
+            available: 6 << 30,
+            pressure: if PRESSURE.load(std::sync::atomic::Ordering::Acquire) {
+                elastos_common::local_engine::MemoryPressure::Critical
+            } else {
+                elastos_common::local_engine::MemoryPressure::NotReported
+            },
+        })
+    }
+    let mut fixture = Fixture::new();
+    let (requests, receiver) = mpsc::channel(128);
+    let owner = EngineOwner {
+        slots: Arc::new(RwLock::new(BTreeMap::new())),
+        requests,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    tokio::spawn(actor(receiver, authority(), memory, owner.active.clone()));
+    owner.refresh(&mut fixture.config).await.unwrap();
+    let activity = owner.activity();
+    let first = owner.ensure("slot-a").await.unwrap();
+    PRESSURE.store(true, std::sync::atomic::Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        local_model_broker::process_birth(first.1 .0),
+        Some(first.1 .1)
+    );
+    drop(activity);
+    absent(first.1, &first.0, Duration::from_secs(3)).await;
+    owner.release(None).await.unwrap();
+    PRESSURE.store(false, std::sync::atomic::Ordering::Release);
+}
+
+#[tokio::test]
+async fn r24_launch_checks_cancellation_during_artifact_verification() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let offer = owner.assigned("slot-a").await.unwrap();
+    // With cancellation wired through launch, drift must not force a full hash.
+    fs::write(&offer.engine.path, b"drift").unwrap();
+    let result = tokio::task::spawn_blocking(move || {
+        launch(
+            offer,
+            &authority(),
+            elastos_common::local_engine::host_memory,
+            &std::sync::atomic::AtomicBool::new(true),
+        )
+    })
+    .await
+    .unwrap();
+    let error = match result {
+        Ok(_) => panic!("cancelled launch started"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("cancelled"), "{error}");
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r24_offer_admission_yields_the_tokio_worker_while_hashing() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let progressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observer = progressed.clone();
+    let task = tokio::spawn(async move {
+        observer.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let mut config = fixture.config.clone();
+    owner.prepare_refresh(&mut config).await.unwrap();
+    assert!(
+        progressed.load(std::sync::atomic::Ordering::Acquire),
+        "admission hashing held the Tokio worker"
+    );
+    task.await.unwrap();
+    owner.release(None).await.unwrap();
 }

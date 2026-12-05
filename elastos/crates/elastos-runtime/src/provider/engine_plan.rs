@@ -260,6 +260,7 @@ pub fn render_macos(
     for (_, path) in bindings(inputs) {
         ancestors.extend(path.ancestors().skip(1));
     }
+    ancestors.insert(&inputs.bind_dir);
     for ancestor in ancestors {
         lines.push(format!(
             "(allow file-read-metadata (literal {}))",
@@ -287,10 +288,11 @@ pub fn build_landlock(
             "ENGINE_BIND" => 4 | 2 | (1 << 9), // READ_FILE | WRITE_FILE | MAKE_SOCK
             _ => unreachable!("Runtime-owned engine binding"),
         };
-        if row
-            .rules
-            .iter()
-            .any(|rule| rule.contains(&format!("(param \"{name}\")")))
+        if name == "ENGINE_BIND"
+            || row
+                .rules
+                .iter()
+                .any(|rule| rule.contains(&format!("(param \"{name}\")")))
         {
             rules.push(EnginePathRule {
                 name,

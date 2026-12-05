@@ -10,6 +10,8 @@
 #include <netinet/in.h>
 #include <sys/wait.h>
 #include <pthread.h>
+#include <poll.h>
+#include <sys/stat.h>
 #ifndef OTHER_WEIGHT
 #define OTHER_WEIGHT "/unavailable-weight"
 #define JOURNAL "/unavailable-journal"
@@ -89,6 +91,13 @@ int main(int argc, char **argv) {
 #else
     probes |= 64;
 #endif
+    char sibling[512]; snprintf(sibling, sizeof sibling, "%s.sibling", socket_path);
+    int sibling_fd = open(sibling, O_CREAT|O_WRONLY, 0600); int sibling_error = errno;
+    if (sibling_fd >= 0) close(sibling_fd);
+    probes |= (sibling_fd < 0 && (sibling_error == EACCES || sibling_error == EPERM)) << 7;
+    int directory = mkdir(socket_path, 0700), directory_error = errno;
+    if (!directory) rmdir(socket_path);
+    probes |= (!directory || (directory < 0 && (directory_error == EACCES || directory_error == EPERM))) << 8;
     int server = socket(AF_UNIX, SOCK_STREAM, 0);
     if (server < 0) return 83;
     struct sockaddr_un address; memset(&address, 0, sizeof address);
@@ -96,7 +105,7 @@ int main(int argc, char **argv) {
     if (strlen(socket_path) >= sizeof address.sun_path) return 84;
     strcpy(address.sun_path, socket_path);
     if (bind(server, (struct sockaddr *)&address, sizeof address) || listen(server, 16)) return 85;
-    int exit_on_probe = 0;
+    int exit_on_probe = 0, slow_on_probe = 0;
     for (;;) {
 #ifdef __linux__
         int client = accept4(server, 0, 0, 0);
@@ -114,6 +123,15 @@ int main(int argc, char **argv) {
         /* Identity-only connections send no request. Keep the server ready. */
         if (!size) { close(client); continue; }
         if (request[0] == 'G' && exit_on_probe) return 0;
+        if (request[0] == 'G' && slow_on_probe) {
+#ifdef __linux__
+            struct timespec delay = {0,700000000};
+            ppoll(NULL, 0, &delay, NULL);
+#else
+            usleep(700000);
+#endif
+            slow_on_probe=0; }
+        if (!strncmp(request, "POST /slow-on-probe ", 20)) slow_on_probe=1;
         if (!strncmp(request, "POST /exit-on-probe ", 20)) exit_on_probe = 1;
         if (request[0] == 'P') { char byte; for (int i=0;i<2;i++) if (read(client,&byte,1)!=1) return 87; }
         char body[512], reply[1024];

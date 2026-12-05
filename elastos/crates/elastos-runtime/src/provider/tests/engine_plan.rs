@@ -133,6 +133,14 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
         "(allow network-inbound (literal {}))",
         literal(&inputs.bind_dir.join("engine.sock")).unwrap()
     )));
+    assert!(engine.contains(&format!(
+        "(allow file-read* file-write* (literal {}))",
+        literal(&inputs.bind_dir.join("engine.sock")).unwrap()
+    )));
+    assert!(!engine.contains(&format!(
+        "file-write* (subpath {})",
+        literal(&inputs.bind_dir).unwrap()
+    )));
     assert!(!engine.contains("(param "));
     assert_eq!(provider, include_str!("model-provider-slice1.sb"));
     assert!(provider.contains("STORAGE_ROOT"));
@@ -297,12 +305,24 @@ fn host_engine_plan_binds_only_its_fixed_socket() {
         }
     }
     let (_temp, inputs) = fixture();
-    fs::copy(std::env::current_exe().unwrap(), &inputs.copy).unwrap();
+    let source = inputs.copy.with_extension("c");
+    fs::write(&source, include_str!("engine_bind_probe.c")).unwrap();
+    let build = Command::new("cc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&inputs.copy)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    fs::remove_file(source).unwrap();
     let profile = render_macos(&authority(), &inputs, &inputs.weight).unwrap();
     let socket = inputs.bind_dir.join("engine.sock");
     let second = inputs.bind_dir.join("second.sock");
     let outside = inputs.bind_dir.parent().unwrap().join("outside.sock");
-    let helper = "provider::engine_plan::tests::host_bind_probe";
     for (path, allowed) in [(&socket, true), (&second, false), (&outside, false)] {
         // Control proves each target is bindable without Seatbelt.
         drop(UnixListener::bind(path).unwrap_or_else(|err| {
@@ -322,7 +342,7 @@ fn host_engine_plan_binds_only_its_fixed_socket() {
         let output = Command::new("/usr/bin/sandbox-exec")
             .args(["-p", &probe_profile])
             .arg(&inputs.copy)
-            .args(["--exact", helper, "--nocapture"])
+            .env_clear()
             .env("ELASTOS_ENGINE_BIND_PROBE", path)
             .env(
                 "ELASTOS_ENGINE_BIND_ALLOWED",
@@ -334,19 +354,30 @@ fn host_engine_plan_binds_only_its_fixed_socket() {
             .unwrap();
         let mut child = ProbeChild(Some(output));
         if allowed {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            // Match the other macOS sandbox-exec fixtures under suite load.
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut stream = loop {
                 match UnixStream::connect(path) {
                     Ok(stream) => break stream,
                     Err(error) => {
-                        assert!(
-                            child.0.as_mut().unwrap().try_wait().unwrap().is_none(),
-                            "engine exited before connect: {error}"
-                        );
-                        assert!(
-                            Instant::now() < deadline,
-                            "engine connect timed out: {error}"
-                        );
+                        if child.0.as_mut().unwrap().try_wait().unwrap().is_some() {
+                            let output = child.0.take().unwrap().wait_with_output().unwrap();
+                            panic!(
+                                "engine exited before connect: {error}\n{}\n{}",
+                                String::from_utf8_lossy(&output.stdout),
+                                String::from_utf8_lossy(&output.stderr)
+                            );
+                        }
+                        if Instant::now() >= deadline {
+                            let mut process = child.0.take().unwrap();
+                            process.kill().unwrap();
+                            let output = process.wait_with_output().unwrap();
+                            panic!(
+                                "engine connect timed out: {error}\n{}\n{}",
+                                String::from_utf8_lossy(&output.stdout),
+                                String::from_utf8_lossy(&output.stderr)
+                            );
+                        }
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }

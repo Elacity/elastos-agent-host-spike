@@ -437,6 +437,21 @@ pub(crate) fn publish_model_offer_projection(
         );
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
     }
+    // The configuration transaction owns this parent, including crash leftovers.
+    for entry in fs::read_dir(root.parent().unwrap())? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("projection-")
+        {
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
     // A crash leaves scratch files outside the provider's read-only projection.
     let staging = tempfile::Builder::new()
         .prefix("projection-")
@@ -2830,6 +2845,10 @@ mod projection_recovery_tests {
         fs::create_dir(&scratch).unwrap();
         fs::write(scratch.join(".tmp"), b"partial").unwrap();
         publish_model_offer_projection(home.path(), &[a]).unwrap();
+        assert!(
+            !scratch.exists(),
+            "stale projection staging must be removed"
+        );
         let entries: Vec<_> = fs::read_dir(&root)
             .unwrap()
             .map(|entry| entry.unwrap().path())

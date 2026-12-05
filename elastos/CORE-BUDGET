@@ -159,4 +159,11 @@
 # -58: round 21 defers bundled-library loading, removes staging, and explicitly refuses library offers. Measured 5 Dec 2026.
 # +93: round 22 restores held-descriptor bundle copies and hardlink aliases in the engine private directory, carries Linux loader input, and awaits the refresh transaction once. Measured 5 Dec 2026.
 # +91: round 23 shares broker connection and byte limits across slots, streams bodies through 8 KiB, and closes started responses on failure. Measured 5 Dec 2026.
-15699
+# +193: slice 3 round 24 isolates engine outbound syscalls, validates broker
+# headers, cancels chunked artifact hashing, reconciles retired engines, and
+# keeps warm engines through busy probes. It bounds launch retries, checks idle
+# pressure, narrows the macOS socket grant, escalates watcher stop, and clears
+# revoked model ownership. Measured 15,699 -> 15,892 on 5 Dec 2026; tests excluded.
+# Round 25 starts idle pressure timing at readiness and bounds watcher work
+# with a fork-local descriptor snapshot and fixed 64 KiB hash reads.
+15942

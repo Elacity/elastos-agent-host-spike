@@ -291,7 +291,7 @@ fn skip_value(reader: &mut impl Read, kind: u32, in_array: bool) -> std::io::Res
 }
 
 fn metadata(reader: impl Read) -> std::io::Result<Metadata> {
-    let mut reader = reader.take(MAX_METADATA_BYTES);
+    let mut reader = std::io::BufReader::new(reader.take(MAX_METADATA_BYTES));
     let mut magic = [0; 4];
     reader.read_exact(&mut magic)?;
     if &magic != b"GGUF" || !matches!(read_u32(&mut reader)?, 2 | 3) {
@@ -690,3 +690,34 @@ impl Settings {
 mod admission;
 #[cfg(unix)]
 pub use admission::{ready_response, Artifact, Offer};
+
+#[cfg(test)]
+mod r24_buffer_tests {
+    use super::*;
+    #[test]
+    fn r24_metadata_buffers_small_fields() {
+        struct Count<'a> {
+            bytes: &'a [u8],
+            calls: usize,
+        }
+        impl Read for Count<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                self.bytes.read(out)
+            }
+        }
+        let mut data = b"GGUF".to_vec();
+        data.extend(3u32.to_le_bytes());
+        data.extend(0u64.to_le_bytes());
+        data.extend(0u64.to_le_bytes());
+        let mut reader = Count {
+            bytes: &data,
+            calls: 0,
+        };
+        let _ = metadata(&mut reader);
+        assert_eq!(
+            reader.calls, 1,
+            "metadata fields should share one buffered read"
+        );
+    }
+}

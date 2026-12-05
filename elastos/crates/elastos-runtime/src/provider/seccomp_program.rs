@@ -127,7 +127,7 @@ pub(super) fn engine_program(admitted: &AdmittedRights, arch: AuditArch) -> Vec<
     ];
     let mut names: Vec<_> = super::seccomp_list::BASELINE
         .split_whitespace()
-        .chain(super::seccomp_list::ENGINE_MODEL.split_whitespace())
+        .chain(super::seccomp_list::ENGINE_ONLY.split_whitespace())
         .chain(
             admitted
                 .rows()
@@ -141,6 +141,17 @@ pub(super) fn engine_program(admitted: &AdmittedRights, arch: AuditArch) -> Vec<
     for nr in names {
         code.extend([jump(0x15, nr, 0, 1), stmt(6, ALLOW)]);
     }
+    // Socketpair is a measured provider rule, not engine authority.
+    code.extend([
+        jump(0x15, number("socketpair", arch).unwrap(), 0, 1),
+        stmt(6, DENY),
+    ]);
+    // send() uses sendto with no destination. Check both halves of both words.
+    code.push(jump(0x15, number("sendto", arch).unwrap(), 0, 13));
+    for offset in [48, 52, 56, 60] {
+        code.extend([stmt(0x20, offset), jump(0x15, 0, 1, 0), stmt(6, DENY)]);
+    }
+    code.push(stmt(6, ALLOW));
     code.extend(thread_argument_rules(arch));
     code
 }
@@ -380,6 +391,24 @@ mod tests {
                 assert_eq!(interpret(&code, number("clone3", arch).unwrap(), [0;6], audit), 0x0005_0026);
                 assert_eq!(interpret(&code, number("clone", arch).unwrap(), [0x3d_0f00,0,0,0,0,0], audit), ALLOW);
             }
+        }
+    }
+
+    #[test]
+    fn r24_engine_has_no_outbound_socket_authority() {
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap();
+        let admitted = super::super::rights::admit_engine(&manifest.authority.unwrap()).unwrap();
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            let code = engine_program(&admitted, arch);
+            for name in ["connect", "recvfrom", "getsockopt", "socketpair"] {
+                assert_eq!(interpret(&code, number(name, arch).unwrap(), [1, 1, 0, 0, 0, 0], audit), DENY, "{name}");
+            }
+            let sendto = number("sendto", arch).unwrap();
+            assert_eq!(interpret(&code, sendto, [0;6], audit), ALLOW);
+            for index in [4,5] { for value in [1, 1 << 32] {
+                let mut args = [0;6]; args[index] = value;
+                assert_eq!(interpret(&code, sendto, args, audit), DENY, "destination word {index} {value}");
+            } }
         }
     }
 

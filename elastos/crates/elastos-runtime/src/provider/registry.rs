@@ -859,6 +859,18 @@ impl ProviderRegistry {
         });
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn clear_local_model_ownership(&self) {
+        if let Some(owner) = self.local_model_owner.write().await.take() {
+            owner.provider_exited().await;
+        }
+        *self.local_model_sockets.write().await = None;
+        #[cfg(target_os = "macos")]
+        {
+            *self.hosted_model_socket.write().await = None;
+        }
+    }
+
     #[cfg(target_os = "macos")]
     pub async fn set_hosted_model_socket(&self, socket: String) {
         *self.hosted_model_socket.write().await = Some(socket);
@@ -1190,6 +1202,11 @@ impl ProviderRegistry {
                     .unwrap_or(false);
                 if remove {
                     sub_providers.remove(&key);
+                }
+                drop(sub_providers);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if remove && key == "model" {
+                    self.clear_local_model_ownership().await;
                 }
                 match visibility {
                     ProviderTargetVisibility::CapsuleResource => tracing::info!(
@@ -2916,6 +2933,30 @@ impl ProviderRegistry {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r24_clear_model_ownership_releases_socket_pool_and_actor() {
+        let registry = super::ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(std::collections::BTreeMap::new(), vec!["vacant".into()])
+            .await;
+        *registry.local_model_owner.write().await =
+            Some(crate::provider::engine_owner::EngineOwner::new(
+                crate::provider::engine_owner::tests::authority(),
+            ));
+        #[cfg(target_os = "macos")]
+        registry.set_hosted_model_socket("hosted".into()).await;
+        registry
+            .register_sub_provider("model", Arc::new(MockProvider::new()))
+            .await
+            .unwrap();
+        registry.unregister_sub_provider("model").await.unwrap();
+        assert!(registry.local_model_owner.read().await.is_none());
+        assert!(registry.local_model_sockets.read().await.is_none());
+        #[cfg(target_os = "macos")]
+        assert!(registry.hosted_model_socket.read().await.is_none());
+    }
     use super::*;
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

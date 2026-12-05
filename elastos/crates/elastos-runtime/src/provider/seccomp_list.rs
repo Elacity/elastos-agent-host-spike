@@ -29,6 +29,10 @@ pub(super) const BASELINE: &str = concat!(
 // the provider keeps rename/renameat for its journal publication.
 pub(super) const ENGINE_MODEL: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rseq connect getpid getsockopt readlink recvfrom rt_sigprocmask sendto";
 
+/// The engine accepts Runtime connections and has no outbound socket authority.
+#[cfg(any(all(target_os = "linux", not(elastos_unsupported_os_check)), test))]
+pub(super) const ENGINE_ONLY: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rseq getpid readlink rt_sigprocmask";
+
 /// Names the provider declares, before an unlisted name is dropped.
 ///
 /// `abi_required` reads this list. A declared `ioctl` still selects Landlock

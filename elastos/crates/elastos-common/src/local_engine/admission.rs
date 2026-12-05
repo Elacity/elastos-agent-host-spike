@@ -23,6 +23,12 @@ pub struct Artifact {
 }
 impl Artifact {
     pub fn held(&self) -> Result<fs::File, String> {
+        self.held_cancellable(&std::sync::atomic::AtomicBool::new(false))
+    }
+    pub fn held_cancellable(
+        &self,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<fs::File, String> {
         let mut file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -39,7 +45,7 @@ impl Artifact {
             return Err("engine start refused: unsafe artifact".into());
         }
         let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash).map_err(|error| error.to_string())?;
+        hash_cancellable(&mut file, &mut hash, cancelled)?;
         if format!("sha256:{:x}", hash.finalize()) != self.digest {
             return Err("engine start refused: changed artifact digest".into());
         }
@@ -64,6 +70,26 @@ impl Artifact {
             return Err("engine start refused: changed artifact identity".into());
         }
         Ok(file)
+    }
+}
+
+fn hash_cancellable(
+    reader: &mut impl Read,
+    hash: &mut Sha256,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("engine ensure refused: launch cancelled".into());
+        }
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if count == 0 {
+            return Ok(());
+        }
+        hash.update(&buffer[..count]);
     }
 }
 
@@ -334,5 +360,41 @@ mod tests {
         let mut changed = entries;
         changed[0]["sha256"] = json!("sha256:bad");
         refuses(changed, "engine", "receipt mismatch");
+    }
+}
+
+#[cfg(test)]
+mod r24_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[test]
+    fn r24_hash_cancellation_is_checked_between_bounded_reads() {
+        struct SlowWeight<'a> {
+            cancelled: &'a AtomicBool,
+            reads: usize,
+        }
+        impl Read for SlowWeight<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                assert!(bytes.len() <= 1024 * 1024);
+                self.reads += 1;
+                if self.reads > 1 {
+                    panic!("hash continued after cancellation");
+                }
+                bytes.fill(1);
+                self.cancelled.store(true, Ordering::Release);
+                Ok(bytes.len())
+            }
+        }
+        let cancelled = AtomicBool::new(false);
+        let mut reader = SlowWeight {
+            cancelled: &cancelled,
+            reads: 0,
+        };
+        assert!(
+            hash_cancellable(&mut reader, &mut Sha256::new(), &cancelled)
+                .unwrap_err()
+                .contains("cancelled")
+        );
+        assert_eq!(reader.reads, 1);
     }
 }

@@ -1,5 +1,6 @@
 /* No libc startup calls: the frozen engine syscall contract is the test input. */
 #if defined(__x86_64__)
+#define PPOLL 271
 #define READ 0
 #define WRITE 1
 #define CLOSE 3
@@ -7,6 +8,9 @@
 #define EXIT 231
 #define SOCKET 41
 #define BIND 49
+#define CONNECT 42
+#define SENDTO 44
+#define SOCKETPAIR 53
 #define LISTEN 50
 #define ACCEPT4 288
 #define EXECVE 59
@@ -19,6 +23,7 @@ static long raw(long n, long a, long b, long c, long d) {
 }
 __asm__(".text\n.global _start\n_start:\nmov %rsp, %rdi\nandq $-16, %rsp\ncall probe\nud2\n");
 #elif defined(__aarch64__)
+#define PPOLL 73
 #define READ 63
 #define WRITE 64
 #define CLOSE 57
@@ -26,6 +31,9 @@ __asm__(".text\n.global _start\n_start:\nmov %rsp, %rdi\nandq $-16, %rsp\ncall p
 #define EXIT 94
 #define SOCKET 198
 #define BIND 200
+#define CONNECT 203
+#define SENDTO 206
+#define SOCKETPAIR 199
 #define LISTEN 201
 #define ACCEPT4 242
 #define EXECVE 221
@@ -106,6 +114,19 @@ static int number(char *out,int n,int value) {
     while(count) out[n++]=digits[--count];
     return n;
 }
+static long send_message(long fd, long bytes, long count, long flags, long dest, long len) {
+#if defined(__x86_64__)
+    register long n __asm__("rax")=SENDTO, a __asm__("rdi")=fd, b __asm__("rsi")=bytes, c __asm__("rdx")=count;
+    register long d __asm__("r10")=flags, e __asm__("r8")=dest, f __asm__("r9")=len;
+    __asm__ volatile("syscall" : "+a"(n) : "r"(a), "r"(b), "r"(c), "r"(d), "r"(e), "r"(f) : "rcx", "r11", "memory");
+    return n;
+#else
+    register long n __asm__("x8")=SENDTO, a __asm__("x0")=fd, b __asm__("x1")=bytes, c __asm__("x2")=count;
+    register long d __asm__("x3")=flags, e __asm__("x4")=dest, f __asm__("x5")=len;
+    __asm__ volatile("svc 0" : "+r"(a) : "r"(n), "r"(b), "r"(c), "r"(d), "r"(e), "r"(f) : "memory");
+    return a;
+#endif
+}
 __attribute__((noreturn)) void probe(long *stack) {
     int argc=stack[0]; char **argv=(char **)(stack+1);
     if(argc==2 && equal(argv[1],"--creation")) {
@@ -127,12 +148,16 @@ __attribute__((noreturn)) void probe(long *stack) {
     int probes=1|(denied_file(JOURNAL)<<1)|(denied_file(OTHER_WEIGHT)<<2);
     long other=raw(SOCKET,1,1,0,0); struct address denied_bind=address(OTHER_BIND);
     probes|=denied(raw(BIND,other,(long)&denied_bind,sizeof denied_bind,0))<<3;
+    struct address outside_connect=address(OUTSIDE_CONNECT);
+    probes|=denied(raw(CONNECT,other,(long)&outside_connect,sizeof outside_connect,0))<<7;
+    probes|=(denied(send_message(other,0,0,0,(long)&denied_bind,sizeof denied_bind)) && denied(send_message(other,0,0,0,0,1L<<32)) && denied(send_message(other,0,0,0,1L<<32,0)))<<8;
+    int pair[2]; probes|=denied(raw(SOCKETPAIR,1,1,0,(long)pair))<<9;
     raw(CLOSE,other,0,0,0);
     probes|=denied_domain(2)<<4; probes|=denied_domain(10)<<5; probes|=denied_domain(16)<<6;
     long server=raw(SOCKET,1,1,0,0); if(server<0) finish(83);
     struct address own=address(path);
     if(raw(BIND,server,(long)&own,sizeof own,0)<0 || raw(LISTEN,server,16,0,0)<0) finish(85);
-    int exit_on_probe=0;
+    int exit_on_probe=0, slow_on_probe=0;
     for(;;) {
         long client=raw(ACCEPT4,server,0,0,0); if(client<0) finish(86);
         char request[8192]; int size=0;
@@ -144,10 +169,12 @@ __attribute__((noreturn)) void probe(long *stack) {
         /* Identity-only connections send no request. Keep the server ready. */
         if(!size) { raw(CLOSE,client,0,0,0); continue; }
         if(request[0]=='G' && exit_on_probe) finish(0);
+        if(request[0]=='G' && slow_on_probe) { long delay[2]={0,700000000}; raw(PPOLL,0,0,(long)delay,0); slow_on_probe=0; }
+        if(size>6 && request[0]=='P' && request[6]=='s') slow_on_probe=1;
         if(size>6 && request[0]=='P' && request[6]=='e') exit_on_probe=1;
         if(request[0]=='P') { char byte; for(int i=0;i<2;i++) if(raw(READ,client,(long)&byte,1,0)!=1) finish(87); }
         int n=append(body,0,"{\"data\":[{\"id\":\"");n=append(body,n,alias);n=append(body,n,"\"}],\"answer\":\"answer\",\"probes\":");n=number(body,n,probes);n=append(body,n,",\"creation\":");n=number(body,n,process_creation_probe());n=append(body,n,"}");body[n]=0;
         int r=append(reply,0,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ");r=number(reply,r,n);r=append(reply,r,"\r\nConnection: close\r\n\r\n");r=append(reply,r,body);
-        raw(WRITE,client,(long)reply,r,0);raw(CLOSE,client,0,0,0);
+        send_message(client,(long)reply,r,0x4000,0,0);raw(CLOSE,client,0,0,0);
     }
 }

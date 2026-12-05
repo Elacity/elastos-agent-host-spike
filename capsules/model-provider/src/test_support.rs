@@ -72,12 +72,14 @@ pub(crate) fn fixture_model_request_id_at(label: &str, issued_ms: u64) -> String
 #[derive(Default)]
 struct TestRootRegistry {
     roots: RefCell<Vec<PathBuf>>,
+    #[cfg(unix)]
     brokers: RefCell<Vec<std::process::Child>>,
     broker_paths: RefCell<Vec<PathBuf>>,
 }
 
 impl Drop for TestRootRegistry {
     fn drop(&mut self) {
+        #[cfg(unix)]
         for broker in self.brokers.get_mut().iter_mut() {
             if broker.try_wait().unwrap().is_none() {
                 unsafe {

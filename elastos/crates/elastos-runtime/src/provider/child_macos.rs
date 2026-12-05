@@ -1,6 +1,7 @@
 //! macOS owner-pipe watcher. The Runtime reaps the watcher; the watcher reaps its child.
 use super::super::{checked_executable::PreparedExecutable, local_model_broker::process_birth};
 use super::*;
+use sha2::{Digest, Sha256};
 use std::{
     ffi::CStr,
     io::{Read, Write},
@@ -70,7 +71,6 @@ fn wait_readable(fd: i32, timeout: i32) -> Result<(), String> {
 }
 
 pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, String> {
-    use sha2::{Digest, Sha256};
     let root = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -120,10 +120,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     let runtime =
         std::fs::canonicalize(std::env::current_exe().map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?;
-    let pin = format!(
-        "sha256:{:x}",
-        Sha256::digest(std::fs::read(&runtime).map_err(|error| error.to_string())?)
-    );
+    let pin = watcher_pin(&mut std::fs::File::open(&runtime).map_err(|error| error.to_string())?)?;
     let watch_copy = CheckedExecutable::pinned(&runtime, &pin)?
         .with_home_data_dir(spec.executable.home_data_dir()?)
         .verify_at_spawn()?;
@@ -156,7 +153,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         command.pre_exec(move || {
             // Preserve std's exec-error channel. Normalize the bootstrap
             // descriptors only after the watcher has successfully re-execed.
-            for fd in 3..limit {
+            for fd in 3..inherited_sweep_limit(limit) {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -284,14 +281,127 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     })
 }
 
+// Inspect the fork's stable descriptor table, including descriptors above a
+// lowered soft limit. A denied or full snapshot keeps the complete sweep.
+fn inherited_sweep_limit(fallback: i32) -> i32 {
+    let mut entries = [libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    }; 8192];
+    let capacity = std::mem::size_of_val(&entries) as i32;
+    let bytes = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDLISTFDS,
+            0,
+            entries.as_mut_ptr().cast(),
+            capacity,
+        )
+    };
+    if bytes <= 0
+        || bytes >= capacity
+        || !(bytes as usize).is_multiple_of(std::mem::size_of::<libc::proc_fdinfo>())
+    {
+        return fallback;
+    }
+    entries[..bytes as usize / std::mem::size_of::<libc::proc_fdinfo>()]
+        .iter()
+        .map(|entry| entry.proc_fd.saturating_add(1))
+        .max()
+        .unwrap_or(fallback)
+}
+
+fn watcher_pin(reader: &mut impl Read) -> Result<String, String> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result.map_err(|error| error.to_string())?,
+        };
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(format!("sha256:{:x}", hash.finalize()))
+}
 fn server_test_harness() -> bool {
-    let Ok(path) = std::env::current_exe() else {
-        return false;
-    };
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    name.starts_with("elastos_server-")
+    std::env::current_exe().is_ok_and(|path| server_test_harness_path(&path))
+}
+#[cfg(not(feature = "test-hooks"))]
+fn server_test_harness_path(_path: &Path) -> bool {
+    false
+}
+#[cfg(feature = "test-hooks")]
+fn server_test_harness_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("elastos_server-"))
+}
+
+#[cfg(test)]
+mod r24_tests {
+    use super::*;
+    #[test]
+    fn r24_server_prefix_only_selects_watcher_fixture_with_test_hooks() {
+        assert_eq!(
+            server_test_harness_path(Path::new("elastos_server-fake")),
+            cfg!(feature = "test-hooks")
+        );
+        assert!(!server_test_harness_path(Path::new("elastos")));
+    }
+    #[test]
+    fn r25_descriptor_sweep_keeps_open_fds_above_lowered_soft_limit() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let high = high_fd(file.as_raw_fd()).unwrap();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let mut limits = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+            let mut passed = false;
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limits.as_mut_ptr()) } == 0 {
+                let mut limits = unsafe { limits.assume_init() };
+                limits.rlim_cur = 4;
+                if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) } == 0 {
+                    let bound = inherited_sweep_limit(i32::MAX);
+                    passed = bound > high.as_raw_fd() && bound < i32::MAX;
+                }
+            }
+            unsafe {
+                libc::_exit(if passed { 0 } else { 1 });
+            }
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
+    }
+    #[test]
+    fn r24_watcher_pin_hashes_with_bounded_reads() {
+        struct Image {
+            remaining: usize,
+            reads: usize,
+        }
+        impl Read for Image {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                assert!(bytes.len() <= 64 * 1024, "watcher image must stream");
+                let count = bytes.len().min(self.remaining);
+                bytes[..count].fill(0);
+                self.remaining -= count;
+                self.reads += 1;
+                Ok(count)
+            }
+        }
+        let mut image = Image {
+            remaining: 1024 * 1024,
+            reads: 0,
+        };
+        assert_eq!(
+            watcher_pin(&mut image).unwrap(),
+            format!("sha256:{:x}", Sha256::digest(vec![0; 1024 * 1024]))
+        );
+        assert!(image.reads > 1);
+    }
 }
 
 fn report_wait_ms() -> i32 {
@@ -345,6 +455,8 @@ fn install_watch_profile(profile: &CStr) -> Result<(), String> {
     Ok(())
 }
 
+extern "C" fn child_exited(_: libc::c_int) {}
+
 pub(super) fn watch() -> Result<(), String> {
     let mut command = Command::new("/usr/bin/sandbox-exec");
     let (report, input, output, args, profile): (i32, i32, i32, Vec<Vec<u8>>, String) =
@@ -396,7 +508,7 @@ pub(super) fn watch() -> Result<(), String> {
             if libc::dup2(4, 0) < 0 || libc::dup2(output, 1) < 0 {
                 libc::_exit(127);
             }
-            for fd in 3..limit {
+            for fd in 3..inherited_sweep_limit(limit) {
                 libc::close(fd);
             }
         }
@@ -411,6 +523,15 @@ pub(super) fn watch() -> Result<(), String> {
     }
     let mut gate = std::fs::File::from(gate_write);
     let outcome = (|| {
+        // Only the watcher parent handles SIGCHLD. Interrupt poll as soon as
+        // its payload exits; the gated child retains its original disposition.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = child_exited as *const () as usize;
+        action.sa_flags = libc::SA_NOCLDSTOP;
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        if unsafe { libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) } < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
         install_watch_profile(&profile)?;
         let birth = process_birth(pid as u32).ok_or("child watcher refused: birth unavailable")?;
         let mut report = unsafe { std::fs::File::from_raw_fd(3) };
@@ -437,21 +558,25 @@ pub(super) fn watch() -> Result<(), String> {
                 std::process::exit(code);
             }
             if waited < 0 {
-                return Err(std::io::Error::last_os_error().to_string());
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error.to_string());
             }
             let mut poll = libc::pollfd {
                 fd: 0,
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ready = unsafe { libc::poll(&mut poll, 1, 10) };
-            if ready > 0
-                && std::io::stdin()
-                    .read(&mut byte)
-                    .map_err(|error| error.to_string())?
-                    == 0
-            {
-                return Ok(());
+            let ready = unsafe { libc::poll(&mut poll, 1, 2) };
+            if ready > 0 {
+                match std::io::stdin().read(&mut byte) {
+                    Ok(0) => return Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.to_string()),
+                    _ => {}
+                }
             }
             if ready < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                 return Err(std::io::Error::last_os_error().to_string());

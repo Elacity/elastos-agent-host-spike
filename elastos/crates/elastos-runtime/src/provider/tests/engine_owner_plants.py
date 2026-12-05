@@ -46,7 +46,7 @@ plant('row-admission', R+'s3_r_missing_and_changed_engine_row_refuse_before_payl
     '    admit_engine_from_table(authority, rights_table::ENGINE_RIGHTS)',
     '    let _ = authority; Ok(AdmittedRights::from_table(vec![&rights_table::ENGINE_RIGHTS[0]]))')])
 plant('slot-refresh', R+'s3_l_later_init_assigns_the_last_of_64_slots_without_widening_storage', [edit(P+'engine_owner.rs',
-    '        *self.slots.write().await = slots;', '        if self.slots.read().await.is_empty() { *self.slots.write().await = slots; }')])
+    '        *current = slots;', '        if current.is_empty() { *current = slots; }')])
 plant('peer-identity', R+'s3_id_other_process_and_stale_birth_are_rejected_before_request_bytes', [edit(P+'local_model_broker.rs',
     '    peer_pid(stream).ok() == Some(generation.0) && process_birth(generation.0) == Some(generation.1)',
     '    let _ = (stream, generation); true')])
@@ -65,8 +65,8 @@ plant('stale-socket', R+'s3_l_switch_crash_stale_socket_and_shared_ensure', [edi
 plant('shared-ensure', R+'s3_j_owned_generation_stop_and_restart', [edit(P+'engine_owner.rs',
     'r.closing || r.offer.id != offer.id', 'r.closing || !waiters.is_empty() || r.offer.id != offer.id')])
 plant('startup-cancel', R+'s3_l_last_startup_waiter_cancellation_reaps_but_a_joiner_keeps_launch', [edit(P+'engine_owner.rs',
-    'let abandoned = !r.ready && waiters.is_empty();', 'let abandoned = false;'), edit(P+'engine_owner.rs',
-    'if !delivered && r.stop().await.is_ok()', 'if !delivered && false && r.stop().await.is_ok()')])
+    'let abandoned = !r.ready && !r.retry_unhealthy && waiters.is_empty();', 'let abandoned = false;'), edit(P+'engine_owner.rs',
+    'if !delivered && !warm && r.stop().await.is_ok()', 'if !delivered && false && r.stop().await.is_ok()')])
 plant('provider-reaper', R+'s3_l_provider_sigkill_uses_reaper_hook_without_broker_monitor', [edit(P+'engine_owner.rs',
     '            owner.provider_exited().await;', '            drop(owner);')])
 plant('provider-revoke', R+'s3_l_provider_exit_revokes_queued_ensures_and_reaps_within_50ms_and_5s', [edit(P+'engine_owner.rs',

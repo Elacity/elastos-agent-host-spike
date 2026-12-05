@@ -1884,6 +1884,8 @@ async fn setup_server_infrastructure_impl(
                                 }
                                 Err(_) => {
                                     let _ = bridge.shutdown().await;
+                                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                    provider_registry.clear_local_model_ownership().await;
                                     tracing::warn!("Skipping model-provider because startup failed")
                                 }
                             }
@@ -14898,7 +14900,7 @@ fn main() {
                 "substrate": "native",
                 "runtime_abi": "elastos.provider-stdio/v1",
                 "execution": "native-provider",
-                "provides": "elastos://model",
+                "provides": "elastos://model/*",
             },
             "platforms": {&elastos_server::setup::detect_platform(): {
                 "checksum": checksum,
@@ -14914,6 +14916,19 @@ fn main() {
         // Startup admits model-provider against this Home's signed release
         // (binaries::resolve_verified_native_provider_binary), as on an
         // installed Home; without one, admission refuses before spawn.
+        let capsule = root.join("capsules/model-provider");
+        fs::create_dir_all(&capsule).unwrap();
+        fs::set_permissions(&capsule, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            capsule.join("capsule.json"),
+            include_str!("../../../../capsules/model-provider/capsule.json"),
+        )
+        .unwrap();
+        fs::set_permissions(
+            capsule.join("capsule.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         sign_test_home(&root);
         // One hosted offer answers status without a local model slot.
         let config_root = root.join("providers/model-provider");
