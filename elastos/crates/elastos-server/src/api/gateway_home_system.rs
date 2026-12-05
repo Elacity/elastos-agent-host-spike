@@ -1455,7 +1455,7 @@ pub(super) async fn home_v2_press(
 ) -> Response {
     let context = match require_home_token_context(&state.data_dir, &headers) {
         Ok(context) => context,
-        Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+        Err(err) => return home_error_response(err),
     };
     // A loaded Guest presses their own frame. An unreadable proof binding
     // is refused before the body, as a missing token is.

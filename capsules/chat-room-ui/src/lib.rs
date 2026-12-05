@@ -8482,7 +8482,7 @@ mod tests {
             Some("hidden.txt".to_string())
         );
         // At most 200 UTF-8 bytes, cut on a character boundary before the
-        // extension; the same cases as documents-shared-file-name.test.mjs.
+        // extension; the same cases as scripts/documents-entrypaths.test.mjs.
         let wide = |count: usize| "中".repeat(count);
         for (raw, expected) in [
             ("n".repeat(300), "n".repeat(200)),

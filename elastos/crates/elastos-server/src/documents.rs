@@ -701,6 +701,14 @@ fn documents_bundle_name_reserved(file_name: &str) -> bool {
     )
 }
 
+fn documents_raw_publish_allowed(file_name: &str) -> bool {
+    !file_name.is_empty()
+        && !file_name.contains(['/', '\\', '\0'])
+        && !file_name.contains("..")
+        && (file_name.to_ascii_lowercase().ends_with(".md")
+            || file_name.to_ascii_lowercase().ends_with(".txt"))
+}
+
 fn documents_static_bundle(
     export: &DocumentsPublishExport,
 ) -> anyhow::Result<(tempfile::TempDir, crate::shares::ShareMeta)> {
@@ -712,17 +720,18 @@ fn documents_static_bundle(
         .prefix("elastos-documents-share-")
         .tempdir()?;
     std::fs::write(bundle.path().join("index.html"), &page)?;
-    std::fs::write(bundle.path().join(&export.file_name), &export.body)?;
+    let mut contents = vec![("index.html".to_string(), page.into_bytes())];
+    if documents_raw_publish_allowed(&export.file_name) {
+        std::fs::write(bundle.path().join(&export.file_name), &export.body)?;
+        contents.push((export.file_name.clone(), export.body.as_bytes().to_vec()));
+    }
     let meta = crate::shares::ShareMeta {
         schema: "elastos.share.meta/v1".to_string(),
         share_id: export.doc_did.clone(),
         version: export.next_version,
         prev: export.latest_published_cid.clone(),
         created_at: now_ts(),
-        content_digest: crate::shares::compute_content_digest(&[
-            (export.file_name.clone(), export.body.as_bytes().to_vec()),
-            ("index.html".to_string(), page.into_bytes()),
-        ])?,
+        content_digest: crate::shares::compute_content_digest(&contents)?,
         author_did: Some(export.owner_did.clone()),
     };
     std::fs::write(
@@ -3034,6 +3043,63 @@ mod tests {
         assert!(!page.contains("<script"), "{page}");
         let raw = std::fs::read_to_string(bundle.path().join("notes.md")).unwrap();
         assert!(raw.contains("<script>alert(1)</script>"), "{raw}");
+    }
+
+    #[test]
+    fn documents_static_bundle_publishes_only_safe_raw_names() {
+        for name in [
+            "x.html",
+            "x.HTML",
+            "x.htm",
+            "x.svg",
+            "x.SVG",
+            "x.js",
+            "../x.md",
+            "sub/x.md",
+            "sub\\x.txt",
+            "x..md",
+            "",
+            "x\0.md",
+            "notes.md",
+            "notes.MD",
+            "notes.txt",
+            "notes.TXT",
+        ] {
+            let export = DocumentsPublishExport {
+                doc_did: "did:key:z6Mkdoc".into(),
+                title: "Notes".into(),
+                file_name: name.into(),
+                owner_did: "did:key:z6Mkowner".into(),
+                body: "<script>alert(1)</script>\n".into(),
+                next_version: 1,
+                latest_published_cid: None,
+                latest_published_content_digest: None,
+                latest_published_at: None,
+            };
+            let (bundle, meta) = documents_static_bundle(&export).unwrap();
+            let raw_expected = ["notes.md", "notes.MD", "notes.txt", "notes.TXT"].contains(&name);
+            let mut files = vec![(
+                "index.html".to_string(),
+                std::fs::read(bundle.path().join("index.html")).unwrap(),
+            )];
+            if raw_expected {
+                let raw = std::fs::read(bundle.path().join(name)).unwrap();
+                assert_eq!(raw, export.body.as_bytes(), "{name}");
+                files.push((name.into(), raw));
+            }
+            assert_eq!(
+                std::fs::read_dir(bundle.path()).unwrap().count(),
+                if raw_expected { 3 } else { 2 },
+                "{name}"
+            );
+            assert_eq!(
+                meta.content_digest,
+                crate::shares::compute_content_digest(&files).unwrap(),
+                "{name}"
+            );
+            let (_, repeated) = documents_static_bundle(&export).unwrap();
+            assert_eq!(meta.content_digest, repeated.content_digest, "{name}");
+        }
     }
 
     #[test]

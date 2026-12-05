@@ -286,6 +286,15 @@ impl BridgePrincipal {
         &self.0
     }
 
+    /// Share the same per-person launch turn without exposing the principal id.
+    pub(crate) fn turn_key(&self) -> [u8; 32] {
+        Self::turn_key_for_id(&self.0)
+    }
+
+    pub(crate) fn turn_key_for_id(id: &str) -> [u8; 32] {
+        Sha256::digest(id.as_bytes()).into()
+    }
+
     /// Compare an id the Runtime already stored. This does not hand the id out.
     pub(crate) fn same_id(&self, id: &str) -> bool {
         self.0 == id

@@ -467,7 +467,7 @@ pub struct Runtime {
     /// new one, so two opens cannot both observe the old set and both stay.
     /// Lock order: this turn, then `agent_launches` when a replaced resident
     /// is stopped. Nothing takes this turn while `agent_launches` is held.
-    documents_turns: Arc<StdMutex<HashMap<String, LaunchTurn>>>,
+    documents_turns: Arc<StdMutex<HashMap<[u8; 32], LaunchTurn>>>,
     /// Off takes this gate, raises the plane or one agent's generation and
     /// marks new Starts refused, then lets the gate go before it stops. A
     /// Start reads the generation under the gate, loads outside it, and
@@ -5104,14 +5104,14 @@ impl Runtime {
 
     /// The turn this person's Documents opens share. A turn that only the map
     /// still holds is dropped, except the principal being asked for.
-    fn documents_turn_for_principal(&self, principal: &str) -> LaunchTurn {
+    fn documents_turn_for_principal(&self, key: [u8; 32]) -> LaunchTurn {
         let mut turns = self
             .documents_turns
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        turns.retain(|id, turn| id == principal || Arc::strong_count(turn) > 1);
+        turns.retain(|id, turn| *id == key || Arc::strong_count(turn) > 1);
         turns
-            .entry(principal.to_string())
+            .entry(key)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -5131,7 +5131,7 @@ impl Runtime {
             return None;
         }
         let principal = principal?;
-        Some(self.documents_turn_for_principal(principal))
+        Some(self.documents_turn_for_principal(BridgePrincipal::turn_key_for_id(principal)))
     }
 
     /// A document open replaces every live Documents resident for this person.
@@ -5203,7 +5203,7 @@ impl Runtime {
         &self,
         principal: &crate::resource_bridge::BridgePrincipal,
     ) -> Result<Option<RunningCapsuleInfo>> {
-        let turn = self.documents_turn_for_principal(principal.principal_str());
+        let turn = self.documents_turn_for_principal(principal.turn_key());
         let _documents_guard = turn.lock().await;
         let live = self
             .live_documents_matching(|id| principal.same_id(id))
@@ -11471,6 +11471,91 @@ pub(crate) mod tests {
             .expect("the stop")
             .expect("the entry");
         assert!(ended.ended_at.is_some(), "{ended:?}");
+    }
+
+    /// The showing frame belongs to a stopping resident. Reuse keeps the
+    /// other running resident through both the staged and committed stop.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reuse_documents_resident_skips_stopping_frame_owner() {
+        let principal = "person:local:resident";
+        let (runtime, stopping, _temp, pause) = start_documents_resident_paused_at_outcome().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), pause.entered.notified())
+            .await
+            .expect("the watcher did not reach the outcome");
+        let component = runtime.component_provider.as_ref().unwrap().clone();
+        let mut healthy = component
+            .load_admitted(v2_home_bytes("stay"), stopping.manifest.clone())
+            .await
+            .unwrap();
+        runtime
+            .start_loaded(
+                component.clone(),
+                &mut healthy,
+                Vec::new(),
+                Some(principal.into()),
+                None,
+                LaunchMode::Detached,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_v2_status(&runtime, healthy.id.as_str(), true)
+                .await
+                .status,
+            CAPSULE_RUNNING
+        );
+        component.testing_store_v2_frame(
+            stopping.id.as_str(),
+            Some(principal),
+            vec![elastos_compute::providers::bus2_ui::Block::text(
+                "Stopping frame",
+            )],
+        );
+        let hold = runtime.arm_provider_stop_hold(stopping.id.as_str());
+        let gate = runtime.arm_committed_stop_gate(stopping.id.as_str());
+        let stopping_runtime = runtime.clone();
+        let stop_id = stopping.id.0.clone();
+        let task = tokio::spawn(async move {
+            stopping_runtime
+                .stop_capsule_with_reason(&stop_id, "user")
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered())
+            .await
+            .expect("the stop did not reach the provider");
+        let person = BridgePrincipal::for_test(principal);
+        let reused = runtime
+            .reuse_documents_resident(&person)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.id, healthy.id.0);
+        assert_eq!(reused.status, CAPSULE_RUNNING);
+        hold.release_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered())
+            .await
+            .expect("the stop did not commit");
+        let reused = runtime
+            .reuse_documents_resident(&person)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.id, healthy.id.0);
+        assert_eq!(reused.status, CAPSULE_RUNNING);
+        gate.release();
+        pause.release.notify_one();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .expect("the stopped resident");
+        assert!(ended.ended_at.is_some(), "{ended:?}");
+        runtime
+            .stop_capsule_by_id(healthy.id.as_str())
+            .await
+            .unwrap();
     }
 
     /// A file open that is replacing resident A holds the Documents turn.

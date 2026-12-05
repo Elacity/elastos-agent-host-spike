@@ -663,6 +663,340 @@ async fn home_frame_route_returns_the_press_revision() {
     let _ = runtime_task.await;
 }
 
+#[test]
+fn home_token_error_mapping_keeps_internal_errors_at_500() {
+    for message in [
+        "auth session grant is not authorized for app",
+        "duplicate Cookie headers",
+        "invalid Cookie header",
+        "duplicate elastos-home-session cookies",
+        "request Host header is missing",
+        "request Host header is invalid",
+    ] {
+        assert_eq!(
+            home_error_response(anyhow::anyhow!(message)).status(),
+            StatusCode::FORBIDDEN,
+            "{message}",
+        );
+    }
+    for message in [
+        "device launch grant is corrupt",
+        "device launch grant is unreadable",
+        "internal store error",
+        "duplicate internal records",
+        "failed to load cookies",
+    ] {
+        assert_eq!(
+            home_error_response(anyhow::anyhow!(message)).status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{message}",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_press_and_home_frame_share_token_error_status() {
+    // Exercise both handlers with identical host/caller headers. The product
+    // router also checks which failures admission masks before the handlers.
+    for (case, expected, detail, admission_reaches_handler) in [
+        (
+            "foreign origin",
+            StatusCode::FORBIDDEN,
+            "Home browser request",
+            false,
+        ),
+        (
+            "null origin",
+            StatusCode::FORBIDDEN,
+            "Home browser request",
+            false,
+        ),
+        (
+            "missing origin",
+            StatusCode::FORBIDDEN,
+            "Home browser request",
+            false,
+        ),
+        (
+            "missing token",
+            StatusCode::FORBIDDEN,
+            "missing home launch token",
+            false,
+        ),
+        (
+            "invalid token",
+            StatusCode::FORBIDDEN,
+            "invalid home launch token",
+            false,
+        ),
+        (
+            "expired token",
+            StatusCode::FORBIDDEN,
+            "home launch token expired",
+            false,
+        ),
+        (
+            "wrong signer",
+            StatusCode::FORBIDDEN,
+            "invalid home launch token",
+            false,
+        ),
+        (
+            "wrong owner grant",
+            StatusCode::FORBIDDEN,
+            "authority context mismatch",
+            false,
+        ),
+        (
+            "duplicate token",
+            StatusCode::FORBIDDEN,
+            "duplicate home launch token",
+            false,
+        ),
+        (
+            "duplicate Cookie",
+            StatusCode::FORBIDDEN,
+            "duplicate Cookie headers",
+            true,
+        ),
+        (
+            "invalid Cookie",
+            StatusCode::FORBIDDEN,
+            "invalid Cookie header",
+            true,
+        ),
+        (
+            "duplicate session cookie",
+            StatusCode::FORBIDDEN,
+            " cookies",
+            true,
+        ),
+        (
+            "conflicting tokens",
+            StatusCode::FORBIDDEN,
+            "conflicting Home launch-token",
+            true,
+        ),
+        (
+            "missing host",
+            StatusCode::FORBIDDEN,
+            "Home browser request",
+            false,
+        ),
+        (
+            "invalid host",
+            StatusCode::FORBIDDEN,
+            "request Host header is invalid",
+            false,
+        ),
+        (
+            "inactive grant",
+            StatusCode::FORBIDDEN,
+            "auth session is not active",
+            false,
+        ),
+        (
+            "mismatched grant",
+            StatusCode::FORBIDDEN,
+            "authority context mismatch",
+            false,
+        ),
+        (
+            "unauthorized grant",
+            StatusCode::FORBIDDEN,
+            "auth session grant is not authorized",
+            false,
+        ),
+        (
+            "corrupt grant",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "device launch grant",
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let context = local_home_launch_token_context(dir.path()).unwrap();
+        let token =
+            issue_home_launch_token_with_context(dir.path(), HOME_CAPSULE_ID, &context).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("localhost:61180"));
+        headers.insert("origin", HeaderValue::from_static("http://localhost:61180"));
+        headers.insert(
+            "x-elastos-home-token",
+            HeaderValue::from_str(&token).unwrap(),
+        );
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        let cookie_name = home_session_cookie_name(&headers).unwrap();
+        let grant_path =
+            home_launch_auth_data_dir(dir.path()).join("ElastOS/System/device-launch-grant.json");
+        match case {
+            "foreign origin" => {
+                headers.insert(
+                    "origin",
+                    HeaderValue::from_static("http://elsewhere.invalid"),
+                );
+            }
+            "null origin" => {
+                headers.insert("origin", HeaderValue::from_static("null"));
+            }
+            "missing origin" => {
+                headers.remove("origin");
+            }
+            "missing token" => {
+                headers.remove("x-elastos-home-token");
+            }
+            "invalid token" => {
+                headers.insert("x-elastos-home-token", HeaderValue::from_static("invalid"));
+            }
+            "expired token" => {
+                let expired = issue_expired_home_launch_token_with_context(
+                    dir.path(),
+                    HOME_CAPSULE_ID,
+                    &context,
+                )
+                .unwrap();
+                headers.insert(
+                    "x-elastos-home-token",
+                    HeaderValue::from_str(&expired).unwrap(),
+                );
+            }
+            "wrong signer" => {
+                let other = tempfile::tempdir().unwrap();
+                let other_context = local_home_launch_token_context(other.path()).unwrap();
+                let other_token = issue_home_launch_token_with_context(
+                    other.path(),
+                    HOME_CAPSULE_ID,
+                    &other_context,
+                )
+                .unwrap();
+                headers.insert(
+                    "x-elastos-home-token",
+                    HeaderValue::from_str(&other_token).unwrap(),
+                );
+            }
+            "duplicate token" => {
+                headers.append(
+                    "x-elastos-home-token",
+                    HeaderValue::from_str(&token).unwrap(),
+                );
+            }
+            "duplicate Cookie" => {
+                headers.append("cookie", HeaderValue::from_static("a=1"));
+                headers.append("cookie", HeaderValue::from_static("b=2"));
+            }
+            "invalid Cookie" => {
+                headers.insert("cookie", HeaderValue::from_bytes(b"a=\xff").unwrap());
+            }
+            "duplicate session cookie" => {
+                headers.insert(
+                    "cookie",
+                    HeaderValue::from_str(&format!("{cookie_name}={token}; {cookie_name}={token}"))
+                        .unwrap(),
+                );
+            }
+            "conflicting tokens" => {
+                headers.insert(
+                    "cookie",
+                    HeaderValue::from_str(&format!("{cookie_name}=invalid")).unwrap(),
+                );
+            }
+            "missing host" => {
+                headers.remove("host");
+            }
+            "invalid host" => {
+                headers.insert("host", HeaderValue::from_static("user@localhost:61180"));
+            }
+            "inactive grant" => {
+                std::fs::remove_file(&grant_path).unwrap();
+            }
+            "mismatched grant" | "unauthorized grant" | "wrong owner grant" => {
+                let mut grant: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&grant_path).unwrap()).unwrap();
+                if case == "mismatched grant" {
+                    grant["grant_id"] = json!("other-grant");
+                } else if case == "wrong owner grant" {
+                    grant["principal_id"] = json!("device:did:key:other");
+                } else {
+                    grant["apps"] = json!([]);
+                }
+                std::fs::write(&grant_path, serde_json::to_vec(&grant).unwrap()).unwrap();
+            }
+            "corrupt grant" => {
+                std::fs::write(&grant_path, b"{").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let handlers = axum::Router::new()
+            .route(
+                "/api/apps/home/frame",
+                axum::routing::get(gateway_home_system::home_v2_frame),
+            )
+            .route(
+                "/api/apps/home/press",
+                axum::routing::post(gateway_home_system::home_v2_press),
+            )
+            .with_state(test_state(dir.path()));
+        for (layer, app) in [
+            ("handlers", handlers),
+            (
+                "admission",
+                gateway_router_with_api_url(
+                    test_state(dir.path()),
+                    "http://localhost:61180".to_string(),
+                ),
+            ),
+        ] {
+            let mut statuses = Vec::new();
+            let mut answers = Vec::new();
+            for (method, uri) in [
+                ("POST", "/api/apps/home/press"),
+                ("GET", "/api/apps/home/frame?app=documents"),
+            ] {
+                let mut request = Request::builder().method(method).uri(uri);
+                *request.headers_mut().unwrap() = headers.clone();
+                let body = if method == "GET" {
+                    Body::empty()
+                } else {
+                    Body::from(r#"{"app":"documents","revision":1,"action":"save"}"#)
+                };
+                let response = app
+                    .clone()
+                    .oneshot(request.body(body).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let answer = String::from_utf8_lossy(&answer);
+                statuses.push(status);
+                if layer == "handlers" || admission_reaches_handler {
+                    assert_eq!(status, expected, "{case}, {layer}, {method}: {answer}");
+                    assert!(
+                        answer.contains(detail),
+                        "{case}, {layer}, {method}: {answer}"
+                    );
+                } else {
+                    assert_eq!(
+                        status,
+                        StatusCode::FORBIDDEN,
+                        "{case}, {layer}, {method}: {answer}"
+                    );
+                    assert_eq!(
+                        answer, "Gateway request requires an admitted host and caller",
+                        "{case}, {layer}, {method}"
+                    );
+                    assert!(!answer.contains("device launch grant"));
+                }
+                answers.push(answer.into_owned());
+            }
+            assert_eq!(statuses[0], statuses[1], "{case}, {layer}");
+            assert_eq!(answers[0], answers[1], "{case}, {layer}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn home_press_refuses_guest_app_and_foreign_origin_before_runtime_access() {

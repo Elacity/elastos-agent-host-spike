@@ -1754,7 +1754,17 @@ fn home_error_response(err: anyhow::Error) -> Response {
         .map(str::to_string)
         .or_else(|| appearance_request.map(str::to_string))
         .unwrap_or_else(|| err.to_string());
-    if text.contains("home launch token") || text.contains("gateway identity") {
+    if text.contains("home launch token")
+        || text.contains("gateway identity")
+        || text.contains("Home browser request")
+        || text.contains("conflicting Home launch-token")
+        || text.contains("browser request has")
+        || text.contains("auth session grant is not authorized")
+        || text.contains("duplicate Cookie headers")
+        || text.contains("invalid Cookie header")
+        || (text.starts_with("duplicate ") && text.ends_with(" cookies"))
+        || text.contains("request Host header is")
+    {
         return (StatusCode::FORBIDDEN, text).into_response();
     }
     if text.contains("admin passkey required") {
