@@ -63,6 +63,7 @@ pub(crate) struct HeavyTestPermit(std::sync::Arc<PermitSlot>);
 struct PermitSlot {
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     cleanup: std::sync::Mutex<Vec<TestCleanup>>,
+    cleanup_failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     gate: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
@@ -75,37 +76,72 @@ impl HeavyTestPermit {
         &self,
         cleanup: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
-        self.0.cleanup.lock().unwrap().push(Box::pin(cleanup));
+        self.0
+            .cleanup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(Box::pin(cleanup));
     }
+}
+
+/// Provider pipes and reaping share an executor that outlives each test.
+fn provider_io_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("test I/O runtime")
+    })
+}
+
+/// Poll setup under the persistent runtime's context so I/O and spawned tasks
+/// belong to it, even when setup borrows a fixture on a short-lived executor.
+pub(crate) async fn on_provider_runtime<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let _context = provider_io_runtime().enter();
+        future.as_mut().poll(cx)
+    })
+    .await
 }
 
 impl Drop for PermitSlot {
     fn drop(&mut self) {
-        let cleanup = std::mem::take(self.cleanup.get_mut().unwrap());
+        let cleanup = std::mem::take(
+            self.cleanup
+                .get_mut()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
         if cleanup.is_empty() {
             return;
         }
         let permit = self.permit.take();
-        std::thread::spawn(move || {
-            let _permit = permit;
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async move {
-                    let mut tasks = tokio::task::JoinSet::new();
-                    for cleanup in cleanup {
-                        tasks.spawn(cleanup);
-                    }
-                    while let Some(result) = tasks.join_next().await {
-                        result.unwrap();
-                    }
-                });
+        let failures = self.cleanup_failures.clone();
+        provider_io_runtime().spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            for cleanup in cleanup {
+                tasks.spawn(cleanup);
+            }
+            let mut errors = Vec::new();
+            while let Some(result) = tasks.join_next().await {
+                if let Err(error) = result {
+                    failures.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    errors.push(error);
+                }
+            }
+            drop(permit);
+            for error in errors {
+                eprintln!("heavy test cleanup failed: {error}");
+            }
         });
     }
 }
 
-struct HeavyTestGate(std::sync::Arc<tokio::sync::Semaphore>);
+const HEAVY_TEST_PERMITS: usize = 2;
+
+struct HeavyTestGate(std::sync::Arc<tokio::sync::Semaphore>, usize);
 
 thread_local! {
     // Weak ownership lets the last guard release admission, including on unwind
@@ -116,7 +152,14 @@ thread_local! {
 
 impl HeavyTestGate {
     fn new(permits: usize) -> Self {
-        Self(std::sync::Arc::new(tokio::sync::Semaphore::new(permits)))
+        Self(
+            std::sync::Arc::new(tokio::sync::Semaphore::new(permits)),
+            permits,
+        )
+    }
+
+    fn capacity(&self) -> usize {
+        self.1
     }
 
     fn current(&self) -> Option<HeavyTestPermit> {
@@ -140,6 +183,7 @@ impl HeavyTestGate {
         let slot = std::sync::Arc::new(PermitSlot {
             permit: Some(permit),
             cleanup: std::sync::Mutex::new(Vec::new()),
+            cleanup_failures: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             gate: self.0.clone(),
         });
         CURRENT_HEAVY_TEST.with(|current| *current.borrow_mut() = std::sync::Arc::downgrade(&slot));
@@ -153,11 +197,13 @@ impl HeavyTestGate {
 
 fn heavy_test_gate() -> &'static HeavyTestGate {
     static GATE: std::sync::OnceLock<HeavyTestGate> = std::sync::OnceLock::new();
-    GATE.get_or_init(|| HeavyTestGate::new(2))
+    GATE.get_or_init(|| HeavyTestGate::new(HEAVY_TEST_PERMITS))
 }
 
 pub(crate) async fn enter_heavy_test() -> HeavyTestPermit {
-    heavy_test_gate().enter().await
+    let gate = heavy_test_gate();
+    debug_assert_eq!(gate.capacity(), HEAVY_TEST_PERMITS);
+    gate.enter().await
 }
 
 pub(crate) fn enter_heavy_test_blocking() -> HeavyTestPermit {
@@ -168,6 +214,132 @@ pub(crate) fn enter_heavy_test_blocking() -> HeavyTestPermit {
 mod heavy_gate_tests {
     use super::*;
     use std::sync::{mpsc, Arc, Barrier};
+
+    #[test]
+    fn global_gate_capacity_is_two() {
+        assert_eq!(heavy_test_gate().capacity(), 2);
+    }
+
+    #[test]
+    fn panicking_cleanup_keeps_sibling_and_admission_alive() {
+        let gate = HeavyTestGate::new(1);
+        let permit = gate.enter_blocking();
+        let failures = permit.0.cleanup_failures.clone();
+        let observed_failures = failures.clone();
+        let (panicking, panicked) = mpsc::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (done, completed) = mpsc::channel();
+        permit.on_release(async move {
+            panic!("deliberate cleanup panic");
+        });
+        permit.on_release(async move {
+            while observed_failures.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            panicking.send(()).unwrap();
+            wait.await.unwrap();
+            done.send(()).unwrap();
+        });
+        drop(permit);
+        panicked
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(failures.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(gate.0.available_permits(), 0);
+        release.send(()).unwrap();
+        completed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let _next = gate.enter_blocking();
+        assert_eq!(gate.0.available_permits(), 0);
+    }
+
+    #[test]
+    fn poisoned_cleanup_list_still_registers_and_reaps() {
+        let gate = HeavyTestGate::new(1);
+        let permit = gate.enter_blocking();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _list = permit.0.cleanup.lock().unwrap();
+            panic!("poison the cleanup list");
+        }))
+        .is_err());
+        let (done, completed) = mpsc::channel();
+        permit.on_release(async move {
+            done.send(()).unwrap();
+        });
+        drop(permit);
+        completed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let _next = gate.enter_blocking();
+    }
+
+    #[test]
+    fn stopped_provider_is_reaped_after_its_test_executor_exits() {
+        use elastos_runtime::provider::bridge::{ProviderBridge, ProviderConfig};
+        let _heavy = enter_heavy_test_blocking();
+        let gate = HeavyTestGate::new(1);
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("pipe-provider");
+        let pid_path = temp.path().join("pid");
+        write_from_child(&binary, format!(
+            "#!/bin/sh\necho $$ > '{}'\nwhile IFS= read -r line; do\n echo '{{\"status\":\"ok\"}}'\n case \"$line\" in *shutdown*) exit 0;; esac\ndone\n", pid_path.display()), 0o700);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (done, completed) = mpsc::channel();
+        runtime.block_on(async {
+            let permit = gate.enter().await;
+            let bridge = on_provider_runtime(ProviderBridge::spawn(
+                &fixture_executable(&binary),
+                ProviderConfig::default(),
+            ))
+            .await
+            .unwrap();
+            let pid: i32 = std::fs::read_to_string(&pid_path)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+            permit.on_release(async move {
+                let result = bridge.shutdown().await;
+                done.send(result).unwrap();
+            });
+        });
+        drop(runtime);
+        // The one I/O worker must remain able to service timers while shutdown
+        // waits on the stopped child's pipe. A separate thread always resumes
+        // the fixture, including when a regression starves that worker.
+        let (beat, heartbeat) = mpsc::channel();
+        provider_io_runtime().spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            beat.send(()).unwrap();
+        });
+        let responsive = heartbeat.recv_timeout(std::time::Duration::from_secs(2));
+        let pid: i32 = std::fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(gate.0.available_permits(), 0);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+        let result = completed
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let _next = gate.enter_blocking();
+        assert!(
+            responsive.is_ok(),
+            "provider I/O worker spun instead of yielding"
+        );
+        result.unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "provider was reaped");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
 
     #[test]
     fn two_holders_block_a_third_until_one_releases() {

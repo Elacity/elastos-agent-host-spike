@@ -417,12 +417,19 @@ pub fn derive_protected_content_runtime_issuer(
 pub fn chain_plane_runtime_issuer(data_dir: &Path) -> anyhow::Result<RuntimeOperationIssuerKeyV1> {
     let custody_state_root = inactive_custody_state_root(data_dir);
     if custody_state_root.is_dir() {
-        return custody_provider::load_trusted_runtime_issuer(&custody_state_root).map_err(
-            |error| {
-                anyhow::anyhow!(
+        #[cfg(feature = "product-bundle")]
+        {
+            return custody_provider::load_trusted_runtime_issuer(&custody_state_root).map_err(
+                |error| {
+                    anyhow::anyhow!(
                     "provisioned custody state names no readable trusted Runtime issuer: {error:?}"
                 )
-            },
+                },
+            );
+        }
+        #[cfg(not(feature = "product-bundle"))]
+        anyhow::bail!(
+            "runtime_issuer_unavailable: provisioned custody state requires product-bundle"
         );
     }
     let device_key = elastos_identity::load_or_create_device_key(data_dir)

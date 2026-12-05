@@ -1361,12 +1361,6 @@ pub(crate) async fn register_chain_provider_plane(
     binary_path: &Path,
     data_dir: &Path,
 ) -> anyhow::Result<()> {
-    // The chain plane verifies every signed Runtime release operation it
-    // evaluates against one issuer. On a custody committee member that must
-    // be the CLIENT Runtime the custody state was provisioned to trust (the
-    // operations are signed there), never this host's own device key; a
-    // host without provisioned custody state (the full Home profile, or a
-    // chain-only host) is its own Runtime and keeps the device-key issuer.
     let runtime_issuer =
         elastos_server::protected_content_runtime::chain_plane_runtime_issuer(data_dir)?;
     tracing::info!(
@@ -3374,6 +3368,7 @@ mod tests {
     /// and each helper's route refuses by name.
     #[test]
     fn a_missing_object_or_chain_helper_leaves_home_healthy() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let (scratch, home, xdg, data, localhost) = fence_home_with_localhost_probe();
         let manifest = serde_json::json!({
             "external": {"localhost-provider": localhost},
@@ -3468,6 +3463,7 @@ mod tests {
     ))]
     #[test]
     fn a_fresh_home_starts_the_object_helper_and_roots_answer() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let (scratch, home, xdg, data, localhost) = fence_home_with_localhost_probe();
         let built = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../target/provider-fence-tests/debug/object-provider");
@@ -3629,6 +3625,7 @@ mod tests {
     ))]
     #[test]
     fn a_pending_update_with_absent_roots_starts_the_library_and_holds_no_device_key() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         use sha2::Digest as _;
         let product = include_str!("server_infra.rs")
             .split("mod tests")
@@ -3919,6 +3916,7 @@ mod tests {
     ))]
     #[test]
     fn a_mismatched_marker_with_absent_roots_stays_unmade_until_the_update_finishes() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let _guard = LocalAppsGuard::lock();
         let (scratch, home, xdg, data, localhost) = fence_home_with_localhost_probe();
         let manifest = serde_json::json!({
@@ -5544,6 +5542,7 @@ fn main() {
     #[tokio::test]
     #[cfg(unix)]
     async fn browser_helper_pipe_closes_with_runtime_provider_shutdown() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         let temp = tempfile::tempdir().unwrap();
         let script = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../scripts/browser-helper-parent-lifetime.test.py");
@@ -5557,12 +5556,20 @@ fn main() {
             ),
             0o700,
         );
-        let bridge = provider::ProviderBridge::spawn_with_owned_helpers(
-            &crate::test_support::fixture_executable(&binary),
-            Default::default(),
-        )
-        .await
-        .unwrap();
+        let bridge = Arc::new(
+            crate::test_support::on_provider_runtime(
+                provider::ProviderBridge::spawn_with_owned_helpers(
+                    &crate::test_support::fixture_executable(&binary),
+                    Default::default(),
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        let settling = bridge.clone();
+        _heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+        });
         let ready: serde_json::Value =
             serde_json::from_slice(&fs::read(temp.path().join("ready.json")).unwrap()).unwrap();
         let pid = ready["helper"].as_u64().unwrap() as libc::pid_t;
@@ -6088,6 +6095,7 @@ fn main() {
     #[cfg(unix)]
     #[tokio::test]
     async fn media_provider_startup_reaps_real_child_after_status_rejection() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         let tempdir = TempDir::new().unwrap();
         let registry = provider::ProviderRegistry::new();
         let mut status = media_provider_status();
@@ -6098,13 +6106,17 @@ fn main() {
             &status,
         );
         let bridge = Arc::new(
-            provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
                 &crate::test_support::fixture_executable(&script_path),
                 Default::default(),
-            )
+            ))
             .await
             .unwrap(),
         );
+        let settling = bridge.clone();
+        _heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+        });
 
         let error = start_media_provider(&registry, bridge, Duration::from_secs(1))
             .await
@@ -6126,6 +6138,7 @@ fn main() {
     #[cfg(unix)]
     #[tokio::test]
     async fn media_provider_duplicate_registration_reaps_real_rejected_child() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         let tempdir = TempDir::new().unwrap();
         let registry = provider::ProviderRegistry::new();
         let first_root = tempdir.path().join("first");
@@ -6143,26 +6156,34 @@ fn main() {
             &media_provider_status(),
         );
         let first_bridge = Arc::new(
-            provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
                 &crate::test_support::fixture_executable(&first_binary),
                 Default::default(),
-            )
+            ))
             .await
             .unwrap(),
         );
+        let settling = first_bridge.clone();
+        _heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+        });
         start_media_provider(&registry, first_bridge, Duration::from_secs(1))
             .await
             .unwrap();
         let first_pid = read_pid(&first_pid_path);
 
         let second_bridge = Arc::new(
-            provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
                 &crate::test_support::fixture_executable(&second_binary),
                 Default::default(),
-            )
+            ))
             .await
             .unwrap(),
         );
+        let settling = second_bridge.clone();
+        _heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+        });
         let error = start_media_provider(&registry, second_bridge, Duration::from_secs(1))
             .await
             .unwrap_err();
@@ -6182,18 +6203,23 @@ fn main() {
     #[cfg(unix)]
     #[tokio::test]
     async fn media_provider_status_timeout_sends_shutdown_and_reaps_real_child() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         let tempdir = TempDir::new().unwrap();
         let registry = Arc::new(provider::ProviderRegistry::new());
         let (binary, pid_path, request_log, status_signal, status_release) =
             write_blocking_media_status_script(tempdir.path());
         let bridge = Arc::new(
-            provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
                 &crate::test_support::fixture_executable(&binary),
                 Default::default(),
-            )
+            ))
             .await
             .unwrap(),
         );
+        let settling = bridge.clone();
+        _heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+        });
         let task_registry = registry.clone();
         let registration = tokio::spawn(async move {
             start_media_provider(&task_registry, bridge, Duration::from_secs(5)).await
@@ -14114,6 +14140,7 @@ fn main() {
     #[cfg(unix)]
     #[tokio::test]
     async fn nested_model_provider_config_reaches_spawn_and_provider_exits_without_registration() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         let tempdir = TempDir::new().unwrap();
         write_model_provider_operator_config(
             &tempdir,
@@ -14151,10 +14178,10 @@ fn main() {
             0o700,
         );
 
-        let error = match provider::ProviderBridge::spawn(
+        let error = match crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
             &crate::test_support::fixture_executable(&script_path),
             model_provider_bridge_config(tempdir.path()).unwrap(),
-        )
+        ))
         .await
         {
             Ok(_) => panic!("nested invalid config should not initialize a provider bridge"),
@@ -14515,11 +14542,55 @@ fn main() {
     // ---------------------------------------------------------------------
 
     #[cfg(unix)]
+    #[test]
+    fn chain_runtime_issuer_feature_boundary() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = fs::canonicalize(temp.path()).unwrap();
+        let device_key = elastos_identity::load_or_create_device_key(&data_dir).unwrap();
+        let expected = derive_protected_content_runtime_issuer(&device_key).unwrap();
+        assert_eq!(
+            elastos_server::protected_content_runtime::chain_plane_runtime_issuer(&data_dir)
+                .unwrap(),
+            expected
+        );
+
+        #[cfg(feature = "product-bundle")]
+        {
+            let state_root =
+                elastos_server::protected_content_runtime::inactive_custody_state_root(&data_dir);
+            owner_only_test_dir(state_root.parent().unwrap());
+            let trusted = derive_protected_content_runtime_issuer(&[0x71; 32]).unwrap();
+            custody_provider::provision_state_root(&state_root, trusted).unwrap();
+            assert_eq!(
+                elastos_server::protected_content_runtime::chain_plane_runtime_issuer(&data_dir)
+                    .unwrap(),
+                trusted
+            );
+        }
+        #[cfg(not(feature = "product-bundle"))]
+        {
+            let custody_temp = TempDir::new().unwrap();
+            let custody = fs::canonicalize(custody_temp.path()).unwrap();
+            let state_root =
+                elastos_server::protected_content_runtime::inactive_custody_state_root(&custody);
+            owner_only_test_dir(&state_root);
+            let error =
+                elastos_server::protected_content_runtime::chain_plane_runtime_issuer(&custody)
+                    .unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("runtime_issuer_unavailable"), "{message}");
+            assert!(message.contains("product-bundle"), "{message}");
+            assert!(!custody.join("identity").exists());
+        }
+    }
+
+    #[cfg(unix)]
     const PROVIDER_HOST_TEST_CUSTODY_BIN_ENV: &str = "ELASTOS_TEST_CUSTODY_PROVIDER_BIN";
 
     /// A CID the mock ipfs-provider returns for every add, so the content
     /// plane's exact import check sees a matching import.
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     const PROVIDER_HOST_TEST_CID: &str =
         "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
 
@@ -14548,6 +14619,7 @@ fn main() {
     /// inactive custody state root bound to this home's Runtime issuer.
     /// Protected content is explicitly enabled for the provider-host tests.
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     fn provisioned_provider_host_data_dir(temp: &TempDir) -> PathBuf {
         let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
         owner_only_test_dir(&data_dir);
@@ -14563,6 +14635,7 @@ fn main() {
     /// Install `source` as this Home's `custody-provider` under a signed
     /// release, as `elastos setup` would.
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     fn install_signed_custody_provider(data_dir: &Path, source: &Path) -> PathBuf {
         install_signed_providers(data_dir, &[("custody-provider", source)]).remove(0)
     }
@@ -14571,6 +14644,7 @@ fn main() {
     /// signed release, as `elastos setup` would. Every native provider start
     /// admits its executable against the served Home's signed release.
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     fn install_signed_providers(data_dir: &Path, providers: &[(&str, &Path)]) -> Vec<PathBuf> {
         use sha2::{Digest as _, Sha256};
         let bin_dir = data_dir.join("bin");
@@ -14692,6 +14766,7 @@ fn main() {
     /// A stdio provider that answers every request with the fixed import CID,
     /// standing in for a kubo-backed ipfs-provider install.
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     fn write_mock_ipfs_provider(temp: &TempDir) -> PathBuf {
         let bin_dir = temp.path().join("mock-bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -14707,6 +14782,7 @@ fn main() {
     }
 
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     fn custody_status_invocation() -> ProviderInvocation {
         ProviderInvocation {
             // The Runtime is the only source the custody route accepts.
@@ -14724,6 +14800,7 @@ fn main() {
     /// The exact request a Carrier peer's `provider_invoke` dispatch hands to
     /// `ProviderRegistry::send_raw("content", ..)` for a replica receive.
     #[cfg(unix)]
+    #[cfg(feature = "product-bundle")]
     fn carrier_replica_import_exact_request(source_endpoint_did: &str) -> serde_json::Value {
         serde_json::json!({
             "op": "import_exact",
@@ -14757,7 +14834,9 @@ fn main() {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[cfg(feature = "product-bundle")]
     async fn provider_host_keeps_custody_unregistered_when_protected_content_is_off() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         let custody_binary = required_provider_host_test_binary(PROVIDER_HOST_TEST_CUSTODY_BIN_ENV);
         for config in [None, Some("protected_content = false\n")] {
             let temp = TempDir::new().unwrap();
@@ -14774,7 +14853,16 @@ fn main() {
                 Some("127.0.0.1:0"),
             )
             .unwrap();
-            let host = crate::provider_host::compose(&plan).await.unwrap();
+            let host =
+                crate::test_support::on_provider_runtime(crate::provider_host::compose(&plan))
+                    .await
+                    .unwrap();
+            let settling = host.registry().clone();
+            _heavy.on_release(async move {
+                for target in ["custody", "content", "ipfs"] {
+                    let _ = settling.unregister_runtime_provider_target(target).await;
+                }
+            });
             let status = host
                 .registry()
                 .invoke_provider(custody_status_invocation())
@@ -14789,7 +14877,9 @@ fn main() {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[cfg(feature = "product-bundle")]
     async fn provider_host_registers_custody_plane_and_publishes_ready_receipt_without_http() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         let custody_binary = required_provider_host_test_binary(PROVIDER_HOST_TEST_CUSTODY_BIN_ENV);
         let temp = TempDir::new().unwrap();
         let data_dir = provisioned_provider_host_data_dir(&temp);
@@ -14804,7 +14894,15 @@ fn main() {
         .unwrap();
         assert_eq!(plan.provider_names(), vec!["custody-provider"]);
 
-        let host = crate::provider_host::compose(&plan).await.unwrap();
+        let host = crate::test_support::on_provider_runtime(crate::provider_host::compose(&plan))
+            .await
+            .unwrap();
+        let settling = host.registry().clone();
+        _heavy.on_release(async move {
+            for target in ["custody", "content", "ipfs"] {
+                let _ = settling.unregister_runtime_provider_target(target).await;
+            }
+        });
         let receipt_path = host.receipt_path().to_path_buf();
 
         let receipt: serde_json::Value =
@@ -14845,7 +14943,9 @@ fn main() {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[cfg(feature = "product-bundle")]
     async fn provider_host_with_content_replica_set_answers_custody_and_content_targets() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         let custody_binary = required_provider_host_test_binary(PROVIDER_HOST_TEST_CUSTODY_BIN_ENV);
         let temp = TempDir::new().unwrap();
         let data_dir = provisioned_provider_host_data_dir(&temp);
@@ -14871,7 +14971,15 @@ fn main() {
             vec!["custody-provider", "ipfs-provider"]
         );
 
-        let host = crate::provider_host::compose(&plan).await.unwrap();
+        let host = crate::test_support::on_provider_runtime(crate::provider_host::compose(&plan))
+            .await
+            .unwrap();
+        let settling = host.registry().clone();
+        _heavy.on_release(async move {
+            for target in ["custody", "content", "ipfs"] {
+                let _ = settling.unregister_runtime_provider_target(target).await;
+            }
+        });
         let receipt: serde_json::Value =
             serde_json::from_slice(&fs::read(host.receipt_path()).unwrap()).unwrap();
         assert_eq!(
@@ -14932,6 +15040,7 @@ fn main() {
     #[cfg(unix)]
     #[tokio::test]
     async fn provider_host_custody_without_provisioned_state_names_the_provisioning_command() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         let custody_binary = required_provider_host_test_binary(PROVIDER_HOST_TEST_CUSTODY_BIN_ENV);
         let temp = TempDir::new().unwrap();
         let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
@@ -14944,10 +15053,13 @@ fn main() {
             Some("127.0.0.1:0"),
         )
         .unwrap();
-        let error = match crate::provider_host::compose(&plan).await {
-            Ok(_) => panic!("an unprovisioned custody node must fail closed"),
-            Err(error) => error,
-        };
+        let error =
+            match crate::test_support::on_provider_runtime(crate::provider_host::compose(&plan))
+                .await
+            {
+                Ok(_) => panic!("an unprovisioned custody node must fail closed"),
+                Err(error) => error,
+            };
         let message = format!("{error:#}");
         assert!(
             message.contains("elastos protected-content-config provision-custody-node"),
@@ -15362,6 +15474,7 @@ fn main() {
     /// way the in-Runtime bridge asks it: the rooted path, through the registry.
     #[tokio::test]
     async fn a_plain_users_file_is_read_and_appended_by_the_provider_and_refused_at_the_proxy() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         use axum::extract::{Path, State};
         use axum::http::HeaderMap;
         use axum::{Extension, Json};
@@ -15391,7 +15504,7 @@ fn main() {
             .with_home_data_dir(root.path());
         let key = (0u8..32).collect::<Vec<_>>();
         let bridge = Arc::new(
-            provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
                 &checked,
                 provider::BridgeProviderConfig {
                     base_path: root.path().to_string_lossy().to_string(),
@@ -15400,10 +15513,14 @@ fn main() {
                     encryption_key: hex::encode(&key),
                     extra: serde_json::json!({ "file_key": true }),
                 },
-            )
+            ))
             .await
             .unwrap_or_else(|error| panic!("localhost-provider did not start: {error}")),
         );
+        let settling = bridge.clone();
+        _heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+        });
         let registry = Arc::new(provider::ProviderRegistry::new());
         claims::replace_builtin(
             &registry,

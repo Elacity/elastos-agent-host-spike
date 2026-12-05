@@ -3439,17 +3439,27 @@ impl ProtectedStartupProvider {
         data_dir: &Path,
     ) -> anyhow::Result<()> {
         match self {
-            Self::Protect => register_protect_provider(registry, binary).await,
+            Self::Protect => {
+                crate::test_support::on_provider_runtime(register_protect_provider(
+                    registry, binary,
+                ))
+                .await
+            }
             Self::Custody => {
                 // #388 A1: a custody node Home is a WCI-operated host.
                 crate::host_trust::seed_for_test(data_dir, true);
-                register_custody_provider(registry, binary, data_dir).await
+                crate::test_support::on_provider_runtime(register_custody_provider(
+                    registry, binary, data_dir,
+                ))
+                .await
             }
             Self::Decrypt => {
-                register_protected_content_decrypt_provider(
-                    registry,
-                    binary,
-                    runtime_operation_issuer_for_seed(0x41),
+                crate::test_support::on_provider_runtime(
+                    register_protected_content_decrypt_provider(
+                        registry,
+                        binary,
+                        runtime_operation_issuer_for_seed(0x41),
+                    ),
                 )
                 .await
             }
@@ -3849,13 +3859,13 @@ pub(super) async fn spawn_custody_wrapper_for_test(
 ) -> CustodyWrapperForTest {
     let _permit = crate::test_support::enter_heavy_test().await;
     let state_root = inactive_custody_state_root(data_dir);
-    let bridge = ProviderBridge::spawn(
+    let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
         &crate::test_support::fixture_executable(binary),
         ProviderConfig {
             base_path: state_root.to_str().unwrap().to_owned(),
             ..Default::default()
         },
-    )
+    ))
     .await
     .unwrap();
     let bridge = Arc::new(bridge);
@@ -3957,13 +3967,13 @@ done
         );
         crate::test_support::write_from_child(&binary, &script, 0o700);
         let registry = Arc::new(ProviderRegistry::new());
-        let bridge = ProviderBridge::spawn(
+        let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
             &crate::test_support::fixture_executable(&binary),
             ProviderConfig {
                 base_path: state_root.to_str().unwrap().to_owned(),
                 ..Default::default()
             },
-        )
+        ))
         .await
         .unwrap();
         let bridge = Arc::new(bridge);
@@ -4063,13 +4073,13 @@ impl ScriptedCustodyWrapper {
             .register_sub_provider(CHAIN_PROVIDER_ID, chain.clone())
             .await
             .unwrap();
-        let bridge = ProviderBridge::spawn(
+        let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
             &crate::test_support::fixture_executable(&binary),
             ProviderConfig {
                 base_path: state_root.to_str().unwrap().to_owned(),
                 ..Default::default()
             },
-        )
+        ))
         .await
         .unwrap();
         let bridge = Arc::new(bridge);
@@ -4239,10 +4249,10 @@ impl HostShareWriteFixture {
             ),
             0o700,
         );
-        let bridge = ProviderBridge::spawn(
+        let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
             &crate::test_support::fixture_executable(&wrapper),
             super::super::custody_provider_roots_config(&data_dir).unwrap(),
-        )
+        ))
         .await
         .unwrap();
         let bridge = Arc::new(bridge);
@@ -5713,11 +5723,11 @@ pub(super) async fn register_test_decrypt_provider(
     runtime_operation_issuer: RuntimeOperationIssuerKeyV1,
 ) {
     let decrypt_binary = required_test_binary_path(TEST_DECRYPT_PROVIDER_BIN_ENV);
-    register_protected_content_decrypt_provider(
+    crate::test_support::on_provider_runtime(register_protected_content_decrypt_provider(
         registry,
         &decrypt_binary,
         runtime_operation_issuer,
-    )
+    ))
     .await
     .unwrap();
 }
@@ -5916,17 +5926,29 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
             .unwrap();
     }
     crate::host_trust::seed_wci_host_for_test(&nodes_root.join("node-1"));
-    register_custody_provider(&node1.registry, &custody_binary, &nodes_root.join("node-1"))
-        .await
-        .unwrap();
+    crate::test_support::on_provider_runtime(register_custody_provider(
+        &node1.registry,
+        &custody_binary,
+        &nodes_root.join("node-1"),
+    ))
+    .await
+    .unwrap();
     crate::host_trust::seed_wci_host_for_test(&nodes_root.join("node-2"));
-    register_custody_provider(&node2.registry, &custody_binary, &nodes_root.join("node-2"))
-        .await
-        .unwrap();
+    crate::test_support::on_provider_runtime(register_custody_provider(
+        &node2.registry,
+        &custody_binary,
+        &nodes_root.join("node-2"),
+    ))
+    .await
+    .unwrap();
     crate::host_trust::seed_wci_host_for_test(&nodes_root.join("node-3"));
-    register_custody_provider(&node3.registry, &custody_binary, &nodes_root.join("node-3"))
-        .await
-        .unwrap();
+    crate::test_support::on_provider_runtime(register_custody_provider(
+        &node3.registry,
+        &custody_binary,
+        &nodes_root.join("node-3"),
+    ))
+    .await
+    .unwrap();
 
     let epoch = signed_custody_epoch_for_node_keys([
         (
@@ -5990,7 +6012,7 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
 
     let node_refusals = Arc::new(AtomicUsize::new(0));
     let built_refusals = Arc::new(AtomicUsize::new(0));
-    register_protect_provider(registry, &protect_binary)
+    crate::test_support::on_provider_runtime(register_protect_provider(registry, &protect_binary))
         .await
         .unwrap();
     registry
@@ -8255,9 +8277,11 @@ pub(crate) async fn assert_same_epoch_custody_wrapper_boundary_for_test(
             )
             .await
             .unwrap();
-        register_custody_provider(&registry, &binary, &home)
-            .await
-            .unwrap();
+        crate::test_support::on_provider_runtime(register_custody_provider(
+            &registry, &binary, &home,
+        ))
+        .await
+        .unwrap();
         let invocation = ProviderInvocation {
             source: RUNTIME_PROVIDER_ID.into(),
             target: CUSTODY_PROVIDER_ID.into(),

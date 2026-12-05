@@ -15,9 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use base64::Engine as _;
-use custody_provider::{
-    parse_and_verify_provisioning_output, ProvisionedCustodyProviderPublicKeys,
-};
 use ed25519_dalek::{Signer as _, SigningKey};
 use elastos_protected_content_custody::{
     provision_custody_envelope, PayloadChunkDecrypterV1, PayloadSealerV1,
@@ -128,12 +125,13 @@ use elastos_protected_content_contracts::{
     X_WING_DRAFT06_CIPHERTEXT_BYTES,
 };
 use elastos_protected_content_provider_contracts::{
-    CencDashRenditionKindV2, CencFmp4MediaIdentityV1, CencMediaSuite,
-    ChunkedPayloadObjectIdentityV1, CustodyProtectionHeader, CustodyProviderRequestV1,
-    CustodyProviderResponseV1, DecryptProviderRequestV1, DecryptProviderResponseStatusV1,
-    DecryptProviderResponseV1, ProtectProviderRequestV1, ProtectProviderResponseStatusV1,
-    ProtectProviderResponseV1, ProtectionSessionNodeV1, ProviderFailureCodeV1,
-    RightsProviderRequestV1, RightsProviderResponseV1, ValidatedClearFmp4MediaSessionLayoutV1,
+    parse_and_verify_provisioning_output, CencDashRenditionKindV2, CencFmp4MediaIdentityV1,
+    CencMediaSuite, ChunkedPayloadObjectIdentityV1, CustodyProtectionHeader,
+    CustodyProviderRequestV1, CustodyProviderResponseV1, DecryptProviderRequestV1,
+    DecryptProviderResponseStatusV1, DecryptProviderResponseV1, ProtectProviderRequestV1,
+    ProtectProviderResponseStatusV1, ProtectProviderResponseV1, ProtectionSessionNodeV1,
+    ProviderFailureCodeV1, ProvisionedCustodyProviderPublicKeys, RightsProviderRequestV1,
+    RightsProviderResponseV1, ValidatedClearFmp4MediaSessionLayoutV1,
     ValidatedCustodyProviderRequestV1, ValidatedDecryptProviderRequestV1,
     ValidatedRightsProviderRequestV1, ViewerMediaPartSelectorV1,
     CUSTODY_PROVIDER_REQUEST_SCHEMA_V1, CUSTODY_PROVIDER_RESPONSE_SCHEMA_V1,

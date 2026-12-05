@@ -599,6 +599,11 @@ fn layer_1_interfaces_and_operations_closed() {
     let wit = bus_v2_wit();
     let imports = world_imports(&wit).expect("world product-capsule-v2 imports");
     let expected = closed_list("wit");
+    assert!(!imports.contains("credentials"));
+    assert!(!expected.contains_key("credentials"));
+    assert!(!tokens(&wit)
+        .iter()
+        .any(|token| token.value == "credentials"));
     assert_eq!(imports, expected.keys().cloned().collect());
     let actual = wit_operations(&wit).expect("wit operations");
     assert!(check_closed(&actual, "wit"), "WIT drift: {actual:?}");

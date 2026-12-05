@@ -4972,6 +4972,39 @@ pub(crate) fn refuse_linked_library_object(
     refuse_linked_library_object_in_context(data_dir, &context, uri)
 }
 
+/// Documents launch uses Library visible places and raw-file viewer routing.
+/// Metadata and the bounded envelope probe establish eligibility without a read
+/// or migration of the file body, including legacy plaintext.
+pub(crate) fn authorize_document_launch_object(
+    data_dir: &Path,
+    principal_id: &str,
+    uri: &str,
+    require_viewer_extension: bool,
+) -> anyhow::Result<()> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    refuse_linked_library_object_in_context(data_dir, &context, uri)?;
+    let target = library_target_from_root(data_dir, context.root(), uri)?;
+    if target.uri != uri
+        || !is_publishable_place(context.root(), &target.uri)
+        || (require_viewer_extension && !viewer_ids_for_name(&target.uri).contains(&"documents"))
+        || !fs::symlink_metadata(&target.path)?.is_file()
+    {
+        bail!("Library object is not a Documents file");
+    }
+    let key_id = context.protection_key_id(data_dir)?;
+    crate::object_store::ObjectStore {
+        data_dir,
+        path: &target.path,
+        expected: crate::auth::PrincipalRootObjectExpectation {
+            principal_id,
+            localhost_root: context.root(),
+            object_uri: &target.uri,
+            data_key_id: key_id.as_deref(),
+        },
+    }
+    .validate_viewer_header()
+}
+
 /// Link inspection reads no content and needs no recovery key, so it skips
 /// the store's target guard (which refuses recovery-key creation in the
 /// object helper).

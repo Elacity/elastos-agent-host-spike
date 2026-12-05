@@ -93,6 +93,25 @@ pub(super) async fn home_launch(
             )
         })?;
 
+    let document = if target == "documents" {
+        req.query
+            .get("uri")
+            // Published content stays on the web route; resident grants carry local documents.
+            .filter(|uri| !uri.trim().is_empty() && !uri.starts_with("elastos://"))
+            .map(|uri| {
+                crate::documents::authorize_launch_uri(&state.data_dir, context.principal_id(), uri)
+            })
+            .transpose()
+            .map_err(|err| {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"error": err.to_string()})),
+                )
+            })?
+    } else {
+        None
+    };
+
     let mut target_summary = {
         let data = state.data_dir.clone();
         let target = target.to_string();
@@ -198,6 +217,7 @@ pub(super) async fn home_launch(
         &state.data_dir,
         target_summary.target.as_str(),
         &context,
+        document.as_ref(),
     )
     .await;
     let executable_actor = target_summary
@@ -555,6 +575,7 @@ pub(super) async fn launch_runtime_backed_home_target(
     data_dir: &FsPath,
     target: &str,
     context: &HomeLaunchTokenContext,
+    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
 ) -> Option<GatewayRuntimeLaunchOutcome> {
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
         return Some(GatewayRuntimeLaunchOutcome {
@@ -619,7 +640,15 @@ pub(super) async fn launch_runtime_backed_home_target(
     }
 
     Some(
-        match launch_runtime_capsule(data_dir, &runtime_capsule_dir, &manifest.name, context).await
+        match launch_runtime_capsule(
+            data_dir,
+            &runtime_capsule_dir,
+            &manifest.name,
+            context,
+            document_uri.filter(|_| target == "documents"),
+            |request| send_runtime_capsule_launch(data_dir, request),
+        )
+        .await
         {
             Ok(outcome) => outcome,
             Err(err) => GatewayRuntimeLaunchOutcome {
@@ -653,11 +682,41 @@ fn materialize_source_wasm_capsule_for_runtime(
     );
 }
 
-async fn launch_runtime_capsule(
+/// Check and sign the Gateway launch request, then deliver it through the
+/// caller's transport. The HTTP caller and the in-process journey use this entry.
+pub(super) async fn launch_runtime_capsule<F, Fut>(
     data_dir: &FsPath,
     capsule_dir: &FsPath,
     capsule_name: &str,
     context: &HomeLaunchTokenContext,
+    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    send: F,
+) -> anyhow::Result<GatewayRuntimeLaunchOutcome>
+where
+    F: FnOnce(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<GatewayRuntimeLaunchOutcome>>,
+{
+    if document_uri.is_some() && capsule_name != "documents" {
+        anyhow::bail!("document_launch_actor_mismatch");
+    }
+    let document_uri = document_uri
+        .map(|document| document.selection(data_dir, context.principal_id()))
+        .transpose()?;
+    let request = serde_json::json!({
+        "path": capsule_dir.display().to_string(),
+        "launch_grant": issue_home_projection_launch_token_with_context(
+            data_dir,
+            document_uri.unwrap_or(capsule_name),
+            capsule_name,
+            context,
+        )?,
+    });
+    send(request).await
+}
+
+async fn send_runtime_capsule_launch(
+    data_dir: &FsPath,
+    request: serde_json::Value,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     let coords = load_live_runtime_coords(data_dir)
         .await
@@ -671,15 +730,7 @@ async fn launch_runtime_capsule(
     let response = client
         .post(format!("{}/api/capsules", coords.api_url))
         .header(AUTHORIZATION, format!("Bearer {home_token}"))
-        .json(&serde_json::json!({
-            "path": capsule_dir.display().to_string(),
-            "launch_grant": issue_home_projection_launch_token_with_context(
-                data_dir,
-                capsule_name,
-                capsule_name,
-                context,
-            )?,
-        }))
+        .json(&request)
         .send()
         .await?;
     let status = response.status();
@@ -2655,7 +2706,8 @@ mod tests {
             crate::api::capsule_inventory::load_capsule_manifest(&installed, "pinned-fixture")
                 .is_none()
         );
-        let outcome = launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context).await;
+        let outcome =
+            launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None).await;
         let outcome = outcome.expect("a named launch refusal");
         assert_eq!(outcome.status, "failed");
         assert_eq!(outcome.detail.as_deref(), Some("launch_name_not_walked"));
@@ -2704,7 +2756,7 @@ mod tests {
             "fixture",
             crate::auth::PrincipalKind::Human,
         );
-        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context)
+        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");

@@ -320,6 +320,7 @@ async fn runtime_custody_library_publish_fails_closed_without_protect_provider()
 #[cfg(unix)]
 #[tokio::test]
 async fn runtime_custody_library_publish_fails_closed_without_chain_policy() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let protect_binary = required_test_binary_path(TEST_PROTECT_PROVIDER_BIN_ENV);
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
@@ -327,7 +328,8 @@ async fn runtime_custody_library_publish_fails_closed_without_chain_policy() {
     write_device_key(&data_dir, 0x21);
     let _ = write_library_publish_test_composition(&data_dir);
     let registry = Arc::new(ProviderRegistry::new());
-    register_protect_provider(&registry, &protect_binary)
+    settle_registry_on_test_release(&_heavy, &registry, &[PROTECT_PROVIDER_ID]);
+    crate::test_support::on_provider_runtime(register_protect_provider(&registry, &protect_binary))
         .await
         .unwrap();
     let input =
@@ -411,6 +413,7 @@ async fn runtime_custody_library_publish_adopts_completed_mint_after_lost_comple
 #[cfg(unix)]
 #[tokio::test]
 async fn runtime_custody_library_publish_retries_exactly_when_protect_never_dispatches() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let protect_binary = required_test_binary_path(TEST_PROTECT_PROVIDER_BIN_ENV);
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
@@ -418,6 +421,7 @@ async fn runtime_custody_library_publish_retries_exactly_when_protect_never_disp
     write_device_key(&data_dir, 0x21);
     let (epoch, _composition_now) = write_library_publish_test_composition(&data_dir);
     let registry = Arc::new(ProviderRegistry::new());
+    settle_registry_on_test_release(&_heavy, &registry, &[PROTECT_PROVIDER_ID]);
     let input = pre_dispatch_retry_publish_input(&data_dir);
     let request_id = library_publish_request_id(&input);
     let first = publish_runtime_custody_library_object(&data_dir, registry.clone(), input)
@@ -436,7 +440,7 @@ async fn runtime_custody_library_publish_retries_exactly_when_protect_never_disp
     assert_eq!(first_intent.protect_state_label(), "not_started");
     let expected_access_id = first_intent.content_access_id();
 
-    register_protect_provider(&registry, &protect_binary)
+    crate::test_support::on_provider_runtime(register_protect_provider(&registry, &protect_binary))
         .await
         .unwrap();
     registry
