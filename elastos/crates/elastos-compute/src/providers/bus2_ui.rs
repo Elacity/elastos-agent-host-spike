@@ -1547,6 +1547,39 @@ mod tests {
     }
 
     /// 16,384 `[`, the same many `{"a":`, and a 16 KiB string. Each ends
+    fn document_paragraphs(total: usize) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        let mut used = 0;
+        while used < total {
+            let take = (total - used).min(962);
+            blocks.push(Block::text("a".repeat(take)));
+            used += take;
+        }
+        blocks.push(Block::Button {
+            action: "view.outline".into(),
+            spans: vec![Span::Plain("Outline".into())],
+            grant: None,
+            disabled: false,
+        });
+        blocks.push(Block::Button {
+            action: "view.document".into(),
+            spans: vec![Span::Plain("Document".into())],
+            grant: None,
+            disabled: false,
+        });
+        blocks
+    }
+
+    #[test]
+    fn document_buttons_count_toward_the_size_cap() {
+        let book = GrantBook::default();
+        assert!(present_blocks(document_paragraphs(16_344), &book, 0).is_ok());
+        let over = present_blocks(document_paragraphs(16_345), &book, 0).unwrap_err();
+        assert!(format!("{over:?}").contains("size cap 16384"), "{over:?}");
+        let large = present_blocks(document_paragraphs(20 * 1024), &book, 0).unwrap_err();
+        assert!(format!("{large:?}").contains("size cap 16384"), "{large:?}");
+    }
+
     /// Invalid. The check runs in a child: a stack overflow there fails this
     /// row, and the suite process stays up.
     #[test]

@@ -90,6 +90,63 @@ try {
     }, { action });
     assert.equal(refusal, 409);
   }
+  const writeDocument = async (name, text) => {
+    const target = `${home.browser_state.localhost_root}/Documents/${name}`;
+    const written = await context.request.post(`${base}/api/provider/object/write`, { headers: {
+      "x-elastos-home-token": token, origin: "null", referer: `${base}/apps/library/`,
+    }, data: { uri: target, data: Buffer.from(text).toString("base64") } });
+    const payload = await written.json();
+    assert.equal(written.status(), 200, JSON.stringify(payload));
+    assert.equal(payload.status, "ok");
+    return target;
+  };
+  const secondUri = await writeDocument("ap5-second.md", "# Second document\n\nOther body.\n");
+  const second = await launch("documents", { uri: secondUri });
+  assert.equal(second.launch_status, "launched");
+  await page.locator('#home-v2-frame[data-app="documents"]').getByText("Second document", { exact: true }).waitFor({ timeout: 60000 });
+  const secondFrame = await readFrame();
+  assert(JSON.stringify(secondFrame.nodes).includes("Second document"));
+  assert(!JSON.stringify(secondFrame.nodes).includes("Retained body."));
+  const secondPress = page.waitForResponse(r => r.url().endsWith("/api/apps/home/press"));
+  await page.locator("#home-v2-frame").getByRole("button", { name: "Outline", exact: true }).click();
+  assert.equal((await secondPress).status(), 204);
+  await page.locator("#home-v2-frame").getByText("Document outline", { exact: true }).waitFor();
+  const marker = "LARGE DOCUMENT MARKER";
+  const parts = [];
+  let span = 0;
+  const target = 16345;
+  while (span < target) {
+    const take = Math.min(962, target - span);
+    parts.push(span === 0 ? marker + "b".repeat(take - marker.length) : "b".repeat(take));
+    span += take;
+  }
+  const boundary = parts.join("\n\n");
+  assert(Buffer.byteLength(boundary) <= 16384, `readable document is ${Buffer.byteLength(boundary)} bytes`);
+  const boundaryUri = await writeDocument("ap5-boundary.txt", boundary);
+  const boundaryLaunch = await launch("documents", { uri: boundaryUri });
+  assert.equal(boundaryLaunch.launch_status, "launched");
+  await page.locator('#home-v2-frame[data-app="documents"]').getByText(marker).waitFor({ timeout: 60000 });
+  const boundaryFrame = await readFrame();
+  const boundaryText = JSON.stringify(boundaryFrame.nodes);
+  assert(boundaryText.includes(marker));
+  assert(boundaryText.includes("more content is not shown"));
+  let over = "";
+  while (Buffer.byteLength(over) < 20 * 1024) {
+    const room = Math.min(900, 20 * 1024 - Buffer.byteLength(over));
+    over += "c".repeat(room);
+    if (Buffer.byteLength(over) < 20 * 1024) over += "\n\n";
+  }
+  const overUri = await writeDocument("ap5-large.txt", over);
+  const overLaunch = await launch("documents", { uri: overUri });
+  assert.equal(overLaunch.launch_status, "launched");
+  await page.locator('#home-v2-frame[data-app="documents"]').getByText("over the read cap").waitFor({ timeout: 60000 });
+  const overFrame = await readFrame();
+  const overText = JSON.stringify(overFrame.nodes);
+  assert(overText.includes("over the read cap"));
+  assert(!overText.includes(marker));
+  const overPress = page.waitForResponse(r => r.url().endsWith("/api/apps/home/press"));
+  await page.locator("#home-v2-frame").getByRole("button", { name: "Outline", exact: true }).click();
+  assert.equal((await overPress).status(), 204);
   for (const path of ["/apps/documents/", "/apps/documents/documents.js"]) {
     const response = await context.request.get(base + path);
     assert.equal(response.status(), 404);

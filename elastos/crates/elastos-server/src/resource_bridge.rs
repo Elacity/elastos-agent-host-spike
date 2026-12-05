@@ -4266,27 +4266,48 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                     }
                 }
 
-                // The authenticated launch already authorizes this one read.
-                // Resolve by host activation identity, never by guest input.
+                // The authenticated launch authorizes one read of this document.
+                // The first request consumes it. A later request for that URI
+                // is refused here, before a shell poll.
                 if action == elastos_runtime::capability::Action::Read {
                     if let Some(component) = &ctx.v2_guests {
-                        if component
-                            .launch_document(&elastos_common::CapsuleId(ctx.capsule_id.clone()))
+                        match component
+                            .claim_launch_read(
+                                &elastos_common::CapsuleId(ctx.capsule_id.clone()),
+                                resource,
+                            )
                             .await
-                            .as_deref()
-                            == Some(resource)
                         {
-                            let token = ctx.capability_manager.grant(
-                                &ctx.capsule_id,
-                                resource_id,
-                                action,
-                                elastos_runtime::capability::TokenConstraints::default(),
-                                None,
-                            );
-                            return Ok(serde_json::json!({
-                                "id": id,
-                                "response": capability_token_response(&encode_bridge_capability_token(&token)),
-                            }));
+                            elastos_compute::providers::LaunchRead::Granted => {
+                                let token = ctx.capability_manager.grant(
+                                    &ctx.capsule_id,
+                                    resource_id,
+                                    action,
+                                    elastos_runtime::capability::TokenConstraints::new(
+                                        0,
+                                        false,
+                                        None,
+                                        Some(1),
+                                    ),
+                                    None,
+                                );
+                                return Ok(serde_json::json!({
+                                    "id": id,
+                                    "response": capability_token_response(
+                                        &encode_bridge_capability_token(&token),
+                                    ),
+                                }));
+                            }
+                            elastos_compute::providers::LaunchRead::Spent => {
+                                return Ok(serde_json::json!({
+                                    "id": id,
+                                    "response": resource_error_response(
+                                        "document_read_spent",
+                                        "this document was already read",
+                                    ),
+                                }));
+                            }
+                            elastos_compute::providers::LaunchRead::Absent => {}
                         }
                     }
                 }

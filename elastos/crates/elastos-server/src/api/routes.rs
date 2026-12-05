@@ -382,6 +382,30 @@ pub async fn launch_capsule(
             (Some(launcher), Some(admission), None, None, Some(audit))
         }
     };
+    if document_uri.is_none() && grant_name.as_deref() == Some("documents") {
+        let Some(launcher) = launcher.as_ref() else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
+            ));
+        };
+        return match runtime
+            .reuse_documents_resident(launcher.principal_str())
+            .await
+        {
+            Ok(Some(info)) => Ok(Json(LaunchResponse {
+                id: info.id.clone(),
+                name: info.name,
+                status: info.status,
+                session_id: info.session_id,
+            })),
+            Ok(None) => Err((
+                StatusCode::BAD_REQUEST,
+                crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
+            )),
+            Err(err) => Err((StatusCode::BAD_REQUEST, err.to_string())),
+        };
+    }
     // An admitted agent launch starts through the one entry that may hand the
     // bridge an agent's own id, and from the bytes admission walked. Every
     // other launch is exactly as it was.

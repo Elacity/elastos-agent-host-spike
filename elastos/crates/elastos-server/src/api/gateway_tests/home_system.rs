@@ -17456,6 +17456,129 @@ async fn document_launch_gateway_request_to_resident_without_network() {
 }
 
 #[cfg(unix)]
+struct DocumentOpen<'a> {
+    http: bool,
+    app: &'a axum::Router,
+    server: &'a axum::Router,
+    runtime: &'a std::sync::Arc<crate::runtime::Runtime>,
+    data_dir: &'a std::path::Path,
+    folder: &'a std::path::Path,
+    context: &'a HomeLaunchTokenContext,
+    home_token: &'a str,
+    principal: &'a str,
+}
+
+#[cfg(unix)]
+impl DocumentOpen<'_> {
+    async fn live_ids(&self) -> Vec<String> {
+        self.runtime
+            .list_capsules()
+            .await
+            .into_iter()
+            .filter(|capsule| {
+                capsule.name == "documents"
+                    && capsule.principal.as_deref() == Some(self.principal)
+                    && capsule.ended_at.is_none()
+                    && matches!(capsule.status.as_str(), "starting" | "running")
+            })
+            .map(|capsule| capsule.id)
+            .collect()
+    }
+
+    async fn launch(&self, selected: Option<&str>) -> Result<String, String> {
+        if self.http {
+            let query = selected.map_or_else(|| json!({}), |uri| json!({ "uri": uri }));
+            let response = self
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/apps/home/launch")
+                        .header("x-elastos-home-token", self.home_token)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({ "target": "documents", "query": query }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if status != StatusCode::OK || body["launch_status"] != "launched" {
+                return Err(format!("{status} {body}"));
+            }
+        } else {
+            let router = self.server.clone();
+            let approved = selected.filter(|uri| !uri.trim().is_empty()).map(|uri| {
+                crate::documents::authorize_launch_uri(
+                    self.data_dir,
+                    self.context.principal_id(),
+                    uri,
+                )
+                .unwrap()
+            });
+            launch_runtime_capsule(
+                self.data_dir,
+                self.folder,
+                "documents",
+                self.context,
+                approved.as_ref(),
+                |request| async move {
+                    let response = router
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/capsules")
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Body::from(request.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    if status != StatusCode::OK {
+                        return Err(anyhow::anyhow!(String::from_utf8_lossy(&bytes).into_owned()));
+                    }
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    Ok(GatewayRuntimeLaunchOutcome {
+                        status: "launched".into(),
+                        capsule_id: Some(body["id"].as_str().unwrap().into()),
+                        detail: None,
+                    })
+                },
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        }
+        let live = self.live_ids().await;
+        if live.len() != 1 {
+            return Err(format!("live documents: {live:?}"));
+        }
+        let id = live[0].clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.runtime.get_capsule(&id).await.unwrap().status
+                != crate::runtime::CAPSULE_RUNNING
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| format!("documents resident {id} did not start"))?;
+        Ok(id)
+    }
+}
+
+#[cfg(unix)]
 async fn document_launch_gateway_to_resident_case(http: bool) {
     use elastos_compute::{providers::ComponentProvider, ComputeProvider};
     use elastos_runtime::signature::{hash_content, sign_capsule};
@@ -17902,10 +18025,22 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         Some(downloads_uri.as_str()),
         Some(imports[0].document_uri.as_str()),
         Some(imports[1].document_uri.as_str()),
-        Some(""),
-        Some(" \t "),
-        None,
     ] {
+        let requested = selected.expect("a document URI");
+        let delivered =
+            crate::documents::authorize_launch_uri(dir.path(), context.principal_id(), requested)
+                .unwrap()
+                .selection(dir.path(), context.principal_id())
+                .unwrap()
+                .to_string();
+        let (offered, _) = elastos_common::localhost::parse_localhost_uri(&delivered).unwrap();
+        assert!(
+            elastos_common::localhost::v2_read_offers(offered),
+            "{delivered}"
+        );
+        if requested.contains("ElastOS/Documents/") {
+            assert_ne!(delivered, requested, "{requested}");
+        }
         let id = if http {
             let query = selected.map_or_else(|| json!({}), |uri| json!({"uri":uri}));
             let response = app
@@ -17930,8 +18065,8 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
                     .unwrap(),
             )
             .unwrap();
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert_eq!(body["launch_status"], "launched", "{body}");
+            assert_eq!(status, StatusCode::OK, "{requested} {body}");
+            assert_eq!(body["launch_status"], "launched", "{requested} {body}");
             assert_eq!(body["attach_kind"], "component");
             assert_eq!(body["capsule_id"], "documents");
             assert_eq!(body["route"], "");
@@ -17971,13 +18106,16 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
                         .await
                         .unwrap();
                     let status = response.status();
-                    let body: Value = serde_json::from_slice(
-                        &axum::body::to_bytes(response.into_body(), usize::MAX)
-                            .await
-                            .unwrap(),
-                    )
-                    .unwrap();
-                    assert_eq!(status, StatusCode::OK, "{body}");
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    if status != StatusCode::OK {
+                        return Err(anyhow::anyhow!(
+                            "{requested}: {}",
+                            String::from_utf8_lossy(&bytes)
+                        ));
+                    }
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
                     Ok(GatewayRuntimeLaunchOutcome {
                         status: "launched".into(),
                         capsule_id: Some(body["id"].as_str().unwrap().into()),
@@ -18014,9 +18152,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         .await
         .unwrap();
         let report = ended.cause.unwrap();
-        let expected = selected
-            .filter(|uri| !uri.trim().is_empty())
-            .map_or_else(String::new, |uri| format!("M{uri}|"));
+        let expected = format!("M{delivered}|");
         assert!(
             report.ends_with(&format!("Denied({expected:?})")),
             "{report}"
@@ -18026,6 +18162,136 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         }
         provider.stop(&handle).await.unwrap();
     }
+    let managed = &imports[0];
+    let readable = crate::documents::authorize_launch_uri(
+        dir.path(),
+        context.principal_id(),
+        &managed.document_uri,
+    )
+    .unwrap()
+    .selection(dir.path(), context.principal_id())
+    .unwrap()
+    .to_string();
+    assert_ne!(readable, managed.document_uri);
+    let (offered, _) = elastos_common::localhost::parse_localhost_uri(&readable).unwrap();
+    assert!(
+        elastos_common::localhost::v2_read_offers(offered),
+        "{readable}"
+    );
+    let raw_grant = issue_home_projection_launch_token_with_context(
+        dir.path(),
+        &managed.document_uri,
+        "documents",
+        &context,
+    )
+    .unwrap();
+    let response = server
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capsules")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"path": &folder, "launch_grant": raw_grant}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let raw_status = response.status();
+    let raw_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(raw_status, StatusCode::OK, "{raw_body}");
+    let raw_id = raw_body["id"].as_str().unwrap().to_string();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while runtime.get_capsule(&raw_id).await.unwrap().status != crate::runtime::CAPSULE_RUNNING
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let raw_handle = runtime.get_capsule(&raw_id).await.unwrap().handle.unwrap();
+    provider
+        .deliver_grant_revoked(&raw_handle.id, "end")
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let entry = runtime.get_capsule(&raw_id).await.unwrap();
+            if entry.ended_at.is_some() {
+                break entry;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let report = ended.cause.unwrap();
+    let expected = format!("M{readable}|");
+    assert!(
+        report.ends_with(&format!("Denied({expected:?})")),
+        "{report}"
+    );
+    assert!(!report.contains(&managed.document_uri), "{report}");
+    provider.stop(&raw_handle).await.unwrap();
+    let documents = DocumentOpen {
+        http,
+        app: &app,
+        server: &server,
+        runtime: &runtime,
+        data_dir: dir.path(),
+        folder: &folder,
+        context: &context,
+        home_token: &home,
+        principal: owner.principal_id.as_str(),
+    };
+    for selected in [None, Some(" \t ")] {
+        let refused = documents.launch(selected).await.unwrap_err();
+        assert!(
+            refused.contains(crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT),
+            "{refused}"
+        );
+    }
+    assert!(documents.live_ids().await.is_empty());
+    let first = documents.launch(Some(uri.as_str())).await.unwrap();
+    let second = documents
+        .launch(Some(downloads_uri.as_str()))
+        .await
+        .unwrap();
+    assert_ne!(first, second);
+    assert!(runtime
+        .get_capsule(&first)
+        .await
+        .unwrap()
+        .ended_at
+        .is_some());
+    assert_eq!(documents.live_ids().await, vec![second.clone()]);
+    let reused = documents.launch(None).await.unwrap();
+    assert_eq!(reused, second);
+    assert_eq!(documents.live_ids().await, vec![second.clone()]);
+    let kept = runtime.get_capsule(&second).await.unwrap().handle.unwrap();
+    provider
+        .deliver_grant_revoked(&kept.id, "end")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let entry = runtime.get_capsule(&second).await.unwrap();
+            if entry.ended_at.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    provider.stop(&kept).await.unwrap();
     if let Some(task) = task {
         task.abort();
         task.await.unwrap_err();

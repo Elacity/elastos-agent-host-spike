@@ -706,9 +706,8 @@ stage_wasm_capsule() {
         mkdir -p "${dest}/browser" || return
         copy_clean_capsule_tree "${capsule_dir}/browser" "${dest}/browser" || return
     fi
-    if [[ "$capsule_name" == "documents" ]]; then
+    if [[ "$capsule_name" == "documents" && "$runtime_abi" == "elastos.component/v1" ]]; then
         copy_clean_capsule_tree "${capsule_dir}/icons" "${dest}/icons" || return
-        copy_release_source_file "${capsule_dir}/README.md" "${dest}/README.md" || return
     fi
     if [[ "$runtime_abi" == "elastos.runtime-projection/v1" ]]; then
         copy_release_source_file "$built_wasm" "${dest}/${entrypoint}" || return

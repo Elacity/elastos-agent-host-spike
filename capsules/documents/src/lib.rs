@@ -19,6 +19,23 @@ const READ_BUFFER: usize = 16 * 1024;
 /// The same block cap as `elastos_frame_rules`, which the Runtime and the proof host use.
 const MAX_NODES: usize = MAX_BLOCKS;
 const TRUNCATION_NOTICE: &str = "… more content is not shown";
+/// The controls every document frame appends. Room reserves their action and
+/// label bytes, because the host counts both against the document cap.
+const DOCUMENT_BUTTONS: &[(&str, &str)] =
+    &[("view.outline", "Outline"), ("view.document", "Document")];
+
+const fn document_button_bytes() -> usize {
+    let mut total = 0;
+    let mut index = 0;
+    while index < DOCUMENT_BUTTONS.len() {
+        total += DOCUMENT_BUTTONS[index].0.len();
+        total += DOCUMENT_BUTTONS[index].1.len();
+        index += 1;
+    }
+    total
+}
+
+const _: () = assert!(document_button_bytes() == 40);
 
 // wire_answer uses at most two encoded bytes per allowed text byte. These
 // bounds exceed the JSON punctuation/key overhead of each host wire unit.
@@ -164,7 +181,7 @@ impl Room {
             spans: MAX_SPANS - reserve - 2,
             items: MAX_ITEMS,
             paragraphs: MAX_QUOTE_PARAGRAPHS,
-            bytes: MAX_DOCUMENT_BYTES - reserve * TRUNCATION_NOTICE.len() - 15,
+            bytes: MAX_DOCUMENT_BYTES - reserve * TRUNCATION_NOTICE.len() - document_button_bytes(),
             cut: false,
         }
     }
@@ -451,7 +468,7 @@ impl Session {
         };
         // Reserve room for both controls in a host-valid frame.
         blocks = fit(blocks.into_iter().map(|block| (block, 0)).collect());
-        for (action, label) in [("view.outline", "Outline"), ("view.document", "Document")] {
+        for &(action, label) in DOCUMENT_BUTTONS {
             blocks.push(UiBlock::Button(Button {
                 action: action.into(),
                 label: vec![UiSpan::Plain(label.into())],
@@ -533,5 +550,121 @@ mod tests {
         );
         assert_eq!(session.frame("view.document").unwrap().len(), 4);
         assert!(session.frame("view.unknown").is_err());
+    }
+
+    fn paragraphs(total: usize) -> String {
+        let mut body = String::new();
+        let mut used = 0;
+        while used < total {
+            let take = (total - used).min(962);
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&"a".repeat(take));
+            used += take;
+        }
+        body
+    }
+
+    fn span_len(spans: &[UiSpan]) -> usize {
+        spans
+            .iter()
+            .map(|span| {
+                let (UiSpan::Plain(text)
+                | UiSpan::Strong(text)
+                | UiSpan::Emphasis(text)
+                | UiSpan::Code(text)) = span;
+                text.len()
+            })
+            .sum()
+    }
+
+    fn block_len(block: &UiBlock) -> usize {
+        match block {
+            UiBlock::Heading((_, spans)) | UiBlock::Paragraph(spans) => span_len(spans),
+            UiBlock::Quote(paragraphs) => paragraphs.iter().map(|spans| span_len(spans)).sum(),
+            UiBlock::List((_, items)) => items.iter().map(item_len).sum(),
+            UiBlock::CodeBlock(text) => text.len(),
+            UiBlock::Rule => 0,
+            UiBlock::Image(image) => image.alt.len(),
+            UiBlock::Button(button) => button.action.len() + span_len(&button.label),
+        }
+    }
+
+    fn item_len(item: &Item) -> usize {
+        match item {
+            Item::Spans(spans) => span_len(spans),
+            Item::Blocks(blocks) => blocks
+                .iter()
+                .map(|block| block_len(&nested_block(block)))
+                .sum(),
+        }
+    }
+
+    fn host_text_bytes(blocks: &[UiBlock]) -> usize {
+        blocks.iter().map(block_len).sum()
+    }
+
+    fn plain_text(blocks: &[UiBlock]) -> String {
+        blocks
+            .iter()
+            .map(|block| match block {
+                UiBlock::Paragraph(spans) | UiBlock::Heading((_, spans)) => {
+                    spans.iter().map(span_text).collect()
+                }
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    fn span_text(span: &UiSpan) -> &str {
+        let (UiSpan::Plain(text)
+        | UiSpan::Strong(text)
+        | UiSpan::Emphasis(text)
+        | UiSpan::Code(text)) = span;
+        text
+    }
+
+    /// The same walk the guest uses: model blocks, then `fit`, then `frame`.
+    fn presented(total: usize) -> Vec<UiBlock> {
+        let model = docs_model::blocks(docs_model::Kind::Text, &paragraphs(total)).unwrap();
+        let session = Session {
+            opened: true,
+            blocks: fit(model.iter().map(|block| (ui_block(block), 0)).collect()),
+        };
+        session.frame("view.document").unwrap()
+    }
+
+    #[test]
+    fn button_reservation_presents_at_and_over_the_old_limit() {
+        assert_eq!(document_button_bytes(), 40);
+        let exact = presented(16_344);
+        assert_eq!(host_text_bytes(&exact), MAX_DOCUMENT_BYTES);
+        assert!(!plain_text(&exact).contains(TRUNCATION_NOTICE));
+        let exact_buttons: usize = exact
+            .iter()
+            .map(|block| match block {
+                UiBlock::Button(button) => button.action.len() + span_len(&button.label),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(exact_buttons, 40);
+        for total in [16_345_usize, 16_346, 20 * 1024] {
+            let frame = presented(total);
+            let bytes = host_text_bytes(&frame);
+            assert!(
+                bytes <= MAX_DOCUMENT_BYTES,
+                "{total} bytes of text present as {bytes}"
+            );
+            let text = plain_text(&frame);
+            assert!(text.contains(TRUNCATION_NOTICE), "{total}: {text}");
+            assert!(text.contains('a'), "{total}");
+            assert!(frame.iter().any(|block| {
+                matches!(block, UiBlock::Button(button) if button.action == "view.outline")
+            }));
+            assert!(frame.iter().any(|block| {
+                matches!(block, UiBlock::Button(button) if button.action == "view.document")
+            }));
+        }
     }
 }

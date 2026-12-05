@@ -374,6 +374,10 @@ function eventFixture() {
     AbortController, URLSearchParams, EventSource: EventSourceFixture,
     AbortSignal: {}, // Older Safari supplies AbortController without the static signal helpers.
     document: { hidden: false, getElementById: () => null },
+    // The shell binds the typed frame after the event functions. This fixture
+    // has no frame element, so that binding does not run.
+    homeV2Frame: null,
+    homeV2FrameStatus: null,
     window: {
       EventSource: EventSourceFixture,
       addEventListener: (type, handler) => listeners.set(type, handler),

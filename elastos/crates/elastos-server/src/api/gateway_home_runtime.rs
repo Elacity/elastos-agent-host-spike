@@ -687,8 +687,10 @@ where
     if document_uri.is_some() && capsule_name != "documents" {
         anyhow::bail!("document_launch_actor_mismatch");
     }
+    // The token carries the URI authorization accepted. The runtime resolves
+    // that to the readable object when it checks the grant.
     let document_uri = document_uri
-        .map(|document| document.selection(data_dir, context.principal_id()))
+        .map(|document| document.grant_uri(data_dir, context.principal_id()))
         .transpose()?;
     let request = serde_json::json!({
         "path": capsule_dir.display().to_string(),

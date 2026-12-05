@@ -1289,14 +1289,31 @@ impl DocumentsFolderScan<'_> {
 pub(crate) struct AuthorizedDocumentLaunch {
     data_dir: PathBuf,
     principal_id: String,
+    /// The URI the person selected. The launch token carries this, because
+    /// the runtime authorizes it again. A managed name is not a readable root.
+    requested: String,
+    /// The object the guest reads. For a managed document this is its working
+    /// copy; a Library path is already that object.
     uri: String,
 }
 
 impl AuthorizedDocumentLaunch {
-    pub(crate) fn selection(&self, data_dir: &Path, principal_id: &str) -> anyhow::Result<&str> {
+    fn same_home(&self, data_dir: &Path, principal_id: &str) -> anyhow::Result<()> {
         if self.data_dir != data_dir || self.principal_id != principal_id {
             bail!("document_launch_uri_unauthorized");
         }
+        Ok(())
+    }
+
+    /// The URI a launch token may carry. The runtime authorizes this string.
+    pub(crate) fn grant_uri(&self, data_dir: &Path, principal_id: &str) -> anyhow::Result<&str> {
+        self.same_home(data_dir, principal_id)?;
+        Ok(&self.requested)
+    }
+
+    /// The object the guest reads after the token is authorized.
+    pub(crate) fn selection(&self, data_dir: &Path, principal_id: &str) -> anyhow::Result<&str> {
+        self.same_home(data_dir, principal_id)?;
         Ok(&self.uri)
     }
 }
@@ -1311,14 +1328,13 @@ pub(crate) fn authorize_launch_uri(
     if uri.len() > DOCUMENT_URI_MAX_BYTES {
         bail!("document_launch_uri_too_long");
     }
-    let checked = || -> anyhow::Result<()> {
+    let checked = || -> anyhow::Result<String> {
         if uri.contains('*') || uri.bytes().any(|byte| byte.is_ascii_control()) {
             bail!("invalid document URI character");
         }
         if uri.split('/').any(|part| part == "." || part == "..") {
             bail!("invalid document path");
         }
-        let working_copy;
         let require_viewer_extension;
         let object_uri = if let Some(doc_did) = uri.strip_prefix("localhost://ElastOS/Documents/") {
             let objects = crate::auth::PrincipalRootObjectMutation::acquire(data_dir)?;
@@ -1334,24 +1350,25 @@ pub(crate) fn authorize_launch_uri(
                 bail!("invalid document metadata binding");
             }
             require_viewer_extension = false;
-            working_copy = metadata.working_copy_uri;
-            &working_copy
+            metadata.working_copy_uri
         } else {
             require_viewer_extension = true;
-            uri
+            uri.to_string()
         };
         crate::library::authorize_document_launch_object(
             data_dir,
             principal_id,
-            object_uri,
+            &object_uri,
             require_viewer_extension,
-        )
+        )?;
+        Ok(object_uri)
     };
-    checked().map_err(|_| anyhow!("document_launch_uri_unauthorized"))?;
+    let readable = checked().map_err(|_| anyhow!("document_launch_uri_unauthorized"))?;
     Ok(AuthorizedDocumentLaunch {
         data_dir: data_dir.to_path_buf(),
         principal_id: principal_id.to_string(),
-        uri: uri.to_string(),
+        requested: uri.to_string(),
+        uri: readable,
     })
 }
 
@@ -1849,7 +1866,20 @@ mod tests {
         let opens = crate::auth::principal_root_object_opens(dir.path());
         for uri in [&document.document_uri, &document.working_copy_uri] {
             let approved = authorize_launch_uri(dir.path(), TEST_PRINCIPAL, uri).unwrap();
-            assert_eq!(approved.selection(dir.path(), TEST_PRINCIPAL).unwrap(), uri);
+            let readable = if uri.as_str() == document.document_uri {
+                document.working_copy_uri.as_str()
+            } else {
+                uri.as_str()
+            };
+            assert_eq!(
+                approved.selection(dir.path(), TEST_PRINCIPAL).unwrap(),
+                readable
+            );
+            let (root, _) = elastos_common::localhost::parse_localhost_uri(readable).unwrap();
+            assert!(
+                elastos_common::localhost::v2_read_offers(root),
+                "{readable}"
+            );
             assert!(approved.selection(dir.path(), OTHER_PRINCIPAL).is_err());
             assert!(approved
                 .selection(&dir.path().join("other-home"), TEST_PRINCIPAL)
@@ -2041,8 +2071,12 @@ mod tests {
                 authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &imported.document_uri).unwrap();
             assert_eq!(
                 approved.selection(dir.path(), TEST_PRINCIPAL).unwrap(),
-                imported.document_uri
+                imported.working_copy_uri
             );
+            assert_ne!(imported.working_copy_uri, imported.document_uri);
+            let (root, _) =
+                elastos_common::localhost::parse_localhost_uri(&imported.working_copy_uri).unwrap();
+            assert!(elastos_common::localhost::v2_read_offers(root));
             assert!(
                 authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &imported.working_copy_uri)
                     .is_err()
