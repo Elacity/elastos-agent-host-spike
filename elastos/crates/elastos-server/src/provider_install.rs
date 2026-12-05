@@ -1404,9 +1404,29 @@ pub async fn uninstall_provider_bundle(data: &Path, cid: &str) -> anyhow::Result
     with_store(data, false, |store| {
         Ok(((), remove_cids_from_store(store, cids)))
     })?;
-    crate::provider_grants::revoke_grants_for_bundles(data, cids)?;
-    stop_hosts(hosts, cids).await?;
-    remove_bundle_slot(data, &parsed)
+    let revoked = crate::provider_grants::revoke_grants_for_bundles(data, cids);
+    let stopped = stop_hosts(hosts, cids).await;
+    let removed = if stopped.is_ok() {
+        remove_bundle_slot(data, &parsed)
+    } else {
+        Ok(())
+    };
+    combine_results([stopped, removed, revoked])
+}
+
+// Keep the first error's type for the HTTP caller and report every failure.
+fn combine_results<const N: usize>(results: [anyhow::Result<()>; N]) -> anyhow::Result<()> {
+    let mut errors = results.into_iter().filter_map(Result::err);
+    let Some(first) = errors.next() else {
+        return Ok(());
+    };
+    let rest = errors.map(|error| error.to_string()).collect::<Vec<_>>();
+    if rest.is_empty() {
+        Err(first)
+    } else {
+        let message = format!("{first}; {}", rest.join("; "));
+        Err(first.context(message))
+    }
 }
 
 fn remove_bundle_slot(data: &Path, cid: &elastos_bundle_identity::LabCid) -> anyhow::Result<()> {
@@ -1474,22 +1494,21 @@ pub(crate) async fn revoke_publisher(
             }
         }
     }
-    crate::provider_grants::revoke_grants_for_bundles(data, &cids)?;
+    let revoked = crate::provider_grants::revoke_grants_for_bundles(data, &cids);
     let saved = persist();
     let stopped = stop_hosts(hosts, &cids).await;
     let mut removed = Ok(());
     if stopped.is_ok() {
         for cid in &cids {
-            if let Err(error) = cid
-                .parse()
-                .map_err(anyhow::Error::from)
-                .and_then(|cid| remove_bundle_slot(data, &cid))
-            {
-                removed = Err(error);
-            }
+            removed = combine_results([
+                removed,
+                cid.parse()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|cid| remove_bundle_slot(data, &cid)),
+            ]);
         }
     }
-    saved.and(stopped).and(removed)
+    combine_results([saved, stopped, removed, revoked])
 }
 
 fn boot_nonce() -> &'static str {

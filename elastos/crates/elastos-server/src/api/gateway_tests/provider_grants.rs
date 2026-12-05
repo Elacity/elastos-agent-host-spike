@@ -6,14 +6,14 @@ use crate::provider_grants::{self as grants, ProviderGrantStatus};
 use crate::provider_install::{self as install, InstallRequest};
 use elastos_common::{CapsuleManifest, CapsuleRole};
 
-const SWAP_SCHEME: &str = "standin-swap";
-const SWAP_PROVIDER: &str = "standin-swap-provider";
-const SECOND_SWAP_SCHEME: &str = "standin-dex";
-const SECOND_SWAP_PROVIDER: &str = "standin-dex-provider";
+const SWAP_SCHEME: &str = "sample-swap";
+const SWAP_PROVIDER: &str = "sample-swap-provider";
+const SECOND_SWAP_SCHEME: &str = "sample-dex";
+const SECOND_SWAP_PROVIDER: &str = "sample-dex-provider";
 const SECOND_SWAP_CID: &str = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-const SWAP_INTERFACE: &str = "standin.swap.v1";
-const APP_A: &str = "standin-swap-app-a";
-const APP_B: &str = "standin-swap-app-b";
+const SWAP_INTERFACE: &str = "sample.swap.v1";
+const APP_A: &str = "sample-swap-app-a";
+const APP_B: &str = "sample-swap-app-b";
 
 struct RecordingSwapProvider {
     provider_name: &'static str,
@@ -124,7 +124,7 @@ impl GrantHome {
             "name": name,
             "version": "0.1.0",
             "description": "Third-party swap provider fixture",
-            "author": "standin",
+            "author": "sample",
             "role": "provider",
             "type": "native-provider",
             "runtime_abi": "elastos.provider-stdio/v1",
@@ -133,18 +133,18 @@ impl GrantHome {
             "entrypoint": "provider-bin",
             "provides": provides,
             "authority": {
-                "reason": "Serve stand-in swap quotes and user-confirmed swaps.",
+                "reason": "Serve sample swap quotes and user-confirmed swaps.",
                 "capabilities": [{
                     "resource": provides,
                     "actions": ["read", "write"],
                     "operations": operations,
                 }],
-                "audit_events": ["standin.swap.quote", "standin.swap.execute"]
+                "audit_events": ["sample.swap.quote", "sample.swap.execute"]
             },
             "interfaces": [{
                 "id": SWAP_INTERFACE,
                 "version": "0.1.0",
-                "description": "Stand-in swap provider methods",
+                "description": "Sample swap provider methods",
                 "methods": methods,
             }]
         });
@@ -1323,14 +1323,14 @@ async fn grant_isolates_other_method_other_provider_and_narrowed_app_asks() {
         ]),
     );
 
-    // Grant ONLY `quote` on `standin-swap-provider`.
+    // Grant ONLY `quote` on `sample-swap-provider`.
     let (ask_status, ask_body) = home
         .ask(
             &app_token,
             SWAP_PROVIDER,
             SWAP_INTERFACE,
             "quote",
-            "Grant only standin-swap quote",
+            "Grant only sample-swap quote",
         )
         .await;
     assert_eq!(ask_status, StatusCode::OK, "{ask_body}");
@@ -1392,7 +1392,7 @@ async fn grant_isolates_other_method_other_provider_and_narrowed_app_asks() {
     assert_eq!(dex_route_body["code"], "grant_not_granted");
     assert!(dex_calls.lock().await.is_empty());
 
-    // 2b. Another provider capsule claiming `standin-swap` is refused on both routes.
+    // 2b. Another provider capsule claiming `sample-swap` is refused on both routes.
     let swap_owner = ClaimOwner::Capsule {
         name: SWAP_PROVIDER.to_string(),
         instance: format!("bundle:{TEST_CIDV1}"),
@@ -5130,4 +5130,124 @@ fn provider_grants_r15_inbox_audit_pending_is_retryable() {
         "provider grant audit copy is pending"
     ));
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn provider_grants_r16_cleanup_survives_grant_revoke_failure() {
+    for publisher in [false, true] {
+        for corrupt in [false, true] {
+            let home = GrantHome::new();
+            home.setup_swap_provider().await;
+            let token = home.install_app(
+                APP_A,
+                json!([{
+                    "resource": format!("elastos://{SWAP_SCHEME}/quote"), "actions": ["read"]
+                }]),
+            );
+            let (status, _) = home
+                .ask(
+                    &token,
+                    SWAP_PROVIDER,
+                    SWAP_INTERFACE,
+                    "quote",
+                    "Cleanup fixture",
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            let cid = TEST_CIDV1.parse().unwrap();
+            let slot = crate::bundle_admission::bundle_slot(home.dir.path(), &cid);
+            let signature = crate::bundle_admission::bundle_signature_path(home.dir.path(), &cid);
+            std::fs::create_dir_all(&slot).unwrap();
+            std::fs::write(slot.join("payload"), "fixture").unwrap();
+            std::fs::write(&signature, "fixture").unwrap();
+            crate::config_file::update(home.dir.path(), |config| {
+                config.insert(
+                    "trusted_publishers".into(),
+                    toml::Value::Array(vec!["fixture".into()]),
+                );
+                Ok(())
+            })
+            .unwrap();
+            let path = home
+                .dir
+                .path()
+                .join("ElastOS/System/Auth/provider-grants.json");
+            if corrupt {
+                std::fs::write(path, "{").unwrap();
+            } else {
+                grants::fail_grant_writes_for_test(home.dir.path(), true);
+            }
+            if publisher {
+                let install::SchemeGrantLookup::Unique(grant) =
+                    install::grant_for_scheme(home.dir.path(), SWAP_SCHEME).unwrap()
+                else {
+                    panic!("missing install grant")
+                };
+                let mut request = grant.request;
+                request.publisher_did = "fixture".into();
+                install::plant_pending_install_for_test(home.dir.path(), request);
+            }
+            let result = if publisher {
+                install::revoke_publisher(home.dir.path(), "fixture", || {
+                    crate::config_file::update(home.dir.path(), |config| {
+                        config.insert("trusted_publishers".into(), toml::Value::Array(vec![]));
+                        Ok(())
+                    })
+                })
+                .await
+            } else {
+                install::uninstall_provider_bundle(home.dir.path(), TEST_CIDV1).await
+            };
+            grants::fail_grant_writes_for_test(home.dir.path(), false);
+            assert!(result.is_err(), "grant revoke error must reach the caller");
+            assert!(
+                home.registry.get(SWAP_SCHEME).await.is_none(),
+                "provider is still registered"
+            );
+            let running = home.running.lock().unwrap().clone();
+            for host in running {
+                assert!(host.lock().await.is_empty(), "host still runs");
+            }
+            assert!(!slot.exists(), "bundle slot remains");
+            assert!(!signature.exists(), "bundle signature remains");
+            let cards = install::pending_cards(home.dir.path()).unwrap();
+            assert!(cards.is_empty(), "install request remains");
+            assert_eq!(
+                install::grant_for_scheme(home.dir.path(), SWAP_SCHEME).unwrap(),
+                install::SchemeGrantLookup::None,
+                "install grant remains"
+            );
+            if publisher {
+                assert_eq!(
+                    crate::config_file::read(home.dir.path()).unwrap()["trusted_publishers"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    0
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn provider_grants_r16_empty_bundle_revoke_keeps_corrupt_store_untouched() {
+    let home = GrantHome::new();
+    let path = home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-grants.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{").unwrap();
+    let before = file_snapshot(home.dir.path());
+    grants::revoke_grants_for_bundles(home.dir.path(), &[]).unwrap();
+    assert_eq!(before, file_snapshot(home.dir.path()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let before = file_snapshot(home.dir.path());
+        grants::revoke_grants_for_bundles(home.dir.path(), &[]).unwrap();
+        assert_eq!(before, file_snapshot(home.dir.path()));
+    }
 }

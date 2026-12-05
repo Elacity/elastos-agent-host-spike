@@ -436,4 +436,54 @@ mod tests {
         assert!(other.try_lock().is_ok());
         assert!(Arc::ptr_eq(&home, &table(first.path()).unwrap()));
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_grants_r16_combined_revoke_error_preserves_http_status_types() {
+        for config_failure in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let cid = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+            crate::provider_install::plant_pending_install_for_test(
+                home.path(),
+                crate::provider_install::InstallRequest {
+                    bundle_cid: cid.into(),
+                    publisher_did: "fixture".into(),
+                    scheme: "example".into(),
+                    operations: vec!["read".into()],
+                    asks: vec![],
+                    rights: vec![],
+                },
+            );
+            let path = home.path().join("ElastOS/System/Auth/provider-grants.json");
+            crate::auth::atomic_write(&path, b"{").unwrap();
+            let error = crate::provider_install::revoke_publisher(home.path(), "fixture", || {
+                let error = anyhow::Error::from(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "trust save fixture",
+                ));
+                Err(if config_failure {
+                    error.context(ConfigFailure)
+                } else {
+                    error
+                })
+            })
+            .await
+            .unwrap_err();
+            assert!(error.is::<std::io::Error>());
+            assert_eq!(error.is::<ConfigFailure>(), config_failure);
+            let message = error.to_string();
+            assert!(
+                message.contains("trust save fixture") || message.contains("publisher approvals"),
+                "{message}"
+            );
+            assert!(message.contains("EOF"), "grant error missing: {message}");
+            assert_eq!(
+                reply(Err(error)).status(),
+                if config_failure {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::CONFLICT
+                }
+            );
+        }
+    }
 }

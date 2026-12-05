@@ -4,8 +4,8 @@ use super::*;
 use crate::provider_claims::{self, ClaimOwner};
 use crate::provider_install::{self as install, InstallRequest};
 
-const THIRD_PARTY_SCHEME: &str = "standin-swap";
-const THIRD_PARTY_APP: &str = "standin-swap-app";
+const THIRD_PARTY_SCHEME: &str = "sample-swap";
+const THIRD_PARTY_APP: &str = "sample-swap-app";
 const SECOND_CID: &str = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
 struct RecordingProvider {
@@ -37,7 +37,7 @@ impl Provider for RecordingProvider {
     }
 
     fn name(&self) -> &'static str {
-        "standin-swap-provider"
+        "sample-swap-provider"
     }
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
@@ -93,7 +93,7 @@ impl RouteHome {
     }
 
     fn install_swap_provider_manifest(&self) {
-        let name = "standin-swap-provider";
+        let name = "sample-swap-provider";
         let provides = format!("elastos://{THIRD_PARTY_SCHEME}/*");
         let cap_dir = self.dir.path().join("capsules").join(name);
         std::fs::create_dir_all(&cap_dir).unwrap();
@@ -102,8 +102,8 @@ impl RouteHome {
             "schema": "elastos.capsule/v1",
             "name": name,
             "version": "0.1.0",
-            "description": "Stand-in third-party swap provider fixture",
-            "author": "standin",
+            "description": "Sample third-party swap provider fixture",
+            "author": "sample",
             "role": "provider",
             "type": "native-provider",
             "runtime_abi": "elastos.provider-stdio/v1",
@@ -112,18 +112,18 @@ impl RouteHome {
             "entrypoint": "provider-bin",
             "provides": provides,
             "authority": {
-                "reason": "Serve stand-in swap quotes and status.",
+                "reason": "Serve sample swap quotes and status.",
                 "capabilities": [{
                     "resource": provides,
                     "actions": ["read"],
                     "operations": ["quote", "status"],
                 }],
-                "audit_events": ["standin.swap.quote", "standin.swap.status"]
+                "audit_events": ["sample.swap.quote", "sample.swap.status"]
             },
             "interfaces": [{
-                "id": "standin.swap.v1",
+                "id": "sample.swap.v1",
                 "version": "0.1.0",
-                "description": "Stand-in swap provider methods",
+                "description": "Sample swap provider methods",
                 "methods": [
                     {
                         "id": "quote",
@@ -155,7 +155,7 @@ impl RouteHome {
     }
 
     async fn interface_request(&self, token: &str, action: &str) -> (StatusCode, Value) {
-        let mut body = json!({"capsule":"standin-swap-provider", "interface":"standin.swap.v1", "method":"quote"});
+        let mut body = json!({"capsule":"sample-swap-provider", "interface":"sample.swap.v1", "method":"quote"});
         if action == "ask" {
             body["reason"] = json!("Update fixture");
         } else {
@@ -207,8 +207,8 @@ impl RouteHome {
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
-                    "capsule": "standin-swap-provider",
-                    "interface": "standin.swap.v1",
+                    "capsule": "sample-swap-provider",
+                    "interface": "sample.swap.v1",
                     "method": method,
                     "reason": format!("Request {method} access in route fixture"),
                 })
@@ -321,7 +321,7 @@ impl RouteHome {
     ) -> Arc<TokioMutex<Vec<Value>>> {
         let (provider, calls) = RecordingProvider::new(scheme);
         let owner = ClaimOwner::Capsule {
-            name: "standin-swap-provider".to_string(),
+            name: "sample-swap-provider".to_string(),
             instance: format!("bundle:{cid}"),
         };
         provider_claims::register_capsule(&self.registry, &owner, provider)
@@ -692,7 +692,7 @@ async fn provider_grants_update_window_binds_both_routes_to_exact_running_bundle
     let manifest_path = home
         .dir
         .path()
-        .join("capsules/standin-swap-provider/capsule.json");
+        .join("capsules/sample-swap-provider/capsule.json");
     let manifest = std::fs::read(&manifest_path).unwrap();
     home.assert_update_refused(&app_token).await;
     assert!(calls.lock().await.is_empty());
@@ -809,7 +809,7 @@ async fn principal_mismatch_and_runtime_guards_refused() {
         .await;
     home.grant_method(&owner_app_token, "quote").await;
     let initial_owner = ClaimOwner::Capsule {
-        name: "standin-swap-provider".to_string(),
+        name: "sample-swap-provider".to_string(),
         instance: format!("bundle:{TEST_CIDV1}"),
     };
     provider_claims::unregister(&home.registry, &initial_owner, THIRD_PARTY_SCHEME)

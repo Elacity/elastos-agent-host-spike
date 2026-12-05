@@ -812,6 +812,9 @@ fn ensure_unrevoked(data: &Path, record: &ProviderGrantRecord) -> anyhow::Result
 }
 
 pub(crate) fn revoke_grants_for_bundles(data: &Path, cids: &[String]) -> anyhow::Result<()> {
+    if cids.is_empty() {
+        return Ok(());
+    }
     with_store(data, false, |store| {
         let now = crate::auth::now_ts();
         let mut changed = false;
@@ -840,6 +843,9 @@ pub(crate) fn revoke_grants_for_bundles(data: &Path, cids: &[String]) -> anyhow:
                 record.prior_audit.push(prior);
             }
             changed = true;
+        }
+        if changed {
+            reclaim_records(data, store, now, None);
         }
         Ok(((), changed))
     })
@@ -3250,6 +3256,60 @@ mod decision_capacity_tests {
         let after = crate::auth::load_auth_state(home.path()).unwrap();
         assert_eq!(after.audit, before.audit);
         assert_eq!(after.audit_chain_state, before.audit_chain_state);
+    }
+
+    #[test]
+    fn provider_grants_r16_bundle_revoke_reclaims_before_byte_limit_during_audit_outage() {
+        let home = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(home.path()).unwrap();
+        let now = crate::auth::now_ts();
+        let mut target = pending();
+        install_provider(home.path(), &mut target);
+        target.provider_bundle_cid = Some("bundle-fixture".into());
+        target.reason = "r".repeat(4096);
+        target.state = ProviderGrantStatus::Requested {
+            requested_at: now,
+            expires_at: now + GRANT_TTL_SECS,
+        };
+        sign_ask(home.path(), &mut target);
+        let mut stale = pending();
+        stale.request_id = "expired".into();
+        stale.state = ProviderGrantStatus::Requested {
+            requested_at: 1,
+            expires_at: 2,
+        };
+        stale.audit_copied = true;
+        let mut store = ProviderGrantStore::empty();
+        store.records = vec![target, stale];
+        let size = validate_store(&store).unwrap().len();
+        store.records[1].reason = "s".repeat(MAX_STORE_BYTES - size - 128);
+        with_store(home.path(), true, |candidate| {
+            *candidate = store;
+            Ok(((), true))
+        })
+        .unwrap();
+        std::fs::write(crate::auth::auth_state_path(home.path()).unwrap(), "{").unwrap();
+        crate::auth_state_files::write_secret_bytes_atomic(&home.path().join(AUDIT_QUEUE), b"{")
+            .unwrap();
+        revoke_grants_for_bundles(home.path(), &["bundle-fixture".into()]).unwrap();
+        let store = read_store(home.path()).unwrap();
+        assert_eq!(store.records.len(), 1);
+        assert!(matches!(
+            store.records[0].state,
+            ProviderGrantStatus::Revoked { .. }
+        ));
+        assert!(
+            !store.records[0].prior_audit.is_empty(),
+            "audit retry was lost"
+        );
+        let before = std::fs::read(home.path().join(RECORD_FILE)).unwrap();
+        fail_grant_writes_for_test(home.path(), true);
+        revoke_grants_for_bundles(home.path(), &["bundle-fixture".into()]).unwrap();
+        fail_grant_writes_for_test(home.path(), false);
+        assert_eq!(
+            before,
+            std::fs::read(home.path().join(RECORD_FILE)).unwrap()
+        );
     }
 
     #[test]
