@@ -3,12 +3,9 @@ use std::{path::Path, process::Command};
 
 #[test]
 fn release_signing_uses_the_compiled_bundle_cid() {
+    use std::fs;
     #[cfg(unix)]
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    use std::{
-        fs,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     struct Scratch(std::path::PathBuf);
     impl Drop for Scratch {
@@ -16,25 +13,57 @@ fn release_signing_uses_the_compiled_bundle_cid() {
             fs::remove_dir_all(&self.0).unwrap();
         }
     }
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    // The signer checks every parent, so the system temporary directory is
-    // unsuitable on hosts where it is shared and writable by other users.
-    let target_tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    fs::create_dir_all(target_tmp).unwrap();
-    let temporary = target_tmp
-        .canonicalize()
-        .unwrap()
-        .join(format!("release-signing-{}-{unique}", std::process::id()));
-    #[cfg(unix)]
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&temporary)
-        .unwrap();
-    #[cfg(not(unix))]
-    fs::create_dir(&temporary).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    // Choose a protected parent independently of the checkout's ownership.
+    // The signer checks every ancestor before the helper is copied or used.
+    let output = Command::new("python3")
+        .args(["-I", "-S", "-c"])
+        .arg(
+            r#"import os, runpy, sys, tempfile
+from pathlib import Path
+signer = runpy.run_path(sys.argv[1])
+failures = []
+for candidate in (os.environ.get('HOME'), os.environ.get('TMPDIR'), sys.argv[2]):
+    if not candidate:
+        continue
+    try:
+        parent = Path(candidate).resolve(strict=True)
+        for ancestor in (*reversed(parent.parents), parent):
+            try:
+                os.close(signer['directory_fd'](ancestor, trusted=True))
+            except (OSError, ValueError) as error:
+                raise ValueError(f'unsafe parent {ancestor}: {error}') from error
+        if parent.stat().st_uid != os.getuid():
+            raise ValueError(f'parent {parent} is not owned by test user {os.getuid()}')
+        folder = tempfile.mkdtemp(prefix='release-signing-', dir=parent)
+        try:
+            os.chmod(folder, 0o700)
+            os.close(signer['directory_fd'](folder, trusted=True))
+        except Exception:
+            os.rmdir(folder)
+            raise
+        print(folder)
+        break
+    except (OSError, ValueError) as error:
+        failures.append(f'{candidate}: {error}')
+else:
+    sys.exit('No owned, signer-protected helper path is available: ' + '; '.join(failures))
+"#,
+        )
+        .arg(root.join("scripts/release-signer.py"))
+        .arg(env!("CARGO_TARGET_TMPDIR"))
+        .output()
+        .expect("choose helper directory with the signer trusted-path walk");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let temporary = std::path::PathBuf::from(
+        String::from_utf8(output.stdout)
+            .expect("helper path is UTF-8")
+            .trim_end(),
+    );
     let scratch = Scratch(temporary);
     // Cargo can hard-link its binary into deps. The signer requires one link.
     let helper = scratch.0.join("bundle-cid");
@@ -44,23 +73,6 @@ fn release_signing_uses_the_compiled_bundle_cid() {
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(fs::metadata(&scratch.0).unwrap().mode() & 0o777, 0o700);
         assert_eq!(fs::metadata(&helper).unwrap().mode() & 0o777, 0o700);
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    // Use the signer's own walk to assert protection of the folder and every
-    // parent, including ownership, permissions and refusal of symbolic links.
-    #[cfg(unix)]
-    {
-        let status = Command::new("python3")
-            .args(["-I", "-S", "-c"])
-            .arg("import os, runpy, sys; signer = runpy.run_path(sys.argv[1]); os.close(signer['directory_fd'](sys.argv[2], trusted=True))")
-            .arg(root.join("scripts/release-signer.py"))
-            .arg(&scratch.0)
-            .status()
-            .expect("check helper directory with the signer trusted-path walk");
-        assert!(
-            status.success(),
-            "helper directory and parents must be protected"
-        );
     }
     for script in [
         "release-signer-test.py",

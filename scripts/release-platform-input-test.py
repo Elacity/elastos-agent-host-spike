@@ -22,6 +22,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 
+# These timeouts bound hangs on a loaded machine.
+HANG_GUARD_SECONDS = 120
+
+
 spec = importlib.util.spec_from_file_location("platform_input", Path(__file__).with_name("release-platform-input.py"))
 inputs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inputs)
@@ -1850,14 +1854,14 @@ prepare_release_signing_input "$6/native-inputs" "$7" "$8"
              "--prepare-only", str(output),
              "--publisher-did", "did:key:fixture",
              "--platform-input", f"aarch64-darwin={self.root}"],
-            cwd=repo, env=env, capture_output=True, text=True, timeout=60,
+            cwd=repo, env=env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
         )
         self.assertNotEqual(refused.returncode, 0, refused.stdout)
         self.assertIn("bundle CID helper is missing", refused.stderr)
         self.assertFalse(output.exists())
         usage = subprocess.run(
             ["bash", str(repo / "scripts/release-publish.sh"), "policy", "1.2.3-alpha.1"],
-            cwd=repo, capture_output=True, text=True, timeout=30,
+            cwd=repo, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
         )
         self.assertNotEqual(usage.returncode, 0)
         self.assertIn("usage: policy VERSION SIGNER KEY OPENSSL BUNDLE_CID", usage.stderr)
@@ -1919,7 +1923,7 @@ prepare_release_signing_input "$6/native-inputs" "$7" "$8"
         signed = subprocess.run(
             ["bash", str(repo / "scripts/release-publish.sh"), "policy", version,
              str(signer_path), str(key_path), openssl, str(helper)],
-            cwd=repo, env=policy_env, capture_output=True, text=True, timeout=60,
+            cwd=repo, env=policy_env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
         )
         self.assertEqual(signed.returncode, 0, signed.stderr)
         policy = json.loads((work / "policy.json").read_text())
@@ -2389,7 +2393,7 @@ class ReleaseSignerInputTest(unittest.TestCase):
         script = Path(__file__).with_name("release-signer-test.py").resolve()
         result = subprocess.run(
             [sys.executable, "-I", "-S", str(script)],
-            cwd=script.parent.parent, capture_output=True, text=True, timeout=90,
+            cwd=script.parent.parent, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -2412,7 +2416,7 @@ class InstallerAdmissionTest(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(script), "--bash", "/bin/bash"],
             cwd=script.parent.parent, capture_output=True, text=True,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, timeout=900,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, timeout=HANG_GUARD_SECONDS,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

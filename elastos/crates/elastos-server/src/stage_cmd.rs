@@ -12,7 +12,8 @@ use std::io::Write;
 use std::path::Path;
 
 use elastos_bundle_identity::{
-    checked_bundle_within, checked_bundle_within_reported, CheckedBundle, LabCid, WalkReport,
+    checked_bundle_within, checked_bundle_within_reported, Budget, CheckedBundle, LabCid,
+    WalkReport,
 };
 
 use crate::bundle_admission::{
@@ -21,6 +22,13 @@ use crate::bundle_admission::{
 };
 use crate::runtime::Runtime;
 use elastos_compute::CapsuleHandle;
+
+// Staging retains its 4,096-entry limit before signature admission. Release
+// archives can have more entries; the remaining walk limits are shared.
+const STAGING_BUNDLE_WALK_BUDGET: Budget = Budget {
+    max_entries: 4_096,
+    ..BUNDLE_WALK_BUDGET
+};
 
 /// What staging did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +47,7 @@ pub struct Staged {
 /// same walk under the same limits as staging. It checks no signature and
 /// stages nothing.
 pub fn bundle_cid(folder: &Path) -> Result<String, BundleRefusal> {
-    checked_bundle_within(folder, BUNDLE_WALK_BUDGET)
+    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET)
         .map(|bundle| bundle.cid().to_string())
         .map_err(walk_refusal)
 }
@@ -78,10 +86,11 @@ async fn stage_bundle_observed(
     signature: &Path,
     after_walk: impl FnOnce(),
 ) -> Result<Staged, BundleRefusal> {
+    // Enforce all walk limits before checking whether a signature exists.
     // The one walk of the source. Everything written below comes from this
     // value; the folder is not read again. Empty folders are named, not stored.
     let mut report = WalkReport::default();
-    let bundle = checked_bundle_within_reported(folder, BUNDLE_WALK_BUDGET, &mut report)
+    let bundle = checked_bundle_within_reported(folder, STAGING_BUNDLE_WALK_BUDGET, &mut report)
         .map_err(walk_refusal)?;
     after_walk();
     let cid = bundle.cid();
@@ -102,7 +111,7 @@ async fn stage_bundle_observed(
     let files_written = if fs::symlink_metadata(&slot).is_ok() {
         // A slot is written whole, once, under its own name. One that does
         // not recompute to that name is not repaired and not replaced.
-        let found = match checked_bundle_within(&slot, BUNDLE_WALK_BUDGET) {
+        let found = match checked_bundle_within(&slot, STAGING_BUNDLE_WALK_BUDGET) {
             Ok(found) if found.cid() == cid => None,
             Ok(found) => Some(found.cid().to_string()),
             Err(refusal) => Some(refusal.to_string()),
@@ -162,7 +171,7 @@ fn write_slot(slot: &Path, cid: &LabCid, bundle: &CheckedBundle) -> Result<(), B
         fs::set_permissions(&path, permissions).map_err(store)?;
     }
     let written =
-        checked_bundle_within(staging.path(), BUNDLE_WALK_BUDGET).map_err(walk_refusal)?;
+        checked_bundle_within(staging.path(), STAGING_BUNDLE_WALK_BUDGET).map_err(walk_refusal)?;
     if written.cid() != *cid {
         return Err(BundleRefusal::SlotDiffers {
             cid: cid.to_string(),
