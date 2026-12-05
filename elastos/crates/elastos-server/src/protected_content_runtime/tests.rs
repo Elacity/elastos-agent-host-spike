@@ -14220,6 +14220,7 @@ fn protected_content_play_receipt_storage_bounds_and_safe_reopen() {
         with_runtime_play_receipt_storage, MAX_RUNTIME_PLAY_RECEIPTS,
         MAX_RUNTIME_PLAY_RECEIPT_BYTES,
     };
+    assert_eq!(MAX_RUNTIME_PLAY_RECEIPT_BYTES, 4096);
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let root = dir.path().join("receipts");
@@ -14260,7 +14261,7 @@ fn protected_content_play_receipt_storage_bounds_and_safe_reopen() {
         .unwrap()
         .set_len(MAX_RUNTIME_PLAY_RECEIPT_BYTES + 1)
         .unwrap();
-    assert!(write().is_err(), "oversize receipt refused");
+    assert_eq!(write().unwrap_err().to_string(), "play_receipt_unavailable");
     fs::write(&path, b"receipt").unwrap();
     for index in 1..MAX_RUNTIME_PLAY_RECEIPTS - 1 {
         super::write_owner_only_bytes(&root.join(format!("{index}.json")), b"receipt").unwrap();
@@ -14304,6 +14305,225 @@ fn protected_content_play_receipt_storage_bounds_and_safe_reopen() {
     fs::rename(&root, &real_root).unwrap();
     std::os::unix::fs::symlink(&real_root, &root).unwrap();
     assert!(write().is_err(), "symlink directory refused");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_content_play_receipt_recovery_requires_checked_identity() {
+    fn identity_fault(data_dir: &Path, fault: &str, enabled: bool) {
+        let identity = data_dir.join("identity");
+        match (fault, enabled) {
+            ("public key", enabled) => fs::set_permissions(
+                identity.join("device.key"),
+                fs::Permissions::from_mode(if enabled { 0o644 } else { 0o600 }),
+            )
+            .unwrap(),
+            ("linked key", true) => {
+                fs::hard_link(identity.join("device.key"), data_dir.join("linked-key")).unwrap()
+            }
+            ("linked key", false) => fs::remove_file(data_dir.join("linked-key")).unwrap(),
+            ("symlink directory", true) => {
+                let moved = data_dir.join("moved-identity");
+                fs::rename(&identity, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, &identity).unwrap();
+            }
+            ("symlink directory", false) => {
+                fs::remove_file(&identity).unwrap();
+                fs::rename(data_dir.join("moved-identity"), &identity).unwrap();
+            }
+            ("missing lock", true) => {
+                fs::rename(identity.join("identity.lock"), data_dir.join("moved-lock")).unwrap()
+            }
+            ("missing lock", false) => {
+                fs::rename(data_dir.join("moved-lock"), identity.join("identity.lock")).unwrap()
+            }
+            _ => unreachable!(),
+        }
+    }
+    struct RecoveryFaultProvider {
+        inner: Arc<SequencedProvider>,
+        data_dir: PathBuf,
+        fault: &'static str,
+    }
+    #[async_trait::async_trait]
+    impl Provider for RecoveryFaultProvider {
+        async fn handle(
+            &self,
+            request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            self.inner.handle(request).await
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            self.inner.schemes()
+        }
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+            // Authorization reads the checked identity too. Inject only after it
+            // succeeds, at the final provider boundary before receipt recovery.
+            if request["op"] == "read_viewer_media_part" {
+                identity_fault(&self.data_dir, self.fault, true);
+            }
+            self.inner.send_raw(request).await
+        }
+    }
+    for fault in [
+        "public key",
+        "linked key",
+        "symlink directory",
+        "missing lock",
+    ] {
+        let harness = runtime_custody_prebuy_availability_harness(
+            0x61,
+            ContentAvailabilityTestConfig::accepted(),
+        )
+        .await;
+        let data_dir = &harness.data_dir;
+        let principal = "person:local:receipt-recovery";
+        let (proof, _) = install_profile_authority_keeping_device_key(data_dir, principal);
+        let mint = runtime_mint_journal(data_dir)
+            .load(harness.mint_id)
+            .unwrap();
+        let purchase = persist_runtime_custody_purchase_for_mint(
+            data_dir,
+            &mint,
+            principal,
+            &load_profile_did_for_test(data_dir, principal),
+            crate::auth::now_ts(),
+        );
+        persist_runtime_custody_active_viewer_for_purchase(
+            data_dir,
+            &mint,
+            &purchase,
+            &proof,
+            "runtime-session:recovery",
+            "grant:recovery",
+            opaque_handle(0x21),
+            crate::auth::now_ts() + 3600,
+        );
+        let mut record =
+            super::load_runtime_custody_viewer_record(data_dir, principal, harness.mint_id)
+                .unwrap()
+                .unwrap();
+        let player_dir = data_dir.join("capsules/elacity-player");
+        fs::create_dir_all(&player_dir).unwrap();
+        fs::write(
+            player_dir.join("capsule.json"),
+            include_bytes!("../../../../../capsules/elacity-player/capsule.json"),
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec(&json!({
+                "external": {"elacity-player": {
+                    "install_path": "capsules/elacity-player", "platforms": {}
+                }}, "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        record.play_binding.player_pin = Some(
+            super::runtime_viewer_player_pin(data_dir, "elacity-player")
+                .await
+                .unwrap(),
+        );
+        record.play_binding.play_receipt_issuer =
+            Some(elastos_identity::load_existing_did(data_dir).unwrap().1);
+        record.next_media_part_index = 1;
+        super::persist_runtime_custody_viewer_record(data_dir, principal, harness.mint_id, &record)
+            .unwrap();
+        // The receipt exists while the segment cursor still points at segment zero.
+        prepare_play_receipt_for_test(data_dir, principal, harness.mint_id, record.created_at)
+            .unwrap();
+        let root = data_dir.join("protected-content/play-receipts");
+        let path = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let original = fs::read(&path).unwrap();
+        let encrypted = crate::content::fetch_bytes_via_provider(
+            harness.registry.as_ref(),
+            &purchase.cid,
+            Some(&super::protected_content_segment_path(0)),
+        )
+        .await
+        .unwrap();
+        let selector = ViewerMediaPartSelectorV1::segment(0, encrypted).unwrap();
+        let decrypt = SequencedProvider::new(
+            "decrypt",
+            vec![Ok(ok_provider_response(
+                serde_json::to_value(
+                    DecryptProviderResponseV1::new_viewer_media_part(
+                        RuntimeReleaseAuditIdV1::new(record.audit_request_id().unwrap()).unwrap(),
+                        record.viewer_session_handle_bytes().unwrap(),
+                        selector,
+                        vec![0x10, 0x11, 0x12],
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            ))],
+        );
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider("content", harness.content_provider.clone())
+            .await
+            .unwrap();
+        registry
+            .register_runtime_provider_target(
+                PROTECTED_CONTENT_DECRYPT_PROVIDER_ID,
+                Arc::new(RecoveryFaultProvider {
+                    inner: decrypt.clone(),
+                    data_dir: data_dir.clone(),
+                    fault,
+                }),
+            )
+            .await
+            .unwrap();
+        identity_fault(data_dir, fault, true);
+        let error =
+            prepare_play_receipt_for_test(data_dir, principal, harness.mint_id, record.created_at)
+                .unwrap_err();
+        match fault {
+            "public key" => assert!(error.to_string().contains("owner-only"), "{error:#}"),
+            "linked key" => assert!(error.to_string().contains("one link"), "{error:#}"),
+            // O_NOFOLLOW | O_DIRECTORY reports ELOOP on macOS and ENOTDIR on Linux.
+            "symlink directory" => assert!(matches!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            )),
+            "missing lock" => assert!(error.to_string().contains("identity lock"), "{error:#}"),
+            _ => unreachable!(),
+        }
+        identity_fault(data_dir, fault, false);
+        let result = super::read_runtime_custody_viewer(
+            data_dir,
+            registry,
+            principal,
+            &hex::encode(harness.mint_id.as_bytes()),
+            &record.viewer_session_handle,
+            Some(TEST_VIEWER_LAUNCH_ID),
+            Some(&proof),
+            Some("runtime-session:recovery"),
+            Some("grant:recovery"),
+            Some(0),
+        )
+        .await;
+        // An error carries zero clear bytes, even though decrypt returned a segment.
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "play_receipt_unavailable",
+            "{fault}"
+        );
+        assert_eq!(decrypt.requests().await[0]["op"], "read_viewer_media_part");
+        assert_eq!(fs::read(&path).unwrap(), original, "{fault}");
+        let settled =
+            super::load_runtime_custody_viewer_record(data_dir, principal, harness.mint_id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(settled.next_media_part_index, 1, "{fault}");
+    }
 }
 
 #[cfg(unix)]

@@ -76,7 +76,7 @@ Runtime reuses the receipt stored on disk by `(issuer_did, audit_request_id)`
 across retries of the same live release. A Runtime or decrypt restart settles
 open sessions and requires a new open. Runtime keeps receipt files through
 viewer close and restart. The owner-only `protected-content/play-receipts`
-folder holds at most 4,096 files, with at most 16 KiB per file (64 MiB total).
+folder holds at most 4,096 files, with at most 4 KiB per file (16 MiB total).
 At capacity, existing receipts can recover. A new play returns
 `play_receipt_unavailable` and releases zero segment bytes. The operator exports
 accepted evidence before removing its retained files to make room for new plays.
