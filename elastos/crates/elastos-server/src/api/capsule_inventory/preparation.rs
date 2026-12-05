@@ -10937,9 +10937,7 @@ server.serve_forever()
             if let Some((_, out, err, _)) = &publisher {
                 logs.extend([out.try_clone().unwrap(), err.try_clone().unwrap()]);
             }
-            let task_heavy = _heavy.clone();
             let mut work = tokio::spawn(async move {
-                let _heavy = task_heavy;
                 let started = Instant::now();
                 let input = serde_json::json!({"cid":cid});
                 let response = running_owner
