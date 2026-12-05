@@ -7523,7 +7523,8 @@ async fn persist_runtime_play_receipt(
 #[cfg(unix)]
 const MAX_RUNTIME_PLAY_RECEIPTS: usize = 4096;
 #[cfg(unix)]
-const MAX_RUNTIME_PLAY_RECEIPT_BYTES: u64 = 16 * 1024;
+const MAX_RUNTIME_PLAY_RECEIPT_BYTES: u64 =
+    crate::protected_content_play_receipt::MAX_PLAY_RECEIPT_BYTES as u64;
 
 fn persist_runtime_play_receipt_at(
     data_dir: &Path,
@@ -7537,9 +7538,7 @@ fn persist_runtime_play_receipt_at(
     };
     let unavailable = || anyhow::anyhow!("play_receipt_unavailable");
     let conflict = || anyhow::anyhow!("play_receipt_conflict");
-    let (_, issuer) =
-        crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
-            .ok_or_else(unavailable)?;
+    let (_, issuer) = elastos_identity::load_existing_did(data_dir)?;
     let expected_issuer = record
         .play_binding
         .play_receipt_issuer
