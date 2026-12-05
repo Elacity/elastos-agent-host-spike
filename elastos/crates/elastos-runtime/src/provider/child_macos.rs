@@ -2,7 +2,7 @@
 use super::super::{checked_executable::PreparedExecutable, local_model_broker::process_birth};
 use super::*;
 use std::{
-    ffi::CStr,
+    ffi::{CStr, CString},
     io::{Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
@@ -19,17 +19,18 @@ use std::{
 
 pub(in crate::provider) struct OwnerGuard {
     pipe: std::fs::File,
-    pub(super) pid: u32,
-    birth: u64,
+    pub(super) child: Option<(elastos_provider_fence::ProviderPid, u64)>,
     _copy: PreparedExecutable,
 }
 impl Drop for OwnerGuard {
     fn drop(&mut self) {
         // The watcher has exited when the reaper releases this guard. Bind any
         // emergency signal to the recorded process generation.
-        if process_birth(self.pid) == Some(self.birth) {
-            unsafe {
-                libc::kill(self.pid as i32, libc::SIGKILL);
+        if let Some((pid, birth)) = self.child {
+            if process_birth(pid.get() as u32) == Some(birth) {
+                unsafe {
+                    libc::kill(pid.get(), libc::SIGKILL);
+                }
             }
         }
     }
@@ -104,15 +105,15 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         None,
         &args,
     )?;
-    // Re-exec the installed Runtime, from a checked private copy. There is no
-    // separately installed helper package or listener.
+    // Hash the current on-disk executable and check its private copy against
+    // that hash. This is copy integrity, not a startup-captured Runtime identity.
     let runtime = std::env::current_exe().map_err(|error| error.to_string())?;
     let pin = format!(
         "sha256:{:x}",
         Sha256::digest(std::fs::read(&runtime).map_err(|error| error.to_string())?)
     );
     let watch_copy = CheckedExecutable::pinned(&runtime, &pin)?
-        .with_home_data_dir(parent)
+        .with_home_data_dir(spec.executable.home_data_dir()?)
         .verify_at_spawn()?;
     let watch_binary =
         std::fs::canonicalize(watch_copy.exec_path()).map_err(|error| error.to_string())?;
@@ -165,38 +166,11 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     drop((report_write, input, spec.stdio.stdin));
     let mut owner = OwnerGuard {
         pipe: std::fs::File::from(owner_write),
-        pid: 0,
-        birth: 0,
+        child: None,
         _copy: watch_copy,
     };
     let result = (|| {
-        let mut report = std::fs::File::from(report_read);
-        let mut bytes = Vec::new();
-        loop {
-            wait_readable(report.as_raw_fd(), 5000)?;
-            let mut byte = [0];
-            if report.read(&mut byte).map_err(|error| error.to_string())? != 1 || bytes.len() >= 64
-            {
-                return Err("child watcher refused: invalid pid/birth report".into());
-            }
-            if byte[0] == b'\n' {
-                break;
-            }
-            bytes.push(byte[0]);
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
-        let (pid, birth) = text
-            .split_once(' ')
-            .ok_or("child watcher refused: missing birth")?;
-        owner.pid = pid
-            .parse()
-            .map_err(|_| "child watcher refused: invalid pid")?;
-        owner.birth = birth
-            .parse()
-            .map_err(|_| "child watcher refused: invalid birth")?;
-        if owner.pid <= 1 || process_birth(owner.pid) != Some(owner.birth) {
-            return Err("child watcher refused: process generation changed".into());
-        }
+        let (pid, birth) = read_child_report(&mut owner, watcher.id(), report_read, 5000)?;
         owner
             .pipe
             .write_all(b"1")
@@ -205,16 +179,12 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         loop {
             let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
             let length = unsafe {
-                libc::proc_pidpath(
-                    owner.pid as i32,
-                    path.as_mut_ptr().cast(),
-                    path.len() as u32,
-                )
+                libc::proc_pidpath(pid.get(), path.as_mut_ptr().cast(), path.len() as u32)
             };
             if length > 0 {
                 let path = unsafe { CStr::from_ptr(path.as_ptr().cast()) };
                 if path.to_bytes() == binary.as_os_str().as_bytes()
-                    && process_birth(owner.pid) == Some(owner.birth)
+                    && process_birth(pid.get() as u32) == Some(birth)
                 {
                     return Ok(());
                 }
@@ -251,8 +221,59 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     })
 }
 
+fn read_child_report(
+    owner: &mut OwnerGuard,
+    watcher: u32,
+    report_read: OwnedFd,
+    timeout: i32,
+) -> Result<(elastos_provider_fence::ProviderPid, u64), String> {
+    let mut report = std::fs::File::from(report_read);
+    let mut bytes = Vec::new();
+    loop {
+        wait_readable(report.as_raw_fd(), timeout)?;
+        let mut byte = [0];
+        if report.read(&mut byte).map_err(|error| error.to_string())? != 1 || bytes.len() >= 64 {
+            return Err("child watcher refused: invalid pid/birth report".into());
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        bytes.push(byte[0]);
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+    let (pid, birth) = text
+        .split_once(' ')
+        .ok_or("child watcher refused: missing birth")?;
+    let pid: u32 = pid
+        .parse()
+        .map_err(|_| "child watcher refused: invalid pid")?;
+    let birth: u64 = birth
+        .parse()
+        .map_err(|_| "child watcher refused: invalid birth")?;
+    let pid = elastos_provider_fence::ProviderPid::from_child_id(Some(pid))
+        .ok_or("child watcher refused: invalid child pid")?;
+    if super::super::local_model_broker::child_birth(pid.get() as u32, watcher) != Some(birth) {
+        return Err("child watcher refused: process parent or generation changed".into());
+    }
+    owner.child = Some((pid, birth));
+    Ok((pid, birth))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REPORT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static TEST_WATCH_PATH: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(test)]
 fn configure_test_watch(command: &mut Command) {
+    TEST_WATCH_PATH.with(|path| *path.borrow_mut() = Some(command.get_program().into()));
+    TEST_REPORT.with(|mode| {
+        if let Some(mode) = mode.get() {
+            command.env("ELASTOS_TEST_WATCH_REPORT", mode);
+            command.env("ELASTOS_TEST_WATCH_OWNER", std::process::id().to_string());
+        }
+    });
     command.args([
         "--exact",
         "provider::child::tests::watch_reexec_fixture",
@@ -261,6 +282,39 @@ fn configure_test_watch(command: &mut Command) {
 }
 #[cfg(not(test))]
 fn configure_test_watch(_command: &mut Command) {}
+
+#[cfg(test)]
+pub(super) fn test_report() {
+    let (report, _, _, _): (i32, i32, Vec<Vec<u8>>, String) =
+        serde_json::from_str(&std::env::var("ELASTOS_CHILD_WATCH").unwrap()).unwrap();
+    if let Ok(mode) = std::env::var("ELASTOS_TEST_WATCH_REPORT") {
+        if mode == "timeout" {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        let mut output = unsafe { std::fs::File::from_raw_fd(report) };
+        match mode.as_str() {
+            "zero" => writeln!(output, "0 0").unwrap(),
+            "one" => writeln!(output, "1 {}", process_birth(1).unwrap_or(0)).unwrap(),
+            "self" => {
+                let pid: u32 = std::env::var("ELASTOS_TEST_WATCH_OWNER")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                writeln!(output, "{pid} {}", process_birth(pid).unwrap()).unwrap();
+            }
+            "unrelated" => writeln!(
+                output,
+                "{} {}",
+                std::process::id(),
+                process_birth(std::process::id()).unwrap()
+            )
+            .unwrap(),
+            "eof" => {}
+            _ => panic!("unknown watcher test report"),
+        }
+        std::process::exit(127);
+    }
+}
 
 // sandbox-exec uses the same Seatbelt library. Only the watcher parent calls
 // this, while the child is blocked on its gate. Installation failure kills and
@@ -407,6 +461,162 @@ pub(super) fn watch() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_refusals_preserve_runtime() {
+        println!("Native process_birth(0)={:?}", process_birth(0));
+        for mode in ["timeout", "eof", "zero", "one", "self", "unrelated"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "provider::child::macos::tests::startup_refusal_fixture",
+                    "--nocapture",
+                ])
+                .env("ELASTOS_TEST_START_REFUSAL", mode)
+                .process_group(0)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {:?} {} {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("Runtime alive after refusal"),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_refusal_fixture() {
+        let Ok(mode) = std::env::var("ELASTOS_TEST_START_REFUSAL") else {
+            return;
+        };
+        let mode = match mode.as_str() {
+            "timeout" => "timeout",
+            "eof" => "eof",
+            "zero" => "zero",
+            "one" => "one",
+            "self" => "self",
+            "unrelated" => "unrelated",
+            _ => panic!("unknown case"),
+        };
+        TEST_REPORT.with(|report| report.set(Some(mode)));
+        let fixture = super::super::tests::Fixture::new();
+        let error = match macos_start(fixture.spec()) {
+            Ok(_) => panic!("invalid report started a child"),
+            Err(error) => error,
+        };
+        let expected = match mode {
+            "timeout" => "owner/report channel did not become ready",
+            "eof" => "invalid pid/birth report",
+            "zero" | "one" | "self" => "invalid child pid",
+            _ => "process parent or generation changed",
+        };
+        assert!(error.contains(expected), "{mode}: {error}");
+        assert_eq!(unsafe { libc::kill(std::process::id() as i32, 0) }, 0);
+        println!(
+            "Runtime alive after refusal: {mode}; process_birth(0)={:?}",
+            process_birth(0)
+        );
+    }
+
+    #[test]
+    fn report_requires_matching_child_birth() {
+        let fixture = super::super::tests::Fixture::new();
+        let spec = fixture.spec();
+        let (owner_read, owner_write) = pipe().unwrap();
+        let mut owner = OwnerGuard {
+            pipe: std::fs::File::from(owner_write),
+            child: None,
+            _copy: spec.executable.verify_at_spawn().unwrap(),
+        };
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let birth = process_birth(child.id()).unwrap();
+        let (report_read, report_write) = pipe().unwrap();
+        writeln!(
+            std::fs::File::from(report_write),
+            "{} {}",
+            child.id(),
+            birth + 1
+        )
+        .unwrap();
+        let result = read_child_report(&mut owner, std::process::id(), report_read, 100);
+        let unarmed = owner.child.is_none();
+        drop(owner);
+        let alive = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(owner_read);
+        assert!(result.unwrap_err().contains("generation changed"));
+        assert!(unarmed);
+        assert!(alive, "a refused birth signalled the live child");
+    }
+
+    #[test]
+    fn valid_report_arms_only_the_matching_child() {
+        use std::os::unix::process::ExitStatusExt;
+        let fixture = super::super::tests::Fixture::new();
+        let spec = fixture.spec();
+        let (owner_read, owner_write) = pipe().unwrap();
+        let mut owner = OwnerGuard {
+            pipe: std::fs::File::from(owner_write),
+            child: None,
+            _copy: spec.executable.verify_at_spawn().unwrap(),
+        };
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let birth = process_birth(child.id()).unwrap();
+        let (report_read, report_write) = pipe().unwrap();
+        writeln!(std::fs::File::from(report_write), "{} {birth}", child.id()).unwrap();
+        let report = read_child_report(&mut owner, std::process::id(), report_read, 100);
+        drop(owner);
+        let stopped = child.wait().unwrap();
+        drop(owner_read);
+        let (pid, reported_birth) = report.unwrap();
+        assert_eq!((pid.get() as u32, reported_birth), (child.id(), birth));
+        assert_eq!(stopped.signal(), Some(libc::SIGKILL));
+        assert_eq!(unsafe { libc::kill(std::process::id() as i32, 0) }, 0);
+    }
+
+    #[test]
+    fn watcher_profile_owns_only_post_fork_lifetime() {
+        let profile =
+            super::super::super::macos_profile::render_watch_profile(Path::new("/watcher"))
+                .unwrap();
+        assert!(!profile.contains("process-fork"));
+        assert!(!profile.contains("process-exec"));
+        assert!(profile.contains("(allow signal (target children))"));
+    }
+
+    #[test]
+    fn watcher_copy_uses_home_for_nested_storage() {
+        let fixture = super::super::tests::Fixture::new();
+        let mut spec = fixture.spec();
+        let home = std::fs::canonicalize(spec.executable.home_data_dir().unwrap()).unwrap();
+        let nested = spec.root.path.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let meta = nested.metadata().unwrap();
+        spec.root = os_entry::CheckedDirectory {
+            path: &nested,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        TEST_REPORT.with(|report| report.set(Some("eof")));
+        let result = macos_start(spec);
+        TEST_REPORT.with(|report| report.set(None));
+        let error = match result {
+            Ok(_) => panic!("test watcher started"),
+            Err(error) => error,
+        };
+        assert!(error.contains("invalid pid/birth report"), "{error}");
+        let copied = TEST_WATCH_PATH.with(|path| path.borrow().clone().unwrap());
+        assert!(copied.starts_with(&home), "{copied:?}");
+        assert!(!copied.starts_with(nested.parent().unwrap()), "{copied:?}");
+        assert!(!copied.exists(), "refused watcher copy was retained");
+    }
 
     #[test]
     fn watcher_fence_failure_keeps_checked_child_behind_gate() {

@@ -6,8 +6,6 @@ use super::{
     CheckedExecutable,
 };
 use elastos_provider_fence::ForkChild;
-#[cfg(any(test, not(elastos_unsupported_os_check)))]
-use std::ffi::CString;
 use std::os::fd::OwnedFd;
 
 /// Runtime constructs this only after admission and directory checks.
@@ -17,8 +15,20 @@ pub struct ChildSpec<'a> {
     pub(super) provider: RuntimeProviderId,
     pub(super) admitted: AdmittedRights,
     pub(super) executable: CheckedExecutable,
-    #[cfg(any(test, not(elastos_unsupported_os_check)))]
-    pub(super) args: Vec<CString>,
+    #[cfg(any(
+        test,
+        all(
+            not(elastos_unsupported_os_check),
+            any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        )
+    ))]
+    pub(super) args: Vec<std::ffi::CString>,
     pub(super) stdio: ChildStdio,
 }
 
@@ -89,6 +99,7 @@ pub(in crate::provider) mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::{
+        ffi::CString,
         io::{Read, Write},
         os::{
             fd::{AsRawFd, FromRawFd},
@@ -100,6 +111,8 @@ pub(in crate::provider) mod tests {
     #[test]
     fn watch_reexec_fixture() {
         if std::env::var_os("ELASTOS_CHILD_WATCH").is_some() {
+            #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+            macos::test_report();
             assert!(watch_reexec().unwrap());
         }
     }
@@ -397,7 +410,7 @@ int main(int argc, char **argv) {
             line(&started.launched.from_child);
             let watcher = started.launched.pid;
             #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
-            let engine = started.owner.pid;
+            let engine = started.owner.child.unwrap().0.get() as u32;
             #[cfg(not(all(target_os = "macos", not(elastos_unsupported_os_check))))]
             let engine = watcher as u32;
             let birth = super::super::local_model_broker::process_birth(engine).unwrap();

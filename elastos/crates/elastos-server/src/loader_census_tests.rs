@@ -175,14 +175,15 @@ fn rows() -> Vec<Row> {
         ),
         // macos_start checks the storage root identity and spec.executable via
         // verify_at_spawn, renders the Seatbelt plan from admitted rights, and
-        // re-execs a private pinned copy of the running elastos binary as the
-        // owner-pipe watcher.
+        // re-execs a private copy pinned to a fresh hash of current_exe() on
+        // disk. The owner-pipe watcher has copy integrity, without a separately
+        // trusted Runtime identity.
         row(
             "elastos-runtime/src/provider/child_macos.rs",
             "macos_start",
             "command",
             "Runtime watcher re-exec; no capsule bytes",
-            "checksum",
+            "none",
             "B3 S10",
             1,
         ),
@@ -191,7 +192,7 @@ fn rows() -> Vec<Row> {
             "macos_start",
             "spawn()",
             "Runtime watcher re-exec; no capsule bytes",
-            "checksum",
+            "none",
             "B3 S10",
             1,
         ),
