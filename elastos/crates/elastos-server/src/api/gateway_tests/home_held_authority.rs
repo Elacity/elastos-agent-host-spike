@@ -646,6 +646,18 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",
+        "legacy_session_cookie_token",
+        "load_or_create_did",
+        1,
+        mark(
+            "home-own",
+            "single device signer",
+            "Home",
+            "This device key signs the verified launch payload into the legacy session cookie a published Home reads",
+        ),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_token.rs",
         "local_home_launch_token_context",
         "HomeLaunchTokenContext::resolved",
         1,

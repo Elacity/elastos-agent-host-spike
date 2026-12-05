@@ -227,7 +227,8 @@ pub(super) async fn signin_complete(
     .await;
     match result {
         Ok((grant, home_token, system_token)) => {
-            let cookie = home_session_cookie_header_for_token(
+            let cookie = home_session_cookie_header(
+                &state.data_dir,
                 &headers,
                 &home_token,
                 request_uses_tls(&headers),

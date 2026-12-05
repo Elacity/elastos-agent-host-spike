@@ -269,6 +269,61 @@ pub(crate) fn home_session_cookie_header_for_token(
     )
 }
 
+/// Session cookie for the published release. That release reads
+/// `{payload, signature, signer_did}` and refuses any other field. The
+/// response body stays the v1 launch token. Undo restarts that release with
+/// this cookie still in the browser; a v1 cookie never verifies, Home stays
+/// on the passkey gate, and the update rehearsal reloads until its wait ends.
+pub(in crate::api) fn home_session_cookie_header(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    home_token: &str,
+    secure: bool,
+) -> anyhow::Result<HeaderValue> {
+    let token = legacy_session_cookie_token(data_dir, home_token)?;
+    home_session_cookie_header_for_token(headers, &token, secure)
+}
+
+pub(in crate::api) fn legacy_session_cookie_token(
+    data_dir: &std::path::Path,
+    token: &str,
+) -> anyhow::Result<String> {
+    let token = token.trim();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token)
+        .map_err(|_| anyhow::anyhow!("invalid home launch token encoding"))?;
+    let outer: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if outer.get("v").is_none() {
+        serde_json::from_value::<HomeLaunchTokenEnvelope>(outer)
+            .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+        return Ok(token.to_string());
+    }
+    let did = load_existing_gateway_runtime_did(data_dir)
+        .ok_or_else(|| anyhow::anyhow!("gateway identity is unavailable"))?;
+    let (_, verified) =
+        crate::auth::VerifiedLaunchTokenSigner::verify_with_payload(&bytes, &[did])?;
+    let payload: HomeLaunchTokenPayload = serde_json::from_value(
+        verified
+            .get("payload")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("invalid home launch token payload"))?,
+    )
+    .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+    let (signing_key, _) = elastos_identity::load_or_create_did(data_dir)?;
+    let canonical = serde_json::to_string(&serde_json::to_value(&payload)?)?;
+    let (signature, signer_did) = crate::crypto::domain_separated_sign(
+        &signing_key,
+        HOME_LAUNCH_TOKEN_DOMAIN,
+        canonical.as_bytes(),
+    );
+    let envelope = HomeLaunchTokenEnvelope {
+        payload,
+        signature,
+        signer_did,
+    };
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&envelope)?))
+}
+
 pub(crate) fn home_session_clear_cookie_header(
     headers: &HeaderMap,
     secure: bool,
@@ -813,37 +868,25 @@ fn issue_home_launch_token_at_with_identity(
     };
     crate::auth::prepare_principal_root_lifecycle(data_dir)?;
     let (signing_key, _did) = elastos_identity::load_or_create_did(data_dir)?;
-    let envelope = HomeLaunchTokenEnvelope {
-        payload: HomeLaunchTokenPayload {
-            schema: HOME_LAUNCH_TOKEN_SCHEMA.to_string(),
-            launch_id: previous_launch_id
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("launch:{}", uuid_like_token())),
-            renewal_nonce: previous_launch_id.map(|_| uuid_like_token()),
-            launch_context: launch_context.clone(),
-            iat: issued_at,
-            exp: expires_at,
-            principal_id: context.principal_id().to_string(),
-            session_id: context.session_id().to_string(),
-            proof_binding_id: context.proof_binding_id().map(ToString::to_string),
-            grant_id: context.grant_id().to_string(),
-            non_delegatable: true,
-        },
-        signature: String::new(),
-        signer_did: String::new(),
+    let payload = HomeLaunchTokenPayload {
+        schema: HOME_LAUNCH_TOKEN_SCHEMA.to_string(),
+        launch_id: previous_launch_id
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("launch:{}", uuid_like_token())),
+        renewal_nonce: previous_launch_id.map(|_| uuid_like_token()),
+        launch_context: launch_context.clone(),
+        iat: issued_at,
+        exp: expires_at,
+        principal_id: context.principal_id().to_string(),
+        session_id: context.session_id().to_string(),
+        proof_binding_id: context.proof_binding_id().map(ToString::to_string),
+        grant_id: context.grant_id().to_string(),
+        non_delegatable: true,
     };
-    let canonical = serde_json::to_string(&serde_json::to_value(&envelope.payload)?)?;
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
-        &signing_key,
-        HOME_LAUNCH_TOKEN_DOMAIN,
-        canonical.as_bytes(),
-    );
-    let envelope = HomeLaunchTokenEnvelope {
-        signature,
-        signer_did,
-        ..envelope
-    };
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&envelope)?))
+    let payload = serde_json::to_vec(&payload)?;
+    let bytes =
+        crate::signature_envelope::sign_envelope(&signing_key, &payload, HOME_LAUNCH_TOKEN_DOMAIN)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
 pub(super) fn grant_bound_token_expiry(
@@ -1396,7 +1439,11 @@ pub(super) fn require_gateway_launch(
         anyhow::bail!("invalid launch token");
     }
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&token)?;
-    let envelope: HomeLaunchTokenEnvelope = serde_json::from_slice(&bytes)?;
+    let did = load_existing_gateway_runtime_did(data_dir)
+        .ok_or_else(|| anyhow::anyhow!("gateway identity is unavailable"))?;
+    let (_, verified) =
+        crate::auth::VerifiedLaunchTokenSigner::verify_with_payload(&bytes, &[did])?;
+    let envelope: HomeLaunchTokenEnvelope = serde_json::from_value(verified)?;
     let launch = &envelope.payload.launch_context;
     let actor = &launch.executable_actor;
     if (actor == "home-cli" && launch.selected_resource == "home-launch") || actor == "home-shell" {
@@ -1803,12 +1850,13 @@ fn verify_home_launch_token_value(
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(token)
         .map_err(|_| anyhow::anyhow!("invalid home launch token encoding"))?;
-    require_launch_token_schema(&bytes)?;
-    let envelope: HomeLaunchTokenEnvelope = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
     let expected_dids = vec![expected_did];
-    let signer = crate::auth::VerifiedLaunchTokenSigner::verify(&bytes, &expected_dids)
-        .map_err(|err| anyhow::anyhow!("invalid home launch token: {}", err))?;
+    let (signer, verified) =
+        crate::auth::VerifiedLaunchTokenSigner::verify_with_payload(&bytes, &expected_dids)
+            .map_err(|err| anyhow::anyhow!("invalid home launch token: {}", err))?;
+    require_launch_token_schema(&verified)?;
+    let envelope: HomeLaunchTokenEnvelope = serde_json::from_value(verified)
+        .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
     envelope.payload.launch_context.validate()?;
     let bound = envelope
         .payload
@@ -1995,9 +2043,7 @@ pub(in crate::api) fn renew_browser_launch_for_home(
     .map(Some)
 }
 
-fn require_launch_token_schema(bytes: &[u8]) -> anyhow::Result<()> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+fn require_launch_token_schema(value: &serde_json::Value) -> anyhow::Result<()> {
     if value
         .get("payload")
         .and_then(|payload| payload.get("schema"))
@@ -2213,6 +2259,24 @@ pub(crate) fn set_test_home_launch_auth_data_dir(
     TestHomeLaunchAuthDataDir { previous }
 }
 
+#[cfg(test)]
+pub(in crate::api) fn decode_home_launch_token_payload_for_test(token: &str) -> serde_json::Value {
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token)
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    if value.get("v").is_some() {
+        let envelope: crate::signature_envelope::EnvelopeV1 =
+            serde_json::from_slice(&bytes).unwrap();
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(envelope.payload_b64)
+            .unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    } else {
+        value["payload"].clone()
+    }
+}
+
 #[cfg(all(test, unix))]
 pub(crate) use tests::sign_direct_launch_for_test;
 
@@ -2325,11 +2389,146 @@ mod tests {
         headers
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn agility_v1_cookie_and_carried_legacy_journey() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = issue_local_runtime_home_launch_token(dir.path(), HOME_CAPSULE_ID).unwrap();
+        let cookie =
+            format!("elastos_home_launch={token}; Path=/; HttpOnly; SameSite=Strict; Secure");
+        assert!(cookie.len() < 3500, "v1 cookie is {} bytes", cookie.len());
+        require_carried_home_launch_token(dir.path(), &token, &[HOME_CAPSULE_ID]).unwrap();
+        let legacy = sign_launch_token_for_test(
+            dir.path(),
+            decode_launch_token(&token),
+            HOME_LAUNCH_TOKEN_DOMAIN,
+        );
+        require_carried_home_launch_token(dir.path(), &legacy, &[HOME_CAPSULE_ID]).unwrap();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&token)
+            .unwrap();
+        let original: crate::signature_envelope::EnvelopeV1 =
+            serde_json::from_slice(&bytes).unwrap();
+        for tamper_payload in [false, true] {
+            let mut envelope = original.clone();
+            if tamper_payload {
+                envelope.payload_b64 =
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"{}");
+            } else {
+                envelope.signatures[0].alg = "future".into();
+            }
+            let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&envelope).unwrap());
+            assert!(
+                require_carried_home_launch_token(dir.path(), &token, &[HOME_CAPSULE_ID]).is_err()
+            );
+        }
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(legacy)
+            .unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for version in [
+            serde_json::json!(1),
+            serde_json::json!(2),
+            serde_json::Value::Null,
+        ] {
+            legacy["v"] = version;
+            let claimed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&legacy).unwrap());
+            assert!(
+                require_carried_home_launch_token(dir.path(), &claimed, &[HOME_CAPSULE_ID])
+                    .is_err()
+            );
+        }
+    }
+
+    /// Tag v2.0.1 parses the session cookie as `{payload, signature, signer_did}`
+    /// and refuses every other field before it checks the signature.
+    #[cfg(unix)]
+    fn published_release_accepts_session_cookie(
+        data_dir: &std::path::Path,
+        token: &str,
+    ) -> anyhow::Result<()> {
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token.trim())
+            .map_err(|_| anyhow::anyhow!("invalid home launch token encoding"))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+        let schema = value
+            .get("payload")
+            .and_then(|payload| payload.get("schema"))
+            .and_then(|schema| schema.as_str());
+        anyhow::ensure!(
+            schema == Some(HOME_LAUNCH_TOKEN_SCHEMA),
+            "unsupported home launch token schema"
+        );
+        let envelope: HomeLaunchTokenEnvelope = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+        let did = load_existing_gateway_runtime_did(data_dir)
+            .ok_or_else(|| anyhow::anyhow!("gateway identity is unavailable"))?;
+        crate::crypto::verify_signed_json_envelope_against_dids(
+            &bytes,
+            HOME_LAUNCH_TOKEN_DOMAIN,
+            &[did],
+        )?;
+        envelope.payload.launch_context.validate()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_cookie_stays_readable_by_the_published_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = issue_local_runtime_home_launch_token(dir.path(), HOME_CAPSULE_ID).unwrap();
+        let cookie_token = legacy_session_cookie_token(dir.path(), &token).unwrap();
+        assert_ne!(cookie_token, token);
+        let v1_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&token)
+            .unwrap();
+        assert!(serde_json::from_slice::<HomeLaunchTokenEnvelope>(&v1_bytes).is_err());
+        published_release_accepts_session_cookie(dir.path(), &cookie_token).unwrap();
+        let from_body =
+            require_carried_home_launch_token(dir.path(), &token, &[HOME_CAPSULE_ID]).unwrap();
+        let from_cookie =
+            require_carried_home_launch_token(dir.path(), &cookie_token, &[HOME_CAPSULE_ID])
+                .unwrap();
+        assert_eq!(from_body.context, from_cookie.context);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "localhost:61180".parse().unwrap());
+        headers.insert("origin", "http://localhost:61180".parse().unwrap());
+        headers.insert("x-elastos-home-token", token.parse().unwrap());
+        let name = home_session_cookie_name(&headers).unwrap();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("{name}={cookie_token}").parse().unwrap(),
+        );
+        require_home_token_context(dir.path(), &headers).unwrap();
+
+        let legacy = sign_launch_token_for_test(
+            dir.path(),
+            decode_launch_token(&token),
+            HOME_LAUNCH_TOKEN_DOMAIN,
+        );
+        assert_eq!(
+            legacy_session_cookie_token(dir.path(), &legacy).unwrap(),
+            legacy
+        );
+        published_release_accepts_session_cookie(dir.path(), &legacy).unwrap();
+    }
+
     fn decode_launch_token(token: &str) -> HomeLaunchTokenEnvelope {
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(token)
             .unwrap();
-        serde_json::from_slice(&bytes).unwrap()
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let payload =
+            serde_json::from_value(decode_home_launch_token_payload_for_test(token)).unwrap();
+        HomeLaunchTokenEnvelope {
+            payload,
+            signature: value["signature"].as_str().unwrap_or_default().to_string(),
+            signer_did: value["signer_did"].as_str().unwrap().to_string(),
+        }
     }
 
     #[cfg(unix)]
@@ -2611,16 +2810,34 @@ mod tests {
         let mut expired = decode_launch_token(&old);
         expired.payload.iat = now_ts() - HOME_LAUNCH_TOKEN_TTL_SECS - 1;
         expired.payload.exp = now_ts() - 1;
-        let expired = sign_launch_token_for_test(dir.path(), expired, HOME_LAUNCH_TOKEN_DOMAIN);
-        assert!(
-            require_carried_home_launch_token(dir.path(), &expired, &[BROWSER_CAPSULE_ID]).is_err()
+        let (key, _) = elastos_identity::load_or_create_did(dir.path()).unwrap();
+        let expired_v1 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            crate::signature_envelope::sign_envelope(
+                &key,
+                &serde_json::to_vec(&expired.payload).unwrap(),
+                HOME_LAUNCH_TOKEN_DOMAIN,
+            )
+            .unwrap(),
         );
-        headers.insert("x-elastos-browser-renew-token", expired.parse().unwrap());
-        let fresh =
-            renew_browser_launch_for_home(dir.path(), &headers, BROWSER_CAPSULE_ID, &context)
-                .unwrap()
-                .unwrap();
-        require_carried_home_launch_token(dir.path(), &fresh, &[BROWSER_CAPSULE_ID]).unwrap();
+        let expired_legacy =
+            sign_launch_token_for_test(dir.path(), expired, HOME_LAUNCH_TOKEN_DOMAIN);
+        for expired in [expired_v1, expired_legacy] {
+            assert!(
+                require_carried_home_launch_token(dir.path(), &expired, &[BROWSER_CAPSULE_ID])
+                    .is_err()
+            );
+            headers.insert("x-elastos-browser-renew-token", expired.parse().unwrap());
+            let fresh =
+                renew_browser_launch_for_home(dir.path(), &headers, BROWSER_CAPSULE_ID, &context)
+                    .unwrap()
+                    .unwrap();
+            assert_ne!(expired, fresh);
+            assert_eq!(
+                decode_launch_token(&old).payload.launch_id,
+                decode_launch_token(&fresh).payload.launch_id
+            );
+            require_carried_home_launch_token(dir.path(), &fresh, &[BROWSER_CAPSULE_ID]).unwrap();
+        }
         let mut tampered = decode_launch_token(&old);
         tampered.payload.launch_id = format!("launch:{}", "f".repeat(32));
         let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -3055,17 +3272,24 @@ mod tests {
 
         let valid =
             issue_home_launch_token_with_context(data_dir.path(), "browser", &context).unwrap();
-        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&valid)
-            .unwrap();
+        let raw = serde_json::to_vec(&decode_launch_token(&valid)).unwrap();
+        let sign_value = |mut value: serde_json::Value| {
+            let (key, did) = elastos_identity::load_or_create_did(data_dir.path()).unwrap();
+            let payload = serde_json::to_vec(&value["payload"]).unwrap();
+            let (sig, _) =
+                crate::crypto::domain_separated_sign(&key, HOME_LAUNCH_TOKEN_DOMAIN, &payload);
+            value["signature"] = serde_json::json!(sig);
+            value["signer_did"] = serde_json::json!(did);
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&value).unwrap())
+        };
         for stale_schema in [
             "elastos.home.launch-token/v2",
             "elastos.home.launch-token/v3",
         ] {
             let mut stale: serde_json::Value = serde_json::from_slice(&raw).unwrap();
             stale["payload"]["schema"] = serde_json::json!(stale_schema);
-            let stale = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(serde_json::to_vec(&stale).unwrap());
+            let stale = sign_value(stale);
             assert!(require_home_launch_token(
                 data_dir.path(),
                 &capsule_headers(&stale),
@@ -3092,8 +3316,7 @@ mod tests {
 
         let mut mixed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         mixed["payload"]["app"] = serde_json::json!("browser");
-        let mixed = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&mixed).unwrap());
+        let mixed = sign_value(mixed);
         assert!(
             require_home_launch_token(data_dir.path(), &capsule_headers(&mixed), "browser")
                 .unwrap_err()
@@ -3106,8 +3329,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("authority_actor");
-        let missing_authority = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&missing_authority).unwrap());
+        let missing_authority = sign_value(missing_authority);
         assert!(require_home_launch_token(
             data_dir.path(),
             &capsule_headers(&missing_authority),

@@ -259,7 +259,7 @@ pub(crate) use gateway_home_token::RuntimeWalletAuthority;
 pub(crate) use gateway_home_token::VerifiedLaunchGrant;
 pub(super) use gateway_home_token::{
     home_browser_origin, home_launch_token_header, home_session_clear_cookie_header,
-    home_session_cookie_header_for_token, issue_home_launch_token_for_auth_grant,
+    home_session_cookie_header, issue_home_launch_token_for_auth_grant,
     issue_home_launch_token_for_verified_grant, issue_home_projection_launch_token_with_context,
     issue_launch_page_token, require_app_runtime_wallet_authority,
     require_carried_home_launch_token, require_home_launch_token,
@@ -286,14 +286,15 @@ use gateway_home_cli_mint::{
     home_cli_mint_approve, home_cli_mint_begin, home_cli_mint_cancel, home_cli_mint_claim,
     home_cli_mint_request, home_cli_mint_waiting,
 };
+#[cfg(test)]
+pub(in crate::api) use gateway_home_token::{
+    decode_home_launch_token_payload_for_test, issue_home_launch_token,
+    local_home_launch_token_context, uuid_like_token,
+};
 #[cfg(unix)]
 #[cfg(test)]
 pub(in crate::api) use gateway_home_token::{
     issue_expired_home_launch_token_with_context, issue_expired_home_projection_token_with_context,
-};
-#[cfg(test)]
-pub(in crate::api) use gateway_home_token::{
-    issue_home_launch_token, local_home_launch_token_context, uuid_like_token,
 };
 use gateway_home_wallet_connector::*;
 use gateway_inbox::*;

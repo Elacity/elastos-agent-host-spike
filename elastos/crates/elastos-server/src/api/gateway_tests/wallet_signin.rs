@@ -261,6 +261,76 @@ async fn wallet_signin_http_add_signin_remove_journey() {
     );
 }
 #[tokio::test]
+async fn wallet_signin_returns_v1_body_and_legacy_session_cookie() {
+    let f = wallet_fixture::fixture();
+    let token =
+        issue_home_launch_token_for_auth_grant(f.data.path(), HOME_CAPSULE_ID, &f.actor).unwrap();
+    let app = gateway_router(test_state(f.data.path()));
+    change(&app, &token, &f, "add", "", "wallet-metamask").await;
+    let (status, begin) = call(
+        &app,
+        "/api/auth/wallet/signin/begin",
+        None,
+        Some(json!({"connector":"wallet-metamask","address":f.address,"chain_id":20,"browser_secret":BROWSER})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let begin: auth::BeginResult = serde_json::from_value(begin).unwrap();
+    let completion = wallet_fixture::completion(&f, &begin);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/wallet/signin/complete")
+                .method("POST")
+                .header(HOST, "localhost:61180")
+                .header("origin", ORIGIN)
+                .header(CONTENT_TYPE, "application/json")
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:49152".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .body(Body::from(serde_json::to_vec(&json!({"ceremony_id":completion.ceremony_id,"browser_secret":completion.browser_secret,"signature":completion.signature,"signature_type":completion.signature_type})).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[SET_COOKIE].to_str().unwrap().to_string();
+    let cookie_pair = cookie.split(';').next().unwrap();
+    let cookie_token = cookie_pair.split_once('=').unwrap().1;
+    let codec = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let legacy: Value = serde_json::from_slice(&codec.decode(cookie_token).unwrap()).unwrap();
+    let fields = legacy.as_object().unwrap();
+    assert_eq!(fields.len(), 3);
+    for field in ["payload", "signature", "signer_did"] {
+        assert!(fields.contains_key(field), "missing {field}");
+    }
+    assert!(legacy["payload"].get("renewal_nonce").is_none());
+    let did = legacy["signer_did"].as_str().unwrap().to_string();
+    crate::crypto::verify_signed_json_envelope_against_dids(
+        &codec.decode(cookie_token).unwrap(),
+        HOME_LAUNCH_TOKEN_DOMAIN,
+        &[did],
+    )
+    .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let session: Value = serde_json::from_slice(&bytes).unwrap();
+    let body_token = session["home_token"].as_str().unwrap();
+    let envelope: crate::signature_envelope::EnvelopeV1 =
+        serde_json::from_slice(&codec.decode(body_token).unwrap()).unwrap();
+    assert_eq!(envelope.v, 1);
+    let mut headers = HeaderMap::new();
+    headers.insert(HOST, "localhost:61180".parse().unwrap());
+    headers.insert("origin", ORIGIN.parse().unwrap());
+    headers.insert(COOKIE, cookie_pair.parse().unwrap());
+    let context = require_home_token_context(f.data.path(), &headers).unwrap();
+    let from_body =
+        require_carried_home_launch_token(f.data.path(), body_token, &[HOME_CAPSULE_ID]).unwrap();
+    assert_eq!(context, from_body.context);
+    assert_eq!(context.principal_id(), f.actor.principal_id);
+}
+#[tokio::test]
 async fn wallet_one_state_http_refuses_retired_actions() {
     let f = wallet_fixture::fixture();
     let token =

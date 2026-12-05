@@ -11265,21 +11265,19 @@ async fn browser_internet_end_accepts_only_its_home_launched_browser_frame() {
 
     // Age the real Home projection using this isolated fixture's signing key.
     let codec = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let mut envelope: Value = serde_json::from_slice(&codec.decode(&browser).unwrap()).unwrap();
+    let mut payload = decode_home_launch_token_payload_for_test(&browser);
     let now = now_ts();
-    envelope["payload"]["iat"] = json!(now - HOME_LAUNCH_TOKEN_TTL_SECS - 1);
-    envelope["payload"]["exp"] = json!(now - 1);
+    payload["iat"] = json!(now - HOME_LAUNCH_TOKEN_TTL_SECS - 1);
+    payload["exp"] = json!(now - 1);
     let (key, _) = elastos_identity::load_or_create_did(dir.path()).unwrap();
-    let (signature, signer) = crate::crypto::domain_separated_sign(
-        &key,
-        HOME_LAUNCH_TOKEN_DOMAIN,
-        serde_json::to_string(&envelope["payload"])
-            .unwrap()
-            .as_bytes(),
+    let expired = codec.encode(
+        crate::signature_envelope::sign_envelope(
+            &key,
+            &serde_json::to_vec(&payload).unwrap(),
+            HOME_LAUNCH_TOKEN_DOMAIN,
+        )
+        .unwrap(),
     );
-    envelope["signature"] = json!(signature);
-    envelope["signer_did"] = json!(signer);
-    let expired = codec.encode(serde_json::to_vec(&envelope).unwrap());
     assert_eq!(
         require_carried_home_launch_token(dir.path(), &expired, &[BROWSER_CAPSULE_ID])
             .unwrap_err()

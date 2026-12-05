@@ -774,9 +774,16 @@ export function createLibraryActions({
   function principalIdFromHomeToken(token) {
     try {
       const decoded = JSON.parse(atob(base64Padding(String(token || "").replace(/-/g, "+").replace(/_/g, "/"))));
-      return typeof decoded?.payload?.principal_id === "string"
-        ? decoded.payload.principal_id.trim()
-        : "";
+      // Runtime verifies authority. This read only supplies the access query.
+      let payload = decoded?.payload;
+      if (Object.hasOwn(decoded, "v")) {
+        if (decoded.v !== 1 || typeof decoded.payload_b64 !== "string") return "";
+        const binary = atob(base64Padding(decoded.payload_b64.replace(/-/g, "+").replace(/_/g, "/")));
+        payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(
+          Uint8Array.from(binary, (byte) => byte.charCodeAt(0)),
+        ));
+      }
+      return typeof payload?.principal_id === "string" ? payload.principal_id.trim() : "";
     } catch {
       return "";
     }
