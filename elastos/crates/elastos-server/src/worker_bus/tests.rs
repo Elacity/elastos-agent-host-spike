@@ -535,33 +535,52 @@ async fn retire_spent_hold() {
     }
     assert_eq!(stored, 1024);
 
-    let blocked = crate::api::handlers::capability::create_request_retiring(
-        &store,
-        &runtime,
-        None,
-        SessionId(unique("next")),
-        resource.clone(),
-        Action::Read,
-        String::new(),
-    )
-    .await;
-    assert!(blocked.is_denied());
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Age every card before retirement so a second boundary during the fill
+    // cannot change which request frees the revoked card's slot.
+    let newest = store
+        .list_requests()
+        .await
+        .iter()
+        .map(|request| request.requested_at.unix_secs)
+        .max()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while elastos_runtime::primitives::time::SecureTimestamp::now().unix_secs <= newest {
+        assert!(
+            Instant::now() < deadline,
+            "wall clock did not pass {newest} within 10 s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let admitted = crate::api::handlers::capability::create_request_retiring(
         &store,
         &runtime,
         None,
         SessionId(unique("later")),
-        resource,
+        resource.clone(),
         Action::Read,
         String::new(),
     )
     .await;
     assert!(admitted.is_pending(), "{admitted:?}");
+    assert!(store.get_request(revoked_card.id.as_str()).await.is_none());
     let still = store.list_requests().await;
     assert!(still
         .iter()
         .any(|request| { request.session_id.as_str() == spent_session && request.is_granted() }));
+
+    let blocked = crate::api::handlers::capability::create_request_retiring(
+        &store,
+        &runtime,
+        None,
+        SessionId(unique("next")),
+        resource,
+        Action::Read,
+        String::new(),
+    )
+    .await;
+    assert!(blocked.is_denied());
+    book.remove_activation(&spent_session, generation).await;
 }
 
 fn unique(prefix: &str) -> String {
