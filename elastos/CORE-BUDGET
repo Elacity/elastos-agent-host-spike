@@ -118,4 +118,5 @@
 # +54: N05 hands a ready worker's pipe ends to one consuming channel after Ready.
 # The bridge keeps the child owner and reaper and keeps neither pipe end.
 # Measured 5 Dec 2026.
-14251
+# +18: N05 refuses closed writes and transfers after shutdown starts, including cancellation; CTO-approved growth, measured 5 Dec 2026.
+14269

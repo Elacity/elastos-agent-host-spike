@@ -129,6 +129,93 @@ fn worker_stderr_drains_large_output_with_capture_kept_or_dropped() {
     }
 }
 
+#[tokio::test]
+async fn p213_channel_refuses_writes_after_shutdown() {
+    let mut bridge = ProviderBridge::from_io(tokio::io::empty(), tokio::io::sink());
+    bridge.tail.worker = true;
+    let mut channel = Confined::from_ready_worker(bridge)
+        .into_worker_channel()
+        .unwrap();
+    channel.write_all(b"before shutdown").await.unwrap();
+    channel.shutdown().await.unwrap();
+    channel.shutdown().await.unwrap();
+    let error = channel.write_all(b"after shutdown").await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn p213_stopped_worker_refuses_channel_transfer() {
+    let mut bridge = ProviderBridge::from_io(
+        tokio::io::BufReader::new(&b"{\"status\":\"ok\"}\n"[..]),
+        tokio::io::sink(),
+    );
+    bridge.tail.worker = true;
+    let confined = Confined::from_ready_worker(bridge);
+    confined.bridge().shutdown().await.unwrap();
+    assert!(matches!(
+        confined.into_worker_channel(),
+        Err(BridgeError::Refused(_))
+    ));
+}
+
+#[tokio::test]
+async fn p213_non_worker_refuses_channel_transfer() {
+    let bridge = ProviderBridge::from_io(tokio::io::empty(), tokio::io::sink());
+    let confined = Confined::from_ready_worker(bridge);
+    assert!(matches!(
+        confined.into_worker_channel(),
+        Err(BridgeError::Refused(detail)) if detail.contains("channel requires a ready worker")
+    ));
+}
+
+#[tokio::test]
+async fn p213_shared_pipes_refuse_channel_transfer() {
+    let mut bridge = ProviderBridge::from_io(tokio::io::empty(), tokio::io::sink());
+    bridge.tail.worker = true;
+    let confined = Confined::from_ready_worker(bridge);
+    let held = Arc::clone(&confined.bridge().io);
+    assert!(matches!(confined.into_worker_channel(),
+        Err(BridgeError::Refused(detail)) if detail == "worker pipes are shared"));
+    drop(held);
+}
+
+// Hold the transport lock so each shutdown has started and remains pending.
+// Dropping the future models cancellation at an await before completion.
+#[tokio::test]
+async fn p213_cancelled_shutdown_refuses_channel_transfer() {
+    for protocol_only in [false, true] {
+        let mut bridge = ProviderBridge::from_io(tokio::io::empty(), tokio::io::sink());
+        bridge.tail.worker = true;
+        let confined = Confined::from_ready_worker(bridge);
+        let held = confined.bridge().io.lock().await;
+        {
+            let shutdown = async {
+                if protocol_only {
+                    confined.bridge().protocol_shutdown().await
+                } else {
+                    confined.bridge().shutdown().await
+                }
+            };
+            tokio::pin!(shutdown);
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(std::future::Future::poll(
+                    shutdown.as_mut(),
+                    cx
+                )))
+                .await
+                .is_pending()
+            );
+        }
+        assert!(!confined
+            .bridge()
+            .shutdown_completed
+            .load(std::sync::atomic::Ordering::Acquire));
+        drop(held);
+        assert!(matches!(confined.into_worker_channel(),
+            Err(BridgeError::Refused(detail)) if detail == "channel requires a ready worker"));
+    }
+}
+
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(
@@ -323,7 +410,9 @@ int main(void) {
         peer.await.unwrap();
         assert_eq!(pipe_end_counts(&ids), [1, 1]);
         let confined = Confined::from_ready_worker(bridge);
-        let WorkerChannel { io, _owner: bridge } = confined.into_worker_channel().unwrap();
+        let WorkerChannel {
+            io, _owner: bridge, ..
+        } = confined.into_worker_channel().unwrap();
         assert_eq!(pipe_end_counts(&ids), [1, 1]);
         drop(io);
         assert_eq!(
@@ -430,7 +519,9 @@ int main(void) {
     #[tokio::test]
     async fn p213_bridge_retains_zero_ends_after_take() {
         let (confined, pid, ids) = admitted_channel().await;
-        let WorkerChannel { io, _owner: bridge } = confined.into_worker_channel().unwrap();
+        let WorkerChannel {
+            io, _owner: bridge, ..
+        } = confined.into_worker_channel().unwrap();
         drop(io);
         assert_eq!(
             pipe_end_counts(&ids),
@@ -452,6 +543,42 @@ int main(void) {
         assert_eq!(pipe_end_counts(&ids), [1, 1]);
         drop(shared);
         assert_reaped(pid);
+        assert_eq!(pipe_end_counts(&ids), [0, 0]);
+    }
+
+    #[tokio::test]
+    async fn p213_cancelled_native_shutdown_refuses_transfer_and_reaps() {
+        let (confined, pid, ids) = admitted_channel().await;
+        let held = confined.bridge().io.lock().await;
+        {
+            let shutdown = confined.bridge().shutdown();
+            tokio::pin!(shutdown);
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(std::future::Future::poll(
+                    shutdown.as_mut(),
+                    cx
+                )))
+                .await
+                .is_pending()
+            );
+        }
+        drop(held);
+        assert_reaped(pid);
+        assert!(matches!(confined.into_worker_channel(),
+            Err(BridgeError::Refused(detail)) if detail == "channel requires a ready worker"));
+        assert_eq!(pipe_end_counts(&ids), [0, 0]);
+    }
+
+    #[tokio::test]
+    async fn p213_shared_pipes_refuse_channel_transfer_and_reap() {
+        let (confined, pid, ids) = admitted_channel().await;
+        let held = Arc::clone(&confined.bridge().io);
+        let result = confined.into_worker_channel();
+        assert_reaped(pid);
+        assert!(matches!(result,
+            Err(BridgeError::Refused(detail)) if detail == "worker pipes are shared"));
+        assert_eq!(pipe_end_counts(&ids), [1, 1]);
+        drop(held);
         assert_eq!(pipe_end_counts(&ids), [0, 0]);
     }
 

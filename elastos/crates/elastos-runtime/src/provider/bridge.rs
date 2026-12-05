@@ -483,6 +483,8 @@ pub struct BridgeTail {
     /// protocol shutdown was delivered on a childless bridge). Later
     /// shutdown() calls are idempotent no-ops.
     shutdown_completed: std::sync::atomic::AtomicBool,
+    /// A shutdown attempt makes worker pipe transfer terminal, even if cancelled.
+    shutdown_started: std::sync::atomic::AtomicBool,
     /// Timeout applied to each shutdown settle stage (protocol request,
     /// child wait, force reap). Tests inject a short value.
     shutdown_timeout: std::time::Duration,
@@ -927,13 +929,16 @@ impl Confined {
     /// }
     /// ```
     pub fn into_worker_channel(self) -> Result<WorkerChannel, BridgeError> {
-        if !self.bridge.worker {
+        let mut bridge = Arc::try_unwrap(self.bridge)
+            .map_err(|_| BridgeError::Refused("worker bridge is shared".into()))?;
+        if !bridge.worker
+            || *bridge.tail.shutdown_started.get_mut()
+            || *bridge.tail.shutdown_completed.get_mut()
+        {
             return Err(BridgeError::Refused(
                 "channel requires a ready worker".into(),
             ));
         }
-        let mut bridge = Arc::try_unwrap(self.bridge)
-            .map_err(|_| BridgeError::Refused("worker bridge is shared".into()))?;
         let io = Arc::get_mut(&mut bridge.io)
             .ok_or_else(|| BridgeError::Refused("worker pipes are shared".into()))?
             .get_mut();
@@ -944,11 +949,14 @@ impl Confined {
                 reader: Box::new(tokio::io::empty()),
             },
         );
-        Ok(WorkerChannel { io, _owner: bridge })
+        Ok(WorkerChannel {
+            io,
+            input_closed: false,
+            _owner: bridge,
+        })
     }
 
-    /// Test launches build the bridge, then this wraps it. Production stays
-    /// `spawn_confined` and `spawn_path_allow`.
+    /// Test launches build the bridge; production uses the confined entries.
     #[cfg(test)]
     fn from_ready_worker(bridge: ProviderBridge) -> Self {
         Self {
@@ -970,6 +978,7 @@ impl std::fmt::Debug for Confined {
 /// The channel has no cloning or second-take operation.
 pub struct WorkerChannel {
     io: ProviderIo,
+    input_closed: bool,
     _owner: ProviderBridge,
 }
 
@@ -989,6 +998,12 @@ impl AsyncWrite for WorkerChannel {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if self.input_closed {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "worker stdin is closed",
+            )));
+        }
         Pin::new(&mut self.io.writer).poll_write(cx, bytes)
     }
 
@@ -1001,6 +1016,7 @@ impl AsyncWrite for WorkerChannel {
         // then drop the write end so the worker sees EOF with the reader alive.
         let result = ready!(Pin::new(&mut self.io.writer).poll_flush(cx));
         self.io.writer = Box::new(tokio::io::sink());
+        self.input_closed = true;
         Poll::Ready(result)
     }
 }
@@ -2111,7 +2127,17 @@ impl ProviderBridge {
             .clone()
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     pub(super) fn chain_resolver_restarts(&self) -> u64 {
         self.chain_resolver()
             .map(|resolver| resolver.restarts())
@@ -3260,6 +3286,8 @@ impl ProviderBridge {
 
     /// Deliver the protocol shutdown on the transport alone.
     async fn protocol_shutdown(&self) -> Result<(), BridgeError> {
+        self.shutdown_started
+            .store(true, std::sync::atomic::Ordering::Release);
         if self.worker {
             // Dropping the pipe writer sends EOF; File::shutdown alone keeps
             // its descriptor open and cannot deliver EOF to a native pipe.
@@ -3284,6 +3312,8 @@ impl ProviderBridge {
 
     /// Gracefully shut down the provider.
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
+        self.shutdown_started
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(resolver) = self.chain_resolver() {
             resolver.shutdown_replacement().await;
         }

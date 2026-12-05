@@ -1792,29 +1792,45 @@ mod tests {
             rights_table::RIGHTS,
         )
         .unwrap();
-        let bindings = super::super::landlock_plan::Bindings {
-            storage_root: PathBuf::from("/provider/did"),
-            provider_executable: PathBuf::from("/bin/did"),
-            storage_dev: 0,
-            storage_ino: 0,
-        };
-        let narrow =
-            super::super::landlock_plan::build(RuntimeProviderId::Did, &admitted, &bindings, 5)
-                .unwrap();
-        let full =
-            super::super::landlock_plan::build(RuntimeProviderId::Did, &full_rights, &bindings, 5)
-                .unwrap();
-        assert_eq!(
-            full.rules.len(),
-            narrow.rules.len() + 1,
-            "a narrower declaration applies one fewer Landlock rule"
-        );
-        assert!(narrow
-            .rules
-            .iter()
-            .any(|rule| rule.0 == "PROVIDER_EXECUTABLE"));
-        assert!(!narrow.rules.iter().any(|rule| rule.0 == "STORAGE_ROOT"));
-        assert!(full.rules.iter().any(|rule| rule.0 == "STORAGE_ROOT"));
+        #[cfg(all(
+            not(elastos_unsupported_os_check),
+            any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        ))]
+        {
+            let bindings = super::super::landlock_plan::Bindings {
+                storage_root: PathBuf::from("/provider/did"),
+                provider_executable: PathBuf::from("/bin/did"),
+                storage_dev: 0,
+                storage_ino: 0,
+            };
+            let narrow =
+                super::super::landlock_plan::build(RuntimeProviderId::Did, &admitted, &bindings, 5)
+                    .unwrap();
+            let full = super::super::landlock_plan::build(
+                RuntimeProviderId::Did,
+                &full_rights,
+                &bindings,
+                5,
+            )
+            .unwrap();
+            assert_eq!(
+                full.rules.len(),
+                narrow.rules.len() + 1,
+                "a narrower declaration applies one fewer Landlock rule"
+            );
+            assert!(narrow
+                .rules
+                .iter()
+                .any(|rule| rule.0 == "PROVIDER_EXECUTABLE"));
+            assert!(!narrow.rules.iter().any(|rule| rule.0 == "STORAGE_ROOT"));
+            assert!(full.rules.iter().any(|rule| rule.0 == "STORAGE_ROOT"));
+        }
         let arch = super::super::seccomp_list::AuditArch::Aarch64;
         let narrow_names =
             super::super::seccomp_list::linux_seccomp_list(RuntimeProviderId::Did, &admitted, arch);
