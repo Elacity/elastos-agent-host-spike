@@ -248,6 +248,8 @@ use gateway_home_cli_mint::{
     home_cli_mint_approve, home_cli_mint_begin, home_cli_mint_cancel, home_cli_mint_claim,
     home_cli_mint_request, home_cli_mint_waiting,
 };
+#[cfg(test)]
+pub(crate) use gateway_home_token::set_test_home_launch_auth_data_dir;
 #[cfg(unix)]
 #[cfg(test)]
 pub(in crate::api) use gateway_home_token::{
@@ -255,8 +257,7 @@ pub(in crate::api) use gateway_home_token::{
 };
 #[cfg(test)]
 pub(in crate::api) use gateway_home_token::{
-    issue_home_launch_token, local_home_launch_token_context, set_test_home_launch_auth_data_dir,
-    uuid_like_token,
+    issue_home_launch_token, local_home_launch_token_context, uuid_like_token,
 };
 use gateway_home_wallet_connector::*;
 use gateway_inbox::*;
