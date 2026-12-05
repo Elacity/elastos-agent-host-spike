@@ -71,7 +71,7 @@ export const extractTable = (source, tableName) => {
   return entries.sort();
 };
 
-function checkBusWit() {
+export function checkBusWit() {
   // The isolated proof host supplies test credentials. Product launch admission
   // supplies actor identity and authority bounds, so its WIT omits that extension.
   const proofWit = readFileSync(resolve(repoRoot, "examples/bus2-proof/wit/bus2.wit"), "utf8")
@@ -215,16 +215,31 @@ function checkBusWit() {
   // shared record and variant definitions, so all eight names form the authority
   // table. The componentize tool and the runtime validator must both carry it.
   const expectedV2Table = [...v2WorldImports, "types"].map((name) => `elastos:bus/${name}@2.0.0`).sort();
+  // The componentize binary and `elastos build-capsule` both include this module.
+  // The allowlist lives here, so the gate has to read this file.
+  const encoderSource = readFileSync(
+    resolve(repoRoot, "elastos/crates/elastos-server/src/build_cmd/encode.rs"),
+    "utf8",
+  );
+  assert.deepEqual(
+    extractTable(encoderSource, "ALLOWED_BUS_V2_INTERFACES"),
+    expectedV2Table,
+    "componentize encoder table must match the v2 WIT world imports",
+  );
+  includes(
+    encoderSource,
+    '"elastos:bus/lifecycle@2.0.0"',
+    "componentize encoder must require the lifecycle export",
+  );
   const componentizeTool = readFileSync(
     resolve(repoRoot, "elastos/tools/componentize/src/main.rs"),
     "utf8",
   );
-  assert.deepEqual(
-    extractTable(componentizeTool, "ALLOWED_BUS_V2_INTERFACES"),
-    expectedV2Table,
-    "componentize tool table must match the v2 WIT world imports",
+  includes(
+    componentizeTool,
+    "crates/elastos-server/src/build_cmd/encode.rs",
+    "componentize tool must include the Bus v2 encoder",
   );
-  includes(componentizeTool, '"elastos:bus/lifecycle@2.0.0"', "componentize tool must require the lifecycle export");
   const runtimeValidator = readFileSync(
     resolve(repoRoot, "elastos/crates/elastos-server/src/component.rs"),
     "utf8",

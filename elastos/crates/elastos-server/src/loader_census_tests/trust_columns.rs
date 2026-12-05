@@ -263,6 +263,26 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
+            file: "elastos-server/src/build_cmd.rs",
+            function: "cargo",
+            call: "command",
+            class: "other",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(\"cargo\")"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/build_cmd.rs",
+            function: "rustc_sysroot",
+            call: "command",
+            class: "other",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(\"rustc\")"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/carrier.rs",
             function: "start_carrier_node_with_network",
             call: "spawn()",
@@ -1878,12 +1898,14 @@ fn trust_column_counts_and_chokepoint_queue() {
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
     // Archive extraction now uses the Rust tar reader; its host-process row is gone.
     // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
+    // `elastos build-capsule` adds one unchecked PATH row invoking cargo and
+    // one invoking rustc for the sysroot used in path remapping.
     // The two macos_start watcher rows and the watch child row supply no
     // independent trust check: each has root none and verified_when never.
-    assert_eq!(columns.len(), 109);
+    assert_eq!(columns.len(), 111);
     assert_eq!(classes.get("n/a"), Some(&60));
     assert_eq!(classes.get("os-tool"), Some(&2));
-    assert_eq!(classes.get("other"), Some(&34));
+    assert_eq!(classes.get("other"), Some(&36));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
@@ -1895,12 +1917,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&42));
+        assert_eq!(roots.get("none"), Some(&44));
         assert_eq!(roots.get("release-signature"), Some(&41));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&47));
+        assert_eq!(roots.get("none"), Some(&49));
         assert_eq!(roots.get("release-signature"), Some(&36));
     }
     assert_eq!(
@@ -1919,8 +1941,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&42));
-    assert_eq!(to_gate, 22);
+    assert_eq!(times.get("never"), Some(&44));
+    assert_eq!(to_gate, 24);
 }
 
 #[test]
