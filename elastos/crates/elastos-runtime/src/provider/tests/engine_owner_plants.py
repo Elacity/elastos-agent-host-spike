@@ -61,7 +61,7 @@ plant('switch', R+'s3_l_switch_crash_stale_socket_and_shared_ensure', [edit(P+'e
 plant('crash', R+'s3_l_switch_crash_stale_socket_and_shared_ensure', [edit(P+'engine_owner.rs',
     'let failed = r.child.process.exit_watch().borrow().is_some();', 'let failed = false;')])
 plant('stale-socket', R+'s3_l_switch_crash_stale_socket_and_shared_ensure', [edit(P+'engine_owner.rs',
-    '        match fs::remove_file(self.socket()) {', '        self.bind.disable_cleanup(true); return Ok(());\n        match fs::remove_file(self.socket()) {')])
+    '                remove_engine_socket(&socket)?;', '                self._bind.disable_cleanup(true);')])
 plant('shared-ensure', R+'s3_j_owned_generation_stop_and_restart', [edit(P+'engine_owner.rs',
     'r.closing || r.offer.id != offer.id', 'r.closing || !waiters.is_empty() || r.offer.id != offer.id')])
 plant('startup-cancel', R+'s3_l_last_startup_waiter_cancellation_reaps_but_a_joiner_keeps_launch', [edit(P+'engine_owner.rs',
@@ -70,7 +70,6 @@ plant('startup-cancel', R+'s3_l_last_startup_waiter_cancellation_reaps_but_a_joi
 plant('provider-reaper', R+'s3_l_provider_sigkill_uses_reaper_hook_without_broker_monitor', [edit(P+'engine_owner.rs',
     '            owner.provider_exited().await;', '            drop(owner);')])
 plant('provider-revoke', R+'s3_l_provider_exit_revokes_queued_ensures_and_reaps_within_50ms_and_5s', [edit(P+'engine_owner.rs',
-    '                    requests.close();', '                    // plant: queued ensure still admitted'), edit(P+'engine_owner.rs',
     '                    if revoked {', '                    if revoked && false {')])
 plant('runtime-death', R+'s3_l_runtime_sigkill_releases_engine_at_50ms_and_5s', [edit(P+'child_macos.rs',
     '                return Ok(());\n            }\n            if ready < 0',
@@ -136,8 +135,9 @@ plant('socket-validation', 'provider::engine_plan::tests::s3_p_socket_paths_coun
     '    if bytes.len() >= 104 {', '    if bytes.len() >= 108 {')])
 plant('socket-late-validation', 'provider::engine_plan::tests::s3_p_long_socket_refuses_before_checked_start_including_restart', [edit(P+'child.rs',
     '        super::engine_plan::socket_path(&inputs.bind_dir)?;', '        let _ = inputs;')])
-plant('socket-ensure-validation', R+'s3_p_ensure_and_restart_refuse_long_paths_with_zero_checked_starts', [edit(P+'engine_plan.rs',
-    '    if bytes.len() >= 104 {', '    if bytes.len() >= 1024 {')])
+plant('socket-ensure-validation', R+'s3_p_default_macos_home_uses_short_owned_engine_socket_on_restart', [edit(P+'engine_owner.rs',
+    '        .tempdir_in(fs::canonicalize("/tmp").map_err(|error| error.to_string())?)',
+    '        .tempdir_in(&offer.base)')])
 plant('hosted-grant', 'api::model_provider_egress::hosted_forward::s3_h_hosted_literal_listener_registry_and_refresh_forward', [edit(P+'model_plan.rs',
     '        for path in &self.sockets {', '        for path in &self.sockets {\n            if path.ends_with("hosted.sock") { continue; }')], hosts=('darwin',))
 PLANTS[-1]['server'] = True

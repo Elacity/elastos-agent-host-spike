@@ -129,7 +129,7 @@
 # Slice 3 round 3 preserves merged storage refusals, validates engine sockets before
 # checked launch, and removes process creation from engine and provider payloads.
 # Measured with the unchanged filesystem counter; Git enumeration is user-forbidden.
-15469
+15506
 
 # +4: slice 3 round 4 grants inbound accept only at the validated engine socket.
 # The signed engine row and watcher fork authority stay unchanged. Measured 5 Dec 2026.

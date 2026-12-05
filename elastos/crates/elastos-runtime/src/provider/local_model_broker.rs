@@ -366,6 +366,73 @@ fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn r10_closed_routes_refuse_before_forwarding_any_bytes() {
+        use super::super::engine_owner::tests::{broker_sink_owner, Fixture};
+        let fixture = Fixture::new();
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = root.path().join("broker.sock");
+        let engine = root.path().join("engine.sock");
+        let listener = UnixListener::bind(&engine).unwrap();
+        let owner = broker_sink_owner(&fixture, socket.to_str().unwrap(), engine).await;
+        let (sent, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let sink = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = vec![0; 4096];
+                let count = stream.read(&mut bytes).await.unwrap();
+                sent.send(count).unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let pid = std::process::id();
+        let task = start(
+            socket.to_str().unwrap(),
+            owner.clone(),
+            Arc::new(AtomicU32::new(pid)),
+            Arc::new(AtomicU64::new(process_birth(pid).unwrap())),
+        )
+        .unwrap();
+        // Positive control proves this assigned route reaches the owned sink.
+        let mut client = UnixStream::connect(&socket).await.unwrap();
+        client
+            .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(observed.recv().await.unwrap() > 0);
+        for route in ["GET /props", "POST /elsewhere", "POST /tokenize"] {
+            let mut client = UnixStream::connect(&socket).await.unwrap();
+            client
+                .write_all(format!("{route} HTTP/1.1\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes())
+                .await
+                .unwrap();
+            let mut reply = String::new();
+            tokio::time::timeout(Duration::from_secs(1), client.read_to_string(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+            assert!(reply.contains("model route denied"), "{reply}");
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), observed.recv())
+                .await
+                .is_err(),
+            "denied routes forwarded bytes"
+        );
+        task.abort();
+        sink.abort();
+        let _ = task.await;
+        let _ = sink.await;
+        owner.release(None).await.unwrap();
+    }
+
     #[test]
     fn r9_inference_bodies_reject_oversize_and_chunking() {
         for route in [

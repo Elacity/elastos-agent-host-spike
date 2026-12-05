@@ -4,7 +4,7 @@ use super::{bridge::ProviderConfig, os_entry::CheckedDirectory};
 use std::collections::BTreeSet;
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -24,8 +24,17 @@ impl ModelInputs {
             return Err("model start refused: journal binding differs".into());
         }
         let mut roots = Vec::new();
-        for path in [journal, root.join("admitted")] {
-            fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+        for path in [
+            base.join("providers"),
+            root.clone(),
+            journal,
+            root.join("admitted"),
+        ] {
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.to_string()),
+            }
             let meta = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
             if !meta.is_dir()
                 || fs::canonicalize(&path).ok().as_ref() != Some(&path)
@@ -36,7 +45,9 @@ impl ModelInputs {
             }
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
                 .map_err(|error| error.to_string())?;
-            roots.push((path, meta.dev(), meta.ino()));
+            if path.parent() == Some(root.as_path()) {
+                roots.push((path, meta.dev(), meta.ino()));
+            }
         }
         Ok(Self {
             roots: roots
@@ -154,5 +165,44 @@ impl ModelInputs {
             ));
         }
         Ok(profile)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r10_model_storage_ancestors_are_private_before_projection() {
+        for existing in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let base = home.path().canonicalize().unwrap();
+            if existing {
+                fs::create_dir_all(base.join("providers/model-provider")).unwrap();
+                for part in ["providers", "providers/model-provider"] {
+                    fs::set_permissions(base.join(part), fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
+            let config = ProviderConfig {
+                base_path: base.to_str().unwrap().into(),
+                extra: serde_json::json!({"journal_dir":base.join("providers/model-provider/journal")}),
+                ..Default::default()
+            };
+            let plan = ModelInputs::new(&config, vec![]).unwrap();
+            plan.check().unwrap();
+            for part in [
+                "providers",
+                "providers/model-provider",
+                "providers/model-provider/journal",
+                "providers/model-provider/admitted",
+            ] {
+                assert_eq!(
+                    fs::metadata(base.join(part)).unwrap().mode() & 0o777,
+                    0o700,
+                    "{part}"
+                );
+            }
+        }
     }
 }

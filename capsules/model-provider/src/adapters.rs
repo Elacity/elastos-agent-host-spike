@@ -1774,6 +1774,28 @@ async fn run_local_text_worker_with_timing(
     task: &mut LocalTextWorkerTask,
     timing: Option<&LocalTiming>,
 ) -> std::result::Result<ReconcileResult, AdapterFault> {
+    // Keep the execution permit until exit classification has consumed the cause.
+    let mut local_run = None;
+    let result = run_local_text_worker_run(task, timing, &mut local_run).await;
+    match result {
+        Err(_)
+            if local_run
+                .as_ref()
+                .is_some_and(LocalRun::stopped_for_memory_pressure) =>
+        {
+            Err(map_local_llama_fault(
+                LocalLlamaFault::StoppedForMemoryPressure,
+            ))
+        }
+        result => result,
+    }
+}
+
+async fn run_local_text_worker_run(
+    task: &mut LocalTextWorkerTask,
+    timing: Option<&LocalTiming>,
+    local_run: &mut Option<LocalRun>,
+) -> std::result::Result<ReconcileResult, AdapterFault> {
     if !matches!(&task.backend, LocalTextBackend::LocalLlama { .. }) {
         require_external_http_containment(task.hosted_socket.as_deref())?;
     }
@@ -1783,9 +1805,6 @@ async fn run_local_text_worker_with_timing(
     )
     .then(HostedBackendReport::default);
     let mut local_socket = None;
-    // Holds the local execution slot and its memory pressure watch until this
-    // run ends; dropping it arms the engine's idle release.
-    let mut local_run = None;
     let (api_url, api_key, body, private_endpoint, context_window_tokens) = match &task.backend {
         LocalTextBackend::OpenRouterDecisions {
             api_url,
@@ -4224,16 +4243,37 @@ mod tests {
             }
         }
         let (engine, model, events) = fake_engine("generation", "healthy");
+        let signal_root = tempfile::tempdir_in("/tmp").unwrap();
+        let signal_path = signal_root.path().join("event.sock");
+        let signal = tokio::net::UnixDatagram::bind(&signal_path).unwrap();
+        std::fs::write(
+            std::path::Path::new(&model.path).with_extension("signal"),
+            signal_path.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
         let engines = crate::local_llama::fixture_engines(&model)
             .with_memory_pressure(pressure, Duration::from_millis(10));
         // The engine keeps streaming for "stall" until its client goes away.
         let (mut task, _cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
-        let (result, ()) = tokio::join!(run_applied(&mut task, &mut updates), async {
+        let observe = async {
             // Warning pressure let it load and start generating.
-            fake_engine_event(&events, "request:stall").await;
+            let mut event = [0; 64];
+            let size = signal.recv(&mut event).await.unwrap();
+            assert_eq!(&event[..size], b"request:stall");
             CRITICAL.store(true, Ordering::SeqCst);
-        });
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::time::timeout(crate::test_support::FIXTURE_EVENT_TIMEOUT, async {
+            tokio::select! {
+                result = run_applied(&mut task, &mut updates) => result,
+                () = observe => unreachable!(),
+            }
+        })
+        .await
+        .expect("the signalled pressure stop must settle");
+        drop(signal);
+        std::fs::remove_file(signal_path).unwrap();
         let error = result.unwrap_err().error;
         assert_eq!(error.class, ErrorClass::BackendFailed);
         assert_eq!(error.code, "model_memory_critical");
@@ -4399,6 +4439,42 @@ mod tests {
         assert_eq!(pids.len(), 1);
         assert!(!process_exists(pids[0]));
         assert!(!engines.retains_artifacts().await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn critical_pressure_engine_exit_uses_recorded_cause() {
+        let (engine, model, events) = fake_engine("pressure-exit", "stream_then_stall");
+        let engines = crate::local_llama::fixture_engines(&model);
+        let (mut task, _cancel_tx, mut updates) =
+            fake_engine_task(&engines, &engine, &model, "stall");
+        let release = async {
+            let update = updates.recv().await.unwrap();
+            let WorkerUpdate::Apply { acknowledge, .. } = update else {
+                panic!("expected the first text delta");
+            };
+            // Reap while the worker awaits its delta acknowledgement. When it
+            // resumes, the stream exit is ready before its next pressure tick.
+            engines
+                .close_offer_reason("local-text", "pressure")
+                .await
+                .unwrap();
+            acknowledge.send(WorkerApplyAck::Applied).unwrap();
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::time::timeout(crate::test_support::FIXTURE_EVENT_TIMEOUT, async {
+            tokio::select! {
+                result = run_local_text_worker_inner(&mut task) => result,
+                () = release => unreachable!(),
+            }
+        })
+        .await
+        .expect("a reaped engine must settle its run");
+        assert_eq!(result.unwrap_err().error.code, "model_memory_critical");
+        assert!(!engines.retains_artifacts().await);
+        assert!(fake_engine_pids(&events)
+            .into_iter()
+            .all(|pid| !process_exists(pid)));
     }
 
     #[cfg(unix)]

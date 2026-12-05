@@ -85,6 +85,7 @@ pub(crate) struct LocalLlamaEngines {
     runtime_sockets: Arc<RwLock<BTreeMap<String, String>>>,
     runtime_aliases: Arc<RwLock<BTreeMap<String, String>>>,
     execution: Arc<Semaphore>,
+    pressure_stopped: Arc<std::sync::atomic::AtomicBool>,
     idle_release: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     idle_delay: Duration,
     read_memory_pressure: crate::local_memory::MemoryPressureReader,
@@ -103,6 +104,12 @@ pub(crate) struct LocalRun {
 }
 
 impl LocalRun {
+    pub(crate) fn stopped_for_memory_pressure(&self) -> bool {
+        self.engines
+            .pressure_stopped
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// The run's pressure watch, for its loading and generating waits.
     pub(crate) fn pressure(&mut self) -> &mut PressureWatch {
         &mut self.pressure
@@ -188,6 +195,7 @@ impl LocalLlamaEngines {
             runtime_sockets: Arc::new(RwLock::new(sockets)),
             runtime_aliases: Arc::new(RwLock::new(aliases)),
             execution: Arc::new(Semaphore::new(1)),
+            pressure_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             idle_release: Arc::new(std::sync::Mutex::new(None)),
             idle_delay: IDLE_RELEASE_DELAY,
             read_memory_pressure: crate::local_memory::memory_pressure,
@@ -220,6 +228,8 @@ impl LocalLlamaEngines {
             .await
             .map_err(|_| LocalLlamaFault::Failed)?;
         self.cancel_idle_release();
+        self.pressure_stopped
+            .store(false, std::sync::atomic::Ordering::Release);
         Ok(LocalRun {
             engines: self.clone(),
             pressure: PressureWatch::new(self.read_memory_pressure, self.pressure_interval),
@@ -353,7 +363,13 @@ impl LocalLlamaEngines {
         offer: &str,
         reason: &str,
     ) -> Result<(), LocalLlamaFault> {
-        release(&mut *self.engines.lock().await, offer, reason).await
+        let mut engines = self.engines.lock().await;
+        // Publish the cause before release can close a pending request's stream.
+        if reason == "pressure" && engines.contains_key(offer) {
+            self.pressure_stopped
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        release(&mut engines, offer, reason).await
     }
     pub(crate) async fn shutdown(&self) -> Result<(), LocalLlamaFault> {
         self.cancel_idle_release();
@@ -477,6 +493,26 @@ pub(crate) fn fixture_engines(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn critical_pressure_cause_is_recorded_before_release_and_reset_for_next_run() {
+        let engines = LocalLlamaEngines::default();
+        let run = engines.begin_run().await.unwrap();
+        // An invalid socket makes release fail before it can send a request.
+        // The cause must already be visible, even across that failure.
+        engines
+            .engines
+            .lock()
+            .await
+            .insert("a".into(), String::new());
+        assert!(!run.stopped_for_memory_pressure());
+        assert!(engines.close_offer_reason("a", "pressure").await.is_err());
+        assert!(run.stopped_for_memory_pressure());
+        engines.engines.lock().await.clear();
+        drop(run);
+        let next = engines.begin_run().await.unwrap();
+        assert!(!next.stopped_for_memory_pressure());
+    }
 
     async fn broker(
         health_reply: bool,

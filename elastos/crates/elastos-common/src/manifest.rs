@@ -2219,7 +2219,7 @@ mod tests {
                 "model-provider",
                 include_str!("../../../../capsules/model-provider/capsule.json"),
                 include_str!(
-                    "../../../../capsules/model-provider/tests/fixtures/confine/declared-rights.json"
+                    "../../../../capsules/model-provider/tests/fixtures/manifest-rights.json"
                 ),
             ),
         ] {

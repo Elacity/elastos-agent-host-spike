@@ -1842,6 +1842,7 @@ async fn setup_server_infrastructure_impl(
                                 api::settle_pending_model_startup(
                                     &data_dir,
                                     &bridge,
+                                    &provider_registry,
                                     &model_config,
                                     worker.as_ref(),
                                 )
@@ -6081,7 +6082,8 @@ fn main() {
         let tempdir = TempDir::new().unwrap();
         let raw = r#"{"offers":[{"id":"operator-owned","enabled":false}]}"#;
         let path = write_model_provider_operator_config(&tempdir, raw);
-        let expected = model_provider_bridge_config(tempdir.path()).unwrap();
+        let mut expected = model_provider_bridge_config(tempdir.path()).unwrap();
+        expected.extra["runtime_engine_receipts"] = serde_json::json!({});
         let registry = provider::ProviderRegistry::new();
         let (actual, worker) = model_provider_startup_config(tempdir.path(), &registry)
             .await
@@ -6113,13 +6115,15 @@ fn main() {
         assert!(worker.is_none());
         let canonical =
             model_provider_bridge_config(&tempdir.path().canonicalize().unwrap()).unwrap();
+        let mut startup_expected = canonical.clone();
+        startup_expected.extra["runtime_engine_receipts"] = serde_json::json!({});
         assert_eq!(
             serde_json::to_value(initial).unwrap(),
             serde_json::to_value(&canonical).unwrap()
         );
         assert_eq!(
             serde_json::to_value(refreshed).unwrap(),
-            serde_json::to_value(canonical).unwrap()
+            serde_json::to_value(startup_expected).unwrap()
         );
         assert_eq!(fs::read_to_string(operator_path).unwrap(), raw);
         assert!(!model_provider_journal_dir(tempdir.path()).exists());
@@ -14981,21 +14985,20 @@ fn main() {
             "startup did not register the model target\n{stderr}"
         );
         // The child writes one `name=value` line per kernel observation.
-        let report = fs::read_to_string(root.join("bin/model-provider.observed"))
+        let report = fs::read_to_string(root.join("providers/model-provider/journal/observed"))
             .expect("model provider wrote no observations from the startup route");
         let inherited = report
             .lines()
             .filter_map(|line| line.split_once('='))
             .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(
-            inherited.get("no_new_privs"),
-            Some(&"1"),
-            "startup child did not inherit NO_NEW_PRIVS: {report}"
+        let kernel_status = facts["kernel_status"].as_str().unwrap();
+        assert!(
+            kernel_status.lines().any(|line| line == "NoNewPrivs:\t1"),
+            "{kernel_status}"
         );
-        assert_eq!(
-            inherited.get("seccomp"),
-            Some(&"2"),
-            "startup child did not inherit a seccomp filter: {report}"
+        assert!(
+            kernel_status.lines().any(|line| line == "Seccomp:\t2"),
+            "{kernel_status}"
         );
         assert_eq!(
             inherited.get("inet_socket"),
@@ -15034,6 +15037,15 @@ fn main() {
             .registration_for_uri("elastos://model/offers")
             .await
             .map(|registration| registration.route);
+        let report =
+            fs::read_to_string(data_dir.join("providers/model-provider/journal/observed")).unwrap();
+        let pid: u32 = report
+            .lines()
+            .find_map(|line| line.strip_prefix("provider_pid="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let kernel_status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
         // Stopping the model target shuts the recorded child down.
         infrastructure
             .provider_registry
@@ -15046,7 +15058,7 @@ fn main() {
         drop(infrastructure);
         println!(
             "{}",
-            serde_json::json!({"data_root": data_dir, "registered_route": registration})
+            serde_json::json!({"data_root": data_dir, "registered_route": registration, "kernel_status": kernel_status})
         );
     }
 

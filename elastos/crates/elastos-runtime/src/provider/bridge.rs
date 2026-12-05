@@ -5208,8 +5208,16 @@ int main(void) {
             format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display()),
         )
         .unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let authority = serde_json::from_str::<serde_json::Value>(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/model-provider/capsule.json"
+        )))
+        .unwrap()["authority"]
+            .clone();
         let config = ProviderConfig {
-            extra: serde_json::json!({"offers":[]}),
+            base_path: base.to_string_lossy().into_owned(),
+            extra: serde_json::json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"), "runtime_provider_authority":authority}),
             ..Default::default()
         };
         let result = ProviderBridge::spawn_confined_model_linux(&checked, config).await;
@@ -5748,30 +5756,32 @@ int main(void) {
             "probe build failed: {}",
             String::from_utf8_lossy(&built.stderr)
         );
-        // The probe reports into `<its own executable path>.observed`, so no
-        // process variable is set while other tests run in this thread pool.
-        let observed = probe.with_extension("observed");
-        let config = ProviderConfig {
-            base_path: tempdir.path().to_string_lossy().into_owned(),
-            extra: serde_json::json!({
-                "offers": [{"id":"fixture-local", "adapter":{"kind":"local_llama_cpp_text"}}],
-            }),
-            ..Default::default()
-        };
+        // Keep a fully admitted local offer so the route still proves its
+        // initial assigned socket as well as the child's confinement.
+        let fixture = super::super::engine_owner::tests::Fixture::new();
+        let mut config = fixture.config.clone();
+        let base = PathBuf::from(&config.base_path);
+        let observed = base.join("providers/model-provider/journal/observed");
+        let authority = serde_json::from_str::<serde_json::Value>(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/model-provider/capsule.json"
+        )))
+        .unwrap()["authority"]
+            .clone();
+        config.extra["offers"][0]["id"] = serde_json::json!("fixture-local");
+        config.extra["runtime_engine_receipts"]["fixture-local"] =
+            config.extra["runtime_engine_receipts"]["a"].take();
+        config.extra["journal_dir"] =
+            serde_json::json!(base.join("providers/model-provider/journal"));
+        config.extra["runtime_provider_authority"] = authority;
         let spawned = ProviderBridge::spawn_confined_model_linux(
             &CheckedExecutable::for_test(&probe),
             config,
         )
         .await;
         let (bridge, sockets, vacant, _) = spawned.unwrap();
-        let pid = bridge
-            .child
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .id()
-            .expect("egress-filtered provider pid");
+        let pid = bridge._local_provider_pid.load(Ordering::Acquire);
+        assert_ne!(pid, 0, "egress-filtered provider payload pid");
         // One `name=value` line per kernel observation, each asserted alone.
         let report = std::fs::read_to_string(&observed)
             .expect("probe did not inherit the egress filter from the route");
@@ -5779,8 +5789,13 @@ int main(void) {
             .lines()
             .filter_map(|line| line.split_once('='))
             .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(inherited.get("no_new_privs"), Some(&"1"), "{report:?}");
-        assert_eq!(inherited.get("seccomp"), Some(&"2"), "{report:?}");
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        assert!(
+            status.lines().any(|line| line == "NoNewPrivs:\t1"),
+            "{status}"
+        );
+        assert!(status.lines().any(|line| line == "Seccomp:\t2"), "{status}");
+        assert_eq!(inherited["provider_pid"].parse::<u32>().unwrap(), pid);
         assert_eq!(inherited.get("inet_socket"), Some(&"EPERM"), "{report:?}");
         assert_eq!(sockets.len(), 1);
         assert!(sockets["fixture-local"].ends_with("/0.sock"));

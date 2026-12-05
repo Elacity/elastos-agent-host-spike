@@ -1116,3 +1116,38 @@ async fn r9_release_cancels_deferred_ensures_before_acknowledging() {
         .unwrap();
     assert!(result.unwrap_err().to_string().contains("released"));
 }
+
+// A protocol-only engine fixture lets broker route tests observe downstream
+// bytes independently of the platform's payload confinement availability.
+pub(in crate::provider) async fn broker_sink_owner(
+    fixture: &Fixture,
+    broker: &str,
+    engine: PathBuf,
+) -> EngineOwner {
+    let (requests, mut receive) = mpsc::channel(8);
+    let owner = EngineOwner {
+        slots: Arc::new(RwLock::new(BTreeMap::new())),
+        requests,
+    };
+    let mut config = fixture.config.clone();
+    config.extra["runtime_local_sockets"]["a"] = serde_json::json!(broker);
+    owner.refresh(&mut config).await.unwrap();
+    tokio::spawn(async move {
+        while let Some(request) = receive.recv().await {
+            match request {
+                Request::Ensure(_, reply) => {
+                    let pid = std::process::id();
+                    let _ = reply.send(Ok((
+                        engine.clone(),
+                        (pid, local_model_broker::process_birth(pid).unwrap()),
+                    )));
+                }
+                Request::Release(_, reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                Request::ProviderExited => break,
+            }
+        }
+    });
+    owner
+}

@@ -254,6 +254,7 @@ else:
 
 import errno
 import http.server
+import socket
 import socketserver
 import json
 import os
@@ -362,6 +363,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if mode == 'active_after_disconnect' and prompt == 'stall':
             active.touch()
         record('request:' + prompt)
+        event_socket = model_path.with_suffix('.signal')
+        if event_socket.exists():
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as event:
+                event.connect(event_socket.read_text())
+                event.sendall(('request:' + prompt).encode('utf-8'))
         record('max_tokens:' + str(body.get('max_tokens')))
         if mode == 'crash_once' and prompt == 'crash':
             marker = model_path.with_suffix('.crashed')

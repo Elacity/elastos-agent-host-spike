@@ -3558,7 +3558,8 @@ mod tests {
             .success());
         let config = ProviderConfig {
             base_path: base.to_string_lossy().into_owned(),
-            extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal")}),
+            extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
+                "runtime_provider_authority": serde_json::from_str::<serde_json::Value>(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap()["authority"]}),
             ..Default::default()
         };
         let (bridge, _, _, confined_config, hosted_listener) =
@@ -3786,7 +3787,8 @@ mod tests {
             .success());
         let config = ProviderConfig {
             base_path: base.to_string_lossy().into_owned(),
-            extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal")}),
+            extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
+                "runtime_provider_authority": serde_json::from_str::<serde_json::Value>(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap()["authority"]}),
             ..Default::default()
         };
         let (bridge, _, _, confined_config, hosted_listener) =

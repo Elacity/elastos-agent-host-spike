@@ -477,32 +477,57 @@ pub(crate) fn pin_model_engine_receipts(
     data_dir: &Path,
     config: &mut provider::BridgeProviderConfig,
 ) -> anyhow::Result<()> {
+    verify_model_engine_receipts(data_dir, config)?;
+    publish_model_offer_projection(
+        data_dir,
+        config.extra["offers"]
+            .as_array()
+            .context("model offers unavailable")?,
+    )
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_model_engine_receipts(
+    data_dir: &Path,
+    config: &mut provider::BridgeProviderConfig,
+) -> anyhow::Result<()> {
     let offers = config.extra["offers"]
         .as_array()
         .context("model offers unavailable")?;
-    publish_model_offer_projection(data_dir, offers)?;
     let locals: Vec<_> = offers
         .iter()
         .filter(|offer| offer["adapter"]["kind"] == "local_llama_cpp_text")
         .collect();
     let mut pins = serde_json::Map::new();
-    if !locals.is_empty() {
-        let bytes = super::capsule_inventory::read_model_catalog_file(
-            data_dir,
-            "components.json",
-            4 * 1024 * 1024,
-        )?;
-        let manifest = serde_json::from_slice(&bytes)?;
-        let engine = crate::setup::verified_local_model_engine(data_dir, &manifest)?;
-        for offer in locals {
-            anyhow::ensure!(
-                offer["adapter"]["engine"]["path"].as_str() == engine.path.to_str()
-                    && offer["adapter"]["engine"]["sha256"] == engine.sha256,
-                "model engine differs from verified installed engine"
-            );
-            let id = offer["id"].as_str().context("model offer ID unavailable")?;
-            pins.insert(id.into(), serde_json::json!(engine.receipt_sha256));
+    let mut installed = None;
+    for offer in locals {
+        let id = offer["id"].as_str().context("model offer ID unavailable")?;
+        if let Some(receipt) =
+            super::capsule_inventory::preparation::pending_model_retirement_receipt(
+                data_dir, offer,
+            )?
+        {
+            pins.insert(id.into(), serde_json::json!(receipt));
+            continue;
         }
+        if installed.is_none() {
+            let bytes = super::capsule_inventory::read_model_catalog_file(
+                data_dir,
+                "components.json",
+                4 * 1024 * 1024,
+            )?;
+            let manifest = serde_json::from_slice(&bytes)?;
+            installed = Some(crate::setup::verified_local_model_engine(
+                data_dir, &manifest,
+            )?);
+        }
+        let engine = installed.as_ref().unwrap();
+        anyhow::ensure!(
+            offer["adapter"]["engine"]["path"].as_str() == engine.path.to_str()
+                && offer["adapter"]["engine"]["sha256"] == engine.sha256,
+            "model engine differs from verified installed engine"
+        );
+        pins.insert(id.into(), serde_json::json!(engine.receipt_sha256));
     }
     config.extra["runtime_engine_receipts"] = serde_json::Value::Object(pins);
     Ok(())

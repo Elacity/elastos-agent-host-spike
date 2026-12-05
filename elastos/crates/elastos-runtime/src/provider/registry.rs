@@ -765,15 +765,15 @@ pub struct ProviderRegistry {
     /// Map of normalized scheme -> owner and provider
     providers: RwLock<HashMap<String, SchemeClaim>>,
     /// Sub-providers for elastos:// hierarchical dispatch (e.g., elastos://peer/...)
-    sub_providers: RwLock<HashMap<String, SubProviderRegistration>>,
+    sub_providers: Arc<RwLock<HashMap<String, SubProviderRegistration>>>,
     /// Optional Carrier transport for Runtime-mediated provider invocation.
     carrier_invoker: RwLock<Option<Arc<dyn ProviderCarrierInvoker>>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    local_model_sockets: RwLock<Option<LocalModelSocketPool>>,
+    local_model_sockets: Arc<RwLock<Option<LocalModelSocketPool>>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) local_model_owner: RwLock<Option<super::engine_owner::EngineOwner>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    local_model_refresh: Mutex<()>,
+    local_model_refresh: Arc<Mutex<()>>,
     #[cfg(target_os = "macos")]
     hosted_model_socket: RwLock<Option<String>>,
 }
@@ -830,14 +830,14 @@ impl ProviderRegistry {
     pub fn new() -> Self {
         Self {
             providers: RwLock::new(HashMap::new()),
-            sub_providers: RwLock::new(HashMap::new()),
+            sub_providers: Arc::new(RwLock::new(HashMap::new())),
             carrier_invoker: RwLock::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            local_model_sockets: RwLock::new(None),
+            local_model_sockets: Arc::new(RwLock::new(None)),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             local_model_owner: RwLock::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            local_model_refresh: Mutex::new(()),
+            local_model_refresh: Arc::new(Mutex::new(())),
             #[cfg(target_os = "macos")]
             hosted_model_socket: RwLock::new(None),
         }
@@ -1486,9 +1486,28 @@ impl ProviderRegistry {
         &self,
         config: &super::BridgeProviderConfig,
     ) -> Result<(), ProviderError> {
+        self.refresh_model_configuration(config, None).await
+    }
+
+    /// Settle recovery on the private startup bridge before registration.
+    pub async fn refresh_startup_model_configuration(
+        &self,
+        bridge: &Arc<super::ProviderBridge>,
+        config: &super::BridgeProviderConfig,
+    ) -> Result<(), ProviderError> {
+        let provider = super::CapsuleProvider::with_scheme(bridge.clone(), "model");
+        self.refresh_model_configuration(config, Some(Arc::new(provider)))
+            .await
+    }
+
+    async fn refresh_model_configuration(
+        &self,
+        config: &super::BridgeProviderConfig,
+        startup: Option<Arc<dyn Provider>>,
+    ) -> Result<(), ProviderError> {
         let unavailable = || ProviderError::Provider("model activation pending".into());
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let _refresh = self.local_model_refresh.lock().await;
+        let refresh = self.local_model_refresh.clone().lock_owned().await;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let config = {
             let mut config = config.clone();
@@ -1513,11 +1532,13 @@ impl ProviderRegistry {
         };
         // Retain registration ownership through dispatch; unregister cannot
         // replace this slot while its configuration request is in flight.
-        let slots = self.sub_providers.read().await;
-        let provider = slots
+        // Serialize public dispatch until the accepted Init and owner/socket
+        // commit agree. The private startup bridge uses this same transaction.
+        let slots = self.sub_providers.clone().write_owned().await;
+        let registered = slots
             .get("model")
-            .and_then(SubProviderRegistration::ready_provider)
-            .ok_or_else(unavailable)?;
+            .and_then(SubProviderRegistration::ready_provider);
+        let provider = startup.or(registered).ok_or_else(unavailable)?;
         let request = serde_json::json!({"op":"init", "config":config});
         if serde_json::to_vec(&request)
             .map_err(|_| unavailable())?
@@ -1526,67 +1547,77 @@ impl ProviderRegistry {
         {
             return Err(unavailable());
         }
-        let response =
-            tokio::time::timeout(super::bridge::REQUEST_TIMEOUT, provider.send_raw(&request))
-                .await
-                .map_err(|_| unavailable())?
-                .map_err(|error| {
-                    tracing::info!("local model activation request failed");
-                    tracing::debug!(?error, "private model activation failed");
-                    unavailable()
-                })?;
-        let data = &response["data"];
-        if response["status"] != "ok" {
-            let code = response["code"].as_str().unwrap_or("");
-            let message = response["message"].as_str().unwrap_or("");
-            let reason = match message {
-                "model activation pending" => "model activation pending",
-                "model activation closure unconfirmed" => "model activation closure unconfirmed",
-                _ => "model activation refused",
-            };
-            tracing::info!(reason, "local model activation refused");
-            let detail = [code, message]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(": ");
-            return Err(ProviderError::Provider(if detail.is_empty() {
-                "model activation pending".into()
-            } else {
-                detail
-            }));
-        }
-        if data["provider"] != "model-provider"
-            || data["protocol_version"] != "elastos.model-provider/v1"
-            || data["offers_ready"].as_u64().is_none_or(|n| n > 64)
-        {
-            return Err(unavailable());
-        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            if let Some((owner, slots)) = pending {
-                owner.commit_refresh(slots).await;
+        let pool = self.local_model_sockets.clone();
+        // The transport owns an uncancelled task. Keep the whole acceptance
+        // transaction with it if the caller times out or disconnects.
+        let transaction = tokio::spawn(async move {
+            let _slots = slots;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let _refresh = refresh;
+            let response = provider.send_raw(&request).await.map_err(|error| {
+                tracing::debug!(?error, "private model activation failed");
+                unavailable()
+            })?;
+            let data = &response["data"];
+            if response["status"] != "ok" {
+                let code = response["code"].as_str().unwrap_or("");
+                let message = response["message"].as_str().unwrap_or("");
+                let reason = match message {
+                    "model activation pending" => "model activation pending",
+                    "model activation closure unconfirmed" => {
+                        "model activation closure unconfirmed"
+                    }
+                    _ => "model activation refused",
+                };
+                tracing::info!(reason, "local model activation refused");
+                let detail = [code, message]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(": ");
+                return Err(ProviderError::Provider(if detail.is_empty() {
+                    "model activation pending".into()
+                } else {
+                    detail
+                }));
             }
-            let mut pool = self.local_model_sockets.write().await;
-            if let Some(pool) = pool.as_mut() {
-                let sockets: std::collections::BTreeMap<String, String> =
-                    serde_json::from_value(config.extra["runtime_local_sockets"].clone())
-                        .map_err(|_| unavailable())?;
-                let used = sockets
-                    .values()
-                    .cloned()
-                    .collect::<std::collections::BTreeSet<_>>();
-                let all = pool
-                    .assigned
-                    .values()
-                    .chain(pool.vacant.iter())
-                    .cloned()
-                    .collect::<std::collections::BTreeSet<_>>();
-                pool.vacant = all.difference(&used).cloned().collect();
-                pool.assigned = sockets;
+            if data["provider"] != "model-provider"
+                || data["protocol_version"] != "elastos.model-provider/v1"
+                || data["offers_ready"].as_u64().is_none_or(|n| n > 64)
+            {
+                return Err(unavailable());
             }
-        }
-        Ok(())
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                if let Some((owner, slots)) = pending {
+                    owner.commit_refresh(slots).await;
+                }
+                let mut pool = pool.write().await;
+                if let Some(pool) = pool.as_mut() {
+                    let sockets: std::collections::BTreeMap<String, String> =
+                        serde_json::from_value(config.extra["runtime_local_sockets"].clone())
+                            .map_err(|_| unavailable())?;
+                    let used = sockets
+                        .values()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let all = pool
+                        .assigned
+                        .values()
+                        .chain(pool.vacant.iter())
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>();
+                    pool.vacant = all.difference(&used).cloned().collect();
+                    pool.assigned = sockets;
+                }
+            }
+            Ok(())
+        });
+        tokio::time::timeout(super::bridge::REQUEST_TIMEOUT, transaction)
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?
     }
 
     /// Observe offers from the exact current local model registration. Holding
@@ -1868,7 +1899,9 @@ impl ProviderRegistry {
                     entry.capsule_resource_provider()
                 }
             }) {
-                drop(sub);
+                if scheme != "model" {
+                    drop(sub);
+                }
                 return provider
                     .send_raw_fenced(request, super::dispatch::current())
                     .await;
@@ -3385,6 +3418,85 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
+    async fn r10_refresh_serializes_new_offer_dispatch_until_owner_commit() {
+        use super::super::engine_owner::tests::{authority, slot_alias, Fixture};
+        for cancel_caller in [false, true] {
+            let fixture = Fixture::new();
+            let owner = fixture.owner(authority()).await;
+            let registry = Arc::new(ProviderRegistry::new());
+            registry
+                .set_local_model_sockets(
+                    std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                    vec!["slot-b".into()],
+                )
+                .await;
+            *registry.local_model_owner.write().await = Some(owner.clone());
+            let provider = Arc::new(PrivateIpfsMock::default());
+            provider.hold.store(true, Ordering::Release);
+            *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":2}}));
+            registry
+                .register_sub_provider("model", provider.clone())
+                .await
+                .unwrap();
+            let mut config = fixture.config.clone();
+            let mut offer = config.extra["offers"][0].clone();
+            offer["id"] = serde_json::json!("b");
+            config.extra["offers"].as_array_mut().unwrap().push(offer);
+            config.extra["runtime_engine_receipts"]["b"] =
+                config.extra["runtime_engine_receipts"]["a"].clone();
+            let copy = registry.clone();
+            let refresh =
+                tokio::spawn(async move { copy.refresh_local_model_configuration(&config).await });
+            provider.entered.notified().await;
+            if cancel_caller {
+                refresh.abort();
+                tokio::task::yield_now().await;
+            }
+            assert!(slot_alias(&owner, "slot-b").await.is_none());
+            assert!(
+                registry.sub_providers.try_read().is_err(),
+                "Init must exclude dispatch through commit"
+            );
+            let copy = registry.clone();
+            let dispatch = tokio::spawn(async move {
+                copy.send_raw(
+                    "model",
+                    &serde_json::json!({"op":"runs_create", "offer_id":"b"}),
+                )
+                .await
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(provider.requests.lock().await.len(), 1);
+            provider.hold.store(false, Ordering::Release);
+            provider.release.notify_one();
+            if cancel_caller {
+                assert!(refresh.await.unwrap_err().is_cancelled());
+            } else {
+                refresh.await.unwrap().unwrap();
+            }
+            dispatch.await.unwrap().unwrap();
+            assert!(slot_alias(&owner, "slot-b").await.is_some());
+            assert_eq!(provider.requests.lock().await.len(), 2);
+            // The same transaction handles a private startup withdrawal before the
+            // target is registered, including slot and socket retirement.
+            registry.unregister_sub_provider("model").await.unwrap();
+            let mut empty = fixture.config.clone();
+            empty.extra["offers"] = serde_json::json!([]);
+            registry
+                .refresh_model_configuration(&empty, Some(provider.clone()))
+                .await
+                .unwrap();
+            assert!(slot_alias(&owner, "slot-a").await.is_none());
+            let pool = registry.local_model_sockets.read().await;
+            let pool = pool.as_ref().unwrap();
+            assert!(pool.assigned.is_empty());
+            assert_eq!(pool.vacant.len(), 2);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
     async fn r9_owner_slots_commit_only_after_the_provider_accepts_init() {
         use super::super::engine_owner::tests::{authority, slot_alias, Fixture};
         let fixture = Fixture::new();
@@ -3555,6 +3667,13 @@ mod tests {
         assert!(registry.sub_providers.try_write().is_err());
         tokio::time::advance(super::super::bridge::REQUEST_TIMEOUT).await;
         assert!(pending.await.unwrap().is_err());
+        assert!(
+            registry.sub_providers.try_read().is_err(),
+            "timed out Init retains its transaction"
+        );
+        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}));
+        provider.release.notify_one();
         assert!(Arc::ptr_eq(
             &registry.get_sub_provider("model").await.unwrap(),
             &(provider.clone() as Arc<dyn Provider>)
