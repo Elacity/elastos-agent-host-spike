@@ -4381,8 +4381,7 @@ fn main() {
         );
     }
 
-    fn did_fixture() -> (TempDir, PathBuf, PathBuf) {
-        let _heavy = crate::test_support::enter_heavy_test_blocking();
+    fn did_fixture(_heavy: &crate::test_support::HeavyTestPermit) -> (TempDir, PathBuf, PathBuf) {
         let temp = TempDir::new().unwrap();
         let data_dir = temp.path().join("data");
         fs::create_dir_all(&data_dir).unwrap();
@@ -4529,7 +4528,8 @@ fn main() {
 
     #[tokio::test]
     async fn did_unadmitted_bytes_leave_route_storage_and_marker_absent() {
-        let (_temp, data_dir, binary) = did_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (_temp, data_dir, binary) = did_fixture(&_heavy);
         fs::write(&binary, b"changed after the row checksum").unwrap();
         let registry = provider::ProviderRegistry::new();
         let error = start_did_provider(&data_dir, &registry, &[0u8; 32])
@@ -4550,8 +4550,9 @@ fn main() {
     #[cfg(unix)]
     #[tokio::test]
     async fn did_unsigned_and_dev_mode_homes_refuse_before_anything_is_created() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         for dev_mode in [false, true] {
-            let (_temp, data_dir, _) = did_fixture();
+            let (_temp, data_dir, _) = did_fixture(&_heavy);
             fs::remove_file(data_dir.join("sources.json")).unwrap();
             if dev_mode {
                 fs::write(data_dir.join("config.toml"), "dev_mode = true\n").unwrap();
@@ -4589,7 +4590,8 @@ fn main() {
     #[cfg(unix)]
     #[tokio::test]
     async fn did_data_dir_symlink_is_refused_before_storage_creation() {
-        let (temp, data_dir, _) = did_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (temp, data_dir, _) = did_fixture(&_heavy);
         let linked_data_dir = temp.path().join("linked-data");
         std::os::unix::fs::symlink(&data_dir, &linked_data_dir).unwrap();
         let registry = provider::ProviderRegistry::new();
@@ -4616,7 +4618,8 @@ fn main() {
     #[cfg(elastos_unsupported_os_check)]
     #[tokio::test]
     async fn did_os_refusal_keeps_child_and_route_absent() {
-        let (_temp, data_dir, _) = did_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (_temp, data_dir, _) = did_fixture(&_heavy);
         let registry = provider::ProviderRegistry::new();
         let error = start_did_provider_for_server(&data_dir, &registry, &[0u8; 32])
             .await
@@ -4644,7 +4647,7 @@ fn main() {
     #[tokio::test]
     async fn did_linux_admitted_row_answers_and_stays_confined() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let (temp, data_dir, _) = did_fixture();
+        let (temp, data_dir, _) = did_fixture(&_heavy);
         let temp = Arc::new(temp);
         let registry = provider::ProviderRegistry::new();
         let bridge = crate::test_support::on_provider_runtime(start_did_provider(
@@ -4698,7 +4701,7 @@ fn main() {
     #[tokio::test]
     async fn did_macos_admitted_row_answers_and_stays_confined() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let (temp, data_dir, _) = did_fixture();
+        let (temp, data_dir, _) = did_fixture(&_heavy);
         let temp = Arc::new(temp);
         let registry = provider::ProviderRegistry::new();
         let bridge = crate::test_support::on_provider_runtime(start_did_provider(
@@ -4741,7 +4744,7 @@ fn main() {
     #[tokio::test]
     async fn did_registration_collision_sends_shutdown_and_reaps_child() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let (temp, data_dir, _) = did_fixture();
+        let (temp, data_dir, _) = did_fixture(&_heavy);
         let temp = Arc::new(temp);
         let registry = provider::ProviderRegistry::new();
         registry
@@ -4829,8 +4832,9 @@ fn main() {
         })
     }
 
-    fn wallet_fixture() -> (TempDir, PathBuf, PathBuf) {
-        let _heavy = crate::test_support::enter_heavy_test_blocking();
+    fn wallet_fixture(
+        _heavy: &crate::test_support::HeavyTestPermit,
+    ) -> (TempDir, PathBuf, PathBuf) {
         let temp = TempDir::new().unwrap();
         let data_dir = temp.path().join("data");
         let bin = data_dir.join("bin");
@@ -5073,8 +5077,9 @@ fn main() {
     #[cfg(unix)]
     #[tokio::test]
     async fn wallet_unsigned_and_dev_mode_homes_refuse_before_anything_is_created() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         for dev_mode in [false, true] {
-            let (_temp, data_dir, _) = wallet_fixture();
+            let (_temp, data_dir, _) = wallet_fixture(&_heavy);
             fs::remove_file(data_dir.join("sources.json")).unwrap();
             if dev_mode {
                 fs::write(data_dir.join("config.toml"), "dev_mode = true\n").unwrap();
@@ -5114,7 +5119,8 @@ fn main() {
 
     #[tokio::test]
     async fn wallet_unadmitted_bytes_leave_route_storage_and_marker_absent() {
-        let (_temp, data_dir, binary) = wallet_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (_temp, data_dir, binary) = wallet_fixture(&_heavy);
         fs::write(&binary, b"changed after the row checksum").unwrap();
         let registry = provider::ProviderRegistry::new();
         let error = start_wallet_provider(&data_dir, &registry, Duration::from_secs(1))
@@ -5194,7 +5200,7 @@ fn main() {
     #[tokio::test]
     async fn wallet_upgraded_home_with_group_writable_parent_still_starts() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let (temp, data_dir, _) = wallet_fixture();
+        let (temp, data_dir, _) = wallet_fixture(&_heavy);
         let _temp = Arc::new(temp);
         let parent = data_dir.join("ElastOS/SystemServices");
         // Another service creates the shared level with `create_dir_all` under umask 002
@@ -5238,7 +5244,7 @@ fn main() {
     #[tokio::test]
     async fn wallet_linux_admitted_row_answers_and_stays_confined() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let (temp, data_dir, _) = wallet_fixture();
+        let (temp, data_dir, _) = wallet_fixture(&_heavy);
         let temp = Arc::new(temp);
         let wallet_root = data_dir.join("ElastOS/SystemServices/Wallet");
         let registry = provider::ProviderRegistry::new();
@@ -5310,7 +5316,8 @@ fn main() {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn wallet_unsuitable_parent_leaves_route_absent() {
-        let (_temp, data_dir, _) = wallet_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (_temp, data_dir, _) = wallet_fixture(&_heavy);
         // The signed Home keeps its release under this level, so replacing it
         // with a file is refused when the provider is admitted (the release
         // envelope's parents are checked), before the signed-digest check and
@@ -5340,7 +5347,7 @@ fn main() {
     #[tokio::test]
     async fn wallet_registration_failure_reaps_the_confined_child() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let (temp, data_dir, _) = wallet_fixture();
+        let (temp, data_dir, _) = wallet_fixture(&_heavy);
         let temp = Arc::new(temp);
         let wallet_root = data_dir.join("ElastOS/SystemServices/Wallet");
         let registry = provider::ProviderRegistry::new();
@@ -5384,7 +5391,8 @@ fn main() {
     #[cfg(elastos_unsupported_os_check)]
     #[tokio::test]
     async fn wallet_os_refusal_leaves_marker_storage_and_route_absent() {
-        let (_temp, data_dir, _) = wallet_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (_temp, data_dir, _) = wallet_fixture(&_heavy);
         let wallet_root = data_dir.join("ElastOS/SystemServices/Wallet");
         let registry = provider::ProviderRegistry::new();
         let error = start_wallet_provider(&data_dir, &registry, Duration::from_secs(1))

@@ -11340,6 +11340,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn release_sized_component_arrives_over_carrier_content_fetch() {
+        #[cfg(unix)]
+        let _heavy = crate::test_support::enter_heavy_test().await;
         // elastos-x86_64-linux in the 0.8.0-alpha.24 signed set, the largest
         // artifact a holder serves through `content_fetch`.
         let bytes: Vec<u8> = (0..115_118_616u64)
