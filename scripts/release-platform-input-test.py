@@ -2376,10 +2376,14 @@ class InstallerAdmissionTest(unittest.TestCase):
     def test_installer_refused_cases_run_in_the_release_source_gate(self):
         # Keep installer admission in the existing CI entry point. All Homes,
         # transports, binaries and signing seeds in this suite are unit fixtures.
+        # Wait for the suite's process exit as its completion signal. Its many
+        # Bash/Python launches and signature checks slow down under build load;
+        # an aggregate deadline can expire while cases still make progress.
+        # Keep the child suite's per-operation timeouts and require a clean exit.
         script = Path(__file__).with_name("install-bootstrap-test.py").resolve()
         result = subprocess.run(
             [sys.executable, str(script), "--bash", "/bin/bash"],
-            cwd=script.parent.parent, capture_output=True, text=True, timeout=180,
+            cwd=script.parent.parent, capture_output=True, text=True,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

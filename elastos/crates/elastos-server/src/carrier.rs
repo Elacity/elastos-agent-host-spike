@@ -11861,10 +11861,12 @@ pub(crate) mod tests {
                         "execution": "native-provider", "provides": "elastos://fixture/*"
                     },
                     "platforms": {
-                    "*": {"release_path": "artifact", "checksum": good_checksum}
+                    "*": {"release_path": "artifact", "checksum": good_checksum,
+                    "cid": crate::setup::catalog_head_cid(b"fixture").unwrap(), "size": 7}
                 }},
                 "bad-fixture": {"install_path": "bin/bad-fixture", "platforms": {
-                    "*": {"release_path": "artifact", "checksum": format!("sha256:{}", "0".repeat(64))}
+                    "*": {"release_path": "artifact", "checksum": format!("sha256:{}", "0".repeat(64)),
+                    "cid": crate::setup::catalog_head_cid(b"fixture").unwrap(), "size": 7}
                 }}
             },
             "profiles": {}
@@ -11914,10 +11916,29 @@ pub(crate) mod tests {
         updated.capsule_metadata = Some(serde_json::from_value(serde_json::json!({
             "install_path": "capsules/good-fixture", "platforms": {"*": {
                 "release_path": "metadata.tar.gz", "extract_path": "good-fixture",
-                "checksum": format!("sha256:{:x}", Sha256::digest(&metadata)), "size": metadata.len()
+                "checksum": format!("sha256:{:x}", Sha256::digest(&metadata)), "size": metadata.len(),
+                "cid": crate::setup::catalog_head_cid(&metadata).unwrap()
             }}
         })).unwrap());
         let new_components = serde_json::to_vec(&update_manifest).unwrap();
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[0x72; 32]);
+        let did = crate::crypto::encode_signing_key_did(&key);
+        let records_for = |components: &[u8]| {
+            crate::capsule_record::CapsuleRecords::from_release(
+                &serde_json::json!({"capsule_records":
+                    crate::capsule_record::records_matching_components(components, &key)}),
+                std::slice::from_ref(&did),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let installed_records = records_for(&old_components);
+        let next_records = records_for(&new_components);
+        next_records.admit_manifest(&update_manifest).unwrap();
+        let records = crate::capsule_record::UpdateRecords {
+            installed: Some(installed_records),
+            next: crate::capsule_record::Admission::listing(Some(next_records)),
+        };
         let server_endpoint = server.clone();
         let serving = tokio::spawn(async move {
             for index in 0..5 {
@@ -11932,20 +11953,22 @@ pub(crate) mod tests {
                 let (mut send, recv) = conn.accept_bi().await.unwrap();
                 let mut request = String::new();
                 BufReader::new(recv).read_line(&mut request).await.unwrap();
-                let path = if index == 3 {
-                    "metadata.tar.gz"
-                } else {
-                    "artifact"
-                };
-                assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&request).unwrap()["path"],
-                    path
-                );
                 let bytes = if index == 3 {
                     metadata.as_slice()
                 } else {
                     b"fixture"
                 };
+                let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+                if index == 4 {
+                    assert_eq!(request, serde_json::json!({"op":"file", "path":"artifact"}));
+                } else {
+                    assert_eq!(
+                        request,
+                        serde_json::json!({
+                            "op":"content_fetch", "cid":crate::setup::catalog_head_cid(bytes).unwrap()
+                        })
+                    );
+                }
                 send.write_all(&(bytes.len() as u64).to_be_bytes())
                     .await
                     .unwrap();
@@ -12013,7 +12036,7 @@ pub(crate) mod tests {
                 Some(&old_components),
                 &new_components,
                 "*",
-                &crate::capsule_record::UpdateRecords::default(),
+                &records,
             ),
         )
         .await
@@ -12031,7 +12054,7 @@ pub(crate) mod tests {
                 Some(&old_components),
                 &new_components,
                 "*",
-                &crate::capsule_record::UpdateRecords::default(),
+                &records,
                 crate::setup::FirstPartyCarrierContext::Runtime,
             ),
         )

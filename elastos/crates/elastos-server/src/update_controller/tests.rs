@@ -4970,6 +4970,19 @@ fn installed_release_signers_name_only_rows_their_signed_record_matches() {
         std::collections::BTreeMap::from([("fixture-app".to_owned(), did.clone())])
     );
 
+    // A signed record also requires the archive CID on its components row.
+    let fixture = PrivateFixture::new();
+    let mut missing_cid: Value = serde_json::from_slice(&components).unwrap();
+    missing_cid["external"]["fixture-app"]["platforms"]["*"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cid");
+    fixture.publish_installed_release_listing(
+        &serde_json::to_vec(&missing_cid).unwrap(),
+        json!({"capsule_records":[record(app.len())]}),
+    );
+    assert!(crate::setup::installed_release_signers(&fixture.data).is_err());
+
     // A record that differs from its row names nobody.
     let fixture = PrivateFixture::new();
     fixture.publish_installed_release_listing(

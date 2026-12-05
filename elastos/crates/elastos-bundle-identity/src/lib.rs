@@ -29,6 +29,10 @@ use sha2::{Digest, Sha256};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 
+// Release support can be a plain folder; capsule APIs keep their manifest check.
+mod release_folder;
+pub use release_folder::folder_cid_within;
+
 #[cfg(windows)]
 mod windows_walk;
 #[cfg(windows)]
@@ -684,13 +688,6 @@ pub fn checked_bundle_within_observed(
             empty_folders,
         },
     ))
-}
-
-/// Name a release folder with the bundle walk and encoder. Release support
-/// folders can carry native files without a capsule manifest.
-pub fn folder_cid_within(folder: &Path, budget: Budget) -> Result<LabCid, Refusal> {
-    let entries = collect_entries(folder, &mut |_, _| {}, &mut Tally::new(budget))?;
-    encode_entries(&entries)
 }
 
 /// Check the name `claimed` against the bundle at `bundle`.
