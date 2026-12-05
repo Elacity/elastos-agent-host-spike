@@ -1474,10 +1474,10 @@ fn frame_slot() -> &'static tokio::sync::Mutex<FrameSlot> {
     static SLOT: OnceLock<tokio::sync::Mutex<FrameSlot>> = OnceLock::new();
     SLOT.get_or_init(|| {
         tokio::sync::Mutex::new(FrameSlot {
-            client: reqwest::Client::builder()
+            client: crate::tls_provider::reqwest_client_builder()
                 .timeout(elastos_compute::providers::V2_FRAME_ROUTE_DEADLINE)
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+                .unwrap_or_else(|_| crate::tls_provider::reqwest_client()),
             shells: Vec::new(),
             prefix: String::new(),
         })
@@ -7845,7 +7845,7 @@ fn services_attach_peer_runtime_blocking(
     } else {
         let coords = load_home_runtime_coords(data_dir)
             .ok_or_else(|| anyhow::anyhow!("local ElastOS service is not running"))?;
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::tls_provider::reqwest_blocking_client_builder()
             .timeout(Duration::from_secs(3))
             .build()?;
         let shell_token = services_attach_scope_token_blocking(&client, &coords, "shell")

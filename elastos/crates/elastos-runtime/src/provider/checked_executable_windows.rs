@@ -13,7 +13,7 @@ pub struct PreparedExecutable {
 }
 
 impl PreparedExecutable {
-    pub(super) fn exec_path(&self) -> &Path {
+    pub fn exec_path(&self) -> &Path {
         &self.exec_path
     }
 }

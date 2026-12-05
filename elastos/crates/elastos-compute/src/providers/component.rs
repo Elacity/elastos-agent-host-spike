@@ -159,6 +159,7 @@ struct LaunchContext {
     cid: Option<String>,
     session: String,
     device: Option<String>,
+    document_uri: Option<String>,
 }
 
 struct ComponentActivation {
@@ -880,7 +881,23 @@ impl ComponentProvider {
             cid,
             session: id.0.clone(),
             device,
+            document_uri: None,
         };
+        Ok(())
+    }
+
+    /// Runtime supplies only the document selected by its verified launch grant.
+    pub async fn set_launch_document(&self, id: &CapsuleId, uri: String) -> Result<()> {
+        let mut entries = self.instances.write().await;
+        let instance = entries
+            .get_mut(id)
+            .ok_or_else(|| ElastosError::CapsuleNotFound(id.0.clone()))?;
+        if instance.status != CapsuleStatus::Loading || instance.starting {
+            return Err(ElastosError::Compute(
+                "launch context is already in use".into(),
+            ));
+        }
+        instance.launch.document_uri = Some(uri);
         Ok(())
     }
 
@@ -1249,6 +1266,14 @@ impl ComponentProvider {
             return Err(ElastosError::Compute(
                 "v2 component is already running".into(),
             ));
+        }
+        // Queue the launch before the worker or any app event producer exists.
+        if let Some(uri) = &instance.launch.document_uri {
+            sender
+                .send(v2::elastos::bus::types::Event::Message(
+                    uri.as_bytes().to_vec(),
+                ))
+                .expect("resident event receiver");
         }
         let reads = self.read_budget.clone();
         let async_hostcall = self.bus_hostcall_async.read().unwrap().clone();
@@ -2955,6 +2980,16 @@ impl ComponentState {
         if self.sealed {
             return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
         }
+        if request
+            .resource
+            .strip_prefix("elastos://")
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            == Some("peer")
+        {
+            return Err(V2BusError::Unavailable(
+                "Carrier-by-DID is not yet available".into(),
+            ));
+        }
         if request.operation != "read" {
             return Err(V2BusError::Unavailable(
                 "providers are not available in this slice".into(),
@@ -3648,12 +3683,6 @@ fn random_fill(
         );
     }
     Ok(bytes)
-}
-
-impl v2::elastos::bus::credentials::Host for ComponentState {
-    fn presented(&mut self) -> Vec<v2::elastos::bus::types::Credential> {
-        Vec::new()
-    }
 }
 
 impl v2::elastos::bus::capabilities::Host for ComponentState {}
@@ -4469,6 +4498,90 @@ mod tests {
             }
             provider.stop(&first).await.unwrap();
             provider.stop(&second).await.unwrap();
+        }
+    }
+
+    /// The Wasm guest reports every Message in stream order, then ends on a
+    /// grant-revoked marker. This exercises the same stream the Documents guest reads.
+    #[tokio::test]
+    async fn v2_launch_document_is_the_first_message_exactly_once() {
+        for document in [Some("localhost://home/Documents/note.md"), None] {
+            let provider = ComponentProvider::new();
+            let source = include_str!("../../../../tests/fixtures/components/v2-resident.wat")
+                .replace(
+                    "    ;; A blocked async read",
+                    r#"    (global $out (mut i32) (i32.const 4096))
+    (func $observe (result i32)
+      i32.const 128 i32.load8_u i32.const 2 i32.eq
+      if
+        global.get $out i32.const 77 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+        global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
+        global.get $out i32.const 136 i32.load i32.add global.set $out
+        global.get $out i32.const 124 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+      end
+      i32.const 128 i32.load8_u i32.const 3 i32.eq
+      if
+        i32.const 1 i32.const 0 i32.const 4096
+        global.get $out i32.const 4096 i32.sub call $done
+        i32.const 1 return
+      end
+      i32.const 0)
+    ;; A blocked async read"#,
+                )
+                .replace(
+                    "        local.get $code i32.const 15 i32.and i32.eqz br_if $again)",
+                    r#"        local.get $code i32.const 15 i32.and i32.eqz
+        if
+          call $observe if i32.const 0 return end
+          br $again
+        end)"#,
+                )
+                .replace(
+                    "          call $next return",
+                    "          call $observe if i32.const 0 return end call $next return",
+                );
+            let mut handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
+            // Raw caller arguments are not the authorized launch selection.
+            handle.args = vec!["localhost://home/Documents/unapproved.md".into()];
+            if let Some(uri) = document {
+                provider
+                    .set_launch_document(&handle.id, uri.into())
+                    .await
+                    .unwrap();
+            }
+            provider.start_resident(&handle).await.unwrap();
+            assert!(provider
+                .set_launch_document(&handle.id, "late".into())
+                .await
+                .is_err());
+            let sender = provider.instances.read().await[&handle.id]
+                .events
+                .clone()
+                .unwrap();
+            sender
+                .send(v2::elastos::bus::types::Event::Message(b"later".to_vec()))
+                .unwrap();
+            sender
+                .send(v2::elastos::bus::types::Event::GrantRevoked("end".into()))
+                .unwrap();
+            let ending = v2_ending(&provider, &handle).await;
+            let expected =
+                document.map_or_else(|| "Mlater|".to_string(), |uri| format!("M{uri}|Mlater|"));
+            assert!(
+                ending.ends_with(&format!("Denied({expected:?})")),
+                "guest report: {ending}"
+            );
+            if let Some(uri) = document {
+                assert_eq!(
+                    ending.matches(&format!("M{uri}|")).count(),
+                    1,
+                    "guest report: {ending}"
+                );
+            }
+            assert!(!ending.contains("unapproved"), "guest report: {ending}");
+            provider.stop(&handle).await.unwrap();
         }
     }
 
@@ -5601,6 +5714,95 @@ mod tests {
         store.set_fuel(fuel - 1_000).unwrap();
         assert!(charge_bucket(&bucket, &mut store).unwrap());
         assert!(store.get_fuel().unwrap() > 0);
+    }
+
+    #[test]
+    fn v1_peer_calls_keep_the_legacy_bridge() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host_calls = calls.clone();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |line, _, _| {
+                let envelope: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(envelope["request"]["uri"], "elastos://peer/topic");
+                assert_eq!(envelope["request"]["operation"], "gossip_send");
+                host_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(
+                    r#"{"id":1,"response":{"type":"resource_result","result":{"status":"ok"}}}"#
+                        .into(),
+                )
+            })),
+            "capsule".into(),
+            None,
+        );
+        elastos::bus::providers::Host::invoke(
+            &mut state,
+            elastos::bus::types::InvokeRequest {
+                resource: "elastos://peer/topic".into(),
+                operation: "gossip_send".into(),
+                grant: Some("g".into()),
+                body: br#"{}"#.to_vec(),
+            },
+        )
+        .expect("legacy peer dispatch");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn v2_peer_calls_are_refused_before_the_bridge() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls = calls.clone();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |_, _, _| {
+                sync_calls.fetch_add(1, Ordering::SeqCst);
+                Err("unexpected provider or network work".into())
+            })),
+            "capsule".into(),
+            None,
+        );
+        let async_calls = calls.clone();
+        state.async_hostcall = Some(Arc::new(move |_, _, _| {
+            async_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("unexpected provider or network work".into()) })
+        }));
+        for operation in [
+            "init",
+            "get_node_id",
+            "list_peers",
+            "list_topics",
+            "list_topic_peers",
+            "gossip_join",
+            "gossip_join_peers",
+            "gossip_leave",
+            "gossip_send",
+            "gossip_recv",
+            "read",
+            "future_operation",
+        ] {
+            for resource in [
+                "elastos://peer",
+                "elastos://peer/topic",
+                "elastos://peer?topic=a",
+                "elastos://peer#topic",
+            ] {
+                for had_body in [false, true] {
+                    let request = v2::elastos::bus::types::InvokeRequest {
+                        resource: resource.into(),
+                        operation: operation.into(),
+                        grant: Some("g".into()),
+                        params: br#"{"max_bytes":8}"#.to_vec(),
+                    };
+                    let err = state
+                        .windowed_read(&request, had_body)
+                        .expect_err("refused");
+                    assert!(
+                        matches!(err, V2BusError::Unavailable(ref message)
+                        if message == "Carrier-by-DID is not yet available"),
+                        "{err:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
