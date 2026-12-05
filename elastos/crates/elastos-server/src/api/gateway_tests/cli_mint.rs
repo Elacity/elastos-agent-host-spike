@@ -1867,6 +1867,41 @@ async fn stub_claim(
     .into_response()
 }
 
+async fn stub_resident_cli_launch(
+    axum::extract::State(stub): axum::extract::State<ClaimStub>,
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    assert_eq!(headers["x-elastos-home-token"], stub.grant.as_str());
+    assert_eq!(headers.get_all("x-elastos-home-token").iter().count(), 1);
+    for name in ["origin", "referer", "sec-fetch-site", "cookie"] {
+        assert!(!headers.contains_key(name), "{name}");
+    }
+    assert_eq!(body, json!({"cid": "<staged-cid>"}));
+    axum::Json(json!({"id": "resident-test", "unrelated": "excluded"}))
+}
+
+#[tokio::test]
+async fn resident_launch_command_uses_its_minted_grant_without_page_provenance() {
+    let request_id = "0123456789abcdef0123456789abcdef".to_string();
+    let claims = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let url = serve_claim_stub(ClaimStub {
+        request_id: request_id.clone(),
+        claim_request_id: request_id,
+        expires_at: unix_now() + 60,
+        grant: "cli-owned-grant".into(),
+        hang_first: 0,
+        claims: claims.clone(),
+    })
+    .await;
+    let result =
+        super::super::gateway_home_cli_mint::launch_home_cli_resident(&url, "<staged-cid>")
+            .await
+            .unwrap();
+    assert_eq!(result, json!({"id": "resident-test"}));
+    assert_eq!(claims.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 async fn serve_claim_stub(stub: ClaimStub) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1876,6 +1911,10 @@ async fn serve_claim_stub(stub: ClaimStub) -> String {
             axum::routing::post(stub_request),
         )
         .route("/api/home/cli-mint/claim", axum::routing::post(stub_claim))
+        .route(
+            "/api/apps/home/launch/resident",
+            axum::routing::post(stub_resident_cli_launch),
+        )
         .with_state(stub);
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();

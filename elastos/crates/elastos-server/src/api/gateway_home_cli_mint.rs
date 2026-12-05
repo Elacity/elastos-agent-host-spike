@@ -1478,6 +1478,43 @@ pub fn finish_cli_launch_token_command(
     anyhow::bail!("{}", String::from_utf8_lossy(&stderr).trim_end())
 }
 
+/// The terminal owns a separate, owner-approved launch grant. Browser
+/// provenance stays with the Home page; this grant covers only launch.
+pub async fn launch_home_cli_resident(
+    api_url: &str,
+    cid: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let base = crate::local_http::LoopbackHttpBaseUrl::parse(api_url.trim())?;
+    let grant = request_and_wait_for_exported_home_cli_grant(base.as_str()).await?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(75))
+        .build()?;
+    let response = client
+        .post(base.join("/api/apps/home/launch/resident")?)
+        .header("x-elastos-home-token", grant)
+        .json(&serde_json::json!({"cid": cid}))
+        .send()
+        .await?;
+    // Keep authority and untrusted response bodies out of terminal errors.
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await?;
+        let reason = match body.as_str() {
+            "bundle_trust_set_empty" => "bundle_trust_set_empty",
+            "bundle_signature_not_accepted" => "bundle_signature_not_accepted",
+            _ => "Open Home to check the staged app and retry",
+        };
+        anyhow::bail!("Resident launch failed (HTTP {status}): {reason}");
+    }
+    let result: serde_json::Value = response.json().await?;
+    let id = result["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Resident launch response has no id"))?;
+    Ok(serde_json::json!({"id": id}))
+}
+
 pub async fn run_exported_home_cli_launch_grant(data_dir: &Path) -> anyhow::Result<()> {
     let api_url = cli_mint_api_url(data_dir)?;
     let waited = request_and_wait_for_exported_home_cli_grant(&api_url).await;

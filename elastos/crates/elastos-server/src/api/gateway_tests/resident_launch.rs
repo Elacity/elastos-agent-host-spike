@@ -136,38 +136,26 @@ async fn stage(stager: &Runtime, root: &Path, name: &str, v2: bool) -> String {
     cid
 }
 
-// Exercise the curl headers printed by init against the real gateway admission path.
-fn printed_owner_request(token: &str) -> axum::http::request::Builder {
-    let instructions = crate::init::bus2_launch_instructions();
-    let launch = instructions
-        .split("curl --fail-with-body -X POST ")
-        .nth(1)
-        .unwrap()
-        .split("--data-raw")
-        .next()
-        .unwrap();
-    let mut request = Request::builder().header(HOST, "localhost:61180");
-    for header in launch.split("-H ").skip(1) {
-        let quote = header.chars().next().unwrap();
-        let header = header[1..].split(quote).next().unwrap();
-        let (name, value) = header.split_once(": ").unwrap();
-        let value = value
-            .replace("$HOME_URL", "http://localhost:61180")
-            .replace("$HOME_OWNER_TOKEN", token);
-        request = request.header(name, value);
-    }
-    request
+// Page admission stays separate from the command-line grant path.
+fn page_owner_request(token: &str) -> axum::http::request::Builder {
+    Request::builder()
+        .header(HOST, "localhost:61180")
+        .header("x-elastos-home-token", token)
+        .header("Origin", "http://localhost:61180")
+        .header("Referer", "http://localhost:61180/home/")
+        .header("Sec-Fetch-Site", "same-origin")
 }
 
 #[tokio::test]
-async fn printed_init_owner_headers_pass_gateway_router() {
+async fn resident_page_owner_headers_pass_gateway_router() {
     let root = tempfile::tempdir().unwrap();
     let owner = passkey_authority(root.path());
     let app = gateway_router(test_state(root.path()));
     for page_context in [true, false] {
-        let mut request = printed_owner_request(&owner.home_token)
+        let mut request = page_owner_request(&owner.home_token)
             .method("POST")
             .uri("/api/apps/home/launch/resident")
+            .header(CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"cid":"bafy-invalid"}"#))
             .unwrap();
         if !page_context {
@@ -198,7 +186,7 @@ async fn post_gateway(
     let mut req = if cli {
         Request::builder().header(HOST, "localhost:61180")
     } else {
-        let mut request = printed_owner_request(token.unwrap_or_default());
+        let mut request = page_owner_request(token.unwrap_or_default());
         request
             .headers_mut()
             .unwrap()

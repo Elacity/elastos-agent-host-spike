@@ -620,6 +620,12 @@ impl Drop for LoggingSuppressionGuard {
     }
 }
 
+pub(crate) async fn launch_resident(home_url: &str, cid: &str) -> anyhow::Result<()> {
+    let result = elastos_server::api::gateway::launch_home_cli_resident(home_url, cid).await?;
+    println!("{}", serde_json::to_string(&result)?);
+    Ok(())
+}
+
 pub(crate) async fn run(status: bool, json: bool, cli_launch_token: bool) -> anyhow::Result<()> {
     if cli_launch_token {
         return elastos_server::api::gateway::run_exported_home_cli_launch_grant(

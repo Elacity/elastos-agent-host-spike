@@ -354,6 +354,14 @@ enum Commands {
         /// Refuse an exported Home CLI grant. The process environment is not a mint
         #[arg(long, conflicts_with_all = &["status", "json"])]
         cli_launch_token: bool,
+
+        /// Request owner approval in Home, then launch a staged resident CID
+        #[arg(long, requires = "home_url", conflicts_with_all = &["browser", "status", "json", "cli_launch_token"])]
+        launch_cid: Option<String>,
+
+        /// Local Home origin that receives the owner-approved CLI request
+        #[arg(long, requires = "launch_cid")]
+        home_url: Option<String>,
     },
 
     #[command(name = "__update-controller", hide = true)]
@@ -1419,6 +1427,8 @@ async fn run() -> anyhow::Result<()> {
         status: false,
         json: false,
         cli_launch_token: false,
+        launch_cid: None,
+        home_url: None,
     });
     if matches!(&command, Commands::Home { browser: true, .. }) {
         // A pending Home restart belongs to the retained controller; this execs it.
@@ -1507,9 +1517,15 @@ async fn run() -> anyhow::Result<()> {
             status,
             json,
             cli_launch_token,
+            launch_cid,
+            home_url,
         } => {
             if browser {
                 return gateway_entry::run_browser_home().await;
+            }
+            if let Some(cid) = launch_cid {
+                let url = home_url.ok_or_else(|| anyhow::anyhow!("--home-url is required"))?;
+                return home_cmd::launch_resident(&url, &cid).await;
             }
             return home_cmd::run(status, json, cli_launch_token).await;
         }
@@ -2891,9 +2907,38 @@ mod tests {
                 browser: false,
                 status: false,
                 json: false,
-                cli_launch_token: false
+                cli_launch_token: false,
+                launch_cid: None,
+                home_url: None
             })
         ));
+        let launch = super::Cli::try_parse_from([
+            "elastos",
+            "home",
+            "--launch-cid",
+            "staged-cid",
+            "--home-url",
+            "http://localhost:61883",
+        ])
+        .unwrap();
+        assert!(
+            matches!(launch.command, Some(super::Commands::Home { launch_cid: Some(cid), home_url: Some(url), .. }) if cid == "staged-cid" && url == "http://localhost:61883")
+        );
+        for args in [
+            vec!["elastos", "home", "--launch-cid", "staged-cid"],
+            vec!["elastos", "home", "--home-url", "http://localhost:61883"],
+            vec![
+                "elastos",
+                "home",
+                "--launch-cid",
+                "staged-cid",
+                "--home-url",
+                "http://localhost:61883",
+                "--browser",
+            ],
+        ] {
+            assert!(super::Cli::try_parse_from(args).is_err());
+        }
         let browser = super::Cli::try_parse_from(["elastos", "home", "--browser"]).unwrap();
         assert!(matches!(
             browser.command,
