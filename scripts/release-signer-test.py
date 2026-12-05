@@ -2112,6 +2112,20 @@ class CapsuleRecordTests(unittest.TestCase):
                         S.walk_installed_folder("unused", contents, {"extract_path": extract_path},
                                                 install_path, "tool", {}, {}, False)
 
+    def test_bundle_walk_spools_on_the_custodian_scratch_volume(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            scratch = Path(temporary)
+            archive = self.gzip_tar([("pkg/tool", b"binary", "file")])
+            with mock.patch.object(S.tempfile, "TemporaryDirectory", wraps=tempfile.TemporaryDirectory) as directory:
+                with mock.patch.object(S.tempfile, "TemporaryFile", wraps=tempfile.TemporaryFile) as spool:
+                    with mock.patch.object(S.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=S.raw_cid(b"folder"))):
+                        S.walk_installed_folder(Path(sys.executable).resolve(), archive, {"extract_path": "pkg", "cid": S.raw_cid(archive),
+                                                "checksum": "sha256:" + S.sha256(archive)},
+                                                "bin/tool", "tool", {}, {}, False, temp_parent=scratch)
+            self.assertEqual(directory.call_args.kwargs["dir"], scratch)
+            self.assertEqual(spool.call_args.kwargs["dir"].parent, scratch)
+            self.assertEqual(list(scratch.iterdir()), [])
+
     def test_custodian_requires_a_pinned_helper_before_reading_capsules(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -2120,6 +2134,59 @@ class CapsuleRecordTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "helper hash differs"):
                 S.bind_bundle_cids({"external": {}}, lambda name: self.fail("candidate read"), input_root=root,
                     helper_pin={"path": str(SOURCE.resolve()), "sha256": "0" * 64})
+
+    def test_custodian_refuses_direct_linked_or_writable_helper(self):
+        # Trusted pins need protected ancestors, so use a private source sibling.
+        with tempfile.TemporaryDirectory(dir=SOURCE.parent.parent) as temporary:
+            root = Path(temporary).resolve()
+            helper = root / "bundle-cid"
+            helper.write_bytes(b"#!/bin/sh\nexit 0\n")
+            helper.chmod(0o500)
+            pin = {"path": str(helper), "sha256": S.sha256(helper.read_bytes())}
+            alias = root / "alias"
+            os.link(helper, alias)
+            with self.assertRaisesRegex(ValueError, "regular unlinked file required"):
+                S.bind_bundle_cids({"external": {}}, None, input_root=root / "input", helper_pin=pin)
+            alias.unlink()
+            for mode in (0o757, 0o775):
+                helper.chmod(mode)
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "unprotected"):
+                    S.bind_bundle_cids({"external": {}}, None, input_root=root / "input", helper_pin=pin)
+
+    def test_build_helper_group_writes_require_a_user_private_group(self):
+        spec = importlib.util.spec_from_file_location("provenance", SOURCE.with_name("release-provenance.py"))
+        provenance = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(provenance)
+        with tempfile.TemporaryDirectory(dir=SOURCE.parent.parent) as temporary:
+            helper = Path(temporary).resolve() / "bundle-cid"
+            helper.write_bytes(b"#!/bin/sh\nexit 0\n")
+            helper.chmod(0o775)
+            with mock.patch.object(provenance.S, "user_private_group", return_value=False):
+                with self.assertRaisesRegex(ValueError, "unprotected"):
+                    provenance.source_bundle_cid(helper)
+            with mock.patch.object(provenance.S, "user_private_group", return_value=True):
+                dest = helper.parent / "tools/bundle-cid"
+                provenance.stage_bundle_cid(helper, dest)
+                self.assertEqual(dest.stat().st_mode & 0o777, 0o500)
+                self.assertEqual(dest.stat().st_nlink, 1)
+
+    def test_helper_staging_refuses_a_source_write_during_copy(self):
+        spec = importlib.util.spec_from_file_location("provenance", SOURCE.with_name("release-provenance.py"))
+        provenance = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(provenance)
+        with tempfile.TemporaryDirectory(dir=SOURCE.parent.parent) as temporary:
+            helper = Path(temporary).resolve() / "bundle-cid"
+            helper.write_bytes(b"#!/bin/sh\nexit 0\n")
+            helper.chmod(0o700)
+            real_fchmod = os.fchmod
+
+            def concurrent_write(fd, mode):
+                real_fchmod(fd, mode)
+                helper.write_bytes(b"#!/bin/sh\nexit 1 # concurrent build\n")
+
+            with mock.patch.object(provenance.os, "fchmod", side_effect=concurrent_write):
+                with self.assertRaisesRegex(ValueError, "changed during snapshot"):
+                    provenance.stage_bundle_cid(helper, helper.parent / "tools/bundle-cid")
 
     def test_archive_digest_is_checked_before_decompression(self):
         archive = b"unattested and not gzip"

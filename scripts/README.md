@@ -201,8 +201,12 @@ inputs under the local heavy-build lease:
 
 The coordinator uses `ELASTOS_BUNDLE_CID_BIN` to select its reviewed helper
 when installed outside the source tree. `scripts/release-publish.sh prepare`
-passes that helper into the clean source worktree. `scripts/release-publish.sh
-policy VERSION SIGNER KEY OPENSSL BUNDLE_CID` pins the same helper in
+checks the source helper and copies its bytes into the version's private
+`tools/bundle-cid` path with one link and owner-only access. Cargo's hard-linked
+build output is accepted as the source. The copy's path and SHA-256 are pinned
+in `run.json`, and the copy is passed into the clean source worktree.
+`scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL BUNDLE_CID`
+uses the copy's path printed by prepare and pins the same helper in
 `policy.json` as `bundle_cid: {path, sha256}`, outside candidate inputs. The
 signer refuses a policy without that pin. Each signed
 capsule record uses schema `elastos.capsule.record/v2` and binds both the archive

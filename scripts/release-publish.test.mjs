@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, statSync, symlinkSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -591,7 +591,7 @@ function policy(f, version) {
   const signer = realpathSync(signerPath);
   const key = realpathSync(keyPath);
   const openssl = run('which', ['openssl']).stdout.trim();
-  const helper = realpathSync(join(f.root, 'repo/elastos/target/debug/bundle-cid'));
+  const helper = realpathSync(join(f.root, `work/${version}/tools/bundle-cid`));
   return spawnSync('bash', [f.script, 'policy', version, signer, key, openssl, helper], { encoding: 'utf8', env: f.env });
 }
 
@@ -605,7 +605,7 @@ test('policy prints the prepared source, package run and develop CI run', t => {
   assert.match(result.stdout, /Develop CI run: 456 https:\/\/github.com\/elastos\/elastos-runtime\/actions\/runs\/456/);
   const pinned = JSON.parse(readFileSync(join(f.root, 'work/1.2.3-alpha.1/policy.json')));
   assert.deepEqual([pinned.channel, pinned.develop_oid, pinned.tag], ['canary', commit, undefined]);
-  const helper = realpathSync(join(f.root, 'repo/elastos/target/debug/bundle-cid'));
+  const helper = realpathSync(join(f.root, 'work/1.2.3-alpha.1/tools/bundle-cid'));
   assert.equal(readFileSync(f.env.ARGUMENT_LOG + '.helper', 'utf8'), helper);
   assert.deepEqual(pinned.bundle_cid, { path: helper, sha256: sha(readFileSync(helper)) });
 });
@@ -625,9 +625,95 @@ test('prepare passes an operator helper into unsigned preparation', t => {
   writeFileSync(custom, '#!/bin/sh\nprintf "bafybei-custom\\n"\n', { mode: 0o755 });
   const result = f.prepare('1.2.3-alpha.1', ['aarch64-darwin'], { ELASTOS_BUNDLE_CID_BIN: custom });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(readFileSync(f.env.ARGUMENT_LOG + '.helper', 'utf8'), realpathSync(custom));
+  const staged = realpathSync(join(f.root, 'work/1.2.3-alpha.1/tools/bundle-cid'));
+  assert.equal(readFileSync(f.env.ARGUMENT_LOG + '.helper', 'utf8'), staged);
   const record = JSON.parse(readFileSync(join(f.root, 'work/1.2.3-alpha.1/run.json')));
-  assert.deepEqual(record.bundle_cid, { path: realpathSync(custom), sha256: sha(readFileSync(custom)) });
+  assert.deepEqual(record.bundle_cid, { path: staged, sha256: sha(readFileSync(custom)) });
+});
+
+test('Cargo hard-linked helper prepares, pins and binds through the custodian', t => {
+  const f = fixture(t);
+  const built = join(f.root, 'repo', 'elastos/target/debug/bundle-cid');
+  const cidResult = run('python3', ['-I', '-S', '-c', `import importlib.util,sys
+spec=importlib.util.spec_from_file_location('s',sys.argv[1]); S=importlib.util.module_from_spec(spec); spec.loader.exec_module(S)
+print(S.raw_cid(b'fixture'))`, join(f.root, 'repo/scripts/release-signer.py')]);
+  writeFileSync(built, `#!/bin/sh\nprintf '%s\\n' '${cidResult.stdout.trim()}'\n`);
+  linkSync(built, built + '-deps');
+  assert.equal(statSync(built).nlink, 2);
+  const prepared = f.prepare();
+  assert.equal(prepared.status, 0, prepared.stderr);
+  const result = policy(f, '1.2.3-alpha.1');
+  assert.equal(result.status, 0, result.stderr);
+  const work = join(f.root, 'work/1.2.3-alpha.1');
+  const pin = JSON.parse(readFileSync(join(work, 'policy.json'))).bundle_cid;
+  assert.equal(pin.path, join(work, 'tools/bundle-cid'));
+  assert.equal(statSync(pin.path).nlink, 1);
+  assert.equal(statSync(pin.path).mode & 0o777, 0o500);
+  assert.equal(statSync(dirname(pin.path)).mode & 0o777, 0o700);
+  // A real file walk makes the installed signer execute the pinned helper.
+  const python = `import importlib.util, json, pathlib, sys
+spec = importlib.util.spec_from_file_location('signer', sys.argv[1])
+S = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(S)
+policy = json.loads(pathlib.Path(sys.argv[2]).read_text())
+archive = b'fixture capsule bytes'
+manifest = {'external': {'tool': {'install_path': 'bin/tool', 'platforms': {'*': {
+    'release_path': 'tool', 'checksum': 'sha256:' + S.sha256(archive), 'size': len(archive)}}}}}
+# The fixture helper returns a valid raw CID, allowing the full binding path.
+result = S.bind_bundle_cids(manifest, lambda _: archive, helper_pin=policy['bundle_cid'],
+    input_root=pathlib.Path(sys.argv[3]))
+assert result['external']['tool']['platforms']['*']['bundle_cid'] == S.raw_cid(b'fixture')
+`;
+  run('python3', ['-I', '-S', '-c', python, join(f.root, 'repo/scripts/release-signer.py'), join(work, 'policy.json'), join(work, 'unsigned')]);
+});
+
+for (const kind of ['world-writable', 'symlink']) {
+  test(`prepare refuses a ${kind} source helper before creating work`, t => {
+    const f = fixture(t);
+    const built = join(f.root, 'repo', 'elastos/target/debug/bundle-cid');
+    if (kind === 'symlink') {
+      const bytes = readFileSync(built);
+      rmSync(built);
+      writeFileSync(built + '-real', bytes, { mode: 0o755 });
+      symlinkSync(built + '-real', built);
+    } else {
+      chmodSync(built, 0o757);
+    }
+    const result = f.prepare();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.equal(existsSync(join(f.root, 'work/1.2.3-alpha.1')), false);
+  });
+}
+
+for (const privateGroup of [false, true]) {
+  test(`prepare handles 0775 build sources with private group = ${privateGroup}`, t => {
+    const f = fixture(t);
+    const provenance = join(f.root, 'repo/scripts/release-provenance.py');
+    // Model both NSS group layouts on every host, through the real prepare path.
+    writeFileSync(provenance, readFileSync(provenance, 'utf8').replace('spec.loader.exec_module(S)',
+      `spec.loader.exec_module(S)\nS.user_private_group = lambda uid, gid: ${privateGroup ? 'True' : 'False'}`));
+    chmodSync(join(f.root, 'repo/elastos/target/debug/bundle-cid'), 0o775);
+    const result = f.prepare();
+    if (privateGroup) {
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(statSync(join(f.root, 'work/1.2.3-alpha.1/tools/bundle-cid')).mode & 0o777, 0o500);
+    } else {
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /unprotected/);
+      assert.equal(existsSync(join(f.root, 'work/1.2.3-alpha.1')), false);
+    }
+  });
+}
+
+test('policy refuses a staged helper with a second link', t => {
+  const f = fixture(t);
+  const prepared = f.prepare();
+  assert.equal(prepared.status, 0, prepared.stderr);
+  const staged = join(f.root, 'work/1.2.3-alpha.1/tools/bundle-cid');
+  linkSync(staged, staged + '-alias');
+  const result = policy(f, '1.2.3-alpha.1');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /regular unlinked file required/);
 });
 
 test('policy refuses a helper prepare did not use', t => {
@@ -1001,7 +1087,7 @@ test('prepare admits the custodian Community output the approved source pins and
 function assertUnsignable(f) {
   const manifest = JSON.parse(readFileSync(join(f.root, 'work/1.2.3-alpha.1/unsigned/signing-input.json')));
   assert.equal('provenance' in manifest, false);
-  const helper = realpathSync(join(f.root, 'repo/elastos/target/debug/bundle-cid'));
+  const helper = realpathSync(join(f.root, 'work/1.2.3-alpha.1/tools/bundle-cid'));
   const policy = spawnSync('bash', [f.script, 'policy', '1.2.3-alpha.1', '/fixture/signer.py', '/fixture/key', '/fixture/openssl', helper],
     { encoding: 'utf8', env: f.env });
   assert.notEqual(policy.status, 0);
@@ -1088,7 +1174,7 @@ test('the printed seed download and signing commands keep the GitHub token out o
   writeFileSync(keyPath, 'fixture key');
   const signer = realpathSync(signerPath);
   const key = realpathSync(keyPath);
-  const helper = realpathSync(join(f.root, 'repo/elastos/target/debug/bundle-cid'));
+  const helper = realpathSync(join(f.root, 'work/1.2.3-alpha.1/tools/bundle-cid'));
   const printedPolicy = run('bash', [f.script, 'policy', '1.2.3-alpha.1', signer, key, run('which', ['openssl']).stdout.trim(), helper], { env }).stdout;
   const launch = printedPolicy.trim().split('\n').at(-1);
   const signed = spawnSync('bash', ['-c', launch], { encoding: 'utf8', cwd: f.root, env });

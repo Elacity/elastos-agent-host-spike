@@ -288,10 +288,13 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    (cd elastos && cargo build --locked -p elastos-bundle-identity --bin bundle-cid)
    ```
 
-   prepare passes `elastos/target/debug/bundle-cid` into the clean worktree as
-   `ELASTOS_BUNDLE_CID_BIN`. Set `ELASTOS_BUNDLE_CID_BIN` when that helper is
-   installed outside this clone. prepare refuses when the file is missing, so
-   the worktree's empty `target/` directory is not used as the helper.
+   prepare checks `elastos/target/debug/bundle-cid` and copies its bytes into
+   the private `tools/bundle-cid` path under the version's work directory.
+   This executable copy has one link and owner-only access, including when Cargo
+   hard-links its build output. prepare pins the copy's path and SHA-256 and
+   passes it into the clean worktree as `ELASTOS_BUNDLE_CID_BIN`.
+   Set `ELASTOS_BUNDLE_CID_BIN` to select a reviewed source helper outside this
+   clone. prepare checks its ownership and permissions before creating work.
    `publish-release.sh` requires the same helper before it attaches CIDs. Prepare then binds the Community
    network: with `RELEASE_COMMUNITY_DIR`, the custodian's pin must equal the
    source pin and name the exact startup-file bytes, network ID and signer set

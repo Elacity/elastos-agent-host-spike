@@ -577,7 +577,7 @@ def bind_archive_cid(info, name):
     cid_info(info["bundle_cid"])
 
 
-def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=None):
+def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=None, temp_parent=None):
     """Name installed folder bytes, including setup's deterministic receipts.
 
     A walkable row gets its folder CID, including the receipts setup writes.
@@ -631,7 +631,7 @@ def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=Non
                 if not capsule and len(archive) > MAX_FILE:
                     bind_archive_cid(info, str(name))
                     continue
-                walked = walk_installed_folder(helper, archive, info, install_path, str(name), entry, component, capsule)
+                walked = walk_installed_folder(helper, archive, info, install_path, str(name), entry, component, capsule, temp_parent=temp_parent)
                 if walked is PAST_WALK_BUDGET or walked is None:
                     require(walked is PAST_WALK_BUDGET or not capsule,
                             "capsule tree has no folder CID: " + str(name))
@@ -708,10 +708,10 @@ def check_capsule_usage(entries, total):
     require(total <= MAX_CAPSULE_BYTES, "bundle archive unpacked bytes limit: capsule")
 
 
-def walk_installed_folder(helper, archive, info, install_path, name, entry, component, capsule):
+def walk_installed_folder(helper, archive, info, install_path, name, entry, component, capsule, *, temp_parent=None):
     """The helper's folder CID, ``PAST_WALK_BUDGET`` for a tree over the
     byte or per-file leaf budget, or None for an unwalkable host tool."""
-    with tempfile.TemporaryDirectory(prefix="elastos-bundle-cid-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="elastos-bundle-cid-", dir=temp_parent) as temporary:
         root = Path(temporary)
         if info.get("extract_path"):
             relative_path(info["extract_path"])
@@ -722,7 +722,7 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
             required_free = stream_limit + 2 * 1024**3
             require(shutil.disk_usage(root).free >= required_free,
                     f"bundle extraction needs {required_free} bytes free (stream limit {stream_limit} plus 2 GiB reserve)")
-            with tempfile.TemporaryFile() as unpacked:
+            with tempfile.TemporaryFile(dir=root) as unpacked:
                 length = 0
                 with gzip.GzipFile(fileobj=io.BytesIO(archive)) as compressed:
                     while chunk := compressed.read(min(1024**2, stream_limit + 1 - length)):
@@ -1098,7 +1098,7 @@ def verify_release_provenance(policy, manifest, records, root_fd, fetch, scratch
         bind_component_cids(merge_components(parse_json(template), platform_components),
                             {name: record["cid"] for name, record in records.items()}),
         read_attested_artifact,
-        helper_pin=policy.get("bundle_cid"), input_root=input_root))
+        helper_pin=policy.get("bundle_cid"), input_root=input_root, temp_parent=scratch))
     for name in generated:
         require(name in records, "release components required: " + name)
         data = regular_bytes(relative_path(name), MAX_JSON, root_fd=root_fd)

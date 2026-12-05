@@ -11,7 +11,7 @@
 #   scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL BUNDLE_CID
 #       Write the exact signer policy for that unsigned input and print the
 #       signing command. SIGNER is the installed release-signer.py copy.
-#       BUNDLE_CID is the helper prepare passed as ELASTOS_BUNDLE_CID_BIN.
+#       BUNDLE_CID is the private tools/bundle-cid copy printed by prepare.
 #   scripts/release-publish.sh seed VERSION SIGNED_DIR
 #       Print the seed import sequence for that signed set. It uses the seed's
 #       installed Runtime and provider.
@@ -178,7 +178,7 @@ work_dir() { printf '%s/%s\n' "$WORK_ROOT" "$1"; }
 
 prepare() {
     [[ $# -ge 2 && "$1" =~ ^[1-9][0-9]*$ ]] || die "usage: prepare RUN_ID VERSION [PLATFORM ...]"
-    local run="$1" version="$2" work id digest name commit="" tree="" did state platform input artifact_commit pair="" ci_run approval_json run_attempt artifact_attempt proof_id proof_digest proof_attempt receipts='[]' channel tag='null' bundle_cid="" bundle_cid_sha=""
+    local run="$1" version="$2" work id digest name commit="" tree="" did state platform input artifact_commit pair="" ci_run approval_json run_attempt artifact_attempt proof_id proof_digest proof_attempt receipts='[]' channel tag='null' bundle_cid="" bundle_cid_sha="" source_helper=""
     channel=$(release_channel "$version")
     shift 2
     local platforms=("$@") args=() seen=" "
@@ -191,19 +191,24 @@ prepare() {
     [[ "$seen" == *" aarch64-darwin "* ]] || die "operator Mac inputs must include aarch64-darwin"
     [[ "$channel" == canary || ${#platforms[@]} == 3 ]] || die "stable $version needs all three platforms"
     need_env RELEASE_SEED RELEASE_SEED_DATA
-    bundle_cid=$(bundle_cid_helper)
-    bundle_cid_sha=$(sha "$bundle_cid")
+    source_helper=$(bundle_cid_helper)
     local community=()
     if [[ -n "${RELEASE_COMMUNITY_DIR:-}" ]]; then
         [[ -d "$RELEASE_COMMUNITY_DIR" ]] || die "RELEASE_COMMUNITY_DIR is not a directory: $RELEASE_COMMUNITY_DIR"
         community=(--community "$(realpath "$RELEASE_COMMUNITY_DIR")")
     fi
     approval_json=$(provenance approval) || die "independent approval refused"
+    provenance check-bundle-cid --source "$source_helper" || die "bundle CID source helper refused"
     checked_update_pin "$run" "$version" "$(jq -r .source.commit <<< "$approval_json")"
     run_attempt=$(provenance run --run "$run") || die "package producer refused"
     work=$(work_dir "$version")
     [[ ! -e "$work" ]] || die "$work exists; remove it to prepare again"
     mkdir -p "$work/state" "$work/data"
+    local staged_helper
+    staged_helper=$(provenance stage-bundle-cid --source "$source_helper" --dest "$work/tools/bundle-cid") \
+        || die "bundle CID helper staging refused"
+    bundle_cid_sha=${staged_helper##* }
+    bundle_cid=${staged_helper% *}
     # Check the delivery identities first: seconds, while the platform inputs below
     # take hours to download (#319).
     curl -fsS --max-time 20 "$ORIGIN/.well-known/elastos/carrier-bootstrap.json?role=publisher" > "$work/bootstrap.json"
@@ -318,7 +323,8 @@ policy() {
     [[ "$signer" == "$2" && "$key" == "$3" ]] || die "SIGNER and KEY must be canonical absolute paths"
     [[ "$bundle_cid" == "$5" && -f "$bundle_cid" && ! -L "$bundle_cid" && -x "$bundle_cid" ]] \
         || die "BUNDLE_CID must be a canonical absolute executable"
-    bundle_cid_sha=$(sha "$bundle_cid")
+    bundle_cid_sha=$(provenance verify-bundle-cid --source "$bundle_cid" --work "$work") \
+        || die "BUNDLE_CID protection refused"
     [[ "$(jq -r '[.bundle_cid.path, .bundle_cid.sha256] | join(" ")' "$work/run.json")" == "$bundle_cid $bundle_cid_sha" ]] \
         || die "BUNDLE_CID differs from the helper prepare used"
     develop=$(gh api "repos/$REPO/git/ref/heads/develop" --jq .object.sha)
