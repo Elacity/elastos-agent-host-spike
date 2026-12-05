@@ -12158,6 +12158,8 @@ mod tests {
     /// past the limit, then refused.
     #[test]
     fn archive_expansion_stops_reading_an_entry_larger_than_it_declares() {
+        #[cfg(unix)]
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let mut expansion = ArchiveExpansion::new("Lies.zip");
         let mut body = std::io::Read::take(std::io::repeat(0), MAX_ARCHIVE_ENTRY_BYTES + 10);
         let message = expansion
@@ -12694,6 +12696,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ELASTOS_LIVE_IPFS_PROVIDER_BIN and ELASTOS_LIVE_IPFS_DATA_DIR"]
     async fn library_live_ipfs_publish_provider_route_smoke() {
+        let heavy = crate::test_support::enter_heavy_test().await;
         let Ok(ipfs_provider_bin) = std::env::var("ELASTOS_LIVE_IPFS_PROVIDER_BIN") else {
             eprintln!("skipping live Library publish smoke: ELASTOS_LIVE_IPFS_PROVIDER_BIN unset");
             return;
@@ -12715,20 +12718,28 @@ mod tests {
             ipfs_data_dir.display()
         );
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = Arc::new(tempfile::tempdir().unwrap());
         let registry = Arc::new(ProviderRegistry::new());
         let ipfs_config = elastos_runtime::provider::BridgeProviderConfig {
             base_path: ipfs_data_dir.to_string_lossy().to_string(),
             ..Default::default()
         };
         let bridge = Arc::new(
-            elastos_runtime::provider::ProviderBridge::spawn(
-                &crate::test_support::fixture_executable(&ipfs_provider_bin),
-                ipfs_config,
+            crate::test_support::on_provider_runtime(
+                elastos_runtime::provider::ProviderBridge::spawn(
+                    &crate::test_support::fixture_executable(&ipfs_provider_bin),
+                    ipfs_config,
+                ),
             )
             .await
             .expect("spawn live ipfs-provider"),
         );
+        let settling = bridge.clone();
+        let dir_hold = dir.clone();
+        heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+            drop(dir_hold);
+        });
         let ipfs_provider: Arc<dyn Provider> = Arc::new(
             elastos_runtime::provider::CapsuleProvider::with_scheme(Arc::clone(&bridge), "ipfs"),
         );

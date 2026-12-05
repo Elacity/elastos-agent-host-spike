@@ -11164,6 +11164,8 @@ mod tests {
 
     #[test]
     fn carrier_cid_check_streams_file_above_64_mib() {
+        #[cfg(unix)]
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         use std::io::{Seek, SeekFrom};
 
         // Kubo 0.42.0, with the same pinned recipe as the 0.40.1 vectors:

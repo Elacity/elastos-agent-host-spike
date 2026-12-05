@@ -34,6 +34,7 @@ fn operator_project() -> String {
 struct RealFixture {
     fixture: Fixture,
     helper: std::process::Child,
+    _heavy: crate::test_support::HeavyTestPermit,
 }
 impl std::ops::Deref for RealFixture {
     type Target = Fixture;
@@ -62,7 +63,11 @@ impl Drop for RealFixture {
     }
 }
 
-async fn production_exit(data: &std::path::Path) -> Arc<dyn Provider> {
+async fn production_exit(
+    heavy: &crate::test_support::HeavyTestPermit,
+    data: &std::path::Path,
+    dir_hold: Option<Arc<tempfile::TempDir>>,
+) -> Arc<dyn Provider> {
     let binary = std::env::var_os("ELASTOS_WALLETCONNECT_TEST_EXIT_PROVIDER")
         .expect("set the real exit-provider binary path");
     let platform = crate::setup::detect_platform();
@@ -71,19 +76,26 @@ async fn production_exit(data: &std::path::Path) -> Arc<dyn Provider> {
     // Home the way production admits a native provider.
     let checked =
         crate::binaries::checked_native_provider_with_data_dir(data, std::path::Path::new(&binary));
-    let bridge = ProviderBridge::spawn(
+    let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
         &checked,
         BridgeProviderConfig {
             extra: crate::setup::walletconnect::exit_config(Value::Null, Some(&config), false),
             ..Default::default()
         },
-    )
+    ))
     .await
     .expect("real exit-provider accepts the generated config");
-    Arc::new(CapsuleProvider::with_scheme(Arc::new(bridge), "exit"))
+    let bridge = Arc::new(bridge);
+    let settling = bridge.clone();
+    heavy.on_release(async move {
+        let _ = settling.shutdown().await;
+        drop(dir_hold);
+    });
+    Arc::new(CapsuleProvider::with_scheme(bridge, "exit"))
 }
 
 async fn real_fixture(project: &str) -> RealFixture {
+    let heavy = crate::test_support::enter_heavy_test().await;
     let mut f = Fixture::new().await;
     assert!(!f.addr.ends_with(":8090"));
     let config_path = f.data.path().join(WALLETCONNECT_CONFIG_PATH);
@@ -98,7 +110,7 @@ async fn real_fixture(project: &str) -> RealFixture {
             .unwrap();
     let helper_binary = std::env::var_os("ELASTOS_WALLETCONNECT_TEST_LOCAL_EXIT")
         .expect("set the real browser-local-exit binary path");
-    let mut helper = std::process::Command::new(helper_binary)
+    let helper = std::process::Command::new(helper_binary)
         .env(
             "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG",
             helper_config.to_string(),
@@ -109,10 +121,15 @@ async fn real_fixture(project: &str) -> RealFixture {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    let mut f = RealFixture {
+        fixture: f,
+        helper,
+        _heavy: heavy,
+    };
     let ready = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             assert!(
-                helper.try_wait().unwrap().is_none(),
+                f.helper.try_wait().unwrap().is_none(),
                 "local Exit exited before readiness"
             );
             if std::fs::symlink_metadata(helper_config["relay_ipc_path"].as_str().unwrap()).is_ok()
@@ -127,10 +144,13 @@ async fn real_fixture(project: &str) -> RealFixture {
     let registry = f.state.provider_registry.as_ref().unwrap();
     registry.unregister_sub_provider("exit").await.unwrap();
     registry
-        .register_sub_provider("exit", production_exit(f.data.path()).await)
+        .register_sub_provider(
+            "exit",
+            production_exit(&f._heavy, f.data.path(), Some(f.data.clone())).await,
+        )
         .await
         .unwrap();
-    RealFixture { fixture: f, helper }
+    f
 }
 
 // Matches @walletconnect/relay-auth's locked signJWT/encodeIss implementation.
@@ -194,6 +214,7 @@ async fn walletconnect_real_project_opens_through_runtime_and_exit() {
 #[tokio::test]
 #[ignore = "private worker for the real-relay paired recovery test"]
 async fn walletconnect_gateway_process_worker() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     let mut bytes = Vec::new();
     std::io::Read::take(std::io::stdin(), 8192)
         .read_to_end(&mut bytes)
@@ -217,7 +238,7 @@ async fn walletconnect_gateway_process_worker() {
     };
     let registry = Arc::new(ProviderRegistry::new());
     registry
-        .register_sub_provider("exit", production_exit(data).await)
+        .register_sub_provider("exit", production_exit(&heavy, data, None).await)
         .await
         .unwrap();
     state.provider_registry = Some(registry);

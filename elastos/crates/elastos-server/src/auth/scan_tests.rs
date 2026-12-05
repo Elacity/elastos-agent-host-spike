@@ -152,6 +152,7 @@ fn header_budget(files: usize) -> u64 {
 #[cfg(unix)]
 #[test]
 fn start_ready_with_100_mib_envelope_over_64_mib_total_and_1100_files() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     let home = Home::new("person:local:scan-large-home");
     home.write_envelope("Documents/film.mov", &vec![0x11; 100 * MIB]);
     for index in 0..5 {
@@ -286,6 +287,7 @@ fn start_refuses_plaintext_with_names() {
 #[cfg(unix)]
 #[test]
 fn migration_refusals_name_the_file_before_any_write() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     let assert_untouched = |home: &Home, backup_dir: &Path| {
         assert!(!home.journal_exists());
         assert!(!backup_dir.exists());

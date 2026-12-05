@@ -1675,6 +1675,8 @@ fn publish_object_seals_with_epc1_and_writes_object_manifest() {
 
 #[test]
 fn object_directory_verify_streams_a_large_file() {
+    #[cfg(unix)]
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     use std::io::{Seek, SeekFrom, Write};
     let directory = tempfile::tempdir().unwrap();
     let tree = directory.path().join("protected-content/v1");
@@ -1715,6 +1717,8 @@ fn object_directory_verify_streams_a_large_file() {
 
 #[test]
 fn object_framed_staging_sink_hashes_what_it_writes() {
+    #[cfg(unix)]
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     #[derive(Default)]
     struct CountingWriter {
         total: u64,

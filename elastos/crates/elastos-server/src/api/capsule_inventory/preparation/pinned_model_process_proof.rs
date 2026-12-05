@@ -309,6 +309,7 @@ async fn import_streamed_package(
 #[tokio::test]
 #[ignore = "requires explicit pinned ELASTOS_TEST_KUBO_PATH; run before the Qwen import"]
 async fn model_preparation_streamed_bootstrap_matches_directory_cid() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let kubo =
         PathBuf::from(std::env::var_os("ELASTOS_TEST_KUBO_PATH").expect("explicit pinned Kubo"));
     assert!(kubo.is_absolute());
@@ -697,6 +698,7 @@ async fn model_native_qwen35_exact_profile_lifecycle() {
 }
 
 async fn native_exact_profile_lifecycle(model: &'static PinnedModel) {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     use elastos_runtime::provider::{bridge::ProviderConfig, ProviderBridge};
     let platform = crate::setup::detect_platform();
     let weights = model.env_path("PATH").canonicalize().unwrap();
@@ -748,7 +750,7 @@ async fn native_exact_profile_lifecycle(model: &'static PinnedModel) {
     });
     assert_eq!(offer["policy"]["runtime_ms_limit"], 120000);
     let id = offer["id"].as_str().unwrap().to_owned();
-    let root = tempfile::tempdir().unwrap();
+    let root = Arc::new(tempfile::tempdir().unwrap());
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let cleanup_path = root.path().to_owned();
     eprintln!("{name} native proof journal: {}", cleanup_path.display());
@@ -769,10 +771,16 @@ async fn native_exact_profile_lifecycle(model: &'static PinnedModel) {
             .expect("explicit ELASTOS_TEST_MODEL_PROVIDER_PATH proof prerequisite"),
     );
     let bridge = Arc::new(
-        ProviderBridge::spawn(&crate::test_support::fixture_executable(&binary), config.clone())
+        crate::test_support::on_provider_runtime(ProviderBridge::spawn(&crate::test_support::fixture_executable(&binary), config.clone()))
             .await
             .unwrap(),
     );
+    let settling = bridge.clone();
+    let dir_hold = root.clone();
+    _heavy.on_release(async move {
+        let _ = settling.shutdown().await;
+        drop(dir_hold);
+    });
     eprintln!(
         "{name} native Init elapsed_ms={}",
         started.elapsed().as_millis()
@@ -780,7 +788,11 @@ async fn native_exact_profile_lifecycle(model: &'static PinnedModel) {
     let children = Arc::new(Mutex::new(vec![bridge.clone()]));
     let task_children = children.clone();
     // Two independently bounded 120 s runs, plus startup/replay/cleanup margin.
+    let task_heavy = _heavy.clone();
+    let task_root = root.clone();
     let mut task = tokio::spawn(async move {
+        let _heavy = task_heavy;
+        let root = task_root;
         let proof = pinned_runs_and_active_cancel(
             model,
             bridge.clone(),
@@ -792,7 +804,13 @@ async fn native_exact_profile_lifecycle(model: &'static PinnedModel) {
             .shutdown()
             .await
             .expect("native model provider reaped");
-        let restarted = Arc::new(ProviderBridge::spawn(&crate::test_support::fixture_executable(&binary), config).await.unwrap());
+        let restarted = Arc::new(crate::test_support::on_provider_runtime(ProviderBridge::spawn(&crate::test_support::fixture_executable(&binary), config)).await.unwrap());
+        let settling = restarted.clone();
+        let dir_hold = root.clone();
+        _heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+            drop(dir_hold);
+        });
         task_children.lock().unwrap().push(restarted.clone());
         assert_pinned_replay(&restarted, &proof).await;
         proof.active_delta_bytes
@@ -811,7 +829,7 @@ async fn native_exact_profile_lifecycle(model: &'static PinnedModel) {
     for child in owned {
         shutdowns.push(child.shutdown().await);
     }
-    let cleanup = root.close();
+    let cleanup = fs::remove_dir_all(root.path());
     for shutdown in shutdowns {
         shutdown.expect("native proof provider shutdown/reap");
     }
@@ -1122,7 +1140,7 @@ async fn pinned_reply_and_restart(
         local_model_startup_profile(&crate::setup::detect_platform()).unwrap(),
         "startup offer carries this host's Runtime-owned profile"
     );
-    let bridge = Arc::new(ProviderBridge::spawn(&crate::test_support::fixture_executable(binary), config.clone()).await.unwrap());
+    let bridge = Arc::new(crate::test_support::on_provider_runtime(ProviderBridge::spawn(&crate::test_support::fixture_executable(binary), config.clone())).await.unwrap());
     children.lock().unwrap().push(bridge.clone());
     drop(worker);
     let proof = pinned_runs_and_active_cancel(model, bridge.clone(), offer.clone(), deadline).await;
@@ -1136,7 +1154,7 @@ async fn pinned_reply_and_restart(
         .unwrap();
     assert_eq!(restarted_config.extra, config.extra);
     let restarted = Arc::new(
-        ProviderBridge::spawn(&crate::test_support::fixture_executable(binary), restarted_config)
+        crate::test_support::on_provider_runtime(ProviderBridge::spawn(&crate::test_support::fixture_executable(binary), restarted_config))
             .await
             .unwrap(),
     );

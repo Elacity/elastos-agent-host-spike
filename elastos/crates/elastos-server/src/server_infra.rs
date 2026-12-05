@@ -4381,7 +4381,7 @@ fn main() {
         );
     }
 
-    fn did_fixture() -> (TempDir, PathBuf, PathBuf) {
+    fn did_fixture(_heavy: &crate::test_support::HeavyTestPermit) -> (TempDir, PathBuf, PathBuf) {
         let temp = TempDir::new().unwrap();
         let data_dir = temp.path().join("data");
         fs::create_dir_all(&data_dir).unwrap();
@@ -4528,7 +4528,8 @@ fn main() {
 
     #[tokio::test]
     async fn did_unadmitted_bytes_leave_route_storage_and_marker_absent() {
-        let (_temp, data_dir, binary) = did_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (_temp, data_dir, binary) = did_fixture(&_heavy);
         fs::write(&binary, b"changed after the row checksum").unwrap();
         let registry = provider::ProviderRegistry::new();
         let error = start_did_provider(&data_dir, &registry, &[0u8; 32])
@@ -4549,8 +4550,9 @@ fn main() {
     #[cfg(unix)]
     #[tokio::test]
     async fn did_unsigned_and_dev_mode_homes_refuse_before_anything_is_created() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         for dev_mode in [false, true] {
-            let (_temp, data_dir, _) = did_fixture();
+            let (_temp, data_dir, _) = did_fixture(&_heavy);
             fs::remove_file(data_dir.join("sources.json")).unwrap();
             if dev_mode {
                 fs::write(data_dir.join("config.toml"), "dev_mode = true\n").unwrap();
@@ -4588,7 +4590,8 @@ fn main() {
     #[cfg(unix)]
     #[tokio::test]
     async fn did_data_dir_symlink_is_refused_before_storage_creation() {
-        let (temp, data_dir, _) = did_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (temp, data_dir, _) = did_fixture(&_heavy);
         let linked_data_dir = temp.path().join("linked-data");
         std::os::unix::fs::symlink(&data_dir, &linked_data_dir).unwrap();
         let registry = provider::ProviderRegistry::new();
@@ -4615,7 +4618,8 @@ fn main() {
     #[cfg(elastos_unsupported_os_check)]
     #[tokio::test]
     async fn did_os_refusal_keeps_child_and_route_absent() {
-        let (_temp, data_dir, _) = did_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (_temp, data_dir, _) = did_fixture(&_heavy);
         let registry = provider::ProviderRegistry::new();
         let error = start_did_provider_for_server(&data_dir, &registry, &[0u8; 32])
             .await
@@ -4642,12 +4646,22 @@ fn main() {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn did_linux_admitted_row_answers_and_stays_confined() {
-        let (_temp, data_dir, _) = did_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (temp, data_dir, _) = did_fixture(&_heavy);
+        let temp = Arc::new(temp);
         let registry = provider::ProviderRegistry::new();
-        let bridge = start_did_provider(&data_dir, &registry, &[0u8; 32])
-            .await
-            .unwrap_or_else(|error| panic!("{error}; {}", did_probe_failure(&data_dir)))
-            .unwrap();
+        let bridge = crate::test_support::on_provider_runtime(start_did_provider(
+            &data_dir, &registry, &[0u8; 32],
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("{error}; {}", did_probe_failure(&data_dir)))
+        .unwrap();
+        let settling = bridge.clone();
+        let temp_hold = temp.clone();
+        _heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+            drop(temp_hold);
+        });
         assert!(registry
             .registration_for_uri("elastos://did/identity")
             .await
@@ -4686,12 +4700,22 @@ fn main() {
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn did_macos_admitted_row_answers_and_stays_confined() {
-        let (_temp, data_dir, _) = did_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (temp, data_dir, _) = did_fixture(&_heavy);
+        let temp = Arc::new(temp);
         let registry = provider::ProviderRegistry::new();
-        let bridge = start_did_provider(&data_dir, &registry, &[0u8; 32])
-            .await
-            .unwrap_or_else(|error| panic!("{error}; {}", did_probe_failure(&data_dir)))
-            .unwrap();
+        let bridge = crate::test_support::on_provider_runtime(start_did_provider(
+            &data_dir, &registry, &[0u8; 32],
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("{error}; {}", did_probe_failure(&data_dir)))
+        .unwrap();
+        let settling = bridge.clone();
+        let temp_hold = temp.clone();
+        _heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+            drop(temp_hold);
+        });
         assert!(registry
             .registration_for_uri("elastos://did/identity")
             .await
@@ -4719,7 +4743,9 @@ fn main() {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn did_registration_collision_sends_shutdown_and_reaps_child() {
-        let (_temp, data_dir, _) = did_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (temp, data_dir, _) = did_fixture(&_heavy);
+        let temp = Arc::new(temp);
         let registry = provider::ProviderRegistry::new();
         registry
             .register_sub_provider(
@@ -4731,10 +4757,18 @@ fn main() {
             )
             .await
             .unwrap();
-        let error = start_did_provider(&data_dir, &registry, &[0u8; 32])
-            .await
-            .err()
-            .unwrap();
+        let result = crate::test_support::on_provider_runtime(start_did_provider(
+            &data_dir, &registry, &[0u8; 32],
+        ))
+        .await;
+        let settling = result.as_ref().ok().and_then(|bridge| bridge.clone());
+        _heavy.on_release(async move {
+            if let Some(bridge) = settling {
+                let _ = bridge.shutdown().await;
+            }
+            drop(temp);
+        });
+        let error = result.err().unwrap();
         assert!(
             error.to_string().contains("already registered"),
             "{error}; {}",
@@ -4798,7 +4832,9 @@ fn main() {
         })
     }
 
-    fn wallet_fixture() -> (TempDir, PathBuf, PathBuf) {
+    fn wallet_fixture(
+        _heavy: &crate::test_support::HeavyTestPermit,
+    ) -> (TempDir, PathBuf, PathBuf) {
         let temp = TempDir::new().unwrap();
         let data_dir = temp.path().join("data");
         let bin = data_dir.join("bin");
@@ -5041,8 +5077,9 @@ fn main() {
     #[cfg(unix)]
     #[tokio::test]
     async fn wallet_unsigned_and_dev_mode_homes_refuse_before_anything_is_created() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
         for dev_mode in [false, true] {
-            let (_temp, data_dir, _) = wallet_fixture();
+            let (_temp, data_dir, _) = wallet_fixture(&_heavy);
             fs::remove_file(data_dir.join("sources.json")).unwrap();
             if dev_mode {
                 fs::write(data_dir.join("config.toml"), "dev_mode = true\n").unwrap();
@@ -5082,7 +5119,8 @@ fn main() {
 
     #[tokio::test]
     async fn wallet_unadmitted_bytes_leave_route_storage_and_marker_absent() {
-        let (_temp, data_dir, binary) = wallet_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (_temp, data_dir, binary) = wallet_fixture(&_heavy);
         fs::write(&binary, b"changed after the row checksum").unwrap();
         let registry = provider::ProviderRegistry::new();
         let error = start_wallet_provider(&data_dir, &registry, Duration::from_secs(1))
@@ -5161,7 +5199,9 @@ fn main() {
 
     #[tokio::test]
     async fn wallet_upgraded_home_with_group_writable_parent_still_starts() {
-        let (_temp, data_dir, _) = wallet_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (temp, data_dir, _) = wallet_fixture(&_heavy);
+        let _temp = Arc::new(temp);
         let parent = data_dir.join("ElastOS/SystemServices");
         // Another service creates the shared level with `create_dir_all` under umask 002
         // (the signed test Home may already have created it).
@@ -5178,10 +5218,20 @@ fn main() {
         #[cfg(target_os = "linux")]
         {
             let registry = provider::ProviderRegistry::new();
-            let bridge = start_wallet_provider(&data_dir, &registry, Duration::from_secs(1))
-                .await
-                .unwrap()
-                .unwrap();
+            let bridge = crate::test_support::on_provider_runtime(start_wallet_provider(
+                &data_dir,
+                &registry,
+                Duration::from_secs(1),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            let settling = bridge.clone();
+            let temp_hold = _temp.clone();
+            _heavy.on_release(async move {
+                let _ = settling.shutdown().await;
+                drop(temp_hold);
+            });
             assert!(registry
                 .registration_for_uri("elastos://wallet/status")
                 .await
@@ -5193,13 +5243,25 @@ fn main() {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn wallet_linux_admitted_row_answers_and_stays_confined() {
-        let (_temp, data_dir, _) = wallet_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (temp, data_dir, _) = wallet_fixture(&_heavy);
+        let temp = Arc::new(temp);
         let wallet_root = data_dir.join("ElastOS/SystemServices/Wallet");
         let registry = provider::ProviderRegistry::new();
-        let bridge = start_wallet_provider(&data_dir, &registry, Duration::from_secs(1))
-            .await
-            .unwrap_or_else(|error| panic!("{error}; {}", wallet_probe_failure(&wallet_root)))
-            .unwrap();
+        let bridge = crate::test_support::on_provider_runtime(start_wallet_provider(
+            &data_dir,
+            &registry,
+            Duration::from_secs(1),
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("{error}; {}", wallet_probe_failure(&wallet_root)))
+        .unwrap();
+        let settling = bridge.clone();
+        let temp_hold = temp.clone();
+        _heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+            drop(temp_hold);
+        });
         assert!(registry
             .registration_for_uri("elastos://wallet/status")
             .await
@@ -5229,10 +5291,20 @@ fn main() {
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
 
         let registry = provider::ProviderRegistry::new();
-        let bridge = start_wallet_provider(&data_dir, &registry, Duration::from_secs(1))
-            .await
-            .unwrap()
-            .unwrap();
+        let bridge = crate::test_support::on_provider_runtime(start_wallet_provider(
+            &data_dir,
+            &registry,
+            Duration::from_secs(1),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+        let settling = bridge.clone();
+        let temp_hold = temp.clone();
+        _heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+            drop(temp_hold);
+        });
         let listed = registry
             .send_raw("wallet", &serde_json::json!({"op": "list_wallets"}))
             .await
@@ -5244,7 +5316,8 @@ fn main() {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn wallet_unsuitable_parent_leaves_route_absent() {
-        let (_temp, data_dir, _) = wallet_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (_temp, data_dir, _) = wallet_fixture(&_heavy);
         // The signed Home keeps its release under this level, so replacing it
         // with a file is refused when the provider is admitted (the release
         // envelope's parents are checked), before the signed-digest check and
@@ -5273,7 +5346,9 @@ fn main() {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn wallet_registration_failure_reaps_the_confined_child() {
-        let (_temp, data_dir, _) = wallet_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (temp, data_dir, _) = wallet_fixture(&_heavy);
+        let temp = Arc::new(temp);
         let wallet_root = data_dir.join("ElastOS/SystemServices/Wallet");
         let registry = provider::ProviderRegistry::new();
         registry
@@ -5286,10 +5361,20 @@ fn main() {
             )
             .await
             .unwrap();
-        let error = start_wallet_provider(&data_dir, &registry, Duration::from_secs(1))
-            .await
-            .err()
-            .unwrap();
+        let result = crate::test_support::on_provider_runtime(start_wallet_provider(
+            &data_dir,
+            &registry,
+            Duration::from_secs(1),
+        ))
+        .await;
+        let settling = result.as_ref().ok().and_then(|bridge| bridge.clone());
+        _heavy.on_release(async move {
+            if let Some(bridge) = settling {
+                let _ = bridge.shutdown().await;
+            }
+            drop(temp);
+        });
+        let error = result.err().unwrap();
         assert!(
             error.to_string().contains("already registered"),
             "{error}; {}",
@@ -5306,7 +5391,8 @@ fn main() {
     #[cfg(elastos_unsupported_os_check)]
     #[tokio::test]
     async fn wallet_os_refusal_leaves_marker_storage_and_route_absent() {
-        let (_temp, data_dir, _) = wallet_fixture();
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (_temp, data_dir, _) = wallet_fixture(&_heavy);
         let wallet_root = data_dir.join("ElastOS/SystemServices/Wallet");
         let registry = provider::ProviderRegistry::new();
         let error = start_wallet_provider(&data_dir, &registry, Duration::from_secs(1))
@@ -5543,7 +5629,7 @@ fn main() {
     #[cfg(unix)]
     async fn browser_helper_pipe_closes_with_runtime_provider_shutdown() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = Arc::new(tempfile::tempdir().unwrap());
         let script = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../scripts/browser-helper-parent-lifetime.test.py");
         let binary = temp.path().join("browser-provider.sh");
@@ -5567,8 +5653,10 @@ fn main() {
             .unwrap(),
         );
         let settling = bridge.clone();
+        let temp_hold = temp.clone();
         _heavy.on_release(async move {
             let _ = settling.shutdown().await;
+            drop(temp_hold);
         });
         let ready: serde_json::Value =
             serde_json::from_slice(&fs::read(temp.path().join("ready.json")).unwrap()).unwrap();
@@ -6096,7 +6184,7 @@ fn main() {
     #[tokio::test]
     async fn media_provider_startup_reaps_real_child_after_status_rejection() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let tempdir = TempDir::new().unwrap();
+        let tempdir = Arc::new(TempDir::new().unwrap());
         let registry = provider::ProviderRegistry::new();
         let mut status = media_provider_status();
         status["data"]["provider"] = serde_json::json!("wrong-provider");
@@ -6114,8 +6202,10 @@ fn main() {
             .unwrap(),
         );
         let settling = bridge.clone();
+        let temp_hold = tempdir.clone();
         _heavy.on_release(async move {
             let _ = settling.shutdown().await;
+            drop(temp_hold);
         });
 
         let error = start_media_provider(&registry, bridge, Duration::from_secs(1))
@@ -6139,7 +6229,7 @@ fn main() {
     #[tokio::test]
     async fn media_provider_duplicate_registration_reaps_real_rejected_child() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let tempdir = TempDir::new().unwrap();
+        let tempdir = Arc::new(TempDir::new().unwrap());
         let registry = provider::ProviderRegistry::new();
         let first_root = tempdir.path().join("first");
         let second_root = tempdir.path().join("second");
@@ -6164,8 +6254,10 @@ fn main() {
             .unwrap(),
         );
         let settling = first_bridge.clone();
+        let temp_hold = tempdir.clone();
         _heavy.on_release(async move {
             let _ = settling.shutdown().await;
+            drop(temp_hold);
         });
         start_media_provider(&registry, first_bridge, Duration::from_secs(1))
             .await
@@ -6181,8 +6273,10 @@ fn main() {
             .unwrap(),
         );
         let settling = second_bridge.clone();
+        let temp_hold = tempdir.clone();
         _heavy.on_release(async move {
             let _ = settling.shutdown().await;
+            drop(temp_hold);
         });
         let error = start_media_provider(&registry, second_bridge, Duration::from_secs(1))
             .await
@@ -6204,7 +6298,7 @@ fn main() {
     #[tokio::test]
     async fn media_provider_status_timeout_sends_shutdown_and_reaps_real_child() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let tempdir = TempDir::new().unwrap();
+        let tempdir = Arc::new(TempDir::new().unwrap());
         let registry = Arc::new(provider::ProviderRegistry::new());
         let (binary, pid_path, request_log, status_signal, status_release) =
             write_blocking_media_status_script(tempdir.path());
@@ -6217,8 +6311,10 @@ fn main() {
             .unwrap(),
         );
         let settling = bridge.clone();
+        let temp_hold = tempdir.clone();
         _heavy.on_release(async move {
             let _ = settling.shutdown().await;
+            drop(temp_hold);
         });
         let task_registry = registry.clone();
         let registration = tokio::spawn(async move {
@@ -7895,6 +7991,7 @@ fn main() {
 
     #[test]
     fn each_remedy_sentence_works_when_it_is_followed() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         use std::os::unix::fs::symlink;
 
         let _guard = LocalAppsGuard::lock();
@@ -8819,6 +8916,7 @@ fn main() {
 
     #[test]
     fn each_migration_cause_keeps_home_healthy_and_a_restart_migrates() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
         let _guard = LocalAppsGuard::lock();
@@ -9289,6 +9387,7 @@ fn main() {
 
     #[test]
     fn a_large_plain_file_is_left_alone_and_an_over_cap_envelope_is_refused() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let _guard = LocalAppsGuard::lock();
         let device_key = [0x94; 32];
         let file_key = expected_localhost_file_key(&device_key);
@@ -9809,6 +9908,7 @@ fn main() {
 
     #[test]
     fn a_reordered_envelope_opens_and_other_json_stays_plain() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let _guard = LocalAppsGuard::lock();
         let device_key = [0x52; 32];
         let file_key = expected_localhost_file_key(&device_key);
@@ -10641,6 +10741,7 @@ fn main() {
 
     #[test]
     fn a_persons_brace_file_past_1_gib_starts_and_is_served_byte_for_byte() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let _guard = LocalAppsGuard::lock();
         let device_key = [0x41; 32];
         let root = TempDir::new().unwrap();
@@ -10705,6 +10806,7 @@ fn main() {
 
     #[test]
     fn a_small_plain_record_is_decided_by_its_header_and_pass_two_opens_only_old_files() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let _guard = LocalAppsGuard::lock();
         let device_key = [0x43; 32];
         let file_key = expected_localhost_file_key(&device_key);
@@ -10738,6 +10840,7 @@ fn main() {
 
     #[test]
     fn a_cut_or_damaged_old_file_turns_local_apps_off_until_it_is_moved_aside() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let _guard = LocalAppsGuard::lock();
         let device_key = [0x42; 32];
         let file_key = expected_localhost_file_key(&device_key);
@@ -15817,7 +15920,7 @@ fn main() {
         use sha2::Digest as _;
 
         let binary = prepared_localhost_provider();
-        let root = TempDir::new().unwrap();
+        let root = Arc::new(TempDir::new().unwrap());
         fs::create_dir_all(root.path().join("Users")).unwrap();
         let plain = b"hello-plain";
         let note = root.path().join("Users/plain.txt");
@@ -15853,8 +15956,10 @@ fn main() {
             .unwrap_or_else(|error| panic!("localhost-provider did not start: {error}")),
         );
         let settling = bridge.clone();
+        let temp_hold = root.clone();
         _heavy.on_release(async move {
             let _ = settling.shutdown().await;
+            drop(temp_hold);
         });
         let registry = Arc::new(provider::ProviderRegistry::new());
         claims::replace_builtin(
@@ -15979,6 +16084,7 @@ fn main() {
     /// Startup reports the refusal and leaves ElastOS absent.
     #[test]
     fn refused_prepare_leaves_elastos_absent_on_startup() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         use sha2::Digest as _;
         use std::os::unix::fs::PermissionsExt;
         let _guard = ENV_LOCK.lock().unwrap();

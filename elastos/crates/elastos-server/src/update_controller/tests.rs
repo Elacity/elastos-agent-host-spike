@@ -3839,14 +3839,16 @@ fn fixture_home_exec(settings: &str) -> String {
 /// seconds. The previous wrapper runs under the `previous-interpreter` link, so
 /// a test can make its spawn fail.
 async fn restart_scenario(
+    _heavy: &crate::test_support::HeavyTestPermit,
     candidate: impl FnOnce(&PrivateFixture) -> String,
     previous_delay: u64,
     candidate_budget: Option<Duration>,
 ) -> RestartScenario {
-    restart_scenario_with_no_open(candidate, previous_delay, candidate_budget, false).await
+    restart_scenario_with_no_open(_heavy, candidate, previous_delay, candidate_budget, false).await
 }
 
 async fn restart_scenario_with_no_open(
+    _heavy: &crate::test_support::HeavyTestPermit,
     candidate: impl FnOnce(&PrivateFixture) -> String,
     previous_delay: u64,
     candidate_budget: Option<Duration>,
@@ -4005,13 +4007,14 @@ fn crash_candidate(_: &PrivateFixture) -> String {
 }
 
 async fn real_controller_restart_failure(failure: &str, previous_delay: u64) {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let RestartScenario {
         fixture,
         mut owner,
         request,
         fetch,
         old,
-    } = restart_scenario(
+    } = restart_scenario(&_heavy,
         |fixture| match failure {
             // A real interpreter admits --version, then disappears before the Home exec.
             // Signed candidate bytes remain unchanged throughout activation and rollback.
@@ -4186,13 +4189,14 @@ fn assert_no_recovery_files(fixture: &PrivateFixture) {
 /// A new release whose Home needs 45 s, like Home on a busy Jetson, is accepted.
 #[tokio::test]
 async fn real_controller_accepts_a_new_home_ready_after_45_seconds() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let RestartScenario {
         fixture,
         mut owner,
         request,
         fetch,
         ..
-    } = restart_scenario(
+    } = restart_scenario(&_heavy,
         |_| {
             format!(
                 "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
@@ -4244,13 +4248,14 @@ async fn real_controller_accepts_a_new_home_ready_after_45_seconds() {
 
 #[tokio::test]
 async fn stalled_apply_carrier_close_keeps_completed_update_successful() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let RestartScenario {
         fixture,
         owner,
         request,
         fetch,
         ..
-    } = restart_scenario(
+    } = restart_scenario(&_heavy,
         |_| format!("#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
             fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")),
         0, None,
@@ -4313,8 +4318,9 @@ async fn stalled_apply_carrier_close_keeps_completed_update_successful() {
 
 #[tokio::test]
 async fn home_browser_no_open_survives_installed_update() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     for no_open in [false, true] {
-        let RestartScenario { fixture, mut owner, request, fetch, .. } = restart_scenario_with_no_open(
+        let RestartScenario { fixture, mut owner, request, fetch, .. } = restart_scenario_with_no_open(&_heavy,
             |_| format!("#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
                 fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")),
             0, None, no_open,
@@ -4337,6 +4343,7 @@ async fn home_browser_no_open_survives_installed_update() {
 
 #[tokio::test]
 async fn home_browser_no_open_survives_previous_release_and_cold_recovery() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     for no_open in [false, true] {
         let RestartScenario {
             fixture,
@@ -4345,6 +4352,7 @@ async fn home_browser_no_open_survives_previous_release_and_cold_recovery() {
             fetch,
             ..
         } = restart_scenario_with_no_open(
+            &_heavy,
             crash_candidate,
             0,
             Some(Duration::from_secs(3)),
@@ -4381,14 +4389,17 @@ async fn home_browser_no_open_survives_previous_release_and_cold_recovery() {
     }
 }
 
-async fn quiet_ready_recovery_fixture(previous: bool) -> PrivateFixture {
+async fn quiet_ready_recovery_fixture(
+    _heavy: &crate::test_support::HeavyTestPermit,
+    previous: bool,
+) -> PrivateFixture {
     let RestartScenario {
         fixture,
         mut owner,
         request,
         fetch,
         ..
-    } = restart_scenario_with_no_open(
+    } = restart_scenario_with_no_open(_heavy,
         |fixture| {
             if previous {
                 crash_candidate(fixture)
@@ -4432,8 +4443,9 @@ async fn quiet_ready_recovery_fixture(previous: bool) -> PrivateFixture {
 
 #[tokio::test]
 async fn home_browser_no_open_ready_recovery_handoff_keeps_quiet_receipt() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     for previous in [false, true] {
-        let fixture = quiet_ready_recovery_fixture(previous).await;
+        let fixture = quiet_ready_recovery_fixture(&_heavy, previous).await;
         let path = fixture.directory.join(RECEIPT);
         let before = fs::read(&path).unwrap();
         // This is the handoff resume_restart_recovery uses, including its lease.
@@ -4457,8 +4469,9 @@ async fn home_browser_no_open_ready_recovery_handoff_keeps_quiet_receipt() {
 
 #[tokio::test]
 async fn home_browser_no_open_ready_recovery_initial_start_keeps_choice() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     for previous in [false, true] {
-        let fixture = quiet_ready_recovery_fixture(previous).await;
+        let fixture = quiet_ready_recovery_fixture(&_heavy, previous).await;
         let mut recovered = retained_controller(&fixture);
         recovered.reconcile_pending().await.unwrap();
         assert!(recovered.child.is_none());
@@ -4477,6 +4490,7 @@ async fn home_browser_no_open_ready_recovery_initial_start_keeps_choice() {
 
 #[test]
 fn home_browser_no_open_space_notices_follow_real_start_choice() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     for step in ["bootstrap", "prepare", "receipt"] {
         for no_open in [false, true] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4564,14 +4578,16 @@ fn assert_launch_observations(fixture: &PrivateFixture, no_open: bool, starts: u
 
 /// The candidate crashes and the in-process rollback start exits while `previous-fail`
 /// exists: the journal is left at previous_running with a dead pid, as on the Jetson.
-async fn dead_previous_start() -> (PrivateFixture, Vec<(PathBuf, Vec<u8>)>) {
+async fn dead_previous_start(
+    _heavy: &crate::test_support::HeavyTestPermit,
+) -> (PrivateFixture, Vec<(PathBuf, Vec<u8>)>) {
     let RestartScenario {
         fixture,
         mut owner,
         request,
         fetch,
         old,
-    } = restart_scenario(crash_candidate, 0, Some(Duration::from_secs(3))).await;
+    } = restart_scenario(_heavy, crash_candidate, 0, Some(Duration::from_secs(3))).await;
     fixture.file(&fixture.data.join("previous-fail"), b"", 0o600);
     let result =
         crate::update::run_restarting_update(&fixture.data, &fetch, request.head_cid, &mut owner)
@@ -4630,6 +4646,7 @@ fn retained_controller(fixture: &PrivateFixture) -> Controller {
 }
 
 async fn assert_recovered(
+    _heavy: &crate::test_support::HeavyTestPermit,
     fixture: &PrivateFixture,
     mut controller: Controller,
     old: &[(PathBuf, Vec<u8>)],
@@ -4669,13 +4686,14 @@ async fn assert_recovered(
 /// so it returns to `restored` and the next run starts the previous release.
 #[tokio::test]
 async fn unspawnable_rollback_start_is_started_by_the_next_run() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let RestartScenario {
         fixture,
         mut owner,
         request,
         fetch,
         old,
-    } = restart_scenario(
+    } = restart_scenario(&_heavy,
         |_| "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\nprintf 'candidate\\n' >> candidate-starts\n/bin/rm previous-interpreter\nexit 7\n".into(),
         0,
         Some(Duration::from_secs(3)),
@@ -4701,14 +4719,15 @@ async fn unspawnable_rollback_start_is_started_by_the_next_run() {
     assert!(!fixture.data.join("previous-starts").exists());
     symlink("/bin/sh", fixture.data.join("previous-interpreter")).unwrap();
     let controller = retained_controller(&fixture);
-    assert_recovered(&fixture, controller, &old, 1).await;
+    assert_recovered(&_heavy, &fixture, controller, &old, 1).await;
 }
 
 /// A previous start claimed without a process receipt may still have a child, so
 /// recovery keeps every file for operator repair.
 #[tokio::test]
 async fn unreceipted_previous_claim_keeps_recovery_files() {
-    let (fixture, _) = dead_previous_start().await;
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let (fixture, _) = dead_previous_start(&_heavy).await;
     {
         let transaction = InstallTransaction::acquire(&fixture.data, &fixture.binary).unwrap();
         transaction.retire_previous_start().unwrap();
@@ -4730,10 +4749,11 @@ async fn unreceipted_previous_claim_keeps_recovery_files() {
 
 #[tokio::test]
 async fn home_recovers_the_previous_release_after_its_start_died() {
-    let (fixture, old) = dead_previous_start().await;
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let (fixture, old) = dead_previous_start(&_heavy).await;
     fs::remove_file(fixture.data.join("previous-fail")).unwrap();
     let controller = retained_controller(&fixture);
-    assert_recovered(&fixture, controller, &old, 2).await;
+    assert_recovered(&_heavy, &fixture, controller, &old, 2).await;
 }
 
 #[test]
@@ -4786,7 +4806,8 @@ fn home_starts_when_record_started_replaces_its_open_journal() {
 
 #[tokio::test]
 async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
-    let (fixture, old) = dead_previous_start().await;
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let (fixture, old) = dead_previous_start(&_heavy).await;
     let mut controller = retained_controller(&fixture);
     let error = format!("{:#}", controller.reconcile_pending().await.unwrap_err());
     assert!(
@@ -4825,13 +4846,14 @@ async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
     // Not a dead end: once the cause is gone, the next run recovers.
     fs::remove_file(fixture.data.join("previous-fail")).unwrap();
     let controller = retained_controller(&fixture);
-    assert_recovered(&fixture, controller, &old, entries + 1).await;
+    assert_recovered(&_heavy, &fixture, controller, &old, entries + 1).await;
 }
 
 // Reach the fixture's real readiness wait, then stop before releasing it.
 // This exercises SIGTERM with no listener and no controller grace-period wait.
 #[tokio::test]
 async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let fixture = PrivateFixture::new();
     fixture.publish_installed_release();
     let generation = "11223344556677889900aabbccddeeff";
@@ -5105,6 +5127,7 @@ fn migration_space_refusal_reuses_only_the_exact_current_signed_controller() {
 
 #[tokio::test]
 async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains_custody() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let fixture = PrivateFixture::new();
     publish_retained_receipt(&fixture);
     crate::sources::save_trusted_sources(&fixture.data, &source_config(&fixture.binary)).unwrap();
@@ -5471,6 +5494,7 @@ fn host_start_signed_reader_refuses_unclaimed_or_invalid_installations() {
 /// else is admitted there, and without a claimed restart the folders refuse.
 #[tokio::test]
 async fn host_start_reader_admits_only_the_claimed_updates_private_scratch_folders() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let installation = |fixture: &PrivateFixture| fixture.data.join("installation");
     let read = |fixture: &PrivateFixture, generation: Option<&str>, pid: u32| {
         let source = crate::setup::installed_release_source(&fixture.data)
@@ -5506,7 +5530,7 @@ async fn host_start_reader_admits_only_the_claimed_updates_private_scratch_folde
     }
 
     // (a) The real update's restart hop leaves both folders until finalize.
-    let (fixture, _) = dead_previous_start().await;
+    let (fixture, _) = dead_previous_start(&_heavy).await;
     let record = InstallTransaction::acquire(&fixture.data, &fixture.binary)
         .unwrap()
         .restart_record()
@@ -6781,6 +6805,7 @@ pub(crate) struct LinkedStartFixture {
     listener: tokio::net::UnixListener,
     process: Option<child::OwnedChild>,
     stream: Option<tokio::net::UnixStream>,
+    _heavy: crate::test_support::HeavyTestPermit,
 }
 
 impl Drop for LinkedStartFixture {
@@ -6792,6 +6817,7 @@ impl Drop for LinkedStartFixture {
 
 impl LinkedStartFixture {
     pub(crate) fn new(record_link: bool) -> Self {
+        let heavy = crate::test_support::enter_heavy_test_blocking();
         let fixture = PrivateFixture::new();
         let binary = linked_start_binary(&fixture.data, "0.7.0");
         crate::test_support::write_from_child(&fixture.binary, binary, 0o755);
@@ -6820,6 +6846,7 @@ impl LinkedStartFixture {
             listener,
             process: None,
             stream: None,
+            _heavy: heavy,
         }
     }
 
