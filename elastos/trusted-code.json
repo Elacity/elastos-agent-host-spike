@@ -86,6 +86,7 @@
     "elastos/crates/elastos-server/src/api/handlers/storage.rs",
     "elastos/crates/elastos-server/src/collaboration_presence_grant.rs",
     "elastos/crates/elastos-server/src/room_service.rs",
+    "elastos/crates/elastos-server/src/protected_content_play_receipt.rs",
     "elastos/crates/elastos-server/src/protected_content_runtime.rs",
     "elastos/crates/elastos-server/src/api/routes.rs",
     "elastos/crates/elastos-server/src/api/browser_capsules.rs",
