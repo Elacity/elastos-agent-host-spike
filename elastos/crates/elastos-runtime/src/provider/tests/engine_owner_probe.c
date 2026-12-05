@@ -96,6 +96,7 @@ int main(int argc, char **argv) {
     if (strlen(socket_path) >= sizeof address.sun_path) return 84;
     strcpy(address.sun_path, socket_path);
     if (bind(server, (struct sockaddr *)&address, sizeof address) || listen(server, 16)) return 85;
+    int exit_on_probe = 0;
     for (;;) {
 #ifdef __linux__
         int client = accept4(server, 0, 0, 0);
@@ -112,6 +113,8 @@ int main(int argc, char **argv) {
         }
         /* Identity-only connections send no request. Keep the server ready. */
         if (!size) { close(client); continue; }
+        if (request[0] == 'G' && exit_on_probe) return 0;
+        if (!strncmp(request, "POST /exit-on-probe ", 20)) exit_on_probe = 1;
         if (request[0] == 'P') { char byte; for (int i=0;i<2;i++) if (read(client,&byte,1)!=1) return 87; }
         char body[512], reply[1024];
         if (!strncmp(request, "GET /v1/models ", 15))

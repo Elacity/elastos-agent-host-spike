@@ -129,7 +129,6 @@
 # Slice 3 round 3 preserves merged storage refusals, validates engine sockets before
 # checked launch, and removes process creation from engine and provider payloads.
 # Measured with the unchanged filesystem counter; Git enumeration is user-forbidden.
-15537
 
 # +4: slice 3 round 4 grants inbound accept only at the validated engine socket.
 # The signed engine row and watcher fork authority stay unchanged. Measured 5 Dec 2026.
@@ -154,3 +153,5 @@
 # slot lock so other providers remain available; shutdown retries remember the
 # reaped fork and complete engine settlement. Measured 15,506 -> 15,537 with
 # python3 scripts/core-size.py --check on 5 Dec 2026; tests are excluded.
+# +11: round 16 bounds the model Init refresh with a timeout and shutdown, publishes the admitted projection only after Init acceptance, and restarts a warm engine that dies during its probe. Measured 5 Dec 2026.
+15548

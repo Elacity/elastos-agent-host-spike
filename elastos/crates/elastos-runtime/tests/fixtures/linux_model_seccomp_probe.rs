@@ -4,12 +4,16 @@
 // `provider_pid` and `inet_socket`. Runtime reads the child's kernel status
 // from /proc while it is alive; the provider has no prctl observation grant.
 //
-// The report path comes from the probe's own executable path, so no process
-// variable selects it. The probe is built with a bare `rustc` (no crates), so it
+// Init selects the confined journal path. The probe publishes the complete
+// report before it acknowledges Init. It is built with bare `rustc`, so it
 // reaches the kernel through raw syscalls.
 use std::io::{self, BufRead as _, Write as _};
 
-const SYS_SOCKET: i64 = if cfg!(target_arch = "x86_64") { 41 } else { 198 };
+const SYS_SOCKET: i64 = if cfg!(target_arch = "x86_64") {
+    41
+} else {
+    198
+};
 const SYS_CLOSE: i64 = if cfg!(target_arch = "x86_64") { 3 } else { 57 };
 const AF_INET: i64 = 2;
 const SOCK_STREAM: i64 = 1;
@@ -71,9 +75,25 @@ fn main() {
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
-        if let Some(rest) = line.split("\"journal_dir\":\"").nth(1) {
-            let journal = rest.split('"').next().unwrap();
-            std::fs::write(std::path::Path::new(journal).join("observed"), observations()).unwrap();
+        if line.contains("\"init\"") {
+            let rest = line
+                .split("\"journal_dir\"")
+                .nth(1)
+                .expect("Init must bind the model-provider journal");
+            let journal = rest
+                .trim_start()
+                .strip_prefix(':')
+                .unwrap()
+                .trim_start()
+                .strip_prefix('"')
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap();
+            let journal = std::path::Path::new(journal);
+            let pending = journal.join("observed.pending");
+            std::fs::write(&pending, observations()).unwrap();
+            std::fs::rename(pending, journal.join("observed")).unwrap();
         }
         // The startup route checks the model-provider status contract; every
         // other line gets the plain ok reply.

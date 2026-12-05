@@ -69,10 +69,6 @@ pub(super) fn linux_seccomp_list(
     arch: AuditArch,
 ) -> Vec<&'static str> {
     let mut names = declared_linux_names(provider, admitted);
-    // x86_64 musl uses open for Model's openat operations. AArch64 has no alias.
-    if matches!(provider, RuntimeProviderId::Model) && arch == AuditArch::X86_64 {
-        names.push("open");
-    }
     names.retain(|name| number(name, arch).is_some());
     names.sort_unstable();
     names.dedup();

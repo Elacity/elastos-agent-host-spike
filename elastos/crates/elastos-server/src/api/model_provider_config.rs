@@ -543,13 +543,31 @@ pub async fn model_provider_config(
     provider::BridgeProviderConfig,
     Option<crate::host_lock::FileLock>,
 )> {
+    let (config, worker) = prepare_model_provider_config(data_dir, registry).await?;
+    #[cfg(unix)]
+    publish_model_offer_projection(
+        data_dir,
+        config.extra["offers"]
+            .as_array()
+            .context("model offers unavailable")?,
+    )?;
+    Ok((config, worker))
+}
+
+async fn prepare_model_provider_config(
+    data_dir: &Path,
+    registry: &provider::ProviderRegistry,
+) -> anyhow::Result<(
+    provider::BridgeProviderConfig,
+    Option<crate::host_lock::FileLock>,
+)> {
     let config = model_provider_bridge_config(data_dir)?;
     #[cfg(unix)]
     {
         let mut config = config;
         let worker =
             super::append_admitted_model_startup_offers(data_dir, registry, &mut config).await?;
-        pin_model_engine_receipts(data_dir, &mut config)?;
+        verify_model_engine_receipts(data_dir, &mut config)?;
         Ok((config, worker))
     }
     #[cfg(not(unix))]
@@ -1702,11 +1720,18 @@ async fn refresh_registered_model_provider(
     let Some(registry) = registry else {
         return Ok(());
     };
-    let (config, _guard) = model_provider_config(data_dir, registry).await?;
+    let (config, _guard) = prepare_model_provider_config(data_dir, registry).await?;
     registry
         .refresh_local_model_configuration(&config)
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
+    #[cfg(unix)]
+    publish_model_offer_projection(
+        data_dir,
+        config.extra["offers"]
+            .as_array()
+            .context("model offers unavailable")?,
+    )?;
     Ok(())
 }
 
@@ -2713,6 +2738,52 @@ mod validate_fixture_tests {
 #[cfg(all(test, unix))]
 mod projection_recovery_tests {
     use super::*;
+    struct RefusedInit;
+    #[async_trait::async_trait]
+    impl provider::Provider for RefusedInit {
+        fn name(&self) -> &'static str {
+            "refused-init"
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            vec![]
+        }
+        async fn handle(
+            &self,
+            _: provider::ResourceRequest,
+        ) -> Result<provider::ResourceResponse, provider::ProviderError> {
+            Err(provider::ProviderError::Provider("fixture raw only".into()))
+        }
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, provider::ProviderError> {
+            assert_eq!(request["op"], "init");
+            Ok(serde_json::json!({"status":"error", "message":"model activation refused"}))
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_registered_refresh_preserves_projection() {
+        let home = tempfile::tempdir().unwrap();
+        publish_model_offer_projection(home.path(), &[serde_json::json!({"id":"accepted"})])
+            .unwrap();
+        let root = home.path().join("providers/model-provider/admitted");
+        let path = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let bytes = fs::read(&path).unwrap();
+        let registry = provider::ProviderRegistry::new();
+        registry
+            .register_sub_provider("model", std::sync::Arc::new(RefusedInit))
+            .await
+            .unwrap();
+        assert!(
+            refresh_registered_model_provider(home.path(), Some(&registry))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
     #[tokio::test]
     async fn r12_existing_0755_home_starts_model_configuration() {
         let home = tempfile::tempdir().unwrap();

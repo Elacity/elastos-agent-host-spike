@@ -1691,6 +1691,12 @@ async fn activate_admitted_model_cached(
         "model activation stopped"
     );
     registry.refresh_local_model_configuration(&config).await?;
+    super::super::model_provider_config::publish_model_offer_projection(
+        data_dir,
+        config.extra["offers"]
+            .as_array()
+            .context("model offers unavailable")?,
+    )?;
     complete_admitted_model_startup(data_dir, registry, Some(worker)).await?;
     ensure!(
         !load_operation(data_dir, operation)?.activation_pending,
@@ -1747,7 +1753,7 @@ async fn preserve_active_model_offers(
             .unwrap()
             .push(serde_json::json!({"offer_id":activation.offer["id"]}));
     }
-    super::super::model_provider_config::pin_model_engine_receipts(data_dir, config)?;
+    super::super::model_provider_config::verify_model_engine_receipts(data_dir, config)?;
     Ok(())
 }
 
@@ -4266,7 +4272,7 @@ async fn append_admitted_model_offers_cached(
         "model startup config exceeds bound"
     );
     config.extra = extra;
-    super::super::model_provider_config::pin_model_engine_receipts(data_dir, config)?;
+    super::super::model_provider_config::verify_model_engine_receipts(data_dir, config)?;
     Ok(())
 }
 
@@ -7602,6 +7608,19 @@ done
                 .register_sub_provider("model", model.clone())
                 .await
                 .unwrap();
+            crate::api::model_provider_config::publish_model_offer_projection(
+                root.path(),
+                &[serde_json::json!({"id":"accepted"})],
+            )
+            .unwrap();
+            let projection = root.path().join("providers/model-provider/admitted");
+            let accepted = std::fs::read_dir(&projection)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let accepted_bytes = std::fs::read(&accepted).unwrap();
             let owner = test_owner();
             let prepared = owner
                 .invoke_fixture(
@@ -7618,6 +7637,8 @@ done
             let pending = load_operation(root.path(), operation).unwrap();
             assert_eq!(pending.state, PreparationState::Admitted);
             assert!(pending.activation_pending);
+            assert_eq!(std::fs::read(&accepted).unwrap(), accepted_bytes);
+            assert_eq!(std::fs::read_dir(&projection).unwrap().count(), 1);
             let reads = backend
                 .calls
                 .lock()

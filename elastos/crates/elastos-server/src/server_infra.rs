@@ -14923,6 +14923,25 @@ fn main() {
         root: PathBuf,
     }
 
+    #[cfg(target_os = "linux")]
+    async fn model_probe_report(root: &Path) -> String {
+        // The fixture publishes here from Init's journal_dir before its ACK.
+        let path = model_provider_journal_dir(root).join("observed");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match fs::read_to_string(&path) {
+                    Ok(report) => return report,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("model probe report {}: {error}", path.display()),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("model provider wrote no observations at {}", path.display()))
+    }
+
     /// Prove the real Linux startup path starts the model provider through the
     /// egress-filtered spawn: the child it starts reports NO_NEW_PRIVS=1, SECCOMP
     /// mode 2, and an AF_INET socket refused with EACCES. Falsifier B swaps the
@@ -14985,8 +15004,7 @@ fn main() {
             "startup did not register the model target\n{stderr}"
         );
         // The child writes one `name=value` line per kernel observation.
-        let report = fs::read_to_string(root.join("providers/model-provider/journal/observed"))
-            .expect("model provider wrote no observations from the startup route");
+        let report = model_probe_report(&root).await;
         let inherited = report
             .lines()
             .filter_map(|line| line.split_once('='))
@@ -15037,8 +15055,7 @@ fn main() {
             .registration_for_uri("elastos://model/offers")
             .await
             .map(|registration| registration.route);
-        let report =
-            fs::read_to_string(data_dir.join("providers/model-provider/journal/observed")).unwrap();
+        let report = model_probe_report(&data_dir).await;
         let pid: u32 = report
             .lines()
             .find_map(|line| line.strip_prefix("provider_pid="))

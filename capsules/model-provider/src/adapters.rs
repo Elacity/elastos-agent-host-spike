@@ -4400,7 +4400,7 @@ mod tests {
                 MemoryPressure::Warning
             }
         }
-        let completed = |result: std::result::Result<ReconcileResult, AdapterFault>| {
+        let completed = |result: &std::result::Result<ReconcileResult, AdapterFault>| {
             matches!(
                 result,
                 Ok(ReconcileResult::Terminal {
@@ -4416,7 +4416,8 @@ mod tests {
         // Warning pressure: the run completes and its engine stays warm.
         let (mut task, _cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "hello");
-        assert!(completed(run_applied(&mut task, &mut updates).await));
+        let result = run_applied(&mut task, &mut updates).await;
+        assert!(completed(&result), "initial run: {result:?}");
         assert!(engines.retains_artifacts().await);
         let warm = fake_engine_pids(&events)[0];
 
@@ -4437,7 +4438,8 @@ mod tests {
         CRITICAL.store(false, Ordering::SeqCst);
         let (mut task, _cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "hello");
-        assert!(completed(run_applied(&mut task, &mut updates).await));
+        let result = run_applied(&mut task, &mut updates).await;
+        assert!(completed(&result), "run after memory stop: {result:?}");
         assert_eq!(fake_engine_pids(&events).len(), 2);
 
         // Stop and critical pressure at once: the person's Stop wins and

@@ -1151,3 +1151,24 @@ pub(in crate::provider) async fn broker_sink_owner(
     });
     owner
 }
+
+#[tokio::test]
+async fn r16_warm_engine_exit_during_health_probe_restarts() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let first = owner.ensure("slot-a").await.unwrap();
+    let reply = broker_request(
+        first.0.to_str().unwrap(),
+        b"POST /exit-on-probe HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(local_model_broker::process_birth(first.1 .0).is_some());
+    let second = owner
+        .ensure("slot-a")
+        .await
+        .expect("warm probe exit restarts the engine");
+    assert_ne!(first.1, second.1);
+    assert_eq!(local_model_broker::process_birth(first.1 .0), None);
+    owner.release(None).await.unwrap();
+}

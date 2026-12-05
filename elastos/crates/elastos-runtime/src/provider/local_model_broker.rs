@@ -375,6 +375,42 @@ mod tests {
         let engine = root.path().join("engine.sock");
         let listener = UnixListener::bind(&engine).unwrap();
         let owner = broker_sink_owner(&fixture, socket.to_str().unwrap(), engine).await;
+        let pid = std::process::id();
+        let birth = process_birth(pid).unwrap();
+        // Check policy independently of the OS's close-with-unread-body behavior.
+        let policy_socket = root.path().join("policy.sock");
+        let policy_listener = UnixListener::bind(&policy_socket).unwrap();
+        for route in ["GET /props", "POST /elsewhere", "POST /tokenize"] {
+            let mut client = UnixStream::connect(&policy_socket).await.unwrap();
+            let (mut accepted, _) = policy_listener.accept().await.unwrap();
+            client
+                .write_all(format!("{route} HTTP/1.1\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes())
+                .await
+                .unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                forward(
+                    &mut accepted,
+                    socket.to_str().unwrap(),
+                    &owner,
+                    &AtomicU32::new(pid),
+                    &AtomicU64::new(birth),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{route}: closed route waited for an engine"));
+            let error = result.expect_err("closed route reached the engine");
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied,
+                "{route}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "model route denied",
+                "{route}: {error:?}"
+            );
+        }
         let (sent, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let sink = tokio::spawn(async move {
             loop {
@@ -388,7 +424,6 @@ mod tests {
                     .unwrap();
             }
         });
-        let pid = std::process::id();
         let task = start(
             socket.to_str().unwrap(),
             owner.clone(),
@@ -417,19 +452,28 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(1), client.read_to_string(&mut reply))
                     .await
                     .unwrap();
-            // Denial closes before reading the untrusted body. Linux can
-            // report ECONNRESET after delivering the complete refusal.
+            // Denial closes before reading the untrusted body. Linux may
+            // surface ECONNRESET or EACCES instead of an HTTP refusal.
             #[cfg(target_os = "linux")]
             {
-                if let Err(error) = result {
-                    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                if let Err(error) = &result {
+                    assert!(
+                        matches!(error.raw_os_error(), Some(libc::ECONNRESET | libc::EACCES)),
+                        "{route}: unexpected refusal {error:?}, reply={reply:?}"
+                    );
+                    continue;
                 }
             }
             #[cfg(not(target_os = "linux"))]
             {
-                result.unwrap();
+                result
+                    .as_ref()
+                    .expect("macOS closed route returns an HTTP refusal");
             }
-            assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+            assert!(
+                reply.starts_with("HTTP/1.1 503"),
+                "{route}: expected HTTP 503, observed result={result:?}, reply={reply:?}"
+            );
             let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
             let length = headers
                 .lines()

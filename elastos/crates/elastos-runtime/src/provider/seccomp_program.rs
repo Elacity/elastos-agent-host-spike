@@ -85,11 +85,10 @@ pub(super) fn program(
         let nr = number(name, arch).expect("listed syscall needs an architecture number");
         code.extend([jump(0x15, nr, 0, 1), stmt(6, ALLOW)]);
     }
-    // Localhost, object, and chain already allow `openat`. x86_64 musl issues
-    // `open` for the same calls. Did, wallet, and model do not get this row.
+    // These providers allow `openat`; x86_64 musl uses `open` for the same calls.
     if matches!(
         provider,
-        RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain
+        RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain | RuntimeProviderId::Model
     ) {
         code.extend(musl_open_rule(arch));
     }
@@ -429,7 +428,7 @@ mod tests {
     fn model_whole_goldens_match_reviewed_pins() {
         use sha2::{Digest as _, Sha256};
         for (golden, expected) in [
-            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-x86_64.golden").as_slice(), "09de896ccd13678c8345776f09fc35835d5eef27916603923bf7308883b6295c"),
+            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-x86_64.golden").as_slice(), "5f8f9213d3436ab25eb371b81315aae95c4c4c54e8e04cc1c95e46f6a205392a"),
             (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-aarch64.golden").as_slice(), "1c4ea6701a61a3a7f4f2bac98d900d92be8959694ccc439f5b12b3ea24a24119"),
         ] {
             assert_eq!(format!("{:x}", Sha256::digest(golden)), expected);
@@ -587,7 +586,11 @@ mod tests {
             let body = line.split('#').next().unwrap().trim();
             if body.is_empty() || line.trim_start().starts_with('#') { index += 1; continue; }
             let name = line.split("# SYS_").nth(1).map(str::trim);
-            if name.is_some_and(|name| drop_names.contains(&name)) { index += 2; continue; }
+            if name.is_some_and(|name| drop_names.contains(&name)) {
+                // The Model open row now checks flags before its allow/deny pair.
+                index += if name == Some("open") && line.split_whitespace().nth(2) == Some("5") { 6 } else { 2 };
+                continue;
+            }
             let fields: Vec<u32> = body.split_whitespace().map(|word| match word.strip_prefix("0x") {
                 Some(hex) => u32::from_str_radix(hex, 16).unwrap(),
                 None => word.parse().unwrap(),
@@ -781,12 +784,12 @@ mod tests {
         }
     }
 
-    /// x86_64 musl `open` for the three helpers. `O_PATH` and `__O_TMPFILE`
+    /// x86_64 musl `open` for the four helpers. `O_PATH` and `__O_TMPFILE`
     /// stay denied. `O_CREAT` stays allowed because Landlock checks it.
     /// aarch64 has no `open`. Did does not get the row. `stat` and `lstat`
     /// are the older metadata calls and are not on Did.
     #[test]
-    fn musl_open_stat_and_lstat_are_only_the_three_helpers() {
+    fn musl_open_stat_and_lstat_are_only_the_four_helpers() {
         const O_CLOEXEC: u64 = 0x80000;
         const O_CREAT: u64 = 0x40;
         const O_PATH: u64 = 0x200000;
@@ -808,6 +811,7 @@ mod tests {
             RuntimeProviderId::Localhost,
             RuntimeProviderId::Object,
             RuntimeProviderId::Chain,
+            RuntimeProviderId::Model,
         ] {
             let admitted = super::super::rights::admit_runtime_grant(provider);
             let prog = program(provider, &admitted, AuditArch::X86_64);

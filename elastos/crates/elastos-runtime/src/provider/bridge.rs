@@ -127,6 +127,7 @@ pub struct ProviderBridge {
 /// Shared defaults behind [`ProviderBridge`]. Field access goes through `Deref`.
 #[derive(Default)]
 pub struct BridgeTail {
+    shutdown_lock: Mutex<()>,
     /// True once a shutdown attempt has completed (child reaped, or the
     /// protocol shutdown was delivered on a childless bridge). Later
     /// shutdown() calls are idempotent no-ops.
@@ -2712,6 +2713,7 @@ impl ProviderBridge {
 
     /// Gracefully shut down the provider.
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
+        let _shutdown = self.shutdown_lock.lock().await;
         if self
             .shutdown_completed
             .load(std::sync::atomic::Ordering::Acquire)
@@ -6743,6 +6745,46 @@ int main(void) {
         guard.disarm();
         drop(guard);
         assert!(root.join("wrote").is_file());
+    }
+
+    #[tokio::test]
+    async fn r16_concurrent_shutdown_keeps_engine_until_protocol_completes() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::_exit(0) }
+        }
+        let (reader, mut reply) = tokio::io::duplex(4096);
+        let (request, writer) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(reader), writer);
+        *bridge.fork.lock().await = Some(ForkChild::start(pid).unwrap());
+        let (owner, calls) =
+            super::super::engine_owner::EngineOwner::release_sequence_for_test(vec![Ok(())]);
+        bridge.tail.model_owner.set(owner).ok().unwrap();
+        let first = bridge.shutdown();
+        tokio::pin!(first);
+        let mut request = tokio::io::BufReader::new(request);
+        let mut line = String::new();
+        tokio::select! {
+            _ = &mut first => panic!("shutdown completed before its reply"),
+            result = request.read_line(&mut line) => { result.unwrap(); }
+        }
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["op"],
+            "shutdown"
+        );
+        let second = bridge.shutdown();
+        tokio::pin!(second);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), &mut second)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        reply.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

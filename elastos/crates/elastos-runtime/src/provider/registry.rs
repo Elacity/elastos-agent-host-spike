@@ -1571,7 +1571,19 @@ impl ProviderRegistry {
             let _slot = slot;
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let _refresh = refresh;
-            let response = provider.send_raw(&request).await.map_err(|error| {
+            let response = match tokio::time::timeout(
+                super::bridge::REQUEST_TIMEOUT,
+                provider.send_raw(&request),
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(_) => {
+                    let _ = provider.shutdown().await;
+                    return Err(unavailable());
+                }
+            }
+            .map_err(|error| {
                 tracing::debug!(?error, "private model activation failed");
                 unavailable()
             })?;
@@ -3287,10 +3299,15 @@ mod tests {
         hold: std::sync::atomic::AtomicBool,
         entered: Notify,
         release: Notify,
+        stopped: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
     impl Provider for PrivateIpfsMock {
+        async fn shutdown(&self) -> Result<(), ProviderError> {
+            self.stopped.store(true, Ordering::Release);
+            Ok(())
+        }
         async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
             Err(ProviderError::Provider("fixture raw only".into()))
         }
@@ -3712,7 +3729,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn model_refresh_withheld_init_reply_is_bounded_and_keeps_slot() {
+    async fn model_refresh_withheld_init_reply_stops_provider_and_releases_slot() {
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(PrivateIpfsMock::default());
         provider.hold.store(true, Ordering::Release);
@@ -3730,17 +3747,16 @@ mod tests {
         assert!(registry.model_slot.try_write().is_err());
         tokio::time::advance(super::super::bridge::REQUEST_TIMEOUT).await;
         assert!(pending.await.unwrap().is_err());
-        assert!(
-            registry.model_slot.try_read().is_err(),
-            "timed out Init retains its transaction"
-        );
-        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
-            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}));
-        provider.release.notify_one();
-        assert!(Arc::ptr_eq(
-            &registry.get_sub_provider("model").await.unwrap(),
-            &(provider.clone() as Arc<dyn Provider>)
-        ));
+        tokio::task::yield_now().await;
+        assert!(provider.stopped.load(Ordering::Acquire));
+        assert!(registry.model_slot.try_write().is_ok());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            registry.unregister_sub_provider("model"),
+        )
+        .await
+        .expect("wedged Init releases unregister")
+        .unwrap();
     }
 
     #[tokio::test]

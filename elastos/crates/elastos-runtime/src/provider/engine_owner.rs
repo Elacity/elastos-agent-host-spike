@@ -624,7 +624,7 @@ async fn actor(
                     let abandoned = !r.ready && waiters.is_empty();
                     let expired = !r.ready && Instant::now() >= r.deadline;
                     if failed || abandoned || expired || r.closing {
-                        let retry = expired && r.retry_unhealthy && !abandoned && !r.closing;
+                        let retry = (expired || failed) && r.retry_unhealthy && !abandoned && !r.closing;
                         let offer = r.offer.clone();
                         let result = r.stop().await;
                         if result.is_ok() {
