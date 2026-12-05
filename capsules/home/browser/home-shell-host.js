@@ -22,7 +22,7 @@ import {
   createHomeBackgroundImageReader,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-20261202a";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-20261205a";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -242,12 +242,52 @@ function showV2App(id) {
     homeV2Frame.dataset.app = shownV2App;
     homeV2Frame.hidden = false;
     if (typeof refreshV2Frame === "function") refreshV2Frame();
+    const close = homeV2CloseButton(homeV2Frame);
+    if (changed && close && typeof close.focus === "function") close.focus();
   } else {
     delete homeV2Frame.dataset.app;
     homeV2Frame.hidden = true;
     if (homeV2FrameStatus) homeV2FrameStatus.textContent = "";
   }
 }
+
+function homeV2CloseButton(frame) {
+  if (!frame || !frame.children) return null;
+  for (const child of frame.children) {
+    if (child && child.dataset && child.dataset.framePart === "close") return child;
+  }
+  return null;
+}
+
+function dismissHomeV2Frame() {
+  showV2App("");
+}
+
+function onHomeV2FrameEscape(event) {
+  if (!shownV2App || !homeV2Frame || homeV2Frame.hidden) return;
+  if (!event || event.key !== "Escape") return;
+  if (typeof event.preventDefault === "function") event.preventDefault();
+  dismissHomeV2Frame();
+}
+
+function bindHomeV2FrameDismiss() {
+  if (!homeV2Frame || homeV2Frame.dataset.v2Dismiss === "bound") return;
+  homeV2Frame.dataset.v2Dismiss = "bound";
+  const close = homeV2CloseButton(homeV2Frame);
+  if (close && typeof close.addEventListener === "function") {
+    close.addEventListener("click", () => {
+      dismissHomeV2Frame();
+    });
+  }
+  if (typeof homeV2Frame.addEventListener === "function") {
+    homeV2Frame.addEventListener("keydown", onHomeV2FrameEscape);
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("keydown", onHomeV2FrameEscape);
+  }
+}
+
+bindHomeV2FrameDismiss();
 
 function retireLaunchedAppContext(homeToken) {
   const context = launchedAppContexts.get(homeToken);

@@ -14,7 +14,7 @@
     <link rel="manifest" href="./manifest.webmanifest?v=home-20260805a" />
     <link rel="icon" href="./elastos-home-icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="./elastos-home-icon-192.png" />
-    <link rel="stylesheet" href="./style.css?v=home-publisher-trust-r3" />
+    <link rel="stylesheet" href="./style.css?v=home-v2-close-20261205a" />
   </head>
   <body data-home-status="booting" data-home-shell="resolving" data-home-gui="resolving">
     <div class="home-host-shell">
@@ -245,10 +245,12 @@
         <p>Home was updated. Reload to finish.</p>
         <button id="home-update-reload" class="home-prompt-button" type="button">Reload</button>
       </section>
-      <section id="home-v2-frame" role="region" aria-live="off" aria-describedby="home-v2-frame-status" hidden></section>
+      <section id="home-v2-frame" role="region" aria-live="off" aria-describedby="home-v2-frame-status" hidden>
+        <button type="button" data-frame-part="close">Close</button>
+      </section>
       <p id="home-v2-frame-status" role="status"></p>
     </div>
 
-    <script type="module" src="./home-shell-host.js?v=home-frame-publisher-20261202a"></script>
+    <script type="module" src="./home-shell-host.js?v=home-v2-close-20261205a"></script>
   </body>
 </html>

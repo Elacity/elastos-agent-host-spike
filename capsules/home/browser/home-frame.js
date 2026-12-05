@@ -88,6 +88,8 @@ export function paintFrame(root, frame, readImage, press) {
   });
   box(target);
   if (target !== root) box(root);
+  // Home's Close control is not part of the document. A paint keeps it.
+  const chrome = target === root ? takeFrameClose(target) : [];
   if (
     canReuse &&
     typeof target.insertBefore === "function" &&
@@ -113,6 +115,7 @@ export function paintFrame(root, frame, readImage, press) {
       target.appendChild(item.el);
     }
   }
+  restoreFrameClose(target, chrome);
   if (nodes.length === 0) root.setAttribute("hidden", "");
   else root.removeAttribute("hidden");
   if (activeAction !== null) {
@@ -180,6 +183,27 @@ function forgetUrl(url) {
 
 // The region stays. A poll replaces the document, not the heading, and
 // aria-live stays off so the panel is not read again every tick.
+function takeFrameClose(root) {
+  const kept = [];
+  if (!root || !root.children) return kept;
+  for (const child of Array.from(root.children)) {
+    if (!child || !child.dataset || child.dataset.framePart !== "close") continue;
+    kept.push(child);
+    if (typeof root.removeChild === "function") root.removeChild(child);
+  }
+  return kept;
+}
+
+function restoreFrameClose(root, kept) {
+  if (!root || !kept || kept.length === 0) return;
+  for (let i = kept.length - 1; i >= 0; i -= 1) {
+    const node = kept[i];
+    const first = root.children && root.children[0];
+    if (first && typeof root.insertBefore === "function") root.insertBefore(node, first);
+    else if (typeof root.appendChild === "function") root.appendChild(node);
+  }
+}
+
 function openRegion(root, doc, app) {
   root.setAttribute("role", "region");
   root.setAttribute("aria-live", "off");
@@ -190,6 +214,7 @@ function openRegion(root, doc, app) {
     if (child.dataset && child.dataset.framePart === "body") body = child;
   }
   if (!heading || !body) {
+    const chrome = takeFrameClose(root);
     root.replaceChildren();
     heading = box(doc.createElement("h2"));
     heading.dataset.framePart = "heading";
@@ -197,6 +222,7 @@ function openRegion(root, doc, app) {
     body.dataset.framePart = "body";
     root.appendChild(heading);
     root.appendChild(body);
+    restoreFrameClose(root, chrome);
   }
   if (heading.textContent !== app) heading.textContent = app;
   if (!heading.id) heading.id = (root.id || "home-v2-frame") + "-name";

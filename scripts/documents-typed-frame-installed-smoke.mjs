@@ -37,11 +37,20 @@ try {
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   await shell.locator("#desktop").waitFor({ state: "visible" });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
-  // The shell supplies its existing Home authority to the real host launch handler.
+  // The shell clears location.hash before Desktop is shown. The parent frame's
+  // data-route still carries the token the host checks on a launch message.
+  const shellHomeToken = () => page.locator("#active-shell-frame").evaluate((frame) => {
+    const route = frame.dataset.route || frame.getAttribute("src") || "";
+    const hash = new URL(route, location.href).hash.replace(/^#/, "");
+    return new URLSearchParams(hash).get("home_token") || "";
+  });
   const launch = async (target, query = {}) => {
+    const homeToken = await shellHomeToken();
+    assert.ok(homeToken, "active shell route keeps the Home token");
     const response = page.waitForResponse(r => r.url().endsWith("/api/apps/home/launch") && r.request().postDataJSON().target === target);
-    await shell.evaluate(({ target, query }) => parent.postMessage({ type: "home:launch-target", requestId: `installed-${target}`, target, query,
-      homeToken: new URLSearchParams(location.hash.slice(1)).get("home_token") }, "*"), { target, query });
+    await shell.evaluate(({ target, query, homeToken }) => parent.postMessage({
+      type: "home:launch-target", requestId: `installed-${target}`, target, query, homeToken,
+    }, "*"), { target, query, homeToken });
     const result = await response;
     assert.equal(result.status(), 200);
     return result.json();

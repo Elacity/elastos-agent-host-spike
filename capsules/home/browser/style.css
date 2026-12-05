@@ -1011,6 +1011,14 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   color: var(--muted);
 }
 
+#home-v2-frame > [data-frame-part="close"] {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 1;
+  margin: 0;
+}
+
 #home-v2-frame button {
   display: inline-flex;
   align-items: center;

@@ -686,6 +686,31 @@ test("focus stays on the pressed action across in-place repaints", () => {
   assert.deepEqual(movedButton.focusCalls, [{ preventScroll: true }]);
 });
 
+test("Home's Close control stays when the document is painted and when it is cleared", () => {
+  const panel = root();
+  panel.dataset.app = "documents";
+  panel.id = "home-v2-frame";
+  const close = panel.ownerDocument.createElement("button");
+  close.dataset.framePart = "close";
+  close.textContent = "Close";
+  panel.appendChild(close);
+  paintFrame(panel, trip);
+  assert.equal(panel.children[0], close);
+  assert.equal(panel.children[1].tag, "h2");
+  assert.equal(panel.children[1].textContent, "documents");
+  assert.equal(panel.children[2].tag, "div");
+  assert.equal(texts(panel.children[2].children[0]).join(""), "Trip notes");
+  paintFrame(panel, {
+    nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "next" }] }],
+  });
+  assert.equal(panel.children[0], close);
+  assert.equal(panel.children[2].children[0].children[0].textContent, "next");
+  delete panel.dataset.app;
+  paintFrame(panel, { nodes: [] });
+  assert.deepEqual(panel.children, [close]);
+  assert.equal(close.textContent, "Close");
+});
+
 test("a new revision with identical nodes updates the press revision without repainting", () => {
   const panel = root();
   panel.dataset.app = "docs-v2";

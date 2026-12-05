@@ -60,8 +60,43 @@ test("binary shared files still open in Library", async () => {
   await openHomeSharedFile({ cid, uri, name: "file.pdf" }, { fetchLocal: async () => new Response("%PDF-1.7"), openTarget: (...args) => { opened = args; } });
   assert.equal(opened[0], "library");
 });
-test("Home and Library retain shared-file name parity", () => {
-  for (const value of ["note.md", "../secret", "/root.txt", ".hidden", "a\\b", "line\nname", "é".repeat(200) + ".md", null]) {
-    assert.equal(sharedFileName(value), libraryName(value));
+test("Home and Library clean a shared file name alike, within 200 UTF-8 bytes", () => {
+  const cases = [
+    ["note.md", "note.md"],
+    ["omp-test-note.txt", "omp-test-note.txt"],
+    ["a · b.txt", "a · b.txt"],
+    ["..hidden\u0007.txt", "hidden.txt"],
+    [" .\u001b.hidden ", "hidden"],
+    [".hidden", "hidden"],
+    ["line\nname", "linename"],
+    ["n".repeat(300), "n".repeat(200)],
+    ["中".repeat(80) + ".txt", "中".repeat(65) + ".txt"],
+    ["中".repeat(66) + ".txt", "中".repeat(65) + ".txt"],
+    ["中".repeat(65) + ".txt", "中".repeat(65) + ".txt"],
+    ["a".repeat(196) + ".txt", "a".repeat(196) + ".txt"],
+    ["a".repeat(197) + ".txt", "a".repeat(196) + ".txt"],
+    ["中".repeat(300), "中".repeat(66)],
+    ["a".repeat(190) + "." + "b".repeat(20), "a".repeat(190) + "." + "b".repeat(9)],
+    ["😀".repeat(60) + ".md", "😀".repeat(49) + ".md"],
+    ["中".repeat(65) + ".pdf.txt", "中".repeat(65) + ".txt"],
+    ["a".repeat(195) + " " + "中".repeat(10) + ".txt", "a".repeat(195) + ".txt"],
+    ["é".repeat(200) + ".md", "é".repeat(98) + ".md"],
+    [" \u001b ", ""],
+    [".....", ""],
+    ["dir/x.txt", ""],
+    ["../secret", ""],
+    ["/root.txt", ""],
+    ["a\\b.txt", ""],
+    ["a\\b", ""],
+    [null, ""],
+    [undefined, ""],
+    [5, ""],
+  ];
+  for (const [input, expected] of cases) {
+    for (const [label, clean] of [["Home", sharedFileName], ["Library", libraryName]]) {
+      const cleaned = clean(input);
+      assert.equal(cleaned, expected, `${label} ${JSON.stringify(input)}`);
+      assert.ok(Buffer.byteLength(cleaned) <= 200, `${label} ${JSON.stringify(input)} is ${Buffer.byteLength(cleaned)} bytes`);
+    }
   }
 });
