@@ -1,6 +1,8 @@
 //! The workspace's compiled test gate exercises the custodian with the real CLI.
+#[cfg(unix)]
 use std::{path::Path, process::Command};
 
+#[cfg(unix)]
 #[test]
 fn release_signing_uses_the_compiled_bundle_cid() {
     use std::fs;

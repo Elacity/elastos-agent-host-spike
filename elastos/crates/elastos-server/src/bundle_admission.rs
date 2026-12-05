@@ -60,13 +60,12 @@ pub const TRUST_INPUT_LINE: &str = "Trust follows the fingerprint you approved."
 ///   longer one. It is a bound, not a promise: the store's own folder comes
 ///   before a bundle's path, so a path near the limit can still be too long
 ///   to write there, and that bundle is then not staged.
-/// - 4,096 entries and 64 MiB of file bytes. The walk holds every file byte
+/// - 16,384 entries and 64 MiB of file bytes. The walk holds every file byte
 ///   it reads, and that is its largest holding, so 64 MiB bounds that part.
 ///   It is not a bound on all the memory a walk takes: the entries' paths
 ///   and the folder listings come on top (bounded by the entry and path
-///   limits: 4,096 paths of at most 1,024 bytes), and so do the blocks the
+///   limits: 16,384 paths of at most 1,024 bytes), and so do the blocks the
 ///   encoder builds to name the files, which grow with the same entries.
-///   The largest example bundle today is under 1 MiB.
 pub const BUNDLE_WALK_BUDGET: Budget = Budget::RELEASE;
 
 const _: () = assert!(
@@ -961,8 +960,8 @@ pub(crate) fn folder_or_archive_cid(
     folder: &Path,
     row: &crate::capsule_record::AdmittedRow,
 ) -> Result<NamedBundleCid, BundleRefusal> {
-    match crate::stage_cmd::bundle_cid(folder) {
-        Ok(actual) => Ok(NamedBundleCid::Folder(actual)),
+    match walk_folder(folder, BUNDLE_WALK_BUDGET) {
+        Ok(walked) => Ok(NamedBundleCid::Folder(walked.bundle.cid().to_string())),
         Err(error) if row_past_walk_uses_archive(&error, row) => {
             let archive = row
                 .info()
@@ -2329,6 +2328,89 @@ pub(crate) mod tests {
             }),
             &row
         ));
+    }
+
+    // Include the manifest and directory entries in the exact entry total.
+    // Each directory stays small enough for the identity directory block limit.
+    fn release_entry_tree(entries: usize, large: bool) -> tempfile::TempDir {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(
+            folder.path().join(MANIFEST_FILE),
+            br#"{"schema":"elastos.capsule/v1","name":"python3","version":"1.0.0","role":"app","type":"data","entrypoint":"d000/f00"}"#,
+        )
+        .unwrap();
+        assert_eq!((entries - 1) % 64, 0);
+        for directory in 0..(entries - 1) / 64 {
+            let path = folder.path().join(format!("d{directory:03}"));
+            std::fs::create_dir(&path).unwrap();
+            for file in 0..63 {
+                std::fs::File::create(path.join(format!("f{file:02}"))).unwrap();
+            }
+        }
+        if large {
+            std::fs::File::options()
+                .write(true)
+                .open(folder.path().join("d000/f00"))
+                .unwrap()
+                .set_len(65 * 1024 * 1024)
+                .unwrap();
+        }
+        folder
+    }
+
+    fn release_archive_info() -> crate::setup::PlatformInfo {
+        serde_json::from_value(serde_json::json!({
+            "cid": CID_A, "size": 65 * 1024 * 1024,
+            "checksum": format!("sha256:{}", "ab".repeat(32))
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn release_admission_accepts_4097_entries_while_staging_refuses() {
+        let folder = release_entry_tree(4_097, false);
+        let info = release_archive_info();
+        let row = crate::capsule_record::AdmittedRow::for_test("python3", &info);
+        let expected =
+            elastos_bundle_identity::folder_cid_within(folder.path(), BUNDLE_WALK_BUDGET).unwrap();
+        assert!(matches!(
+            folder_or_archive_cid(folder.path(), &row).unwrap(),
+            NamedBundleCid::Folder(cid) if cid == expected.to_string()
+        ));
+        let error = crate::stage_cmd::bundle_cid(folder.path()).unwrap_err();
+        assert_eq!(error.code(), "bundle_walk_over_budget");
+        assert!(error.to_string().contains("entries"));
+    }
+
+    #[test]
+    fn release_admission_uses_archive_for_4097_entries_over_64_mib() {
+        let folder = release_entry_tree(4_097, true);
+        let info = release_archive_info();
+        let row = crate::capsule_record::AdmittedRow::for_test("python3", &info);
+        assert!(matches!(
+            folder_or_archive_cid(folder.path(), &row).unwrap(),
+            NamedBundleCid::Archive(cid) if cid == CID_A
+        ));
+    }
+
+    #[test]
+    fn release_admission_refuses_16385_entries_even_over_64_mib() {
+        for large in [false, true] {
+            let folder = release_entry_tree(16_385, large);
+            let info = release_archive_info();
+            let row = crate::capsule_record::AdmittedRow::for_test("python3", &info);
+            let error = folder_or_archive_cid(folder.path(), &row)
+                .err()
+                .expect("entry overflow must refuse the release");
+            assert!(matches!(
+                error,
+                BundleRefusal::Walk {
+                    code: "bundle_walk_over_budget",
+                    ..
+                }
+            ));
+            assert!(error.to_string().contains("entries"), "{error}");
+        }
     }
 
     #[test]
