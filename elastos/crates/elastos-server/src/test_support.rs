@@ -171,10 +171,28 @@ const HEAVY_TEST_PERMITS: usize = 2;
 struct HeavyTestGate(std::sync::Arc<tokio::sync::Semaphore>, usize);
 
 thread_local! {
+    static HELD_TEST_LOCKS: std::sync::Arc<std::sync::atomic::AtomicUsize> =
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Weak ownership lets the last guard release admission, including on unwind
     // or when the guard is dropped on another thread.
     static CURRENT_HEAVY_TEST: std::cell::RefCell<std::sync::Weak<PermitSlot>> =
         const { std::cell::RefCell::new(std::sync::Weak::new()) };
+}
+
+/// Tracks a lower test lock on its originating executor, even across thread drops.
+pub(crate) struct HeldTestLockGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for HeldTestLockGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn record_held_test_lock() -> HeldTestLockGuard {
+    HELD_TEST_LOCKS.with(|held| {
+        held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        HeldTestLockGuard(held.clone())
+    })
 }
 
 impl HeavyTestGate {
@@ -201,6 +219,11 @@ impl HeavyTestGate {
         if let Some(current) = self.current() {
             return current;
         }
+        assert_eq!(
+            HELD_TEST_LOCKS.with(|held| held.load(std::sync::atomic::Ordering::SeqCst)),
+            0,
+            "heavy-test permit must be acquired before any lower test lock"
+        );
         let permit = self.0.clone().acquire_owned().await.unwrap();
         // Another fixture on this test's executor may have entered while this
         // future waited. Its admission also covers this fixture.
@@ -242,6 +265,40 @@ pub(crate) fn enter_heavy_test_blocking() -> HeavyTestPermit {
 mod heavy_gate_tests {
     use super::*;
     use std::sync::{mpsc, Arc, Barrier};
+
+    #[test]
+    #[should_panic(expected = "heavy-test permit must be acquired before any lower test lock")]
+    fn heavy_admission_rejects_lower_lock_first() {
+        let gate = HeavyTestGate::new(1);
+        let _lock = record_held_test_lock();
+        let _heavy = gate.enter_blocking();
+    }
+
+    #[test]
+    fn lower_lock_allows_reentry_and_resets_after_unwind_and_thread_drop() {
+        let gate = HeavyTestGate::new(1);
+        let heavy = gate.enter_blocking();
+        let counter = HELD_TEST_LOCKS.with(Clone::clone);
+        {
+            let _lock = record_held_test_lock();
+            let nested = gate.enter_blocking();
+            assert!(Arc::ptr_eq(&heavy.0, &nested.0));
+            assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(gate.0.available_permits(), 0);
+        }
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(std::panic::catch_unwind(|| {
+            let _lock = record_held_test_lock();
+            panic!("unwind a lower test lock");
+        })
+        .is_err());
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let lock = record_held_test_lock();
+        std::thread::spawn(move || drop(lock)).join().unwrap();
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(heavy);
+        assert_eq!(gate.0.available_permits(), 1);
+    }
 
     #[test]
     fn fixture_storage_outlives_shutdown_and_panicking_siblings() {

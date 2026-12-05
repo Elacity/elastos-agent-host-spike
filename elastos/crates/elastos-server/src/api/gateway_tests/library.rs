@@ -24,9 +24,37 @@ async fn set_mock_wallet_transaction_default(
     }));
 }
 
-fn protected_content_gateway_mock_test_guard() -> &'static tokio::sync::Mutex<()> {
+struct ProtectedContentGatewayMockLock(&'static tokio::sync::Mutex<()>);
+
+struct ProtectedContentGatewayMockGuard {
+    _mock: tokio::sync::MutexGuard<'static, ()>,
+    _held_lock: crate::test_support::HeldTestLockGuard,
+}
+
+impl ProtectedContentGatewayMockLock {
+    async fn lock(&self) -> ProtectedContentGatewayMockGuard {
+        let _mock = self.0.lock().await;
+        let _held_lock = crate::test_support::record_held_test_lock();
+        ProtectedContentGatewayMockGuard { _mock, _held_lock }
+    }
+}
+
+fn protected_content_gateway_mock_test_guard() -> ProtectedContentGatewayMockLock {
     static GUARD: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    GUARD.get_or_init(|| tokio::sync::Mutex::new(()))
+    ProtectedContentGatewayMockLock(GUARD.get_or_init(|| tokio::sync::Mutex::new(())))
+}
+
+struct HeavyProtectedContentGatewayMockGuard {
+    // Fields drop in declaration order: release the mock before admission.
+    _mock: ProtectedContentGatewayMockGuard,
+    _heavy: crate::test_support::HeavyTestPermit,
+}
+
+async fn enter_heavy_protected_content_gateway_mock_test_guard(
+) -> HeavyProtectedContentGatewayMockGuard {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let _mock = protected_content_gateway_mock_test_guard().lock().await;
+    HeavyProtectedContentGatewayMockGuard { _mock, _heavy }
 }
 
 const ELACITY_PLAYER_CAPSULE_ID_FOR_TEST: &str = "elacity-player";
@@ -9749,7 +9777,7 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
         }
     }
 
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     let fx = CreatorRecoveryFixture::new().await;
     enable_protected_content(fx.dir.path());
     fx.registry
@@ -13282,7 +13310,7 @@ async fn test_runtime_custody_import_rejects_manifest_and_package_mismatch() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     let dir = tempfile::tempdir().unwrap();
     enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
@@ -14320,7 +14348,7 @@ mod route_17_two_person_purchases {
 
     #[tokio::test]
     async fn route_17_a_person_opens_and_reads_its_own_purchased_mint() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = two_person_purchase_fixture(None).await;
 
         // P's own purchase exists for P's own mint.
@@ -14390,7 +14418,7 @@ mod route_17_two_person_purchases {
 
     #[tokio::test]
     async fn route_17_a_player_launch_cannot_present_another_persons_mint_or_viewer_handle() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = two_person_purchase_fixture(None).await;
 
         // R4.17 (A1): P's player launch presents Q's mint id; refused at the
@@ -14533,7 +14561,7 @@ mod route_17_two_person_purchases {
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_open_availability_reads_the_clock_when_it_verifies() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         // First reading 6 s behind wall time, later readings at wall time: the
         // receipt and the provider responses are stamped 6 s after the open's
         // reading.
@@ -14567,7 +14595,7 @@ mod route_17_two_person_purchases {
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_open_release_response_reads_the_clock_when_it_validates() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = two_person_purchase_fixture(Some((55, 55))).await;
         let first = fixture.p_open_clock.expect("armed open clock");
 
@@ -14598,7 +14626,7 @@ mod route_17_two_person_purchases {
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_open_never_uses_a_reading_behind_its_own() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = two_person_purchase_fixture(Some((0, -70))).await;
         let first = fixture.p_open_clock.expect("armed open clock");
 
@@ -14621,7 +14649,7 @@ mod route_17_two_person_purchases {
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_open_checks_provider_stamps_on_the_response_clock() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::ResponseStamp, true).await;
         let release_at = fixture.p_open_clock.expect("armed open clock");
 
@@ -14715,7 +14743,7 @@ mod route_17_two_person_purchases {
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_resume_at_the_last_fitting_second_opens() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
         let latest = crate::protected_content_runtime::latest_custody_resume_offset_secs();
@@ -14748,7 +14776,7 @@ mod route_17_two_person_purchases {
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_closed_window_resume_is_cleared_so_the_next_open_works() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
         let latest = crate::protected_content_runtime::latest_custody_resume_offset_secs();
@@ -14799,7 +14827,7 @@ mod route_17_two_person_purchases {
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_resume_delayed_past_the_window_is_refused_by_name() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
         let latest = crate::protected_content_runtime::latest_custody_resume_offset_secs();
@@ -14833,7 +14861,7 @@ mod route_17_two_person_purchases {
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_resume_with_an_undecodable_wallet_request_clears_the_open() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
         let pending = route_17_open_at_wall(&fixture).await;
@@ -14867,7 +14895,7 @@ mod route_17_two_person_purchases {
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_a_node_refusal_resumes_the_approved_open() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
         let pending = route_17_open_at_wall(&fixture).await;
@@ -14938,7 +14966,7 @@ mod route_17_two_person_purchases {
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_a_double_node_refusal_is_completed_by_the_spare_node() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         let record_path = route_17_approved_pending_open(&fixture).await;
 
@@ -14967,7 +14995,7 @@ mod route_17_two_person_purchases {
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_every_node_refusing_ends_the_open_by_name_and_cleans_up() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         let record_path = route_17_approved_pending_open(&fixture).await;
 
@@ -15001,7 +15029,7 @@ mod route_17_two_person_purchases {
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_first_open_delayed_past_the_window_is_refused_by_name() {
-        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         let latest = crate::protected_content_runtime::latest_custody_resume_offset_secs();
         let wall = crate::auth::now_ts();
@@ -15034,7 +15062,7 @@ mod route_17_two_person_purchases {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_runtime_custody_audio_publish_lists_the_aac_rendition() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     let dir = tempfile::tempdir().unwrap();
     enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
@@ -15167,7 +15195,7 @@ async fn test_runtime_custody_audio_publish_lists_the_aac_rendition() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_runtime_custody_object_publish_buy_open_read_chunk_and_close() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     // This journey reads back the metadata document it published, the way an
     // owned capsule does. Scoped to this test so no other one can see it.
     let _recording = record_mock_published_content();
@@ -15731,7 +15759,7 @@ async fn test_runtime_custody_object_publish_buy_open_read_chunk_and_close() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_runtime_custody_two_runtime_portable_listing_gateway_journey() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -16690,7 +16718,7 @@ async fn complete_adoption_market_purchase_as(
 /// ever looks, so nothing ElastOS-only can be what made it open.
 #[tokio::test]
 async fn adopted_listing_opens_through_the_existing_viewer_path() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -16849,7 +16877,7 @@ async fn adopted_listing_opens_through_the_existing_viewer_path() {
 /// purchase unopenable. The listing is not overwritten, and it opens.
 #[tokio::test]
 async fn adoption_binds_to_a_listing_already_held_on_the_same_terms() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -17042,7 +17070,7 @@ async fn assert_market_buy_starts(
 /// Marketplace: R29 refuses only a purchase that is still under way.
 #[tokio::test]
 async fn declined_library_buy_does_not_block_a_market_purchase() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -17089,7 +17117,7 @@ async fn declined_library_buy_does_not_block_a_market_purchase() {
 /// item is bought again, with a new attempt and a new Wallet approval.
 #[tokio::test]
 async fn expired_handoff_library_buy_restarts_same_item() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -17185,7 +17213,7 @@ async fn expired_handoff_library_buy_restarts_same_item() {
 /// path), so the item can be bought from Marketplace.
 #[tokio::test]
 async fn reverted_library_buy_does_not_block_a_market_purchase() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -17235,7 +17263,7 @@ async fn reverted_library_buy_does_not_block_a_market_purchase() {
 /// adoption is `pending`, and no read-side record is written.
 #[tokio::test]
 async fn adoption_refuses_a_decodable_envelope_from_another_asset() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -17309,7 +17337,7 @@ async fn adoption_refuses_a_decodable_envelope_from_another_asset() {
 /// document is right again, the next press adopts it.
 #[tokio::test]
 async fn adoption_refuses_identities_that_do_not_verify() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -18267,7 +18295,7 @@ async fn test_creator_token_can_upload_and_publish_runtime_custody() {
     // a Library token, and (2) the source file reaches Library through the
     // upload route Creator actually uses, not the "write" op. Creator's job
     // ends at a successful listing, so this test stops there (no buy/open).
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     let dir = tempfile::tempdir().unwrap();
     enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
@@ -18438,7 +18466,7 @@ async fn test_creator_token_can_upload_and_publish_runtime_custody() {
 /// sent nothing offers Start over, and Start over unblocks it.
 #[tokio::test]
 async fn test_creator_new_mint_of_the_same_file_proceeds_unless_the_last_one_was_sent() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     let dir = tempfile::tempdir().unwrap();
     enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
@@ -19107,7 +19135,7 @@ fn assert_nothing_granted_was_written(
 /// no longer opens.
 #[tokio::test]
 async fn chain_granted_access_downloads_and_opens_without_a_purchase() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -19582,7 +19610,7 @@ async fn assert_paid_add_legacy_readers_and_access(
 #[tokio::test]
 async fn add_listing_imports_a_composition_mint_on_an_independent_known_pool_home() {
     use elastos_protected_content_contracts::{KeyEnvelopeIdentityV1, RuntimeOperationIssuerKeyV1};
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -20301,7 +20329,7 @@ async fn add_listing_imports_a_composition_mint_on_an_independent_known_pool_hom
 #[tokio::test]
 async fn live_stab_real_library_publication_delivers_over_carrier_to_an_entitled_home() {
     use elastos_protected_content_runtime::RuntimeContentIdentityV1;
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -20538,7 +20566,7 @@ async fn live_stab_real_library_publication_delivers_over_carrier_to_an_entitled
 #[tokio::test]
 async fn original_epoch_mint_downloads_after_learning_a_signed_successor() {
     use elastos_protected_content_contracts::{Digest32, KeyEnvelopeIdentityV1};
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -20628,7 +20656,7 @@ async fn original_epoch_mint_downloads_after_learning_a_signed_successor() {
 /// and nothing is written.
 #[tokio::test]
 async fn chain_granted_download_refuses_an_account_without_access() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -20658,7 +20686,7 @@ async fn chain_granted_download_refuses_an_account_without_access() {
 /// says nothing about access, and writes nothing.
 #[tokio::test]
 async fn chain_granted_download_is_unavailable_when_the_chain_cannot_answer() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -20689,7 +20717,7 @@ async fn chain_granted_download_is_unavailable_when_the_chain_cannot_answer() {
 /// access is even asked, and nothing is written.
 #[tokio::test]
 async fn chain_granted_download_refuses_identifiers_the_chain_does_not_bind() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -20736,7 +20764,7 @@ async fn chain_granted_download_refuses_identifiers_the_chain_does_not_bind() {
 /// another person's view of what this Home holds.
 #[tokio::test]
 async fn chain_granted_listing_is_never_bought_or_shared() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -20829,7 +20857,7 @@ async fn chain_granted_listing_is_never_bought_or_shared() {
 /// answer says the access is still being confirmed rather than missing.
 #[tokio::test]
 async fn chain_granted_download_waits_while_the_grant_is_only_at_the_head() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -20856,7 +20884,7 @@ async fn chain_granted_download_waits_while_the_grant_is_only_at_the_head() {
 /// written.
 #[tokio::test]
 async fn chain_granted_download_is_unavailable_when_the_kid_binding_cannot_be_read() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -20888,7 +20916,7 @@ async fn chain_granted_download_is_unavailable_when_the_kid_binding_cannot_be_re
 /// download on: the download is refused, and nothing is adopted for it.
 #[tokio::test]
 async fn chain_granted_download_refuses_while_a_market_purchase_is_pending() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -20984,7 +21012,7 @@ async fn download_granted_test_copy(
 /// paid, the real listing replaces the granted one, and both copies open.
 #[tokio::test]
 async fn chain_granted_listing_gives_way_to_another_persons_market_purchase() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -21073,7 +21101,7 @@ async fn chain_granted_listing_gives_way_to_another_persons_market_purchase() {
 /// and the grantee's copy keeps opening through it.
 #[tokio::test]
 async fn chain_granted_listing_gives_way_to_the_creators_imported_package() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -21129,7 +21157,7 @@ async fn chain_granted_listing_gives_way_to_the_creators_imported_package() {
 /// beside it. The copy opens through that listing.
 #[tokio::test]
 async fn chain_granted_copy_binds_to_an_imported_listing_and_opens() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -21231,7 +21259,7 @@ fn foreign_pool_ensures(buyer: &AdoptionBuyer, cid: &str) -> usize {
 /// anything is pinned or written, instead of failing deep in the rebuild.
 #[tokio::test]
 async fn foreign_pool_granted_download_answers_custody_elsewhere() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -21263,7 +21291,7 @@ async fn foreign_pool_granted_download_answers_custody_elsewhere() {
 /// Wallet request is raised.
 #[tokio::test]
 async fn foreign_pool_market_buy_is_refused_before_payment() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -21318,7 +21346,7 @@ async fn foreign_pool_market_buy_is_refused_before_payment() {
 /// answers `custody_elsewhere`, never `pending` forever.
 #[tokio::test]
 async fn foreign_pool_completed_purchase_adopts_as_custody_elsewhere() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -21400,7 +21428,7 @@ async fn foreign_pool_completed_purchase_adopts_as_custody_elsewhere() {
 /// hold the item's keys, with the same answer, and nothing is pinned.
 #[tokio::test]
 async fn foreign_pool_import_answers_custody_elsewhere() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -21445,7 +21473,7 @@ async fn foreign_pool_import_answers_custody_elsewhere() {
 /// unavailable -- before any Wallet request -- and the same Buy tries again.
 #[tokio::test]
 async fn market_buy_is_unavailable_while_custody_cannot_be_compared() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -21509,7 +21537,7 @@ async fn market_buy_is_unavailable_while_custody_cannot_be_compared() {
 /// pool now holds is refused before the request is raised.
 #[tokio::test]
 async fn foreign_pool_resumed_unraised_attempt_is_refused_before_payment() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -21588,7 +21616,7 @@ async fn foreign_pool_resumed_unraised_attempt_is_refused_before_payment() {
 /// same way, before any Wallet request.
 #[tokio::test]
 async fn foreign_pool_listing_package_buy_answers_custody_elsewhere() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -22779,7 +22807,7 @@ impl Provider for ListingPublishProbe {
 /// persisted that listing at 16:50:14Z.
 #[tokio::test]
 async fn creator_listing_is_served_to_peers_when_its_members_are_asked_to_copy_it() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();

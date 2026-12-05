@@ -30,7 +30,7 @@ async fn granted_copy() -> (TwoRuntimeMarketAsset, AdoptionBuyer) {
 /// holds 60 newer items, this person's own copy is on no Explore surface.
 #[tokio::test]
 async fn audit_j2_f7_a_held_granted_copy_is_listed_by_runtime_not_only_by_the_catalog_page() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     let (asset, buyer) = granted_copy().await;
     let (_, shelf) = post_library(
         buyer.app.clone(),
@@ -58,7 +58,7 @@ async fn audit_j2_f7_a_held_granted_copy_is_listed_by_runtime_not_only_by_the_ca
 /// record stays, so the card and the catalog join keep saying Open.
 #[tokio::test]
 async fn audit_f9_a_lapsed_grant_card_goes_back_to_buy() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     let (asset, buyer) = granted_copy().await;
     let player_token = projection_launch_token_for_authority_context(
         buyer.runtime.path(),

@@ -49,7 +49,7 @@ impl Provider for SlowPlacementProbe {
 /// the creator's publish (and its source lock) for as long as it takes.
 #[tokio::test]
 async fn audit_j1_f1_creator_publish_answers_before_member_copy_placement_settles() {
-    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
