@@ -14190,3 +14190,262 @@ fn custody_release_round_fits_each_lifetime_on_its_own() {
     ));
     assert!(!fits(round, issued, rights_end, prepared_end, round));
 }
+
+/// Stop at the durable receipt boundary, before saving the ordered cursor.
+/// Used to model process loss without returning a clear media response.
+#[cfg(unix)]
+pub(crate) fn prepare_play_receipt_for_test(
+    data_dir: &Path,
+    principal: &str,
+    mint_id: Digest32,
+    now: u64,
+) -> anyhow::Result<()> {
+    let record = super::load_runtime_custody_viewer_record(data_dir, principal, mint_id)?.unwrap();
+    let purchase = super::load_runtime_custody_purchase(data_dir, principal, mint_id)?.unwrap();
+    let listing = super::load_runtime_custody_listing(data_dir, mint_id)?.unwrap();
+    let asset = super::validate_runtime_custody_viewer_asset(
+        &listing,
+        principal,
+        &record.profile_did,
+        mint_id,
+        &purchase,
+    )?;
+    super::persist_runtime_play_receipt_at(data_dir, &record, &purchase, &asset, now)
+}
+
+#[cfg(unix)]
+#[test]
+fn protected_content_play_receipt_storage_bounds_and_safe_reopen() {
+    use super::{
+        with_runtime_play_receipt_storage, MAX_RUNTIME_PLAY_RECEIPTS,
+        MAX_RUNTIME_PLAY_RECEIPT_BYTES,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = dir.path().join("receipts");
+    let path = root.join("one.json");
+    let write = || {
+        with_runtime_play_receipt_storage(&root, &path, |old| {
+            if let Some(bytes) = old {
+                assert_eq!(bytes, b"receipt");
+                Ok(None)
+            } else {
+                Ok(Some(b"receipt".to_vec()))
+            }
+        })
+    };
+    write().unwrap();
+    write().unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(write().is_err(), "public receipt refused");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let outside = dir.path().join("outside");
+    fs::rename(&path, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &path).unwrap();
+    assert!(write().is_err(), "symlink refused");
+    fs::remove_file(&path).unwrap();
+    fs::rename(&outside, &path).unwrap();
+    fs::hard_link(&path, &outside).unwrap();
+    assert!(write().is_err(), "hard-linked receipt refused");
+    fs::remove_file(&outside).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(write().is_err(), "public directory refused");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(MAX_RUNTIME_PLAY_RECEIPT_BYTES + 1)
+        .unwrap();
+    assert!(write().is_err(), "oversize receipt refused");
+    fs::write(&path, b"receipt").unwrap();
+    for index in 1..MAX_RUNTIME_PLAY_RECEIPTS - 1 {
+        super::write_owner_only_bytes(&root.join(format!("{index}.json")), b"receipt").unwrap();
+    }
+    write().unwrap();
+    // Two different plays race for the last slot under the folder lock.
+    let barrier = std::sync::Barrier::new(2);
+    let admitted = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            barrier.wait();
+            with_runtime_play_receipt_storage(&root, &root.join("last-a.json"), |_| {
+                Ok(Some(b"new".to_vec()))
+            })
+            .is_ok()
+        });
+        let second = scope.spawn(|| {
+            barrier.wait();
+            with_runtime_play_receipt_storage(&root, &root.join("last-b.json"), |_| {
+                Ok(Some(b"new".to_vec()))
+            })
+            .is_ok()
+        });
+        usize::from(first.join().unwrap()) + usize::from(second.join().unwrap())
+    });
+    assert_eq!(admitted, 1);
+    write().unwrap(); // Existing evidence still recovers at capacity.
+    let new_path = root.join("new.json");
+    assert!(
+        with_runtime_play_receipt_storage(&root, &new_path, |_| Ok(Some(b"new".to_vec()))).is_err()
+    );
+    assert!(!new_path.exists());
+    assert_eq!(
+        fs::read_dir(&root).unwrap().count(),
+        MAX_RUNTIME_PLAY_RECEIPTS
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"receipt");
+    let real_root = dir.path().join("real");
+    fs::rename(&root, &real_root).unwrap();
+    std::os::unix::fs::symlink(&real_root, &root).unwrap();
+    assert!(write().is_err(), "symlink directory refused");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_content_play_receipt_binds_issuer_session_and_runtime_player_pin() {
+    use crate::protected_content_play_receipt::{canonical_bytes, sign, verify, SignedPlayReceipt};
+
+    let harness = runtime_custody_prebuy_availability_harness(
+        0x61,
+        ContentAvailabilityTestConfig::accepted(),
+    )
+    .await;
+    let data_dir = &harness.data_dir;
+    let principal = "person:local:play-receipt-binding";
+    let (proof, _) = install_profile_authority_keeping_device_key(data_dir, principal);
+    let mint = runtime_mint_journal(data_dir)
+        .load(harness.mint_id)
+        .unwrap();
+    let purchase = persist_runtime_custody_purchase_for_mint(
+        data_dir,
+        &mint,
+        principal,
+        &load_profile_did_for_test(data_dir, principal),
+        crate::auth::now_ts(),
+    );
+    persist_runtime_custody_active_viewer_for_purchase(
+        data_dir,
+        &mint,
+        &purchase,
+        &proof,
+        "runtime-session:receipt",
+        "grant:receipt",
+        opaque_handle(0x21),
+        crate::auth::now_ts() + 60,
+    );
+    let player_dir = data_dir.join("capsules/elacity-player");
+    fs::create_dir_all(&player_dir).unwrap();
+    fs::write(
+        player_dir.join("capsule.json"),
+        include_bytes!("../../../../../capsules/elacity-player/capsule.json"),
+    )
+    .unwrap();
+    fs::write(
+        data_dir.join("components.json"),
+        serde_json::to_vec(&json!({
+            "external": {"elacity-player": {
+                "install_path": "capsules/elacity-player", "platforms": {}
+            }},
+            "profiles": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let pin = super::runtime_viewer_player_pin(data_dir, "elacity-player").unwrap();
+    assert_eq!(pin.1, crate::stage_cmd::bundle_cid(&player_dir).unwrap());
+    let (_, issuer) =
+        crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)
+            .unwrap()
+            .unwrap();
+    let mut record =
+        super::load_runtime_custody_viewer_record(data_dir, principal, harness.mint_id)
+            .unwrap()
+            .unwrap();
+    record.player_pin = Some(pin.clone());
+    record.play_receipt_issuer = Some(issuer.clone());
+    record.next_media_part_index = 1;
+    super::persist_runtime_custody_viewer_record(data_dir, principal, harness.mint_id, &record)
+        .unwrap();
+    let record_path = super::runtime_viewer_path(data_dir, principal, harness.mint_id);
+    let before_record = fs::read(&record_path).unwrap();
+    let now = record.created_at;
+    prepare_play_receipt_for_test(data_dir, principal, harness.mint_id, now).unwrap();
+    let root = data_dir.join("protected-content/play-receipts");
+    let path = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    let original = fs::read(&path).unwrap();
+    let receipt: SignedPlayReceipt = serde_json::from_slice(&original).unwrap();
+    assert_eq!(receipt.payload.player_capsule_cid, pin.1);
+    verify(&original, &issuer, &receipt.payload).unwrap();
+
+    // A foreign session signed by the same issuer preserves the conflict evidence.
+    let mut wrong = receipt.payload.clone();
+    wrong.runtime_session_binding = "ab".repeat(32);
+    let wrong_bytes = canonical_bytes(&sign(data_dir, wrong).unwrap()).unwrap();
+    fs::write(&path, &wrong_bytes).unwrap();
+    assert_eq!(
+        prepare_play_receipt_for_test(data_dir, principal, harness.mint_id, now)
+            .unwrap_err()
+            .to_string(),
+        "play_receipt_conflict"
+    );
+    assert_eq!(fs::read(&path).unwrap(), wrong_bytes);
+    assert_eq!(fs::read(&record_path).unwrap(), before_record);
+    fs::write(&path, &original).unwrap();
+
+    // Key rotation fails both with retained evidence and before the first write.
+    write_device_key(data_dir, 0x62);
+    for existing in [true, false] {
+        if !existing {
+            fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(
+            prepare_play_receipt_for_test(data_dir, principal, harness.mint_id, now)
+                .unwrap_err()
+                .to_string(),
+            "play_receipt_conflict"
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), usize::from(existing));
+        if existing {
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        assert_eq!(fs::read(&record_path).unwrap(), before_record);
+    }
+    write_device_key(data_dir, 0x61);
+
+    // An open accepts only the pin resolved from the current installed bundle.
+    fs::write(player_dir.join("changed.txt"), b"changed after open").unwrap();
+    assert_ne!(
+        super::runtime_viewer_player_pin(data_dir, "elacity-player").unwrap(),
+        pin
+    );
+    let error = super::open_runtime_custody_viewer(
+        data_dir,
+        harness.registry.clone(),
+        super::RuntimeCustodyViewerOpenInput {
+            principal_id: principal.into(),
+            mint_id: hex::encode(harness.mint_id.as_bytes()),
+            player_pin: Some(pin.clone()),
+            launch_id: Some(TEST_VIEWER_LAUNCH_ID.into()),
+            proof_binding_id: Some(proof),
+            session_id: Some("runtime-session:receipt".into()),
+            grant_id: Some("grant:receipt".into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "play_receipt_player_unbound");
+    fs::remove_file(player_dir.join("changed.txt")).unwrap();
+    assert_eq!(
+        super::runtime_viewer_player_pin(data_dir, "elacity-player").unwrap(),
+        pin
+    );
+    fs::remove_dir_all(&player_dir).unwrap();
+    assert_eq!(
+        super::runtime_viewer_player_pin(data_dir, "elacity-player")
+            .unwrap_err()
+            .to_string(),
+        "play_receipt_player_unbound"
+    );
+    assert_eq!(fs::read(&record_path).unwrap(), before_record);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+}

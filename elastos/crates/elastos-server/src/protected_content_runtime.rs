@@ -6261,6 +6261,12 @@ pub(crate) async fn open_runtime_custody_viewer(
     let _viewer_lifecycle_guard =
         acquire_runtime_custody_viewer_lifecycle_guard(data_dir, &input.principal_id, mint_id)
             .await;
+    if let Some(pin) = &input.player_pin {
+        anyhow::ensure!(
+            runtime_viewer_player_pin(data_dir, &pin.0).ok().as_ref() == Some(pin),
+            "play_receipt_player_unbound"
+        );
+    }
     // One wall-clock reading per open, taken after the lifecycle lock is
     // acquired. The prepared recipient and the rights request use it. The
     // release window is a later reading, taken once the wallet has returned.
@@ -7481,6 +7487,23 @@ fn persist_runtime_play_receipt(
     purchase: &RuntimeCustodyPurchaseRecord,
     asset: &DecodedRuntimePortableAsset,
 ) -> anyhow::Result<()> {
+    persist_runtime_play_receipt_at(data_dir, record, purchase, asset, crate::auth::now_ts())
+}
+
+// A retained receipt is immutable. At capacity, existing plays can recover;
+// new plays wait for the operator to export and remove accepted evidence.
+#[cfg(unix)]
+const MAX_RUNTIME_PLAY_RECEIPTS: usize = 4096;
+#[cfg(unix)]
+const MAX_RUNTIME_PLAY_RECEIPT_BYTES: u64 = 16 * 1024;
+
+fn persist_runtime_play_receipt_at(
+    data_dir: &Path,
+    record: &RuntimeCustodyViewerRecord,
+    purchase: &RuntimeCustodyPurchaseRecord,
+    asset: &DecodedRuntimePortableAsset,
+    now: u64,
+) -> anyhow::Result<()> {
     use crate::protected_content_play_receipt::{
         canonical_bytes, sign, verify, PlayReceipt, SignedPlayReceipt,
     };
@@ -7501,7 +7524,8 @@ fn persist_runtime_play_receipt(
         sha2::Sha256::digest(issuer.as_bytes()),
         record.audit_request_id
     ));
-    let now = crate::auth::now_ts();
+    let window_start = now.max(record.created_at);
+    anyhow::ensure!(window_start < record.expires_at, "play_receipt_unavailable");
     let mut payload = PlayReceipt {
         schema: "elastos.protected-content.play-receipt/v1".into(),
         event: "first-segment-release-prepared".into(),
@@ -7513,31 +7537,133 @@ fn persist_runtime_play_receipt(
         viewer_did: record.profile_did.clone(),
         audit_request_id: record.audit_request_id.clone(),
         runtime_session_binding: record.runtime_session_binding_digest.clone(),
-        window_start: now,
+        window_start,
         window_end: record.expires_at,
         nonce: String::new(),
         play_counter: 1,
         first_segment_index: 0,
     };
-    if let Some(bytes) = load_runtime_custody_viewer_record_bytes(&path)? {
-        let previous: SignedPlayReceipt = serde_json::from_slice(&bytes).map_err(|_| conflict())?;
-        payload.window_start = previous.payload.window_start;
-        payload.nonce = previous.payload.nonce;
-        anyhow::ensure!(
-            payload.window_start >= record.created_at && payload.window_start <= now,
-            "play_receipt_conflict"
-        );
-        verify(&bytes, &issuer, &payload).map_err(|_| conflict())?;
-        // Finish any sync interrupted after a prior rename.
-        fs::File::open(path)?.sync_all()?;
-        fs::File::open(root)?.sync_all()?;
-        Ok(())
-    } else {
-        let mut nonce = [0u8; 16];
-        rand::rngs::OsRng.try_fill_bytes(&mut nonce)?;
-        payload.nonce = hex::encode(nonce);
-        write_owner_only_bytes(&path, &canonical_bytes(&sign(data_dir, payload)?)?)
+    with_runtime_play_receipt_storage(&root, &path, |existing| {
+        if let Some(bytes) = existing {
+            let previous: SignedPlayReceipt =
+                serde_json::from_slice(bytes).map_err(|_| conflict())?;
+            payload.window_start = previous.payload.window_start;
+            payload.nonce = previous.payload.nonce;
+            anyhow::ensure!(
+                payload.window_start >= record.created_at
+                    && payload.window_start < record.expires_at,
+                "play_receipt_conflict"
+            );
+            verify(bytes, &issuer, &payload).map_err(|_| conflict())?;
+            Ok(None)
+        } else {
+            let mut nonce = [0u8; 16];
+            rand::rngs::OsRng.try_fill_bytes(&mut nonce)?;
+            payload.nonce = hex::encode(nonce);
+            Ok(Some(canonical_bytes(&sign(data_dir, payload)?)?))
+        }
+    })
+}
+
+#[cfg(unix)]
+fn with_runtime_play_receipt_storage(
+    root: &Path,
+    path: &Path,
+    prepare: impl FnOnce(Option<&[u8]>) -> anyhow::Result<Option<Vec<u8>>>,
+) -> anyhow::Result<()> {
+    ensure_owner_only_runtime_storage_parent(root)?;
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(root)?;
+    validate_owner_only_metadata_with_error(
+        "play receipt directory",
+        &directory.metadata()?,
+        false,
+        runtime_storage_write_error,
+    )?;
+    // A newly created receipt directory also needs its entry committed.
+    if let Some(parent) = root.parent() {
+        sync_runtime_storage_parent(parent)?;
     }
+    // Serialize all plays, including separate Runtime processes, for the cap
+    // and immutable create. A busy folder fails closed without blocking the
+    // async worker. Closing this descriptor releases the lock.
+    // SAFETY: directory owns a valid descriptor for the duration of flock.
+    if unsafe {
+        libc::flock(
+            std::os::fd::AsRawFd::as_raw_fd(&directory),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let existing = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(mut file) => {
+            let metadata = file.metadata()?;
+            anyhow::ensure!(metadata.is_file(), "play_receipt_unavailable");
+            validate_owner_only_metadata_with_error(
+                "play receipt",
+                &metadata,
+                true,
+                runtime_storage_write_error,
+            )?;
+            anyhow::ensure!(
+                metadata.len() <= MAX_RUNTIME_PLAY_RECEIPT_BYTES,
+                "play_receipt_unavailable"
+            );
+            let mut bytes = Vec::new();
+            std::io::Read::by_ref(&mut file)
+                .take(MAX_RUNTIME_PLAY_RECEIPT_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(
+                bytes.len() as u64 <= MAX_RUNTIME_PLAY_RECEIPT_BYTES,
+                "play_receipt_unavailable"
+            );
+            let prepared = prepare(Some(&bytes))?;
+            anyhow::ensure!(prepared.is_none(), "play_receipt_conflict");
+            file.sync_all()?;
+            directory.sync_all()?;
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let mut count = 0;
+    for entry in fs::read_dir(root)? {
+        let metadata = fs::symlink_metadata(entry?.path())?;
+        anyhow::ensure!(
+            metadata.is_file() && metadata.len() <= MAX_RUNTIME_PLAY_RECEIPT_BYTES,
+            "play_receipt_unavailable"
+        );
+        count += 1;
+        anyhow::ensure!(
+            count < MAX_RUNTIME_PLAY_RECEIPTS,
+            "play_receipt_unavailable"
+        );
+    }
+    let bytes = prepare(existing)?.ok_or_else(|| anyhow::anyhow!("play_receipt_unavailable"))?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_RUNTIME_PLAY_RECEIPT_BYTES,
+        "play_receipt_unavailable"
+    );
+    write_owner_only_bytes(path, &bytes)?;
+    directory.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn with_runtime_play_receipt_storage(
+    _root: &Path,
+    _path: &Path,
+    _prepare: impl FnOnce(Option<&[u8]>) -> anyhow::Result<Option<Vec<u8>>>,
+) -> anyhow::Result<()> {
+    anyhow::bail!("play_receipt_unavailable")
 }
 
 fn persist_runtime_custody_viewer_record(
