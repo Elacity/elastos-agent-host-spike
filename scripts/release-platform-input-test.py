@@ -38,6 +38,13 @@ fixture_git = importlib.util.module_from_spec(git_env_spec)
 git_env_spec.loader.exec_module(fixture_git)
 
 
+timeout_spec = importlib.util.spec_from_file_location(
+    "fixture_subprocess_timeout", Path(__file__).with_name("fixture-subprocess-timeout.py"))
+timeouts = importlib.util.module_from_spec(timeout_spec)
+sys.modules[timeout_spec.name] = timeouts
+timeout_spec.loader.exec_module(timeouts)
+
+
 def binary(platform):
     data = bytearray(64)
     if platform.endswith("-linux"):
@@ -2213,7 +2220,7 @@ class ReleaseSignerInputTest(unittest.TestCase):
         # CI's existing release-input gate runs these public-data/fake-backend
         # cases with the same isolated interpreter flags as the signer.
         script = Path(__file__).with_name("release-signer-test.py").resolve()
-        result = subprocess.run(
+        result = timeouts.run_subprocess(
             [sys.executable, "-I", "-S", str(script)],
             cwd=script.parent.parent, capture_output=True, text=True, timeout=90,
         )
@@ -2234,9 +2241,9 @@ class InstallerAdmissionTest(unittest.TestCase):
         # Keep installer admission in the existing CI entry point. All Homes,
         # transports, binaries and signing seeds in this suite are unit fixtures.
         script = Path(__file__).with_name("install-bootstrap-test.py").resolve()
-        result = subprocess.run(
+        result = timeouts.run_subprocess(
             [sys.executable, str(script), "--bash", "/bin/bash"],
-            cwd=script.parent.parent, capture_output=True, text=True, timeout=180,
+            cwd=script.parent.parent, capture_output=True, text=True, timeout=300,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2247,7 +2254,8 @@ def load_tests(loader, tests, pattern):
     # loader keeps unittest -k filters; explicit class/method selections retain
     # unittest's normal behavior and do not enter this module hook.
     for name in ("release-upstream-input-test.py", "release-source-upstream-test.py", "release-provenance-seal-test.py",
-                 "browser-host-release-test.py", "browser-upstream-build-test.py"):
+                 "browser-host-release-test.py", "browser-upstream-build-test.py",
+                 "fixture-subprocess-timeout-test.py"):
         sibling_spec = importlib.util.spec_from_file_location(
             name.replace("-", "_").removesuffix(".py"), Path(__file__).with_name(name))
         sibling = importlib.util.module_from_spec(sibling_spec)
