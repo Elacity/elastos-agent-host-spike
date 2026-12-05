@@ -349,9 +349,14 @@ pub(crate) struct ProviderHost {
 
 impl ProviderHost {
     #[cfg(unix)]
-    #[cfg(all(test, feature = "product-bundle"))]
+    #[cfg(test)]
     pub(crate) fn registry(&self) -> &Arc<ProviderRegistry> {
         &self._registry
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn carrier_endpoint(&self) -> iroh::Endpoint {
+        self.carrier.endpoint().expect("composed Carrier endpoint")
     }
 
     pub(crate) fn receipt_path(&self) -> &Path {
@@ -400,6 +405,8 @@ pub(crate) async fn compose(plan: &ProviderHostPlan) -> anyhow::Result<ProviderH
     let (signing_key, did) = elastos_identity::derive_did(&device_key);
 
     let registry = Arc::new(ProviderRegistry::new());
+    #[cfg(test)]
+    record_compose_registry(&registry);
     server_infra::register_content_plane(&registry, &plan.data_dir).await?;
     tracing::info!(target_name = "content", "provider host plane registered");
 
@@ -425,6 +432,8 @@ pub(crate) async fn compose(plan: &ProviderHostPlan) -> anyhow::Result<ProviderH
     )
     .await
     .context("provider host Carrier plane failed to start")?;
+    #[cfg(test)]
+    let carrier_node = ObservedCarrierNode::new(carrier_node);
     let carrier_bound = carrier_node
         .endpoint
         .bound_sockets()
@@ -455,6 +464,8 @@ pub(crate) async fn compose(plan: &ProviderHostPlan) -> anyhow::Result<ProviderH
         ipfs_identity.as_ref(),
     )?;
 
+    #[cfg(test)]
+    let carrier_node = carrier_node.into_inner();
     Ok(ProviderHost {
         _registry: registry,
         carrier: elastos_server::carrier::CarrierRuntimeService::new(carrier_node),
@@ -522,6 +533,92 @@ pub(crate) async fn run(plan: ProviderHostPlan) -> anyhow::Result<()> {
     wait_for_shutdown_signal().await?;
     tracing::info!("provider host shutting down");
     host.shutdown().await
+}
+
+// The observer runs on the composing test thread, including each poll made by
+// on_provider_runtime. Restore the previous observer on both return and unwind.
+#[cfg(all(test, unix))]
+type ComposeRegistry = Arc<std::sync::Mutex<Option<Arc<ProviderRegistry>>>>;
+
+#[cfg(all(test, unix))]
+type ComposeObservation = (ComposeRegistry, crate::test_support::HeavyTestPermit);
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static COMPOSE_REGISTRY: std::cell::RefCell<Option<ComposeObservation>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) struct ComposeRegistryObserver(Option<ComposeObservation>);
+
+#[cfg(all(test, unix))]
+pub(crate) fn observe_compose_registry(
+    registry: ComposeRegistry,
+    permit: crate::test_support::HeavyTestPermit,
+) -> ComposeRegistryObserver {
+    ComposeRegistryObserver(COMPOSE_REGISTRY.with(|slot| slot.replace(Some((registry, permit)))))
+}
+
+#[cfg(all(test, unix))]
+impl Drop for ComposeRegistryObserver {
+    fn drop(&mut self) {
+        COMPOSE_REGISTRY.with(|slot| slot.replace(self.0.take()));
+    }
+}
+
+#[cfg(all(test, unix))]
+fn record_compose_registry(registry: &Arc<ProviderRegistry>) {
+    COMPOSE_REGISTRY.with(|slot| {
+        if let Some((observed, _permit)) = slot.borrow().as_ref() {
+            *observed.lock().unwrap_or_else(|error| error.into_inner()) = Some(registry.clone());
+        }
+    });
+}
+
+#[cfg(all(test, unix))]
+struct ObservedCarrierNode {
+    node: Option<elastos_server::carrier::CarrierNode>,
+    permit: Option<crate::test_support::HeavyTestPermit>,
+}
+
+#[cfg(all(test, unix))]
+impl ObservedCarrierNode {
+    fn new(node: elastos_server::carrier::CarrierNode) -> Self {
+        let permit =
+            COMPOSE_REGISTRY.with(|slot| slot.borrow().as_ref().map(|(_, permit)| permit.clone()));
+        Self {
+            node: Some(node),
+            permit,
+        }
+    }
+
+    fn into_inner(mut self) -> elastos_server::carrier::CarrierNode {
+        self.node.take().unwrap()
+    }
+}
+
+#[cfg(all(test, unix))]
+impl std::ops::Deref for ObservedCarrierNode {
+    type Target = elastos_server::carrier::CarrierNode;
+    fn deref(&self) -> &Self::Target {
+        self.node.as_ref().unwrap()
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for ObservedCarrierNode {
+    fn drop(&mut self) {
+        if let (Some(node), Some(permit)) = (self.node.take(), self.permit.as_ref()) {
+            permit.on_release(async move {
+                elastos_server::carrier::CarrierRuntimeService::new(node)
+                    .shutdown()
+                    .await
+                    .unwrap();
+            });
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1035,6 +1132,32 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compose_registry_observer_restores_on_panic() {
+        let outer = Arc::new(std::sync::Mutex::new(None));
+        let permit = crate::test_support::enter_heavy_test_blocking();
+        let _outer = observe_compose_registry(outer.clone(), permit.clone());
+        let inner = Arc::new(std::sync::Mutex::new(None));
+        let registry = Arc::new(ProviderRegistry::new());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _inner = observe_compose_registry(inner.clone(), permit.clone());
+            record_compose_registry(&registry);
+            panic!("planted compose observer panic");
+        }))
+        .is_err());
+        assert!(outer.lock().unwrap().is_none());
+        assert!(Arc::ptr_eq(
+            inner.lock().unwrap().as_ref().unwrap(),
+            &registry
+        ));
+        record_compose_registry(&registry);
+        assert!(Arc::ptr_eq(
+            outer.lock().unwrap().as_ref().unwrap(),
+            &registry
+        ));
     }
 
     #[test]

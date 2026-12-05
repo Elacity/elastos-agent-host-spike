@@ -14592,7 +14592,6 @@ fn main() {
     /// A CID the mock ipfs-provider returns for every add, so the content
     /// plane's exact import check sees a matching import.
     #[cfg(unix)]
-    #[cfg(feature = "product-bundle")]
     const PROVIDER_HOST_TEST_CID: &str =
         "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
 
@@ -14646,7 +14645,6 @@ fn main() {
     /// signed release, as `elastos setup` would. Every native provider start
     /// admits its executable against the served Home's signed release.
     #[cfg(unix)]
-    #[cfg(feature = "product-bundle")]
     fn install_signed_providers(data_dir: &Path, providers: &[(&str, &Path)]) -> Vec<PathBuf> {
         use sha2::{Digest as _, Sha256};
         let bin_dir = data_dir.join("bin");
@@ -14768,7 +14766,6 @@ fn main() {
     /// A stdio provider that answers every request with the fixed import CID,
     /// standing in for a kubo-backed ipfs-provider install.
     #[cfg(unix)]
-    #[cfg(feature = "product-bundle")]
     fn write_mock_ipfs_provider(temp: &Path) -> PathBuf {
         let bin_dir = temp.join("mock-bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -14834,7 +14831,7 @@ fn main() {
         })
     }
 
-    #[cfg(all(unix, feature = "product-bundle"))]
+    #[cfg(unix)]
     async fn settle_provider_host_registry(
         registry: &Arc<provider::ProviderRegistry>,
     ) -> anyhow::Result<()> {
@@ -14844,7 +14841,7 @@ fn main() {
                 errors.push(format!("{target}: {error}"));
             }
         }
-        for target in ["content", "ipfs"] {
+        for target in ["content", "ipfs", "availability", "chain"] {
             if let Err(error) = registry.unregister_sub_provider(target).await {
                 errors.push(format!("{target}: {error}"));
             }
@@ -14857,6 +14854,247 @@ fn main() {
         Ok(())
     }
 
+    #[cfg(unix)]
+    struct TestProviderHost {
+        host: Option<crate::provider_host::ProviderHost>,
+        permit: crate::test_support::HeavyTestPermit,
+    }
+
+    #[cfg(unix)]
+    impl TestProviderHost {
+        async fn compose(
+            permit: &crate::test_support::HeavyTestPermit,
+            temp: &Arc<TempDir>,
+            plan: &crate::provider_host::ProviderHostPlan,
+        ) -> anyhow::Result<Self> {
+            permit.keep_until_released(temp.clone());
+            let observed = Arc::new(std::sync::Mutex::new(None));
+            let settling = observed.clone();
+            // Register before compose: a partial registration and a panic both
+            // retain the registry until its children have settled and reaped.
+            permit.on_release(async move {
+                let registry = settling
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                if let Some(registry) = registry {
+                    settle_provider_host_registry(&registry).await.unwrap();
+                }
+            });
+            let _observer =
+                crate::provider_host::observe_compose_registry(observed.clone(), permit.clone());
+            let result =
+                crate::test_support::on_provider_runtime(crate::provider_host::compose(plan)).await;
+            match result {
+                Ok(host) => {
+                    observed
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                    Ok(Self {
+                        host: Some(host),
+                        permit: permit.clone(),
+                    })
+                }
+                Err(error) => {
+                    let registry = observed
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone();
+                    if let Some(registry) = registry {
+                        settle_provider_host_registry(&registry).await?;
+                    }
+                    observed
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                    Err(error)
+                }
+            }
+        }
+
+        async fn shutdown(mut self) -> anyhow::Result<()> {
+            // Keep ownership on unwind until the complete shutdown future runs.
+            let host = self.host.take().unwrap();
+            let (done, completed) = tokio::sync::oneshot::channel();
+            // Spawn on the persistent runtime, so cancellation of this waiter
+            // still leaves the full host shutdown covered by admission.
+            let task = crate::test_support::spawn_on_provider_runtime(async move {
+                let settled = settle_provider_host_registry(host.registry()).await;
+                let stopped = host.shutdown().await;
+                let _ = done.send(settled.and(stopped));
+            });
+            self.permit.on_release(async move {
+                task.await.unwrap();
+            });
+            completed.await?
+        }
+    }
+
+    #[cfg(unix)]
+    impl std::ops::Deref for TestProviderHost {
+        type Target = crate::provider_host::ProviderHost;
+        fn deref(&self) -> &Self::Target {
+            self.host.as_ref().unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestProviderHost {
+        fn drop(&mut self) {
+            if let Some(host) = self.host.take() {
+                self.permit.on_release(async move {
+                    let settled = settle_provider_host_registry(host.registry()).await;
+                    let stopped = host.shutdown().await;
+                    settled.unwrap();
+                    stopped.unwrap();
+                });
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_host_failure_and_panic_settle_before_release() {
+        struct ReapedBeforeRelease {
+            pid: libc::pid_t,
+            receipt: PathBuf,
+            log: PathBuf,
+            _storage: Arc<TempDir>,
+            endpoint: Option<iroh::Endpoint>,
+            done: Option<tokio::sync::oneshot::Sender<bool>>,
+        }
+        impl Drop for ReapedBeforeRelease {
+            fn drop(&mut self) {
+                let absent = unsafe { libc::kill(self.pid, 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                let shutdown = fs::read_to_string(&self.log)
+                    .unwrap_or_default()
+                    .contains(r#""op":"shutdown""#);
+                let _ = self.done.take().unwrap().send(
+                    absent
+                        && shutdown
+                        && !self.receipt.exists()
+                        && self.endpoint.as_ref().is_none_or(iroh::Endpoint::is_closed),
+                );
+            }
+        }
+        for (fail_receipt, panic_after_compose, panic_during_compose) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+            (false, false, true),
+        ] {
+            let permit = crate::test_support::enter_heavy_test().await;
+            let temp = Arc::new(TempDir::new().unwrap());
+            let evidence = TempDir::new().unwrap();
+            let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
+            owner_only_test_dir(&data_dir);
+            let binary = write_mock_ipfs_provider(temp.path());
+            let pid_file = evidence.path().join("pid");
+            let log = evidence.path().join("requests");
+            let script = fs::read_to_string(&binary)
+                .unwrap()
+                .replacen(
+                    "#!/bin/sh\n",
+                    &format!(
+                        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" > '{}'\n",
+                        pid_file.display()
+                    ),
+                    1,
+                )
+                .replace(
+                    "  case",
+                    &format!("  printf '%s\\n' \"$line\" >> '{}'\n  case", log.display()),
+                );
+            let resume = evidence.path().join("resume");
+            let script = if panic_during_compose {
+                script.replace("  case", &format!(
+                    "  case \"$line\" in *'\"op\":\"ensure_started\"'*) while [ ! -e '{}' ]; do sleep 0.01; done ;; esac\n  case", resume.display()))
+            } else {
+                script
+            };
+            crate::test_support::write_from_child(&binary, script, 0o700);
+            let binary =
+                install_signed_providers(&data_dir, &[("ipfs-provider", &binary)]).remove(0);
+            let plan = crate::provider_host::ProviderHostPlan::resolve(
+                data_dir.clone(),
+                binary.to_str().unwrap(),
+                &[],
+                Some("127.0.0.1:0"),
+            )
+            .unwrap();
+            if fail_receipt {
+                fs::write(data_dir.join("run"), b"planted receipt failure").unwrap();
+            }
+            let mut endpoint = None;
+            if panic_during_compose {
+                let mut composing = Box::pin(TestProviderHost::compose(&permit, &temp, &plan));
+                tokio::select! {
+                    _ = &mut composing => panic!("compose must wait at the planted provider barrier"),
+                    _ = async {
+                        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                            while !fs::read_to_string(&log).unwrap_or_default().contains("ensure_started") {
+                                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            }
+                        }).await.unwrap();
+                    } => {}
+                }
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let _composing = composing;
+                        panic!("planted panic during partial compose");
+                    }))
+                    .is_err()
+                );
+                fs::write(resume, b"settle provider").unwrap();
+            } else {
+                let result = TestProviderHost::compose(&permit, &temp, &plan).await;
+                if fail_receipt {
+                    assert!(
+                        result.is_err(),
+                        "receipt fault must fail after provider startup"
+                    );
+                    assert_eq!(
+                        result.as_ref().err().unwrap().to_string(),
+                        format!("failed to create {}", data_dir.join("run").display()),
+                        "the planted fault must reach readiness publication"
+                    );
+                } else {
+                    let host = result.unwrap();
+                    endpoint = Some(host.carrier_endpoint());
+                    assert!(host.receipt_path().exists());
+                    // Exercise the normal shutdown API in this build shape too.
+                    if !panic_after_compose {
+                        host.shutdown().await.unwrap();
+                    } else {
+                        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            move || {
+                                let _host = host;
+                                panic!("planted post-compose panic");
+                            }
+                        ))
+                        .is_err());
+                    }
+                }
+            }
+            let pid = read_pid(&pid_file);
+            let (done, completed) = tokio::sync::oneshot::channel();
+            permit.keep_until_released(ReapedBeforeRelease {
+                pid,
+                receipt: data_dir.join("run/provider-host.ready.json"),
+                log,
+                _storage: temp.clone(),
+                endpoint,
+                done: Some(done),
+            });
+            drop(temp);
+            drop(permit);
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(10), completed).await.unwrap().unwrap(),
+                "provider must shut down cleanly, be reaped, and retract its receipt before release");
+        }
+    }
+
     #[cfg(all(unix, feature = "product-bundle"))]
     #[tokio::test]
     async fn provider_host_cleanup_reports_errors_and_reaps_all_sub_providers() {
@@ -14865,11 +15103,9 @@ fn main() {
             let temp = Arc::new(TempDir::new().unwrap());
             let registry = Arc::new(provider::ProviderRegistry::new());
             let settling = registry.clone();
-            let temp_hold = temp.clone();
+            heavy.keep_until_released(temp.clone());
             heavy.on_release(async move {
-                let result = settle_provider_host_registry(&settling).await;
-                drop(temp_hold);
-                result.unwrap();
+                settle_provider_host_registry(&settling).await.unwrap();
             });
             let mut pids = Vec::new();
             for target in ["content", "ipfs"] {
@@ -14961,17 +15197,9 @@ fn main() {
                 Some("127.0.0.1:0"),
             )
             .unwrap();
-            let host =
-                crate::test_support::on_provider_runtime(crate::provider_host::compose(&plan))
-                    .await
-                    .unwrap();
-            let settling = host.registry().clone();
-            let temp_hold = temp.clone();
-            _heavy.on_release(async move {
-                let result = settle_provider_host_registry(&settling).await;
-                drop(temp_hold);
-                result.unwrap();
-            });
+            let host = TestProviderHost::compose(&_heavy, &temp, &plan)
+                .await
+                .unwrap();
             let status = host
                 .registry()
                 .invoke_provider(custody_status_invocation())
@@ -15006,16 +15234,9 @@ fn main() {
         .unwrap();
         assert_eq!(plan.provider_names(), vec!["custody-provider"]);
 
-        let host = crate::test_support::on_provider_runtime(crate::provider_host::compose(&plan))
+        let host = TestProviderHost::compose(&_heavy, &temp, &plan)
             .await
             .unwrap();
-        let settling = host.registry().clone();
-        let temp_hold = temp.clone();
-        _heavy.on_release(async move {
-            let result = settle_provider_host_registry(&settling).await;
-            drop(temp_hold);
-            result.unwrap();
-        });
         let receipt_path = host.receipt_path().to_path_buf();
 
         let receipt: serde_json::Value =
@@ -15087,16 +15308,9 @@ fn main() {
             vec!["custody-provider", "ipfs-provider"]
         );
 
-        let host = crate::test_support::on_provider_runtime(crate::provider_host::compose(&plan))
+        let host = TestProviderHost::compose(&_heavy, &temp, &plan)
             .await
             .unwrap();
-        let settling = host.registry().clone();
-        let temp_hold = temp.clone();
-        _heavy.on_release(async move {
-            let result = settle_provider_host_registry(&settling).await;
-            drop(temp_hold);
-            result.unwrap();
-        });
         let receipt: serde_json::Value =
             serde_json::from_slice(&fs::read(host.receipt_path()).unwrap()).unwrap();
         assert_eq!(

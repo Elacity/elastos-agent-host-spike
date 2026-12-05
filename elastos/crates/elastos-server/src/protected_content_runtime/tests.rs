@@ -446,7 +446,7 @@ async fn protected_provider_startup_rejects_status_mismatches_and_reaps_child() 
     let _heavy = crate::test_support::enter_heavy_test().await;
     for provider in ProtectedStartupProvider::ALL {
         for (case, status) in protected_startup_status_mismatches(provider) {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = Arc::new(tempfile::tempdir().unwrap());
             let case_root = temp.path().join(case);
             fs::create_dir_all(&case_root).unwrap();
             let data_dir = case_root.join("data");
@@ -457,7 +457,7 @@ async fn protected_provider_startup_rejects_status_mismatches_and_reaps_child() 
                 &status.to_string(),
             );
             let registry = Arc::new(ProviderRegistry::new());
-            settle_registry_on_test_release(&_heavy, &registry, &[provider.target()]);
+            settle_registry_on_test_release(&_heavy, &registry, &temp, &[provider.target()]);
 
             provider
                 .register(&registry, &binary, &data_dir)
@@ -496,7 +496,7 @@ async fn protected_provider_startup_rejects_invalid_status_and_reaps_child() {
                 r#"{"status":"error","code":"not_ready","message":"not ready"}"#,
             ),
         ] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = Arc::new(tempfile::tempdir().unwrap());
             let case_root = temp.path().join(case);
             fs::create_dir_all(&case_root).unwrap();
             let data_dir = case_root.join("data");
@@ -504,7 +504,7 @@ async fn protected_provider_startup_rejects_invalid_status_and_reaps_child() {
             let (binary, pid_file, request_log) =
                 write_mock_protected_startup_provider(&case_root, provider.name(), status);
             let registry = Arc::new(ProviderRegistry::new());
-            settle_registry_on_test_release(&_heavy, &registry, &[provider.target()]);
+            settle_registry_on_test_release(&_heavy, &registry, &temp, &[provider.target()]);
 
             provider
                 .register(&registry, &binary, &data_dir)
@@ -535,7 +535,7 @@ async fn protected_provider_startup_rejects_invalid_status_and_reaps_child() {
 async fn protected_provider_duplicate_unregister_and_restart_settle_exact_processes() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     for provider in ProtectedStartupProvider::ALL {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = Arc::new(tempfile::tempdir().unwrap());
         let data_dir = temp.path().join("data");
         provider.prepare_private_config(&data_dir);
         let (binary, pid_file, request_log) = write_mock_protected_startup_provider(
@@ -544,7 +544,7 @@ async fn protected_provider_duplicate_unregister_and_restart_settle_exact_proces
             &provider.status().to_string(),
         );
         let registry = Arc::new(ProviderRegistry::new());
-        settle_registry_on_test_release(&_heavy, &registry, &[provider.target()]);
+        settle_registry_on_test_release(&_heavy, &registry, &temp, &[provider.target()]);
 
         provider
             .register(&registry, &binary, &data_dir)
@@ -603,7 +603,7 @@ async fn protected_provider_duplicate_unregister_and_restart_settle_exact_proces
 #[tokio::test]
 async fn protected_provider_startup_keeps_primary_error_with_shutdown_failure_context() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let provider = ProtectedStartupProvider::Protect;
     let data_dir = temp.path().join("data");
     provider.prepare_private_config(&data_dir);
@@ -616,7 +616,7 @@ async fn protected_provider_startup_keeps_primary_error_with_shutdown_failure_co
         r#"{"status":"error","code":"shutdown_failed","message":"denied"}"#,
     );
     let registry = Arc::new(ProviderRegistry::new());
-    settle_registry_on_test_release(&_heavy, &registry, &[provider.target()]);
+    settle_registry_on_test_release(&_heavy, &registry, &temp, &[provider.target()]);
 
     let error = provider
         .register(&registry, &binary, &data_dir)

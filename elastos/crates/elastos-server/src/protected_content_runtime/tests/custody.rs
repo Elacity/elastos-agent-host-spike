@@ -838,7 +838,7 @@ async fn custody_target_registration_adds_no_capsule_sub_provider_scheme() {
 #[tokio::test]
 async fn custody_registration_passes_the_root_set_from_disk() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     let state_root = inactive_custody_state_root(&data_dir);
@@ -848,6 +848,7 @@ async fn custody_registration_passes_the_root_set_from_disk() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -914,7 +915,7 @@ async fn custody_registration_passes_the_root_set_from_disk() {
 #[tokio::test]
 async fn custody_wrapper_rejects_public_private_op_and_evidence_injection() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
@@ -923,6 +924,7 @@ async fn custody_wrapper_rejects_public_private_op_and_evidence_injection() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -1006,7 +1008,7 @@ async fn custody_wrapper_rejects_public_private_op_and_evidence_injection() {
 #[tokio::test]
 async fn custody_wrapper_status_surface_matches_public_dispatch() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
@@ -1015,6 +1017,7 @@ async fn custody_wrapper_status_surface_matches_public_dispatch() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -1072,12 +1075,12 @@ async fn custody_wrapper_status_surface_matches_public_dispatch() {
 #[cfg(unix)]
 #[tokio::test]
 async fn custody_wrapper_accepts_local_and_carrier_envelopes() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
     let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
-    let provider = spawn_custody_wrapper_for_test(&binary, &data_dir).await;
+    let provider = spawn_custody_wrapper_for_test(&temp, &binary, &data_dir).await;
 
     for transport in ["runtime-local-provider-plane", "carrier-provider-plane"] {
         let response = provider
@@ -1111,12 +1114,12 @@ async fn custody_wrapper_accepts_local_and_carrier_envelopes() {
 #[cfg(unix)]
 #[tokio::test]
 async fn custody_wrapper_rejects_invalid_transport_and_injected_carrier_data() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
     let (binary, _pid_file, _request_log) = write_mock_custody_provider(temp.path());
-    let provider = spawn_custody_wrapper_for_test(&binary, &data_dir).await;
+    let provider = spawn_custody_wrapper_for_test(&temp, &binary, &data_dir).await;
 
     let invalid_transport = provider
         .send_raw(&json!({
@@ -1358,7 +1361,7 @@ async fn runtime_custody_registry_adapter_invokes_selected_custody_endpoint_for_
 async fn runtime_custody_registry_adapter_process_happy_path_uses_public_provision_receipt() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let temp_root = fs::canonicalize(temp.path()).unwrap();
     let data_dir = temp_root.join("data");
     owner_only_dir(&data_dir);
@@ -1367,7 +1370,7 @@ async fn runtime_custody_registry_adapter_process_happy_path_uses_public_provisi
     let provisioned = provision_custody_node_public_receipt(&binary, &state_root, 0x21);
 
     let registry = Arc::new(ProviderRegistry::new());
-    settle_registry_on_test_release(&_heavy, &registry, &[CUSTODY_PROVIDER_ID]);
+    settle_registry_on_test_release(&_heavy, &registry, &temp, &[CUSTODY_PROVIDER_ID]);
     crate::host_trust::seed_wci_host_for_test(&data_dir);
     crate::test_support::on_provider_runtime(register_custody_provider(
         &registry, &binary, &data_dir,
@@ -1563,7 +1566,7 @@ async fn guard_a_share_write_cancelled_after_dispatch_keeps_the_host_lock_until_
 async fn runtime_release_coordinator_process_two_of_three_success_stops_before_third_node() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let temp_root = fs::canonicalize(temp.path()).unwrap();
 
     let node1 = provisioned_process_custody_node(&binary, &temp_root, "node-1", 0x21, digest(0xa1));
@@ -1571,7 +1574,7 @@ async fn runtime_release_coordinator_process_two_of_three_success_stops_before_t
     let node3 = provisioned_process_custody_node(&binary, &temp_root, "node-3", 0x21, digest(0xa3));
 
     for node in [&node1, &node2, &node3] {
-        settle_registry_on_test_release(&_heavy, &node.registry, &[CUSTODY_PROVIDER_ID]);
+        settle_registry_on_test_release(&_heavy, &node.registry, &temp, &[CUSTODY_PROVIDER_ID]);
     }
     crate::host_trust::seed_wci_host_for_test(&temp_root.join("node-1"));
     crate::test_support::on_provider_runtime(register_custody_provider(
@@ -1966,7 +1969,7 @@ async fn runtime_decrypt_registry_adapter_process_reconstructs_for_prepared_reci
     let custody_binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
     let decrypt_binary = required_test_binary_path(TEST_DECRYPT_PROVIDER_BIN_ENV);
     let protect_binary = required_test_binary_path(TEST_PROTECT_PROVIDER_BIN_ENV);
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let temp_root = fs::canonicalize(temp.path()).unwrap();
 
     let node1 =
@@ -1977,7 +1980,7 @@ async fn runtime_decrypt_registry_adapter_process_reconstructs_for_prepared_reci
         provisioned_process_custody_node(&custody_binary, &temp_root, "node-3", 0x21, digest(0xa3));
 
     for node in [&node1, &node2, &node3] {
-        settle_registry_on_test_release(&_heavy, &node.registry, &[CUSTODY_PROVIDER_ID]);
+        settle_registry_on_test_release(&_heavy, &node.registry, &temp, &[CUSTODY_PROVIDER_ID]);
     }
     crate::host_trust::seed_wci_host_for_test(&temp_root.join("node-1"));
     crate::test_support::on_provider_runtime(register_custody_provider(
@@ -2045,7 +2048,7 @@ async fn runtime_decrypt_registry_adapter_process_reconstructs_for_prepared_reci
     );
     let (clear_init_segment, clear_segments) = clear_media_components(0x11);
     let protect_registry = Arc::new(ProviderRegistry::new());
-    settle_registry_on_test_release(&_heavy, &protect_registry, &[PROTECT_PROVIDER_ID]);
+    settle_registry_on_test_release(&_heavy, &protect_registry, &temp, &[PROTECT_PROVIDER_ID]);
     let protect_bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
         &crate::test_support::fixture_executable(&protect_binary),
         ProviderConfig {
@@ -2316,6 +2319,7 @@ async fn runtime_decrypt_registry_adapter_process_reconstructs_for_prepared_reci
     settle_registry_on_test_release(
         &_heavy,
         &decrypt_registry,
+        &temp,
         &[PROTECTED_CONTENT_DECRYPT_PROVIDER_ID],
     );
     crate::test_support::on_provider_runtime(register_protected_content_decrypt_provider(
@@ -2729,7 +2733,7 @@ async fn runtime_decrypt_registry_adapter_process_reconstructs_for_prepared_reci
 #[tokio::test]
 async fn custody_registration_rejects_missing_or_unsafe_root_before_provider_use() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("missing-data");
     owner_only_dir(&data_dir);
     let (binary, pid_file, request_log) = write_mock_custody_provider(temp.path());
@@ -2737,6 +2741,7 @@ async fn custody_registration_rejects_missing_or_unsafe_root_before_provider_use
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -2782,7 +2787,7 @@ async fn custody_registration_rejects_missing_or_unsafe_root_before_provider_use
 #[tokio::test]
 async fn custody_boot_start_skips_only_a_home_that_never_provisioned_custody() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("fresh");
     owner_only_dir(&data_dir);
     let (binary, pid_file, request_log) = write_mock_custody_provider(temp.path());
@@ -2790,6 +2795,7 @@ async fn custody_boot_start_skips_only_a_home_that_never_provisioned_custody() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -2843,12 +2849,13 @@ async fn custody_boot_start_skips_only_a_home_that_never_provisioned_custody() {
 #[tokio::test]
 async fn custody_boot_start_still_refuses_a_malformed_or_unreadable_root() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let (binary, pid_file, request_log) = write_mock_custody_provider(temp.path());
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -2919,7 +2926,7 @@ async fn custody_boot_start_still_refuses_a_malformed_or_unreadable_root() {
 #[tokio::test]
 async fn inactive_custody_registry_unregisters_shutdowns_and_restarts_bridge() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
@@ -2928,6 +2935,7 @@ async fn inactive_custody_registry_unregisters_shutdowns_and_restarts_bridge() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -2978,7 +2986,7 @@ async fn inactive_custody_registry_unregisters_shutdowns_and_restarts_bridge() {
 #[tokio::test]
 async fn inactive_custody_duplicate_registration_rejects_and_settles_rejected_child() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
@@ -2987,6 +2995,7 @@ async fn inactive_custody_duplicate_registration_rejects_and_settles_rejected_ch
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -3056,7 +3065,7 @@ async fn protected_content_decrypt_startup_rejects_invalid_status_and_settles_ch
     cases.push(("extra-top", extra_top));
 
     for (name, status) in cases {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = Arc::new(tempfile::tempdir().unwrap());
         let case_root = temp.path().join(name);
         fs::create_dir_all(&case_root).unwrap();
         let (binary, pid_file, request_log) =
@@ -3065,6 +3074,7 @@ async fn protected_content_decrypt_startup_rejects_invalid_status_and_settles_ch
         settle_registry_on_test_release(
             &_heavy,
             &registry,
+            &temp,
             &[
                 CUSTODY_PROVIDER_ID,
                 PROTECT_PROVIDER_ID,
@@ -3105,7 +3115,7 @@ async fn protected_content_decrypt_startup_rejects_invalid_status_and_settles_ch
 #[tokio::test]
 async fn protected_content_decrypt_startup_rejects_wrong_issuer_and_settles_child() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let expected_issuer = runtime_operation_issuer_for_seed(0x41);
     let supplied_issuer = runtime_operation_issuer_for_seed(0x42);
     let (binary, pid_file, request_log) = write_mock_protected_content_decrypt_provider(
@@ -3117,6 +3127,7 @@ async fn protected_content_decrypt_startup_rejects_wrong_issuer_and_settles_chil
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -3146,7 +3157,7 @@ async fn protected_content_decrypt_startup_rejects_wrong_issuer_and_settles_chil
 #[tokio::test]
 async fn protected_content_decrypt_duplicate_and_restart_settle_exact_processes() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let issuer = runtime_operation_issuer_for_seed(0x41);
     let (binary, pid_file, request_log) = write_mock_protected_content_decrypt_provider(
         temp.path(),
@@ -3157,6 +3168,7 @@ async fn protected_content_decrypt_duplicate_and_restart_settle_exact_processes(
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -3445,7 +3457,7 @@ fn switching_to_wci_operated_and_restarting_restores_every_role() {
 #[tokio::test]
 async fn existing_roots_shares_replay_and_journals_are_untouched() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     let state_root = inactive_custody_state_root(&data_dir);
@@ -3457,6 +3469,7 @@ async fn existing_roots_shares_replay_and_journals_are_untouched() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -3508,7 +3521,7 @@ async fn custody_host_registration_passes_one_legacy_root() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     // The custody-host profile keeps the legacy init: the root itself and
     // `extra: null`.
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     let state_root = inactive_custody_state_root(&data_dir);
@@ -3518,6 +3531,7 @@ async fn custody_host_registration_passes_one_legacy_root() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -3623,7 +3637,7 @@ fn custody_status_check_accepts_the_private_root_list() {
 #[tokio::test]
 async fn public_status_never_lists_roots() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
@@ -3634,6 +3648,7 @@ async fn public_status_never_lists_roots() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -3667,7 +3682,7 @@ async fn public_status_never_lists_roots() {
 async fn custody_registration_names_an_unsafe_root_and_starts_the_others() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     // User decision 2026-11-12 10:26: an unsafe root follows the per-root rule.
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     let state_root = inactive_custody_state_root(&data_dir);
@@ -3681,6 +3696,7 @@ async fn custody_registration_names_an_unsafe_root_and_starts_the_others() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -3713,7 +3729,7 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     // Plan B T2.2 (S2-Q1, user decision 2026-11-12 10:35): the server keeps
     // the custody bridge and sends a fresh init; no registry change.
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     let state_root = inactive_custody_state_root(&data_dir);
@@ -3723,6 +3739,7 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -3776,7 +3793,7 @@ async fn new_root_reaches_the_running_provider_without_restart() {
 #[tokio::test]
 async fn stop_serving_reports_a_failed_refresh_and_a_retry_finishes() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     let base = inactive_custody_state_root(&data_dir)
@@ -3801,6 +3818,7 @@ async fn stop_serving_reports_a_failed_refresh_and_a_retry_finishes() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -3853,7 +3871,7 @@ async fn stop_serving_reports_a_failed_refresh_and_a_retry_finishes() {
 #[tokio::test]
 async fn stop_serving_the_last_root_reports_a_failed_unregister_and_a_retry_finishes() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     let base = inactive_custody_state_root(&data_dir)
@@ -3877,6 +3895,7 @@ async fn stop_serving_the_last_root_reports_a_failed_unregister_and_a_retry_fini
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -3928,7 +3947,7 @@ async fn stop_serving_the_last_root_reports_a_failed_unregister_and_a_retry_fini
 #[tokio::test]
 async fn remove_reports_a_failed_refresh_and_a_retry_finishes() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = safe_ancestor_tempdir();
+    let temp = Arc::new(safe_ancestor_tempdir());
     let data_dir = temp.path().canonicalize().unwrap().join("data");
     owner_only_dir(&data_dir);
     crate::host_trust::seed_for_test(&data_dir, true);
@@ -3967,6 +3986,7 @@ async fn remove_reports_a_failed_refresh_and_a_retry_finishes() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -4010,6 +4030,7 @@ async fn remove_reports_a_failed_refresh_and_a_retry_finishes() {
 async fn interrupted_removal_is_not_complete_while_the_provider_is_settling() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let (temp, data_dir, node_file, tombstone) = interrupted_removal_home(false);
+    let temp = Arc::new(temp);
     let binary =
         write_failing_root_set_custody_provider(temp.path(), &temp.path().join("never"), 1);
     // Boot saw the own root, so the provider runs; then the removal set the
@@ -4020,6 +4041,7 @@ async fn interrupted_removal_is_not_complete_while_the_provider_is_settling() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -4116,7 +4138,7 @@ async fn interrupted_removal_is_not_complete_while_an_unknown_bridge_target_is_s
 #[tokio::test]
 async fn serves_only_pools_roots_and_still_starts_the_provider() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     let base = inactive_custody_state_root(&data_dir)
@@ -4131,6 +4153,7 @@ async fn serves_only_pools_roots_and_still_starts_the_provider() {
     settle_registry_on_test_release(
         &_heavy,
         &registry,
+        &temp,
         &[
             CUSTODY_PROVIDER_ID,
             PROTECT_PROVIDER_ID,
@@ -4177,12 +4200,12 @@ fn custody_child_reports_its_ops_in_order() {
 #[cfg(unix)]
 #[tokio::test]
 async fn inactive_custody_wrapper_refuses_in_a_fixed_order_with_fixed_texts() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
     let (binary, _pid_file, _request_log) = write_mock_custody_provider(temp.path());
-    let provider = spawn_custody_wrapper_for_test(&binary, &data_dir).await;
+    let provider = spawn_custody_wrapper_for_test(&temp, &binary, &data_dir).await;
 
     // Each request also breaks every later rule, so the first refusal wins.
     let cases = [
@@ -4228,4 +4251,32 @@ async fn inactive_custody_wrapper_refuses_in_a_fixed_order_with_fixed_texts() {
             "{request} was refused with {error}, not {expected}"
         );
     }
+}
+
+#[tokio::test]
+async fn scripted_custody_panic_keeps_storage_until_clean_shutdown() {
+    let evidence = tempfile::tempdir().unwrap();
+    let wrapper = ScriptedCustodyWrapper::start().await;
+    let root = wrapper._temp.path().to_path_buf();
+    let log = evidence.path().join("requests");
+    fs::hard_link(&wrapper.request_log, &log).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _wrapper = wrapper;
+        panic!("planted scripted custody fixture panic");
+    }));
+    assert!(result.is_err());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while root.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let requests = fs::read_to_string(log).unwrap();
+    assert!(
+        requests
+            .lines()
+            .any(|line| serde_json::from_str::<Value>(line).unwrap()["op"] == "shutdown"),
+        "{requests}"
+    );
 }
