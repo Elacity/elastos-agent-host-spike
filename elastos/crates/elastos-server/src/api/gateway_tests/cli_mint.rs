@@ -1903,6 +1903,52 @@ async fn resident_launch_command_uses_its_minted_grant_without_page_provenance()
 }
 
 async fn serve_claim_stub(stub: ClaimStub) -> String {
+    serve_claim_stub_with_launch(stub, axum::routing::post(stub_resident_cli_launch)).await
+}
+
+#[tokio::test]
+async fn resident_launch_command_reports_publisher_trust_refusal_codes() {
+    use crate::bundle_admission::BundleRefusal;
+
+    for refusal in [
+        BundleRefusal::TrustSetEmpty,
+        BundleRefusal::SignatureNotAccepted,
+    ] {
+        // Match routes::resident_launch, including the refusal's display reason.
+        let body = format!("{}: {refusal}", refusal.code());
+        let request_id = "0123456789abcdef0123456789abcdef".to_string();
+        let claims = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let url = serve_claim_stub_with_launch(
+            ClaimStub {
+                request_id: request_id.clone(),
+                claim_request_id: request_id,
+                expires_at: unix_now() + 60,
+                grant: "cli-owned-grant".into(),
+                hang_first: 0,
+                claims: claims.clone(),
+            },
+            axum::routing::post(|| async move { (StatusCode::BAD_REQUEST, body) }),
+        )
+        .await;
+        let error =
+            super::super::gateway_home_cli_mint::launch_home_cli_resident(&url, "<staged-cid>")
+                .await
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Resident launch failed (HTTP 400 Bad Request): {}",
+                refusal.code()
+            )
+        );
+        assert_eq!(claims.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}
+
+async fn serve_claim_stub_with_launch(
+    stub: ClaimStub,
+    launch: axum::routing::MethodRouter<ClaimStub>,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = axum::Router::new()
@@ -1911,10 +1957,7 @@ async fn serve_claim_stub(stub: ClaimStub) -> String {
             axum::routing::post(stub_request),
         )
         .route("/api/home/cli-mint/claim", axum::routing::post(stub_claim))
-        .route(
-            "/api/apps/home/launch/resident",
-            axum::routing::post(stub_resident_cli_launch),
-        )
+        .route("/api/apps/home/launch/resident", launch)
         .with_state(stub);
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();

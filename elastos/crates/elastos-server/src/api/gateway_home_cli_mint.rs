@@ -1501,9 +1501,9 @@ pub async fn launch_home_cli_resident(
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await?;
-        let reason = match body.as_str() {
-            "bundle_trust_set_empty" => "bundle_trust_set_empty",
-            "bundle_signature_not_accepted" => "bundle_signature_not_accepted",
+        let reason = match body.split(':').next() {
+            Some("bundle_trust_set_empty") => "bundle_trust_set_empty",
+            Some("bundle_signature_not_accepted") => "bundle_signature_not_accepted",
             _ => "Open Home to check the staged app and retry",
         };
         anyhow::bail!("Resident launch failed (HTTP {status}): {reason}");
