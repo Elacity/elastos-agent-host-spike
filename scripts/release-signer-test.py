@@ -2141,6 +2141,77 @@ class CapsuleRecordTests(unittest.TestCase):
                         S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
                                                 "capsules/tool", "tool", {}, {}, True)
 
+    def test_decompression_stops_at_stream_limit_before_reading_or_spooling_more(self):
+        archive = self.gzip_tar([("pkg/zeros", b"\0" * (3 * 1024**2), "file")])
+        self.assertLess(len(archive), 8192)
+        gzip_file, temporary_file = S.gzip.GzipFile, S.tempfile.TemporaryFile
+        for capsule in (True, False):
+            for limit in (8192, 1024**2 + 4096):
+                with self.subTest(capsule=capsule, limit=limit):
+                    read_sizes = []
+                    read_total = written_total = 0
+
+                    def gzip_spy(*args, **kwargs):
+                        compressed = gzip_file(*args, **kwargs)
+                        spy = mock.MagicMock(wraps=compressed)
+                        spy.__enter__.return_value = spy
+                        spy.__exit__.side_effect = compressed.__exit__
+
+                        def read(size):
+                            nonlocal read_total
+                            read_sizes.append(size)
+                            self.assertGreater(size, 0, "read continued after stream limit")
+                            self.assertLessEqual(size, min(1024**2, limit + 1 - read_total),
+                                                 "read would exceed stream limit")
+                            chunk = compressed.read(size)
+                            read_total += len(chunk)
+                            self.assertLessEqual(read_total, limit + 1)
+                            return chunk
+
+                        spy.read.side_effect = read
+                        return spy
+
+                    def spool_spy(*args, **kwargs):
+                        unpacked = temporary_file(*args, **kwargs)
+                        spy = mock.MagicMock(wraps=unpacked)
+                        spy.__enter__.return_value = spy
+                        spy.__exit__.side_effect = unpacked.__exit__
+
+                        def write(chunk):
+                            nonlocal written_total
+                            written_total += len(chunk)
+                            self.assertLessEqual(written_total, limit + 1, "spool exceeded stream limit")
+                            return unpacked.write(chunk)
+
+                        spy.write.side_effect = write
+                        return spy
+
+                    with mock.patch.object(S, "capsule_tar_stream_limit", return_value=limit), \
+                         mock.patch.object(S, "MAX_FILE", limit), \
+                         mock.patch.object(S.gzip, "GzipFile", side_effect=gzip_spy), \
+                         mock.patch.object(S.tempfile, "TemporaryFile", side_effect=spool_spy), \
+                         mock.patch.object(S.tarfile, "open", side_effect=AssertionError("tar opened")):
+                        if capsule:
+                            with self.assertRaisesRegex(ValueError, "^bundle archive unpacked bytes limit: tool$"):
+                                S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
+                                                        "capsules/tool", "tool", {}, {}, capsule)
+                        else:
+                            self.assertIsNone(S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
+                                                                     "tools/tool", "tool", {}, {}, capsule))
+                    self.assertEqual(read_total, limit + 1)
+                    self.assertEqual(written_total, limit + 1)
+                    self.assertTrue(all(0 < size <= min(1024**2, limit + 1) for size in read_sizes))
+
+    def test_extraction_disk_space_refusal_names_required_bytes(self):
+        limit = 8192
+        required = limit + 2 * 1024**3
+        archive = self.gzip_tar([("pkg/a", b"a", "file")])
+        with mock.patch.object(S, "capsule_tar_stream_limit", return_value=limit), \
+             mock.patch.object(S.shutil, "disk_usage", return_value=SimpleNamespace(free=required - 1)):
+            with self.assertRaisesRegex(ValueError, f"bundle extraction needs {required} bytes free"):
+                S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
+                                        "capsules/tool", "tool", {}, {}, True)
+
     def test_capsule_bounds_include_directories_and_receipts_instead_of_host_caps(self):
         archive = self.gzip_tar([("pkg/bin/a", b"a", "file"), ("pkg/share/b", b"b", "file")])
         info = {"extract_path": "pkg", "cid": S.raw_cid(archive),

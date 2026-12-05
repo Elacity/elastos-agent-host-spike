@@ -719,8 +719,9 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
             # file is extracted. Bound tar headers/padding separately from the
             # installed payload; spool to disk to keep the memory use small.
             stream_limit = capsule_tar_stream_limit() if capsule else MAX_FILE
-            require(shutil.disk_usage(root).free >= stream_limit + 2 * 1024**3,
-                    "bundle extraction needs its bytes plus 2 GiB free")
+            required_free = stream_limit + 2 * 1024**3
+            require(shutil.disk_usage(root).free >= required_free,
+                    f"bundle extraction needs {required_free} bytes free (stream limit {stream_limit} plus 2 GiB reserve)")
             with tempfile.TemporaryFile() as unpacked:
                 length = 0
                 with gzip.GzipFile(fileobj=io.BytesIO(archive)) as compressed:
@@ -750,8 +751,10 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
                         members.append(member)
                     if capsule:
                         check_capsule_usage(*capsule_tree_usage(members, info["extract_path"]))
-                    require(shutil.disk_usage(root).free >= sum(m.size for m in members) + 2 * 1024**3,
-                            "bundle extraction needs its bytes plus 2 GiB free")
+                    extract_bytes = sum(m.size for m in members)
+                    required_free = extract_bytes + 2 * 1024**3
+                    require(shutil.disk_usage(root).free >= required_free,
+                            f"bundle extraction needs {required_free} bytes free (extracted bytes {extract_bytes} plus 2 GiB reserve)")
                     seen = set()
                     for member in members:
                         member_name = member.name.rstrip("/")

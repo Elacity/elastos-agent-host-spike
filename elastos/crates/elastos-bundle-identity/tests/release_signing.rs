@@ -3,6 +3,98 @@
 use std::{path::Path, process::Command};
 
 #[cfg(unix)]
+fn failed_only_on_installer_timeout(script: &str, stderr: &str) -> bool {
+    if script != "release-platform-input-test.py"
+        || stderr.lines().any(|line| line.starts_with("FAIL: "))
+    {
+        return false;
+    }
+    let mut errors = stderr.lines().filter(|line| line.starts_with("ERROR: "));
+    if !errors.next().is_some_and(|line| {
+        line.starts_with("ERROR: test_installer_refused_cases_run_in_the_release_source_gate (")
+    }) || errors.next().is_some()
+    {
+        return false;
+    }
+    let Some(summary) = stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .and_then(|line| line.strip_prefix("FAILED ("))
+        .and_then(|line| line.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let items: Vec<_> = summary.split(", ").collect();
+    items.iter().filter(|&&item| item == "errors=1").count() == 1
+        && items.iter().all(|&item| {
+            item == "errors=1"
+                || item
+                    .strip_prefix("skipped=")
+                    .or_else(|| item.strip_prefix("expected failures="))
+                    .is_some_and(|count| count.parse::<usize>().is_ok())
+        })
+        && stderr.lines().any(|line| {
+            line.starts_with("subprocess.TimeoutExpired:")
+                && line.contains("install-bootstrap-test.py")
+                && line.contains("timed out after ")
+        })
+}
+
+#[cfg(unix)]
+#[test]
+fn installer_timeout_classifier_requires_only_that_timeout() {
+    let script = "release-platform-input-test.py";
+    let timeout = "ERROR: test_installer_refused_cases_run_in_the_release_source_gate (__main__.PlatformInputTests)\n\
+        subprocess.TimeoutExpired: Command '['python3', 'install-bootstrap-test.py']' timed out after 120 seconds\n\
+        Ran 100 tests in 121s\n\nFAILED (errors=1)\n";
+    assert!(failed_only_on_installer_timeout(script, timeout));
+    for summary in [
+        "errors=1, skipped=2",
+        "errors=1, expected failures=1",
+        "errors=1, skipped=2, expected failures=1",
+    ] {
+        assert!(failed_only_on_installer_timeout(
+            script,
+            &timeout.replace("errors=1", summary)
+        ));
+    }
+    for summary in [
+        "errors=10",
+        "failures=1, errors=1",
+        "errors=1, failures=1",
+        "errors=1, unknown=1",
+        "errors=1, skipped=bad",
+    ] {
+        assert!(!failed_only_on_installer_timeout(
+            script,
+            &timeout.replace("errors=1", summary)
+        ));
+    }
+    for stderr in [
+        format!("FAIL: test_other (__main__.PlatformInputTests)\n{timeout}"),
+        format!("ERROR: test_other (__main__.PlatformInputTests)\n{timeout}"),
+        timeout.replace(
+            "test_installer_refused_cases_run_in_the_release_source_gate",
+            "test_other",
+        ),
+        timeout.replace("subprocess.TimeoutExpired:", "AssertionError:"),
+        timeout.replace("install-bootstrap-test.py", "other-test.py"),
+        timeout.replace("timed out after ", "failed after "),
+        format!("{timeout}extra output\n"),
+    ] {
+        assert!(
+            !failed_only_on_installer_timeout(script, &stderr),
+            "{stderr}"
+        );
+    }
+    assert!(!failed_only_on_installer_timeout(
+        "release-signer-test.py",
+        timeout
+    ));
+}
+
+#[cfg(unix)]
 #[test]
 fn release_signing_uses_the_compiled_bundle_cid() {
     use std::fs;
@@ -83,15 +175,24 @@ else:
     ] {
         #[cfg(unix)]
         assert_eq!(fs::metadata(&helper).unwrap().nlink(), 1);
-        let status = Command::new("python3")
+        let output = Command::new("python3")
             .args(["-I", "-S"])
             .arg(root.join("scripts").join(script))
             .env("ELASTOS_REAL_BUNDLE_CID_BIN", &helper)
-            .status()
+            .output()
             .expect("run release signing tests");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() && failed_only_on_installer_timeout(script, &stderr) {
+            panic!(
+                "{script} failed only because install-bootstrap-test.py hit the hang-guard timeout; \
+                 every other test passed or had an expected unittest outcome. \
+                 Installed acceptance remains unproven.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
         assert!(
-            status.success(),
-            "{script} failed with the compiled bundle-cid"
+            output.status.success(),
+            "{script} failed with the compiled bundle-cid\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 }
