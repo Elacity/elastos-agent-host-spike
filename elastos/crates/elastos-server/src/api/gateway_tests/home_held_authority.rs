@@ -1263,9 +1263,9 @@ fn rows() -> Vec<HeldRow> {
     row(
         "elastos-server/src/protected_content_play_receipt.rs",
         "sign",
-        "load_existing_device_signing_key",
+        "load_existing_did",
         1,
-        mark("home-own", "content receipt", "Home", "Home signs a play receipt with this device"),
+        mark("dkm", "play receipt signer", "viewer", "A protected-content play receipt is signed by this device key"),
     ),
     row(
         "elastos-server/src/protected_content_runtime.rs",
