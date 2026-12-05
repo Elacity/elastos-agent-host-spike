@@ -3,6 +3,37 @@
 use std::{path::Path, process::Command};
 
 #[cfg(unix)]
+fn signer_suite_command(root: &Path, script: &str, helper: &Path) -> Command {
+    let mut command = Command::new("python3");
+    // Cargo can export TLS certificate paths on Linux. An operator runs the
+    // signer from a normal shell or env -i; these suites model that environment.
+    // The signer itself still refuses real TLS environment overrides.
+    command
+        .args(["-I", "-S"])
+        .arg(root.join("scripts").join(script))
+        .env("ELASTOS_REAL_BUNDLE_CID_BIN", helper)
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("SSL_CERT_DIR");
+    command
+}
+
+#[cfg(unix)]
+#[test]
+fn signer_suite_command_removes_tls_env_overrides() {
+    use std::ffi::OsStr;
+
+    let command = signer_suite_command(Path::new("root"), "suite.py", Path::new("bundle-cid"));
+    for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        assert!(
+            command
+                .get_envs()
+                .any(|entry| entry == (OsStr::new(name), None)),
+            "{name} must be removed from the suite environment"
+        );
+    }
+}
+
+#[cfg(unix)]
 fn failed_only_on_installer_timeout(script: &str, stderr: &str) -> bool {
     if script != "release-platform-input-test.py"
         || stderr.lines().any(|line| line.starts_with("FAIL: "))
@@ -175,10 +206,7 @@ else:
     ] {
         #[cfg(unix)]
         assert_eq!(fs::metadata(&helper).unwrap().nlink(), 1);
-        let output = Command::new("python3")
-            .args(["-I", "-S"])
-            .arg(root.join("scripts").join(script))
-            .env("ELASTOS_REAL_BUNDLE_CID_BIN", &helper)
+        let output = signer_suite_command(&root, script, &helper)
             .output()
             .expect("run release signing tests");
         let stdout = String::from_utf8_lossy(&output.stdout);
