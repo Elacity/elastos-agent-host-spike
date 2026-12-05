@@ -259,13 +259,14 @@ mod uf_transaction_refusal_tests {
         req.payload["to"] = json!(sender);
         req.payload["nonce"] = json!("0x7");
         req.payload["gas_price"] = json!("0x3b9aca00");
-        req.payload["gas_limit"] = json!("0x5578");
+        req.payload["gas_limit"] = json!("0x5aa0");
         req.payload["data"] = json!(format!(
             "0x454c4153544f535f504c41595f42415443485f56310000000003{}",
             hex::encode(ROOT)
         ));
+        let approved = req.payload.clone();
         let evidence =
-            play_batch_anchor::prepare(3, &ROOT, sender, |_| req.payload.clone()).unwrap();
+            play_batch_anchor::prepare(3, &ROOT, sender, &approved, |_| approved.clone()).unwrap();
         req.payload = evidence["intent"].clone();
         let (raw, result) = sign_eip155_legacy_transaction(&key, &req).unwrap();
         let bytes = hex::decode(&raw[2..]).unwrap();
@@ -273,7 +274,7 @@ mod uf_transaction_refusal_tests {
         assert_eq!(result["transaction_hash"], hash);
         assert_eq!(
             hash,
-            "0x16a82e3737350e3d4724522ac967030b06ea9f35e6efef3ba74862e115d8bc55"
+            "0x4676530e0997f019f7ea5ae5266d7c8221bd8e92f4049c25eb015640cc596406"
         );
         // Decode the actual wire transaction independently of the signer's RLP encoder.
         fn item(input: &mut &[u8]) -> Vec<u8> {
@@ -295,7 +296,7 @@ mod uf_transaction_refusal_tests {
         assert!(input.is_empty());
         assert_eq!(fields[0], [7]);
         assert_eq!(fields[1], [0x3b, 0x9a, 0xca, 0x00]);
-        assert_eq!(fields[2], [0x55, 0x78]);
+        assert_eq!(fields[2], [0x6c, 0xc0]);
         assert_eq!(fields[3], hex::decode(&sender[2..]).unwrap());
         assert!(fields[4].is_empty());
         assert_eq!(fields[5], payload_hex_bytes(&req.payload, "data").unwrap());
@@ -324,16 +325,49 @@ mod uf_transaction_refusal_tests {
         for (field, value) in [
             ("chain_id", json!(20)),
             ("data", json!("0x")),
+            ("from", json!("0x0000000000000000000000000000000000000001")),
+            ("to", json!("0x0000000000000000000000000000000000000001")),
+            ("value", json!("0x1")),
+            ("nonce", json!("0x8")),
+            ("gas_price", json!("0x3b9aca01")),
+            ("gas_limit", json!("0x5577")),
             ("gas_limit", json!("0x5208")),
         ] {
-            let mut changed = req.payload.clone();
+            let mut changed = approved.clone();
             changed[field] = value;
-            assert!(play_batch_anchor::prepare(3, &ROOT, sender, |_| changed).is_err());
+            assert_eq!(
+                play_batch_anchor::prepare(3, &ROOT, sender, &approved, |_| changed).unwrap_err(),
+                format!("play batch intent mismatch: {field}")
+            );
         }
-        let check =
-            |count, root| play_batch_anchor::prepare(count, root, sender, |_| req.payload.clone());
+        // A larger estimate drives the limit too, with ceiling rounding.
+        let mut higher = approved.clone();
+        higher["gas_limit"] = json!("0x6001");
+        let prepared =
+            play_batch_anchor::prepare(3, &ROOT, sender, &higher, |_| higher.clone()).unwrap();
+        assert_eq!(prepared["intent"]["gas_limit"], "0x7335");
+        let check = |count, root| {
+            play_batch_anchor::prepare(count, root, sender, &approved, |_| approved.clone())
+        };
         assert!(check(3, &[0xac; 32]).is_err());
         assert!(check(4, &ROOT).is_err());
-        assert!(play_batch_anchor::prepare(0, &ROOT, sender, |_| panic!("empty batch")).is_err());
+        assert!(
+            play_batch_anchor::prepare(257, &ROOT, sender, &approved, |_| panic!(
+                "oversized batch"
+            ))
+            .is_err()
+        );
+        for estimate in ["0x5208", "0x5577", "0x5578", "0x5a9f"] {
+            let mut low = approved.clone();
+            low["gas_limit"] = json!(estimate);
+            assert_eq!(
+                play_batch_anchor::prepare(3, &ROOT, sender, &low, |_| low.clone()).unwrap_err(),
+                "play batch calldata gas is insufficient"
+            );
+        }
+        assert!(
+            play_batch_anchor::prepare(0, &ROOT, sender, &approved, |_| panic!("empty batch"))
+                .is_err()
+        );
     }
 }

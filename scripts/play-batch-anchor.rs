@@ -11,6 +11,7 @@ pub fn prepare(
     count: u32,
     root: &[u8; 32],
     sender: &str,
+    approved: &Value,
     invoke: impl FnOnce(Value) -> Value,
 ) -> Result<Value, String> {
     if !(1..=256).contains(&count) {
@@ -21,26 +22,35 @@ pub fn prepare(
     bytes.extend(count.to_be_bytes());
     bytes.extend(root);
     let data = format!("0x{}", encode(&bytes));
-    let intent = invoke(
+    let mut intent = invoke(
         json!({"op": "prepare_transaction", "network": "esc-testnet",
         "from": sender, "to": sender, "value": "0x0", "data": data}),
     );
     let expected = json!({"chain_id": 21, "from": sender, "to": sender,
-        "value": "0x0", "data": data});
+        "value": "0x0", "data": data, "nonce": approved["nonce"],
+        "gas_price": approved["gas_price"], "gas_limit": approved["gas_limit"]});
     let expected = expected.as_object().unwrap();
-    if expected.iter().any(|(key, value)| intent[key] != *value) {
-        return Err("play batch intent mismatch".into());
+    for (key, value) in expected {
+        if value.is_null() || intent[key] != *value {
+            return Err(format!("play batch intent mismatch: {key}"));
+        }
     }
     let gas = intent["gas_limit"]
         .as_str()
         .and_then(|s| s.strip_prefix("0x"))
         .and_then(|s| u64::from_str_radix(s, 16).ok())
         .unwrap_or(0);
-    let intrinsic = bytes
+    // EIP-7623 calldata floor: ten gas per token (zero = 1, nonzero = 4).
+    let floor = bytes
         .iter()
-        .fold(21000, |gas, b| gas + if *b == 0 { 4 } else { 16 });
-    if gas < intrinsic {
+        .fold(21000, |gas, b| gas + if *b == 0 { 10 } else { 40 });
+    if gas < floor {
         return Err("play batch calldata gas is insufficient".into());
     }
+    // Keep 20% headroom over the chain estimate, rounding up.
+    let limit = gas
+        .checked_add(gas.div_ceil(5))
+        .ok_or("play batch gas margin overflow")?;
+    intent["gas_limit"] = json!(format!("0x{limit:x}"));
     Ok(json!({"state": "pending", "count": count, "root": encode(root), "intent": intent}))
 }

@@ -5741,17 +5741,20 @@ fn esc_play_batch_prepared_and_offline_signed() {
                 json!([{"from": SENDER, "to": SENDER, "value": "0x0",
                 "data": format!("0x454c4153544f535f504c41595f42415443485f56310000000003{}", encode_hex(&ROOT))}])
             );
-            json!("0x5578") // 21880: 21000 + 54 nonzero bytes * 16 + 4 zero bytes * 4.
+            json!("0x5aa0") // 23200: EIP-7623 floor, above the old 21880 intrinsic.
         }
         other => panic!("unexpected offline RPC: {other}"),
     });
-    let evidence = play_batch_anchor::prepare(3, &ROOT, SENDER, |op| {
+    let approved = json!({"nonce": "0x7", "gas_price": "0x3b9aca00", "gas_limit": "0x5aa0"});
+    let evidence = play_batch_anchor::prepare(3, &ROOT, SENDER, &approved, |op| {
         ok_data(provider.handle(serde_json::from_value(op).unwrap()))
     })
     .unwrap();
     assert_eq!(evidence["state"], "pending");
     assert_eq!(evidence["count"], 3);
     assert_eq!(evidence["root"], encode_hex(&ROOT));
-    assert_eq!(evidence["intent"]["gas_limit"], "0x5578");
+    assert_eq!(evidence["intent"]["gas_limit"], "0x6cc0"); // estimate + 20%
+    assert_eq!(evidence["intent"]["nonce"], approved["nonce"]);
+    assert_eq!(evidence["intent"]["gas_price"], approved["gas_price"]);
     assert_eq!(evidence["intent"]["chain_id"], 21);
 }
