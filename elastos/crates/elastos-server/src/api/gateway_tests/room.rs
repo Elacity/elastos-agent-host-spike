@@ -66,22 +66,19 @@ async fn room_session_bound_fixture(frame_lifetime: u64, outcome: &str, configur
     )
     .unwrap();
     let codec = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let mut envelope: serde_json::Value =
-        serde_json::from_slice(&codec.decode(token).unwrap()).unwrap();
+    let mut payload = decode_home_launch_token_payload_for_test(&token);
     let now = crate::auth::now_ts();
-    let frame_expiry = envelope["payload"]["iat"].as_u64().unwrap() + frame_lifetime;
-    envelope["payload"]["exp"] = frame_expiry.into();
+    let frame_expiry = payload["iat"].as_u64().unwrap() + frame_lifetime;
+    payload["exp"] = frame_expiry.into();
     let (key, _) = elastos_identity::load_or_create_did(dir.path()).unwrap();
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
-        &key,
-        HOME_LAUNCH_TOKEN_DOMAIN,
-        serde_json::to_string(&envelope["payload"])
-            .unwrap()
-            .as_bytes(),
+    let token = codec.encode(
+        crate::signature_envelope::sign_envelope(
+            &key,
+            &serde_json::to_vec(&payload).unwrap(),
+            HOME_LAUNCH_TOKEN_DOMAIN,
+        )
+        .unwrap(),
     );
-    envelope["signature"] = signature.into();
-    envelope["signer_did"] = signer_did.into();
-    let token = codec.encode(serde_json::to_vec(&envelope).unwrap());
     let mut state = test_state(dir.path());
     if configured {
         state.collaboration_chat_product_port =
@@ -3521,6 +3518,10 @@ async fn community_attach_publishes_the_library_file_then_posts_its_link_once() 
 async fn community_attach_checks_the_send_limit_before_publishing() {
     let home = attach_fixture().await;
     home.write("Documents/later.txt", b"later");
+    crate::api::gateway::gateway_tests::seams::arm_chat_send_clock(
+        home.dir.path(),
+        crate::auth::now_ts(),
+    );
     home.fill_send_window(0).await;
 
     let (status, body) = home
@@ -3551,7 +3552,16 @@ async fn community_attach_keeps_the_publication_when_the_post_fails_and_retries_
     )
     .await
     .unwrap();
+    let now = crate::auth::now_ts();
+    crate::api::gateway::gateway_tests::seams::arm_chat_send_clock(home.dir.path(), now);
     home.fill_send_window(0).await;
+    let limited = home
+        .port
+        .check_message_allowed(&home.profile, now)
+        .expect_err("a full send window");
+    assert!(limited
+        .downcast_ref::<crate::collaboration_rate_limit::CommunitySendRateLimited>()
+        .is_some());
 
     // The post is refused by the send limit; the publication stays.
     let (status, failed) = home
@@ -3572,29 +3582,13 @@ async fn community_attach_keeps_the_publication_when_the_post_fails_and_retries_
     );
     assert_eq!(rename["status"], "ok", "{rename}");
     home.write("Documents/moved.txt", b"changed!");
-    let deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_secs(
-            2 * crate::collaboration_rate_limit::COMMUNITY_RATE_WINDOW_SECS + 5,
-        );
-    loop {
-        match home
-            .port
-            .check_message_allowed(&home.profile, crate::auth::now_ts())
-        {
-            Ok(()) => break,
-            Err(error) => assert!(
-                error
-                    .downcast_ref::<crate::collaboration_rate_limit::CommunitySendRateLimited>()
-                    .is_some(),
-                "unexpected send-window error: {error}"
-            ),
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "send window did not roll over"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    let later = now
+        .saturating_add(crate::collaboration_rate_limit::COMMUNITY_RATE_WINDOW_SECS)
+        .saturating_add(1);
+    crate::api::gateway::gateway_tests::seams::arm_chat_send_clock(home.dir.path(), later);
+    home.port
+        .check_message_allowed(&home.profile, later)
+        .expect("the send window has moved on");
     let (status, retried) = home
         .attach("Documents/report.txt", "chat-attach:report")
         .await;

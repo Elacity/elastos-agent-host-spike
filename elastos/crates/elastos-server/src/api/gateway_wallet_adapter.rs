@@ -121,8 +121,6 @@ mod tests {
     use async_trait::async_trait;
     #[cfg(unix)]
     use axum::http::{HeaderMap, HeaderValue};
-    #[cfg(unix)]
-    use base64::Engine as _;
     use elastos_runtime::provider::{
         Provider, ProviderCarrierInvoker, ProviderCarrierRoute, ProviderError, ResourceRequest,
         ResourceResponse,
@@ -136,8 +134,8 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::api::gateway::gateway_home_token::{
-        bind_device_session_grant, issue_home_launch_token_with_context,
-        require_runtime_wallet_authority,
+        bind_device_session_grant, decode_home_launch_token_payload_for_test,
+        issue_home_launch_token_with_context, require_runtime_wallet_authority,
     };
 
     const ISSUED_AT: u64 = 1_800_000_000;
@@ -303,12 +301,7 @@ mod tests {
             &launch_context,
         )
         .unwrap();
-        let envelope: serde_json::Value = serde_json::from_slice(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(&token)
-                .unwrap(),
-        )
-        .unwrap();
+        let payload = decode_home_launch_token_payload_for_test(&token);
         let mut headers = HeaderMap::new();
         headers.insert("host", HeaderValue::from_static("localhost:61180"));
         headers.insert("origin", HeaderValue::from_static("null"));
@@ -330,7 +323,7 @@ mod tests {
         );
         assert_eq!(verified.grant_id(), launch_context.grant_id);
         assert_eq!(verified.actor(), "wallet-metamask");
-        assert_eq!(verified.launch_id(), envelope["payload"]["launch_id"]);
+        assert_eq!(verified.launch_id(), payload["launch_id"]);
     }
 
     #[tokio::test]

@@ -100,6 +100,7 @@ pub mod runtime;
 pub mod runtime_control;
 pub mod setup;
 pub mod shares;
+pub mod signature_envelope;
 pub mod sources;
 pub mod stage_cmd;
 #[cfg(unix)]
