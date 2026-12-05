@@ -2126,10 +2126,18 @@ async fn handle_runtime_custody_library_request(
             session_id,
             grant_id,
         } => {
+            let (_, authority) =
+                gateway_authority.ok_or_else(|| anyhow::anyhow!("play_receipt_player_unbound"))?;
+            let player_pin = crate::protected_content_runtime::runtime_viewer_player_pin(
+                &data_dir,
+                authority.verified_context().actor(),
+            )
+            .await?;
             crate::protected_content_runtime::open_runtime_custody_viewer(
                 &data_dir,
                 registry,
                 crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
+                    player_pin: Some(player_pin),
                     principal_id,
                     mint_id,
                     launch_id,

@@ -10326,11 +10326,39 @@ async fn test_runtime_custody_import_rejects_manifest_and_package_mismatch() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
+async fn first_segment_requires_durable_play_receipt() {
+    // The same regression test re-enters in a fresh process at the durable
+    // boundary. Ordinary runs exercise the complete gateway journey below.
+    if let Ok(root) = std::env::var("P27_RECEIPT_RESTART_ROOT") {
+        let principal = std::env::var("P27_RECEIPT_RESTART_PRINCIPAL").unwrap();
+        let mint = elastos_protected_content_contracts::Digest32::new(
+            hex::decode(std::env::var("P27_RECEIPT_RESTART_MINT").unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        crate::protected_content_runtime::tests::prepare_play_receipt_for_test(
+            std::path::Path::new(&root),
+            &principal,
+            mint,
+            1,
+        )
+        .unwrap();
+        if std::env::var_os("P27_RECEIPT_STOP_AFTER_WRITE").is_some() {
+            std::process::exit(73);
+        }
+        return;
+    }
+    use crate::protected_content_play_receipt::{verify, SignedPlayReceipt};
+    use std::os::unix::fs::PermissionsExt;
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
+    let (_, expected_device_did) =
+        crate::collaboration_profile_authority::load_existing_device_signing_key(dir.path())
+            .unwrap()
+            .unwrap();
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     reset_mock_content_publish_requests();
@@ -10585,6 +10613,31 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
     ));
 
+    let receipts = dir.path().join("protected-content/play-receipts");
+    let receipt_files = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&receipts)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    let (_, spoofed_open) = post_library(
+        app.clone(),
+        &player_token,
+        "open_viewer",
+        json!({
+            "mint_id": hex::encode(mint_id.as_bytes()),
+            "player_pin": ["elacity-player", TEST_CIDV1],
+        }),
+    )
+    .await;
+    assert_eq!(spoofed_open["status"], "error", "{spoofed_open}");
+    assert_eq!(spoofed_open["code"], "invalid_request");
+    assert!(spoofed_open["message"]
+        .as_str()
+        .unwrap()
+        .contains("player_pin"));
+    assert!(receipt_files().is_empty());
     wallet_provider.clear_requests().await;
     let (open_status, open_payload) = post_library(
         app.clone(),
@@ -10638,6 +10691,7 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         Some(clear_segments.len() as u64)
     );
 
+    assert!(receipt_files().is_empty());
     let substituted_player_token = projection_launch_token_for_authority_context(
         dir.path(),
         ELACITY_PLAYER_CAPSULE_ID_FOR_TEST,
@@ -10681,21 +10735,154 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         .unwrap();
     assert_eq!(init_bytes, clear_init);
 
-    let (segment_status, segment_payload) = post_library(
-        app.clone(),
-        &player_token,
-        "read_viewer",
-        json!({
-            "mint_id": hex::encode(mint_id.as_bytes()),
-            "viewer_session_handle": open_payload["data"]["viewer_session_handle"],
-            "principal_id": "person:substituted",
-            "proof_binding_id": "proof:substituted",
-            "session_id": "runtime-session:substituted",
-            "grant_id": "grant:substituted",
-            "segment_index": 0,
-        }),
+    assert!(receipt_files().is_empty());
+    let viewer_record_path =
+        runtime_custody_viewer_record_path_for_test(dir.path(), &buyer.principal_id, mint_id);
+    let ready_bytes = std::fs::read(&viewer_record_path).unwrap();
+    let ready: serde_json::Value = serde_json::from_slice(&ready_bytes).unwrap();
+    let created = ready["created_at"].as_u64().unwrap();
+    let prepare_receipt = |now| {
+        crate::protected_content_runtime::tests::prepare_play_receipt_for_test(
+            dir.path(),
+            &buyer.principal_id,
+            mint_id,
+            now,
+        )
+    };
+    // A process can die after this write and before cursor commit or response.
+    // A backward clock at initial mint is clamped to the release creation.
+    let crash = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "api::gateway::gateway_tests::library::first_segment_requires_durable_play_receipt",
+            "--nocapture",
+        ])
+        .env("P27_RECEIPT_RESTART_ROOT", dir.path())
+        .env("P27_RECEIPT_RESTART_PRINCIPAL", &buyer.principal_id)
+        .env("P27_RECEIPT_RESTART_MINT", &mint_id_hex)
+        .env("P27_RECEIPT_STOP_AFTER_WRITE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        crash.status.code(),
+        Some(73),
+        "{} {}",
+        String::from_utf8_lossy(&crash.stdout),
+        String::from_utf8_lossy(&crash.stderr)
+    );
+    assert_eq!(std::fs::read(&viewer_record_path).unwrap(), ready_bytes);
+    assert_eq!(receipt_files().len(), 1);
+    let prepared_path = receipt_files()[0].clone();
+    let prepared_bytes = std::fs::read(&prepared_path).unwrap();
+    let prepared: SignedPlayReceipt = serde_json::from_slice(&prepared_bytes).unwrap();
+    assert_eq!(prepared.payload.window_start, created);
+    prepare_receipt(1).unwrap(); // Retry survives a further backward step.
+    assert!(prepare_receipt(ready["expires_at"].as_u64().unwrap()).is_err());
+    assert_eq!(std::fs::read(&prepared_path).unwrap(), prepared_bytes);
+
+    // Reopen with fresh process state, rather than an in-memory dedup cache.
+    let restarted = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "api::gateway::gateway_tests::library::first_segment_requires_durable_play_receipt",
+            "--nocapture",
+        ])
+        .env("P27_RECEIPT_RESTART_ROOT", dir.path())
+        .env("P27_RECEIPT_RESTART_PRINCIPAL", &buyer.principal_id)
+        .env("P27_RECEIPT_RESTART_MINT", &mint_id_hex)
+        .output()
+        .unwrap();
+    assert!(
+        restarted.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&restarted.stdout),
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    assert_eq!(std::fs::read(&prepared_path).unwrap(), prepared_bytes);
+    assert_eq!(std::fs::read(&viewer_record_path).unwrap(), ready_bytes);
+
+    // A correctly signed receipt for another binding also conflicts.
+    let mut wrong = prepared.payload.clone();
+    wrong.runtime_session_binding = "ab".repeat(32);
+    let wrong_bytes = crate::protected_content_play_receipt::canonical_bytes(
+        &crate::protected_content_play_receipt::sign(dir.path(), wrong).unwrap(),
     )
-    .await;
+    .unwrap();
+    std::fs::write(&prepared_path, wrong_bytes).unwrap();
+    assert_eq!(
+        prepare_receipt(created).unwrap_err().to_string(),
+        "play_receipt_conflict"
+    );
+    std::fs::write(&prepared_path, b"tampered").unwrap();
+    assert_eq!(
+        prepare_receipt(created).unwrap_err().to_string(),
+        "play_receipt_conflict"
+    );
+    std::fs::write(&prepared_path, &prepared_bytes).unwrap();
+    // Changing the current Runtime issuer cannot create a second receipt.
+    crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5b);
+    assert_eq!(
+        prepare_receipt(created).unwrap_err().to_string(),
+        "play_receipt_conflict"
+    );
+    let (_, other_did) =
+        crate::collaboration_profile_authority::load_existing_device_signing_key(dir.path())
+            .unwrap()
+            .unwrap();
+    let mut other_payload = prepared.payload.clone();
+    other_payload.issuer_did = other_did;
+    let other_receipt = crate::protected_content_play_receipt::canonical_bytes(
+        &crate::protected_content_play_receipt::sign(dir.path(), other_payload).unwrap(),
+    )
+    .unwrap();
+    crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
+    std::fs::write(&prepared_path, other_receipt).unwrap();
+    assert_eq!(
+        prepare_receipt(created).unwrap_err().to_string(),
+        "play_receipt_conflict"
+    );
+    std::fs::write(&prepared_path, &prepared_bytes).unwrap();
+    assert_eq!(receipt_files().len(), 1);
+
+    // Runtime also rejects a forged internal pin before resuming an open.
+    let forged = crate::protected_content_runtime::open_runtime_custody_viewer(
+        dir.path(),
+        registry.clone(),
+        crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
+            principal_id: buyer.principal_id.clone(),
+            mint_id: mint_id_hex.clone(),
+            player_pin: Some(("elacity-player".into(), TEST_CIDV1.into())),
+            launch_id: ready["launch_id"].as_str().map(str::to_owned),
+            proof_binding_id: ready["proof_binding_id"].as_str().map(str::to_owned),
+            session_id: ready["session_id"].as_str().map(str::to_owned),
+            grant_id: ready["grant_id"].as_str().map(str::to_owned),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(forged.to_string(), "play_receipt_player_unbound");
+    assert_eq!(std::fs::read(&viewer_record_path).unwrap(), ready_bytes);
+
+    let segment_request = json!({
+        "mint_id": mint_id_hex, "viewer_session_handle": viewer_handle, "segment_index": 0,
+    });
+    let (first, second) = tokio::join!(
+        post_library(
+            app.clone(),
+            &player_token,
+            "read_viewer",
+            segment_request.clone()
+        ),
+        post_library(app.clone(), &player_token, "read_viewer", segment_request),
+    );
+    let ((segment_status, segment_payload), (_, refused)) = if first.1["status"] == "ok" {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(refused["status"], "error", "{refused}");
+    assert!(refused["data"]["data"].is_null());
+    assert_eq!(std::fs::read(&prepared_path).unwrap(), prepared_bytes);
     assert_eq!(segment_status, StatusCode::OK);
     assert_eq!(segment_payload["status"], "ok", "{segment_payload}");
     let segment_bytes = base64::engine::general_purpose::STANDARD
@@ -10703,6 +10890,35 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         .unwrap();
     assert_eq!(segment_bytes, clear_segments[0]);
 
+    assert_eq!(receipt_files().len(), 1);
+    let receipt_bytes = std::fs::read(&receipt_files()[0]).unwrap();
+    let receipt: SignedPlayReceipt = serde_json::from_slice(&receipt_bytes).unwrap();
+    let player_dir = dir.path().join("capsules/elacity-player");
+    let actual_pin = crate::stage_cmd::bundle_cid(&player_dir).unwrap();
+    let draft = persisted_mint.draft();
+    let rights = hex::encode(draft.policy().canonical_hash().unwrap().as_bytes());
+    let access = hex::encode(draft.content_access_id().as_bytes());
+    assert_eq!(receipt.payload.player_capsule_cid, actual_pin);
+    assert_eq!(receipt.payload.content_cid, purchase.cid);
+    assert_eq!(receipt.payload.viewer_did, purchase.profile_did);
+    assert_eq!(receipt.payload.rights_id, rights);
+    assert_eq!(receipt.payload.content_access_id, access);
+    assert_eq!(receipt.signer_did, expected_device_did);
+    assert_eq!(receipt.payload.issuer_did, expected_device_did);
+    assert_eq!(receipt.payload.audit_request_id, ready["audit_request_id"]);
+    assert_eq!(
+        receipt.payload.runtime_session_binding,
+        ready["runtime_session_binding_digest"]
+    );
+    verify(&receipt_bytes, &expected_device_did, &receipt.payload).unwrap();
+    for index in 0..clear_segments.len() as u32 {
+        let (_, later) = post_library(app.clone(), &player_token, "read_viewer", json!({
+            "mint_id": mint_id_hex, "viewer_session_handle": viewer_handle, "segment_index": index,
+        })).await;
+        assert_eq!(later["status"], if index == 0 { "error" } else { "ok" });
+        assert_eq!(std::fs::read(&receipt_files()[0]).unwrap(), receipt_bytes);
+        assert_eq!(receipt_files().len(), 1);
+    }
     let (close_status, close_payload) = post_library(
         app.clone(),
         &player_token,
@@ -10771,6 +10987,7 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
             .unwrap(),
         clear_init
     );
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o500)).unwrap();
     let (_, imported_segment) = post_library(
         app.clone(),
         &imported_player_token,
@@ -10782,15 +10999,92 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         }),
     )
     .await;
-    assert_eq!(imported_segment["status"], "ok", "{imported_segment}");
+    assert_eq!(imported_segment["status"], "error", "{imported_segment}");
+    assert_eq!(imported_segment["message"], "play_receipt_unavailable");
+    assert!(imported_segment["data"]["data"].is_null());
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(receipt_files().len(), 1);
+    let (_, reopened) = post_library(
+        app.clone(),
+        &imported_player_token,
+        "open_viewer",
+        json!({"mint_id": mint_id_hex}),
+    )
+    .await;
+    assert_eq!(reopened["status"], "ok", "{reopened}");
+    let imported_handle = reopened["data"]["viewer_session_handle"].as_str().unwrap();
+    let (_, init) = post_library(
+        app.clone(),
+        &imported_player_token,
+        "read_viewer",
+        json!({
+            "mint_id": mint_id_hex, "viewer_session_handle": imported_handle,
+        }),
+    )
+    .await;
+    assert_eq!(init["status"], "ok", "{init}");
+    let player_dir = dir.path().join("capsules/elacity-player");
+    let moved_player = dir.path().join("saved-player");
+    std::fs::rename(&player_dir, &moved_player).unwrap();
+    let read_request = json!({"mint_id": mint_id_hex, "viewer_session_handle": imported_handle, "segment_index": 0});
+    let (_, missing_player) = post_library(
+        app.clone(),
+        &imported_player_token,
+        "read_viewer",
+        read_request.clone(),
+    )
+    .await;
     assert_eq!(
-        base64::engine::general_purpose::STANDARD
-            .decode(imported_segment["data"]["data"].as_str().unwrap())
-            .unwrap(),
-        clear_segments[0]
+        missing_player["message"], "play_receipt_player_unbound",
+        "{missing_player}"
     );
+    assert!(missing_player["data"]["data"].is_null());
+    std::fs::rename(&moved_player, &player_dir).unwrap();
+    std::fs::write(player_dir.join("changed.txt"), b"changed after open").unwrap();
+    let (_, changed_player) = post_library(
+        app.clone(),
+        &imported_player_token,
+        "read_viewer",
+        read_request.clone(),
+    )
+    .await;
+    assert_eq!(
+        changed_player["message"], "play_receipt_player_unbound",
+        "{changed_player}"
+    );
+    assert!(changed_player["data"]["data"].is_null());
+    assert_eq!(receipt_files().len(), 1);
+    std::fs::remove_file(player_dir.join("changed.txt")).unwrap();
+    let (first, second) = tokio::join!(
+        post_library(
+            app.clone(),
+            &imported_player_token,
+            "read_viewer",
+            read_request.clone()
+        ),
+        post_library(
+            app.clone(),
+            &imported_player_token,
+            "read_viewer",
+            read_request
+        ),
+    );
+    let (imported_segment, refused) = if first.1["status"] == "ok" {
+        (first.1, second.1)
+    } else {
+        (second.1, first.1)
+    };
+    assert_eq!(refused["status"], "error");
+    assert!(refused["data"]["data"].is_null());
+    assert_eq!(imported_segment["status"], "ok", "{imported_segment}");
+    let imported_segment_bytes = base64::engine::general_purpose::STANDARD
+        .decode(imported_segment["data"]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(imported_segment_bytes, clear_segments[0]);
+    assert_eq!(receipt_files().len(), 2);
+    assert!(!dir.path().join("protected-content/runtime-mint").exists());
     let (_, imported_close) = post_library(
-        app,
+        app.clone(),
         &imported_player_token,
         "close_viewer",
         json!({"mint_id": mint_id_hex, "viewer_session_handle": imported_handle}),

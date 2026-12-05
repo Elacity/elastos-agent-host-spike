@@ -1261,6 +1261,13 @@ fn rows() -> Vec<HeldRow> {
         mark("dkm", "custody policy key", "custody nodes", "Custody composition reads the policy authority key"),
     ),
     row(
+        "elastos-server/src/protected_content_play_receipt.rs",
+        "sign",
+        "load_existing_did",
+        1,
+        mark("dkm", "play receipt signer", "viewer", "A protected-content play receipt is signed by this device key"),
+    ),
+    row(
         "elastos-server/src/protected_content_runtime.rs",
         "assemble_protected_content_runtime_release_operation",
         "load_existing_device_signing_key",
@@ -1301,6 +1308,13 @@ fn rows() -> Vec<HeldRow> {
         "invoke_decrypt_provider",
         1,
         mark("dkm", "decrypt call", "viewer", "The viewer prepares a recipient through the decrypt provider"),
+    ),
+    row(
+        "elastos-server/src/protected_content_runtime.rs",
+        "persist_runtime_play_receipt_at",
+        "load_existing_did",
+        1,
+        mark("home-own", "content receipt", "Home", "Home reads this device signer to verify a stored play receipt"),
     ),
     row(
         "elastos-server/src/protected_content_runtime.rs",
