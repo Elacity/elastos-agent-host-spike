@@ -691,6 +691,17 @@ fn macos_launch(
     })
 }
 
+// Substitute only getpid in macOS unit tests; every other libc call stays native.
+#[cfg(all(test, not(elastos_unsupported_os_check), target_os = "macos"))]
+mod libc {
+    pub use ::libc::*;
+
+    pub unsafe fn getpid() -> pid_t {
+        super::tests::MACOS_WORKER_HOME_PID
+            .with(|pid| pid.get().unwrap_or_else(|| ::libc::getpid()))
+    }
+}
+
 /// Test launches use the same `process_group(0)` as a Seatbelt provider.
 #[cfg(all(test, not(elastos_unsupported_os_check), target_os = "macos"))]
 pub(super) fn launch_test_provider_group(
@@ -878,6 +889,12 @@ fn close_step(held: &[i32], extra: [i32; 2], cursor: i32) -> (Option<u32>, Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    std::thread_local! {
+        pub(super) static MACOS_WORKER_HOME_PID: std::cell::Cell<Option<libc::pid_t>> = const {
+            std::cell::Cell::new(None)
+        };
+    }
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(
@@ -1158,6 +1175,45 @@ mod tests {
         std::env::remove_var(marker);
         assert!(output.status.success(), "{output:?}");
         assert!(!String::from_utf8_lossy(&output.stdout).contains(marker));
+    }
+
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    #[test]
+    fn macos_worker_parent_recheck_refuses_before_exec() {
+        let temp = tempfile::tempdir().unwrap();
+        let (program, marker) = marker_program(temp.path());
+        let prepared = super::super::CheckedExecutable::for_test(&program)
+            .verify_at_spawn()
+            .unwrap();
+        // This thread's fork child has our PID as its parent, never PID 1.
+        MACOS_WORKER_HOME_PID.with(|pid| pid.set(Some(1)));
+        let result = macos_launch(
+            std::process::Command::new(&program),
+            stdio(),
+            prepared,
+            Vec::new(),
+            true,
+        );
+        MACOS_WORKER_HOME_PID.with(|pid| pid.set(None));
+        match result {
+            Err(error) => assert_eq!(
+                error,
+                format!(
+                    "provider start is refused: cannot start sandbox-exec: {}",
+                    std::io::Error::from_raw_os_error(libc::ECHILD)
+                )
+            ),
+            Ok(launched) => {
+                // Reap a regression's child before the marker assertion.
+                assert_eq!(
+                    unsafe { libc::waitpid(launched.pid, std::ptr::null_mut(), 0) },
+                    launched.pid
+                );
+                assert!(!marker.exists(), "the refused worker executed its target");
+                panic!("a mismatched Home PID must refuse with ECHILD");
+            }
+        }
+        assert!(!marker.exists(), "the refused worker executed its target");
     }
 
     fn marker_program(dir: &Path) -> (PathBuf, PathBuf) {

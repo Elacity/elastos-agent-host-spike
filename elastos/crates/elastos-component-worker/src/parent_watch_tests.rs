@@ -68,6 +68,31 @@ fn command(role: &str) -> Command {
 }
 
 #[test]
+fn orphan_parent_exits_before_registering() {
+    const CHILD: &str = "ELASTOS_WATCH_ORPHAN_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        // Stop at the existing test hook if the PID 1 guard is deleted.
+        // A later kqueue refusal or parent recheck cannot hide that regression.
+        let _ = arm(1, || unsafe { libc::_exit(42) }, || {}, || {});
+        unsafe { libc::_exit(43) };
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "parent_watch::tests::orphan_parent_exits_before_registering",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "an orphan must exit at the PID guard"
+    );
+}
+
+#[test]
 fn startup_parent_loss() {
     match std::env::var(ROLE).as_deref() {
         Ok("home") => {
