@@ -228,6 +228,16 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // The same command asks rustc for its sysroot, also from PATH.
+        row(
+            "elastos-server/src/build_cmd.rs",
+            "rustc_sysroot",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
         row(
             "elastos-server/src/carrier.rs",
             "start_carrier_node_with_network",
