@@ -144,6 +144,24 @@ impl Offer {
             let name = entry["path"]
                 .as_str()
                 .ok_or("engine admission refused: library path unavailable")?;
+            if name.starts_with("licenses/") {
+                if std::path::Path::new(name)
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                    || entry["type"] != "file"
+                {
+                    return Err("engine admission refused: unsafe license path".into());
+                }
+                Artifact {
+                    path: bundle.join(name),
+                    digest: entry["sha256"]
+                        .as_str()
+                        .ok_or("engine admission refused: license digest unavailable")?
+                        .into(),
+                }
+                .held()?;
+                continue;
+            }
             if name.contains('/') || name == "." || name == ".." {
                 return Err("engine admission refused: unsupported library path".into());
             }
@@ -164,6 +182,17 @@ impl Offer {
                         && entry["type"] == "file"
                 })
                 .ok_or("engine admission refused: unlisted library target")?;
+            if !(name.starts_with("lib") && (name.contains(".so") || name.ends_with(".dylib"))) {
+                Artifact {
+                    path,
+                    digest: target["sha256"]
+                        .as_str()
+                        .ok_or("engine admission refused: bundle digest unavailable")?
+                        .into(),
+                }
+                .held()?;
+                continue;
+            }
             libraries.push((
                 name.to_string(),
                 Artifact {

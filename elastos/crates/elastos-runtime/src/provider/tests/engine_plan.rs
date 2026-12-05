@@ -386,6 +386,16 @@ fn symlinked_engine_copy_and_weight_are_refused() {
 fn engine_linux_plan_pins_weight_without_provider_storage() {
     let (_temp, inputs) = fixture();
     let plan = crate::provider::landlock_plan::build_engine(&authority(), &inputs, 3).unwrap();
+    let index = plan
+        .rules
+        .iter()
+        .position(|rule| rule.0 == "ENGINE_BIND")
+        .unwrap();
+    let meta = fs::metadata(&inputs.bind_dir).unwrap();
+    assert_eq!(
+        (plan.root_dev[index], plan.root_ino[index]),
+        (meta.dev(), meta.ino())
+    );
     assert!(plan
         .rules
         .iter()

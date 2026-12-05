@@ -14,7 +14,7 @@ const NUMBERS: &str = concat!(
     "lseek:8:62 mkdir:83:- mkdirat:258:34 mmap:9:222 mprotect:10:226 munmap:11:215 ",
     // `set_tid_address` is musl 1.2.5 `__init_tp` on both arches. It stores this
     // thread's clear_child_tid and returns the thread id. Localhost, object, and
-    // chain list it. Did, wallet, and model do not, so their goldens stay put.
+    // chain list it. Model also needs it for release musl startup; Did and Wallet keep their goldens.
     "set_tid_address:218:96 ",
     "newfstatat:262:79 openat:257:56 openat2:437:437 poll:7:- ppoll:271:73 pread64:17:67 ",
     "prlimit64:302:261 pwrite64:18:68 read:0:63 readlinkat:267:78 readv:19:65 rename:82:- ",
@@ -112,7 +112,7 @@ pub(super) fn program(
 }
 
 /// The engine keeps its frozen measured names independently of provider policy.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", not(elastos_unsupported_os_check)), test))]
 pub(super) fn engine_program(admitted: &AdmittedRights, arch: AuditArch) -> Vec<Instruction> {
     let audit = match arch {
         AuditArch::X86_64 => 0xc000_003e,
@@ -381,6 +381,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn r9_model_musl_startup_and_file_calls_are_admitted() {
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            let code = program(RuntimeProviderId::Model, &admit_committed(RuntimeProviderId::Model), arch);
+            for name in ["set_tid_address", "openat", "newfstatat", "open", "stat", "lstat"] {
+                if let Some(nr) = number(name, arch) {
+                    assert_eq!(interpret(&code, nr, [0;6], audit), ALLOW, "{arch:?} {name}");
+                }
+            }
+        }
+    }
+
     fn golden(text: &str) -> Vec<Instruction> {
         text.lines().filter(|line| !line.starts_with('#') && !line.is_empty()).map(|line| {
             let fields: Vec<u32> = line.split('#').next().unwrap().split_whitespace().map(|word| {
@@ -417,8 +429,8 @@ mod tests {
     fn model_whole_goldens_match_reviewed_pins() {
         use sha2::{Digest as _, Sha256};
         for (golden, expected) in [
-            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-x86_64.golden").as_slice(), "ac41dadf1a380dce3e3069ca4866838087a6f30d95188697b017d5da19a5d111"),
-            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-aarch64.golden").as_slice(), "87cb6aa3fd3c3e29c7ccb97bc0d3c297d2747b0d935c89f9f66ece15251a26e2"),
+            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-x86_64.golden").as_slice(), "09de896ccd13678c8345776f09fc35835d5eef27916603923bf7308883b6295c"),
+            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-aarch64.golden").as_slice(), "1c4ea6701a61a3a7f4f2bac98d900d92be8959694ccc439f5b12b3ea24a24119"),
         ] {
             assert_eq!(format!("{:x}", Sha256::digest(golden)), expected);
         }
@@ -552,7 +564,7 @@ mod tests {
         const POST_PIN: &[&str] = &[
             "rename", "renameat", "accept4", "bind", "connect", "dup2", "getpgrp", "getpid",
             "getsockopt", "listen", "pipe2", "readlink", "recvfrom", "rt_sigprocmask",
-            "sendto", "setpgid", "waitid",
+            "sendto", "setpgid", "waitid", "set_tid_address", "stat", "lstat", "open",
         ];
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
         for arch in ["x86_64", "aarch64"] {
@@ -834,12 +846,10 @@ mod tests {
     }
 
     /// `set_tid_address` records this thread's id. `munmap` returns this
-    /// process's mappings. Both are localhost, object, and chain, on both
-    /// arches. Deleting either name from those three `measured_syscalls`
-    /// turns the allow red. Did, wallet, and model goldens do not gain
-    /// `set_tid_address`. Model already has `munmap`.
+    /// process's mappings. Localhost, Object, Chain and Model need both
+    /// on both architectures. DID and Wallet retain their smaller grants.
     #[test]
-    fn helper_set_tid_address_and_munmap_are_only_the_three_helpers() {
+    fn helper_set_tid_address_and_munmap_follow_the_four_helper_grants() {
         for arch in [AuditArch::X86_64, AuditArch::Aarch64] {
             let audit = match arch {
                 AuditArch::X86_64 => 0xc000_003e,
@@ -855,13 +865,14 @@ mod tests {
                 RuntimeProviderId::Localhost,
                 RuntimeProviderId::Object,
                 RuntimeProviderId::Chain,
+                RuntimeProviderId::Model,
             ] {
                 let admitted = super::super::rights::admit_runtime_grant(provider);
                 let prog = program(provider, &admitted, arch);
                 assert_eq!(interpret(&prog, tid, [0; 6], audit), super::ALLOW, "{provider:?} set_tid_address");
                 assert_eq!(interpret(&prog, unmap, [0; 6], audit), super::ALLOW, "{provider:?} munmap");
             }
-            for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet, RuntimeProviderId::Model] {
+            for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet] {
                 let admitted = super::super::rights::admit_runtime_grant(provider);
                 let prog = program(provider, &admitted, arch);
                 assert_eq!(interpret(&prog, tid, [0; 6], audit), super::DENY, "{provider:?} set_tid_address");

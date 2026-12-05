@@ -117,7 +117,9 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     )?;
     // Re-exec the installed Runtime, from a checked private copy. There is no
     // separately installed helper package or listener.
-    let runtime = std::env::current_exe().map_err(|error| error.to_string())?;
+    let runtime =
+        std::fs::canonicalize(std::env::current_exe().map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
     let pin = format!(
         "sha256:{:x}",
         Sha256::digest(std::fs::read(&runtime).map_err(|error| error.to_string())?)
@@ -474,6 +476,28 @@ pub(super) fn watch() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r9_symlinked_runtime_completes_checked_engine_start_stop_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("elastos-link");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link).unwrap();
+        let output = Command::new(&link)
+            .args([
+                "--exact",
+                "provider::engine_owner::tests::s3_j_owned_generation_stop_and_restart",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "symlinked Runtime failed its checked launch journey: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
 
     #[test]
     fn watcher_fence_failure_keeps_checked_child_behind_gate() {

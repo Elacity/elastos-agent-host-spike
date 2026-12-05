@@ -131,8 +131,7 @@ async fn forward(
             Err(reason) => refusal(client, &reason).await,
         };
     }
-    let mut payload = vec![0; body_length];
-    client.read_exact(&mut payload).await?;
+    let payload = request_payload(client, body_length).await?;
     let mut disconnect = [0; 1];
     let ensure = tokio::select! {
         result = owner.ensure(slot) => result,
@@ -290,6 +289,17 @@ async fn start_refusal(
     client.write_all(&body).await
 }
 
+async fn request_payload(
+    client: &mut (impl tokio::io::AsyncRead + Unpin),
+    length: usize,
+) -> io::Result<Vec<u8>> {
+    let mut payload = vec![0; length];
+    tokio::time::timeout(HEADER_TIMEOUT, client.read_exact(&mut payload))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "model request body timeout"))??;
+    Ok(payload)
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Release {
@@ -356,6 +366,83 @@ fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn r9_inference_bodies_reject_oversize_and_chunking() {
+        for route in [
+            "POST /v1/chat/completions HTTP/1.1",
+            "POST /v1/chat/completions/input_tokens HTTP/1.1",
+        ] {
+            for headers in [
+                "Content-Length: 4194305",
+                "Transfer-Encoding: chunked",
+                "Content-Length: 2\r\nTransfer-Encoding: chunked",
+                "Content-Length: 2\r\nContent-Length: 2",
+            ] {
+                let bytes = format!("{route}\r\n{headers}\r\n\r\n");
+                assert!(
+                    request_body_length(bytes.as_bytes(), route.as_bytes()).is_err(),
+                    "{headers}"
+                );
+            }
+            let bytes = format!("{route}\r\nContent-Length: 4194304\r\n\r\n");
+            assert_eq!(
+                request_body_length(bytes.as_bytes(), route.as_bytes()).unwrap(),
+                MAX_REQUEST_BODY_BYTES
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r9_inference_body_read_has_a_short_deadline() {
+        let (mut reader, _writer) = tokio::io::duplex(64);
+        let result = tokio::time::timeout(
+            HEADER_TIMEOUT + Duration::from_secs(1),
+            request_payload(&mut reader, MAX_REQUEST_BODY_BYTES),
+        )
+        .await
+        .expect("body read held a connection past the deadline");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn r9_excess_provider_connections_are_closed_without_new_tasks() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let path = root.path().join("broker.sock");
+        let pid = std::process::id();
+        let authority =
+            serde_json::from_str::<elastos_common::CapsuleManifest>(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../capsules/model-provider/capsule.json"
+            )))
+            .unwrap()
+            .authority
+            .unwrap();
+        let owner = super::super::engine_owner::EngineOwner::new(authority);
+        let task = start(
+            path.to_str().unwrap(),
+            owner.clone(),
+            Arc::new(AtomicU32::new(pid)),
+            Arc::new(AtomicU64::new(process_birth(pid).unwrap())),
+        )
+        .unwrap();
+        let mut clients = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            clients.push(UnixStream::connect(&path).await.unwrap());
+        }
+        let mut extra = UnixStream::connect(&path).await.unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(500), extra.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        task.abort();
+        let _ = task.await;
+        owner.release(None).await.unwrap();
+    }
+
     #[test]
     fn release_has_one_closed_reason_and_exact_headers() {
         for reason in ["stop", "idle", "pressure", "shutdown", "switch", "fault"] {

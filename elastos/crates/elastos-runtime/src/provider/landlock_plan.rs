@@ -455,6 +455,12 @@ fn glibc_libraries(
 ) -> Result<PlannedLoaders, String> {
     let needed = program_needed()?;
     let mut names = vec![loader_name(arch), "libc.so.6", "libgcc_s.so.1"];
+    if needed
+        .as_ref()
+        .is_some_and(|names| names.iter().any(|name| name == "libstdc++.so.6"))
+    {
+        names.push("libstdc++.so.6");
+    }
     names.extend(OPTIONAL_LIBRARIES.iter().copied());
     let (mut files, mut omitted) = (Vec::new(), Vec::new());
     for name in names {
@@ -1044,14 +1050,28 @@ pub(super) fn build_engine(
         rules.push(PathRule("LANDLOCK_LOADER_PATHS", file.path, BINARY));
         held.push(file.held);
     }
+    let (root_dev, root_ino) = rules
+        .iter()
+        .zip(&file_pins)
+        .map(|(rule, pin)| {
+            if matches!(
+                rule.0,
+                "ENGINE_BIND" | "ENGINE_LIB_DIR" | "MODEL_JOURNAL" | "MODEL_ADMITTED"
+            ) {
+                pin.expect("held directory identity")
+            } else {
+                (0, 0)
+            }
+        })
+        .unzip();
     Ok(Plan {
         abi,
         handled: handled_fs(abi),
         rules,
         storage_dev: 0,
         storage_ino: 0,
-        root_dev: Vec::new(),
-        root_ino: Vec::new(),
+        root_dev,
+        root_ino,
         file_pins,
         omitted_libraries: loaders.omitted,
         held,
@@ -1102,14 +1122,28 @@ pub(super) fn build_model(
         rules.push(PathRule("LANDLOCK_LOADER_PATHS", file.path, BINARY));
         held.push(file.held);
     }
+    let (root_dev, root_ino) = rules
+        .iter()
+        .zip(&file_pins)
+        .map(|(rule, pin)| {
+            if matches!(
+                rule.0,
+                "ENGINE_BIND" | "ENGINE_LIB_DIR" | "MODEL_JOURNAL" | "MODEL_ADMITTED"
+            ) {
+                pin.expect("held directory identity")
+            } else {
+                (0, 0)
+            }
+        })
+        .unzip();
     Ok(Plan {
         abi,
         handled: handled_fs(abi),
         rules,
         storage_dev: 0,
         storage_ino: 0,
-        root_dev: Vec::new(),
-        root_ino: Vec::new(),
+        root_dev,
+        root_ino,
         file_pins,
         omitted_libraries: planned.omitted,
         held,
@@ -2453,6 +2487,19 @@ mod tests {
             plant(present.path(), &libc_so, 0o755);
             plant(present.path(), &libgcc, 0o755);
             let program = open_elf(&elf_with_needed(&["libc.so.6", "libgcc_s.so.1"]));
+            let cpp = open_elf(&elf_with_needed(&[
+                "libc.so.6",
+                "libgcc_s.so.1",
+                "libstdc++.so.6",
+            ]));
+            let error = plan(present.path(), &cpp).unwrap_err();
+            assert!(error.contains("libstdc++.so.6"), "{error}");
+            plant(present.path(), &format!("{dir}/libstdc++.so.6"), 0o755);
+            let cpp_plan = plan(present.path(), &cpp).unwrap();
+            assert!(cpp_plan
+                .files
+                .iter()
+                .any(|file| file.path.ends_with("libstdc++.so.6")));
             let planned = plan(present.path(), &program).unwrap();
             assert!(
                 planned

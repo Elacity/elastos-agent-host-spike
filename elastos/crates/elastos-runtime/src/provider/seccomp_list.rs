@@ -69,6 +69,10 @@ pub(super) fn linux_seccomp_list(
     arch: AuditArch,
 ) -> Vec<&'static str> {
     let mut names = declared_linux_names(provider, admitted);
+    // x86_64 musl uses open for Model's openat operations. AArch64 has no alias.
+    if matches!(provider, RuntimeProviderId::Model) && arch == AuditArch::X86_64 {
+        names.push("open");
+    }
     names.retain(|name| number(name, arch).is_some());
     names.sort_unstable();
     names.dedup();
@@ -81,7 +85,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    const MODEL_PROBE_NAMES: &str = "accept4 bind connect dup2 getpgrp getpid getsockopt listen pipe2 readlink recvfrom rt_sigprocmask sendto setpgid waitid";
+    const MODEL_PROBE_NAMES: &str = "set_tid_address open stat lstat accept4 bind connect dup2 getpgrp getpid getsockopt listen pipe2 readlink recvfrom rt_sigprocmask sendto setpgid waitid";
 
     // Normalization: only LAB_BASELINE is subtracted from the crate side. The pin set stays as derived.
     // `did` has none. A mismatch prints the symmetric difference. The baseline check does not apply that delta.

@@ -912,12 +912,6 @@ impl ProviderRegistry {
             sockets.insert(id, socket);
         }
         config.extra["runtime_local_sockets"] = serde_json::json!(sockets);
-        if let Some(owner) = self.local_model_owner.read().await.as_ref() {
-            owner
-                .refresh(config)
-                .await
-                .map_err(ProviderError::Provider)?;
-        }
         #[cfg(target_os = "macos")]
         if let Some(socket) = self.hosted_model_socket.read().await.as_deref() {
             config.extra["runtime_hosted_socket"] = serde_json::json!(socket);
@@ -1501,6 +1495,22 @@ impl ProviderRegistry {
             self.apply_local_model_sockets(&mut config).await?;
             config
         };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let (config, pending) = {
+            let mut config = config;
+            let owner = self.local_model_owner.read().await.clone();
+            let pending = match owner {
+                Some(owner) => {
+                    let slots = owner
+                        .prepare_refresh(&mut config)
+                        .await
+                        .map_err(ProviderError::Provider)?;
+                    Some((owner, slots))
+                }
+                None => None,
+            };
+            (config, pending)
+        };
         // Retain registration ownership through dispatch; unregister cannot
         // replace this slot while its configuration request is in flight.
         let slots = self.sub_providers.read().await;
@@ -1554,6 +1564,9 @@ impl ProviderRegistry {
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            if let Some((owner, slots)) = pending {
+                owner.commit_refresh(slots).await;
+            }
             let mut pool = self.local_model_sockets.write().await;
             if let Some(pool) = pool.as_mut() {
                 let sockets: std::collections::BTreeMap<String, String> =
@@ -3368,6 +3381,67 @@ mod tests {
             &registry.get_sub_provider("model").await.unwrap(),
             &(provider.clone() as Arc<dyn Provider>)
         ));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r9_owner_slots_commit_only_after_the_provider_accepts_init() {
+        use super::super::engine_owner::tests::{authority, slot_alias, Fixture};
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                vec![],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner.clone());
+        let provider = Arc::new(PrivateIpfsMock::default());
+        provider
+            .hold
+            .store(true, std::sync::atomic::Ordering::Release);
+        *provider.response.lock().await =
+            Some(serde_json::json!({"status":"error", "message":"busy"}));
+        registry
+            .register_sub_provider("model", provider.clone())
+            .await
+            .unwrap();
+        let old = slot_alias(&owner, "slot-a").await.unwrap();
+        let mut removed = fixture.config.clone();
+        removed.extra["offers"] = serde_json::json!([]);
+        let copy = registry.clone();
+        let config = removed.clone();
+        let refresh =
+            tokio::spawn(async move { copy.refresh_local_model_configuration(&config).await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            provider.entered.notified(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            slot_alias(&owner, "slot-a").await.as_deref(),
+            Some(old.as_str())
+        );
+        owner.release(Some("slot-a")).await.unwrap();
+        provider.release.notify_one();
+        assert!(refresh.await.unwrap().is_err());
+        assert_eq!(
+            slot_alias(&owner, "slot-a").await.as_deref(),
+            Some(old.as_str())
+        );
+        provider
+            .hold
+            .store(false, std::sync::atomic::Ordering::Release);
+        *provider.response.lock().await = Some(
+            serde_json::json!({"status":"ok", "data":{"provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}),
+        );
+        registry
+            .refresh_local_model_configuration(&removed)
+            .await
+            .unwrap();
+        assert!(slot_alias(&owner, "slot-a").await.is_none());
     }
 
     #[tokio::test]

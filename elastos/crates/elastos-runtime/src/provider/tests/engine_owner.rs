@@ -17,7 +17,7 @@ const START_WAIT: Duration = Duration::from_secs(5);
 const FIXTURE_READY: Duration = Duration::from_secs(60);
 #[cfg(not(target_os = "macos"))]
 const FIXTURE_READY: Duration = Duration::from_secs(30);
-fn authority() -> ProviderAuthority {
+pub(in crate::provider) fn authority() -> ProviderAuthority {
     let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../capsules/model-provider/capsule.json"
@@ -58,12 +58,15 @@ fn weight() -> Vec<u8> {
     string(&mut out, "t");
     out
 }
-struct Fixture {
+pub(in crate::provider) struct Fixture {
     _root: tempfile::TempDir,
-    config: ProviderConfig,
+    pub(in crate::provider) config: ProviderConfig,
 }
 impl Fixture {
-    fn new() -> Self {
+    pub(in crate::provider) fn new() -> Self {
+        Self::with_dynamic_libraries(false)
+    }
+    fn with_dynamic_libraries(dynamic: bool) -> Self {
         let root = match std::env::var_os("ELASTOS_S3_OWNER_RECEIPT") {
             Some(receipt) => {
                 tempfile::tempdir_in(std::path::Path::new(&receipt).parent().unwrap()).unwrap()
@@ -82,7 +85,11 @@ impl Fixture {
         fs::create_dir(&bundle).unwrap();
         let source = bundle.join("engine.c");
         #[cfg(target_os = "linux")]
-        let probe = include_str!("engine_owner_probe_linux.c");
+        let probe = if dynamic {
+            include_str!("engine_owner_probe.c")
+        } else {
+            include_str!("engine_owner_probe_linux.c")
+        };
         #[cfg(not(target_os = "linux"))]
         let probe = include_str!("engine_owner_probe.c");
         fs::write(&source, probe).unwrap();
@@ -97,15 +104,21 @@ impl Fixture {
         let engine = bundle.join("engine");
         let mut compiler = std::process::Command::new("cc");
         #[cfg(target_os = "linux")]
-        compiler.args([
-            "-nostdlib",
-            "-static",
-            "-no-pie",
-            "-ffreestanding",
-            "-Wl,-e,_start",
-            "-fno-stack-protector",
-            "-fno-builtin",
-        ]);
+        if !dynamic {
+            compiler.args([
+                "-nostdlib",
+                "-static",
+                "-no-pie",
+                "-ffreestanding",
+                "-Wl,-e,_start",
+                "-fno-stack-protector",
+                "-fno-builtin",
+            ]);
+        } else {
+            compiler.args(["-pthread", "-Wl,--no-as-needed", "-lstdc++"]);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = dynamic;
         let output = compiler
             .args(["-D_GNU_SOURCE", "-O2"])
             .arg(format!(
@@ -137,8 +150,11 @@ impl Fixture {
         );
         fs::remove_file(source).unwrap();
         fs::set_permissions(&engine, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::create_dir_all(bundle.join("licenses/vendor")).unwrap();
+        let license = bundle.join("licenses/vendor/LICENSE");
+        fs::write(&license, b"Upstream license text").unwrap();
         let receipt = bundle.join(".elastos-engine.json");
-        fs::write(&receipt, serde_json::to_vec(&serde_json::json!({"schema":"elastos.local-model-engine/v2", "entries":[{"path":"engine","type":"file","sha256":digest(&engine)}]})).unwrap()).unwrap();
+        fs::write(&receipt, serde_json::to_vec(&serde_json::json!({"schema":"elastos.local-model-engine/v2", "entries":[{"path":"engine","type":"file","sha256":digest(&engine)},{"path":"licenses/vendor/LICENSE","type":"file","sha256":digest(&license)}]})).unwrap()).unwrap();
         fs::set_permissions(&receipt, fs::Permissions::from_mode(0o400)).unwrap();
         let model = base.join("a.gguf");
         fs::write(&model, weight()).unwrap();
@@ -154,7 +170,7 @@ impl Fixture {
             config,
         }
     }
-    async fn owner(&self, authority: ProviderAuthority) -> EngineOwner {
+    pub(in crate::provider) async fn owner(&self, authority: ProviderAuthority) -> EngineOwner {
         fn ample_memory() -> Result<
             elastos_common::local_engine::HostMemory,
             elastos_common::local_engine::LocalLlamaFault,
@@ -920,4 +936,183 @@ async fn broker_preserves_low_memory_admission_code_and_byte_counts() {
         owner.release(None).await.unwrap();
         broker.abort();
     }
+}
+
+#[tokio::test]
+async fn r9_bundle_licenses_are_verified_without_library_authority() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    assert!(owner.assigned("slot-a").await.unwrap().libraries.is_empty());
+    fs::write(
+        PathBuf::from(&fixture.config.base_path).join("bundle/licenses/vendor/LICENSE"),
+        b"changed",
+    )
+    .unwrap();
+    assert!(owner
+        .prepare_refresh(&mut fixture.config.clone())
+        .await
+        .err()
+        .unwrap()
+        .contains("digest"));
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r9_refresh_stages_retirement_and_preserves_unchanged_alias() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let old = owner.assigned("slot-a").await.unwrap();
+    let mut unchanged = fixture.config.clone();
+    let pending = owner.prepare_refresh(&mut unchanged).await.unwrap();
+    assert_eq!(pending["slot-a"].alias, old.alias);
+    let mut removed = fixture.config.clone();
+    removed.extra["offers"] = serde_json::json!([]);
+    let pending_removed = owner.prepare_refresh(&mut removed).await.unwrap();
+    owner.release(Some("slot-a")).await.unwrap();
+    assert_eq!(owner.assigned("slot-a").await.unwrap().alias, old.alias);
+    drop(pending_removed); // Rejected Init keeps the exact active assignment.
+    owner.commit_refresh(pending).await;
+    assert_eq!(owner.assigned("slot-a").await.unwrap().alias, old.alias);
+    let pending_removed = owner.prepare_refresh(&mut removed).await.unwrap();
+    owner.commit_refresh(pending_removed).await;
+    assert!(owner.release(Some("slot-a")).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn r9_warm_probe_starts_immediately_with_a_complete_timeout_budget() {
+    let start = Instant::now();
+    assert!(
+        health_check(async {
+            tokio::time::sleep(Duration::from_millis(230)).await;
+            true
+        })
+        .await
+    );
+    assert!(
+        start.elapsed() < HEALTH_PROBE_TIMEOUT,
+        "a warm probe lost its response budget to a pre-probe delay"
+    );
+    assert!(WARM_HEALTH_BUDGET > HEALTH_PROBE_TIMEOUT);
+}
+
+#[tokio::test]
+async fn r9_launch_work_keeps_the_owner_responsive() {
+    static ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn slow_memory() -> Result<
+        elastos_common::local_engine::HostMemory,
+        elastos_common::local_engine::LocalLlamaFault,
+    > {
+        ENTERED.store(true, std::sync::atomic::Ordering::Release);
+        std::thread::sleep(Duration::from_millis(400));
+        Err(elastos_common::local_engine::LocalLlamaFault::MemoryObservationUnavailable)
+    }
+    let mut fixture = Fixture::new();
+    let (requests, receiver) = mpsc::channel(128);
+    let owner = EngineOwner {
+        slots: Arc::new(RwLock::new(BTreeMap::new())),
+        requests,
+    };
+    tokio::spawn(actor(receiver, authority(), slow_memory));
+    owner.refresh(&mut fixture.config).await.unwrap();
+    let copy = owner.clone();
+    let ensure = tokio::spawn(async move { copy.ensure("slot-a").await });
+    let before = Instant::now();
+    while !ENTERED.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(
+            before.elapsed() < Duration::from_millis(200),
+            "launch blocked the actor executor"
+        );
+        tokio::task::yield_now().await;
+    }
+    let (reply, receive) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Release(Some("other-offer".into()), reply))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(100), receive)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        before.elapsed() < Duration::from_millis(200),
+        "actor waited for blocking launch preparation"
+    );
+    owner.release(None).await.unwrap();
+    assert!(ensure.await.unwrap().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r9_dynamic_engine_loads_host_libstdcpp_under_the_engine_plan() {
+    let fixture = Fixture::with_dynamic_libraries(true);
+    let owner = fixture.owner(authority()).await;
+    let (socket, generation) = owner.ensure("slot-a").await.unwrap();
+    assert!(
+        ready(
+            socket,
+            generation,
+            owner.assigned("slot-a").await.unwrap().alias.clone()
+        )
+        .await
+    );
+    owner.release(None).await.unwrap();
+}
+
+pub(in crate::provider) async fn slot_alias(owner: &EngineOwner, slot: &str) -> Option<String> {
+    owner
+        .assigned(slot)
+        .await
+        .ok()
+        .map(|offer| offer.alias.clone())
+}
+
+#[tokio::test]
+async fn r9_release_cancels_deferred_ensures_before_acknowledging() {
+    static ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn slow_memory() -> Result<
+        elastos_common::local_engine::HostMemory,
+        elastos_common::local_engine::LocalLlamaFault,
+    > {
+        ENTERED.store(true, std::sync::atomic::Ordering::Release);
+        std::thread::sleep(Duration::from_millis(250));
+        Err(elastos_common::local_engine::LocalLlamaFault::MemoryObservationUnavailable)
+    }
+    let mut fixture = Fixture::new();
+    let (requests, receiver) = mpsc::channel(128);
+    let owner = EngineOwner {
+        slots: Arc::new(RwLock::new(BTreeMap::new())),
+        requests,
+    };
+    tokio::spawn(actor(receiver, authority(), slow_memory));
+    owner.refresh(&mut fixture.config).await.unwrap();
+    let first = owner.assigned("slot-a").await.unwrap();
+    let mut b = fixture.config.extra["offers"][0].clone();
+    b["id"] = serde_json::json!("b");
+    let receipt_digest = first.receipt.digest.clone();
+    let second =
+        Arc::new(Offer::admit(&b, &receipt_digest, &first.base, "b-alias".into()).unwrap());
+    let (a_reply, a_done) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(first, a_reply))
+        .await
+        .unwrap();
+    while !ENTERED.load(std::sync::atomic::Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+    let (b_reply, b_done) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(second, b_reply))
+        .await
+        .unwrap();
+    owner.release(None).await.unwrap();
+    assert!(a_done.await.unwrap().is_err());
+    let result = tokio::time::timeout(Duration::from_millis(50), b_done)
+        .await
+        .expect("a deferred ensure survived Release")
+        .unwrap();
+    assert!(result.unwrap_err().to_string().contains("released"));
 }

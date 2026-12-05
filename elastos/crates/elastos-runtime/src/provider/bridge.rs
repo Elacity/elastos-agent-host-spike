@@ -2698,8 +2698,24 @@ impl ProviderBridge {
         })
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn stop_model_engine(&self) -> Result<(), BridgeError> {
+        let result = match self.model_owner.get() {
+            Some(owner) => owner.release(None).await.map_err(BridgeError::Refused),
+            None => Ok(()),
+        };
+        self.stop_local_brokers().await;
+        result
+    }
+
     /// Gracefully shut down the provider.
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
+        if self
+            .shutdown_completed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
         if let Some(resolver) = self.chain_resolver() {
             resolver.shutdown_replacement().await;
         }
@@ -2740,21 +2756,23 @@ impl ProviderBridge {
                         }
                     }
                 };
-            self.shutdown_completed
-                .store(true, std::sync::atomic::Ordering::Release);
             drop(fork);
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            self.stop_local_brokers().await;
+            self.stop_model_engine().await?;
             // The fork is reaped. The verified copy the confined start held
             // goes here, including when the child was already found exited.
             #[cfg(target_os = "macos")]
             self.executable_copy.lock().await.take();
+            self.shutdown_completed
+                .store(true, std::sync::atomic::Ordering::Release);
             return match (protocol_error, status_error) {
                 (Some(error), _) => Err(error),
                 (None, Some(error)) => Err(error),
                 (None, None) => Ok(()),
             };
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.stop_model_engine().await?;
         let mut child_guard = self.child.lock().await;
         let Some(child) = child_guard.as_mut() else {
             if self
@@ -6699,6 +6717,72 @@ int main(void) {
         guard.disarm();
         drop(guard);
         assert!(root.join("wrote").is_file());
+    }
+
+    #[tokio::test]
+    async fn r9_shutdown_retries_engine_cleanup_after_the_provider_is_reaped() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::_exit(0) }
+        }
+        let bridge = ProviderBridge::from_io(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            tokio::io::sink(),
+        );
+        *bridge.fork.lock().await = Some(ForkChild::start(pid).unwrap());
+        let (owner, calls) =
+            super::super::engine_owner::EngineOwner::release_sequence_for_test(vec![
+                Err("engine release refused: cleanup".into()),
+                Ok(()),
+            ]);
+        bridge.tail.model_owner.set(owner).ok().unwrap();
+        assert!(bridge
+            .shutdown()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("cleanup"));
+        assert!(!bridge
+            .shutdown_completed
+            .load(std::sync::atomic::Ordering::Acquire));
+        let _ = bridge.shutdown().await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        bridge.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn r9_unclean_shutdown_awaits_engine_owner_completion() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::_exit(0) }
+        }
+        let fork = ForkChild::start(pid).unwrap();
+        let bridge = ProviderBridge::from_io(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            tokio::io::sink(),
+        );
+        *bridge.fork.lock().await = Some(fork);
+        let (owner, entered, resume) =
+            super::super::engine_owner::EngineOwner::release_barrier_for_test();
+        bridge.tail.model_owner.set(owner).ok().unwrap();
+        let shutdown = bridge.shutdown();
+        tokio::pin!(shutdown);
+        tokio::select! {
+            _ = &mut shutdown => panic!("shutdown returned before engine release"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(2), entered) => result.unwrap().unwrap(),
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), &mut shutdown)
+                .await
+                .is_err()
+        );
+        resume.send(()).unwrap();
+        assert!(
+            shutdown.await.is_err(),
+            "the broken provider transport remains an error"
+        );
     }
 
     #[tokio::test]

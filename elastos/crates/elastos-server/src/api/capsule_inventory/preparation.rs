@@ -1747,6 +1747,7 @@ async fn preserve_active_model_offers(
             .unwrap()
             .push(serde_json::json!({"offer_id":activation.offer["id"]}));
     }
+    super::super::model_provider_config::pin_model_engine_receipts(data_dir, config)?;
     Ok(())
 }
 
@@ -1914,6 +1915,7 @@ fn withdrawal_config(
         }
     }
     config.extra["runtime_admitted_offers"] = serde_json::json!(admitted);
+    super::super::model_provider_config::pin_model_engine_receipts(data_dir, &mut config)?;
     Ok(config)
 }
 
@@ -2109,6 +2111,7 @@ async fn start_owner_reclaim(
     }
     config.extra["owner_reclaim"] = serde_json::json!(true);
     revalidate()?;
+    super::super::model_provider_config::pin_model_engine_receipts(data_dir, &mut config)?;
     match registry.refresh_local_model_configuration(&config).await {
         Ok(()) => {
             mark_model_withdrawn(data_dir, &retirement)?;
@@ -2232,7 +2235,7 @@ async fn prepare_capacity(
             }
         };
         if retirement.phase == RetirementPhase::WithdrawalPending {
-            let config = {
+            let mut config = {
                 let inventory = Inventory::open(data_dir, false)?;
                 let state = inventory.load()?;
                 ensure!(
@@ -2251,6 +2254,7 @@ async fn prepare_capacity(
                 withdrawal_config(data_dir, &state, &retirement, &live)?
             };
             revalidate()?;
+            super::super::model_provider_config::pin_model_engine_receipts(data_dir, &mut config)?;
             registry.refresh_local_model_configuration(&config).await?;
             mark_model_withdrawn(data_dir, &retirement)?;
         }
@@ -6599,8 +6603,13 @@ mod tests {
             let (mut catalog, _) = package_fixture(b"GGUF\x03\0\0\0fixture".to_vec());
             let cid = "bafybeihgnsjhpoktqbyspaqv6moblyny3txs5nkjdxfx7wm346odxkhlrm";
             catalog["entries"][0]["cid"] = serde_json::json!(cid);
+            let installed: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(root.path().join("components.json")).unwrap(),
+            )
+            .unwrap();
             write_preparation_catalog(root.path(), &catalog);
             change_config(root.path(), |config| {
+                config["external"]["llama-server"] = installed["external"]["llama-server"].clone();
                 config["model_catalog"]["local_use"]["max_cache_bytes"] =
                     serde_json::json!(2 * preparation_charge(old.total_bytes).unwrap() - 1);
             });
@@ -6619,6 +6628,45 @@ mod tests {
                 registry,
                 model,
             }
+        }
+
+        #[tokio::test]
+        async fn r9_preserved_and_withdrawal_offers_carry_receipt_pins() {
+            let f = retirement_fixture().await;
+            let state = Inventory::open(f.root.path(), false)
+                .unwrap()
+                .load()
+                .unwrap();
+            let live = vec![f.old.activation.as_ref().unwrap().summary()];
+            let retirement = ModelRetirement {
+                operation_id: f.pending.operation_id.clone(),
+                admission_id: f.pending.admission_id.clone(),
+                phase: RetirementPhase::WithdrawalPending,
+                reclaim_principal: None,
+            };
+            let withdrawn = withdrawal_config(f.root.path(), &state, &retirement, &live).unwrap();
+            let id = f.old.activation.as_ref().unwrap().offer["id"]
+                .as_str()
+                .unwrap();
+            assert!(withdrawn.extra["runtime_engine_receipts"][id]
+                .as_str()
+                .is_some());
+            let mut config = crate::api::model_provider_bridge_config(f.root.path()).unwrap();
+            config.extra["offers"] = serde_json::json!([]);
+            config.extra["runtime_admitted_offers"] = serde_json::json!([]);
+            config.extra["runtime_engine_receipts"] = serde_json::json!({});
+            preserve_active_model_offers(f.root.path(), &f.registry, &mut config)
+                .await
+                .unwrap();
+            assert_eq!(
+                config.extra["runtime_engine_receipts"][id],
+                withdrawn.extra["runtime_engine_receipts"][id]
+            );
+            assert!(config.extra["offers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|offer| offer["id"] == id));
         }
 
         #[tokio::test]

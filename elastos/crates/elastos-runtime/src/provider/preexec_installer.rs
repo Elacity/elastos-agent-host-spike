@@ -117,7 +117,9 @@ impl Prepared {
                     .zip(self.plan.root_ino.get(index))
                     .map(|(&dev, &ino)| (dev, ino))
             };
-            let Some((dev, ino)) = identity else { continue };
+            let Some((dev, ino)) = identity.filter(|&(dev, ino)| dev != 0 || ino != 0) else {
+                continue;
+            };
             let path = CString::new(rule.1.as_os_str().as_bytes())
                 .map_err(|_| format!("provider start is refused: {} path contains NUL", rule.0))?;
             super::super::root_pin::open_pinned_directory(
@@ -652,6 +654,70 @@ mod tests {
             "the held directory is the original root, so the symlink target stays unreadable (exit {code})"
         );
         assert_eq!(std::fs::read(&key).unwrap(), b"device-key");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r9_model_and_engine_directory_replacement_is_refused_before_fork() {
+        use super::super::super::{engine_plan::EngineInputs, model_plan::ModelInputs};
+        use std::os::unix::fs::MetadataExt;
+        let manifest: elastos_common::CapsuleManifest =
+            serde_json::from_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../capsules/model-provider/capsule.json"
+            )))
+            .unwrap();
+        let authority = manifest.authority.unwrap();
+        let admitted = helper_grant(RuntimeProviderId::Model);
+        for name in ["MODEL_JOURNAL", "MODEL_ADMITTED", "ENGINE_BIND"] {
+            let temp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(temp.path()).unwrap();
+            let roots = [base.join("journal"), base.join("admitted")].map(|path| {
+                std::fs::create_dir(&path).unwrap();
+                let meta = std::fs::metadata(&path).unwrap();
+                (path, meta.dev(), meta.ino())
+            });
+            let executable = std::env::current_exe().unwrap();
+            let plan = if name == "ENGINE_BIND" {
+                let libs = base.join("libs");
+                std::fs::create_dir(&libs).unwrap();
+                let weight = base.join("weights.gguf");
+                std::fs::write(&weight, b"held weight").unwrap();
+                landlock_plan::build_engine(
+                    &authority,
+                    &EngineInputs {
+                        copy: executable,
+                        lib_dir: libs,
+                        weight,
+                        bind_dir: base.join("bind"),
+                    },
+                    3,
+                )
+                .unwrap()
+            } else {
+                landlock_plan::build_model(
+                    &admitted,
+                    &ModelInputs {
+                        roots,
+                        sockets: Vec::new(),
+                    },
+                    &executable,
+                    3,
+                )
+                .unwrap()
+            };
+            let index = plan.rules.iter().position(|rule| rule.0 == name).unwrap();
+            assert_ne!(plan.root_ino[index], 0);
+            let path = plan.rules[index].1.clone();
+            let prepared = assemble(RuntimeProviderId::Model, &admitted, plan).unwrap();
+            prepared.confirm_storage_roots().unwrap();
+            std::fs::rename(&path, base.join("held-root")).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            assert!(prepared
+                .confirm_storage_roots()
+                .unwrap_err()
+                .contains("changed before fork"));
+        }
     }
 
     #[cfg(target_os = "linux")]
