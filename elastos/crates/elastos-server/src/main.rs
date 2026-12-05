@@ -1331,6 +1331,10 @@ fn raise_nofile_soft_limit() -> Result<(libc::rlim_t, libc::rlim_t), String> {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if provider::child::watch_reexec().map_err(anyhow::Error::msg)? {
+        return Ok(());
+    }
     // Ubuntu's default umask 0002 made files a later update refuses as
     // group-writable (#279). Drop group/world write before any thread starts and
     // keep any stricter bits the caller set (for example 077).

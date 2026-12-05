@@ -798,9 +798,13 @@ async fn dispatch_capsule_launch_affordance(
             "Home launch target not found".to_string(),
         )
     })?;
-    let launch =
-        launch_runtime_backed_home_target(&state.data_dir, target_summary.target.as_str(), context)
-            .await;
+    let launch = launch_runtime_backed_home_target(
+        &state.data_dir,
+        target_summary.target.as_str(),
+        context,
+        None,
+    )
+    .await;
     if let Some(message) = runtime_launch_failure(launch.as_ref()) {
         return Err((StatusCode::BAD_GATEWAY, "runtime_launch_failed", message));
     }

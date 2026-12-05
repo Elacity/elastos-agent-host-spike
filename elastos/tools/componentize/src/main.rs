@@ -54,7 +54,11 @@ mod tests {
         .expect("the three-argument form must keep working");
         assert_eq!(
             (input.as_str(), output.as_str(), contract),
-            ("a.wasm", "b.wasm", Some(encode::BUS_V2_CONTRACT.to_string()))
+            (
+                "a.wasm",
+                "b.wasm",
+                Some(encode::BUS_V2_CONTRACT.to_string())
+            )
         );
     }
 
