@@ -575,11 +575,15 @@ async function clickSettledControl(resolveLocator, {
   activate = (locator, remaining) => locator.click({ timeout: remaining }),
 } = {}) {
   const deadline = Date.now() + timeout;
+  const selector = String(resolveLocator());
+  let lastReason = "deadline expired";
   let lastError;
   while (Date.now() < deadline) {
     const remaining = () => Math.max(1, deadline - Date.now());
+    const slice = Math.min(1_000, remaining());
+    let inActivate = false;
     try {
-      const settled = await resolveLocator().evaluate(async (control, timeout) => {
+      const status = await resolveLocator().evaluate(async (control, timeout) => {
         const scope = control.closest(".store-row, #detail-content") || control;
         const snapshot = scope.outerHTML;
         const advanced = await new Promise((resolveFrame) => {
@@ -592,24 +596,36 @@ async function clickSettledControl(resolveLocator, {
             resolveFrame(true);
           });
         });
-        return advanced && control.isConnected && scope.isConnected
-          && scope.outerHTML === snapshot
-          && control.checkVisibility()
-          && !control.matches(":disabled, [aria-disabled='true']");
-      }, Math.min(1_000, remaining()), { timeout: Math.min(1_000, remaining()) });
-      if (!settled) continue;
+        if (!advanced || !control.isConnected || !scope.isConnected || scope.outerHTML !== snapshot) {
+          return "still re-rendering";
+        }
+        if (!control.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return "hidden";
+        if (control.matches(":disabled")) return "disabled";
+        if (control.matches("[aria-disabled='true']")) return "aria-disabled";
+        return "settled";
+      }, slice > 50 ? Math.min(500, slice - 50) : slice - 1, { timeout: slice });
+      if (status !== "settled") {
+        lastReason = status;
+        lastError = undefined;
+        continue;
+      }
       // Leave time to resolve a replacement after a detached-element timeout.
       // Playwright still checks visibility, enabled state and actionability.
       if (Date.now() >= deadline) break;
+      inActivate = true;
       return await activate(resolveLocator(), Math.min(1_000, remaining()));
     } catch (error) {
-      if (error.name !== "TimeoutError" && !/element.*detached|not attached to the DOM/i.test(error.message)) {
+      const detached = /element.*detached|not attached to the DOM/i.test(String(error?.message ?? ""));
+      if (error?.name !== "TimeoutError" && !detached) {
         throw error;
       }
-      lastError = error;
+      if (detached || inActivate || slice >= 50 || lastReason === "deadline expired") {
+        lastReason = detached ? "still re-rendering" : inActivate ? "activate timed out" : "missing";
+        lastError = error;
+      }
     }
   }
-  throw new Error("Timed out clicking a settled Marketplace control", { cause: lastError });
+  throw new Error(`Timed out clicking settled Marketplace control ${selector}: ${lastReason}${lastError ? ` (${String(lastError.message).split("\n")[0]})` : ""}`, { cause: lastError });
 }
 
 async function readHomeMessages(page) {
@@ -1059,7 +1075,7 @@ async function run() {
     const listCountBeforeBuy = requestLog.filter((entry) => entry.token === normalToken && entry.path === "/api/provider/object/list_runtime_custody").length;
     const pendingBuyState = await clickSettledControl(
       () => frame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="buy-media"]:enabled`),
-      { activate: (locator) => locator.evaluate((button) => {
+      { activate: (locator, remaining) => locator.evaluate((button) => {
         button.click();
         button.click();
         const activeButton = document.querySelector(`.store-row-media[data-mint="${button.dataset.mint}"] [data-action="buy-media"]`);
@@ -1067,7 +1083,7 @@ async function run() {
           disabled: activeButton?.disabled === true,
           label: activeButton?.textContent?.trim() || "",
         };
-      }) },
+      }, undefined, { timeout: remaining }) },
     );
     assert(
       pendingBuyState.disabled && pendingBuyState.label === "Buying...",
