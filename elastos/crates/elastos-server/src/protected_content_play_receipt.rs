@@ -6,6 +6,8 @@ use std::{collections::HashSet, path::Path};
 const DOMAIN: &str = "elastos.protected-content.play-receipt.v1";
 const SCHEMA: &str = "elastos.protected-content.play-receipt/v1";
 const EVENT: &str = "first-segment-release-prepared";
+const MAX_PLAY_RECEIPT_BYTES: usize = 16 * 1024;
+const MAX_PLAY_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_INTEGER: u64 = (1 << 53) - 1;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +94,7 @@ pub fn verify(
     expected_did: &str,
     expected: &PlayReceipt,
 ) -> Result<SignedPlayReceipt> {
+    ensure!(bytes.len() <= MAX_PLAY_RECEIPT_BYTES, "play receipt size");
     let signed: SignedPlayReceipt = serde_json::from_slice(bytes)?;
     ensure!(canonical_bytes(&signed)? == bytes, "canonical encoding");
     ensure!(signed.signer_did == expected_did, "signer_did");
@@ -122,8 +125,7 @@ fn lower_hex(value: &str, size: usize) -> bool {
 }
 pub type PlayBatchCommitment = ([u8; 32], u32);
 // Leaves are ordered by raw SHA-256 receipt hash; each play identity occurs once.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PlayBatch {
     count: u32,
     root: [u8; 32],
@@ -218,11 +220,35 @@ impl PlayBatch {
 }
 /// The expected commitment comes from independently retained batch or anchor evidence.
 pub fn verify_batch_export(bytes: &[u8], did: &str, pin: PlayBatchCommitment) -> Result<PlayBatch> {
-    let batch: PlayBatch = serde_json::from_slice(bytes)?;
-    ensure!(canonical_bytes(&batch)? == bytes, "canonical batch");
-    ensure!(batch.commitment() == pin, "batch commitment");
-    let rebuilt = PlayBatch::freeze(&batch.receipts, did)?;
-    ensure!(rebuilt == batch, "batch mismatch");
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WireBatch {
+        count: u32,
+        root: [u8; 32],
+        receipt_hashes: Vec<[u8; 32]>,
+        receipts: Vec<SignedPlayReceipt>,
+        proofs: Vec<PlayInclusionProof>,
+    }
+    ensure!(bytes.len() <= MAX_PLAY_BATCH_BYTES, "play batch size");
+    let wire: WireBatch = serde_json::from_slice(bytes)?;
+    ensure!((wire.root, wire.count) == pin, "batch commitment");
+    ensure!((1..=256).contains(&wire.count), "batch count");
+    ensure!(
+        wire.receipt_hashes.len() <= 256
+            && wire.receipts.len() <= 256
+            && wire.proofs.len() <= 256
+            && wire.proofs.iter().all(|proof| proof.siblings.len() <= 256),
+        "batch vector length"
+    );
+    ensure!(canonical_bytes(&wire)? == bytes, "canonical batch");
+    let batch = PlayBatch::freeze(&wire.receipts, did)?;
+    ensure!(
+        batch.commitment() == pin
+            && batch.receipt_hashes == wire.receipt_hashes
+            && batch.receipts == wire.receipts
+            && batch.proofs == wire.proofs,
+        "batch mismatch"
+    );
     Ok(batch)
 }
 pub fn verify_play_inclusion(
@@ -283,6 +309,96 @@ mod tests {
                 signed_fixture(payload)
             })
             .collect()
+    }
+    #[test]
+    fn play_receipt_refuses_oversized_input_before_parsing() {
+        let receipt = distinct_receipts(1).remove(0);
+        let mut bytes = canonical_bytes(&receipt).unwrap();
+        bytes.resize(MAX_PLAY_RECEIPT_BYTES, b' ');
+        assert_eq!(
+            verify(&bytes, &receipt.signer_did, &receipt.payload)
+                .unwrap_err()
+                .to_string(),
+            "canonical encoding"
+        );
+        bytes.push(b' ');
+        assert_eq!(
+            verify(&bytes, &receipt.signer_did, &receipt.payload)
+                .unwrap_err()
+                .to_string(),
+            "play receipt size"
+        );
+        bytes[0] = b'!';
+        assert_eq!(
+            verify(&bytes, &receipt.signer_did, &receipt.payload)
+                .unwrap_err()
+                .to_string(),
+            "play receipt size"
+        );
+    }
+    #[test]
+    fn play_batch_refuses_oversized_export_before_parsing() {
+        let receipts = distinct_receipts(1);
+        let did = &receipts[0].signer_did;
+        let batch = PlayBatch::freeze(&receipts, did).unwrap();
+        let mut bytes = canonical_bytes(&batch).unwrap();
+        bytes.resize(MAX_PLAY_BATCH_BYTES, b' ');
+        assert_eq!(
+            verify_batch_export(&bytes, did, batch.commitment())
+                .unwrap_err()
+                .to_string(),
+            "canonical batch"
+        );
+        bytes.push(b' ');
+        assert_eq!(
+            verify_batch_export(&bytes, did, batch.commitment())
+                .unwrap_err()
+                .to_string(),
+            "play batch size"
+        );
+        bytes[0] = b'!';
+        assert_eq!(
+            verify_batch_export(&bytes, did, batch.commitment())
+                .unwrap_err()
+                .to_string(),
+            "play batch size"
+        );
+    }
+    #[test]
+    fn play_batch_refuses_oversized_vectors_before_canonical_encoding() {
+        let receipts = distinct_receipts(1);
+        let did = &receipts[0].signer_did;
+        let batch = PlayBatch::freeze(&receipts, did).unwrap();
+        for field in ["receipt_hashes", "receipts", "proofs", "siblings"] {
+            let mut wire = serde_json::to_value(&batch).unwrap();
+            let vector = if field == "siblings" {
+                &mut wire["proofs"][0][field]
+            } else {
+                &mut wire[field]
+            };
+            let entry = if field == "siblings" {
+                serde_json::to_value([0_u8; 32]).unwrap()
+            } else {
+                vector[0].clone()
+            };
+            *vector = serde_json::Value::Array(vec![entry; 257]);
+            let mut bytes = canonical_bytes(&wire).unwrap();
+            bytes.push(b'\n');
+            assert!(bytes.len() <= MAX_PLAY_BATCH_BYTES);
+            assert_eq!(
+                verify_batch_export(&bytes, did, batch.commitment())
+                    .unwrap_err()
+                    .to_string(),
+                "batch vector length",
+                "{field}"
+            );
+            assert_eq!(
+                verify_batch_export(&bytes, did, (batch.root, batch.count + 1))
+                    .unwrap_err()
+                    .to_string(),
+                "batch commitment"
+            );
+        }
     }
     #[test]
     fn play_batch_refuses_repeated_play_with_distinct_nonce_or_window() {
