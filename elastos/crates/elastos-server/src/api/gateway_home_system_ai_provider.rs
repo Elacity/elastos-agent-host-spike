@@ -995,12 +995,13 @@ pub(super) async fn system_ai_provider_delete(
     if let Err(err) = require_system_admin(&state.data_dir, &headers) {
         return system_error_response(err);
     }
-    if let Err(err) = crate::api::model_provider_config::remove_hosted_offer_configuration(
+    let removed = match crate::api::model_provider_config::remove_hosted_offer_configuration(
         &state.data_dir,
         &offer_id,
     ) {
-        return system_error_response(err);
-    }
+        Ok(removed) => removed,
+        Err(err) => return system_error_response(err),
+    };
     #[cfg(unix)]
     let _removal_end = if _end.is_none() {
         Some(
@@ -1016,6 +1017,7 @@ pub(super) async fn system_ai_provider_delete(
         &state.data_dir,
         state.provider_registry.as_deref(),
         &offer_id,
+        removed,
     )
     .await
     {

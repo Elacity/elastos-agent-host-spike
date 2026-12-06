@@ -75,6 +75,9 @@ if 'engines.remove(id); return Ok(())' not in source.read_text():
         sys.exit(1)
     print('1 passed;')
     sys.exit(0)
+if mode != 'compile-timeout':
+    # Cargo prints this line when the planted test binary starts its one test.
+    print('running 1 test', flush=True)
 child = subprocess.Popen([sys.executable, '-c', """
 import pathlib, signal, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -144,6 +147,69 @@ while True:
         results = json.loads((self.root / 'logs/results.json').read_text())
         self.assertEqual(results, [dict(name='timeout', result='caught (timed out after 1 s)')])
         self.assert_restored_and_stopped()
+
+    def test_timeout_before_test_start_is_invalid(self):
+        self.env['PLANT_FIXTURE_MODE'] = 'compile-timeout'
+        proc = self.launch()
+        output = proc.communicate(timeout=8)[0]
+        self.assertEqual(proc.returncode, 1, output)
+        results = json.loads((self.root / 'logs/results.json').read_text())
+        self.assertEqual(results, [dict(
+            name='timeout', result='INVALID: timed out after 1 s before test start')])
+        self.assert_restored_and_stopped()
+
+    def test_unknown_plant_name_is_refused(self):
+        result = subprocess.run(self.command + ['no-such-plant'], env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn(b'unknown plant name: no-such-plant', result.stdout)
+        self.assertEqual(self.source.read_bytes(), self.original)
+        self.assertFalse(self.marker.exists())
+        self.assertFalse((self.root / 'logs/results.json').exists())
+
+    def other_host_only_plant(self):
+        driver = Path(__file__).with_name('engine_owner_plants.py')
+        plants = runpy.run_path(str(driver))['PLANTS']
+        here = {plant['name'] for plant in plants if sys.platform in plant['hosts']}
+        return plants, next(plant['name'] for plant in plants if plant['name'] not in here)
+
+    def test_host_excluded_plant_is_recorded_not_run(self):
+        _plants, excluded = self.other_host_only_plant()
+        self.command.append(excluded)
+        proc = self.launch()
+        output = proc.communicate(timeout=8)[0]
+        self.assertEqual(proc.returncode, 0, output)
+        results = json.loads((self.root / 'logs/results.json').read_text())
+        self.assertEqual(results, [
+            dict(name=excluded, result='NOT RUN: host ' + sys.platform),
+            dict(name='timeout', result='caught (timed out after 1 s)')])
+        self.assert_restored_and_stopped()
+
+    def test_only_host_excluded_plants_selects_nothing(self):
+        _plants, excluded = self.other_host_only_plant()
+        command = self.command[:-1] + [excluded]
+        result = subprocess.run(command, env=self.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=5)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn(b'no plants selected', result.stdout)
+
+    def test_dual_host_plant_that_ran_has_no_not_run_row(self):
+        plants, _excluded = self.other_host_only_plant()
+        rows = [plant for plant in plants if plant['name'] == 'runtime-death']
+        self.assertEqual(sorted(host for plant in rows for host in plant['hosts']),
+                         ['darwin', 'linux'])
+        ran = next(plant for plant in rows if sys.platform in plant['hosts'])
+        for path, old, _new in ran['edits']:
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(old + '\n')
+        command = self.command[:-1] + ['runtime-death']
+        # The fixture cargo passes every test that is not the local_llama plant.
+        result = subprocess.run(command, env=self.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=8)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        results = json.loads((self.root / 'logs/results.json').read_text())
+        self.assertEqual(results, [dict(name='runtime-death', result='SURVIVED')])
 
     def test_baseline_timeout_is_blocked(self):
         self.env['PLANT_FIXTURE_MODE'] = 'baseline-timeout'

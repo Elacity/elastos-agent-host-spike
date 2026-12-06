@@ -365,13 +365,34 @@ async fn s3_j_owned_generation_stop_and_restart() {
             first
         );
     }
-    let release_started = Instant::now();
-    let stopped = broker_request(slot, b"POST /release HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\nContent-Type: application/json\r\n\r\n{\"reason\":\"stop\"}").await;
-    assert!(stopped.starts_with("HTTP/1.1 204"), "{stopped}");
-    assert!(
-        release_started.elapsed() < Duration::from_millis(750),
-        "release waited for force-kill escalation"
+    // Both hosts end the engine with SIGKILL, on the stop request and on the
+    // escalation, so no signal marker or reaped status tells them apart.
+    // Freeze the Tokio clock instead: the escalation and reap-timeout timers
+    // cannot fire while this task keeps the runtime busy, so the release can
+    // complete only through the stop request itself.
+    tokio::time::pause();
+    let release_slot = slot.to_string();
+    let release = tokio::spawn(async move {
+        broker_request(&release_slot, b"POST /release HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\nContent-Type: application/json\r\n\r\n{\"reason\":\"stop\"}").await
+    });
+    let frozen = Instant::now();
+    // Liveness only: a stop that needs the frozen escalation never finishes.
+    let liveness = std::time::Instant::now() + Duration::from_secs(10);
+    while !release.is_finished() {
+        assert!(
+            std::time::Instant::now() < liveness,
+            "release did not finish without the force-kill escalation timer"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        Instant::now(),
+        frozen,
+        "the escalation clock advanced during release"
     );
+    tokio::time::resume();
+    let stopped = release.await.unwrap();
+    assert!(stopped.starts_with("HTTP/1.1 204"), "{stopped}");
     assert_eq!(local_model_broker::process_birth(first.1 .0), None);
     assert!(!first.0.exists());
     let second = owner.ensure(slot).await.unwrap();
@@ -741,7 +762,30 @@ async fn s3_l_provider_exit_revokes_queued_ensures_and_reaps_within_50ms_and_5s(
     tokio::spawn(actor(receiver, authority(), memory, owner.active.clone()));
     owner.refresh(&mut fixture.config).await.unwrap();
     let generation = owner.ensure("slot-a").await.unwrap();
+    // The next warm probe is slow, so the queued Ensure is still waiting when
+    // the provider exit arrives behind it on the owner's request queue.
+    let reply = broker_request(
+        generation.0.to_str().unwrap(),
+        b"POST /slow-on-probe HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let offer = owner.assigned("slot-a").await.unwrap();
+    let (reply, queued) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(offer, reply))
+        .await
+        .unwrap();
     owner.provider_exited().await;
+    // The reap bound starts at the exit notice, before any later request.
+    absent(generation.1, &generation.0, Duration::from_millis(50)).await;
+    let error = tokio::time::timeout(Duration::from_secs(5), queued)
+        .await
+        .expect("provider exit left the queued Ensure unanswered")
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("provider exited"), "{error}");
     let before = READS.load(std::sync::atomic::Ordering::SeqCst);
     assert!(owner
         .ensure("slot-a")
@@ -754,7 +798,6 @@ async fn s3_l_provider_exit_revokes_queued_ensures_and_reaps_within_50ms_and_5s(
         before,
         "revoked Ensure reached launch memory admission"
     );
-    absent(generation.1, &generation.0, Duration::from_millis(50)).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(local_model_broker::process_birth(generation.1 .0), None);
 }

@@ -4,6 +4,9 @@
 Usage: python3 engine_owner_plants.py --repo PATH --lease EXISTING_LOCK --output DIR [NAME ...]
 The supplied persistent shared build lease covers baseline, mutation and restore.
 A failing baseline is BLOCKED, never a killed plant. Compile failures are INVALID.
+A timeout counts as caught only after the plant log shows the test started.
+An unknown plant name is refused. A known plant with no row for this host is
+written to results.json as NOT RUN, and does not fail the run.
 Git diffs verify that every planted file returns to its original working state.
 """
 import argparse
@@ -22,6 +25,8 @@ M = 'capsules/model-provider/src/'
 R = 'provider::engine_owner::tests::'
 FILTER = 'provider::seccomp_program::tests::s3_f_engine_filter_owns_bind_but_both_programs_deny_network_domains_and_kill'
 PLANTS = []
+NOT_RUN = 'NOT RUN: host '
+TEST_STARTED = 'running 1 test'
 
 
 def plant(name, test, edits, provider=False, hosts=('darwin', 'linux')):
@@ -230,12 +235,24 @@ def main():
     if not math.isfinite(args.plant_timeout) or args.plant_timeout <= 0:
         parser.error('--plant-timeout must be finite and greater than zero')
     args.output.mkdir(parents=True, exist_ok=True)
+    known = {p['name'] for p in PLANTS}
+    unknown = sorted(set(args.names) - known)
+    if unknown:
+        parser.error('unknown plant name: ' + ', '.join(unknown))
     selected = [p for p in PLANTS if sys.platform in p['hosts'] and (not args.names or p['name'] in args.names)]
     if not selected:
         parser.error('no plants selected')
+    # A plant with rows for both hosts ran here; only a name with no row for
+    # this host is reported as not run.
+    selected_names = {p['name'] for p in selected}
+    not_run = []
+    for p in PLANTS:
+        name = p['name']
+        if name not in selected_names and name not in not_run and (not args.names or name in args.names):
+            not_run.append(name)
     env = os.environ.copy()
     env['ELASTOS_MODEL_PROVIDER_TEST_FREE_MEMORY'] = str(32*1024**3)
-    results, baselines = [], {}
+    results, baselines = [dict(name=name, result=NOT_RUN+sys.platform) for name in not_run], {}
     active_proc, active_originals = None, {}
     signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     timeout_note = f'timed out after {args.plant_timeout:g} s'
@@ -315,7 +332,9 @@ def main():
                             raise ValueError('plant anchor count '+str(text.count(old))+': '+str(path))
                         path.write_text(text.replace(old,new))
                     code, log, timed_out = run(p, name+'-plant')
-                    result = ('caught ('+timeout_note+')' if timed_out else
+                    # A timeout during compilation never ran the planted test.
+                    result = ('INVALID: '+timeout_note+' before test start' if timed_out and TEST_STARTED not in log else
+                              'caught ('+timeout_note+')' if timed_out else
                               'KILLED' if code and ('test '+p['test']+' ... FAILED') in log else
                               'SURVIVED' if code == 0 else 'INVALID: compilation or harness failure')
                     results.append(dict(name=name,result=result))
@@ -354,7 +373,7 @@ def main():
                 (args.output/'results.json').write_text(json.dumps(results,indent=2)+'\n')
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
-    return 0 if all(r['result']=='KILLED' or r['result'].startswith('caught (timed out after ') for r in results) else 1
+    return 0 if all(r['result']=='KILLED' or r['result'].startswith(('caught (timed out after ', NOT_RUN)) for r in results) else 1
 
 
 if __name__ == '__main__':
