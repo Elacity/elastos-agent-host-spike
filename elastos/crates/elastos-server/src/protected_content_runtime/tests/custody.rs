@@ -3,7 +3,8 @@ use super::*;
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_registry_cleanup_reports_failure_after_siblings_keep_storage_alive() {
-    let heavy = crate::test_support::enter_heavy_test().await;
+    let gate = crate::test_support::HeavyTestGate::isolated(1);
+    let heavy = gate.enter().await;
     let failures = heavy.cleanup_failure_counter();
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -53,6 +54,7 @@ async fn failed_registry_cleanup_reports_failure_after_siblings_keep_storage_ali
     .await
     .unwrap();
     assert_eq!(failures.load(Ordering::Acquire), 1);
+    assert_eq!(gate.take_cleanup_failures().len(), 1);
     // The registry retains a refused target; finish its isolated retry.
     registry
         .unregister_runtime_provider_target(CUSTODY_PROVIDER_ID)

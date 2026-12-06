@@ -2057,6 +2057,8 @@ async fn test_home_entry_rejects_path_traversal() {
 #[cfg(unix)]
 async fn test_home_cli_terminal_delayed_body_policy_switch_refuses_spawn() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let fixture = tempfile::tempdir().unwrap();
     let marker = fixture.path().join("terminal-started");
     let _program = EnvRestore::set("ELASTOS_HOME_CLI_TERMINAL_PROGRAM", "/bin/sh".to_string());
@@ -2131,6 +2133,8 @@ async fn test_home_cli_terminal_delayed_body_policy_switch_refuses_spawn() {
 #[cfg(unix)]
 async fn test_home_cli_terminal_developer_mode_policy_matrix() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let fixture = tempfile::tempdir().unwrap();
     let marker = fixture.path().join("terminal-started");
     let _program = EnvRestore::set("ELASTOS_HOME_CLI_TERMINAL_PROGRAM", "/bin/sh".to_string());
@@ -2361,6 +2365,8 @@ async fn test_home_cli_terminal_defaults_off_and_malformed_settings_fail_closed(
 #[cfg(unix)]
 async fn test_home_cli_terminal_stream_requires_cli_launch_token() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.toml"), "developer_mode = true\n").unwrap();
     let _program = EnvRestore::set("ELASTOS_HOME_CLI_TERMINAL_PROGRAM", "/bin/sh".to_string());
@@ -2700,6 +2706,8 @@ async fn test_home_cli_terminal_stream_requires_cli_launch_token() {
 #[tokio::test]
 async fn home_summary_accepts_gateway_owned_home_cli_token_under_home_owned_grant() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
     let now = now_ts();
@@ -2759,6 +2767,8 @@ async fn home_summary_accepts_gateway_owned_home_cli_token_under_home_owned_gran
 #[tokio::test]
 async fn direct_home_cli_token_rejects_home_owned_grant_authority() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let now = now_ts();
     let _auth = set_test_home_launch_auth_data_dir(dir.path());
@@ -2804,6 +2814,8 @@ async fn direct_home_cli_token_rejects_home_owned_grant_authority() {
 #[tokio::test]
 async fn gateway_owned_home_cli_issuer_projects_non_cli_capsules_under_home_authority() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let now = now_ts();
     let _auth = set_test_home_launch_auth_data_dir(dir.path());
@@ -2866,6 +2878,8 @@ async fn gateway_owned_home_cli_issuer_projects_non_cli_capsules_under_home_auth
 #[tokio::test]
 async fn gateway_owned_home_cli_issuer_refuses_a_grant_that_does_not_name_home() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let now = now_ts();
     let _auth = set_test_home_launch_auth_data_dir(dir.path());
@@ -2923,6 +2937,8 @@ async fn gateway_owned_home_cli_issuer_refuses_a_grant_that_does_not_name_home()
 #[tokio::test]
 async fn gateway_owned_env_without_a_proof_binding_mints_no_device_token_for_people() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let _owned = EnvRestore::set(
         crate::runtime_control::GATEWAY_OWNED_HOME_TERMINAL_ENV,
@@ -2959,6 +2975,8 @@ async fn gateway_owned_env_without_a_proof_binding_mints_no_device_token_for_peo
 #[tokio::test]
 async fn gateway_owned_env_refuses_a_revoked_or_expired_grant() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let now = now_ts();
     let _auth = set_test_home_launch_auth_data_dir(dir.path());
@@ -3012,6 +3030,8 @@ async fn gateway_owned_env_refuses_a_revoked_or_expired_grant() {
 #[tokio::test]
 async fn gateway_owned_env_without_a_proof_binding_still_mints_home_and_home_cli() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let _owned = EnvRestore::set(
         crate::runtime_control::GATEWAY_OWNED_HOME_TERMINAL_ENV,
@@ -16693,6 +16713,8 @@ fn store_home_cli_principal(dir: &std::path::Path) {
 #[tokio::test]
 async fn gateway_context_refuses_an_unstored_person() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let _auth = set_test_home_launch_auth_data_dir(dir.path());
     let refused = home_launch_token_context_from_parts(dir.path(), "person:x", "auth:x", None, "g");
@@ -16707,6 +16729,8 @@ async fn gateway_context_refuses_an_unstored_person() {
 #[tokio::test]
 async fn gateway_context_resolves_a_person_stored_in_the_auth_store() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let (dir, auth) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let _auth = set_test_home_launch_auth_data_dir(auth.path());
     store_home_cli_principal(auth.path());
@@ -16726,6 +16750,8 @@ async fn gateway_context_resolves_a_person_stored_in_the_auth_store() {
 #[tokio::test]
 async fn gateway_context_checks_a_proof_bound_grant_in_the_auth_store() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let (dir, auth) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let _auth = set_test_home_launch_auth_data_dir(auth.path());
     store_home_cli_principal(auth.path());
@@ -16768,6 +16794,8 @@ async fn gateway_context_checks_a_proof_bound_grant_in_the_auth_store() {
 #[tokio::test]
 async fn gateway_context_refuses_a_person_stored_only_in_the_runtime_dir() {
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let (dir, auth) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let _auth = set_test_home_launch_auth_data_dir(auth.path());
     store_home_cli_principal(dir.path());
@@ -17418,6 +17446,8 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         "ELASTOS_HOME_LAUNCH_TRUSTED_* env vars are process-global; run in an isolated child"
     );
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let child_data_dir = dir
         .path()

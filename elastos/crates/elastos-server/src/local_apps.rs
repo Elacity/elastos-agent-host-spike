@@ -195,12 +195,17 @@ impl Provider for RefusingLocalhostProvider {
 }
 
 #[cfg(test)]
-pub(crate) struct LocalAppsTestGuard(std::sync::MutexGuard<'static, ()>);
+pub(crate) struct LocalAppsTestGuard(
+    std::sync::MutexGuard<'static, ()>,
+    #[cfg(unix)] crate::test_support::HeldTestLockGuard,
+);
 
 #[cfg(test)]
 impl Drop for LocalAppsTestGuard {
     fn drop(&mut self) {
         let _kept = &self.0;
+        #[cfg(unix)]
+        let _tracked = &self.1;
         end_local_apps_guard();
         set_local_apps_refusal_for_test(None);
     }
@@ -209,7 +214,11 @@ impl Drop for LocalAppsTestGuard {
 #[cfg(test)]
 pub(crate) fn lock_local_apps_for_test() -> LocalAppsTestGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let guard = LocalAppsTestGuard(LOCK.lock().unwrap_or_else(|err| err.into_inner()));
+    let guard = LocalAppsTestGuard(
+        LOCK.lock().unwrap_or_else(|err| err.into_inner()),
+        #[cfg(unix)]
+        crate::test_support::record_held_test_lock(),
+    );
     begin_local_apps_guard();
     guard
 }

@@ -6759,6 +6759,8 @@ fn linked_ready_test_binary(
 fn linked_start_binary(directory: &Path, version: &str) -> Vec<u8> {
     static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _build = BUILD.lock().unwrap_or_else(|error| error.into_inner());
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let workspace = linked_workspace_shape();
     let harness = std::env::current_exe().unwrap();
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))

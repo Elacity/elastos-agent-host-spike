@@ -4100,6 +4100,8 @@ mod tests {
         probe: &str,
     ) -> (String, String) {
         let _guard = ENV_LOCK.lock().unwrap();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "--ignored", "--nocapture", probe])
             .env("HOME", home)
@@ -8672,12 +8674,19 @@ fn main() {
         assert_current_marker(root, &device_key);
     }
 
-    struct LocalAppsGuard(std::sync::MutexGuard<'static, ()>);
+    struct LocalAppsGuard(
+        std::sync::MutexGuard<'static, ()>,
+        #[cfg(unix)] crate::test_support::HeldTestLockGuard,
+    );
 
     impl LocalAppsGuard {
         fn lock() -> Self {
             static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let guard = Self(LOCK.lock().unwrap_or_else(|err| err.into_inner()));
+            let guard = Self(
+                LOCK.lock().unwrap_or_else(|err| err.into_inner()),
+                #[cfg(unix)]
+                crate::test_support::record_held_test_lock(),
+            );
             guard
         }
     }
@@ -8685,6 +8694,8 @@ fn main() {
     impl Drop for LocalAppsGuard {
         fn drop(&mut self) {
             let _kept = &self.0;
+            #[cfg(unix)]
+            let _tracked = &self.1;
             // The selective guard lives in the library's test build. This binary
             // links the library without that build, and holds this mutex for the
             // whole test, so clearing the map removes only this test's keys.
@@ -14135,6 +14146,8 @@ fn main() {
     #[test]
     fn model_provider_bridge_config_has_no_env_fallback_and_is_read_only() {
         let _lock = ENV_LOCK.lock().unwrap();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let _guard = EnvGuard::new(&[
             "ELASTOS_MODEL_PROVIDER_CONFIG",
             "ELASTOS_MODEL_PROVIDER_CONFIG_PATH",
@@ -14326,6 +14339,8 @@ fn main() {
     #[test]
     fn availability_provider_config_uses_explicit_json() {
         let _lock = ENV_LOCK.lock().unwrap();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let _guard = EnvGuard::new(&[
             "ELASTOS_AVAILABILITY_PROVIDER_CONFIG",
             "ELASTOS_AVAILABILITY_ENSURE_URL",
@@ -14342,6 +14357,8 @@ fn main() {
     #[test]
     fn availability_provider_config_uses_env_endpoint() {
         let _lock = ENV_LOCK.lock().unwrap();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let _guard = EnvGuard::new(&[
             "ELASTOS_AVAILABILITY_PROVIDER_CONFIG",
             "ELASTOS_AVAILABILITY_ENSURE_URL",
@@ -14367,6 +14384,8 @@ fn main() {
     #[test]
     fn carrier_peer_attestation_exchange_config_uses_explicit_json() {
         let _lock = ENV_LOCK.lock().unwrap();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let _guard = EnvGuard::new(&[
             "ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_CONFIG",
             "ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_URL",
@@ -14385,6 +14404,8 @@ fn main() {
     #[test]
     fn carrier_peer_attestation_exchange_config_uses_env_endpoint() {
         let _lock = ENV_LOCK.lock().unwrap();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let _guard = EnvGuard::new(&[
             "ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_CONFIG",
             "ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_URL",
@@ -14416,6 +14437,8 @@ fn main() {
     #[test]
     fn content_repair_scheduler_is_opt_in() {
         let _lock = ENV_LOCK.lock().unwrap();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let _guard = EnvGuard::new(&[
             CONTENT_REPAIR_SCHEDULER_ENV,
             CONTENT_REPAIR_SCHEDULER_INTERVAL_ENV,
@@ -14431,6 +14454,8 @@ fn main() {
     #[test]
     fn content_repair_scheduler_config_clamps_operator_env() {
         let _lock = ENV_LOCK.lock().unwrap();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let _guard = EnvGuard::new(&[
             CONTENT_REPAIR_SCHEDULER_ENV,
             CONTENT_REPAIR_SCHEDULER_INTERVAL_ENV,
@@ -14460,6 +14485,8 @@ fn main() {
     #[test]
     fn exit_provider_config_prefers_explicit_json() {
         let _lock = ENV_LOCK.lock().unwrap();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let _guard = EnvGuard::new(&["ELASTOS_EXIT_PROVIDER_CONFIG"]);
         std::env::set_var(
             "ELASTOS_EXIT_PROVIDER_CONFIG",
@@ -14475,6 +14502,8 @@ fn main() {
     #[test]
     fn browser_engine_adapter_config_prefers_explicit_json() {
         let _lock = ENV_LOCK.lock().unwrap();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let _guard = EnvGuard::new(&["ELASTOS_BROWSER_ENGINE_ADAPTER_CONFIG"]);
         std::env::set_var(
             "ELASTOS_BROWSER_ENGINE_ADAPTER_CONFIG",
@@ -14494,6 +14523,8 @@ fn main() {
     #[test]
     fn browser_local_exit_config_prefers_explicit_json() {
         let _lock = ENV_LOCK.lock().unwrap();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let _guard = EnvGuard::new(&["ELASTOS_BROWSER_LOCAL_EXIT_CONFIG"]);
         std::env::set_var(
             "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG",
@@ -16088,6 +16119,8 @@ fn main() {
         use sha2::Digest as _;
         use std::os::unix::fs::PermissionsExt;
         let _guard = ENV_LOCK.lock().unwrap();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let scratch = TempDir::new().unwrap();
         fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let home = scratch.path().join("home");

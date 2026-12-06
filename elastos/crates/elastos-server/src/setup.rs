@@ -7417,6 +7417,8 @@ pub(crate) mod tests {
             return;
         }
         let _guard = ENV_LOCK.lock().await;
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let xdg_data_home = temp.path().join("xdg-data");
         let manifest_path = temp.path().join("components.json");
@@ -7488,6 +7490,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn setup_refuses_an_install_path_outside_the_support_folders_before_it_writes() {
         let _guard = ENV_LOCK.lock().await;
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let source = root.join("source");
@@ -7551,6 +7555,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn setup_refuses_a_support_folder_or_the_catalogue_as_an_install_path() {
         let _guard = ENV_LOCK.lock().await;
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let source = root.join("source");
@@ -7621,6 +7627,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn setup_never_replaces_the_runtime_binary() {
         let _guard = ENV_LOCK.lock().await;
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let source = root.join("source");
@@ -7691,6 +7699,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_profile_naming_an_unlisted_component_is_refused_by_name() {
         let _guard = ENV_LOCK.lock().await;
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let source = root.join("source");
@@ -7752,6 +7762,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_release_name_that_is_not_one_path_part_is_refused_by_name() {
         let _guard = ENV_LOCK.lock().await;
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let source = root.join("source");
@@ -7835,6 +7847,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn setup_refuses_capsule_metadata_that_is_the_whole_capsules_folder() {
         let _guard = ENV_LOCK.lock().await;
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let source = root.join("source");
@@ -8000,6 +8014,8 @@ pub(crate) mod tests {
     async fn test_managed_media_tools_are_imported_before_other_components() {
         use std::os::unix::fs::PermissionsExt;
         let _guard = ENV_LOCK.lock().await;
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/media-setup-test-fixtures");
         fs::create_dir_all(&parent).unwrap();
@@ -8440,6 +8456,8 @@ pub(crate) mod tests {
     #[test]
     fn test_load_manifest_uses_explicit_manifest_override() {
         let _guard = ENV_LOCK.blocking_lock();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let source_manifest =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../components.json");
@@ -10216,6 +10234,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_fresh_setup_install_starts_on_a_non_dev_home() {
         let _guard = ENV_LOCK.lock().await;
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         fs::create_dir_all(&data).unwrap();
@@ -10326,6 +10346,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_already_installed_component_keeps_its_prior_record_state() {
         let _guard = ENV_LOCK.lock().await;
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         let platform = detect_platform();
@@ -10734,6 +10756,8 @@ pub(crate) mod tests {
 
         // These tests run `tar` from PATH, which another setup test clears under ENV_LOCK.
         let _guard = ENV_LOCK.blocking_lock();
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         let (_tmp, data_dir, bytes, manifest) = archive_component_home_without_executable_record();
         let platform = detect_platform();
         let component = &manifest.external["kubo"];
@@ -10826,6 +10850,8 @@ pub(crate) mod tests {
         }
 
         let _guard = ENV_LOCK.lock().await;
+        #[cfg(unix)]
+        let _held_lock = crate::test_support::record_held_test_lock();
         // A signed CID wins over the release name, which may serve newer bytes;
         // without a CID the release name is the source.
         for signed_cid in [false, true] {

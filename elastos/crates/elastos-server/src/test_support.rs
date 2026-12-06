@@ -69,6 +69,7 @@ struct PermitSlot {
     keep_alive: std::sync::Mutex<Vec<Box<dyn std::any::Any + Send>>>,
     cleanup_failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     gate: std::sync::Arc<tokio::sync::Semaphore>,
+    state: std::sync::Arc<CleanupState>,
 }
 
 // Cleanup owns its resource handles and runs on an independent executor. The
@@ -152,7 +153,10 @@ impl Drop for PermitSlot {
         }
         let permit = self.permit.take();
         let failures = self.cleanup_failures.clone();
-        provider_io_runtime().spawn(finish_cleanups(cleanup, keep_alive, permit, failures));
+        let completion = self.state.begin();
+        provider_io_runtime().spawn(finish_cleanups(
+            cleanup, keep_alive, permit, failures, completion,
+        ));
     }
 }
 
@@ -161,6 +165,7 @@ async fn finish_cleanups(
     keep_alive: Vec<Box<dyn std::any::Any + Send>>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    completion: CleanupCompletion,
 ) {
     let mut tasks = tokio::task::JoinSet::new();
     for cleanup in cleanup {
@@ -170,6 +175,7 @@ async fn finish_cleanups(
     while let Some(result) = tasks.join_next().await {
         if let Err(error) = result {
             failures.fetch_add(1, std::sync::atomic::Ordering::Release);
+            completion.0.record(&error.to_string());
             errors.push(error);
         }
     }
@@ -188,7 +194,82 @@ async fn finish_cleanups(
 
 const HEAVY_TEST_PERMITS: usize = 2;
 
-struct HeavyTestGate(std::sync::Arc<tokio::sync::Semaphore>, usize);
+#[derive(Default)]
+struct CleanupReport {
+    pending: usize,
+    errors: Vec<String>,
+    overflow: usize,
+}
+
+#[derive(Default)]
+struct CleanupState {
+    report: std::sync::Mutex<CleanupReport>,
+    settled: std::sync::Condvar,
+}
+
+struct CleanupCompletion(std::sync::Arc<CleanupState>);
+
+impl Drop for CleanupCompletion {
+    fn drop(&mut self) {
+        let mut report = self.0.report.lock().unwrap_or_else(|e| e.into_inner());
+        report.pending -= 1;
+        self.0.settled.notify_all();
+    }
+}
+
+impl CleanupState {
+    fn begin(self: &std::sync::Arc<Self>) -> CleanupCompletion {
+        self.report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending += 1;
+        CleanupCompletion(self.clone())
+    }
+
+    fn record(&self, message: &str) {
+        let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
+        if report.errors.len() < 64 {
+            report.errors.push(message.chars().take(2048).collect());
+        } else {
+            report.overflow = report.overflow.saturating_add(1);
+        }
+    }
+
+    fn failures(&self, drain: bool) -> Vec<String> {
+        let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
+        let mut errors = if drain {
+            std::mem::take(&mut report.errors)
+        } else {
+            report.errors.clone()
+        };
+        if report.overflow > 0 {
+            errors.push(format!("{} further cleanup failures", report.overflow));
+        }
+        if drain {
+            report.overflow = 0;
+        }
+        errors
+    }
+
+    // Wait on the caller thread while the independent executor drains cleanup.
+    // A deadline also bounds shutdown when a cleanup never returns.
+    fn wait(&self) -> bool {
+        let report = self.report.lock().unwrap_or_else(|e| e.into_inner());
+        let (report, _) = self
+            .settled
+            .wait_timeout_while(report, std::time::Duration::from_secs(15), |report| {
+                report.pending != 0
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        report.pending == 0
+    }
+}
+
+pub(crate) struct HeavyTestGate(
+    std::sync::Arc<tokio::sync::Semaphore>,
+    usize,
+    std::sync::Arc<CleanupState>,
+);
 
 thread_local! {
     static HELD_TEST_LOCKS: std::sync::Arc<std::sync::atomic::AtomicUsize> =
@@ -220,7 +301,17 @@ impl HeavyTestGate {
         Self(
             std::sync::Arc::new(tokio::sync::Semaphore::new(permits)),
             permits,
+            std::sync::Arc::new(CleanupState::default()),
         )
+    }
+
+    pub(crate) fn isolated(permits: usize) -> Self {
+        Self::new(permits)
+    }
+
+    pub(crate) fn take_cleanup_failures(&self) -> Vec<String> {
+        assert!(self.2.wait(), "heavy test cleanup timed out");
+        self.2.failures(true)
     }
 
     fn capacity(&self) -> usize {
@@ -235,7 +326,7 @@ impl HeavyTestGate {
         })
     }
 
-    async fn enter(&self) -> HeavyTestPermit {
+    pub(crate) async fn enter(&self) -> HeavyTestPermit {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             assert_eq!(
                 handle.runtime_flavor(),
@@ -252,6 +343,12 @@ impl HeavyTestGate {
             "heavy-test permit must be acquired before any lower test lock"
         );
         let permit = self.0.clone().acquire_owned().await.unwrap();
+        let errors = self.2.failures(false);
+        assert!(
+            errors.is_empty(),
+            "heavy test cleanup failed: {}",
+            errors.join("\n")
+        );
         // Another fixture on this test's executor may have entered while this
         // future waited. Its admission also covers this fixture.
         if let Some(current) = self.current() {
@@ -263,6 +360,7 @@ impl HeavyTestGate {
             keep_alive: std::sync::Mutex::new(Vec::new()),
             cleanup_failures: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             gate: self.0.clone(),
+            state: self.2.clone(),
         });
         CURRENT_HEAVY_TEST.with(|current| *current.borrow_mut() = std::sync::Arc::downgrade(&slot));
         HeavyTestPermit(slot)
@@ -273,9 +371,41 @@ impl HeavyTestGate {
     }
 }
 
+static GLOBAL_GATE: std::sync::OnceLock<HeavyTestGate> = std::sync::OnceLock::new();
+
+extern "C" fn drain_global_heavy_test_gate_on_exit() {
+    // Keep every Rust panic inside the FFI boundary, including output failures.
+    let result = std::panic::catch_unwind(|| {
+        let Some(gate) = GLOBAL_GATE.get() else {
+            return true;
+        };
+        let settled = gate.2.wait();
+        let errors = gate.2.failures(false);
+        if !settled || !errors.is_empty() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "heavy test cleanup failed (settled={settled}): {}",
+                errors.join("\n")
+            );
+            let _ = std::io::stderr().flush();
+            return false;
+        }
+        true
+    });
+    if !matches!(result, Ok(true)) {
+        // End the process directly; exit handlers cannot recursively call exit.
+        unsafe { libc::_exit(101) };
+    }
+}
+
 fn heavy_test_gate() -> &'static HeavyTestGate {
-    static GATE: std::sync::OnceLock<HeavyTestGate> = std::sync::OnceLock::new();
-    GATE.get_or_init(|| HeavyTestGate::new(HEAVY_TEST_PERMITS))
+    GLOBAL_GATE.get_or_init(|| {
+        assert_eq!(
+            unsafe { libc::atexit(drain_global_heavy_test_gate_on_exit) },
+            0
+        );
+        HeavyTestGate::new(HEAVY_TEST_PERMITS)
+    })
 }
 
 pub(crate) async fn enter_heavy_test() -> HeavyTestPermit {
@@ -414,6 +544,10 @@ mod heavy_gate_tests {
             assert!(observed_order
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap());
+            assert_eq!(
+                gate.take_cleanup_failures().len(),
+                usize::from(sibling_panic)
+            );
             let next = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -473,6 +607,7 @@ mod heavy_gate_tests {
                 vec![Box::new(temp), Box::new(probe)],
                 Some(permit),
                 failures.clone(),
+                gate.2.begin(),
             ))
             .await
         });
@@ -487,6 +622,96 @@ mod heavy_gate_tests {
             "storage is released before reporting failure"
         );
         assert_eq!(gate.0.available_permits(), 1);
+    }
+
+    #[test]
+    fn cleanup_failure_storage_is_bounded() {
+        let state = CleanupState::default();
+        for _ in 0..70 {
+            state.record(&"x".repeat(4096));
+        }
+        let failures = state.failures(false);
+        assert_eq!(failures.len(), 65);
+        assert!(failures[..64].iter().all(|message| message.len() == 2048));
+        assert_eq!(failures[64], "6 further cleanup failures");
+        assert_eq!(state.failures(true), failures);
+        assert!(state.failures(false).is_empty());
+    }
+
+    #[test]
+    fn next_admission_reports_cleanup_failure() {
+        let gate = HeavyTestGate::isolated(1);
+        let permit = gate.enter_blocking();
+        permit.on_release(async { panic!("next admission cleanup refusal") });
+        drop(permit);
+        let panic =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gate.enter_blocking()))
+                .err()
+                .expect("next admission must report the failed cleanup");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("next admission cleanup refusal"),
+            "{message}"
+        );
+        assert_eq!(gate.take_cleanup_failures().len(), 1);
+        let _next = gate.enter_blocking();
+    }
+
+    #[test]
+    fn final_cleanup_drains_before_process_exit() {
+        const CHILD: &str = "ELASTOS_TEST_FINAL_CLEANUP_MARKER";
+        if let Some(marker) = std::env::var_os(CHILD) {
+            let permit = enter_heavy_test_blocking();
+            permit.on_release(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                std::fs::write(marker, "settled").unwrap();
+            });
+            drop(permit);
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("settled");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_support::heavy_gate_tests::final_cleanup_drains_before_process_exit",
+                "--nocapture",
+            ])
+            .env(CHILD, &marker)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "settled");
+    }
+
+    #[test]
+    fn final_cleanup_failure_fails_process() {
+        const CHILD: &str = "ELASTOS_TEST_FINAL_CLEANUP_FAILURE";
+        if std::env::var_os(CHILD).is_some() {
+            let permit = enter_heavy_test_blocking();
+            permit.on_release(async { panic!("lone cleanup refusal") });
+            drop(permit);
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_support::heavy_gate_tests::final_cleanup_failure_fails_process",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "failed final cleanup must fail the process"
+        );
+        assert_eq!(output.status.code(), Some(101));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("lone cleanup refusal"));
     }
 
     #[test]
@@ -524,6 +749,7 @@ mod heavy_gate_tests {
         completed
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
+        assert_eq!(gate.take_cleanup_failures().len(), 1);
         let _next = gate.enter_blocking();
         assert_eq!(gate.0.available_permits(), 0);
     }
@@ -721,7 +947,8 @@ mod heavy_gate_tests {
             let permit = gate.enter().await;
             let task = spawn_on_provider_runtime(async move {
                 wait.await.unwrap();
-                done.send(()).unwrap();
+                // The waiter (and its receiver) is dropped below, so the send may find no receiver.
+                let _ = done.send(());
             });
             permit.on_release(async move {
                 task.await.unwrap();

@@ -171,14 +171,24 @@ async fn register(app: &Router, secret: &str) -> (StatusCode, String) {
     .await
 }
 
-async fn mint_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+struct MintTestGuard {
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+    #[cfg(unix)]
+    _held_lock: crate::test_support::HeldTestLockGuard,
+}
+
+async fn mint_test_guard() -> MintTestGuard {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     let guard = LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
         .await;
     super::super::gateway_home_cli_mint::clear_cli_mint_for_test();
-    guard
+    MintTestGuard {
+        _guard: guard,
+        #[cfg(unix)]
+        _held_lock: crate::test_support::record_held_test_lock(),
+    }
 }
 
 fn record_text(request_id: &str) -> String {
@@ -342,6 +352,8 @@ fn signature_calls(dir: &std::path::Path) -> u64 {
 #[tokio::test]
 async fn exported_grant_refuses_environment_mint() {
     let _lock = super::home_system::HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
     let _terminal = EnvGuard::set(crate::runtime_control::GATEWAY_OWNED_HOME_TERMINAL_ENV, "1");
@@ -1732,6 +1744,8 @@ async fn short_grant_is_refused_by_a_headless_route_after_five_minutes() {
 #[tokio::test]
 async fn cli_mint_api_url_reads_the_loopback_home() {
     let _lock = super::home_system::HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    #[cfg(unix)]
+    let _held_lock = crate::test_support::record_held_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("runtime-coords.json");
     let _env = EnvGuard::set("ELASTOS_RUNTIME_COORDS_FILE", path.to_str().unwrap());
