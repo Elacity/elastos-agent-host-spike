@@ -252,7 +252,10 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                                     "ticket[{index}] response deadline of {timeout_secs}s passed"
                                 ));
                                 transit_kind = transit_kind.map(|_| std::io::ErrorKind::TimedOut);
-                                continue;
+                                // The holder was reached. Its other addresses
+                                // are connect alternatives, so this bounded
+                                // attempt ends before the caller selects the next holder.
+                                break;
                             }
                         }
                     } else {
@@ -266,9 +269,13 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                             if err.downcast_ref::<CarrierTransportFailure>().is_none() {
                                 transit_kind = None;
                             }
+                            // A connected bounded read ends this holder attempt;
+                            // alternate addresses only recover a failed connect.
                             // A lost create reply may hide accepted work. A later
                             // endpoint's refusal cannot settle that first attempt.
-                            if invocation.target == "model" && invocation.op == "runs_create" {
+                            if bounded
+                                || (invocation.target == "model" && invocation.op == "runs_create")
+                            {
                                 break;
                             }
                         }
@@ -485,6 +492,333 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                     "Carrier provider invocation peer_did route failed: {cause}"
                 )))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncWrite, AsyncWriteExt, DuplexStream};
+
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Silent,
+        Oversized,
+        Refused,
+        Success,
+    }
+
+    struct Peer {
+        answer: Answer,
+        requests: AtomicUsize,
+        dials: AtomicUsize,
+    }
+
+    // The fixture accepts complete wire request lines. Keeping the other end
+    // of the reply stream here makes Silent wait until the route cuts it.
+    struct RequestStream {
+        bytes: Vec<u8>,
+        peer: Arc<Peer>,
+        _reply: DuplexStream,
+    }
+
+    impl AsyncWrite for RequestStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.bytes.extend_from_slice(bytes);
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Clone, PartialEq)]
+    struct Address {
+        key: u8,
+        reachable: bool,
+        path: usize,
+    }
+
+    impl From<u8> for Address {
+        fn from(key: u8) -> Self {
+            Self {
+                key,
+                reachable: true,
+                path: 0,
+            }
+        }
+    }
+
+    impl PeerAddressBook<u8, Address> for () {
+        fn forget_addrs(&self, _: u8) {}
+        fn remember_addrs(&self, _: u8, _: &[Address]) {}
+    }
+
+    struct Client(Arc<Peer>);
+
+    struct Backend {
+        peer: Arc<Peer>,
+        registry: Weak<ProviderRegistry>,
+        clients: Mutex<BTreeMap<u8, Arc<Client>>>,
+        routes: Mutex<BTreeMap<u8, RememberedPeerTicket<Address>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CarrierPeerRoute for Backend {
+        type Endpoint = Arc<Peer>;
+        type Key = u8;
+        type Addr = Address;
+        type Book = ();
+        type Client = Client;
+        type Send = RequestStream;
+        type Recv = DuplexStream;
+
+        fn did_key(did: &str) -> Option<u8> {
+            (did == "holder").then_some(1)
+        }
+        fn ticket_addrs(_: &str) -> Vec<Address> {
+            vec![Address::from(1); 2]
+        }
+        fn addr_key(addr: &Address) -> u8 {
+            addr.key
+        }
+        fn endpoint_key(_: &Arc<Peer>) -> u8 {
+            0
+        }
+        fn observation(_: &Arc<Peer>) -> Result<CarrierTransportObservation> {
+            Ok(CarrierTransportObservation {
+                sending_runtime_did: String::new(),
+                did_messages: None,
+            })
+        }
+        fn endpoint(&self) -> Option<&Arc<Peer>> {
+            Some(&self.peer)
+        }
+        fn book(&self) -> Option<&()> {
+            Some(&())
+        }
+        fn registry(&self) -> &Weak<ProviderRegistry> {
+            &self.registry
+        }
+        fn clients(&self) -> &Mutex<BTreeMap<u8, Arc<Client>>> {
+            &self.clients
+        }
+        fn routes(&self) -> &Mutex<BTreeMap<u8, RememberedPeerTicket<Address>>> {
+            &self.routes
+        }
+        async fn dial(peer: &Arc<Peer>, addr: Address, _: u64) -> Result<Client> {
+            peer.dials.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(
+                addr.reachable,
+                "fixture endpoint {} is unreachable",
+                addr.path
+            );
+            Ok(Client(peer.clone()))
+        }
+        fn client_key(_: &Client) -> [u8; 32] {
+            [1; 32]
+        }
+        async fn open(client: &Client) -> Result<(RequestStream, DuplexStream)> {
+            let peer = &client.0;
+            let limit = CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES as usize;
+            let (mut reply, recv) = tokio::io::duplex(limit + 1);
+            match peer.answer {
+                Answer::Silent => {}
+                Answer::Oversized => reply.write_all(&vec![b'x'; limit + 1]).await?,
+                Answer::Refused => {
+                    reply
+                        .write_all(b"{\"ok\":false,\"error\":\"refused\"}\n")
+                        .await?
+                }
+                Answer::Success => {
+                    reply
+                        .write_all(b"{\"ok\":true,\"result\":{\"status\":\"ok\"}}\n")
+                        .await?
+                }
+            }
+            Ok((
+                RequestStream {
+                    bytes: Vec::new(),
+                    peer: peer.clone(),
+                    _reply: reply,
+                },
+                recv,
+            ))
+        }
+        async fn finish(send: &mut RequestStream) -> Result<()> {
+            let request: serde_json::Value = serde_json::from_slice(&send.bytes)?;
+            assert_eq!(request["op"], "provider_invoke");
+            assert_eq!(request["target"], "content");
+            send.peer.requests.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn dialable_addr(&self, addr: Address) -> Address {
+            addr
+        }
+        async fn no_route_reason(&self, _: &Arc<Peer>) -> &'static str {
+            "fixture no route"
+        }
+        fn selected_path_is_relay(_: &Client) -> Option<bool> {
+            None
+        }
+        fn client_peer(_: &Client) -> String {
+            "holder".into()
+        }
+    }
+
+    fn backend(answer: Answer) -> Backend {
+        Backend {
+            peer: Arc::new(Peer {
+                answer,
+                requests: AtomicUsize::new(0),
+                dials: AtomicUsize::new(0),
+            }),
+            registry: Weak::new(),
+            clients: Mutex::new(BTreeMap::new()),
+            routes: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    async fn invoke(
+        backend: &Backend,
+        endpoints: Vec<Address>,
+        reply_wait_ms: Option<u64>,
+    ) -> std::result::Result<serde_json::Value, ProviderError> {
+        // Exercise the complete remembered-ticket -> peer-DID route, including
+        // its plain-key fallback guard, with the production wire exchange.
+        Route(backend)
+            .remember_ticket_route("holder", "fixture")
+            .await
+            .unwrap();
+        backend.routes.lock().await.get_mut(&1).unwrap().endpoints = endpoints;
+        let request = serde_json::json!({
+            "op":"fetch", "cid":"bafyfixture", "path":"weights.gguf",
+            "bounded_read":true, "local_only":true, "range":{"start":0,"end":3}
+        });
+        let invocation = ProviderInvocation {
+            source: "carrier-availability".into(),
+            target: "content".into(),
+            op: "fetch".into(),
+            request: request.clone(),
+            transfer: ProviderTransfer::Bytes,
+            range: None,
+            progress: None,
+            transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
+                peer_did: "holder".into(),
+                timeout_ms: Some(1_000),
+                reply_wait_ms,
+            }),
+        };
+        Route(backend)
+            .invoke_peer_did("holder", &reply_wait_ms, 1, &invocation, request)
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_content_transfer_connected_timeout_asks_holder_once() {
+        // None and a longer explicit answer wait exercise the connect-budget
+        // timeout arm; a shorter wait exercises the caller's answer deadline.
+        for endpoint_count in [1, 2, 8] {
+            for reply_wait in [None, Some(1_500), Some(500)] {
+                let backend = backend(Answer::Silent);
+                let started = tokio::time::Instant::now();
+                let error = invoke(
+                    &backend,
+                    (0..endpoint_count)
+                        .map(|path| Address {
+                            path,
+                            ..Address::from(1)
+                        })
+                        .collect(),
+                    reply_wait,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(error, ProviderError::Io(ref io)
+                    if io.kind() == std::io::ErrorKind::TimedOut),
+                    "{error:?}"
+                );
+                assert_eq!(
+                    backend.peer.requests.load(Ordering::SeqCst),
+                    1,
+                    "one connected holder attempt, regardless of ticket endpoint count"
+                );
+                assert_eq!(
+                    started.elapsed(),
+                    Duration::from_millis(reply_wait.unwrap_or(1_000).min(1_000))
+                );
+                assert!(backend.clients.lock().await.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_content_transfer_bad_answer_asks_holder_once() {
+        for answer in [Answer::Oversized, Answer::Refused] {
+            for endpoint_count in [1, 2, 8] {
+                let backend = backend(answer);
+                let error = invoke(
+                    &backend,
+                    (0..endpoint_count)
+                        .map(|path| Address {
+                            path,
+                            ..Address::from(1)
+                        })
+                        .collect(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(error, ProviderError::Provider(_)), "{error:?}");
+                assert_eq!(
+                    backend.peer.requests.load(Ordering::SeqCst),
+                    1,
+                    "a permanent answer ends this holder attempt"
+                );
+                assert!(backend.clients.lock().await.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_content_transfer_connect_failure_keeps_route_recovery() {
+        for endpoints in [
+            vec![
+                Address {
+                    key: 1,
+                    reachable: false,
+                    path: 0,
+                },
+                Address::from(1),
+            ],
+            vec![
+                Address {
+                    key: 1,
+                    reachable: false,
+                    path: 0
+                };
+                2
+            ],
+        ] {
+            let expected_dials =
+                endpoints.len() + usize::from(endpoints.iter().all(|a| !a.reachable));
+            let backend = backend(Answer::Success);
+            let response = invoke(&backend, endpoints, None).await.unwrap();
+            assert_eq!(response["status"], "ok");
+            assert_eq!(backend.peer.requests.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.peer.dials.load(Ordering::SeqCst), expected_dials);
         }
     }
 }
