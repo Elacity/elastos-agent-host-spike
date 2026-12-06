@@ -3865,6 +3865,216 @@ async fn source_home_carrier_kubo_oversized_hostile_bundle_is_refused() {
     source_home_kubo_row(false).await;
 }
 
+const BROWSER_UNPINNED: &str = "bundle_requirement_unpinned: browser-engine-adapter";
+
+/// A Browser archive whose manifest lists `requires` as given.
+fn browser_archive(requires: serde_json::Value) -> Vec<u8> {
+    let mut manifest = closure_manifest("browser", &[]);
+    manifest["requires"] = requires;
+    pack_manifest(&manifest, &[("payload.bin", b"browser")])
+}
+
+fn browser_row(archive: &[u8], declared: bool) -> PlatformInfo {
+    serde_json::from_value(serde_json::json!({
+        "release_path":"browser.tar.gz", "extract_path":"pkg",
+        "install_path":"capsules/browser", "size":declared.then_some(archive.len()),
+        "checksum":format!("sha256:{:x}", sha2::Sha256::digest(archive))
+    }))
+    .unwrap()
+}
+
+/// The Home local-carrier-setup-smoke.sh writes: a trusted source with no
+/// install path, no installation, and `dev_mode` only when asked.
+fn smoke_source_home(dev_mode: bool) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let mut sources = crate::sources::TrustedSourcesConfig::empty();
+    sources.upsert_source(serde_json::from_value(serde_json::json!({"name":"fixture"})).unwrap());
+    crate::sources::save_trusted_sources(home.path(), &sources).unwrap();
+    if dev_mode {
+        fs::write(home.path().join("config.toml"), "dev_mode = true\n").unwrap();
+    }
+    assert!(installed_release_source(home.path()).unwrap().is_none());
+    home
+}
+
+/// `elastos setup` on that Home: the local manifest is admitted unsigned, and
+/// Browser is fetched by release path, with no CID and no release pins.
+async fn setup_source_browser(
+    data: &Path,
+    archive: &[u8],
+    info: &PlatformInfo,
+) -> anyhow::Result<()> {
+    let components: ComponentsManifest = serde_json::from_value(serde_json::json!({
+        "external":{"browser":{"platforms":{(detect_platform()):info}}},
+        "capsules":{}, "profiles":{}
+    }))
+    .unwrap();
+    let admission = crate::capsule_record::Admission::unsigned_home(data, &components)?;
+    let row = admission.row("browser", info)?;
+    assert!(row.info().cid.is_none() && row.pins.is_none());
+    transport::FILES
+        .scope(
+            HashMap::from([("browser.tar.gz".into(), archive.to_vec())]),
+            download_component(
+                data,
+                &row,
+                &data.join("capsules/browser"),
+                FirstPartyCarrierContext::Setup,
+            ),
+        )
+        .await
+}
+
+// Reproduce local-carrier-setup-smoke.sh [23/31]: Browser names its providers
+// without a CID. A source Home with dev_mode = true and no signed release takes
+// those names as outside the closure, through every path that publishes a
+// folder. Without dev_mode, every path still refuses the name and writes nothing.
+#[tokio::test]
+async fn source_home_carrier_browser_admits_unpinned_providers_only_in_dev_mode() {
+    let archive =
+        browser_archive(serde_json::json!([{"name":"browser-engine-adapter","kind":"capsule"}]));
+    let unpacked = tempfile::tempdir().unwrap();
+    tar::Archive::new(flate2::read::GzDecoder::new(archive.as_slice()))
+        .unpack(unpacked.path())
+        .unwrap();
+    let folder = unpacked.path().join("pkg");
+    for dev_mode in [true, false] {
+        for declared in [true, false] {
+            let info = browser_row(&archive, declared);
+            let row = crate::capsule_record::AdmittedRow::for_test("browser", &info);
+            let setup = smoke_source_home(dev_mode);
+            let direct = smoke_source_home(dev_mode);
+            let results = [
+                setup_source_browser(setup.path(), &archive, &info).await,
+                extract_release_tarball(
+                    direct.path(),
+                    direct.path(),
+                    &archive,
+                    &direct.path().join("capsules/browser"),
+                    &row,
+                    None,
+                )
+                .await,
+            ];
+            for (result, home) in results.into_iter().zip([&setup, &direct]) {
+                let dest = home.path().join("capsules/browser");
+                if dev_mode {
+                    result.unwrap();
+                    assert_eq!(fs::read(dest.join("payload.bin")).unwrap(), b"browser");
+                } else {
+                    let error = format!("{:#}", result.unwrap_err());
+                    assert!(error.contains(BROWSER_UNPINNED), "{error}");
+                    assert!(!dest.exists(), "{}", dest.display());
+                }
+            }
+        }
+        let home = smoke_source_home(dev_mode);
+        let checked = verify_acquired_capsule_closure(home.path(), &folder);
+        if dev_mode {
+            checked.unwrap();
+        } else {
+            let error = format!("{:#}", checked.unwrap_err());
+            assert!(error.contains(BROWSER_UNPINNED), "{error}");
+        }
+    }
+}
+
+// The dev_mode exception never reaches a requirement that names a CID, a Home
+// with a signed release (recorded or pre-records), or a staged update, whose
+// staging folder is not the Home.
+#[tokio::test]
+async fn dev_mode_keeps_unpinned_providers_refused_on_signed_homes_and_explicit_cids() {
+    let by_name =
+        browser_archive(serde_json::json!([{"name":"browser-engine-adapter","kind":"capsule"}]));
+    // An explicit CID with no store slot is refused on a dev_mode source Home.
+    let pinned = tempfile::tempdir().unwrap();
+    fs::write(
+        pinned.path().join("capsule.json"),
+        serde_json::to_vec(&closure_manifest("browser-engine-adapter", &[])).unwrap(),
+    )
+    .unwrap();
+    fs::write(pinned.path().join("payload.bin"), b"adapter").unwrap();
+    let cid = crate::stage_cmd::bundle_cid(pinned.path()).unwrap();
+    let by_cid = browser_archive(serde_json::json!([
+        {"name":"browser-engine-adapter","kind":"capsule","cid":cid}
+    ]));
+    for declared in [true, false] {
+        let home = smoke_source_home(true);
+        let dest = home.path().join("capsules/browser");
+        let row = crate::capsule_record::AdmittedRow::for_test(
+            "browser",
+            &browser_row(&by_cid, declared),
+        );
+        let error = extract_release_tarball(home.path(), home.path(), &by_cid, &dest, &row, None)
+            .await
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("browser-engine-adapter"), "{text}");
+        assert!(!text.contains(BROWSER_UNPINNED), "{text}");
+        assert!(!dest.exists(), "{}", dest.display());
+    }
+
+    let other = pack_manifest(
+        &closure_manifest("other", &[]),
+        &[("payload.bin", b"other")],
+    );
+    let (recorded, _, _) = signed_closure_fixture(&[("other".into(), other)], &[], &[]);
+    let pre_records = crate::installed_release::tests::Fixture::new();
+    for home in [&recorded, &pre_records] {
+        fs::write(home.data.join("config.toml"), "dev_mode = true\n").unwrap();
+        assert!(source_home_dev_mode(&home.data));
+        assert!(installed_release_source(&home.data).unwrap().is_some());
+    }
+    // A signed Home cannot be admitted as unsigned, even with dev_mode.
+    let components: ComponentsManifest = serde_json::from_value(serde_json::json!({
+        "external":{"browser":{"platforms":{(detect_platform()):browser_row(&by_name, true)}}},
+        "capsules":{}, "profiles":{}
+    }))
+    .unwrap();
+    assert!(crate::capsule_record::Admission::unsigned_home(&recorded.data, &components).is_err());
+    let fetch = fixture_fetch(HashMap::new());
+    for declared in [true, false] {
+        let row = crate::capsule_record::AdmittedRow::for_test(
+            "browser",
+            &browser_row(&by_name, declared),
+        );
+        // The recorded Home: Browser is not a member of its release, with and
+        // without a fetch. The pre-records Home: the fetching install path.
+        let cases = [
+            (&recorded, Some(&fetch)),
+            (&recorded, None),
+            (&pre_records, Some(&fetch)),
+        ];
+        for (home, fetch) in cases {
+            let dest = home.data.join("capsules/browser");
+            let error =
+                extract_release_tarball(&home.data, &home.data, &by_name, &dest, &row, fetch)
+                    .await
+                    .unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains(BROWSER_UNPINNED), "{text}");
+            assert!(!dest.exists(), "{}", dest.display());
+        }
+        // A staged update: the staging folder looks like a dev_mode source
+        // Home, but the question is asked of the signed Home.
+        let stage = smoke_source_home(true);
+        let dest = stage.path().join("capsules/browser");
+        let error = extract_release_tarball(
+            stage.path(),
+            &recorded.data,
+            &by_name,
+            &dest,
+            &row,
+            Some(&fetch),
+        )
+        .await
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains(BROWSER_UNPINNED), "{text}");
+        assert!(!dest.exists(), "{}", dest.display());
+    }
+}
+
 #[tokio::test]
 async fn source_home_carrier_artifact_keeps_a_hard_archive_bound() {
     let home = tempfile::tempdir().unwrap();

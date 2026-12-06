@@ -6675,6 +6675,18 @@ pub(crate) fn release_trust(
     Ok(trust)
 }
 
+/// No release records apply only to a source Home: no release pins, the owner's
+/// `dev_mode = true`, and no installed signed release. Always asked of the Home
+/// (`store`), never of a staging folder. An unpinned name is then not a closure
+/// member; an explicit CID is still a store pin. Every other Home refuses it.
+#[cfg(unix)]
+fn unsigned_source_home_records_absent(
+    store: &Path,
+    pins: Option<&crate::capsule_record::ReleasePins>,
+) -> anyhow::Result<bool> {
+    Ok(pins.is_none() && source_home_dev_mode(store) && installed_release_source(store)?.is_none())
+}
+
 /// The closure check both legacy registry unpacks use. A recorded release
 /// resolves every requirement, including an explicit CID. A release without
 /// records still refuses an explicit CID whose store slot is missing.
@@ -6684,7 +6696,7 @@ pub(crate) fn verify_acquired_capsule_closure(
     folder: &Path,
 ) -> anyhow::Result<()> {
     let pins = installed_release_pins(data_dir)?;
-    let records_absent = pins.is_none() && !crate::capsule_record::REQUIRED;
+    let records_absent = unsigned_source_home_records_absent(data_dir, pins.as_deref())?;
     let trust = match pins.as_deref() {
         Some(pins) => pins.trust()?,
         None => release_trust(data_dir)?,
@@ -6800,7 +6812,7 @@ async fn publish_release_dir(
     fetch: Option<&crate::update::FetchFn>,
 ) -> anyhow::Result<()> {
     let (pins, trust) = authority;
-    let records_absent = pins.is_none() && !crate::capsule_record::REQUIRED;
+    let records_absent = unsigned_source_home_records_absent(store, pins)?;
     let pins = pins.filter(|pins| pins.member(data_dir, dest));
     match fs::symlink_metadata(folder.join("capsule.json")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -6891,7 +6903,8 @@ async fn extract_release_tarball(
             let (legacy_pins, records_absent) = if row.pins.is_none() && fetch.is_none() {
                 match installed_release_pins(data_dir) {
                     Ok(pins) => {
-                        let records_absent = pins.is_none() && !crate::capsule_record::REQUIRED;
+                        let records_absent =
+                            unsigned_source_home_records_absent(store, pins.as_deref())?;
                         (pins, records_absent)
                     }
                     Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
@@ -6907,7 +6920,7 @@ async fn extract_release_tarball(
                 }
             } else {
                 let pins = row.pins.clone();
-                let records_absent = pins.is_none() && !crate::capsule_record::REQUIRED;
+                let records_absent = unsigned_source_home_records_absent(store, pins.as_deref())?;
                 (pins, records_absent)
             };
             let pins = legacy_pins
