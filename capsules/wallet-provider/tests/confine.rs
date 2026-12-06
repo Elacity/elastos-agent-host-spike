@@ -3178,6 +3178,8 @@ fn evm_proofs_and_link_persist_under_storage_root() {
             address: eoa_address.clone(),
             proof_type: "siwe".to_string(),
             label: Some("Proof".to_string()),
+            provider_id: None,
+            wallet_peer_name: None,
         }),
     );
     assert_eq!(
@@ -4008,6 +4010,8 @@ fn connector_handoff_and_chain_outcome_persist_under_storage_root() {
             address: CONNECTOR_ADDRESS.to_string(),
             proof_type: "siwe".to_string(),
             label: None,
+            provider_id: None,
+            wallet_peer_name: None,
         }),
     );
     assert_eq!(
@@ -4520,6 +4524,8 @@ fn account_operations_beneath_storage_parent_are_refused() {
             address: "0xabc".to_string(),
             proof_type: "siwe".to_string(),
             label: Some("Outside".to_string()),
+            provider_id: None,
+            wallet_peer_name: None,
         },
         WalletProviderOperationV2::BitcoinChallenge {
             domain: "elastos.local".to_string(),
@@ -6175,7 +6181,22 @@ fn wallet_standin_linux_only_operations(
         }
     );
     let data = &result["data"];
-    assert_eq!(data["default_accounts"], json!([]));
+    // v2.0.2 makes the first EVM account the person's transaction default
+    // (`adopt_first_evm_transaction_default`), so the one created above is
+    // the only default, and only for `transaction_intent`.
+    assert_eq!(
+        data["default_accounts"],
+        json!([{
+            "schema": "elastos.wallet.default_account/v1",
+            "principal_id": "person:local:alice",
+            "chain_namespace": "eip155:20",
+            "intent": "transaction_intent",
+            "account_id": account_id,
+            "set_at": data["default_accounts"][0]["set_at"],
+        }]),
+        "{label}: list_accounts answer: {result}"
+    );
+    assert!(data["default_accounts"][0]["set_at"].is_u64());
     let accounts = data["accounts"]
         .as_array()
         .expect("list_accounts must answer its accounts");
@@ -6359,6 +6380,8 @@ fn wallet_standin_linux_only_operations(
             address: eoa_address.clone(),
             proof_type: "siwe".to_string(),
             label: Some("Proof".to_string()),
+            provider_id: None,
+            wallet_peer_name: None,
         }
     );
     let linked = &result["data"]["account"];
@@ -6589,6 +6612,8 @@ fn wallet_standin_linux_only_operations(
             address: CONNECTOR_ADDRESS.to_string(),
             proof_type: "siwe".to_string(),
             label: None,
+            provider_id: None,
+            wallet_peer_name: None,
         }
     );
     let connector = &result["data"]["account"];

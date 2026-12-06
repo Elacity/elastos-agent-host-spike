@@ -39,6 +39,8 @@ fn link_operation(address: &str) -> WalletProviderOperationV2 {
         address: address.into(),
         proof_type: "siwe".into(),
         label: Some("ESC".into()),
+        provider_id: None,
+        wallet_peer_name: None,
     }
 }
 
