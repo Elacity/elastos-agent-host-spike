@@ -286,6 +286,20 @@ impl BridgePrincipal {
         &self.0
     }
 
+    /// Share the same per-person launch turn without exposing the principal id.
+    pub(crate) fn turn_key(&self) -> [u8; 32] {
+        Self::turn_key_for_id(&self.0)
+    }
+
+    pub(crate) fn turn_key_for_id(id: &str) -> [u8; 32] {
+        Sha256::digest(id.as_bytes()).into()
+    }
+
+    /// Compare an id the Runtime already stored. This does not hand the id out.
+    pub(crate) fn same_id(&self, id: &str) -> bool {
+        self.0 == id
+    }
+
     pub(crate) fn into_bridge_principal_string(self) -> String {
         self.0
     }
@@ -4266,6 +4280,52 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                     }
                 }
 
+                // The authenticated launch authorizes one read of this document.
+                // The first request consumes it. A later request for that URI
+                // is refused here, before a shell poll.
+                if action == elastos_runtime::capability::Action::Read {
+                    if let Some(component) = &ctx.v2_guests {
+                        match component
+                            .claim_launch_read(
+                                &elastos_common::CapsuleId(ctx.capsule_id.clone()),
+                                resource,
+                            )
+                            .await
+                        {
+                            elastos_compute::providers::LaunchRead::Granted => {
+                                let token = ctx.capability_manager.grant(
+                                    &ctx.capsule_id,
+                                    resource_id,
+                                    action,
+                                    elastos_runtime::capability::TokenConstraints::new(
+                                        0,
+                                        false,
+                                        None,
+                                        Some(1),
+                                    ),
+                                    None,
+                                );
+                                return Ok(serde_json::json!({
+                                    "id": id,
+                                    "response": capability_token_response(
+                                        &encode_bridge_capability_token(&token),
+                                    ),
+                                }));
+                            }
+                            elastos_compute::providers::LaunchRead::Spent => {
+                                return Ok(serde_json::json!({
+                                    "id": id,
+                                    "response": resource_error_response(
+                                        "document_read_spent",
+                                        "this document was already read",
+                                    ),
+                                }));
+                            }
+                            elastos_compute::providers::LaunchRead::Absent => {}
+                        }
+                    }
+                }
+
                 // Create a pending request — the shell decides whether to grant.
                 let pending = crate::api::handlers::capability::create_request_retiring(
                     &ctx.pending_store,
@@ -7404,7 +7464,7 @@ pub(crate) mod tests {
             (
                 "runtime.rs",
                 include_str!("runtime.rs"),
-                "handle.manifest.resource_authority_bounds(),",
+                "let mut ceiling = handle.manifest.resource_authority_bounds();",
             ),
             (
                 "supervisor.rs",
@@ -13126,9 +13186,10 @@ fn after() {
                 ("elastos-server/src/api/auth_gateway.rs", 3),
                 ("elastos-server/src/api/gateway_home_external_link.rs", 1),
                 ("elastos-server/src/api/gateway_home_shared_content.rs", 2),
-                // /api/apps/home/frame is the third caller. /api/residents/frame
-                // admits an attach shell and does not call this gate.
-                ("elastos-server/src/api/gateway_home_system.rs", 3),
+                // Home frame reads and presses add two owner-Home callers.
+                // /api/residents/frame and /api/residents/press
+                // admit an attach shell and do not call this gate.
+                ("elastos-server/src/api/gateway_home_system.rs", 4),
                 ("elastos-server/src/api/gateway_home_token.rs", 3),
                 ("elastos-server/src/api/gateway_home_cli_mint.rs", 1),
                 ("elastos-server/src/api/gateway_passkey_step_up.rs", 3),

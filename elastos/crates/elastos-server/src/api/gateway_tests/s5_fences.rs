@@ -1006,12 +1006,12 @@ async fn route_11_two_people_get_two_locations_and_a_cross_principal_grant_is_re
     let state = test_state(home.dir.path());
     viewer_capsule_with_storage(
         home.dir.path(),
-        "documents",
+        "archive-manager",
         "localhost://Users/self/Documents/*",
     );
     let app = gateway_router(state);
-    let token_p = app_token(&home, 0, DOCUMENTS_CAPSULE_ID);
-    let token_q = app_token(&home, 1, DOCUMENTS_CAPSULE_ID);
+    let token_p = app_token(&home, 0, "archive-manager");
+    let token_q = app_token(&home, 1, "archive-manager");
     let path_p = object_path(&home, &home.people[0].root, "Documents/route11-note.md");
     let path_q = object_path(&home, &home.people[1].root, "Documents/route11-note.md");
     assert_ne!(path_p, path_q, "two launches, two locations");
@@ -1020,7 +1020,7 @@ async fn route_11_two_people_get_two_locations_and_a_cross_principal_grant_is_re
         app.clone().oneshot(
             test_browser_request("localhost:61180", "null")
                 .method("PUT")
-                .uri("/api/viewers/documents/storage/documents/save/route11-note.md")
+                .uri("/api/viewers/archive-manager/storage/archive-manager/save/route11-note.md")
                 .header("x-elastos-home-token", token)
                 .header("if-none-match", "*")
                 .body(Body::from(body))
@@ -1038,7 +1038,7 @@ async fn route_11_two_people_get_two_locations_and_a_cross_principal_grant_is_re
         app.clone().oneshot(
             test_browser_request("localhost:61180", "null")
                 .method("GET")
-                .uri("/api/viewers/documents/storage/documents/save/route11-note.md")
+                .uri("/api/viewers/archive-manager/storage/archive-manager/save/route11-note.md")
                 .header("x-elastos-home-token", token)
                 .body(Body::empty())
                 .unwrap(),
@@ -1092,7 +1092,7 @@ async fn route_11_two_people_get_two_locations_and_a_cross_principal_grant_is_re
     );
 }
 
-/// Route 12: viewer library object. Both people read their own object through
+/// Route 12: viewer library object. Both people read their own metadata through
 /// the viewer route, and a cross-principal URI is refused at the library root
 /// check.
 #[cfg(unix)]
@@ -1102,15 +1102,15 @@ async fn route_12_two_people_get_two_locations_and_a_cross_principal_uri_is_refu
     let app = gateway_router(library_route_state(home.dir.path()).await);
     viewer_capsule_with_storage(
         home.dir.path(),
-        DOCUMENTS_CAPSULE_ID,
+        "archive-manager",
         "localhost://Users/self/Documents/*",
     );
     let library_token_p = app_token(&home, 0, LIBRARY_CAPSULE_ID);
     let library_token_q = app_token(&home, 1, LIBRARY_CAPSULE_ID);
-    let viewer_token_p = app_token(&home, 0, DOCUMENTS_CAPSULE_ID);
-    let viewer_token_q = app_token(&home, 1, DOCUMENTS_CAPSULE_ID);
-    let uri_p = format!("{}/Documents/route12-p.txt", home.people[0].root);
-    let uri_q = format!("{}/Documents/route12-q.txt", home.people[1].root);
+    let viewer_token_p = app_token(&home, 0, "archive-manager");
+    let viewer_token_q = app_token(&home, 1, "archive-manager");
+    let uri_p = format!("{}/Documents/route12-p.zip", home.people[0].root);
+    let uri_q = format!("{}/Documents/route12-q.zip", home.people[1].root);
     assert_ne!(uri_p, uri_q, "two launches, two locations");
 
     for (token, uri, marker) in [
@@ -1136,7 +1136,7 @@ async fn route_12_two_people_get_two_locations_and_a_cross_principal_uri_is_refu
             test_browser_request("localhost:61180", "null")
                 .method("GET")
                 .uri(format!(
-                    "/api/viewers/documents/library-object?uri={}",
+                    "/api/viewers/archive-manager/library-object?stat_only=true&uri={}",
                     encoded_query_uri(uri)
                 ))
                 .header("x-elastos-home-token", token)
@@ -1147,22 +1147,17 @@ async fn route_12_two_people_get_two_locations_and_a_cross_principal_uri_is_refu
     let own_p = read(viewer_token_p.clone(), &uri_p).await.unwrap();
     assert_eq!(own_p.status(), StatusCode::OK);
     let own_p_json = response_json(own_p).await;
-    assert_eq!(decoded_read_bytes(&own_p_json), b"route12 person P");
+    assert!(own_p_json["data"].is_object(), "{own_p_json}");
     let own_q = read(viewer_token_q.clone(), &uri_q).await.unwrap();
     assert_eq!(own_q.status(), StatusCode::OK);
     let own_q_json = response_json(own_q).await;
-    assert_eq!(decoded_read_bytes(&own_q_json), b"route12 person Q");
+    assert!(own_q_json["data"].is_object(), "{own_q_json}");
 
     let cross = read(viewer_token_p, &uri_q).await.unwrap();
     let cross_status = cross.status();
     let cross_json = response_text_json(cross).await;
-    assert_ne!(cross_status, StatusCode::OK, "{cross_json}");
-    assert!(
-        cross_json
-            .to_string()
-            .contains("outside the active principal root"),
-        "{cross_json}"
-    );
+    assert_eq!(cross_status, StatusCode::NOT_FOUND, "{cross_json}");
+    assert_eq!(cross_json, "library object not found");
 }
 
 /// Route 20: Library raw transfer. Each person uploads and downloads under

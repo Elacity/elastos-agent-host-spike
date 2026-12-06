@@ -238,13 +238,23 @@ fn seed_test_browser_capsules(data_dir: &std::path::Path) {
         Some("<!doctype html><title>People</title>"),
     );
     write_test_wasm_entrypoint(data_dir, PEOPLE_CAPSULE_ID);
-    write_test_static_capsule(
+    activate_test_capsule(data_dir, DOCUMENTS_CAPSULE_ID);
+    let documents_dir = data_dir.join("capsules").join(DOCUMENTS_CAPSULE_ID);
+    std::fs::create_dir_all(&documents_dir).unwrap();
+    let manifest = include_str!("../../../../../../capsules/documents/capsule.json");
+    let documents: elastos_common::CapsuleManifest = serde_json::from_str(manifest).unwrap();
+    std::fs::write(documents_dir.join("capsule.json"), manifest).unwrap();
+    std::fs::write(documents_dir.join(documents.entrypoint), b"\0asm").unwrap();
+    // Generic web-viewer launch tests use Archive after Documents moved to a
+    // component. Keep that viewer installed in the shared Home fixture.
+    write_test_browser_capsule(
         data_dir,
-        DOCUMENTS_CAPSULE_ID,
-        "app",
-        "Test Documents capsule",
-        "<!doctype html><title>Documents</title>",
+        "archive-manager",
+        "viewer",
+        "Test Archive capsule",
+        Some("<!doctype html><title>Archive</title>"),
     );
+    write_test_wasm_entrypoint(data_dir, "archive-manager");
     write_test_static_capsule(
         data_dir,
         LIBRARY_CAPSULE_ID,

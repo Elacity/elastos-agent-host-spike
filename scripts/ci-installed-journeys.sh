@@ -36,6 +36,33 @@ PY
             timeout --kill-after=30 1200 node scripts/ci-model-package.mjs repair-inputs "${CI_HOME}/model-inputs/qwen-inputs"
         fi
         ;;
+    documents)
+        python3 -I - "$CI_HOME" "$DATA" "$EVIDENCE/documents" <<'PYDOCS'
+import json, os, subprocess, sys
+from pathlib import Path
+from runpy import run_path
+journey = run_path("scripts/ci-installed-journeys.py")
+home, data, evidence = map(Path, sys.argv[1:])
+evidence.mkdir(parents=True, exist_ok=True)
+journey["require_disk_space"](data)
+receipt = json.loads((data / "receipts/source-home-installation.json").read_text())
+assert receipt["source"]["clean"] is True
+assert receipt["source"]["commit"] == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+assert receipt["source"]["tree"] == subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+assert receipt["runtime"]["installed_sha256"] == "sha256:" + journey["digest"](data / "bin/elastos")
+address = f"127.0.0.1:{journey['free_port']()}"
+environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
+with (home / "documents-runtime.private.log").open("wb") as log:
+    child = subprocess.Popen([str(data / "bin/elastos"), "gateway", "--addr", address], env=environment, stdout=log, stderr=log, start_new_session=True)
+    try:
+        journey["wait_healthy"](child, address, "Documents")
+        subprocess.run(["node", "scripts/documents-typed-frame-installed-smoke.mjs", f"http://{address}", str(data), str(evidence)], env=environment, check=True, timeout=240)
+    finally:
+        cleanup = journey["cleanup_runtime"](child, data)
+        (evidence / "cleanup.json").write_text(json.dumps(cleanup) + "\n")
+        assert cleanup["status"] == "passed", "Documents test process cleanup"
+PYDOCS
+        ;;
     model-repair)
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/model-repair" --model-repair
         ;;
