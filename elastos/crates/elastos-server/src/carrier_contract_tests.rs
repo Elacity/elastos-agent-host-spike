@@ -1162,7 +1162,7 @@ fn carrier_contract_iroh_path_uses_shared_seams() {
         ("carrier_peer_route.rs", "peer_did route failed: {cause}"),
         (
             "carrier_peer_wire.rs",
-            "bounded Carrier provider response exceeds",
+            "Carrier peer closed stream before completing reply",
         ),
         ("carrier_topic.rs", "\"peek_limit_conflict\""),
         ("carrier_topic.rs", "\"unobserved_ack_range\""),

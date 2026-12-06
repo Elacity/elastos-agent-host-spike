@@ -502,13 +502,14 @@ mod tests {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll};
-    use tokio::io::{AsyncWrite, AsyncWriteExt, DuplexStream};
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
     #[derive(Clone, Copy)]
     enum Answer {
         Silent,
         Oversized,
         Refused,
+        DropStream { reset: bool },
         Success,
     }
 
@@ -523,7 +524,28 @@ mod tests {
     struct RequestStream {
         bytes: Vec<u8>,
         peer: Arc<Peer>,
-        _reply: DuplexStream,
+        reply: Option<DuplexStream>,
+    }
+
+    enum ReplyStream {
+        Stream(DuplexStream),
+        Reset,
+    }
+
+    impl AsyncRead for ReplyStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            match &mut *self {
+                Self::Stream(stream) => Pin::new(stream).poll_read(cx, buf),
+                Self::Reset => Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "fixture post-connect reset",
+                ))),
+            }
+        }
     }
 
     impl AsyncWrite for RequestStream {
@@ -582,7 +604,7 @@ mod tests {
         type Book = ();
         type Client = Client;
         type Send = RequestStream;
-        type Recv = DuplexStream;
+        type Recv = ReplyStream;
 
         fn did_key(did: &str) -> Option<u8> {
             (did == "holder").then_some(1)
@@ -629,12 +651,12 @@ mod tests {
         fn client_key(_: &Client) -> [u8; 32] {
             [1; 32]
         }
-        async fn open(client: &Client) -> Result<(RequestStream, DuplexStream)> {
+        async fn open(client: &Client) -> Result<(RequestStream, ReplyStream)> {
             let peer = &client.0;
             let limit = CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES as usize;
             let (mut reply, recv) = tokio::io::duplex(limit + 1);
             match peer.answer {
-                Answer::Silent => {}
+                Answer::Silent | Answer::DropStream { .. } => {}
                 Answer::Oversized => reply.write_all(&vec![b'x'; limit + 1]).await?,
                 Answer::Refused => {
                     reply
@@ -651,9 +673,13 @@ mod tests {
                 RequestStream {
                     bytes: Vec::new(),
                     peer: peer.clone(),
-                    _reply: reply,
+                    reply: Some(reply),
                 },
-                recv,
+                if matches!(peer.answer, Answer::DropStream { reset: true }) {
+                    ReplyStream::Reset
+                } else {
+                    ReplyStream::Stream(recv)
+                },
             ))
         }
         async fn finish(send: &mut RequestStream) -> Result<()> {
@@ -661,6 +687,11 @@ mod tests {
             assert_eq!(request["op"], "provider_invoke");
             assert_eq!(request["target"], "content");
             send.peer.requests.fetch_add(1, Ordering::SeqCst);
+            // End the reply only after accepting the complete request, so
+            // both EOF and reset exercise a post-connect stream failure.
+            if matches!(send.peer.answer, Answer::DropStream { .. }) {
+                drop(send.reply.take());
+            }
             Ok(())
         }
         fn dialable_addr(&self, addr: Address) -> Address {
@@ -790,6 +821,41 @@ mod tests {
                 assert!(backend.clients.lock().await.is_empty());
             }
         }
+    }
+
+    async fn assert_dropped_stream_asks_holder_once(reset: bool) {
+        for endpoint_count in [1, 2, 8] {
+            let backend = backend(Answer::DropStream { reset });
+            let error = invoke(
+                &backend,
+                (0..endpoint_count)
+                    .map(|path| Address {
+                        path,
+                        ..Address::from(1)
+                    })
+                    .collect(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, ProviderError::Io(ref io)
+                    if io.kind() == std::io::ErrorKind::ConnectionReset),
+                "reset={reset}, endpoints={endpoint_count}: {error:?}"
+            );
+            assert_eq!(backend.peer.requests.load(Ordering::SeqCst), 1);
+            assert!(backend.clients.lock().await.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_content_transfer_clean_drop_asks_holder_once() {
+        assert_dropped_stream_asks_holder_once(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_content_transfer_reset_asks_holder_once() {
+        assert_dropped_stream_asks_holder_once(true).await;
     }
 
     #[tokio::test(start_paused = true)]
