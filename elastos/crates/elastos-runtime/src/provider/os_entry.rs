@@ -45,6 +45,125 @@ pub(super) struct ChildStdio {
     pub from_child: OwnedFd,
 }
 
+#[derive(Debug, Default)]
+struct WorkerStderrCapture {
+    bytes: Vec<u8>,
+    error: Option<String>,
+}
+
+/// Drains a worker's stderr pipe until EOF, retaining at most the first
+/// 16 KiB. Dropping the capture leaves the drainer running.
+#[derive(Debug)]
+pub(super) struct WorkerStderr {
+    captured: std::sync::Arc<std::sync::Mutex<Option<WorkerStderrCapture>>>,
+    settled: std::sync::mpsc::Receiver<()>,
+}
+
+impl WorkerStderr {
+    #[cfg(any(
+        test,
+        all(
+            not(elastos_unsupported_os_check),
+            any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        )
+    ))]
+    pub(super) fn spawn(fd: OwnedFd) -> Result<Self, String> {
+        const WORKER_STDERR_LIMIT: usize = 16 * 1024;
+        let captured =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(WorkerStderrCapture::default())));
+        let shared = std::sync::Arc::clone(&captured);
+        let (sender, settled) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("worker-stderr".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut reader = std::fs::File::from(fd);
+                let mut chunk = [0u8; 4096];
+                let mut sender = Some(sender);
+                let error = loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break None,
+                        Ok(count) => {
+                            if sender.is_some() {
+                                let mut capture = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(capture) = capture.as_mut() else {
+                                    sender.take();
+                                    continue;
+                                };
+                                let bytes = &mut capture.bytes;
+                                let room = WORKER_STDERR_LIMIT - bytes.len();
+                                bytes.extend_from_slice(&chunk[..count.min(room)]);
+                                if bytes.len() == WORKER_STDERR_LIMIT {
+                                    // One notification into a one-slot channel cannot block.
+                                    let _ = sender.take().unwrap().send(());
+                                }
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => break Some(error.to_string()),
+                    }
+                };
+                if let Some(capture) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    capture.error = error;
+                }
+                if let Some(sender) = sender {
+                    let _ = sender.send(());
+                }
+            })
+            .map_err(|error| format!("worker stderr drainer failed to start: {error}"))?;
+        Ok(Self { captured, settled })
+    }
+
+    pub(super) fn take_bounded(self, timeout: std::time::Duration) -> (Vec<u8>, Option<String>) {
+        let _ = self.settled.recv_timeout(timeout);
+        let capture = self
+            .captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        (capture.bytes, capture.error)
+    }
+}
+
+/// Keep diagnostics separate from the worker protocol and inherited descriptors.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+fn worker_stderr(
+    provider: RuntimeProviderId,
+) -> Result<(Option<WorkerStderr>, Option<OwnedFd>), String> {
+    use std::os::fd::IntoRawFd;
+    if !matches!(provider, RuntimeProviderId::Worker) {
+        return Ok((None, None));
+    }
+    let (read, write) = std::io::pipe().map_err(|error| error.to_string())?;
+    let hold = |fd| {
+        super::landlock_plan::owned_fd_above_stdio(fd).map_err(|errno| {
+            format!(
+                "worker stderr pipe setup failed: {}",
+                std::io::Error::from_raw_os_error(errno)
+            )
+        })
+    };
+    let read = hold(read.into_raw_fd())?;
+    let write = hold(write.into_raw_fd())?;
+    Ok((Some(WorkerStderr::spawn(read)?), Some(write)))
+}
+
 /// A provider process the OS arm started. `pid` is the launcher's, and the two
 /// parent ends are the protocol pipes. The successful pid belongs to the
 /// caller, which owns its reap.
@@ -56,6 +175,8 @@ pub(super) struct Launched {
     /// Optional libraries the plan left out. The bridge names them when the
     /// helper exits before it answers.
     pub omitted_libraries: Vec<String>,
+    /// Worker-only stderr drainer; keeps at most 16 KiB for Ready failures.
+    pub stderr: Option<WorkerStderr>,
     /// The verified copy sandbox-exec runs. The bridge holds it while the
     /// provider lives, so the checked bytes are the bytes that start.
     #[cfg(all(
@@ -163,6 +284,7 @@ pub(super) fn start_generic_child(
                 to_child: spec.stdio.to_child,
                 from_child: spec.stdio.from_child,
                 omitted_libraries: super::landlock_plan::take_omitted_libraries(),
+                stderr: None,
             },
         })
     }
@@ -192,8 +314,8 @@ pub(super) fn start_generic_child(
     }
 }
 
-/// The signed-authority gate for localhost, object, and chain. Both OS arms
-/// start from this result. Linux does not admit a second grant.
+/// Runtime admits localhost, object, chain, and zero-rights workers here.
+/// Both OS arms start from this admitted grant.
 pub(crate) fn admit_path_allow(
     component_key: &str,
     authority: &ProviderAuthority,
@@ -208,11 +330,13 @@ pub(crate) fn admit_path_allow(
         authority,
         rights_table::RIGHTS,
     )?;
-    require_grant(&admitted)?;
+    if !matches!(provider, RuntimeProviderId::Worker) {
+        require_grant(&admitted)?;
+    }
     Ok((provider, admitted))
 }
 
-/// Start localhost, object, or chain under that provider's path allow-list.
+/// Start a provider or worker under its Runtime-selected path allow-list.
 ///
 /// The data directory is not a storage root. `identity/device.key` stays
 /// outside the Seatbelt parameters and the Landlock rules. Admission is the
@@ -262,13 +386,17 @@ fn start_path_allow_os(
         let env = std::ffi::CString::new(format!("ELASTOS_DATA_DIR={data}")).map_err(|_| {
             "provider start is refused: the data directory path contains NUL".to_string()
         })?;
+        let (stderr, stderr_write) = worker_stderr(provider)?;
         let pid = failure_record::with_launch_fd(verified.fd(), || {
             failure_record::start_prepared(
                 &prepared,
                 executable,
-                Some(stdio.stdin.as_raw_fd()),
-                Some(stdio.stdout.as_raw_fd()),
-                Some(&env),
+                failure_record::LaunchStdio {
+                    stdin: Some(stdio.stdin.as_raw_fd()),
+                    stdout: Some(stdio.stdout.as_raw_fd()),
+                    stderr: stderr_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
+                },
+                (!matches!(provider, RuntimeProviderId::Worker)).then_some(env.as_c_str()),
             )
         })
         .map_err(|error| match error {
@@ -282,6 +410,7 @@ fn start_path_allow_os(
             to_child: stdio.to_child,
             from_child: stdio.from_child,
             omitted_libraries,
+            stderr,
             prepared: verified,
         })
     }
@@ -294,7 +423,14 @@ fn start_path_allow_os(
             executable.path(),
             5,
         )?;
-        launch_macos_path_allow(&confinement, &plan, executable, data_dir, stdio)
+        launch_macos_path_allow(
+            &confinement,
+            &plan,
+            executable,
+            data_dir,
+            stdio,
+            matches!(provider, RuntimeProviderId::Worker),
+        )
     }
     #[cfg(any(
         elastos_unsupported_os_check,
@@ -353,6 +489,7 @@ fn launch_macos_path_allow(
     executable: &super::CheckedExecutable,
     data_dir: &Path,
     stdio: ChildStdio,
+    worker: bool,
 ) -> Result<Launched, String> {
     let prepared = executable.verify_at_spawn()?;
     let binary = std::fs::canonicalize(prepared.exec_path()).map_err(|error| {
@@ -396,7 +533,7 @@ fn launch_macos_path_allow(
         &confinement.seatbelt,
         &binary,
         &bound,
-        Some(data_dir),
+        (!worker).then_some(data_dir),
         &[],
     )?;
     // localhost stats the working directory before it reads init. That directory
@@ -405,8 +542,8 @@ fn launch_macos_path_allow(
     // Chain has no metadata literal. `current_dir` adds no Seatbelt rule, and
     // this launch does not re-stat the directory: a same-user swap of it is
     // the root gap above, not a second grant.
-    command.current_dir(data_dir);
-    macos_launch(command, stdio, prepared, omitted_libraries)
+    command.current_dir(if worker { Path::new("/") } else { data_dir });
+    macos_launch(command, stdio, prepared, omitted_libraries, worker)
 }
 
 fn require_grant(admitted: &AdmittedRights) -> Result<(), String> {
@@ -453,6 +590,7 @@ fn dispatch(
         to_child: stdio.to_child,
         from_child: stdio.from_child,
         omitted_libraries: super::landlock_plan::take_omitted_libraries(),
+        stderr: None,
         prepared,
     })
 }
@@ -543,7 +681,7 @@ fn macos_start(
         None,
         &[],
     )?;
-    macos_launch(command, stdio, prepared, Vec::new())
+    macos_launch(command, stdio, prepared, Vec::new(), false)
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -552,16 +690,36 @@ fn macos_launch(
     stdio: ChildStdio,
     prepared: super::checked_executable::PreparedExecutable,
     omitted_libraries: Vec<String>,
+    worker: bool,
 ) -> Result<Launched, String> {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
     macos_close_descriptors(&mut command)?;
+    let (stderr, stderr_write) = worker_stderr(if worker {
+        RuntimeProviderId::Worker
+    } else {
+        RuntimeProviderId::Did
+    })?;
+    if worker {
+        unsafe {
+            command.pre_exec(|| {
+                let core = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &core) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     command.process_group(0);
     let mut child = command
         .stdin(Stdio::from(stdio.stdin))
         .stdout(Stdio::from(stdio.stdout))
-        .stderr(Stdio::null())
+        .stderr(stderr_write.map(Stdio::from).unwrap_or_else(Stdio::null))
         .spawn()
         .map_err(|error| {
             format!("provider start is refused: cannot start sandbox-exec: {error}")
@@ -577,6 +735,7 @@ fn macos_launch(
         to_child: stdio.to_child,
         from_child: stdio.from_child,
         omitted_libraries,
+        stderr,
         prepared,
     })
 }
@@ -620,7 +779,7 @@ pub(super) fn launch_test_provider_group(
     stdio: ChildStdio,
     prepared: super::checked_executable::PreparedExecutable,
 ) -> Result<Launched, String> {
-    macos_launch(command, stdio, prepared, Vec::new())
+    macos_launch(command, stdio, prepared, Vec::new(), false)
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -1534,6 +1693,36 @@ mod tests {
             "provider start is refused: this operating system has no confinement, so the provider binary does not start"
         );
         assert!(!marker.exists(), "the provider binary never runs");
+    }
+
+    #[cfg(any(
+        elastos_unsupported_os_check,
+        not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))
+    ))]
+    #[test]
+    fn unsupported_os_worker_start_path_allow_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, marker) = marker_program(dir.path());
+        let authority = serde_json::from_value(serde_json::json!({
+            "reason":"unsupported worker refusal", "capabilities":[], "audit_events":[], "rights":[]
+        }))
+        .unwrap();
+        let error = start_path_allow(
+            "elastos-component-worker",
+            &authority,
+            &super::super::CheckedExecutable::for_test(&binary),
+            dir.path(),
+            stdio(),
+        )
+        .unwrap_err();
+        assert_eq!(error, UNSUPPORTED_OS);
+        assert!(!marker.exists(), "refused worker stays unexecuted");
     }
 
     #[test]
@@ -2486,6 +2675,7 @@ fn main() {
             &super::super::CheckedExecutable::for_test(&binary),
             &data,
             stdio,
+            false,
         );
         match started {
             Err(error) => {
@@ -2680,3 +2870,17 @@ fn main() {
         }
     }
 }
+
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[path = "worker_tests.rs"]
+mod worker_tests;

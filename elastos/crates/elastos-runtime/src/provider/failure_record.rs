@@ -50,6 +50,9 @@ const RECORD_LEN: usize = 12;
 const EXEC_TAG: u32 = 7;
 const DUP2_TAG: u32 = 8;
 const GROUP_TAG: u32 = 10;
+const WORKER_TAG: u32 = 11;
+const WORKER_PARENT_TAG: u32 = 12;
+const OWNER_DEATH_TAG: u32 = 13;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -57,6 +60,7 @@ enum TestReport {
     Normal,
     NoRecordAfterDelay,
     ShortRecord,
+    WrongWorkerParent,
 }
 
 #[cfg(test)]
@@ -73,6 +77,13 @@ const NORMAL_TEST_HOOK: TestHook = ();
 pub(super) enum LaunchError {
     BeforeFork(String),
     ChildFailed { pid: libc::pid_t, reason: String },
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct LaunchStdio {
+    pub(super) stdin: Option<i32>,
+    pub(super) stdout: Option<i32>,
+    pub(super) stderr: Option<i32>,
 }
 
 /// The successful PID belongs to the caller. Failed children belong to this function.
@@ -95,8 +106,11 @@ pub(super) fn start(
             executable,
             args,
             NORMAL_TEST_HOOK,
-            stdin_read,
-            stdout_write,
+            LaunchStdio {
+                stdin: stdin_read,
+                stdout: stdout_write,
+                stderr: None,
+            },
             None,
         )
     })
@@ -259,8 +273,11 @@ fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
                 &job.executable,
                 &args,
                 NORMAL_TEST_HOOK,
-                Some(job.stdin.as_raw_fd()),
-                Some(job.stdout.as_raw_fd()),
+                LaunchStdio {
+                    stdin: Some(job.stdin.as_raw_fd()),
+                    stdout: Some(job.stdout.as_raw_fd()),
+                    stderr: None,
+                },
                 None,
             );
             OWNER_DEATH.with(|armed| armed.set(false));
@@ -284,19 +301,10 @@ fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
 pub(super) fn start_prepared(
     prepared: &preexec_installer::Prepared,
     executable: &CheckedExecutable,
-    stdin_read: Option<i32>,
-    stdout_write: Option<i32>,
+    stdio: LaunchStdio,
     data_dir: Option<&CStr>,
 ) -> Result<libc::pid_t, LaunchError> {
-    launch(
-        prepared,
-        executable,
-        &[],
-        NORMAL_TEST_HOOK,
-        stdin_read,
-        stdout_write,
-        data_dir,
-    )
+    launch(prepared, executable, &[], NORMAL_TEST_HOOK, stdio, data_dir)
 }
 
 fn directory_identity(path: &Path) -> Result<(u64, u64, OwnedFd), String> {
@@ -423,13 +431,22 @@ impl Drop for ClearCheckedDirectory {
     }
 }
 
+#[cfg(test)]
+fn launch_parent(hook: TestHook) -> libc::pid_t {
+    unsafe { libc::getpid() + i32::from(matches!(hook, TestReport::WrongWorkerParent)) }
+}
+
+#[cfg(not(test))]
+fn launch_parent(_: TestHook) -> libc::pid_t {
+    unsafe { libc::getpid() }
+}
+
 fn launch(
     prepared: &preexec_installer::Prepared,
     executable: &CheckedExecutable,
     args: &[&CStr],
     test_hook: TestHook,
-    stdin_read: Option<i32>,
-    stdout_write: Option<i32>,
+    stdio: LaunchStdio,
     data_dir: Option<&CStr>,
 ) -> Result<libc::pid_t, LaunchError> {
     prepared
@@ -504,8 +521,9 @@ fn launch(
             return Err(LaunchError::BeforeFork(reason));
         }
     };
-    let stderr_fd = stderr_null.as_raw_fd();
+    let stderr_fd = stdio.stderr.unwrap_or_else(|| stderr_null.as_raw_fd());
     let armed_grandchild = armed_grandchild_bytes();
+    let expected_parent = launch_parent(test_hook);
     let owner_death = OWNER_DEATH.with(std::cell::Cell::get);
     let owner_pid = unsafe { libc::getpid() };
     note_fork_tid();
@@ -528,12 +546,38 @@ fn launch(
             }
             write_record_and_exit(pipe[1], &error_record(GROUP_TAG, errno));
         }
+        if prepared.worker {
+            let core = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if unsafe { libc::chdir(c"/".as_ptr()) } != 0
+                || unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } != 0
+                || unsafe {
+                    libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGKILL as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    )
+                } != 0
+            {
+                write_record_and_exit(
+                    pipe[1],
+                    &error_record(WORKER_TAG, unsafe { *libc::__errno_location() }),
+                );
+            }
+            if unsafe { libc::getppid() } != expected_parent {
+                write_record_and_exit(pipe[1], &error_record(WORKER_PARENT_TAG, 0));
+            }
+        }
         spawn_armed_grandchild(&armed_grandchild);
 
         unsafe {
             libc::close(pipe[0]);
         }
-        if let Some(fd) = stdin_read {
+        if let Some(fd) = stdio.stdin {
             if unsafe { libc::dup2(fd, 0) } < 0 {
                 write_record_and_exit(
                     pipe[1],
@@ -541,7 +585,7 @@ fn launch(
                 );
             }
         }
-        if let Some(fd) = stdout_write {
+        if let Some(fd) = stdio.stdout {
             if unsafe { libc::dup2(fd, 1) } < 0 {
                 write_record_and_exit(
                     pipe[1],
@@ -557,10 +601,19 @@ fn launch(
             );
         }
         if owner_death {
-            if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+            if unsafe {
+                libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            } != 0
+            {
                 write_record_and_exit(
                     pipe[1],
-                    &error_record(11, unsafe { *libc::__errno_location() }),
+                    &error_record(OWNER_DEATH_TAG, unsafe { *libc::__errno_location() }),
                 );
             }
             if unsafe { libc::getppid() } != owner_pid {
@@ -829,7 +882,7 @@ fn spawn_armed_grandchild(_path: &[u8; 1024]) {}
 #[cfg(test)]
 fn child_test_hook(hook: TestHook, writer: i32) {
     match hook {
-        TestReport::Normal => {}
+        TestReport::Normal | TestReport::WrongWorkerParent => {}
         TestReport::NoRecordAfterDelay => {
             unsafe { libc::close(writer) };
             let delay = libc::timespec {
@@ -891,7 +944,7 @@ fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> Strin
     let tag = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
     let index = u32::from_ne_bytes(bytes[4..8].try_into().unwrap());
     let errno = i32::from_ne_bytes(bytes[8..].try_into().unwrap());
-    if tag == 11 {
+    if tag == OWNER_DEATH_TAG {
         return format!("child start refused: PR_SET_PDEATHSIG failed with errno {errno}");
     }
     if tag == EXEC_TAG {
@@ -899,6 +952,12 @@ fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> Strin
     }
     if tag == DUP2_TAG {
         return format!("provider start is refused: dup2 failed with errno {errno}");
+    }
+    if tag == WORKER_TAG {
+        return format!("worker start is refused: launch isolation failed with errno {errno}");
+    }
+    if tag == WORKER_PARENT_TAG {
+        return "worker start is refused: the launch parent exited".into();
     }
     if tag == GROUP_TAG {
         return format!(
@@ -1199,6 +1258,61 @@ mod tests {
     }
 
     #[test]
+    fn worker_setup_failure_names_isolation_and_parent_loss() {
+        assert_eq!(
+            decode(&error_record(WORKER_TAG, libc::EPERM), None),
+            format!(
+                "worker start is refused: launch isolation failed with errno {}",
+                libc::EPERM
+            )
+        );
+        assert_eq!(
+            decode(&error_record(WORKER_PARENT_TAG, 0), None),
+            "worker start is refused: the launch parent exited"
+        );
+    }
+
+    // Linux-only: exercises the production parent recheck before the filter.
+    #[test]
+    fn worker_parent_recheck_refuses_and_reaps() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = Path::new("/bin/true");
+        let rights = super::super::super::rights::admit_runtime_grant(RuntimeProviderId::Worker);
+        let (_, plan) = super::super::super::path_allow::render_with_plan(
+            RuntimeProviderId::Worker,
+            &rights,
+            root.path(),
+            executable,
+            landlock_plan::kernel_abi().unwrap(),
+        )
+        .unwrap();
+        let prepared =
+            preexec_installer::prepare_path_allow(RuntimeProviderId::Worker, &rights, plan)
+                .unwrap();
+        let (pid, reason) = match launch(
+            &prepared,
+            &CheckedExecutable::for_test(executable),
+            &[],
+            TestReport::WrongWorkerParent,
+            LaunchStdio::default(),
+            None,
+        ) {
+            Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
+            other => panic!("parent mismatch must refuse: {other:?}"),
+        };
+        assert_eq!(reason, "worker start is refused: the launch parent exited");
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[test]
     fn group_setup_failure_names_the_failed_step() {
         assert_eq!(
             decode(&error_record(GROUP_TAG, libc::EPERM), None),
@@ -1224,6 +1338,28 @@ mod tests {
         );
         assert!(
             matches!(result, Err(LaunchError::BeforeFork(ref reason)) if reason == "landlock probe refused: PROVIDER_EXECUTABLE path contains NUL")
+        );
+    }
+
+    #[test]
+    fn owner_death_and_worker_isolation_have_distinct_reports() {
+        assert_eq!(
+            decode(&error_record(OWNER_DEATH_TAG, libc::EPERM), None),
+            format!(
+                "child start refused: PR_SET_PDEATHSIG failed with errno {}",
+                libc::EPERM
+            )
+        );
+        assert_eq!(
+            decode(&error_record(WORKER_TAG, libc::EPERM), None),
+            format!(
+                "worker start is refused: launch isolation failed with errno {}",
+                libc::EPERM
+            )
+        );
+        assert_eq!(
+            decode(&error_record(WORKER_PARENT_TAG, 0), None),
+            "worker start is refused: the launch parent exited"
         );
     }
 
@@ -1311,8 +1447,7 @@ mod tests {
             &CheckedExecutable::for_test(Path::new("/bin/true")),
             &[],
             TestReport::Normal,
-            None,
-            None,
+            LaunchStdio::default(),
             None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
@@ -1411,8 +1546,7 @@ mod tests {
             &checked,
             &[],
             TestReport::Normal,
-            None,
-            None,
+            LaunchStdio::default(),
             None,
         );
         assert!(matches!(result, Err(LaunchError::BeforeFork(reason))
@@ -1434,8 +1568,7 @@ mod tests {
             &CheckedExecutable::for_test(Path::new("/bin/true")),
             &[],
             TestReport::NoRecordAfterDelay,
-            None,
-            None,
+            LaunchStdio::default(),
             None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
@@ -1477,8 +1610,7 @@ mod tests {
             &CheckedExecutable::for_test(Path::new("/bin/true")),
             &[],
             TestReport::ShortRecord,
-            None,
-            None,
+            LaunchStdio::default(),
             None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
@@ -1529,8 +1661,11 @@ mod tests {
             &CheckedExecutable::for_test(Path::new("/bin/cat")),
             &[],
             TestReport::Normal,
-            Some(input[0]),
-            Some(output[1]),
+            LaunchStdio {
+                stdin: Some(input[0]),
+                stdout: Some(output[1]),
+                stderr: None,
+            },
             None,
         )
         .unwrap_or_else(|err| panic!("exec must succeed: {err:?}"));
