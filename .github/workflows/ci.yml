@@ -485,7 +485,7 @@ jobs:
       # runs the elastos-server OS-refusal tests under the same cfg, with a
       # separate --target-dir so the normal build cache stays untouched.
       # The binary filter covers server_infra. The agent-launch row is a
-      # library test and runs only with the agents feature; exactly one pass
+      # integration test and runs only with the agents feature; exactly one pass
       # is required, so a missing row cannot pass.
       - name: unsupported operating system arm
         working-directory: elastos
@@ -494,7 +494,7 @@ jobs:
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported -- os_refusal 2>&1 | tee unsupported-os-refusal.log
           # The refusal tests live in the elastos binary (server_infra); a filter that matches nothing must fail.
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-refusal.log
-          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --lib --features prototype-agents --target-dir target-unsupported api::routes::tests::os_launch_refusal::an_agent_launch_with_requirements_is_an_os_refusal -- --exact 2>&1 | tee unsupported-os-agent-launch.log
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --test os_launch_refusal --features prototype-agents --target-dir target-unsupported an_agent_launch_with_requirements_is_an_os_refusal -- --exact 2>&1 | tee unsupported-os-agent-launch.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-agent-launch.log
       - name: Rust compile cache statistics
         if: always() && env.RUSTC_WRAPPER == 'sccache'

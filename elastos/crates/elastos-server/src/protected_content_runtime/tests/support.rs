@@ -2496,6 +2496,9 @@ pub(super) fn chain_evidence_for_request_at(
         ),
     };
     let evidence_issued_at = evidence_now.saturating_sub(1);
+    let evidence_expires_at = evidence_issued_at
+        .saturating_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)
+        .min(authenticated.expires_at());
     let evidence = RightsEvaluationEvidenceV1::new(
         authenticated.operation_hash(),
         authenticated.release_request_hash(),
@@ -2507,7 +2510,7 @@ pub(super) fn chain_evidence_for_request_at(
         digest(0x88),
         has_access,
         evidence_issued_at,
-        evidence_issued_at + MAX_RIGHTS_EVIDENCE_LIFETIME_SECS,
+        evidence_expires_at,
     )
     .unwrap();
     let bytes = evidence.canonical_bytes().unwrap();
@@ -8131,6 +8134,8 @@ pub(crate) async fn assert_same_epoch_custody_wrapper_boundary_for_test(
     now: u64,
 ) {
     let _heavy = crate::test_support::enter_heavy_test().await;
+    // Gate admission can outlast a release operation's short validity window.
+    let now = crate::auth::now_ts().max(now);
     use elastos_protected_content_contracts::test_fixtures as fixture;
     use elastos_protected_content_contracts::{
         RuntimeReleaseOperationAnyV1, RuntimeReleaseOperationStatementV2,
@@ -8365,6 +8370,42 @@ pub(crate) async fn assert_same_epoch_custody_wrapper_boundary_for_test(
             .unwrap();
     }
     assert!(decisions >= 2, "independent reader must reach a 2-of-3 rights quorum through the real custody wrappers, got {decisions}; public per-node outcomes: {outcomes:?}");
+}
+
+#[test]
+fn chain_test_evidence_stays_inside_release_operation_window() {
+    use elastos_protected_content_contracts::test_fixtures as fixture;
+    use elastos_protected_content_contracts::RuntimeReleaseOperationAnyV1;
+
+    let supplied = fixture::pool_release_fixture(&fixture::PoolReleaseSpecV1::new(
+        xwing_public_key_bytes,
+        policy_body(),
+        NOW,
+    ));
+    let issued_at = supplied.operation.statement().issued_at();
+    let expires_at = supplied.operation.statement().expires_at();
+    let operation = RuntimeReleaseOperationAnyV1::V2(supplied.operation);
+    let request =
+        RightsProviderRequestV1::new_evaluate_any(fixture::node_public_key(1), &operation).unwrap();
+    for now in [issued_at + 15, expires_at - 10, expires_at - 1] {
+        let data = chain_evidence_for_request_at(&request, now, now, true);
+        let evidence =
+            elastos_protected_content_rights::parse_chain_rights_evidence_data(&data).unwrap();
+        let validated = ValidatedRightsProviderRequestV1::decode_and_validate_at(
+            &request.to_json_vec().unwrap(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            evidence.validate_against_runtime_release_any_at(
+                validated.authenticated_runtime_release_operation(),
+                now,
+            ),
+            Ok(()),
+            "evidence must fit the operation at {now}"
+        );
+        assert_eq!(evidence.expires_at(), expires_at);
+    }
 }
 
 /// The fake provider's two stamping modes, read from the receipt `status`
