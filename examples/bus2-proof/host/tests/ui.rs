@@ -4,7 +4,7 @@ mod common;
 use std::time::Duration;
 
 use bus2_host::elastos::bus::types::InvokeRequest;
-use bus2_host::elastos::bus::ui::{Block, Image, Item, Nested, Span};
+use bus2_host::elastos::bus::ui::{Block, Button, Image, Item, Nested, Span};
 use bus2_host::objects::{request_grant, start_read};
 use bus2_host::ui::{check_document, note_read, revoke, MAX_QUOTE_PARAGRAPHS, MAX_REVOKED};
 use bus2_host::{
@@ -248,4 +248,34 @@ fn a_revoked_grant_cannot_be_reused_after_the_ring_moves_on() {
         }
         Err(other) => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn buttons_obey_caps_and_grant_ownership_in_the_proof_host() {
+    let state = state();
+    let button = |action: String| {
+        Block::Button(Button {
+            action,
+            label: vec![plain("Save")],
+            grant: None,
+        })
+    };
+    let valid: Vec<_> = (0..elastos_frame_rules::MAX_BUTTONS)
+        .map(|i| button(format!("save-{i}")))
+        .collect();
+    assert!(check_document(&state, &valid).is_ok());
+    let mut extra = valid;
+    extra.push(button("extra".into()));
+    assert!(check_document(&state, &extra).is_err());
+    assert!(check_document(&state, &[button("save".into()), button("save".into())]).is_err());
+    assert!(check_document(&state, &[button("Save".into())]).is_err());
+    assert!(check_document(
+        &state,
+        &[Block::Button(Button {
+            action: "save".into(),
+            label: vec![plain("Save")],
+            grant: Some("missing".into())
+        })]
+    )
+    .is_err());
 }

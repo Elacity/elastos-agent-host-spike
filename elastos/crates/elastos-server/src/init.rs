@@ -599,7 +599,10 @@ mod tests {
                     break frame;
                 }
                 if resident.outcome().is_some() {
-                    break elastos_compute::providers::bus2_ui::Frame { nodes: vec![] };
+                    break elastos_compute::providers::bus2_ui::Frame {
+                        revision: 0,
+                        nodes: vec![],
+                    };
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
