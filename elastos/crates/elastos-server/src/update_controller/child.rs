@@ -748,6 +748,7 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elastos_common::process_lifetime::ParentLifetime;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Stdio;
@@ -1117,8 +1118,27 @@ mod tests {
                 let (ancestor_reader, ancestor_writer) = parent_pipe().unwrap();
                 let fd = ancestor_reader.as_raw_fd();
                 let (device, inode) = pipe_identity(fd).unwrap();
-                command.env(START_GATE_ENV, format!("{fd}:{device}:{inode}"));
+                let ancestor_marker = format!("{fd}:{device}:{inode}");
+                let lifetime = ParentLifetime::new().unwrap();
+                lifetime.configure(command.as_std_mut()).unwrap();
                 drop((ancestor_reader, ancestor_writer));
+                command
+                    .env(START_GATE_ENV, &ancestor_marker)
+                    .env("ELASTOS_UPDATE_PARENT_WATCH_EXPECT_MISMATCHED_GATE", "1");
+                let mut child = command.spawn().unwrap();
+                let waited = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                drop(lifetime);
+                if waited.is_err() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+                let status = waited
+                    .expect("descendant with mismatched start gate timed out")
+                    .unwrap();
+                assert!(status.success(), "{mode}: {status}");
+                assert!(ready.exists(), "{mode}");
+                assert!(!ready.with_extension("waiting").exists(), "{mode}");
+                continue;
             }
             let mut child = OwnedChild::spawn(&mut command, held).unwrap();
             if held {
@@ -1256,6 +1276,18 @@ mod tests {
                     std::fs::write(waiting, b"waiting").unwrap()
                 }));
             });
+        }
+        if std::env::var_os("ELASTOS_UPDATE_PARENT_WATCH_EXPECT_MISMATCHED_GATE").is_some() {
+            let pipe = std::env::var(PARENT_PIPE_ENV).unwrap();
+            let gate = std::env::var(START_GATE_ENV).unwrap();
+            assert_ne!(gate, pipe);
+            let fields: Vec<_> = pipe.split(':').collect();
+            assert_eq!(fields.len(), 3);
+            let fd: libc::c_int = fields[0].parse().unwrap();
+            let device: u64 = fields[1].parse().unwrap();
+            let inode: u64 = fields[2].parse().unwrap();
+            assert!(fd >= 3);
+            assert_eq!(pipe_identity(fd).unwrap(), (device, inode));
         }
         if watch_parent().unwrap() == super::super::ParentWatch::ParentLost {
             return;
