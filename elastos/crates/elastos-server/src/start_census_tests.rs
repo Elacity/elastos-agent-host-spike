@@ -207,7 +207,7 @@ fn places() -> Vec<Place> {
             "attach_std",
             "libc::fexecve".to_string(),
             1,
-            "P2-8 slice 2: held descriptor matched the signed release digest at start",
+            "held descriptor; signed release or explicit source Home dev image",
         ),
         place(
             "elastos-server/src/carrier.rs",
@@ -239,10 +239,10 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/update_controller/child.rs",
-            "spawn",
+            "spawn_inner",
             "spawn()".to_string(),
             1,
-            "owned update child process; outside capsule start",
+            "held signed executable and owned update child process",
         ),
         place(
             "elastos-server/src/api/gateway_home_terminal.rs",

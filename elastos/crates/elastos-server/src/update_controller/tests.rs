@@ -3824,7 +3824,7 @@ use crate::install_transaction::shell_quote;
 /// Shell lines that export `settings` and exec the real fixture Home below.
 fn fixture_home_exec(settings: &str) -> String {
     format!(
-        "[ \"$1\" = home ] && [ \"$2\" = --browser ] && [ \"$#\" = 2 ] || exit 64\nprintf '%s %s %s\\n' \"$ELASTOS_UPDATE_RESTART\" \"${{ELASTOS_SERVICE-unset}}\" \"$*\" >> launch-observations\nexport {settings}\nexec {} --exact {} --ignored --nocapture\n",
+        "[ \"$1\" = home ] && [ \"$2\" = --browser ] && [ \"$#\" = 2 ] || exit 64\nprintf '%s %s %s\\n' \"$ELASTOS_UPDATE_RESTART\" \"${{ELASTOS_SERVICE-unset}}\" \"$*\" >> launch-observations\nexport {settings}\nexport RESTART_FIXTURE_EXECUTABLE=\"$0\"\nexec {} --exact {} --ignored --nocapture\n",
         shell_quote(std::env::current_exe().unwrap().to_str().unwrap()),
         shell_quote(&format!(
             "{}::restart_home_fixture",
@@ -4849,6 +4849,37 @@ async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
     assert_recovered(&_heavy, &fixture, controller, &old, entries + 1).await;
 }
 
+/// Image `restart_home_fixture` admits. The shell wrapper exports `$0` after the
+/// controller execs the checked bytes. The SIGTERM parent spawns the harness
+/// directly, so it passes that path itself. macOS admits the private exec copy.
+/// Other platforms admit the installed runtime.
+struct RestartFixtureImage {
+    path: PathBuf,
+    #[cfg(target_os = "macos")]
+    _checked: crate::setup::verified_executable::VerifiedExecutable,
+}
+
+fn restart_fixture_image(binary: &Path) -> RestartFixtureImage {
+    #[cfg(target_os = "macos")]
+    {
+        let checksum = format!("sha256:{}", digest(&fs::read(binary).unwrap()));
+        let checked =
+            crate::setup::verified_executable::VerifiedExecutable::prepare(binary, &checksum)
+                .unwrap();
+        let path = checked.exec_path().to_path_buf();
+        RestartFixtureImage {
+            path,
+            _checked: checked,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        RestartFixtureImage {
+            path: binary.to_path_buf(),
+        }
+    }
+}
+
 // Reach the fixture's real readiness wait, then stop before releasing it.
 // This exercises SIGTERM with no listener and no controller grace-period wait.
 #[tokio::test]
@@ -4859,6 +4890,9 @@ async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
     let generation = "11223344556677889900aabbccddeeff";
     let log_path = fixture.directory.join(RUNTIME_LOG);
     let log = fs::File::create(&log_path).unwrap();
+    // Hold the checked image until the child has admitted it. Dropping the
+    // macOS private copy removes the directory the fixture stats.
+    let image = restart_fixture_image(&fixture.binary);
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -4873,6 +4907,7 @@ async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
         .current_dir(&fixture.data)
         .env("ELASTOS_UPDATE_GENERATION", generation)
         .env("ELASTOS_UPDATE_RESTART", "1")
+        .env("RESTART_FIXTURE_EXECUTABLE", &image.path)
         .stdout(log.try_clone().unwrap())
         .stderr(log);
     let mut child = child::OwnedChild::spawn(&mut command).unwrap();
@@ -4960,8 +4995,13 @@ async fn restart_home_fixture() {
             _ = term.recv() => return,
         }
     }
-    crate::install_transaction::authorize_host_start(&data, &data.join("installed-runtime"))
-        .unwrap();
+    #[cfg(target_os = "macos")]
+    let running = PathBuf::from(std::env::var_os("RESTART_FIXTURE_EXECUTABLE").unwrap());
+    #[cfg(not(target_os = "macos"))]
+    let running = data.join("installed-runtime");
+    #[cfg(target_os = "macos")]
+    assert!(crate::setup::verified_executable::private_exec_dir(&running).is_some());
+    crate::install_transaction::authorize_host_start(&data, &running).unwrap();
     // DID admission reads release signers while the update journal still owns
     // this Home. This restart fixture has no DID row, so it starts no helper.
     if restarting {
@@ -5514,6 +5554,107 @@ fn host_start_signed_reader_refuses_unclaimed_or_invalid_installations() {
             .contains("differs from the installation retained for recovery"),
         "{error:#}"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn installed_private_exec_copy_update_rollback_and_recovery_pass_host_start() {
+    use crate::install_transaction::authorize_host_start_with_generation;
+    use crate::setup::verified_executable::VerifiedExecutable;
+
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let mut writer = prepare_host_fence_release(&fixture, &fixture.binary, true);
+    writer.commit_checked(|| Ok(())).unwrap();
+    let mut previous_generation = None;
+    for journey in ["update", "rollback", "recovery"] {
+        let claim = writer.claim_start(journey != "update").unwrap();
+        let expected = format!("sha256:{}", digest(&fs::read(&fixture.binary).unwrap()));
+        let held = VerifiedExecutable::prepare(&fixture.binary, &expected).unwrap();
+        assert_ne!(held.exec_path(), fixture.binary);
+        assert_eq!(
+            fs::metadata(held.exec_path()).unwrap().mode() & 0o777,
+            0o500
+        );
+        authorize_host_start_with_generation(
+            &fixture.data,
+            held.exec_path(),
+            Some(&claim.generation),
+            std::process::id(),
+        )
+        .unwrap_or_else(|error| panic!("{journey}: {error:#}"));
+        assert!(authorize_host_start_with_generation(
+            &fixture.data,
+            held.exec_path(),
+            previous_generation.as_deref(),
+            std::process::id(),
+        )
+        .is_err());
+        // A private directory grants location ownership, not byte authority.
+        fs::set_permissions(held.exec_path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(held.exec_path(), b"replacement image").unwrap();
+        fs::set_permissions(held.exec_path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let error = authorize_host_start_with_generation(
+            &fixture.data,
+            held.exec_path(),
+            Some(&claim.generation),
+            std::process::id(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("claimed Runtime binary changed"),
+            "{error:#}"
+        );
+        writer
+            .record_started(
+                &claim.generation,
+                std::process::id(),
+                "fixture birth".into(),
+            )
+            .unwrap();
+        match journey {
+            "update" => writer.restore_for_restart().unwrap(),
+            "rollback" => {
+                writer.retire_previous_start().unwrap();
+                drop(writer);
+                writer = InstallTransaction::acquire(&fixture.data, &fixture.binary).unwrap();
+            }
+            "recovery" => {
+                let journal_name = ".elastos.update-journal.json";
+                let mut copy_journal: Value =
+                    read_private_json(&fixture.data.join(journal_name)).unwrap();
+                writer
+                    .record_ready(&claim.generation, std::process::id())
+                    .unwrap();
+                writer.finish_restart().unwrap();
+                // Only the installation's journal can admit a private copy.
+                let unowned = VerifiedExecutable::prepare(&fixture.binary, &expected).unwrap();
+                copy_journal["binary_basename"] = json!("executable");
+                write_private(
+                    &unowned.exec_path().parent().unwrap().join(journal_name),
+                    &copy_journal,
+                )
+                .unwrap();
+                let error = authorize_host_start_with_generation(
+                    &fixture.data,
+                    unowned.exec_path(),
+                    Some(&claim.generation),
+                    std::process::id(),
+                )
+                .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("differs from the installation retained"),
+                    "{error:#}"
+                );
+            }
+            _ => unreachable!(),
+        }
+        previous_generation = Some(claim.generation);
+    }
+    assert_no_recovery_files(&fixture);
 }
 
 /// A claimed update restart reads its signed pair while that update's own
@@ -7080,7 +7221,21 @@ async fn linked_start_controller_fixture() {
     let _lease = inherited_or_new_lease(&directory).unwrap();
     // The native image recorded its executable before execing this libtest helper.
     let native = PathBuf::from(std::env::var_os("LINKED_START_CONTROLLER").unwrap());
+    #[cfg(not(target_os = "macos"))]
     assert_eq!(fs::canonicalize(&native).unwrap(), receipt.controller);
+    #[cfg(target_os = "macos")]
+    let _private_copy = {
+        let directory = crate::setup::verified_executable::private_exec_dir(&native).unwrap();
+        // The native fixture execs libtest, so current_exe now names the harness.
+        // Keep cleanup tied to the original native image across every return.
+        struct PrivateCopy(PathBuf);
+        impl Drop for PrivateCopy {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        PrivateCopy(directory)
+    };
     assert_eq!(
         crate::runtime_control::sha256_file(&native).unwrap(),
         receipt.controller_sha256
@@ -7956,6 +8111,294 @@ async fn serve_does_not_rename_request_json_while_the_file_move_claim_is_held() 
     );
     let active: UpdateRequest = read_private_json(&active_path).unwrap();
     assert_eq!(active.id, request.id);
+}
+
+#[tokio::test]
+async fn restart_refuses_runtime_replaced_after_admission_before_child_effect() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let expected = digest(&fs::read(&fixture.binary).unwrap());
+    let marker = fixture.data.join("child-effect");
+    fs::write(
+        &fixture.binary,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    let mut controller = Controller {
+        receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+        directory: fixture.directory.clone(),
+        child: None,
+        request: None,
+        previous_binary_sha256: String::new(),
+        previous_version: String::new(),
+        generation: String::new(),
+        host_ready: false,
+        carrier: None,
+        carrier_close: None,
+        download_meter: Default::default(),
+        test_readiness: None,
+    };
+    let error = controller
+        .spawn(&"a".repeat(32), true, &expected, "replacement test")
+        .unwrap_err();
+    assert!(error.to_string().contains("digest"), "{error:#}");
+    assert!(controller.child.is_none());
+    assert!(!marker.exists());
+}
+
+#[test]
+fn recovery_exec_refuses_controller_replaced_after_admission() {
+    if !crate::binaries::run_isolated(
+        "update_controller::tests::recovery_exec_refuses_controller_replaced_after_admission",
+    ) {
+        return;
+    }
+    let fixture = PrivateFixture::new();
+    // The verified image cannot exec: its interpreter is absent. A replacement
+    // can exec and write the marker, so reopening the checked path fails this test.
+    let original = b"#!/elastos-fixture-missing-interpreter\n";
+    fs::write(&fixture.binary, original).unwrap();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let receipt = fixture.directory.join(RECEIPT);
+    let record: Receipt = read_private_json(&receipt).unwrap();
+    validate_retained_receipt(&record).unwrap();
+    let marker = fixture.data.join("controller-effect");
+    fs::write(
+        fixture.controller(),
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    let lease = acquire_lease(&fixture.directory).unwrap();
+    let error = exec_controller(&fixture.controller(), &receipt, &lease);
+    assert!(error.to_string().contains("signed receipt"), "{error:#}");
+    assert!(!marker.exists());
+
+    let restored = fixture.directory.join("restored-controller");
+    fixture.file(&restored, original, 0o700);
+    fs::rename(restored, fixture.controller()).unwrap();
+    let replacement = fixture.directory.join("replacement-controller");
+    fixture.file(
+        &replacement,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()).as_bytes(),
+        0o700,
+    );
+    let controller = fixture.controller();
+    let replacement_for_hook = replacement.clone();
+    CONTROLLER_EXEC_PREPARED_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            fs::rename(replacement_for_hook, controller).unwrap();
+        }));
+    });
+    let error = exec_controller(&fixture.controller(), &receipt, &lease);
+    assert!(!replacement.exists(), "replacement ran after preparation");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error(),
+        Some(libc::ENOENT),
+        "only the held image has the absent interpreter: {error:#}"
+    );
+    assert!(!marker.exists());
+}
+
+/// `update_controller::run` adopts the macOS private exec copy created by
+/// `VerifiedExecutable::prepare`, holds `.exec-copy.lock` against
+/// `reap_dead_exec_copies` while it runs, and removes the private directory
+/// when `run` returns.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_controller_run_holds_and_cleans_private_exec_copy() {
+    use crate::setup::verified_executable::{reap_dead_exec_copies, VerifiedExecutable};
+
+    const TEST_NAME: &str =
+        "update_controller::tests::macos_controller_run_holds_and_cleans_private_exec_copy";
+    const RECEIPT_ENV: &str = "ELASTOS_TEST_CONTROLLER_EXEC_COPY_RECEIPT";
+
+    if let Some(receipt) = std::env::var_os(RECEIPT_ENV) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(run(PathBuf::from(receipt)));
+        result.expect("update_controller::run should return cleanly on SIGTERM");
+        return;
+    }
+
+    struct CleanupChild {
+        pgid: libc::pid_t,
+        reaped: bool,
+        private_dir: PathBuf,
+    }
+
+    impl Drop for CleanupChild {
+        fn drop(&mut self) {
+            if !self.reaped {
+                unsafe {
+                    libc::kill(-self.pgid, libc::SIGKILL);
+                    libc::waitpid(self.pgid, std::ptr::null_mut(), 0);
+                }
+            }
+            let _ = fs::remove_dir_all(&self.private_dir);
+        }
+    }
+
+    let fixture = PrivateFixture::new();
+    let started = fixture.data.join("home-started");
+    let script = b"#!/bin/sh\n: > home-started\nexec sleep 60\n";
+    fs::write(&fixture.binary, script).unwrap();
+    let capsule = fixture.data.join("capsules/home");
+    fs::create_dir_all(capsule.join("web")).unwrap();
+    let manifest = json!({
+        "schema": "elastos.capsule/v1",
+        "name": "home",
+        "version": "0.1.0",
+        "description": "Controller exec copy fixture",
+        "author": "fixture",
+        "role": "app",
+        "type": "data",
+        "entrypoint": "web/home.html"
+    });
+    fixture.file(
+        &capsule.join("capsule.json"),
+        &serde_json::to_vec(&manifest).unwrap(),
+        0o600,
+    );
+    fixture.file(&capsule.join("web/home.html"), b"fixture home", 0o600);
+    let components_json = json!({
+        "schema": "elastos.components/v1",
+        "external": {"home": {"install_path": "capsules/home", "platforms": {}}},
+        "capsules": {},
+        "profiles": {}
+    });
+    let components = serde_json::to_vec(&components_json).unwrap();
+    fixture.publish_installed_release_with_components(&components);
+
+    let exe = std::env::current_exe().unwrap();
+    let controller = fixture.controller();
+    fs::copy(&exe, &controller).unwrap();
+    fs::set_permissions(&controller, fs::Permissions::from_mode(0o700)).unwrap();
+    let controller_sha256 = crate::runtime_control::sha256_file(&controller).unwrap();
+    let launch = LaunchPlan {
+        args: Vec::new(),
+        environment: vec![(BASE64.encode(b"PATH"), BASE64.encode(b"/usr/bin:/bin"))],
+        cwd: BASE64.encode(fixture.data.as_os_str().as_bytes()),
+    };
+    let receipt = Receipt {
+        schema: "elastos.update-controller/v1".into(),
+        data_dir: fixture.data.clone(),
+        binary: fixture.binary.clone(),
+        controller: controller.clone(),
+        controller_sha256: controller_sha256.clone(),
+        signed_controller_release: BASE64.encode(signed_release(&controller_sha256)),
+        trusted_source: source_config(&fixture.binary).sources.remove(0),
+        launch_sha256: launch.sha256().unwrap(),
+        launch,
+    };
+    let receipt_path = fixture.directory.join(RECEIPT);
+    write_private(&receipt_path, &receipt).unwrap();
+    validate_retained_receipt(&receipt).unwrap();
+
+    let checksum = format!("sha256:{controller_sha256}");
+    let mut prepared = VerifiedExecutable::prepare(&controller, &checksum).unwrap();
+    let exec_path = prepared.exec_path().to_path_buf();
+    let private_dir = exec_path.parent().unwrap().to_path_buf();
+    assert!(
+        private_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("elastos-exec-")),
+        "private copy path {}",
+        exec_path.display()
+    );
+
+    let mut command = std::process::Command::new(&exec_path);
+    command
+        .arg("--exact")
+        .arg(TEST_NAME)
+        .env(RECEIPT_ENV, &receipt_path)
+        .env_remove(LEASE_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    let mut child = command.spawn().unwrap();
+    let mut cleanup = CleanupChild {
+        pgid: child.id() as libc::pid_t,
+        reaped: false,
+        private_dir: private_dir.clone(),
+    };
+
+    let start_deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            cleanup.reaped = true;
+            panic!("controller child exited before starting Home: {status}");
+        }
+        assert!(
+            std::time::Instant::now() < start_deadline,
+            "controller child did not start fixture Home within 60s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Release the parent's copy lock and TempDir cleanup, matching exec_controller.
+    prepared.persist_private_copy();
+    drop(prepared);
+
+    let lock_path = private_dir.join(".exec-copy.lock");
+    let old = std::time::SystemTime::now() - Duration::from_secs(120);
+    File::open(&private_dir).unwrap().set_modified(old).unwrap();
+    File::open(&lock_path).unwrap().set_modified(old).unwrap();
+
+    let probe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    assert!(
+        matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "update_controller::run did not hold .exec-copy.lock"
+    );
+    drop(probe);
+
+    reap_dead_exec_copies();
+    assert!(
+        private_dir.exists() && exec_path.exists(),
+        "reap_dead_exec_copies removed the running controller's private copy"
+    );
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "controller child exited while running"
+    );
+
+    let kill_rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(
+        kill_rc,
+        0,
+        "failed to send SIGTERM to controller child: {}",
+        std::io::Error::last_os_error()
+    );
+    let exit_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            cleanup.reaped = true;
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < exit_deadline,
+            "controller child did not exit after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "controller child failed: {status}");
+    assert!(
+        !private_dir.exists(),
+        "private exec copy directory {} remained after update_controller::run returned",
+        private_dir.display()
+    );
 }
 
 fn download_progress_controller(fixture: &PrivateFixture) -> Controller {
