@@ -377,7 +377,16 @@ type SessionGrant = elastos_runtime::auth::AuthSessionGrantV1;
 const DEVICE_GRANT_FILE: &str = "ElastOS/System/device-launch-grant.json";
 #[cfg(unix)]
 const DEVICE_GRANT_MAX_BYTES: u64 = 4096;
-static DEVICE_LAUNCH_GRANT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// How long a device grant caller waits for another process's create.
+#[cfg(unix)]
+const DEVICE_GRANT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The device grant mutex of one Home's auth folder. One Home's create never
+/// waits on another Home's.
+fn device_launch_grant_lock(auth_dir: &std::path::Path) -> &'static std::sync::Mutex<()> {
+    static LOCKS: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
+    crate::auth_state_files::home_mutex(&LOCKS, auth_dir)
+}
 
 fn device_grant_reason(reason: &str) -> anyhow::Error {
     anyhow::anyhow!("device launch grant {DEVICE_GRANT_FILE} is {reason}")
@@ -463,7 +472,7 @@ fn lock_device_launch_grant(dir: &std::path::Path) -> anyhow::Result<crate::host
         .ok_or_else(|| anyhow::anyhow!("device grant lock has no folder"))?;
     crate::auth_state_files::ensure_regular_auth_parent(dir, parent)?;
     let file = crate::auth_state_files::open_regular_lock_file(&lock_path, "device launch grant")?;
-    crate::host_lock::FileLock::exclusive(file)
+    crate::host_lock::FileLock::exclusive_within(file, DEVICE_GRANT_LOCK_WAIT)
         .map_err(|err| anyhow::anyhow!("failed to lock device launch grant: {err}"))
 }
 
@@ -472,11 +481,12 @@ fn load_or_create_device_launch_grant(
     principal_id: &str,
     now: u64,
 ) -> anyhow::Result<SessionGrant> {
-    let _held = DEVICE_LAUNCH_GRANT_LOCK
+    let auth_dir = home_launch_auth_data_dir(dir);
+    // The mutex separates threads in this process, per Home. The file lock
+    // separates processes.
+    let _held = device_launch_grant_lock(&auth_dir)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let auth_dir = home_launch_auth_data_dir(dir);
-    // The mutex separates threads in this process. The file lock separates processes.
     #[cfg(unix)]
     let _grant_file_lock = lock_device_launch_grant(&auth_dir)?;
     if let Some(stored) = read_device_launch_grant(&auth_dir)? {
@@ -2289,6 +2299,15 @@ mod tests {
             const { std::cell::Cell::new(false) };
     }
 
+    thread_local! {
+        /// This thread's own pause before its device grant create: it says it
+        /// arrived, then waits for the release. Other threads' tests are not
+        /// touched.
+        static DEVICE_GRANT_PAUSE_GATE: std::cell::RefCell<
+            Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+
     static DEVICE_GRANT_ENTERED: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
         std::sync::Mutex::new(None);
     static DEVICE_GRANT_RELEASE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
@@ -2308,6 +2327,11 @@ mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            return;
+        }
+        if let Some((entered, release)) = DEVICE_GRANT_PAUSE_GATE.with(|gate| gate.take()) {
+            let _ = entered.send(());
+            let _ = release.recv();
             return;
         }
         if !PAUSE_DEVICE_GRANT_CREATE.with(|flag| flag.replace(false)) {
@@ -4737,6 +4761,78 @@ mod tests {
         let path = device_launch_grant_path(&home_launch_auth_data_dir(dir)).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         path
+    }
+
+    /// One Home creating its device grant does not hold another Home's. Home
+    /// A pauses inside its create, holding its own lock; Home B still loads or
+    /// creates its grant at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_grant_create_in_one_home_does_not_hold_another_home() {
+        let home_a = tempfile::tempdir().unwrap();
+        let home_b = tempfile::tempdir().unwrap();
+        let principal_a = device_principal(home_a.path());
+        let principal_b = device_principal(home_b.path());
+        let now = now_ts();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let dir_a = home_a.path().to_path_buf();
+        let first = std::thread::spawn(move || {
+            DEVICE_GRANT_PAUSE_GATE
+                .with(|gate| *gate.borrow_mut() = Some((entered_tx, release_rx)));
+            load_or_create_device_launch_grant(&dir_a, &principal_a, now).unwrap()
+        });
+        entered_rx
+            .recv()
+            .expect("Home A reaches its create while holding its lock");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dir_b = home_b.path().to_path_buf();
+        let second = std::thread::spawn(move || {
+            let grant = load_or_create_device_launch_grant(&dir_b, &principal_b, now).unwrap();
+            let _ = done_tx.send(());
+            grant
+        });
+        let finished = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        let first = first.join().unwrap();
+        let second = second.join().unwrap();
+        assert!(
+            finished.is_ok(),
+            "Home B waited on Home A's device grant create"
+        );
+        assert_ne!(first.grant_id, second.grant_id);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn device_grant_file_work_leaves_the_executor_running() {
+        let home = tempfile::tempdir().unwrap();
+        let principal = device_principal(home.path());
+        let dir = home.path().to_path_buf();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        // A bounded watchdog also releases the hook if the async task stalls.
+        let watchdog = std::thread::spawn(move || {
+            paused_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(std::time::Duration::from_millis(500));
+        });
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let work = tokio::task::spawn_blocking(move || {
+            DEVICE_GRANT_PAUSE_GATE.with(|gate| *gate.borrow_mut() = Some((paused_tx, finish_rx)));
+            load_or_create_device_launch_grant(&dir, &principal, now_ts())
+        });
+        entered_rx.await.unwrap();
+        // The grant create holds its Home lock until this task progresses.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!work.is_finished());
+        drop(finish_tx);
+        drop(release_tx);
+        work.await.unwrap().unwrap();
+        watchdog.join().unwrap();
     }
 
     #[cfg(unix)]

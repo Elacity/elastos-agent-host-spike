@@ -2732,7 +2732,10 @@ fn manifest_denied_response(
     resource_error_response("manifest_capability_denied", &message)
 }
 
-fn emit_component_invoke_audit(
+/// Emits one invoke record to the in-memory log at once, and queues its
+/// durable copy on the Home's audit writer. The call returns once the record
+/// is queued, not written: a slow audit disk no longer holds the reply.
+async fn emit_component_invoke_audit(
     bridge_ctx: &BridgeContext,
     audit_id: &str,
     dispatch: &ResourceInvokeDispatch,
@@ -2752,31 +2755,29 @@ fn emit_component_invoke_audit(
         },
     );
     if let Some(data_dir) = bridge_ctx.data_dir.as_deref() {
-        if let Err(err) = record_component_invoke_event(
-            data_dir,
-            ComponentInvokeAudit {
-                capsule_id: &bridge_ctx.capsule_id,
-                principal_id: bridge_ctx.principal_id.as_deref(),
-                audit_id,
-                phase,
-                resource: &dispatch.resource,
-                operation: &dispatch.operation,
-                outcome: outcome.unwrap_or("pending"),
-            },
-        ) {
-            tracing::warn!("failed to persist component invoke audit: {err}");
-        }
+        queue_component_invoke_audit(InvokeAuditRecord {
+            data_dir: data_dir.to_path_buf(),
+            capsule_id: bridge_ctx.capsule_id.clone(),
+            principal_id: bridge_ctx.principal_id.clone(),
+            audit_id: audit_id.to_string(),
+            phase: phase.to_string(),
+            resource: dispatch.resource.clone(),
+            operation: dispatch.operation.clone(),
+            outcome: outcome.unwrap_or("pending").to_string(),
+            occurred_at: invoke_audit_time(),
+        })
+        .await;
     }
 }
 
-fn finish_component_invoke(
+async fn finish_component_invoke(
     bridge_ctx: &BridgeContext,
     audit_id: &str,
     dispatch: &ResourceInvokeDispatch,
     outcome: &str,
     mut response: serde_json::Value,
 ) -> serde_json::Value {
-    emit_component_invoke_audit(bridge_ctx, audit_id, dispatch, "completed", Some(outcome));
+    emit_component_invoke_audit(bridge_ctx, audit_id, dispatch, "completed", Some(outcome)).await;
     if let Some(object) = response.as_object_mut() {
         object.insert(
             "audit".to_string(),
@@ -2795,13 +2796,26 @@ struct CheckedInvoke {
     token: CapabilityToken,
 }
 
+/// A refusal by the checks before the plan admit.
+enum InvokeRefused {
+    /// The request did not parse into a dispatch. Nothing is audited.
+    Unparsed(serde_json::Value),
+    /// The request parsed and was refused. The caller audits "requested",
+    /// then "completed / denied" with this response.
+    Denied {
+        dispatch: ResourceInvokeDispatch,
+        audit_id: String,
+        response: serde_json::Value,
+    },
+}
+
 /// The checks before the plan admit. An effect does not run here, and the
 /// one-use grant is not counted here. A new effect belongs in
 /// [`dispatch_admitted_effect`], after [`admit_plan_effect`].
 async fn checks_before_plan_admit(
     request: &serde_json::Value,
     bridge_ctx: &BridgeContext,
-) -> Result<CheckedInvoke, serde_json::Value> {
+) -> Result<CheckedInvoke, InvokeRefused> {
     let token_b64 = request["token"].as_str().unwrap_or("");
     let dispatch = match resource_invoke_dispatch(
         request,
@@ -2810,14 +2824,23 @@ async fn checks_before_plan_admit(
     ) {
         Ok(dispatch) => dispatch,
         Err(err) => {
-            return Err(resource_error_response(err.code, &err.message));
+            return Err(InvokeRefused::Unparsed(resource_error_response(
+                err.code,
+                &err.message,
+            )));
         }
     };
     let audit_id = format!(
         "component-invoke:{}",
         elastos_runtime::capability::pending::RequestId::new()
     );
-    emit_component_invoke_audit(bridge_ctx, &audit_id, &dispatch, "requested", None);
+    // Every refusal below is audited by the caller, after the "requested"
+    // record, as the one "completed / denied" record.
+    let denied = |dispatch, response| InvokeRefused::Denied {
+        dispatch,
+        audit_id: audit_id.clone(),
+        response,
+    };
 
     if !manifest_allows_resource(
         &bridge_ctx.manifest_capabilities,
@@ -2826,54 +2849,34 @@ async fn checks_before_plan_admit(
         bridge_ctx.principal_id.as_deref(),
         bridge_ctx.data_dir.as_deref(),
     ) {
-        return Err(finish_component_invoke(
-            bridge_ctx,
-            &audit_id,
-            &dispatch,
-            "denied",
-            manifest_denied_response(
-                &bridge_ctx.manifest_capabilities,
-                &dispatch.resource,
-                &dispatch.required_action.to_string(),
-            ),
-        ));
+        let response = manifest_denied_response(
+            &bridge_ctx.manifest_capabilities,
+            &dispatch.resource,
+            &dispatch.required_action.to_string(),
+        );
+        return Err(denied(dispatch, response));
     }
 
     if let Err(message) = reject_localhost_user_area_root(&dispatch.resource)
         .and_then(|_| reject_localhost_parent_segments(&dispatch.resource))
     {
-        return Err(finish_component_invoke(
-            bridge_ctx,
-            &audit_id,
-            &dispatch,
-            "denied",
-            resource_error_response("invalid_resource_invoke", &message),
-        ));
+        let response = resource_error_response("invalid_resource_invoke", &message);
+        return Err(denied(dispatch, response));
     }
 
     if token_b64.is_empty() {
-        return Err(finish_component_invoke(
-            bridge_ctx,
-            &audit_id,
-            &dispatch,
-            "denied",
-            resource_error_response(
-                "missing_token",
-                "resource_invoke requires a capability token",
-            ),
-        ));
+        let response = resource_error_response(
+            "missing_token",
+            "resource_invoke requires a capability token",
+        );
+        return Err(denied(dispatch, response));
     }
 
     let token = match CapabilityToken::from_base64(token_b64) {
         Ok(token) => token,
         Err(_) => {
-            return Err(finish_component_invoke(
-                bridge_ctx,
-                &audit_id,
-                &dispatch,
-                "denied",
-                resource_error_response("invalid_token", "Invalid capability token"),
-            ))
+            let response = resource_error_response("invalid_token", "Invalid capability token");
+            return Err(denied(dispatch, response));
         }
     };
     // The token is parsed here and not used. `validate` consumes a one-use
@@ -2895,8 +2898,27 @@ async fn authorize_and_dispatch_resource_invoke(
         audit_id,
         token,
     } = match checks_before_plan_admit(request, bridge_ctx).await {
-        Ok(checked) => checked,
-        Err(response) => return response,
+        Ok(checked) => {
+            emit_component_invoke_audit(
+                bridge_ctx,
+                &checked.audit_id,
+                &checked.dispatch,
+                "requested",
+                None,
+            )
+            .await;
+            checked
+        }
+        Err(InvokeRefused::Unparsed(response)) => return response,
+        Err(InvokeRefused::Denied {
+            dispatch,
+            audit_id,
+            response,
+        }) => {
+            emit_component_invoke_audit(bridge_ctx, &audit_id, &dispatch, "requested", None).await;
+            return finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "denied", response)
+                .await;
+        }
     };
 
     // Every effect of an approved step passes this one check-and-mark: a
@@ -2905,7 +2927,8 @@ async fn authorize_and_dispatch_resource_invoke(
     let (guard, effect) = match admit_plan_effect().await {
         Ok(admitted) => admitted,
         Err(refusal) => {
-            return finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "denied", refusal);
+            return finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "denied", refusal)
+                .await;
         }
     };
     let resource_id = ResourceId::new(&dispatch.resource);
@@ -2923,7 +2946,7 @@ async fn authorize_and_dispatch_resource_invoke(
         };
         let outcome = if ready { "ok" } else { "denied" };
         guard.release();
-        return finish_component_invoke(bridge_ctx, &audit_id, &dispatch, outcome, response);
+        return finish_component_invoke(bridge_ctx, &audit_id, &dispatch, outcome, response).await;
     }
     if spend_invoked_capability(
         &bridge_ctx.capability_manager,
@@ -2942,16 +2965,18 @@ async fn authorize_and_dispatch_resource_invoke(
             &dispatch,
             "denied",
             resource_error_response("capability_denied", "Capability validation failed"),
-        );
+        )
+        .await;
     }
     dispatch.use_spent = dispatch.operation == "read";
     let response = if dispatch.use_spent && dispatch.request["use_grant"].as_bool() == Some(true) {
         let ok = serde_json::json!({"type": "resource_result", "result": {"status": "ok"}});
-        finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "ok", ok)
+        finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "ok", ok).await
     } else {
         if let Some(refusal) = agents_area_dispatch_refusal(&dispatch) {
             guard.release();
-            return finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "denied", refusal);
+            return finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "denied", refusal)
+                .await;
         }
         dispatch_admitted_effect(&effect, request, bridge_ctx, dispatch, &audit_id, &token).await
     };
@@ -2979,7 +3004,8 @@ async fn dispatch_admitted_effect(
     // hosted-run gate and before any send. A person with neither still runs.
     if dispatch.scheme == "model" {
         if let Some(refusal) = agent_run_without_account(bridge_ctx, &dispatch.operation) {
-            return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal);
+            return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal)
+                .await;
         }
     }
 
@@ -2997,7 +3023,8 @@ async fn dispatch_admitted_effect(
             Ok(stamped) => dispatch.request = stamped,
             Err((code, message)) => {
                 let refusal = resource_error_response(code, &message);
-                return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal);
+                return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal)
+                    .await;
             }
         }
     }
@@ -3011,7 +3038,7 @@ async fn dispatch_admitted_effect(
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
         };
-        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response).await;
     }
 
     // A launch name is answered here, from the caller's own launch, and
@@ -3023,7 +3050,7 @@ async fn dispatch_admitted_effect(
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
         };
-        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response).await;
     }
 
     if let Some(response) = protected_principal_root_resource_response(
@@ -3035,12 +3062,13 @@ async fn dispatch_admitted_effect(
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "error",
         };
-        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response).await;
     }
 
     if dispatch.scheme == "model" {
         if let Some(refusal) = model_budget_refusal(bridge_ctx) {
-            return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal);
+            return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal)
+                .await;
         }
         if dispatch.operation == "runs_create" {
             if bridge_ctx.model_token_ceiling.is_some() && bridge_ctx.model_budget.is_none() {
@@ -3050,7 +3078,8 @@ async fn dispatch_admitted_effect(
                     &dispatch,
                     "denied",
                     resource_error_response("denied", AGENT_ACCOUNT_UNAVAILABLE),
-                );
+                )
+                .await;
             }
             if let Some(ref budget) = bridge_ctx.model_budget {
                 match reserve_model_create(budget, bridge_ctx, &dispatch.request, token) {
@@ -3058,7 +3087,8 @@ async fn dispatch_admitted_effect(
                     Err(refusal) => {
                         return finish_component_invoke(
                             bridge_ctx, audit_id, &dispatch, "denied", refusal,
-                        );
+                        )
+                        .await;
                     }
                 }
             }
@@ -3083,7 +3113,8 @@ async fn dispatch_admitted_effect(
                     "provider_error",
                     crate::local_apps::LOCAL_APPS_OFF_TO_OTHERS,
                 ),
-            );
+            )
+            .await;
         }
     }
 
@@ -3114,6 +3145,7 @@ async fn dispatch_admitted_effect(
                 invoke_outcome(&result),
                 serde_json::json!({"type": "resource_result", "result": result}),
             )
+            .await
         }
         Err(e) => {
             let local_apps = matches!(
@@ -3146,6 +3178,7 @@ async fn dispatch_admitted_effect(
                 "error",
                 resource_error_response("provider_error", message),
             )
+            .await
         }
     }
 }
@@ -4562,30 +4595,35 @@ pub async fn handle_remote_request_with_audit_dir(
                 "component-invoke:{}",
                 elastos_runtime::capability::pending::RequestId::new()
             );
-            let audit = |phase: &str, outcome: &str| -> Result<()> {
-                match audit_data_dir {
-                    Some(data_dir) => record_component_invoke_event(
-                        data_dir,
-                        ComponentInvokeAudit {
-                            capsule_id,
-                            principal_id,
-                            audit_id: &audit_id,
-                            phase,
-                            resource: &dispatch.resource,
-                            operation: &dispatch.operation,
-                            outcome,
-                        },
-                    ),
-                    None => Ok(()),
+            // The attached bridge waits for each record, through the Home's
+            // writer and off the executor: a failed audit write still
+            // refuses the request.
+            let audit = |phase: &str, outcome: &str| {
+                let record = audit_data_dir.map(|data_dir| InvokeAuditRecord {
+                    data_dir: data_dir.to_path_buf(),
+                    capsule_id: capsule_id.to_string(),
+                    principal_id: principal_id.map(ToString::to_string),
+                    audit_id: audit_id.clone(),
+                    phase: phase.to_string(),
+                    resource: dispatch.resource.clone(),
+                    operation: dispatch.operation.clone(),
+                    outcome: outcome.to_string(),
+                    occurred_at: invoke_audit_time(),
+                });
+                async move {
+                    match record {
+                        Some(record) => write_component_invoke_audit(record).await,
+                        None => Ok(()),
+                    }
                 }
             };
-            audit("requested", "pending")?;
+            audit("requested", "pending").await?;
             // A capsule attached to a running Runtime is never the program
             // of a content launch: a launch name is refused first, before the
             // Runtime's address is looked at, goes to no provider, and is
             // audited as every refusal here is.
             if dispatch.scheme == "launch" {
-                audit("completed", "denied")?;
+                audit("completed", "denied").await?;
                 let mut refusal = resource_error_response("not_found", NO_LAUNCH);
                 refusal["audit"] = serde_json::Value::String(audit_id.clone());
                 return Ok(serde_json::json!({"id": id, "response": refusal}));
@@ -4593,7 +4631,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let api_base = match api_base {
                 Ok(api_base) => api_base,
                 Err(err) => {
-                    audit("completed", "error")?;
+                    audit("completed", "error").await?;
                     return Err(err);
                 }
             };
@@ -4638,7 +4676,7 @@ pub async fn handle_remote_request_with_audit_dir(
                 None
             };
             if let Some(mut refusal) = refusal {
-                audit("completed", "denied")?;
+                audit("completed", "denied").await?;
                 refusal["audit"] = serde_json::Value::String(audit_id.clone());
                 return Ok(serde_json::json!({
                     "id": id,
@@ -4659,7 +4697,7 @@ pub async fn handle_remote_request_with_audit_dir(
             )) {
                 Ok(url) => url,
                 Err(err) => {
-                    audit("completed", "error")?;
+                    audit("completed", "error").await?;
                     return Err(err);
                 }
             };
@@ -4673,7 +4711,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let resp = match req.send().await {
                 Ok(resp) => resp,
                 Err(err) => {
-                    audit("completed", "error")?;
+                    audit("completed", "error").await?;
                     return Err(err.into());
                 }
             };
@@ -4688,7 +4726,7 @@ pub async fn handle_remote_request_with_audit_dir(
             {
                 Ok(body) => body,
                 Err(err) => {
-                    audit("completed", "error")?;
+                    audit("completed", "error").await?;
                     return Err(err.context(format!(
                         "provider reply for {}/{} was not JSON (HTTP {status})",
                         dispatch.scheme, dispatch.operation
@@ -4708,7 +4746,8 @@ pub async fn handle_remote_request_with_audit_dir(
                 } else {
                     "error"
                 },
-            )?;
+            )
+            .await?;
             serde_json::json!({
                 "type": "resource_result",
                 "result": body,
@@ -4893,26 +4932,235 @@ pub async fn handle_remote_request_with_audit_dir(
     }))
 }
 
-struct ComponentInvokeAudit<'a> {
-    capsule_id: &'a str,
-    principal_id: Option<&'a str>,
-    audit_id: &'a str,
-    phase: &'a str,
-    resource: &'a str,
-    operation: &'a str,
-    outcome: &'a str,
+/// One component-invoke audit record, owned, as the Home's writer takes it.
+/// `occurred_at` is read when the record is made, not when it is written.
+struct InvokeAuditRecord {
+    data_dir: PathBuf,
+    capsule_id: String,
+    principal_id: Option<String>,
+    audit_id: String,
+    phase: String,
+    resource: String,
+    operation: String,
+    outcome: String,
+    occurred_at: u64,
 }
 
-fn record_component_invoke_event(data_dir: &Path, event: ComponentInvokeAudit<'_>) -> Result<()> {
-    let occurred_at = SystemTime::now()
+enum InvokeAuditJob {
+    /// Write one record. A caller that waits for the write gets its result.
+    Record {
+        record: Box<InvokeAuditRecord>,
+        written: Option<tokio::sync::oneshot::Sender<Result<()>>>,
+    },
+    /// Answer once every job queued before it is done.
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+/// Jobs one Home's writer holds before a Bus call that queues one more waits
+/// for room. A full queue waits; it never drops a record.
+const INVOKE_AUDIT_QUEUE: usize = 256;
+/// Jobs the writer takes from its queue at a time.
+const INVOKE_AUDIT_BATCH: usize = 32;
+
+type InvokeAuditQueue = tokio::sync::mpsc::Sender<InvokeAuditJob>;
+
+/// Each Home's invoke audit queue, keyed as the auth-state lock is keyed, so
+/// one Home's slow disk never holds another Home's records.
+fn invoke_audit_queues() -> &'static Mutex<HashMap<PathBuf, InvokeAuditQueue>> {
+    static QUEUES: OnceLock<Mutex<HashMap<PathBuf, InvokeAuditQueue>>> = OnceLock::new();
+    QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// This Home's queue. Its writer is one thread of its own, not a task: a
+/// record queued from a Runtime that then ends is still written, and the
+/// file work never runs on an executor thread. None when no thread starts.
+fn invoke_audit_queue(data_dir: &Path) -> Option<InvokeAuditQueue> {
+    let key = crate::auth_state_files::home_key(data_dir);
+    let mut queues = invoke_audit_queues()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(queue) = queues.get(&key).filter(|queue| !queue.is_closed()) {
+        return Some(queue.clone());
+    }
+    let (queue, jobs) = tokio::sync::mpsc::channel(INVOKE_AUDIT_QUEUE);
+    if let Err(err) = std::thread::Builder::new()
+        .name("invoke-audit".to_string())
+        .spawn(move || run_invoke_audit_writer(jobs))
+    {
+        tracing::warn!("component invoke audit writer did not start: {err}");
+        return None;
+    }
+    queues.insert(key, queue.clone());
+    Some(queue)
+}
+
+/// One Home's writer: jobs in the order they were queued, up to
+/// [`INVOKE_AUDIT_BATCH`] taken at a time.
+fn run_invoke_audit_writer(mut jobs: tokio::sync::mpsc::Receiver<InvokeAuditJob>) {
+    let mut batch = Vec::with_capacity(INVOKE_AUDIT_BATCH);
+    while let Some(first) = jobs.blocking_recv() {
+        batch.push(first);
+        while batch.len() < INVOKE_AUDIT_BATCH {
+            match jobs.try_recv() {
+                Ok(job) => batch.push(job),
+                Err(_) => break,
+            }
+        }
+        for job in batch.drain(..) {
+            run_invoke_audit_job(job);
+        }
+    }
+}
+
+fn run_invoke_audit_job(job: InvokeAuditJob) {
+    match job {
+        InvokeAuditJob::Record { record, written } => {
+            // A panicking write fails its one record; the writer goes on.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                record_component_invoke_event(&record)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("component invoke audit write panicked")));
+            match written {
+                Some(written) => {
+                    let _ = written.send(result);
+                }
+                None => {
+                    if let Err(err) = result {
+                        tracing::warn!("failed to persist component invoke audit: {err}");
+                    }
+                }
+            }
+        }
+        InvokeAuditJob::Flush(done) => {
+            let _ = done.send(());
+        }
+    }
+}
+
+/// Queues one job on its Home's writer. A full queue waits for room. A writer
+/// that stopped is replaced and the job is sent again; it is never dropped.
+async fn queue_invoke_audit(data_dir: &Path, mut job: InvokeAuditJob) {
+    loop {
+        let Some(queue) = invoke_audit_queue(data_dir) else {
+            // No writer thread could start: write here, off the executor.
+            let _ = tokio::task::spawn_blocking(move || run_invoke_audit_job(job)).await;
+            return;
+        };
+        match queue.send(job).await {
+            Ok(()) => return,
+            Err(tokio::sync::mpsc::error::SendError(returned)) => job = returned,
+        }
+    }
+}
+
+/// Queues one record. The call returns once it is queued, not written.
+async fn queue_component_invoke_audit(record: InvokeAuditRecord) {
+    let data_dir = record.data_dir.clone();
+    let job = InvokeAuditJob::Record {
+        record: Box::new(record),
+        written: None,
+    };
+    queue_invoke_audit(&data_dir, job).await;
+}
+
+/// Writes one record through its Home's writer and returns the write's
+/// result.
+async fn write_component_invoke_audit(record: InvokeAuditRecord) -> Result<()> {
+    let data_dir = record.data_dir.clone();
+    let (written, result) = tokio::sync::oneshot::channel();
+    let job = InvokeAuditJob::Record {
+        record: Box::new(record),
+        written: Some(written),
+    };
+    queue_invoke_audit(&data_dir, job).await;
+    result
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("component invoke audit writer stopped")))
+}
+
+/// Returns once every invoke record queued for this Home before the call is
+/// written.
+pub async fn flush_component_invoke_audit(data_dir: &Path) {
+    let queue = invoke_audit_queues()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&crate::auth_state_files::home_key(data_dir))
+        .filter(|queue| !queue.is_closed())
+        .cloned();
+    if let Some(queue) = queue {
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        if queue.send(InvokeAuditJob::Flush(done)).await.is_ok() {
+            let _ = flushed.await;
+        }
+    }
+}
+
+/// Returns once every invoke record queued in this process, for any Home, is
+/// written. A server calls it as it stops, so no queued record is lost when
+/// the process exits.
+pub async fn flush_component_invoke_audit_writers() {
+    let queues: Vec<InvokeAuditQueue> = invoke_audit_queues()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
+    for queue in queues {
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        if queue.send(InvokeAuditJob::Flush(done)).await.is_ok() {
+            let _ = flushed.await;
+        }
+    }
+}
+
+/// Test seam: this Home's writer queue holds `capacity` jobs, so a test can
+/// fill it.
+#[cfg(all(test, unix))]
+fn install_invoke_audit_writer_for_test(data_dir: &Path, capacity: usize) {
+    let (queue, jobs) = tokio::sync::mpsc::channel(capacity);
+    std::thread::spawn(move || run_invoke_audit_writer(jobs));
+    invoke_audit_queues()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(crate::auth_state_files::home_key(data_dir), queue);
+}
+
+fn invoke_audit_time() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
-        .min(u128::from(u64::MAX)) as u64;
+        .min(u128::from(u64::MAX)) as u64
+}
+
+/// Test hook: one Home's component-invoke audit writes take this long, as a
+/// busy disk would make them.
+#[cfg(test)]
+static SLOW_INVOKE_AUDIT: Mutex<BTreeMap<PathBuf, Duration>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn slow_invoke_audit_for_test(data_dir: &Path) {
+    let delay = SLOW_INVOKE_AUDIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&crate::auth_state_files::home_key(data_dir))
+        .copied();
+    if let Some(delay) = delay {
+        std::thread::sleep(delay);
+    }
+}
+
+/// Writes one record. It runs on the Home's writer thread, never on an
+/// executor thread: the owner lookup and the append both read and write the
+/// auth state.
+fn record_component_invoke_event(event: &InvokeAuditRecord) -> Result<()> {
+    let data_dir = event.data_dir.as_path();
+    #[cfg(test)]
+    slow_invoke_audit_for_test(data_dir);
     // The person an agent acts for is read from the actor's stored record, so
     // an agent's every bridge call names both. A person record holds no owner,
     // and an event for one keeps the reason it has always had.
-    let owner = event.principal_id.and_then(|principal_id| {
+    let owner = event.principal_id.as_deref().and_then(|principal_id| {
         crate::auth::stored_principal_record(data_dir, principal_id)
             .ok()
             .flatten()
@@ -4924,17 +5172,17 @@ fn record_component_invoke_event(data_dir: &Path, event: ComponentInvokeAudit<'_
             schema: RuntimeAuditEventV1::SCHEMA.to_string(),
             event_id: format!("audit:{}", random_hex(16)),
             event_type: format!("component.invoke.{}", event.phase),
-            principal_id: event.principal_id.map(ToString::to_string),
+            principal_id: event.principal_id.clone(),
             proof_binding_id: None,
-            session_id: Some(event.capsule_id.to_string()),
-            challenge_id: Some(event.audit_id.to_string()),
-            capsule_id: Some(event.capsule_id.to_string()),
-            result: event.outcome.to_string(),
+            session_id: Some(event.capsule_id.clone()),
+            challenge_id: Some(event.audit_id.clone()),
+            capsule_id: Some(event.capsule_id.clone()),
+            result: event.outcome.clone(),
             reason: match owner {
                 Some(owner) => format!("{} {} owner={owner}", event.operation, event.resource),
                 None => format!("{} {}", event.operation, event.resource),
             },
-            occurred_at,
+            occurred_at: event.occurred_at,
             signer_did: None,
             signature: None,
         },
@@ -10612,6 +10860,160 @@ pub(crate) mod tests {
         .to_string();
         let local = handle_request(&line, &Some(ctx.clone())).await.unwrap();
         assert_eq!(local["response"]["code"], "invalid_localhost_path");
+    }
+
+    /// Makes one Home's invoke audit writes slow until the returned value
+    /// drops.
+    #[cfg(unix)]
+    struct SlowInvokeAudit(PathBuf);
+
+    #[cfg(unix)]
+    impl SlowInvokeAudit {
+        fn new(data_dir: &Path, delay: Duration) -> Self {
+            SLOW_INVOKE_AUDIT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(crate::auth_state_files::home_key(data_dir), delay);
+            Self(crate::auth_state_files::home_key(data_dir))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for SlowInvokeAudit {
+        fn drop(&mut self) {
+            SLOW_INVOKE_AUDIT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// A slow audit write does not hold a Bus call's reply. Each call writes
+    /// two records; written on the request path, each call would take at
+    /// least two slow writes. The reply comes well inside one, and every
+    /// record still lands, in call order, "requested" before "completed".
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_invoke_audit_write_does_not_hold_the_bus_reply() {
+        let (temp, ctx, object_uri) = journal_context("person:local:journal-owner");
+        let slow = Duration::from_millis(600);
+        let _slow = SlowInvokeAudit::new(temp.path(), slow);
+        let mut audit_ids = Vec::new();
+        for id in [841, 842] {
+            let token = bridge_token(&ctx, &object_uri, Action::Read);
+            let started = Instant::now();
+            let read = handle_request(
+                &journal_read_line(id, JOURNAL_SELF_URI, token),
+                &Some(ctx.clone()),
+            )
+            .await
+            .unwrap();
+            let took = started.elapsed();
+            assert!(
+                took < slow,
+                "the reply waited {took:?} on audit writes of {slow:?} each"
+            );
+            assert_eq!(read["response"]["result"]["status"], "error");
+            audit_ids.push(read["response"]["audit"].as_str().unwrap().to_string());
+        }
+        let sibling = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        });
+        tokio::time::timeout(Duration::from_millis(200), sibling)
+            .await
+            .expect("a sibling task progresses while audit writes are pending")
+            .unwrap();
+        flush_component_invoke_audit(temp.path()).await;
+        let landed: Vec<_> = remote_invoke_audit(temp.path())
+            .into_iter()
+            .map(|(event_type, result, audit_id, _)| (event_type, result, audit_id))
+            .collect();
+        let expected: Vec<_> = audit_ids
+            .iter()
+            .flat_map(|audit_id| {
+                [
+                    ("component.invoke.requested", "pending"),
+                    ("component.invoke.completed", "error"),
+                ]
+                .map(|(event_type, result)| {
+                    (event_type.to_string(), result.to_string(), audit_id.clone())
+                })
+            })
+            .collect();
+        assert_eq!(landed, expected);
+        crate::auth::load_auth_state(temp.path()).expect("the audit chain still verifies");
+    }
+
+    #[cfg(unix)]
+    fn queued_invoke_record(data_dir: &Path, n: usize) -> InvokeAuditRecord {
+        InvokeAuditRecord {
+            data_dir: data_dir.to_path_buf(),
+            capsule_id: "test-capsule".to_string(),
+            principal_id: None,
+            audit_id: format!("component-invoke:queued-{n:02}"),
+            phase: "requested".to_string(),
+            resource: "localhost://MyWebSite/index.html".to_string(),
+            operation: "read".to_string(),
+            outcome: "pending".to_string(),
+            occurred_at: invoke_audit_time(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn queued_ids(data_dir: &Path) -> Vec<String> {
+        remote_invoke_audit(data_dir)
+            .into_iter()
+            .map(|(_, _, audit_id, _)| audit_id)
+            .collect()
+    }
+
+    /// A full writer queue makes the next Bus call wait for room. Every record
+    /// still lands, once, in the order it was queued.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_invoke_audit_queue_waits_and_drops_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        install_invoke_audit_writer_for_test(temp.path(), 1);
+        let _slow = SlowInvokeAudit::new(temp.path(), Duration::from_millis(20));
+        for n in 0..8 {
+            queue_component_invoke_audit(queued_invoke_record(temp.path(), n)).await;
+        }
+        flush_component_invoke_audit(temp.path()).await;
+        let expected: Vec<_> = (0..8)
+            .map(|n| format!("component-invoke:queued-{n:02}"))
+            .collect();
+        assert_eq!(queued_ids(temp.path()), expected);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn flushing_an_unused_home_does_not_start_a_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let key = crate::auth_state_files::home_key(temp.path());
+        flush_component_invoke_audit(temp.path()).await;
+        assert!(!invoke_audit_queues().lock().unwrap().contains_key(&key));
+    }
+
+    /// The writer is not a task of the Runtime that queued the record: a
+    /// record queued from a Runtime that then ends is still written.
+    #[cfg(unix)]
+    #[test]
+    fn invoke_audit_queued_from_an_ended_runtime_still_lands() {
+        let temp = tempfile::tempdir().unwrap();
+        let _slow = SlowInvokeAudit::new(temp.path(), Duration::from_millis(50));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for n in 0..3 {
+                queue_component_invoke_audit(queued_invoke_record(temp.path(), n)).await;
+            }
+        });
+        drop(runtime);
+        futures_lite::future::block_on(flush_component_invoke_audit(temp.path()));
+        let expected: Vec<_> = (0..3)
+            .map(|n| format!("component-invoke:queued-{n:02}"))
+            .collect();
+        assert_eq!(queued_ids(temp.path()), expected);
     }
 
     #[cfg(unix)]

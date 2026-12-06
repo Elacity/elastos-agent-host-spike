@@ -97,6 +97,38 @@ impl Fixture {
             .unwrap();
         Self::with_data(data).await
     }
+    // Storage and consent tests use the Router directly and need no sockets.
+    async fn routes_only() -> Self {
+        let data = Arc::new(tempfile::tempdir().unwrap());
+        let owner = passkey_authority(data.path());
+        seed_walletconnect_connector_config(data.path());
+        let connector = projection_launch_token_for_authority_context(
+            data.path(),
+            WALLET_WALLETCONNECT_CAPSULE_ID,
+            &owner,
+        );
+        let inbox = app_token_for_authority(data.path(), INBOX_CAPSULE_ID, &owner);
+        let mut state = test_state(data.path());
+        state.browser_internet = persistent_internet(data.path()).await;
+        let addr = "127.0.0.1:19191".to_string();
+        let app = gateway_router_with_api_url(state.clone(), format!("http://{addr}"));
+        Self {
+            data,
+            state,
+            app,
+            connector,
+            inbox,
+            home: owner.home_token,
+            addr,
+            calls: Arc::new(AtomicUsize::new(0)),
+            pings: Arc::new(AtomicUsize::new(0)),
+            pause_tls: Arc::new(AtomicBool::new(false)),
+            handshake: Arc::new(tokio::sync::Notify::new()),
+            resume: Arc::new(tokio::sync::Notify::new()),
+            gateway: tokio::spawn(async {}),
+            relay: tokio::spawn(async {}),
+        }
+    }
     async fn with_data(data: tempfile::TempDir) -> Self {
         let data = Arc::new(data);
         let owner = passkey_authority(data.path());
@@ -1995,9 +2027,66 @@ async fn walletconnect_invalid_launch_precedes_stale_revision() {
     }
 }
 
+/// A storage request waits for the session files lock off the executor. On
+/// this one-thread runtime a sibling task keeps running while another holder
+/// keeps the lock for 300 ms; a request that polled the lock on the worker
+/// would stop it until the lock came free.
+#[tokio::test(flavor = "current_thread")]
+async fn walletconnect_storage_waits_for_its_file_lock_off_the_executor() {
+    let f = Fixture::routes_only().await;
+    f.allow().await;
+    let context = runtime_wallet_authority_for_app_token(
+        f.data.path(),
+        WALLET_WALLETCONNECT_CAPSULE_ID,
+        &f.connector,
+    )
+    .home_launch_context();
+    let revision =
+        gateway_walletconnect::storage_revision(f.data.path(), context.principal_id()).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(HOST, f.addr.parse().unwrap());
+    headers.insert("origin", "null".parse().unwrap());
+    headers.insert("x-elastos-home-token", f.connector.parse().unwrap());
+    headers.insert("if-match", revision.parse().unwrap());
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticker = {
+        let ticks = ticks.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    };
+    tokio::task::yield_now().await;
+    let held = gateway_walletconnect::hold_session_files_lock_for_test(f.data.path());
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    let before = ticks.load(Ordering::SeqCst);
+    let response = gateway_walletconnect::storage(
+        State(f.state.clone()),
+        axum::http::Method::GET,
+        headers,
+        Ok(Json(
+            serde_json::from_value(json!({"key":"unused","value":null})).unwrap(),
+        )),
+    )
+    .await;
+    let during = ticks.load(Ordering::SeqCst) - before;
+    holder.join().unwrap();
+    ticker.abort();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        during >= 5,
+        "the sibling task ran {during} times while storage waited 300 ms for its lock"
+    );
+}
+
 #[tokio::test]
 async fn walletconnect_revision_recheck_under_storage_lock_returns_conflict() {
-    let f = Fixture::new().await;
+    let f = Fixture::routes_only().await;
     f.allow().await;
     let context = runtime_wallet_authority_for_app_token(
         f.data.path(),
@@ -2114,4 +2203,41 @@ async fn walletconnect_one_grant_turn_off_closes_real_signin_relay() {
         Some(Ok(Message::Close(_))) | None
     ));
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn walletconnect_turn_off_releases_inner_before_its_file_lock_wait() {
+    let f = Fixture::routes_only().await;
+    f.allow().await;
+    let (_, granted) = f.route(&f.inbox, INTERNET, None).await;
+    let held = gateway_walletconnect::hold_session_files_lock_for_test(f.data.path());
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        drop(held);
+    });
+    let sibling = async {
+        let path = f
+            .data
+            .path()
+            .join("ElastOS/SystemServices/WalletConnect/internet.json");
+        loop {
+            let consent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if consent["cleanup_pending"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            gateway_walletconnect::hold_storage_lock_for_test(&f.state),
+        )
+        .await
+        .is_ok()
+    };
+    let ((), progressed) = tokio::join!(f.answer(&granted, true), sibling);
+    holder.join().unwrap();
+    assert!(
+        progressed,
+        "Turn Off held inner while waiting for session files"
+    );
 }

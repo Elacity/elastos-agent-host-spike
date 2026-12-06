@@ -2668,6 +2668,9 @@ pub(crate) mod tests {
         /// order: the session it ran in, its outcome, and what it asked for.
         #[cfg(unix)]
         fn invoked(&self, agent_id: &str) -> Vec<(Option<String>, String, String)> {
+            futures_lite::future::block_on(crate::resource_bridge::flush_component_invoke_audit(
+                &self.data_dir,
+            ));
             crate::auth::load_auth_state(&self.data_dir)
                 .unwrap()
                 .audit
@@ -7689,6 +7692,7 @@ pub(crate) mod tests {
             audit_log.recent_events(2).is_empty(),
             "the runtime started nothing"
         );
+        crate::resource_bridge::flush_component_invoke_audit(&data_dir).await;
         assert!(
             crate::auth::load_auth_state(&data_dir)
                 .unwrap()
@@ -7743,6 +7747,7 @@ pub(crate) mod tests {
             home.audit_log.recent_events(2).is_empty(),
             "the runtime started nothing"
         );
+        crate::resource_bridge::flush_component_invoke_audit(&home.data_dir).await;
         assert!(
             crate::auth::load_auth_state(&home.data_dir)
                 .unwrap()
@@ -8078,6 +8083,7 @@ pub(crate) mod tests {
         grants.abort();
 
         let root = home.root(&agent);
+        crate::resource_bridge::flush_component_invoke_audit(&home.data_dir).await;
         let events: Vec<_> = crate::auth::load_auth_state(&home.data_dir)
             .unwrap()
             .audit
@@ -8155,6 +8161,7 @@ pub(crate) mod tests {
             home.audit_log.recent_events(4).is_empty(),
             "the runtime started nothing"
         );
+        crate::resource_bridge::flush_component_invoke_audit(&home.data_dir).await;
         assert!(
             crate::auth::load_auth_state(&home.data_dir)
                 .unwrap()
@@ -8337,6 +8344,7 @@ pub(crate) mod tests {
         // the actor's id. The claim names another agent's root; the bridge
         // refuses that root, so the call is recorded as an error rather than
         // as a call for the other agent.
+        crate::resource_bridge::flush_component_invoke_audit(&home.data_dir).await;
         let events: Vec<_> = crate::auth::load_auth_state(&home.data_dir)
             .unwrap()
             .audit
@@ -8836,6 +8844,7 @@ pub(crate) mod tests {
             1,
             "two creates share the admitted agent ceiling"
         );
+        crate::resource_bridge::flush_component_invoke_audit(&home.data_dir).await;
         let run_events: Vec<_> = crate::auth::load_auth_state(&home.data_dir)
             .unwrap()
             .audit

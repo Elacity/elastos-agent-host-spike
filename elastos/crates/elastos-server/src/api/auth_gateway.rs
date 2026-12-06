@@ -436,30 +436,92 @@ pub async fn btc_verify(
     }
 }
 
+/// Test hook: auth file work for one Home takes this long, as a busy disk
+/// would make it.
+#[cfg(test)]
+static SLOW_IDENTITY_IO: std::sync::Mutex<BTreeMap<std::path::PathBuf, std::time::Duration>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn slow_identity_io_for_test(data_dir: &std::path::Path) {
+    let delay = SLOW_IDENTITY_IO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&crate::auth_state_files::home_key(data_dir))
+        .copied();
+    if let Some(delay) = delay {
+        std::thread::sleep(delay);
+    }
+}
+
+/// Runs `work` with the sign-in manager on a blocking thread. The manager's
+/// lock is awaited here, without holding a thread, and is held while `work`
+/// runs and no longer: its auth file reads and writes never stall an
+/// executor thread, so the requests queued behind a slow disk wait without
+/// stopping the others.
+async fn with_identity_manager<T, F>(state: &GatewayState, work: F) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut elastos_identity::IdentityManager) -> anyhow::Result<T> + Send + 'static,
+{
+    let manager = state.identity_manager()?.lock_owned().await;
+    #[cfg(test)]
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut manager = manager;
+        #[cfg(test)]
+        slow_identity_io_for_test(&data_dir);
+        #[cfg(all(test, unix))]
+        tests::apply_identity_fault_for_test(&data_dir);
+        work(&mut manager)
+    })
+    .await?
+}
+
 pub async fn passkey_status(State(state): State<GatewayState>) -> Response {
     let manager = match state.identity_manager() {
         Ok(manager) => manager,
         Err(err) => return auth_error_response(err),
     };
-    let manager = manager.lock().await;
-    let (wallet_signin_available, walletconnect_signin_available, wallet_signin_connectors) =
-        crate::auth::wallet_signin::availability(&super::gateway::home_launch_auth_data_dir(
-            &state.data_dir,
-        ))
-        .unwrap_or((false, false, Vec::new()));
+    let registered = manager.lock().await.status().registered;
+    // The rest of the status is auth files: read on a blocking thread,
+    // without the sign-in manager's lock.
+    let data_dir = state.data_dir.clone();
+    let auth_data_dir = super::gateway::home_launch_auth_data_dir(&data_dir);
+    let read = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        slow_identity_io_for_test(&data_dir);
+        let wallet = crate::auth::wallet_signin::availability(&auth_data_dir).unwrap_or((
+            false,
+            false,
+            Vec::new(),
+        ));
+        let owner_setup_pending = crate::auth::owner_setup_pending(&data_dir);
+        let guest_registration_enabled =
+            crate::auth::guest_registration_enabled(&data_dir).unwrap_or(false);
+        (wallet, owner_setup_pending, guest_registration_enabled)
+    })
+    .await;
+    let (
+        (wallet_signin_available, walletconnect_signin_available, wallet_signin_connectors),
+        owner_setup_pending,
+        guest_registration_enabled,
+    ) = match read {
+        Ok(read) => read,
+        Err(err) => return auth_error_response(err.into()),
+    };
     Json(PasskeyStatusResponse {
-        registered: manager.status().registered,
+        registered,
         wallet_signin_available,
         walletconnect_signin_available,
         wallet_signin_connectors,
         wallet_signin_relay_notice: walletconnect_signin_available
             .then_some(crate::auth::wallet_signin::RELAY_NOTICE),
-        owner_setup_pending: match crate::auth::owner_setup_pending(&state.data_dir) {
+        owner_setup_pending: match owner_setup_pending {
             Ok(pending) => pending,
             Err(err) => return auth_error_response(err),
         },
-        guest_registration_enabled: crate::auth::guest_registration_enabled(&state.data_dir)
-            .unwrap_or(false),
+        guest_registration_enabled,
     })
     .into_response()
 }
@@ -835,53 +897,66 @@ async fn passkey_add_begin_inner(
                 .is_some_and(|p| p.rp_id == rp.id),
         "passkey add relying party mismatch"
     );
-    let proof_binding_id = principal.proof_binding_id.as_str();
+    let proof_binding_id = principal.proof_binding_id.clone();
     let ceremony_id = format!("passkey:add:{}", random_hex(16));
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
-    let mut options = crate::auth::begin_passkey_add(
+    let options = crate::auth::begin_passkey_add(
         &mut manager,
         &crate::auth::PasskeyAddClient {
             origin: &rp.origin,
             rp_id: &rp.id,
             principal_id: &principal.principal_id,
-            proof_binding_id,
+            proof_binding_id: &proof_binding_id,
             session_id: launch.context.session_id(),
         },
         &ceremony_id,
     )?;
-    // Picker text follows the name Home currently shows. A missing or damaged
-    // Profile affects only this label, so the stored account name remains usable.
-    let profile = crate::collaboration_profile_authority::load_profile_authority(
-        &state.data_dir,
-        &principal.principal_id,
-        &principal.localhost_root,
-    )
-    .ok()
-    .flatten();
-    let account_name = profile
-        .as_ref()
-        .map(|profile| profile.document().display_name.as_str())
-        .unwrap_or(&principal.display_name);
-    crate::auth::name_passkey_registration(&mut options, account_name, &rp.origin)?;
-    if launch
+    // The ceremony lives in the manager. What follows is auth files: read and
+    // written on a blocking thread, without the manager's lock.
+    drop(manager);
+    let wallet_session = launch
         .context
         .proof_binding_id
         .as_deref()
         .is_some_and(|id| id.starts_with("proof:signin-wallet:"))
-    {
-        let actor = crate::auth::load_active_session_grant(
-            &auth_data_dir,
-            &launch.context.session_id,
-            crate::auth::now_ts(),
-        )?;
-        crate::auth::wallet_signin::remember_passkey_add(
-            &auth_data_dir,
-            &ceremony_id,
-            &actor,
-            proof_binding_id,
-        )?;
-    }
+        .then(|| launch.context.session_id().to_string());
+    let data_dir = state.data_dir.clone();
+    let remembered = ceremony_id.clone();
+    let options = tokio::task::spawn_blocking(move || {
+        let mut options = options;
+        #[cfg(test)]
+        slow_identity_io_for_test(&data_dir);
+        // Picker text follows the name Home currently shows. A missing or damaged
+        // Profile affects only this label, so the stored account name remains usable.
+        let profile = crate::collaboration_profile_authority::load_profile_authority(
+            &data_dir,
+            &principal.principal_id,
+            &principal.localhost_root,
+        )
+        .ok()
+        .flatten();
+        let account_name = profile
+            .as_ref()
+            .map(|profile| profile.document().display_name.as_str())
+            .unwrap_or(&principal.display_name);
+        crate::auth::name_passkey_registration(&mut options, account_name, &rp.origin)?;
+        if let Some(session_id) = wallet_session {
+            let actor = crate::auth::load_active_session_grant(
+                &auth_data_dir,
+                &session_id,
+                crate::auth::now_ts(),
+            )?;
+            crate::auth::wallet_signin::remember_passkey_add(
+                &auth_data_dir,
+                &remembered,
+                &actor,
+                &proof_binding_id,
+            )?;
+        }
+        Ok::<_, anyhow::Error>(options)
+    })
+    .await??;
     Ok(PasskeyBeginResponse {
         schema: "elastos.auth.passkey.add.begin/v1".into(),
         ceremony_id,
@@ -919,27 +994,30 @@ async fn passkey_add_complete_inner(
         )?;
     }
 
-    let manager = state.identity_manager()?;
-    let mut manager = manager.lock().await;
-    let added = crate::auth::complete_passkey_add(
-        &auth_data_dir,
-        &mut manager,
-        &crate::auth::PasskeyAddClient {
-            origin: &rp.origin,
-            rp_id: &rp.id,
-            principal_id: &principal.principal_id,
-            proof_binding_id: &principal.proof_binding_id,
-            session_id: launch.context.session_id(),
-        },
-        &input.ceremony_id,
-        &input.response,
-    )?;
+    let session_id = launch.context.session_id().to_string();
+    let (added, response) = with_identity_manager(state, move |manager| {
+        let added = crate::auth::complete_passkey_add(
+            &auth_data_dir,
+            manager,
+            &crate::auth::PasskeyAddClient {
+                origin: &rp.origin,
+                rp_id: &rp.id,
+                principal_id: &principal.principal_id,
+                proof_binding_id: &principal.proof_binding_id,
+                session_id: &session_id,
+            },
+            &input.ceremony_id,
+            &input.response,
+        )?;
+        Ok((added, input.response))
+    })
+    .await?;
     super::gateway::retire_inactive_walletconnect_attempts(state).await?;
     record_passkey_added_from(
         &state.data_dir,
         headers,
         &added.proof_binding_id,
-        Some(&input.response),
+        Some(&response),
     );
     Ok(PasskeyAddResponse {
         schema: PASSKEY_ADD_RESULT_SCHEMA.into(),
@@ -991,18 +1069,21 @@ async fn owner_recovery_begin_inner(
     let ceremony_id = format!("passkey:owner-recovery:{}", random_hex(16));
     let rp = super::handlers::identity::derive_rp(headers)?;
     let code = owner_recovery_code(headers)?;
-    let manager = state.identity_manager()?;
-    let mut manager = manager.lock().await;
-    let options = crate::auth::begin_owner_recovery(
-        &state.data_dir,
-        &mut manager,
-        &crate::auth::OwnerRecoveryClient {
-            origin: &rp.origin,
-            rp_id: &rp.id,
-            code: &code,
-        },
-        &ceremony_id,
-    )?;
+    let data_dir = state.data_dir.clone();
+    let begun = ceremony_id.clone();
+    let options = with_identity_manager(state, move |manager| {
+        crate::auth::begin_owner_recovery(
+            &data_dir,
+            manager,
+            &crate::auth::OwnerRecoveryClient {
+                origin: &rp.origin,
+                rp_id: &rp.id,
+                code: &code,
+            },
+            &begun,
+        )
+    })
+    .await?;
     Ok(PasskeyBeginResponse {
         schema: "elastos.auth.passkey.register.begin/v1".into(),
         ceremony_id,
@@ -1052,16 +1133,30 @@ async fn owner_recovery_complete_inner(
     // Recovery revokes every session of the records it replaces; their
     // people's cached frame shells go with them.
     let replaced = principals_of_root(&state.data_dir, &kit.principal_id, &kit.localhost_root)?;
-    let manager = state.identity_manager()?;
-    let mut manager = manager.lock().await;
-    let grant = crate::auth::complete_owner_recovery(
-        &state.data_dir,
-        &mut manager,
-        &client,
-        &input.ceremony_id,
-        &input.response,
-        &kit,
-    );
+    let data_dir = state.data_dir.clone();
+    let (origin, rp_id) = (rp.origin.clone(), rp.id.clone());
+    let OwnerRecoveryCompleteRequest {
+        ceremony_id,
+        response,
+        ..
+    } = input;
+    let (grant, response) = with_identity_manager(state, move |manager| {
+        let client = crate::auth::OwnerRecoveryClient {
+            origin: &origin,
+            rp_id: &rp_id,
+            code: &code,
+        };
+        let grant = crate::auth::complete_owner_recovery(
+            &data_dir,
+            manager,
+            &client,
+            &ceremony_id,
+            &response,
+            &kit,
+        );
+        Ok((grant, response))
+    })
+    .await?;
     // `replaced` names the Kit's principal, which is also the new grant's. The
     // drop runs on an error too: a save can fail after the auth file was
     // written, and a needless drop only mints a shell again.
@@ -1074,9 +1169,8 @@ async fn owner_recovery_complete_inner(
         &state.data_dir,
         headers,
         &grant.proof_binding_id,
-        Some(&input.response),
+        Some(&response),
     );
-    drop(manager);
     passkey_response_for_grant(state, grant)
 }
 
@@ -1551,35 +1645,58 @@ async fn passkey_revoke_scoped_inner(
     let actor_proof_binding_id = actor.proof_binding_id.as_str();
     // The identity lock serializes every credential-store change with the one
     // auth write that checks and revokes.
-    let manager = state.identity_manager()?;
-    let manager = manager.lock().await;
-    let removed_credentials: Vec<_> = crate::auth::list_passkey_principals(&state.data_dir)?
-        .into_iter()
-        .filter(|p| {
-            if request.remove_account {
-                p.principal_id == account_id
-            } else {
-                p.proof_binding_id == proof_binding_id
-            }
-        })
-        .filter_map(|p| p.proof_binding.passkey.map(|k| k.credential_id))
-        .collect();
+    // Both locks are awaited here; the file work under them runs on blocking
+    // threads, so no executor thread waits on the disk.
+    let manager = state.identity_manager()?.lock_owned().await;
+    let remove_account = request.remove_account;
+    let (data_dir, listed_account, listed_proof) = (
+        state.data_dir.clone(),
+        account_id.to_string(),
+        proof_binding_id.clone(),
+    );
+    let (manager, removed_credentials) = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        slow_identity_io_for_test(&data_dir);
+        let removed: Vec<_> = crate::auth::list_passkey_principals(&data_dir)?
+            .into_iter()
+            .filter(|p| {
+                if remove_account {
+                    p.principal_id == listed_account
+                } else {
+                    p.proof_binding_id == listed_proof
+                }
+            })
+            .filter_map(|p| p.proof_binding.passkey.map(|k| k.credential_id))
+            .collect();
+        Ok::<_, anyhow::Error>((manager, removed))
+    })
+    .await??;
     let now = crate::auth::now_ts();
     // An Inbox approval reads the owner's role under this same gate. It is
     // held only around the revoke and dropped before any await below.
     let gate = super::gateway::grant_answer_gate().lock().await;
-    let revoked = crate::auth::revoke_passkey_for_actor_approved(
+    let (approval_state, approval_headers, approval_context) =
+        (state.clone(), headers.clone(), context.clone());
+    let (approval_proof, approval_account, approval_actor) = (
+        proof_binding_id.clone(),
+        account_id.to_string(),
+        actor_proof_binding_id.to_string(),
+    );
+    let revoked = tokio::task::spawn_blocking(move || {
+        let (state, headers, context) = (&approval_state, &approval_headers, &approval_context);
+        let (proof_binding_id, account_id) = (&approval_proof, approval_account.as_str());
+        let revoked = crate::auth::revoke_passkey_for_actor_approved(
         &state.data_dir,
         context.principal_id(),
-        actor_proof_binding_id,
+        &approval_actor,
         crate::auth::PasskeyRemovalTarget {
-            proof_binding_id: &proof_binding_id,
+            proof_binding_id,
             account_id,
-            remove_account: request.remove_account,
+            remove_account,
         },
         now,
         || {
-            if request.remove_account {
+            if remove_account {
                 let launch = require_home_launch_token_binding(
                     &state.data_dir,
                     headers,
@@ -1601,15 +1718,18 @@ async fn passkey_revoke_scoped_inner(
                 wallet_session_approval(
                     state,
                     headers,
-                    &context,
+                    context,
                     "auth.passkey.remove",
                     &json!({"proof_binding_id":proof_binding_id}),
                 )
             }
         },
-    )?;
-    drop(gate);
-    drop(manager);
+    );
+        drop(gate);
+        drop(manager);
+        revoked
+    })
+    .await??;
     // The revocation is committed: the revoked person's cached frame shells go
     // now, before any later step that can fail returns its error.
     super::gateway::drop_frame_shells_for(&revoked.principal_id).await;
@@ -1639,14 +1759,16 @@ async fn passkey_revoke_scoped_inner(
         }
         // The credential follows the committed revocation; when an earlier
         // attempt already removed it, there is nothing left to do.
-        let manager = state.identity_manager()?;
-        let mut manager = manager.lock().await;
-        for credential in manager.credentials() {
-            if removed_credentials.contains(&credential.credential_id) {
-                manager.revoke_credential(&credential.credential_id)?;
+        let removed = removed_credentials.clone();
+        with_identity_manager(state, move |manager| {
+            for credential in manager.credentials() {
+                if removed.contains(&credential.credential_id) {
+                    manager.revoke_credential(&credential.credential_id)?;
+                }
             }
-        }
-        drop(manager);
+            Ok(())
+        })
+        .await?;
         let actor = context.principal_id().to_string();
         crate::auth::append_audit_event(
             &state.data_dir,
@@ -4561,22 +4683,30 @@ async fn passkey_register_begin_inner(
 ) -> anyhow::Result<PasskeyBeginResponse<Option<CreationOptions>>> {
     let ceremony_id = format!("passkey:register:{}", random_hex(16));
     let rp = super::handlers::identity::derive_rp(headers)?;
-    let manager = state.identity_manager()?;
-    let mut manager = manager.lock().await;
     let claimant = owner_claim(headers)?.unwrap_or_default();
-    if let Some((ceremony_id, options)) = crate::auth::begin_owner_enrollment_with_intent(
-        &state.data_dir,
-        &mut manager,
-        &crate::auth::OwnerAdmission {
-            origin: &rp.origin,
-            rp_id: &rp.id,
-            claimant: &claimant,
-            loopback: local_first_owner,
-        },
-        &ceremony_id,
-        intent,
-        crate::auth::now_ts(),
-    )? {
+    let (data_dir, owner_rp, owner_ceremony, owner_intent) = (
+        state.data_dir.clone(),
+        rp.clone(),
+        ceremony_id.clone(),
+        intent.cloned(),
+    );
+    let begun = with_identity_manager(state, move |manager| {
+        crate::auth::begin_owner_enrollment_with_intent(
+            &data_dir,
+            manager,
+            &crate::auth::OwnerAdmission {
+                origin: &owner_rp.origin,
+                rp_id: &owner_rp.id,
+                claimant: &claimant,
+                loopback: local_first_owner,
+            },
+            &owner_ceremony,
+            owner_intent.as_ref(),
+            crate::auth::now_ts(),
+        )
+    })
+    .await?;
+    if let Some((ceremony_id, options)) = begun {
         return Ok(PasskeyBeginResponse {
             schema: "elastos.auth.passkey.register.begin/v1".into(),
             ceremony_id,
@@ -4584,10 +4714,7 @@ async fn passkey_register_begin_inner(
             guest_client_cookie: None,
         });
     }
-    drop(manager);
     require_passkey_registration_allowed(state)?;
-    let manager = state.identity_manager()?;
-    let mut manager = manager.lock().await;
     let (options, guest_client_cookie) = if let Some(intent) = intent {
         if !local_first_owner && !rp.origin.starts_with("https://") {
             return Err(crate::auth::OwnerEnrollmentDenied.into());
@@ -4596,17 +4723,27 @@ async fn passkey_register_begin_inner(
         // This client claim has its own cookie namespace and no operator meaning.
         let claim = guest_registration_client_claim(headers, &rp.origin)?
             .unwrap_or_else(|| zeroize::Zeroizing::new(crate::auth::random_secret_hex()));
-        let options = crate::auth::begin_guest_registration(
-            &state.data_dir,
-            &mut manager,
-            &crate::auth::GuestRegistrationClient {
-                origin: &rp.origin,
-                rp_id: &rp.id,
-                client_claim: &claim,
-            },
-            &ceremony_id,
-            intent,
-        )?;
+        let (data_dir, guest_rp, guest_ceremony, guest_intent) = (
+            state.data_dir.clone(),
+            rp.clone(),
+            ceremony_id.clone(),
+            intent.clone(),
+        );
+        let (options, claim) = with_identity_manager(state, move |manager| {
+            let options = crate::auth::begin_guest_registration(
+                &data_dir,
+                manager,
+                &crate::auth::GuestRegistrationClient {
+                    origin: &guest_rp.origin,
+                    rp_id: &guest_rp.id,
+                    client_claim: &claim,
+                },
+                &guest_ceremony,
+                &guest_intent,
+            )?;
+            Ok((options, claim))
+        })
+        .await?;
         let mut cookie = HeaderValue::from_str(&format!(
             "{}={}; Path=/; HttpOnly; SameSite=Strict{}",
             guest_registration_cookie_name(&rp.origin),
@@ -4620,8 +4757,17 @@ async fn passkey_register_begin_inner(
         cookie.set_sensitive(true);
         (options, Some(cookie))
     } else {
-        let mut options = manager.begin_principal_registration(&ceremony_id, &rp.id, &rp.origin)?;
-        crate::auth::name_passkey_registration(&mut options, "Guest", &rp.origin)?;
+        let (guest_rp, guest_ceremony) = (rp.clone(), ceremony_id.clone());
+        let options = with_identity_manager(state, move |manager| {
+            let mut options = manager.begin_principal_registration(
+                &guest_ceremony,
+                &guest_rp.id,
+                &guest_rp.origin,
+            )?;
+            crate::auth::name_passkey_registration(&mut options, "Guest", &guest_rp.origin)?;
+            Ok(options)
+        })
+        .await?;
         (options, None)
     };
     Ok(PasskeyBeginResponse {
@@ -4639,37 +4785,38 @@ async fn passkey_register_complete_inner(
     local_first_owner: bool,
 ) -> anyhow::Result<PasskeyVerifyResponse> {
     let rp = super::handlers::identity::derive_rp(headers)?;
-    let manager = state.identity_manager()?;
-    let mut manager = manager.lock().await;
     let claimant = owner_claim(headers)?.unwrap_or_default();
-    if let Some(name) = &input.profile_display_name {
-        crate::collaboration_profile_authority::validate_profile_authority_update(
-            &state.data_dir,
-            name,
-            None,
-        )?;
-    }
-    if let Some(grant) = crate::auth::complete_owner_enrollment_with_intent(
-        &state.data_dir,
-        &mut manager,
-        &crate::auth::OwnerAdmission {
-            origin: &rp.origin,
-            rp_id: &rp.id,
-            claimant: &claimant,
-            loopback: local_first_owner,
-        },
-        &input.ceremony_id,
-        input.response.as_ref(),
-        crate::auth::OwnerEnrollmentCompletion {
-            intent: input.intent.as_ref(),
-            names: crate::auth::OwnerEnrollmentNames {
-                display_name: input.display_name.as_deref(),
-                profile_display_name: input.profile_display_name.as_deref(),
+    let (data_dir, owner_rp) = (state.data_dir.clone(), rp.clone());
+    let (owner_grant, input) = with_identity_manager(state, move |manager| {
+        if let Some(name) = &input.profile_display_name {
+            crate::collaboration_profile_authority::validate_profile_authority_update(
+                &data_dir, name, None,
+            )?;
+        }
+        let grant = crate::auth::complete_owner_enrollment_with_intent(
+            &data_dir,
+            manager,
+            &crate::auth::OwnerAdmission {
+                origin: &owner_rp.origin,
+                rp_id: &owner_rp.id,
+                claimant: &claimant,
+                loopback: local_first_owner,
             },
-        },
-        crate::auth::now_ts(),
-    )? {
-        drop(manager);
+            &input.ceremony_id,
+            input.response.as_ref(),
+            crate::auth::OwnerEnrollmentCompletion {
+                intent: input.intent.as_ref(),
+                names: crate::auth::OwnerEnrollmentNames {
+                    display_name: input.display_name.as_deref(),
+                    profile_display_name: input.profile_display_name.as_deref(),
+                },
+            },
+            crate::auth::now_ts(),
+        )?;
+        Ok((grant, input))
+    })
+    .await?;
+    if let Some(grant) = owner_grant {
         record_passkey_added_from(
             &state.data_dir,
             headers,
@@ -4678,50 +4825,58 @@ async fn passkey_register_complete_inner(
         );
         return passkey_response_for_grant(state, grant);
     }
-    drop(manager);
     require_passkey_registration_allowed(state)?;
-    let manager = state.identity_manager()?;
-    let mut manager = manager.lock().await;
-    if let Some(intent) = &input.intent {
+    if input.intent.is_some() {
         let claim = guest_registration_client_claim(headers, &rp.origin)?
             .ok_or(crate::auth::OwnerEnrollmentDenied)?;
-        let grant = crate::auth::complete_guest_registration(
+        let (data_dir, guest_rp) = (state.data_dir.clone(), rp.clone());
+        let (grant, input) = with_identity_manager(state, move |manager| {
+            let intent = input
+                .intent
+                .as_ref()
+                .ok_or(crate::auth::OwnerEnrollmentDenied)?;
+            let grant = crate::auth::complete_guest_registration(
+                &data_dir,
+                manager,
+                &crate::auth::GuestRegistrationClient {
+                    origin: &guest_rp.origin,
+                    rp_id: &guest_rp.id,
+                    client_claim: &claim,
+                },
+                &input.ceremony_id,
+                input
+                    .response
+                    .as_ref()
+                    .ok_or(crate::auth::OwnerEnrollmentDenied)?,
+                intent,
+            )?;
+            Ok((grant, input))
+        })
+        .await?;
+        record_passkey_added_from(
             &state.data_dir,
-            &mut manager,
-            &crate::auth::GuestRegistrationClient {
-                origin: &rp.origin,
-                rp_id: &rp.id,
-                client_claim: &claim,
-            },
+            headers,
+            &grant.proof_binding_id,
+            input.response.as_ref(),
+        );
+        return passkey_response_for_grant(state, grant);
+    }
+    let registered_rp = rp.clone();
+    let (credential, origin, user_verified, input) = with_identity_manager(state, move |manager| {
+        let outcome = manager.complete_registration(
             &input.ceremony_id,
             input
                 .response
                 .as_ref()
                 .ok_or(crate::auth::OwnerEnrollmentDenied)?,
-            intent,
+            &registered_rp.id,
+            &registered_rp.origin,
         )?;
-        drop(manager);
-        record_passkey_added_from(
-            &state.data_dir,
-            headers,
-            &grant.proof_binding_id,
-            input.response.as_ref(),
-        );
-        return passkey_response_for_grant(state, grant);
-    }
-    let outcome = manager.complete_registration(
-        &input.ceremony_id,
-        input
-            .response
-            .as_ref()
-            .ok_or(crate::auth::OwnerEnrollmentDenied)?,
-        &rp.id,
-        &rp.origin,
-    )?;
-    let credential = outcome.credential.clone();
-    let origin = outcome.origin.clone();
-    let user_verified = outcome.user_verified;
-    drop(manager);
+        let credential = outcome.credential.clone();
+        let origin = outcome.origin.clone();
+        Ok((credential, origin, outcome.user_verified, input))
+    })
+    .await?;
     let grant = crate::auth::grant_passkey_session(
         &state.data_dir,
         crate::auth::PasskeySessionRequest {
@@ -4808,17 +4963,25 @@ async fn passkey_authenticate_complete_inner(
     input: PasskeyAuthenticateCompleteRequest,
 ) -> anyhow::Result<PasskeyVerifyResponse> {
     let rp = super::handlers::identity::derive_rp(headers)?;
-    let manager = state.identity_manager()?;
-    let mut manager = manager.lock().await;
-    let outcome =
-        manager.complete_authentication(&input.ceremony_id, &input.response, &rp.id, &rp.origin)?;
-    let credential = outcome.credential.clone();
-    let origin = outcome.origin.clone();
-    let user_verified = outcome.user_verified;
-    drop(manager);
+    let (user_id, credential, origin, user_verified) =
+        with_identity_manager(state, move |manager| {
+            let outcome = manager.complete_authentication(
+                &input.ceremony_id,
+                &input.response,
+                &rp.id,
+                &rp.origin,
+            )?;
+            Ok((
+                outcome.user_id.clone(),
+                outcome.credential.clone(),
+                outcome.origin.clone(),
+                outcome.user_verified,
+            ))
+        })
+        .await?;
     issue_named_passkey_session_grant(
         state,
-        &outcome.user_id,
+        &user_id,
         &credential,
         &origin,
         user_verified,
@@ -5936,6 +6099,100 @@ mod tests {
     }
 
     #[cfg(unix)]
+    static IDENTITY_FAULTS: std::sync::Mutex<
+        BTreeMap<std::path::PathBuf, crate::auth::OwnerEnrollmentTestFault>,
+    > = std::sync::Mutex::new(BTreeMap::new());
+
+    // Auth owns the existing fault hook. Plant it on the thread that does
+    // the file work, retaining the same interrupted-write assertions.
+    #[cfg(unix)]
+    struct IdentityIoFault(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl IdentityIoFault {
+        fn new(data_dir: &std::path::Path, fault: crate::auth::OwnerEnrollmentTestFault) -> Self {
+            let key = crate::auth_state_files::home_key(data_dir);
+            IDENTITY_FAULTS.lock().unwrap().insert(key.clone(), fault);
+            Self(key)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for IdentityIoFault {
+        fn drop(&mut self) {
+            IDENTITY_FAULTS.lock().unwrap().remove(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn apply_identity_fault_for_test(data_dir: &std::path::Path) {
+        let fault = IDENTITY_FAULTS
+            .lock()
+            .unwrap()
+            .remove(&crate::auth_state_files::home_key(data_dir));
+        if let Some(fault) = fault {
+            crate::auth::fail_owner_enrollment_once_for_test(data_dir, fault);
+        }
+    }
+
+    /// Auth file work under the sign-in manager runs off the executor. On a
+    /// one-thread runtime a sibling task keeps running while a status read
+    /// and an owner-recovery begin wait on a slow disk; on a worker thread it
+    /// would not run at all until they finished.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_sign_in_file_work_leaves_the_executor_running() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let state = test_gateway_state(temp.path());
+        state.identity_manager().unwrap();
+        let ticks = std::sync::Arc::new(AtomicUsize::new(0));
+        let ticker = {
+            let ticks = ticks.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        tokio::task::yield_now().await;
+        struct SlowIdentityIo(std::path::PathBuf);
+        impl Drop for SlowIdentityIo {
+            fn drop(&mut self) {
+                SLOW_IDENTITY_IO.lock().unwrap().remove(&self.0);
+            }
+        }
+        let slow = SlowIdentityIo(crate::auth_state_files::home_key(temp.path()));
+        SLOW_IDENTITY_IO
+            .lock()
+            .unwrap()
+            .insert(slow.0.clone(), std::time::Duration::from_millis(300));
+
+        let before = ticks.load(Ordering::SeqCst);
+        let _status = passkey_status(State(state.clone())).await;
+        let during_status = ticks.load(Ordering::SeqCst) - before;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(OWNER_RECOVERY_HEADER, HeaderValue::from_static("not-armed"));
+        let before = ticks.load(Ordering::SeqCst);
+        let begin = owner_recovery_begin_inner(&state, &headers).await;
+        let during_begin = ticks.load(Ordering::SeqCst) - before;
+
+        drop(slow);
+        ticker.abort();
+        assert!(begin.is_err(), "no owner recovery is armed on this Home");
+        assert!(
+            during_status >= 5,
+            "the sibling task ran {during_status} times during a 300 ms status read"
+        );
+        assert!(
+            during_begin >= 5,
+            "the sibling task ran {during_begin} times during a 300 ms recovery begin"
+        );
+    }
+
+    #[cfg(unix)]
     fn test_gateway_state(data_dir: &std::path::Path) -> GatewayState {
         GatewayState {
             provider_registry: None,
@@ -6502,10 +6759,18 @@ mod tests {
                         .sessions
                         .is_empty());
                 }
-                crate::auth::fail_owner_enrollment_once_for_test(
-                    root.path(),
-                    crate::auth::OwnerEnrollmentTestFault::AfterCredential,
-                );
+                let _fault = if direct {
+                    crate::auth::fail_owner_enrollment_once_for_test(
+                        root.path(),
+                        crate::auth::OwnerEnrollmentTestFault::AfterCredential,
+                    );
+                    None
+                } else {
+                    Some(IdentityIoFault::new(
+                        root.path(),
+                        crate::auth::OwnerEnrollmentTestFault::AfterCredential,
+                    ))
+                };
                 let failed = app
                     .oneshot(request("/complete", &cookie, &ceremony, body))
                     .await
@@ -7283,7 +7548,7 @@ mod tests {
                 .credentials()
                 .is_empty());
 
-            crate::auth::fail_owner_enrollment_once_for_test(
+            let _fault = IdentityIoFault::new(
                 root.path(),
                 crate::auth::OwnerEnrollmentTestFault::AfterTerminal,
             );
@@ -13513,7 +13778,7 @@ mod tests {
         let begin = begin_passkey_add_for(&state, &owner, approval)
             .await
             .unwrap();
-        crate::auth::fail_owner_enrollment_once_for_test(
+        let _fault = IdentityIoFault::new(
             temp.path(),
             crate::auth::OwnerEnrollmentTestFault::AfterCredential,
         );

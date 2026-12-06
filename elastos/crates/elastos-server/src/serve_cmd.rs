@@ -306,6 +306,7 @@ pub async fn run_serve(
                     &shutdown_registry,
                 )
                 .await;
+                elastos_server::resource_bridge::flush_component_invoke_audit_writers().await;
                 if result.is_ok() {
                     println!("MicroVM stopped.");
                 }
@@ -337,6 +338,7 @@ pub async fn run_serve(
                     &infra.provider_registry,
                 )
                 .await;
+                elastos_server::resource_bridge::flush_component_invoke_audit_writers().await;
                 if let Some(service) = collaboration_service.as_mut() {
                     service.shutdown().await?;
                 }
@@ -558,6 +560,8 @@ pub async fn run_serve(
         &shutdown_registry,
     )
     .await;
+    // Queued Bus-call audit records are written before the process exits.
+    elastos_server::resource_bridge::flush_component_invoke_audit_writers().await;
     drop(shutdown_registry);
     drop(provider_runtime);
     let collaboration_shutdown = async {

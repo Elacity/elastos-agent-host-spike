@@ -54,6 +54,25 @@ pub(crate) fn release_planted_host_panic() {
     HOST_PANIC_RELEASE.store(true, Ordering::Release);
 }
 
+/// Test only: a component folder start's walk of these folders takes this
+/// long, as a large folder on a busy disk would.
+#[cfg(test)]
+static SLOW_FOLDER_WALK: StdMutex<std::collections::BTreeMap<PathBuf, std::time::Duration>> =
+    StdMutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn slow_folder_walk_for_test(path: &Path) {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let delay = SLOW_FOLDER_WALK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&path)
+        .copied();
+    if let Some(delay) = delay {
+        std::thread::sleep(delay);
+    }
+}
+
 #[cfg(test)]
 fn take_planted_host_panic() -> bool {
     let planted = PLANT_HOST_PANIC.swap(false, Ordering::AcqRel);
@@ -4264,27 +4283,36 @@ impl Runtime {
         // Other folder starts keep the pinned-bundle admission rule.
         #[cfg(unix)]
         let closed_release = if let (Some(data), Some(cid), Some(left)) =
-            (folder_data_dir.as_deref(), folder_cid, folder_left)
+            (folder_data_dir.clone(), folder_cid, folder_left)
         {
-            let pins = crate::setup::installed_launch_release_pins(data)
-                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
-            if let Some(pins) = pins.filter(|pins| pins.member(data, path)) {
+            // The closure walk reads and hashes every requirement: on a
+            // blocking thread, with the same refusals as before.
+            let (path, name, root_manifest) = (
+                path.to_path_buf(),
+                manifest.name.clone(),
+                manifest_bytes.clone(),
+            );
+            tokio::task::spawn_blocking(move || -> std::result::Result<bool, String> {
+                let pins = crate::setup::installed_launch_release_pins(&data)
+                    .map_err(|error| error.to_string())?;
+                let Some(pins) = pins.filter(|pins| pins.member(&data, &path)) else {
+                    return Ok(false);
+                };
                 bundle_admission::judge_release_closure(
                     &cid.to_string(),
-                    &manifest.name,
-                    &manifest_bytes,
-                    &pins
-                        .trust()
-                        .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
+                    &name,
+                    &root_manifest,
+                    &pins.trust().map_err(|error| error.to_string())?,
                     left,
-                    data,
+                    &data,
                     bundle_admission::RequirementRelease::Pins(&pins),
                 )
-                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
-                true
-            } else {
-                false
-            }
+                .map_err(|error| error.to_string())?;
+                Ok(true)
+            })
+            .await
+            .map_err(|err| ElastosError::Io(std::io::Error::other(err)))?
+            .map_err(ElastosError::InvalidManifest)?
         } else {
             false
         };
@@ -4419,14 +4447,23 @@ impl Runtime {
             }
         };
         before_walk(path);
-        let walked = bundle_admission::walk_folder(path, bundle_admission::BUNDLE_WALK_BUDGET)
-            .map_err(|refusal| {
-                ElastosError::InvalidManifest(format!(
-                    "Folder {} is not a bundle a folder start accepts: {}",
-                    path.display(),
-                    refusal
-                ))
-            })?;
+        // The walk reads and hashes up to the staging budget: on a blocking
+        // thread, so the executor keeps serving other requests meanwhile.
+        let walk_path = path.to_path_buf();
+        let walked = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            slow_folder_walk_for_test(&walk_path);
+            bundle_admission::walk_folder(&walk_path, bundle_admission::BUNDLE_WALK_BUDGET)
+        })
+        .await
+        .map_err(|err| ElastosError::Io(std::io::Error::other(err)))?
+        .map_err(|refusal| {
+            ElastosError::InvalidManifest(format!(
+                "Folder {} is not a bundle a folder start accepts: {}",
+                path.display(),
+                refusal
+            ))
+        })?;
         #[cfg(unix)]
         let left =
             bundle_admission::budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report);
@@ -4494,7 +4531,13 @@ impl Runtime {
     /// bytes recompute to it and whose signature passes this Home's check.
     async fn by_cid_slot_accepts(&self, data_dir: &Path, cid: &LabCid) -> bool {
         let slot = bundle_admission::bundle_slot(data_dir, cid);
-        let Ok(bundle) = checked_bundle_within(&slot, bundle_admission::BUNDLE_WALK_BUDGET) else {
+        // The slot walk hashes up to the staging budget, off the executor and
+        // before the verifier's read lock is taken.
+        let walked = tokio::task::spawn_blocking(move || {
+            checked_bundle_within(&slot, bundle_admission::BUNDLE_WALK_BUDGET)
+        })
+        .await;
+        let Ok(Ok(bundle)) = walked else {
             return false;
         };
         if bundle.cid() != *cid {
@@ -8288,6 +8331,82 @@ pub(crate) mod tests {
         assert_eq!(signer, Signer::Key { did });
     }
 
+    /// A component folder start walks and hashes its folder off the executor.
+    /// On this one-thread runtime a sibling task keeps running through a
+    /// 300 ms walk; a walk on the worker would stop it until the walk ended.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_folder_start_walk_leaves_the_executor_running() {
+        let (runtime, temp_dir) = component_runtime().await;
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[72; 32]);
+        runtime
+            .configure_capsule_admission(
+                temp_dir.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let capsule_dir = temp_dir.path().join("capsule");
+        signed_component_folder(&capsule_dir, "slow-walk", &key);
+        crate::setup::record_install_cid(temp_dir.path(), &capsule_dir, &capsule_dir);
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = {
+            let ticks = ticks.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        tokio::task::yield_now().await;
+        struct SlowFolderWalk(PathBuf);
+        impl Drop for SlowFolderWalk {
+            fn drop(&mut self) {
+                SLOW_FOLDER_WALK.lock().unwrap().remove(&self.0);
+            }
+        }
+        let slow = SlowFolderWalk(capsule_dir.canonicalize().unwrap());
+        SLOW_FOLDER_WALK
+            .lock()
+            .unwrap()
+            .insert(slow.0.clone(), std::time::Duration::from_millis(300));
+        let at_walk = Arc::new(AtomicUsize::new(usize::MAX));
+        let after_walk = Arc::new(AtomicUsize::new(usize::MAX));
+        let launched = runtime
+            .run_local_with_signer_observed(
+                &capsule_dir,
+                Vec::new(),
+                {
+                    let (ticks, at_walk) = (ticks.clone(), at_walk.clone());
+                    move |_| at_walk.store(ticks.load(Ordering::SeqCst), Ordering::SeqCst)
+                },
+                {
+                    let (ticks, after_walk) = (ticks.clone(), after_walk.clone());
+                    move |_| after_walk.store(ticks.load(Ordering::SeqCst), Ordering::SeqCst)
+                },
+            )
+            .await;
+        drop(slow);
+        ticker.abort();
+        launched.expect("the walked folder still starts");
+        let (at_walk, after_walk) = (
+            at_walk.load(Ordering::SeqCst),
+            after_walk.load(Ordering::SeqCst),
+        );
+        assert!(
+            at_walk != usize::MAX && after_walk != usize::MAX,
+            "one gate walk"
+        );
+        assert!(
+            after_walk - at_walk >= 5,
+            "the sibling task ran {} times during a 300 ms folder walk",
+            after_walk - at_walk
+        );
+    }
+
     /// The manifest the gate judges is the one the gate's walk read, not the
     /// one the caller read before the walk. The test replaces `capsule.json`
     /// right before the walk, as another process could, with a manifest of the
@@ -9746,6 +9865,7 @@ pub(crate) mod tests {
 
         // The bridge persists the principal and session of the component
         // invocation, independently of the capability-use audit below.
+        crate::resource_bridge::flush_component_invoke_audit(&data_dir).await;
         let completed: Vec<_> = crate::auth::load_auth_state(&data_dir)
             .unwrap()
             .audit
