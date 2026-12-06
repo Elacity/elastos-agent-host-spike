@@ -119,4 +119,6 @@
 # The bridge keeps the child owner and reaper and keeps neither pipe end.
 # Measured 5 Dec 2026.
 # +18: N05 refuses closed writes and transfers after shutdown starts, including cancellation; CTO-approved growth, measured 5 Dec 2026.
-14269
+# +196: S3a keeps Linux worker forks on one Home-lifetime launcher thread,
+# transfers launch ownership, and reaps undelivered children. Measured 6 Dec 2026.
+14465
