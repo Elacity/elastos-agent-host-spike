@@ -926,12 +926,18 @@ mod tests {
     }
 
     fn install_signed_node(data: &Path, node: &Path) {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
         let relative = "libexec/browser/node/fixture";
         let binary = data.join(relative).join("bin/node");
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        fs::copy(node, &binary).unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_support::write_from_child(
+            &binary,
+            format!(
+                "#!/bin/sh\nexec {} \"$@\"\n",
+                crate::install_transaction::shell_quote_path(node)
+            ),
+            0o700,
+        );
         symlink(&binary, data.join("bin/node")).unwrap();
         let digest = format!(
             "sha256:{:x}",
@@ -955,10 +961,11 @@ mod tests {
 
     fn configure_refuses_changed_node(data: &Path, platform: &str) {
         let binary = data.join("libexec/browser/node/fixture/bin/node");
-        let signed_bytes = fs::read(&binary).unwrap();
-        fs::write(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+        let backup = binary.with_file_name("node.signed");
+        fs::rename(&binary, &backup).unwrap();
+        crate::test_support::write_from_child(&binary, b"#!/bin/sh\nexit 0\n", 0o700);
         let result = configure(data, platform, true);
-        fs::write(&binary, signed_bytes).unwrap();
+        fs::rename(&backup, &binary).unwrap();
         let error = result.unwrap_err();
         assert!(
             format!("{error:#}").contains("signed release digest"),
