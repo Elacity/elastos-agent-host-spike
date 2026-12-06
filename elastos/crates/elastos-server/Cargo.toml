@@ -10,8 +10,8 @@ name = "elastos"
 path = "src/main.rs"
 
 [dependencies]
+exit-provider = { path = "../../../capsules/exit-provider", default-features = false }
 elastos-runtime = { path = "../elastos-runtime" }
-elastos-namespace = { path = "../elastos-namespace" }
 elastos-bundle-identity = { path = "../elastos-bundle-identity" }
 elastos-common = { path = "../elastos-common" }
 elastos-storage = { path = "../elastos-storage" }
@@ -21,6 +21,20 @@ elastos-identity = { path = "../elastos-identity" }
 elastos-wallet-contract = { path = "../elastos-wallet-contract" }
 elastos-protected-content-runtime = { path = "../elastos-protected-content-runtime" }
 elastos-protected-content-rights = { path = "../elastos-protected-content-rights" }
+# Promoted from dev-dependencies for ONE item: `framed_chunk_ranges_v1`, the
+# pure header-length/plaintext-length arithmetic that says where each framed
+# chunk of a sealed `object.epc1` starts and ends. The Runtime slices one such
+# chunk out of a published object and must not re-derive the sealer's own byte
+# ranges by hand.
+#
+# The scope of the promotion is deliberately narrow and is enforced by review,
+# not by the manifest: `framed_chunk_ranges_v1` takes two integers, holds no
+# key material and performs no cryptography, and it is the ONLY item of this
+# crate that non-test `elastos-server` code may call. Sealing
+# (`PayloadSealerV1`) and decryption (`PayloadChunkDecrypterV1`) stay in the
+# protect/decrypt provider capsules -- calling either from this process would
+# put content keys in the Runtime's address space and must be refused.
+elastos-protected-content-custody = { path = "../elastos-protected-content-custody" }
 elastos-protected-content-provider-contracts = { path = "../elastos-protected-content-provider-contracts" }
 elastos-protected-content-contracts = { path = "../elastos-protected-content-contracts" }
 elastos-model-contract = { path = "../elastos-model-contract" }
@@ -34,6 +48,7 @@ axum-server = { version = "0.8", features = ["tls-rustls"] }
 # ELASTOS_TLS_PQ=off keeps X25519, SECP256R1, then SECP384R1, on the process provider.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 webpki-roots = "1"
+x509-parser = "=0.18.1"
 
 # HTTP client. Product builders pass our aws-lc-rs ClientConfig explicitly via
 # `ClientBuilder::use_preconfigured_tls` (see `crate::tls_provider`).
@@ -46,6 +61,8 @@ clap = { version = "4.0", features = ["derive"] }
 
 # Async runtime
 tokio = { version = "1.0", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", features = ["sink"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -85,15 +102,14 @@ qrcodegen = "1.8"
 # CID validation (for share URI parsing)
 cid = "0.11"
 
-# DID key encoding (base58)
-bs58 = "0.5"
-
 # Base64 encoding (for ipfs-provider bridge)
 base64 = "0.22"
 
 # Ed25519 signing (for provenance attestations)
 ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
-
+# Keep X25519 private keys zeroized on drop independently of Carrier's other
+# dependency features. x-wing's X25519 is the x25519-dalek 3 generation.
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
 # Directory helpers
 dirs = "5.0"
 
@@ -109,25 +125,38 @@ tar = "0.4"
 zip = { version = "9.0.4", default-features = false, features = ["deflate-flate2"] }
 libc = "0.2"
 
-# Built-in Carrier transport (P2P for updates, gossip messaging, DHT discovery).
-# These versions form one coordinated generation and must move together.
+# Built-in Carrier transport (P2P for updates and gossip messaging).
+# Keep these exact pins compatible across the full Carrier dependency graph.
 # Enables tls-aws-lc-rs here; product Endpoint::builder calls pass our aws-lc-rs
 # provider explicitly (QUIC and relay TLS). iroh-mdns-address-lookup (via iroh
-# defaults) and distributed-topic-tracker still enable iroh/tls-ring, so the
-# DNS-over-HTTPS resolver path (hickory via iroh-dns/tls-ring) still uses ring;
+# defaults) and iroh-relay's server feature still enable iroh/tls-ring, so the
+# DNS-over-HTTPS resolver path (n0-dns-resolver via iroh-dns/tls-ring) still uses ring;
 # switch when iroh exposes a ring-free DNS feature (see crate::tls_provider).
-iroh = { version = "=1.0.3", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
-iroh-gossip = "=0.101.0"
+iroh = { version = "=1.4.1", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
+iroh-gossip = "=0.102.0"
 iroh-mdns-address-lookup = "=0.4.0"
-distributed-topic-tracker = "=0.3.6"
+iroh-relay = { version = "=1.4.1", features = ["server"] }
 futures-lite = "2.6"
 getrandom = "0.2"
 data-encoding = "2.6"
 custody-provider = { path = "../../../capsules/custody-provider", optional = true }
 
+[build-dependencies]
+url = "2.5"
+
 [dev-dependencies]
+# Match workspace test features when Cargo builds the linked startup example.
+regex-automata = "0.4.18"
 elastos-compute = { path = "../elastos-compute", features = ["test-fixtures", "test-hooks"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+iroh = { version = "=1.4.1", features = ["test-utils", "unstable-net-report"] }
+iroh-relay = { version = "=1.4.1", features = ["server", "test-utils"] }
+noq = { version = "=1.4.0", default-features = false, features = ["runtime-tokio", "rustls"] }
+bs58 = "0.5"
+rcgen = "0.13"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+protected-content-protect-provider = { path = "../../../capsules/protected-content-protect-provider" }
 tokio = { version = "1.0", features = ["full", "test-util"] }
 tempfile = "3.10"
 tower = { version = "0.5", features = ["util"] }
@@ -137,16 +166,32 @@ wat = "=1.254.2"
 elastos-auth = { path = "../elastos-auth" }
 elastos-common = { path = "../elastos-common", features = ["test-fixtures"] }
 elastos-runtime = { path = "../elastos-runtime", features = ["test-hooks"] }
-elastos-protected-content-custody = { path = "../elastos-protected-content-custody" }
-rcgen = "0.13"
+elastos-protected-content-contracts = { path = "../elastos-protected-content-contracts", features = ["test-fixtures"] }
 x-wing = { version = "=0.1.1", features = ["hazmat", "zeroize"] }
 # The rand generation iroh-gossip's membership state machine takes; the
 # Community hub test drives that state machine directly.
 gossip-rand = { package = "rand", version = "0.10", default-features = false, features = ["std_rng"] }
+# The gossip wire encoding, for the neighbour that the actor-wedge test keeps
+# silent after the membership handshake.
+bytes = "1.7"
+postcard = { version = "1", default-features = false, features = ["alloc", "use-std"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# Workspace VZ tests enable these defaults on the shared network dependencies.
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+
+[target.'cfg(unix)'.dev-dependencies]
+# The workspace Runtime tests enable these hooks. Keep fixture builds identical.
+elastos-provider-fence = { path = "../elastos-provider-fence", features = ["test-hooks"] }
 
 [target.'cfg(unix)'.dependencies]
 elastos-crosvm = { path = "../elastos-crosvm" }
 localhost-provider = { path = "../../capsules/localhost-provider" }
+# Safe process, signal and lock calls (ADV-04); exact pin at the locked version (rust-dkms rule 4).
+# Unix only, like every other nix dependency in the workspace (P2-11 Windows build).
+nix = { version = "=0.31.3", default-features = false, features = ["fs", "signal", "user"] }
 
 [features]
 default = ["product-bundle"]

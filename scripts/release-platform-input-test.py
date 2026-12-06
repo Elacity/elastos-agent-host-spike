@@ -18,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -84,6 +85,30 @@ guest_inputs = importlib.util.module_from_spec(_GUEST_SPEC)
 _GUEST_SPEC.loader.exec_module(guest_inputs)
 
 class PlatformInputTest(unittest.TestCase):
+    def test_meeting_point_build_identity_is_complete_and_retained(self):
+        self.assertIsNone(inputs.relay_build_identity({}))
+        origin = "https://meeting.fixture:4433/"
+        expected = {"origin": origin, "spki_sha256": ["ab" * 32, "cd" * 32]}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(inputs, "SOURCE_ROOT", Path(directory)):
+            pin_file = Path(directory) / "carrier-relay-spki-sha256.txt"
+            for empty in ("", "# awaiting approval\n"):
+                pin_file.write_text(empty)
+                with self.assertRaises(ValueError): inputs.relay_build_identity({"ELASTOS_RELEASE_RELAY_URL": origin})
+            pin_file.write_text("# primary, then backup\n" + "AB" * 32 + "\n" + "cd" * 32 + "\n")
+            self.assertEqual(inputs.relay_build_identity({"ELASTOS_RELEASE_RELAY_URL": origin,
+                "ELASTOS_RELEASE_RELAY_SPKI_SHA256": "ef" * 32}), expected)
+        for invalid_origin, pins in ((origin, []), (origin, ["wrong"]), (origin, ["ab" * 32] * 3),
+                                    ("http://meeting.fixture/", expected["spki_sha256"]),
+                                    ("https://user@meeting.fixture/", expected["spki_sha256"]),
+                                    ("https://meeting.fixture/other", expected["spki_sha256"])):
+            with self.assertRaises(ValueError): inputs.relay_identity(invalid_origin, pins)
+        for root in self.bundles.values():
+            receipt = json.loads((root / "platform-input.json").read_text())
+            receipt["carrier_relay"] = expected
+            inputs.verify_receipt_header(receipt)
+            receipt["carrier_relay"] = {**expected, "spki_sha256": ["wrong"]}
+            with self.assertRaises(ValueError): inputs.verify_receipt_header(receipt)
+
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
@@ -1920,11 +1945,22 @@ prepare_release_signing_input "$6/native-inputs" "$7" "$8"
         (unsigned / "signing-input.json").write_bytes(signer.json_bytes(manifest))
         self.write_json(work / "run.json", {
             "run": "123",
+            "input": "N", "platforms": ["aarch64-darwin"],
             "approval": {"path": str(approval_path), "sha256": approval_sha},
             "ci_run": {"id": 456, "url": "https://github.com/elastos/elastos-runtime/actions/runs/456"},
             "channel": "canary", "tag": None,
             "bundle_cid": {"path": str(helper), "sha256": helper_sha},
         })
+        for receipt in (
+            "relay-receipts/seed-input.json",
+            "relay-receipts/aarch64-darwin.N.platform-input.json",
+            "relay-receipts/aarch64-darwin.N1.platform-input.json",
+            "inputs/aarch64-darwin/N/platform-input.json",
+            "unsigned/provenance/aarch64-darwin.receipt.json",
+        ):
+            path = work / receipt
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.write_json(path, {"carrier_relay": None})
         signer_path = (planted / "signer.py").resolve()
         key_path = (planted / "key").resolve()
         signer_path.write_text("# fixture signer\n")
@@ -1936,6 +1972,7 @@ prepare_release_signing_input "$6/native-inputs" "$7" "$8"
         policy_env["PATH"] = str(planted) + os.pathsep + policy_env.get("PATH", "")
         policy_env["RELEASE_WORK"] = str((planted / "work").resolve())
         policy_env["RELEASE_APPROVAL"] = str(approval_path)
+        policy_env["RELEASE_CARRIER_RELAY_URL"] = ""
         signed = timeouts.run_subprocess(
             ["bash", str(repo / "scripts/release-publish.sh"), "policy", version,
              str(signer_path), str(key_path), openssl, str(helper)],

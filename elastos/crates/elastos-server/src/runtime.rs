@@ -5532,6 +5532,22 @@ impl Runtime {
         Ok(())
     }
 
+    /// The signature check alone, for a capsule that is loaded outside the
+    /// Runtime's launch path (`elastos serve`'s first microVM, upstream 2.0.2).
+    /// The same admission rules as a launch; the signer is not returned.
+    /// `manifest_bytes` are the capsule.json bytes the caller already read
+    /// with the bounded, no-symlink reader; the check never reads them again.
+    pub async fn check_capsule_signature(
+        &self,
+        manifest: &CapsuleManifest,
+        path: &Path,
+        manifest_bytes: &[u8],
+    ) -> Result<()> {
+        self.verify_capsule_signature(manifest, path, None, Some(manifest_bytes))
+            .await
+            .map(|_signer| ())
+    }
+
     async fn publisher_keys(&self) -> Vec<ed25519_dalek::VerifyingKey> {
         let data_dir = {
             let unsigned = self.unsigned_capsules.read().await;
@@ -5705,11 +5721,6 @@ impl Runtime {
         provider.stop(handle).await
     }
 
-    /// Check if a capsule type is supported by any provider
-    pub fn supports_capsule_type(&self, capsule_type: &CapsuleType) -> bool {
-        self.get_provider(capsule_type).is_some()
-    }
-
     /// Register a running capsule with the runtime
     ///
     /// This is used by external code (like main.rs for MicroVM capsules) to
@@ -5851,15 +5862,6 @@ impl Runtime {
             marks.requested.insert(agent_id);
         }
         ticket.commit();
-    }
-
-    /// Update a capsule's status
-    pub async fn update_capsule_status(&self, id: &str, status: &str) {
-        let mut capsules = self.running_capsules.write().await;
-        if let Some(info) = capsules.get_mut(id) {
-            info.status = status.to_string();
-            tracing::debug!("Updated capsule {} status to: {}", id, status);
-        }
     }
 
     /// Stop a capsule by its ID, with the reason `user`: the route without a
@@ -8665,6 +8667,26 @@ pub(crate) mod tests {
         )
         .unwrap();
         (runtime, temp_dir, dir, loads)
+    }
+
+    /// Upstream 2.0.2's row, on the fork's launch-route entry
+    /// (`start_local_with_signer` carries the route's grant name).
+    #[tokio::test]
+    async fn runtime_launch_requires_the_authorized_manifest_name() {
+        let (runtime, _temp, dir, loads) = entrypoint_fixture(true).await;
+        std::fs::write(dir.join("rootfs.ext4"), b"vm image bytes").unwrap();
+        // Runtime requires the manifest name authorized by the route.
+        let error = runtime
+            .start_local_with_signer(&dir, Vec::new(), None, Some("authorized-capsule"), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("launch grant mismatch"));
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
+        runtime
+            .start_local_with_signer(&dir, Vec::new(), None, Some("entrypoint-kind"), None)
+            .await
+            .unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

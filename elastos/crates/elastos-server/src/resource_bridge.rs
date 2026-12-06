@@ -2496,6 +2496,7 @@ fn parse_action(s: &str) -> Option<elastos_runtime::capability::Action> {
         "message" => Action::Message,
         "delete" => Action::Delete,
         "admin" => Action::Admin,
+        "buy" => Action::Buy,
         _ => return None,
     })
 }
@@ -2526,6 +2527,10 @@ struct ResourceInvokeDispatch {
     use_spent: bool,
 }
 
+/// Why the bridge cannot turn a `resource_invoke` into a provider request.
+///
+/// `code` is the caller-visible error code; `message` keeps the free-form
+/// detail the bridge has always reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResourceInvokeError {
     code: &'static str,
@@ -2561,6 +2566,7 @@ impl std::fmt::Display for ResourceInvokeError {
 
 impl std::ops::Deref for ResourceInvokeError {
     type Target = str;
+
     fn deref(&self) -> &str {
         &self.message
     }
@@ -3964,7 +3970,10 @@ fn serialize_bridge_response(response: serde_json::Value) -> Vec<u8> {
 }
 
 /// Refuse bare user areas at the bridge and unscoped user paths at session HTTP.
-/// Empty and current-directory segments do not change the provider's target.
+/// Empty, white-space-only, and current-directory segments, including a single dot
+/// with surrounding white space, do not count as children and do not change the
+/// provider's target; parent segments are refused before any capability or
+/// provider lookup.
 pub(crate) fn reject_localhost_user_area_root(path_or_uri: &str) -> Result<(), String> {
     reject_localhost_user_area(path_or_uri, false)
 }
@@ -3991,25 +4000,16 @@ fn reject_localhost_user_area(path_or_uri: &str, include_children: bool) -> Resu
     };
     let mut segments = rooted.trim_start_matches("localhost://").split('/');
     let root = segments.next().unwrap_or_default();
-    let mut child_depth = 0;
-    let mut has_parent = false;
+    let mut has_child = false;
     for segment in segments {
         match segment {
             "" | "." => {}
-            ".." => {
-                has_parent = true;
-                if child_depth == 0 {
-                    return Err("localhost paths cannot contain ..".to_string());
-                }
-                child_depth -= 1;
-            }
-            _ => child_depth += 1,
+            _ if matches!(segment.trim(), "" | ".") => {}
+            ".." => return Err("localhost paths cannot contain ..".to_string()),
+            _ => has_child = true,
         }
     }
-    if has_parent && (include_children || child_depth == 0) {
-        return Err("localhost paths cannot contain ..".to_string());
-    }
-    if (include_children || child_depth == 0) && matches!(root, "Users" | "UsersAI") {
+    if (include_children || !has_child) && matches!(root, "Users" | "UsersAI") {
         return Err("Capsules cannot access a localhost user area root".to_string());
     }
     Ok(())
@@ -4529,8 +4529,9 @@ pub async fn handle_remote_request_with_audit_dir(
         "resource_invoke" => {
             if request["uri"]
                 .as_str()
-                .and_then(|uri| uri.strip_prefix("elastos://"))
-                .is_some_and(|rest| rest.split('/').next() == Some("object"))
+                // The provider scheme as dispatch reads it, so `object?x` and
+                // `object#x` are the object provider too (upstream 2.0.2).
+                .is_some_and(|uri| provider_scheme_for_resource_uri(uri).as_deref() == Ok("object"))
             {
                 return Ok(serde_json::json!({
                     "id": id,
@@ -7811,6 +7812,7 @@ pub(crate) mod tests {
         assert!(parse_action("message").is_some());
         assert!(parse_action("delete").is_some());
         assert!(parse_action("admin").is_some());
+        assert!(parse_action("buy").is_some());
     }
 
     #[test]
@@ -8496,23 +8498,36 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn attached_bridge_refuses_object_before_http_dispatch() {
-        let response = handle_remote_request(
-            r#"{"id":46,"request":{"type":"resource_invoke","uri":"elastos://object/read","operation":"read","token":"tok","body":{"principal_id":"person:local:object-owner","uri":"localhost://Users/Users/owner/Documents/a.md"}}}"#,
-            "http://127.0.0.1:12345",
-            "client-token",
-            "test-capsule",
-            &["elastos://object/*".to_string().into()],
-            Some("person:local:object-owner"),
-        )
-        .await
-        .expect("attached bridge should refuse object before HTTP dispatch");
+        for uri in [
+            "elastos://object/read",
+            "elastos://object?x",
+            "elastos://object#x",
+        ] {
+            let line = serde_json::json!({
+                "id": 46,
+                "request": {
+                    "type": "resource_invoke", "uri": uri, "operation": "read", "token": "tok",
+                    "body": {"principal_id": "person:local:object-owner", "uri": "localhost://Users/Users/owner/Documents/a.md"},
+                },
+            }).to_string();
+            let response = handle_remote_request(
+                &line,
+                "http://127.0.0.1:12345",
+                "client-token",
+                "test-capsule",
+                &["elastos://object/*".to_string().into()],
+                Some("person:local:object-owner"),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{uri}: {error}"));
 
-        assert_eq!(response["id"], 46);
-        assert_eq!(response["response"]["code"], "principal_context_required");
-        assert_eq!(
-            response["response"]["message"],
-            "principal-root storage requires an in-runtime protected storage bridge"
-        );
+            assert_eq!(response["id"], 46);
+            assert_eq!(response["response"]["code"], "principal_context_required");
+            assert_eq!(
+                response["response"]["message"],
+                "principal-root storage requires an in-runtime protected storage bridge"
+            );
+        }
     }
 
     #[tokio::test]
@@ -11219,6 +11234,10 @@ pub(crate) mod tests {
                 format!("{root}/./."),
                 format!("{root}/x/.."),
                 format!("{root}/self/.."),
+                format!("{root}/ /"),
+                format!("{root}/\t/"),
+                format!("{root}// /"),
+                format!("{root}/./ /"),
             ];
             for (operation, action) in [("list", Action::Read), ("delete", Action::Delete)] {
                 let token = bridge_token(&ctx, &root, action);
@@ -11239,11 +11258,14 @@ pub(crate) mod tests {
                             ),
                         ]
                     })
-                    .chain([(
-                        "localhost://Local/SharedByLocalUsersAndBots/Home/harmless".to_string(),
-                        serde_json::json!({"path": format!("{area}/."), "recursive": true}),
-                        format!("{area}/."),
-                    )])
+                    .chain(["/.", "/ /", "/\t/", "// /", "/./ /"].map(|suffix| {
+                        let spelling = format!("{area}{suffix}");
+                        (
+                            "localhost://Local/SharedByLocalUsersAndBots/Home/harmless".to_string(),
+                            serde_json::json!({"path": spelling, "recursive": true}),
+                            spelling,
+                        )
+                    }))
                 {
                     let line = serde_json::json!({
                         "id": 41,
@@ -11357,6 +11379,131 @@ pub(crate) mod tests {
                 "{resource}"
             );
             assert!(pending_store.list_pending().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_invoke_refuses_user_area_roots_with_a_grant() {
+        let mut ctx = bridge_context();
+        let grant = "localhost://UsersAI/*";
+        // The fork turns a bare area spelling into `localhost://UsersAI`
+        // before the manifest ceiling is read (A5), so the ceiling also names
+        // the bare area: the request then passes the ceiling and is refused by
+        // the area guard, the refusal this row is about.
+        ctx.manifest_capabilities =
+            any_action(vec![grant.to_string(), "localhost://UsersAI".to_string()]);
+        let provider = Arc::new(CapturingProvider::default());
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
+        let root = "localhost://UsersAI/ /";
+
+        for (operation, action) in [("list", Action::Read), ("delete", Action::Delete)] {
+            let token = bridge_token(&ctx, grant, action);
+            assert!(manifest_allows_resource(
+                &ctx.manifest_capabilities,
+                root,
+                &action.to_string(),
+                ctx.principal_id.as_deref(),
+                ctx.data_dir.as_deref(),
+            ));
+            ctx.capability_manager
+                .validate(
+                    &CapabilityToken::from_base64(&token).unwrap(),
+                    &ctx.capsule_id,
+                    action,
+                    &ResourceId::new(root),
+                    None,
+                )
+                .await
+                .expect("fixture token is valid");
+            for (uri, body) in [
+                (root, serde_json::json!({"recursive": true})),
+                // A target outside the user areas, so only the body path names
+                // the area root (a `UsersAI/...` target needs a launch principal).
+                (
+                    "localhost://Local/SharedByLocalUsersAndBots/Home/harmless",
+                    serde_json::json!({"path": root, "recursive": true}),
+                ),
+            ] {
+                let line = serde_json::json!({
+                    "id": 47,
+                    "request": {
+                        "type": "resource_invoke", "uri": uri, "operation": operation,
+                        "token": token, "body": body,
+                    },
+                })
+                .to_string();
+                let response = handle_request(&line, &Some(ctx.clone()))
+                    .await
+                    .expect("area refusal should produce a bridge response");
+                assert_eq!(response["response"]["type"], "error");
+                assert_eq!(response["response"]["code"], "invalid_resource_invoke");
+                assert_eq!(
+                    response["response"]["message"],
+                    "Capsules cannot access a localhost user area root",
+                    "{operation} {uri} with body {body}"
+                );
+                assert!(provider.requests().await.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn user_area_guard_refuses_whitespace_roots_after_each_parse() {
+        for area in ["Users", "UsersAI"] {
+            for suffix in [
+                "/ /",
+                "/\t/",
+                "/\u{a0}/",
+                "// /",
+                "/. /",
+                "/.\t/",
+                "/.\u{a0}/",
+                "//.\u{a0}/",
+                "/.\u{3000}/",
+                "/.\u{2028}/",
+                "//. /",
+                "/. //",
+            ] {
+                let raw = format!("localhost://{area}{suffix}");
+                let once = rooted_localhost_uri(&raw).unwrap();
+                let twice = rooted_localhost_uri(&once).unwrap();
+                for (parses, resource) in [raw, once, twice].iter().enumerate() {
+                    assert_eq!(
+                        reject_localhost_user_area_root(resource).err().as_deref(),
+                        Some("Capsules cannot access a localhost user area root"),
+                        "{parses} parses: {resource:?}"
+                    );
+                }
+            }
+        }
+        for area in ["Users", "UsersAI"] {
+            for suffix in [
+                "/agent-1/notes.md",
+                "/ /x",
+                "/. /x",
+                "/my notes/a.md",
+                "/ lead",
+                "/trail /",
+                "/ lead /",
+                "/nested/. /x",
+                "/person:local:abc",
+                "/self",
+                "/self/Documents",
+                "/\u{200b}/",
+            ] {
+                let raw = format!("localhost://{area}{suffix}");
+                let once = rooted_localhost_uri(&raw).unwrap();
+                let twice = rooted_localhost_uri(&once).unwrap();
+                for (parses, resource) in [raw, once, twice].iter().enumerate() {
+                    assert_eq!(
+                        reject_localhost_user_area_root(resource),
+                        Ok(()),
+                        "{parses} parses: {resource:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -12243,6 +12390,177 @@ pub(crate) mod tests {
             .contains("local runtime data directory"));
     }
 
+    /// Raw object requests go to the object-provider process unchanged, exactly
+    /// as `capsules/object-provider` forwards them to
+    /// `library::handle_object_provider_raw_request`.
+    #[cfg(unix)]
+    struct ObjectRawProvider {
+        data_dir: std::path::PathBuf,
+        requests: Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[cfg(unix)]
+    impl ObjectRawProvider {
+        async fn requests(&self) -> Vec<serde_json::Value> {
+            self.requests.lock().await.clone()
+        }
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl Provider for ObjectRawProvider {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider(
+                "object fixture does not implement ResourceRequest".to_string(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["object"]
+        }
+
+        fn name(&self) -> &'static str {
+            "object-provider-raw"
+        }
+
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, ProviderError> {
+            self.requests.lock().await.push(request.clone());
+            Ok(crate::library::handle_object_provider_raw_request(
+                &self.data_dir,
+                request,
+            ))
+        }
+    }
+
+    /// Object dispatch requires the launch principal. Runtime applies that
+    /// binding before provider access and preserves other principals' data.
+    /// Unix only: the principal-root object store refuses on other systems.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn object_requests_require_the_launch_principal() {
+        use base64::Engine as _;
+        let temp = tempfile::tempdir().unwrap();
+        let owner = "person:local:object-owner";
+        let other = "person:local:object-other";
+        crate::auth::store_test_principal_root_protection(temp.path(), owner);
+        crate::auth::store_test_principal_root_protection(temp.path(), other);
+        let other_root = crate::auth::principal_localhost_root(other);
+        let secret = b"fixture bytes";
+        let secret_uri = format!("{other_root}/Documents/a.txt");
+        let secret_path = rooted_localhost_fs_path(temp.path(), &secret_uri).unwrap();
+        std::fs::create_dir_all(secret_path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            temp.path(),
+            other,
+            &other_root,
+            &secret_uri,
+            &secret_path,
+            secret,
+        )
+        .unwrap();
+
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(owner.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        ctx.manifest_capabilities = any_action(vec!["elastos://object/*".to_string()]);
+        let provider = Arc::new(ObjectRawProvider {
+            data_dir: temp.path().to_path_buf(),
+            requests: Mutex::new(Vec::new()),
+        });
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
+        let token = bridge_token(&ctx, "elastos://object/read", Action::Read);
+        let line = serde_json::json!({
+            "id": 90,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "elastos://object/read",
+                "operation": "read",
+                "token": token,
+                "body": {
+                    "principal_id": other,
+                    "uri": secret_uri
+                }
+            }
+        })
+        .to_string();
+
+        let response = handle_request(&line, &Some(ctx))
+            .await
+            .expect("object resource invoke should produce a bridge response");
+
+        assert_eq!(response["response"]["type"], "error", "{response}");
+        assert_eq!(
+            response["response"]["code"], "object_principal_mismatch",
+            "{response}"
+        );
+        assert!(provider.requests().await.is_empty(), "{response}");
+        let secret_b64 = base64::engine::general_purpose::STANDARD.encode(secret);
+        assert!(!response.to_string().contains(&secret_b64), "{response}");
+    }
+
+    /// Every object operation goes through the same dispatch, so the binding
+    /// holds for read, write and list alike: another principal is refused, the
+    /// launch principal is kept, and a body that names no principal is filled
+    /// in with the launch principal.
+    #[test]
+    fn object_requests_are_bound_to_the_launch_principal() {
+        let launch = "person:local:object-launch";
+        let other = "person:local:object-other";
+        let invoke = |op: &str, body: serde_json::Value, principal: Option<&str>| {
+            resource_invoke_dispatch(
+                &serde_json::json!({
+                    "type": "resource_invoke",
+                    "uri": format!("elastos://object/{op}"),
+                    "operation": op,
+                    "body": body,
+                }),
+                principal,
+                None,
+            )
+        };
+
+        for op in ["read", "write", "list"] {
+            let err = invoke(op, serde_json::json!({"principal_id": other}), Some(launch))
+                .err()
+                .unwrap_or_else(|| panic!("{op} naming another principal must be refused"));
+            assert_eq!(err.code, "object_principal_mismatch", "{op}: {err}");
+        }
+
+        for op in ["read", "write", "list"] {
+            let dispatch = invoke(
+                op,
+                serde_json::json!({"principal_id": launch}),
+                Some(launch),
+            )
+            .unwrap_or_else(|err| panic!("{op} naming the launch principal must dispatch: {err}"));
+            assert_eq!(
+                dispatch.request["principal_id"], launch,
+                "{op} must keep the launch principal"
+            );
+        }
+
+        for op in ["read", "write", "list"] {
+            let dispatch = invoke(op, serde_json::json!({}), Some(launch))
+                .unwrap_or_else(|err| panic!("{op} without a principal must be filled: {err}"));
+            assert_eq!(
+                dispatch.request["principal_id"], launch,
+                "{op} must be filled with the launch principal"
+            );
+        }
+
+        let err = invoke("read", serde_json::json!({"principal_id": launch}), None)
+            .err()
+            .expect("an object request without a launch principal must be refused");
+        assert_eq!(err.code, "principal_context_required");
+    }
     /// Stands in for the model-provider capsule, which this crate cannot link
     /// (its own workspace; its library exports only `run_main`). A run is
     /// created from the contract's create binding under the contract's run
@@ -12720,7 +13038,12 @@ fn after() {
     fn gateway_launch_token_issuers_and_context_sites_hold_tree_wide() {
         assert_eq!(
             production_counts_ignoring_cfg_test("issue_home_launch_token_for_auth_grant("),
-            expected_counts(&[("elastos-server/src/api/auth_gateway.rs", 4)]),
+            expected_counts(&[
+                ("elastos-server/src/api/auth_gateway.rs", 4),
+                // v2.0.2 WalletConnect sign-in completion: the Home and System
+                // tokens go through the same stored-root person issuer.
+                ("elastos-server/src/api/gateway_wallet_signin.rs", 2),
+            ]),
             "person Home launch issuer callers"
         );
         assert_eq!(
@@ -12814,16 +13137,23 @@ fn after() {
         );
         // Gateway admission had two refusal calls. Home page/CLI launch,
         // internal shell content open, and launch-bound reads now fence the
-        // same resolved agent principal before they use its context.
+        // same resolved agent principal before they use its context. The
+        // v2.0.2 sync adds two: the app Wallet authority
+        // (`require_app_runtime_wallet_authority`) and the launch-token binding
+        // that the wallet sign-in and WalletConnect routes reach past the
+        // front door (`require_home_launch_token_binding`).
         assert_eq!(
             production_counts_ignoring_cfg_test("refuse_agent_principal("),
-            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 5)]),
+            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 7)]),
             "agent-principal refusal callers"
         );
         // Blast radius of the one helper: the direct callers and the front
         // door's path through `require_gateway_launch_for`, which runs only
-        // when the request is not public, not sign-in, not a terminal ticket,
-        // not a runtime session, and not a bound CLI mint request.
+        // when the request is not public, not sign-in, not a wallet attempt,
+        // not a terminal ticket, not the WalletConnect transport, not a
+        // runtime session, and not a bound CLI mint request. The two wallet
+        // exclusions are v2.0.2's; the launch-token binding those routes reach
+        // refuses an agent principal (counted above).
         assert_eq!(
             production_counts_ignoring_cfg_test("require_gateway_launch("),
             expected_counts(&[
@@ -12837,11 +13167,13 @@ fn after() {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/gateway_frontdoor.rs"),
         )
         .unwrap();
+        let one_line = source.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            source.contains(
-                "if !public && !sign_in && !ticket && !runtime_session && !cli_mint_request {"
+            one_line.contains(
+                "if !public && !sign_in && !wallet_attempt && !ticket \
+                 && !walletconnect_transport && !runtime_session && !cli_mint_request {"
             ),
-            "the front-door match keeps its five exclusions"
+            "the front-door match keeps its seven exclusions"
         );
         let start = source
             .find("match gateway_home_token::require_gateway_launch_for(")

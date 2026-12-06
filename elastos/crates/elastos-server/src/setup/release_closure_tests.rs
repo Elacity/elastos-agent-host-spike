@@ -1657,6 +1657,9 @@ async fn an_update_closes_over_the_next_release_in_private_staging() {
         fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
             Ok(())
         }
+        fn download_plan(&self, _completed: u64, _total: Option<u64>) -> anyhow::Result<()> {
+            Ok(())
+        }
         fn plan(
             &self,
             _: String,
@@ -1761,6 +1764,9 @@ fn explicit_requirement(name: &str, dependency: &str, cid: &str) -> serde_json::
 struct IdleOwner;
 impl crate::update::RestartOwner for IdleOwner {
     fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn download_plan(&self, _completed: u64, _total: Option<u64>) -> anyhow::Result<()> {
         Ok(())
     }
     fn plan(
@@ -3515,6 +3521,7 @@ pub(crate) mod transport {
 /// bundle CID with the signed archive CID, then checks the archive bytes.
 #[tokio::test]
 async fn a_real_size_kubo_artifact_installs_and_reopens_without_a_bundle_walk() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     const KUBO_ARCHIVE_BYTES: usize = 52_978_320;
     let payload = vec![b'k'; 101_000_000];
     let mut archive = pack_manifest(
@@ -3631,6 +3638,7 @@ async fn a_real_size_kubo_artifact_installs_and_reopens_without_a_bundle_walk() 
 
 #[tokio::test]
 async fn a_signed_archive_over_the_bundle_budget_uses_its_declared_size() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let mut archive = pack_manifest(
         &closure_manifest("large-archive", &[]),
         &[("payload.bin", b"tool")],
@@ -3772,6 +3780,7 @@ async fn artifact_trees_share_the_entry_budget_with_the_whole_closure() {
 // Reproduce local-carrier-setup-smoke.sh: a source Home admits its local
 // manifest, then fetches Kubo by release path without a CID or release pins.
 async fn source_home_kubo_row(declared: bool) {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     const ARTIFACT_BYTES: usize = 101_000_000;
     let payload = vec![b'k'; ARTIFACT_BYTES];
     let mut manifest = closure_manifest("kubo", &[]);
@@ -3846,11 +3855,13 @@ async fn source_home_kubo_row(declared: bool) {
 
 #[tokio::test]
 async fn source_home_carrier_kubo_101_mb_declared_artifact_passes() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     source_home_kubo_row(true).await;
 }
 
 #[tokio::test]
 async fn source_home_carrier_kubo_oversized_hostile_bundle_is_refused() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     source_home_kubo_row(false).await;
 }
 
