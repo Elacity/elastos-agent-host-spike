@@ -2173,7 +2173,67 @@ fn sites_in(
             add_site(&mut found, file, &bodies, at, label);
         }
     }
+    // A `use ... as` rename is the same mechanism under another name. Its
+    // uses count under the original label, as a use by the full name does.
+    for (name, alias) in use_renames(&code) {
+        for (label, needle) in renamed_needles(&name, &alias, needles, &family_needle) {
+            for (at, _) in code.match_indices(needle.as_str()) {
+                if counts_as_site(&code, at) {
+                    add_site(&mut found, file, &bodies, at, &label);
+                }
+            }
+        }
+    }
     found
+}
+
+/// Every `name as alias` inside a `use` statement of this code.
+fn use_renames(code: &str) -> Vec<(String, String)> {
+    let mut renames = Vec::new();
+    for (at, _) in code.match_indices("use ") {
+        if !counts_as_site(code, at) {
+            continue;
+        }
+        let Some(len) = code[at..].find(';') else {
+            continue;
+        };
+        let words: Vec<&str> = code[at..at + len]
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|word| !word.is_empty())
+            .collect();
+        for window in words.windows(3) {
+            if window[1] == "as" && window[2] != "_" {
+                renames.push((window[0].to_string(), window[2].to_string()));
+            }
+        }
+    }
+    renames
+}
+
+/// The needles `name` renamed to `alias` matches, each with the label of
+/// the mechanism it renames. A device-key family member keeps its own name.
+fn renamed_needles(
+    name: &str,
+    alias: &str,
+    needles: &[(String, String)],
+    family_needle: &str,
+) -> Vec<(String, String)> {
+    let mut renamed = Vec::new();
+    for (label, needle) in needles {
+        if needle == family_needle {
+            if name.ends_with(&family_needle[..family_needle.len() - 1]) {
+                renamed.push((name.to_string(), format!("{alias}(")));
+            }
+            continue;
+        }
+        let Some(rest) = needle.strip_prefix(name) else {
+            continue;
+        };
+        if rest.starts_with('(') || rest.starts_with("::") || rest.starts_with(' ') {
+            renamed.push((label.clone(), format!("{alias}{rest}")));
+        }
+    }
+    renamed
 }
 
 fn found_sites(needles: &[(String, String)]) -> BTreeMap<(String, String, String), usize> {
@@ -2261,6 +2321,36 @@ fn summary() -> String {
 
 #[test]
 fn every_held_authority_site_has_a_row() {
+    for row in rows() {
+        assert!(
+            ROW_STATUSES.contains(&row.status),
+            "{}::{}: {:?} is not a known status",
+            row.function,
+            row.mechanism,
+            row.status
+        );
+        assert!(
+            HELD_AUTHORITIES.contains(&row.authority),
+            "{}::{}: {:?} is not a known authority",
+            row.function,
+            row.mechanism,
+            row.authority
+        );
+        assert!(
+            HELD_BEHALF.contains(&row.behalf),
+            "{}::{}: {:?} is not a known party",
+            row.function,
+            row.mechanism,
+            row.behalf
+        );
+        assert!(
+            row.reason.split_whitespace().count() >= 4,
+            "{}::{}: the reason {:?} is not a sentence",
+            row.function,
+            row.mechanism,
+            row.reason
+        );
+    }
     let found = census_sites();
     write_dump(&found);
     let listed = row_map();
@@ -2296,9 +2386,282 @@ fn every_device_key_signing_site_names_its_authority() {
             assert!(!row.authority.is_empty(), "{}", row.function);
             assert!(!row.behalf.is_empty(), "{}", row.function);
             assert!(!row.reason.is_empty(), "{}", row.function);
+            // A row names a device-key authority and a party from the closed
+            // lists, and says why in a sentence, so a placeholder row fails.
+            assert!(
+                DEVICE_KEY_AUTHORITIES.contains(&row.authority),
+                "{}: {:?} is not a known device-key authority",
+                row.function,
+                row.authority
+            );
+            assert!(
+                DEVICE_KEY_BEHALF.contains(&row.behalf),
+                "{}: {:?} is not a known party",
+                row.function,
+                row.behalf
+            );
+            assert!(
+                matches!(row.status, "dkm" | "home-own"),
+                "{}: {:?}",
+                row.function,
+                row.status
+            );
+            assert!(
+                row.reason.split_whitespace().count() >= 4,
+                "{}: the reason {:?} is not a sentence",
+                row.function,
+                row.reason
+            );
         }
     }
 }
+
+/// Every authority a device-key row may name. A new authority is added here
+/// on purpose, where a reviewer sees it, not typed into one row.
+const DEVICE_KEY_AUTHORITIES: &[&str] = &[
+    "Carrier and issuer",
+    "Home network identity",
+    "admission receipt",
+    "audit chain",
+    "audit chain check",
+    "audit chain signature",
+    "audit event signature",
+    "content fetch receipt",
+    "content receipt",
+    "content receipt rows",
+    "device DID",
+    "device DID root",
+    "device key",
+    "device key file",
+    "device principal",
+    "device private key",
+    "device signer",
+    "federated abuse exchange",
+    "federated quota exchange",
+    "holder settlement receipt",
+    "listing access key",
+    "mint signer",
+    "open signer",
+    "play receipt signer",
+    "pool open signer",
+    "profile DID",
+    "provider install approval",
+    "provider install decision signature",
+    "provider-host DID",
+    "publish signer",
+    "publisher DID",
+    "record owner DID",
+    "recovery audit check",
+    "release signer",
+    "remote seal signer",
+    "room signing key",
+    "runtime issuer",
+    "share delivery signer",
+    "single device signer",
+];
+
+/// Every party a device-key row may act for.
+const DEVICE_KEY_BEHALF: &[&str] = &[
+    "Documents",
+    "Home",
+    "Home CLI",
+    "Home owner",
+    "admin",
+    "custody",
+    "custody pool",
+    "protected content",
+    "provider host",
+    "recovered person",
+    "viewer",
+];
+
+/// Every authority a row may name. A new authority is added here on purpose,
+/// where a reviewer sees it, not typed into one row.
+const HELD_AUTHORITIES: &[&str] = &[
+    "Carrier and issuer",
+    "Home and System tokens",
+    "Home network identity",
+    "Home shell token",
+    "Home wallet token",
+    "Inbox launch token",
+    "System launch token",
+    "WalletConnect, Inbox, Home or System launch token",
+    "admin step-up",
+    "admission receipt",
+    "agent start grant",
+    "app token after wallet link",
+    "audit chain",
+    "audit chain check",
+    "audit chain signature",
+    "audit event signature",
+    "bridge capability",
+    "browser launch context",
+    "browser launch token",
+    "browser or inbox launch token",
+    "caller capability",
+    "caller grant",
+    "caller-named app token",
+    "capability signer",
+    "capability signing key",
+    "capsule capability",
+    "carried launch token",
+    "checked session grant",
+    "child capability",
+    "connector app token",
+    "connector token",
+    "content fetch receipt",
+    "content page token",
+    "content receipt",
+    "content receipt rows",
+    "custody isolation",
+    "custody policy key",
+    "custody spawn",
+    "decrypt call",
+    "decrypt spawn",
+    "device DID",
+    "device DID root",
+    "device key",
+    "device key file",
+    "device launch context",
+    "device principal",
+    "device private key",
+    "device signer",
+    "egress credential",
+    "federated abuse exchange",
+    "federated quota exchange",
+    "freshly minted launch token",
+    "gateway-owned env token",
+    "grant context",
+    "grant.apps-gated mint",
+    "holder settlement receipt",
+    "home and home-cli token",
+    "home and home-shell grant",
+    "home-authority projection",
+    "hosted key",
+    "hosted key custody",
+    "hosted key file",
+    "internet execute capability",
+    "kept capsule handle",
+    "kept launch content",
+    "kept launch output",
+    "kept page file",
+    "launch capability",
+    "launch handle",
+    "launch-bound page token",
+    "listing access key",
+    "local model offer",
+    "mint signer",
+    "object helper file root",
+    "open signer",
+    "operator inspect capability",
+    "operator write capability",
+    "passkey principal",
+    "passkey-add token",
+    "passkey-approved 5-min grant",
+    "passkey-approved context",
+    "plan-step capability",
+    "play receipt signer",
+    "pool open signer",
+    "presence capability",
+    "profile DID",
+    "projection under the checked grant",
+    "provider install approval",
+    "provider install decision signature",
+    "provider-host DID",
+    "public device mint",
+    "publish signer",
+    "publisher DID",
+    "record owner DID",
+    "recovery audit check",
+    "release signer",
+    "remote caller context",
+    "remote seal signer",
+    "replacement wallet token",
+    "resolved launch context",
+    "room signing key",
+    "route-bound launch",
+    "runtime capsule launch",
+    "runtime issuer",
+    "share delivery signer",
+    "shell app token",
+    "short agent grant",
+    "signed agent stop without a live request token",
+    "single device signer",
+    "standalone device fallback",
+    "status shell token",
+    "target app launch",
+    "target app token",
+    "upstream credential",
+    "validation credential",
+    "verified token context",
+    "verified wallet context",
+    "wallet app token",
+    "wallet-link context",
+];
+
+/// Every party a row may act for.
+const HELD_BEHALF: &[&str] = &[
+    "CLI",
+    "DID provider",
+    "Documents",
+    "Home",
+    "Home CLI",
+    "Home owner",
+    "Home page",
+    "Runtime",
+    "admin",
+    "app executor",
+    "browser",
+    "browser operator",
+    "caller",
+    "calling app",
+    "calling capsule",
+    "calling principal",
+    "capsule",
+    "checked app",
+    "child capsule",
+    "connector",
+    "content page",
+    "custody",
+    "custody nodes",
+    "custody pool",
+    "custody provider",
+    "decrypt provider",
+    "device",
+    "grant app",
+    "home and home-cli",
+    "inbox",
+    "launching app",
+    "localhost provider",
+    "model provider",
+    "object provider",
+    "owner",
+    "page",
+    "page owner",
+    "person",
+    "protected content",
+    "provider host",
+    "recovered person",
+    "shell",
+    "signing admin",
+    "system",
+    "the grant's person",
+    "token principal",
+    "viewer",
+    "wallet",
+    "wallet connector",
+    "wallet provider",
+];
+
+/// The statuses a row may have.
+const ROW_STATUSES: &[&str] = &[
+    "delegated",
+    "dkm",
+    "home-own",
+    "narrowed",
+    "open",
+    "runtime-own",
+];
 
 #[test]
 fn open_rows_are_an_explicit_list() {

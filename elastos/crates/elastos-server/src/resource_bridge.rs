@@ -9088,6 +9088,9 @@ pub(crate) mod tests {
             pending_store.list_pending().await.is_empty(),
             "system backend denials must not create approval prompts"
         );
+        // Not even one made and settled at once: the store was never asked.
+        assert!(pending_store.list_requests().await.is_empty());
+        assert_eq!(pending_store.created_for_test(), 0);
     }
 
     #[tokio::test]
@@ -9108,6 +9111,9 @@ pub(crate) mod tests {
             pending_store.list_pending().await.is_empty(),
             "unsupported resource denials must not create approval prompts"
         );
+        // Not even one made and settled at once: the store was never asked.
+        assert!(pending_store.list_requests().await.is_empty());
+        assert_eq!(pending_store.created_for_test(), 0);
     }
 
     #[tokio::test]
@@ -10598,6 +10604,10 @@ pub(crate) mod tests {
         }
         // The shell is never asked: no pending request, and no 30 s wait.
         assert!(ctx.pending_store.list_pending().await.is_empty());
+        // Nor was one made and settled at once, which would flash a prompt:
+        // the store was never asked to create a request at all.
+        assert!(ctx.pending_store.list_requests().await.is_empty());
+        assert_eq!(ctx.pending_store.created_for_test(), 0);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         // A misspelled read or write request is refused too.
         let line = serde_json::json!({
@@ -10612,6 +10622,7 @@ pub(crate) mod tests {
         .to_string();
         let local = handle_request(&line, &Some(ctx.clone())).await.unwrap();
         assert_eq!(local["response"]["code"], "invalid_localhost_path");
+        assert_eq!(ctx.pending_store.created_for_test(), 0);
     }
 
     #[cfg(unix)]

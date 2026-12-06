@@ -547,12 +547,23 @@ pub mod test_hooks {
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// The test side of `sigkill`: every target is logged for this thread.
-    /// 0, 1, -1, this process, and its group (either sign) are logged and not
-    /// sent, so a row that reaches one shows it instead of killing the user's
-    /// processes or the test run.
+    /// While a capture is open, every thread's targets are logged here too.
+    static EVERY_THREAD: std::sync::Mutex<Option<Vec<libc::pid_t>>> = std::sync::Mutex::new(None);
+
+    /// The test side of `sigkill`: every target is logged for this thread,
+    /// and for every thread while [`capture_sigkills_on_every_thread`] is
+    /// open. 0, 1, -1, this process, and its group (either sign) are logged
+    /// and not sent, so a row that reaches one shows it instead of killing
+    /// the user's processes or the test run.
     pub(super) fn record_sigkill(target: libc::pid_t) -> bool {
         SIGKILLS.with(|log| log.borrow_mut().push(target));
+        if let Some(log) = EVERY_THREAD
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_mut()
+        {
+            log.push(target);
+        }
         let own = unsafe { libc::getpid() };
         let own_group = unsafe { libc::getpgrp() };
         target
@@ -563,6 +574,38 @@ pub mod test_hooks {
     /// This thread's SIGKILL targets since the last call.
     pub fn take_sigkills() -> Vec<libc::pid_t> {
         SIGKILLS.with(|log| std::mem::take(&mut *log.borrow_mut()))
+    }
+
+    /// An open log of SIGKILL targets sent from any thread: a reaper task, a
+    /// launcher thread, or the caller's own. Other tests in the same process
+    /// log here too while it is open, so a row asserts on the targets it can
+    /// name, never on the whole list. One capture is open at a time.
+    pub struct EveryThreadSigkills(());
+
+    pub fn capture_sigkills_on_every_thread() -> EveryThreadSigkills {
+        let mut log = EVERY_THREAD.lock().unwrap_or_else(|err| err.into_inner());
+        assert!(log.is_none(), "one every-thread SIGKILL capture at a time");
+        *log = Some(Vec::new());
+        EveryThreadSigkills(())
+    }
+
+    impl EveryThreadSigkills {
+        /// The targets sent from any thread since the capture opened or the
+        /// last call.
+        pub fn take(&self) -> Vec<libc::pid_t> {
+            EVERY_THREAD
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for EveryThreadSigkills {
+        fn drop(&mut self) {
+            *EVERY_THREAD.lock().unwrap_or_else(|err| err.into_inner()) = None;
+        }
     }
 }
 

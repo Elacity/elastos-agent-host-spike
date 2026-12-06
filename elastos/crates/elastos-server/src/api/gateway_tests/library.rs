@@ -14416,6 +14416,11 @@ mod route_17_two_person_purchases {
         assert_eq!(q_purchase.principal_id, fixture.q.principal_id);
     }
 
+    /// The refusal of the purchase-owner check in the purchase loader: a
+    /// record that exists but names another principal. A missing record is
+    /// refused with `RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE` instead.
+    const ROUTE_17_MISFILED_PURCHASE_REFUSAL: &str = "Runtime custody purchase is invalid";
+
     #[tokio::test]
     async fn route_17_a_player_launch_cannot_present_another_persons_mint_or_viewer_handle() {
         let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
@@ -14550,6 +14555,72 @@ mod route_17_two_person_purchases {
         assert!(
             cross_read_own_mint.get("data").is_none(),
             "{cross_read_own_mint}"
+        );
+
+        // R4.17 (A4): Q's completed purchase of mint B misfiled under P's own
+        // purchase path. The record exists where P's open looks, so the
+        // refusal can only come from the purchase-owner check: it names the
+        // record invalid (not the "no purchase" refusal of A1), no viewer
+        // record is written for P, and no Wallet rights request is made.
+        let misfiled = runtime_custody_owned_copy_path_for_test(
+            fixture.dir.path(),
+            &fixture.p.principal_id,
+            fixture.mint_b,
+        );
+        assert!(!misfiled.exists());
+        std::fs::copy(
+            runtime_custody_owned_copy_path_for_test(
+                fixture.dir.path(),
+                &fixture.q.principal_id,
+                fixture.mint_b,
+            ),
+            &misfiled,
+        )
+        .expect("Q's purchase record copies under P's path");
+        fixture.wallet.clear_requests().await;
+        for body_principal in [
+            fixture.p.principal_id.as_str(),
+            fixture.q.principal_id.as_str(),
+        ] {
+            let misfiled_open = player_open(
+                &fixture.app,
+                &fixture.p_player_token,
+                &fixture.mint_b_hex,
+                body_principal,
+            )
+            .await;
+            assert_eq!(misfiled_open["status"], "error", "{misfiled_open}");
+            assert_eq!(
+                misfiled_open["message"], ROUTE_17_MISFILED_PURCHASE_REFUSAL,
+                "{misfiled_open}"
+            );
+            assert_ne!(
+                misfiled_open["message"],
+                crate::protected_content_runtime::RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE
+            );
+            assert!(misfiled_open.get("data").is_none(), "{misfiled_open}");
+            assert!(!runtime_custody_viewer_record_path_for_test(
+                fixture.dir.path(),
+                &fixture.p.principal_id,
+                fixture.mint_b
+            )
+            .exists());
+        }
+        // The read with Q's handle meets the same record and is refused too.
+        let misfiled_read = player_read(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_b_hex,
+            &q_handle,
+            &fixture.p.principal_id,
+            None,
+        )
+        .await;
+        assert_eq!(misfiled_read["status"], "error", "{misfiled_read}");
+        assert!(misfiled_read.get("data").is_none(), "{misfiled_read}");
+        assert!(
+            fixture.wallet.requests.lock().await.is_empty(),
+            "no Wallet request is made for a purchase P does not own"
         );
     }
 

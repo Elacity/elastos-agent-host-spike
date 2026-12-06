@@ -5007,6 +5007,10 @@ mod tests {
         let binary = build_confined_probe(temp.path(), Path::new(""), "ok");
         super::super::os_entry::arm_looping_grandchild(Some(&grandchild_pid_path));
         super::super::os_entry::arm_failure_after_grandchild(true);
+        // The product's own failure cleanup, on whatever thread it runs, is
+        // what this row is about: its record is taken the moment the launch
+        // returns, before the test builds its own reaper below.
+        let every_thread = capture_sigkills_on_every_thread();
         let result = ProviderBridge::spawn_confined(
             "did-provider",
             &committed_authority("did"),
@@ -5015,14 +5019,61 @@ mod tests {
             ProviderConfig::default(),
         )
         .await;
+        let sent_by_launch = every_thread.take();
+        drop(every_thread);
         super::super::os_entry::arm_failure_after_grandchild(false);
         super::super::os_entry::arm_looping_grandchild(None);
         let grandchild = read_pid_when_written(&grandchild_pid_path);
+        // The failed leader made the group the grandchild still sits in, so
+        // the group id is the leader's pid, reaped and free for reuse.
+        let failed_group = unsafe { libc::getpgid(grandchild) };
         let reap = ReapProviderTree::new(owned_parent_of(grandchild), grandchild);
-        assert!(result.is_err(), "the armed fenced launch must fail");
+        let Err(error) = result else {
+            panic!("the armed fenced launch must fail");
+        };
+        let failed_leader = error
+            .to_string()
+            .rsplit_once("(child pid ")
+            .and_then(|(_, rest)| rest.trim_end_matches(')').parse::<libc::pid_t>().ok());
+        let own = unsafe { libc::getpid() };
+        let own_group = unsafe { libc::getpgrp() };
+        let named: Vec<libc::pid_t> = sent_by_launch
+            .iter()
+            .copied()
+            .filter(|&target| {
+                target == 0
+                    || target == -1
+                    || target.checked_abs().is_some_and(|pid| {
+                        pid == own
+                            || pid == own_group
+                            || pid == failed_group
+                            || pid == grandchild
+                            || Some(pid) == failed_leader
+                    })
+            })
+            .collect();
+        assert!(
+            named.is_empty(),
+            "the failed launch's cleanup signalled every process, this test run, the \
+             reaped leader or its group: {named:?} (leader {failed_leader:?}, group \
+             {failed_group}, grandchild {grandchild}, own group {own_group})"
+        );
         assert_eq!(
             reap.leader, None,
             "the failed provider is reaped, so its orphan has no leader to signal"
+        );
+        // The effect too, for a cleanup that calls `kill` itself and so is
+        // not in the log above: a signal to the group the grandchild sits in
+        // would have ended it. It is still running, not a zombie.
+        let state = std::fs::read_to_string(format!("/proc/{grandchild}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let (_, rest) = stat.rsplit_once(") ")?;
+                rest.chars().next()
+            });
+        assert!(
+            state.is_some_and(|state| state != 'Z' && state != 'X'),
+            "the failed launch's cleanup ended the grandchild in its group: {state:?}"
         );
         let _ = take_sigkills();
         drop(reap);

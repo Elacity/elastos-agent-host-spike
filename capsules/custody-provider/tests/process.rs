@@ -204,6 +204,33 @@ fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Every file under `root` that holds bytes, with those bytes. A refusal the
+/// Runtime counts as effect-free must leave this exactly as it was. Opening
+/// the share store makes its folder and an empty `.lock` file, which hold no
+/// record, so those two are not counted; any other file, empty or not, is.
+fn store_files(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let store_lock = bytes.is_empty()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "lock");
+            if !store_lock {
+                found.insert(path, bytes);
+            }
+        }
+    }
+    found
+}
+
 fn request_value(request: &CustodyProviderRequestV1) -> serde_json::Value {
     serde_json::from_slice(&request.to_json_vec().unwrap()).unwrap()
 }
@@ -449,8 +476,14 @@ fn custody_provider_process_names_a_pre_write_refusal_so_the_caller_can_keep_the
 
     let mut provider = ProviderProcess::start();
     assert_eq!(provider.request(init_request)["status"], "ok");
+    let before = store_files(temp.path());
     let response = provider.request(request_value(&expired_request));
     let rendered = serde_json::to_string(&response).unwrap();
+    assert_eq!(
+        store_files(temp.path()),
+        before,
+        "a pre-write refusal leaves the store as it was: {rendered}"
+    );
 
     assert_eq!(response["status"], "error", "{rendered}");
     assert_ne!(
@@ -473,6 +506,12 @@ fn custody_provider_process_names_a_pre_write_refusal_so_the_caller_can_keep_the
     assert_eq!(
         provider.request(request_value(&live_request))["status"],
         "ok"
+    );
+    // The control for the snapshot: a share that is stored shows in it.
+    assert_ne!(
+        store_files(temp.path()),
+        before,
+        "the live provision is stored, so the snapshot sees a write"
     );
     provider.stop();
 }
@@ -565,6 +604,7 @@ fn custody_provider_process_names_an_expired_operation() {
 
     let mut provider = ProviderProcess::start();
     assert_eq!(provider.request(init_request)["status"], "ok");
+    let before = store_files(temp.path());
     for response in [
         provider.request(request_value(&release_request)),
         provider.request(private_rights_value(&prepare)),
@@ -573,6 +613,11 @@ fn custody_provider_process_names_an_expired_operation() {
         assert_eq!(response["code"], "operation_expired", "{response}");
         assert!(CUSTODY_PRE_WRITE_REFUSAL_CODES
             .contains(&response["code"].as_str().unwrap_or_default()));
+        assert_eq!(
+            store_files(temp.path()),
+            before,
+            "operation_expired leaves the store as it was"
+        );
     }
     // The same request shape with a live operation is prepared, so the
     // refusals above were the expiry.
@@ -607,9 +652,15 @@ fn custody_provider_process_names_expired_rights_evidence() {
 
     let mut provider = ProviderProcess::start();
     assert_eq!(provider.request(init_request)["status"], "ok");
+    let before = store_files(temp.path());
     let response = provider.request(private_rights_value(&expired_evidence));
     assert_eq!(response["status"], "error", "{response}");
     assert_eq!(response["code"], "evidence_expired", "{response}");
+    assert_eq!(
+        store_files(temp.path()),
+        before,
+        "evidence_expired leaves the store as it was"
+    );
     // The same operation settles with evidence that is still live, so the
     // refusal above was the evidence expiry.
     let settled = provider.request(private_rights_value(&live_evidence));
@@ -670,9 +721,15 @@ fn custody_provider_process_rejects_wrong_issuer_node_conflict_and_redacts_diagn
         &signed_provisioning_with_runtime_seed(&record, 0x43),
     )
     .unwrap();
+    let before = store_files(temp.path());
     let wrong_issuer =
         serde_json::to_string(&provider.request(request_value(&wrong_issuer_request))).unwrap();
     assert!(wrong_issuer.contains("invalid_request"));
+    assert_eq!(
+        store_files(temp.path()),
+        before,
+        "invalid_request leaves the store as it was"
+    );
     assert!(!wrong_issuer.contains("issuer"));
     assert!(!wrong_issuer.contains("0x43"));
 
@@ -687,6 +744,11 @@ fn custody_provider_process_rejects_wrong_issuer_node_conflict_and_redacts_diagn
     let wrong_node =
         serde_json::to_string(&provider.request(request_value(&wrong_node_request))).unwrap();
     assert!(wrong_node.contains("invalid_request"));
+    assert_eq!(
+        store_files(temp.path()),
+        before,
+        "invalid_request leaves the store as it was"
+    );
     assert!(!wrong_node.contains("selected_node"));
 
     let denied_decision = signed_decision_with_provider(
@@ -702,6 +764,11 @@ fn custody_provider_process_rejects_wrong_issuer_node_conflict_and_redacts_diagn
     let denied = provider.request(request_value(&denied_request));
     assert_eq!(denied["status"], "error", "{denied}");
     assert_eq!(denied["code"], "rights_denied", "{denied}");
+    assert_eq!(
+        store_files(temp.path()),
+        before,
+        "rights_denied leaves the store as it was"
+    );
     assert!(denied.get("data").is_none());
     let denied_text = serde_json::to_string(&denied).unwrap();
     assert!(!denied_text.contains("backend_unavailable"));
@@ -1427,6 +1494,7 @@ mod pool_release {
         // The node holds no share of the item (L8).
         let mut node = PoolNode::start(temp.path(), None, None, false);
         let fixture = pool_release_fixture(&node.spec());
+        let before = store_files(temp.path());
         let prepare = node.rights_frame(PrivateCustodyRightsRequestV1::new_prepare(
             v2_rights_request_value(&fixture.operation),
         ));
@@ -1434,6 +1502,11 @@ mod pool_release {
         assert!(prepare.get("data").is_none());
         let (_, response) = node.release_fixture(&fixture);
         assert_eq!(error_code(&response), "unknown_envelope");
+        assert_eq!(
+            store_files(temp.path()),
+            before,
+            "unknown_envelope leaves the store as it was"
+        );
         node.provider.stop();
     }
 
@@ -1809,6 +1882,7 @@ mod pool_release {
                     ..Provision::default()
                 },
             );
+            let before = store_files(temp.path());
             let response = provision(
                 &mut node,
                 &Provision {
@@ -1817,6 +1891,11 @@ mod pool_release {
                 },
             );
             assert_eq!(error_code(&response), "provisioning_refused");
+            assert_eq!(
+                store_files(temp.path()),
+                before,
+                "provisioning_refused leaves the store as it was"
+            );
             node.provider.stop();
         }
 

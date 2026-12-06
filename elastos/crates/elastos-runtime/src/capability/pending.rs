@@ -213,6 +213,10 @@ pub struct PendingRequestStore {
     /// Audit log
     audit_log: Arc<AuditLog>,
 
+    /// Test only: every call that could create a request, stored or not.
+    #[cfg(any(test, feature = "test-hooks"))]
+    created: std::sync::atomic::AtomicUsize,
+
     /// Request timeout in seconds
     timeout_secs: u64,
 }
@@ -224,6 +228,8 @@ impl PendingRequestStore {
             requests: RwLock::new(HashMap::new()),
             session_requests: RwLock::new(HashMap::new()),
             audit_log,
+            #[cfg(any(test, feature = "test-hooks"))]
+            created: std::sync::atomic::AtomicUsize::new(0),
             timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
         }
     }
@@ -239,6 +245,8 @@ impl PendingRequestStore {
             requests: RwLock::new(HashMap::new()),
             session_requests: RwLock::new(HashMap::new()),
             audit_log,
+            #[cfg(any(test, feature = "test-hooks"))]
+            created: std::sync::atomic::AtomicUsize::new(0),
             timeout_secs,
         }
     }
@@ -265,6 +273,9 @@ impl PendingRequestStore {
         action: Action,
         reason: String,
     ) -> PendingCapabilityRequest {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.created
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Capacity guard: evict expired if at limit
         {
             let count = self.requests.read().await.len();
@@ -597,6 +608,14 @@ impl PendingRequestStore {
                     });
             }
         }
+    }
+
+    /// Test only: how many times a request was asked to be created, whether
+    /// or not it was stored. A request made and settled at once leaves no
+    /// pending entry but still counts here.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn created_for_test(&self) -> usize {
+        self.created.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Holds the request-map write lock until `release` is notified.

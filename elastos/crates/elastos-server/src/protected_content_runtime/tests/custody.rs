@@ -3377,40 +3377,72 @@ async fn completed_local_mint_replays_after_its_retained_composition_expires() {
 /// it — must stay uncertain.
 #[test]
 fn custody_refusal_codes_claim_no_effect_only_where_the_capsule_proves_it() {
-    for code in [
+    use crate::custody_surface::{
+        OP_CUSTODY_PROVISION_NODE_SHARE, OP_CUSTODY_PROVISION_POOL_NODE_SHARE,
+        OP_CUSTODY_RELEASE_CONTRIBUTION, OP_CUSTODY_RELEASE_POOL_CONTRIBUTION,
+    };
+    // Written out here, not read from the list under test, so a code added
+    // to that list must be added here too, where a reviewer sees it.
+    let effect_free = [
         "invalid_request",
         "provisioning_refused",
+        crate::host_trust::HOST_STORAGE_FULL,
+        crate::host_trust::HOST_STORAGE_MAX_UNSET,
         "rights_denied",
         "operation_expired",
         "evidence_expired",
+        "unknown_envelope",
+        crate::custody_release_limits::RATE_LIMITED_CODE,
+    ];
+    let mut listed = super::super::CUSTODY_EFFECT_FREE_REFUSAL_CODES.to_vec();
+    listed.sort_unstable();
+    let mut expected = effect_free.to_vec();
+    expected.sort_unstable();
+    assert_eq!(listed, expected, "the effect-free list changed");
+    // `backend_unavailable` is the one that matters here: the capsule returns
+    // it both for a refusal before the write and for a failure after it.
+    let uncertain = [
+        "backend_unavailable",
+        "invalid_config",
+        "unknown",
+        "",
+        "INVALID_REQUEST",
+        "invalid_request ",
+    ];
+    // The class is the code's, whatever the operation: every code is asked
+    // of every operation the classifier serves.
+    for op in [
+        OP_CUSTODY_RELEASE_CONTRIBUTION,
+        OP_CUSTODY_PROVISION_NODE_SHARE,
+        OP_CUSTODY_RELEASE_POOL_CONTRIBUTION,
+        OP_CUSTODY_PROVISION_POOL_NODE_SHARE,
     ] {
-        assert_eq!(
-            super::super::classify_custody_failure(
-                "release_contribution",
-                &super::super::ProviderInvocationFailure::Refused {
-                    code: code.to_string(),
-                    message: "refused".to_string(),
-                },
+        for (codes, class, why) in [
+            (
+                &effect_free[..],
+                RuntimeProviderCallError::RefusedWithoutEffect,
+                "is emitted only before the durable write",
             ),
-            RuntimeProviderCallError::RefusedWithoutEffect,
-            "{code} is emitted only before the durable write"
-        );
-    }
-    for code in ["backend_unavailable", "invalid_config", "unknown", ""] {
-        // `backend_unavailable` is the one that matters here: the capsule
-        // returns it both for a refusal before the write and for a failure
-        // after it.
-        assert_eq!(
-            super::super::classify_custody_failure(
-                "provision_node_share",
-                &super::super::ProviderInvocationFailure::Refused {
-                    code: code.to_string(),
-                    message: "refused".to_string(),
-                },
+            (
+                &uncertain[..],
+                RuntimeProviderCallError::NoExactResult,
+                "spans acted and did-not-act paths",
             ),
-            RuntimeProviderCallError::NoExactResult,
-            "{code} spans acted and did-not-act paths"
-        );
+        ] {
+            for code in codes {
+                assert_eq!(
+                    super::super::classify_custody_failure(
+                        op,
+                        &super::super::ProviderInvocationFailure::Refused {
+                            code: code.to_string(),
+                            message: "refused".to_string(),
+                        },
+                    ),
+                    class,
+                    "{op}: {code:?} {why}"
+                );
+            }
+        }
     }
 }
 

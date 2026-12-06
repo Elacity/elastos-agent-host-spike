@@ -141,4 +141,5 @@
 
 # +28: B3-R slice 1 round 4 (CTO 5 Dec 07:42): OwnerGuard holds a pid only after the watcher report is validated, and the watcher pin uses the running Runtime's identity. Measured with scripts/core-size.py.
 # Merge 3: retain upstream sync and newer main slices; measured on the merged tree.
-14916
+# +13: test-claims audit, item #7: a request-creation counter in capability/pending.rs under cfg(any(test, feature="test-hooks")) (no release-build effect). Measured 7 Dec 2026 with scripts/core-size.py: 14,916 -> 14,929.
+14929

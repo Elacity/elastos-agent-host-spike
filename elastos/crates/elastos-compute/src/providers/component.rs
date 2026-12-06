@@ -202,6 +202,9 @@ struct ComponentActivation {
     /// Records a clock timer reaching its deadline, for cancellation tests.
     #[cfg(test)]
     clock_sleep_completed: Arc<AtomicBool>,
+    /// Each grant this guest's `finish_grant` decided. A test reads it.
+    #[cfg(test)]
+    grant_decisions: Arc<Mutex<Vec<std::result::Result<String, String>>>>,
     /// The test asks the next join to skip spawning its owner thread.
     #[cfg(test)]
     refuse_join_owner: bool,
@@ -425,6 +428,9 @@ struct ComponentState {
     /// Records a clock timer reaching its deadline, for cancellation tests.
     #[cfg(test)]
     clock_sleep_completed: Arc<AtomicBool>,
+    /// Each grant `finish_grant` decided: the token held, or the refusal.
+    #[cfg(test)]
+    grant_decisions: Arc<Mutex<Vec<std::result::Result<String, String>>>>,
     /// The v2 token bucket. v1 has none.
     fuel_bucket: Option<Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>>,
     /// v2's own limiter. v1 keeps [`ComponentState::limits`].
@@ -1141,6 +1147,8 @@ impl ComponentProvider {
                 #[cfg(test)]
                 clock_sleep_completed: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
+                grant_decisions: Arc::default(),
+                #[cfg(test)]
                 refuse_join_owner: false,
                 #[cfg(test)]
                 publish_gate: None,
@@ -1237,6 +1245,8 @@ impl ComponentProvider {
             in_clock_sleep: instance.in_clock_sleep.clone(),
             #[cfg(test)]
             clock_sleep_completed: instance.clock_sleep_completed.clone(),
+            #[cfg(test)]
+            grant_decisions: instance.grant_decisions.clone(),
             #[cfg(test)]
             present_gate: instance.present_gate.clone(),
             #[cfg(test)]
@@ -2852,6 +2862,8 @@ impl ComponentState {
             in_clock_sleep: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             clock_sleep_completed: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            grant_decisions: Arc::default(),
             ended_by_stop: false,
             fuel_bucket: None,
             guest_memory: super::fuel_bucket::GuestMemory::default(),
@@ -3373,10 +3385,20 @@ impl ComponentState {
                 expires_at_ms,
             )
         {
+            #[cfg(test)]
+            self.grant_decisions
+                .lock()
+                .expect("grant decisions")
+                .push(Err("the grant was revoked".into()));
             return Err(elastos::bus::types::BusError::Denied(
                 "the grant was revoked".into(),
             ));
         }
+        #[cfg(test)]
+        self.grant_decisions
+            .lock()
+            .expect("grant decisions")
+            .push(Ok(token.clone()));
         Ok(elastos::bus::types::CapabilityGrant {
             id: token,
             resource: pending.resource,
@@ -5095,6 +5117,129 @@ mod tests {
             present.is_err(),
             "activation end closes present, got {present:?}"
         );
+    }
+
+    /// The live half of the row above: a started guest's own read, made
+    /// after `deliver_grant_revoked` and before the guest has polled its
+    /// events, is denied by the running guest's book, gets no stream and so
+    /// no bytes, and never reaches the bridge. The guest reads once with a
+    /// held grant `h` (the host holds that call at a gate while the revoke is
+    /// delivered), then with `g`, and returns the error of that second read.
+    /// The control delivers no revoke: the same read of `g` reaches the bridge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_revoke_denies_a_live_guest_read_before_the_guest_polls() {
+        let fixture = include_str!("../../../../tests/fixtures/components/v2-invoke-loop.wat");
+        let mut text = fixture.to_string();
+        // Two reads (`h`, then `g`); no events read, so the guest never polls;
+        // the second read's error, if any, is what the guest returns.
+        for (from, to) in [
+            (
+                "(global $left (mut i32) (i32.const 2000))",
+                "(global $left (mut i32) (i32.const 2))",
+            ),
+            (
+                "(data (i32.const 224) \"g\")",
+                "(data (i32.const 224) \"h\")",
+            ),
+            (
+                concat!(
+                    "      global.get $events i32.const 8 i32.const 1 call $read drop\n",
+                    "      call $step)",
+                ),
+                "      call $step)",
+            ),
+            (
+                concat!(
+                    "      (local $code i32)\n",
+                    "      global.get $left i32.eqz\n",
+                    "      if call $finish return end",
+                ),
+                concat!(
+                    "      (local $code i32)\n",
+                    "      global.get $left i32.eqz\n",
+                    "      if\n",
+                    "        i32.const 256 i32.load8_u\n",
+                    "        if\n",
+                    "          i32.const 1 i32.const 260 i32.load8_u\n",
+                    "          i32.const 264 i32.load i32.const 268 i32.load call $done\n",
+                    "          i32.const 0 return\n",
+                    "        end\n",
+                    "        call $finish return\n",
+                    "      end",
+                ),
+            ),
+            (
+                "      global.get $left i32.const 1 i32.sub global.set $left\n",
+                concat!(
+                    "      global.get $left i32.const 1 i32.sub global.set $left\n",
+                    "      global.get $left i32.eqz\n",
+                    "      if i32.const 224 i32.const 103 i32.store8 end\n",
+                ),
+            ),
+        ] {
+            assert!(text.contains(from), "the reader variant replaces {from:?}");
+            text = text.replacen(from, to, 1);
+        }
+        let source = wat::parse_str(text).unwrap();
+        for revoke in [true, false] {
+            let gate = TestGate::new();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let provider = ComponentProvider::new();
+            provider.set_bus_hostcall_async({
+                let gate = gate.clone();
+                let calls = calls.clone();
+                Arc::new(move |_line, _capsule, _principal| {
+                    let gate = gate.clone();
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    Box::pin(async move {
+                        tokio::task::spawn_blocking(move || gate.wait())
+                            .await
+                            .expect("gate");
+                        Ok("{}".to_string())
+                    })
+                })
+            });
+            let handle = load_v2_fixture(&provider, source.clone()).await;
+            for grant in ["h", "g"] {
+                provider
+                    .testing_hold_grant(&handle.id, grant, "localhost://Local/note.txt", "read")
+                    .await;
+            }
+            provider.start(&handle).await.expect("the reader starts");
+            tokio::task::spawn_blocking({
+                let gate = gate.clone();
+                move || gate.entered()
+            })
+            .await
+            .expect("the first read reached the bridge");
+            if revoke {
+                provider
+                    .deliver_grant_revoked(&handle.id, "g")
+                    .await
+                    .expect("the revoke is delivered");
+            }
+            gate.open();
+            let ending = v2_ending(&provider, &handle).await;
+            if revoke {
+                assert!(
+                    ending.contains("the grant is closed"),
+                    "the read after the revoke is denied: {ending}"
+                );
+                assert_eq!(
+                    calls.load(Ordering::Acquire),
+                    1,
+                    "a revoked grant must not reach the bridge: {ending}"
+                );
+            } else {
+                assert!(!ending.contains("the grant is"), "{ending}");
+                assert_eq!(
+                    calls.load(Ordering::Acquire),
+                    2,
+                    "the control's read reaches the bridge: {ending}"
+                );
+            }
+            let _ = provider.stop(&handle).await;
+        }
     }
 
     /// Prints the measured burn. The bucket bound is the constant property test.
@@ -9953,33 +10098,68 @@ mod tests {
         provider.stop(&handle).await.expect("stop");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_real_revoke_during_a_request_refuses_the_new_grant() {
-        let gate = TestGate::new();
-        let provider = ComponentProvider::new();
-        provider.set_bus_hostcall_async(grant_gate_host(gate.clone(), "g2"));
-        let handle = grant_event_guest(&provider).await;
-        provider
-            .testing_hold_grant(&handle.id, "kept", "localhost://Local/a", "read")
-            .await;
-        let book = provider.instances.read().await[&handle.id].grants.clone();
-        provider.start(&handle).await.expect("the guest starts");
-        tokio::task::spawn_blocking({
-            let gate = gate.clone();
-            move || gate.entered()
+    /// The grants `finish_grant` decided for this guest, once there is one.
+    async fn first_grant_decision(
+        provider: &ComponentProvider,
+        handle: &CapsuleHandle,
+    ) -> std::result::Result<String, String> {
+        let decisions = provider.instances.read().await[&handle.id]
+            .grant_decisions
+            .clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(first) = decisions.lock().expect("grant decisions").first() {
+                    return first.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         })
         .await
-        .expect("entered");
-        book.lock().expect("grant book").revoke("kept");
-        gate.open();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        {
-            let book = book.lock().expect("grant book");
-            assert!(!book.closed, "the guest must still be running");
-            assert!(book.blocks_read("kept"), "the real revoke removed kept");
-            assert!(book.blocks_read("g2"), "the in-flight grant is refused");
+        .expect("finish_grant never decided the in-flight grant")
+    }
+
+    /// A real revoke made while the guest's request is with the owner moves
+    /// the book's epoch, so `finish_grant` refuses the token that comes back.
+    /// The row waits for that decision, not for a fixed time. The control is
+    /// the same request with no revoke: the same token is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_real_revoke_during_a_request_refuses_the_new_grant() {
+        for revoke in [true, false] {
+            let gate = TestGate::new();
+            let provider = ComponentProvider::new();
+            provider.set_bus_hostcall_async(grant_gate_host(gate.clone(), "g2"));
+            let handle = grant_event_guest(&provider).await;
+            provider
+                .testing_hold_grant(&handle.id, "kept", "localhost://Local/a", "read")
+                .await;
+            let book = provider.instances.read().await[&handle.id].grants.clone();
+            provider.start(&handle).await.expect("the guest starts");
+            tokio::task::spawn_blocking({
+                let gate = gate.clone();
+                move || gate.entered()
+            })
+            .await
+            .expect("entered");
+            if revoke {
+                book.lock().expect("grant book").revoke("kept");
+            }
+            gate.open();
+            let decided = first_grant_decision(&provider, &handle).await;
+            {
+                let book = book.lock().expect("grant book");
+                assert!(!book.closed, "the guest must still be running");
+                if revoke {
+                    assert_eq!(decided, Err("the grant was revoked".to_string()));
+                    assert!(book.blocks_read("kept"), "the real revoke removed kept");
+                    assert!(book.blocks_read("g2"), "the in-flight grant is refused");
+                } else {
+                    assert_eq!(decided, Ok("g2".to_string()), "the control holds g2");
+                    assert!(!book.blocks_read("kept"), "nothing revoked kept");
+                    assert!(!book.blocks_read("g2"), "the same grant is held");
+                }
+            }
+            provider.stop(&handle).await.expect("stop");
         }
-        provider.stop(&handle).await.expect("stop");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
