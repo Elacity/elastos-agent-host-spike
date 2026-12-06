@@ -83,6 +83,17 @@ pub const CAUSE_COMPLETED: &str = "completed";
 pub const BOUNDED_V2_REFUSAL: &str =
     "elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules";
 
+fn is_human_principal_id(principal_id: &str) -> bool {
+    principal_id
+        .strip_prefix("person:local:")
+        .is_some_and(|id| {
+            !id.is_empty()
+                && !id
+                    .chars()
+                    .any(|ch| ch == ':' || ch.is_whitespace() || ch.is_control())
+        })
+}
+
 /// How long an ended activation stays listed, so its session, status and cause
 /// can still be read after the response that started it has long gone. The end
 /// hands the entry's removal at this instant to the [`RETENTION_SWEEPER`]; a
@@ -5006,16 +5017,16 @@ impl Runtime {
             ));
         };
         let principal_id = principal.principal_str();
-        if principal_id.trim().is_empty() {
-            return Err(BundleRefusal::StartFailed(
-                "a resident bundle start requires a verified human principal".to_string(),
-            ));
-        }
         if crate::auth::validate_agent_id(principal_id).is_ok() {
             return Err(BundleRefusal::StartFailed(format!(
                 "{}: {principal_id}",
                 crate::agent_admission::UNADMITTED_AGENT_PRINCIPAL
             )));
+        }
+        if !is_human_principal_id(principal_id) {
+            return Err(BundleRefusal::StartFailed(
+                "a resident bundle start requires a verified human principal".to_string(),
+            ));
         }
         let AdmittedClosure {
             starts, accepted, ..
@@ -5036,9 +5047,13 @@ impl Runtime {
                 "No component compute provider is configured".to_string(),
             ));
         };
+        let capsule_cid = starts.cid().to_string();
         let (manifest, bytes) = starts.into_component();
         let loaded = component.load_admitted(bytes, manifest).await;
         let mut handle = loaded.map_err(failed)?;
+        self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
+            .await
+            .map_err(failed)?;
         let started = self.start_loaded(
             component,
             &mut handle,

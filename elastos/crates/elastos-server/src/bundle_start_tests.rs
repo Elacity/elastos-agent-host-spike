@@ -8119,6 +8119,35 @@ async fn start_resident_by_bundle_refuses_v1_content_page_provider_and_bad_princ
         "{agent_err}"
     );
 
+    for principal_id in [
+        "device:did:key:z6MkiTestDevice",
+        "remote:0123456789abcdef0123456789abcdef",
+        "person:local:",
+        "person:local:a:b",
+        "person:local:bad id",
+        "person:local:trailing ",
+        "person:local:trailing\n",
+        "person:local:control\u{7f}",
+        "capsule:foo",
+    ] {
+        let err = home
+            .runtime
+            .start_resident_by_bundle(
+                &home.data(),
+                &v2_cid,
+                Some(crate::resource_bridge::BridgePrincipal::for_test(
+                    principal_id,
+                )),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "bundle_start_failed", "{principal_id:?}: {err}");
+        assert!(
+            err.to_string().contains("verified human principal"),
+            "{principal_id:?}: {err}"
+        );
+    }
+
     // Staged v1 program is refused as not a Bus v2 component.
     let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
     let v1_err = home
@@ -8164,6 +8193,77 @@ async fn start_resident_by_bundle_refuses_v1_content_page_provider_and_bad_princ
     assert_eq!(listed[0].session_id, handle.id.as_str());
     assert_eq!(listed[0].status, crate::runtime::CAPSULE_STOPPED);
     assert!(home.calls().is_empty());
+}
+
+/// The resident guest observes the admitted CID and its own instance IDs.
+/// Reading an absent device identity leaves the Home without identity files.
+#[tokio::test]
+async fn start_resident_by_bundle_binds_guest_context() {
+    use elastos_compute::ComputeProvider;
+
+    let publisher = key(137);
+    let home = Home::trusting(&[&publisher]).await;
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-context.wat"
+    ))
+    .unwrap();
+    let cid = home
+        .staged(
+            "v2-context",
+            &v2_manifest("v2-context", serde_json::json!([])),
+            &bytes,
+            &publisher,
+        )
+        .await;
+    let component = home.runtime.component_guests().unwrap();
+    #[cfg(unix)]
+    let devices = ["-", "existing"];
+    // Off Unix, the Runtime always binds an absent device DID.
+    #[cfg(not(unix))]
+    let devices = ["-"];
+    for device in devices {
+        #[cfg(unix)]
+        let device = if device == "existing" {
+            elastos_identity::store::load_or_create_did(&home.data())
+                .unwrap()
+                .1
+        } else {
+            device.to_string()
+        };
+        let (handle, _) = home
+            .runtime
+            .start_resident_by_bundle(
+                &home.data(),
+                &cid,
+                Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON)),
+            )
+            .await
+            .unwrap();
+        wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+        component
+            .deliver_grant_revoked(&handle.id, "context-probe")
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(entry) = home.runtime.get_capsule(handle.id.as_str()).await {
+                    if entry.ended_at.is_some() {
+                        break entry;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("context guest ends after the probe");
+        let report = format!("{cid}|{0}|{0}|{device}", handle.id.as_str());
+        assert!(
+            ended.cause.as_deref().unwrap().contains(&report),
+            "{ended:?}"
+        );
+        component.stop(&handle).await.unwrap();
+        assert_eq!(home.data().join("identity").exists(), device != "-");
+    }
 }
 
 /// KT3-e PR1: a Bus v2 resident with `asks: []` is loaded unsealed so
@@ -8344,6 +8444,7 @@ async fn asks_empty_v2_resident_presents_frame_while_resource_hostcall_is_denied
 /// fence an admission that already took its trust reading (that in-flight
 /// start may complete), while any start beginning after the atomic replace is
 /// refused.
+#[cfg(unix)]
 #[tokio::test]
 async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start_completes() {
     let anchor = key(137);
