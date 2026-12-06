@@ -270,7 +270,7 @@ class AuditReReviewTest(unittest.TestCase):
 
     def test_todays_file_passes_on_a_fixed_today(self):
         text = REAL.read_text(encoding="utf-8")
-        self.assertIn("Reviewed 2026-10-23 and 2026-11-25", text)
+        self.assertIn("Reviewed 2026-10-23, 2026-11-23 (upstream) and 2026-11-25", text)
         self.assertIn("re-review by 2026-12-09 at the latest.", text)
         status, errors = self.run_check(text, FIXED_TODAY)
         self.assertEqual(status, 0, errors)

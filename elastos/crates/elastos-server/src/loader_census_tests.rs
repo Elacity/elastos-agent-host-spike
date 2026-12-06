@@ -426,9 +426,12 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Upstream 2.0.2 split the custody, protect and decrypt starts into
+        // protected_content_runtime/custody.rs; the custody spawn is now
+        // spawn_custody_provider, which both custody registrations call.
         row(
-            "elastos-server/src/protected_content_runtime.rs",
-            "register_inactive_custody_provider",
+            "elastos-server/src/protected_content_runtime/custody.rs",
+            "spawn_custody_provider",
             "ProviderBridge::spawn",
             "native provider",
             "checksum",
@@ -436,7 +439,7 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
-            "elastos-server/src/protected_content_runtime.rs",
+            "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protect_provider",
             "ProviderBridge::spawn",
             "native provider",
@@ -445,8 +448,19 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
-            "elastos-server/src/protected_content_runtime.rs",
+            "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protected_content_decrypt_provider",
+            "ProviderBridge::spawn",
+            "native provider",
+            "checksum",
+            "P2-8",
+            1,
+        ),
+        // Upstream 2.0.2's public metadata IPFS store starts its own
+        // ipfs-provider from the checked, held executable.
+        row(
+            "elastos-server/src/public_ipfs_store.rs",
+            "launch_public_provider",
             "ProviderBridge::spawn",
             "native provider",
             "checksum",
@@ -689,7 +703,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/serve_cmd.rs",
-            "load_microvm_capsule",
+            "load_serve_microvm",
             "provider.load_verified",
             "VM rootfs and kernel: signed digests checked, descriptors held at start",
             "CID+DID",
@@ -741,6 +755,8 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Upstream 2.0.2 removed the four legacy drm, rights, key and decrypt
+        // starts from this function (12 -> 8).
         row(
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
@@ -748,7 +764,7 @@ fn rows() -> Vec<Row> {
             "native provider",
             "checksum",
             "P2-8",
-            12,
+            8,
         ),
         // Unix calls spawn_path_allow. Windows calls ProviderBridge::spawn.
         // The scanner labels both ProviderBridge::spawn, because
@@ -782,6 +798,9 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // The local Exit helpers: spawn_browser_local_exit checks the signed
+        // digest (verify_at_spawn) and builds the command from the prepared
+        // executable (merge 6 keeps main's S6 command shape).
         row(
             "elastos-server/src/server_infra.rs",
             "spawn_browser_local_exit",
@@ -1294,9 +1313,31 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "checked_executable(data_dir)",
         ),
         (
-            "elastos-server/src/protected_content_runtime.rs",
-            "register_inactive_custody_provider",
+            "elastos-server/src/protected_content_runtime/custody.rs",
+            "spawn_custody_provider",
             "checked_native_provider_with_data_dir(data_dir, binary_path)",
+        ),
+        (
+            "elastos-server/src/public_ipfs_store.rs",
+            "launch_public_provider",
+            "checked_native_provider_with_data_dir(data_dir, &binary)",
+        ),
+        // Both local Exit helpers start from a checked, held executable: the
+        // digest is checked again at spawn and the child runs those bytes.
+        (
+            "elastos-server/src/server_infra.rs",
+            "spawn_browser_local_exit",
+            ".verify_at_spawn()",
+        ),
+        (
+            "elastos-server/src/server_infra.rs",
+            "spawn_browser_local_exit",
+            "Command::new(prepared.exec_path())",
+        ),
+        (
+            "elastos-server/src/server_infra.rs",
+            "spawn_browser_local_exit",
+            "prepared.configure_command(&mut command)",
         ),
     ] {
         let text = &sources[file];

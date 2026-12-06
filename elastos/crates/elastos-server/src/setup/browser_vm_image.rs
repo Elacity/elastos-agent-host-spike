@@ -1230,6 +1230,7 @@ fn install_archive_reader(
         found.len() == FILES.len(),
         "Browser image archive is missing a required image-set file"
     );
+    let identities = image_identities(&FILES.map(|name| bundle.join(name)))?;
     let digests = verify_payload_with_cancel(&bundle, platform, Some(cancelled))?;
     let signed = signed_image_for_home(data, info)?;
     verify_signed_image(&bundle, signed.as_ref(), &digests)?;
@@ -1272,7 +1273,26 @@ fn install_archive_reader(
         }
     }
     // TempDir removes the old set after exchange, or failed staging before it.
-    outcome
+    outcome?;
+    check_aliases(data, platform, true)?;
+    let paths = FILES.map(|name| dest.join(name));
+    // The rename preserves the verified files. Admit their installed paths
+    // using those hashes only while their identities still match staging.
+    // Cancellation ends at the atomic commit above; a committed set is complete.
+    verify_cached_payload(
+        &paths,
+        platform,
+        &serde_json::to_string(info)?,
+        None,
+        || {
+            ensure!(
+                image_identities(&paths)? == identities,
+                "Browser image set changed during installation; retry preparation"
+            );
+            Ok(digests)
+        },
+    )
+    .map(|_| ())
 }
 
 fn lock_installation(parent: &Path) -> anyhow::Result<crate::host_lock::FileLock> {
@@ -2281,6 +2301,57 @@ JSON
                 "{name}"
             );
             verify_installed(temp.path(), &info, "darwin-arm64").unwrap();
+        }
+    }
+
+    #[test]
+    fn browser_image_cold_install_admits_first_launch_without_rehash() {
+        for platform in ["darwin-arm64", "linux-arm64", "linux-amd64"] {
+            let temp = tempfile::tempdir().unwrap();
+            let data = temp.path();
+            // An unsigned fixture image installs only into a development Home.
+            mark_dev_home(data);
+            let mut files = fixture(b"first-image");
+            let mut receipt: Value = serde_json::from_slice(&files[0].1).unwrap();
+            receipt["target_platform"] = json!(guest_platform(platform).unwrap());
+            files[0].1 = serde_json::to_vec(&receipt).unwrap();
+            let (bytes, info) = archive(&files);
+            let image_aliases = aliases(platform);
+            let rootfs = data.join(image_aliases[0].0);
+            let kernel = data.join(image_aliases[2].0);
+            let initrd = data.join(image_aliases[3].0);
+            fs::create_dir(data.join("scripts")).unwrap();
+            fs::write(
+                data.join("scripts/browser-selkies-control-service.mjs"),
+                b"source Home control service fixture",
+            )
+            .unwrap();
+            assert!(verified_seed_identity(data, &rootfs, &kernel, &initrd, platform).is_err());
+
+            install_archive(data, &bytes, &info, platform).unwrap();
+            // The gateway requests this identity on the same open, before any
+            // later verify_installed call can populate the process cache.
+            let seed = verified_seed_identity(data, &rootfs, &kernel, &initrd, platform)
+                .expect("cold acquisition must admit the seed for the first Browser open");
+            seed.check(&rootfs).unwrap();
+            let paths = FILES.map(|name| data.join(INSTALL_PATH).join(name));
+            verify_cached_payload(
+                &paths,
+                platform,
+                &serde_json::to_string(&info).unwrap(),
+                None,
+                || panic!("installed bytes already verified in staging must reuse their hashes"),
+            )
+            .unwrap();
+            verify_installed(data, &info, platform).unwrap();
+
+            for path in &paths {
+                // Even identical bytes rewritten after admission change the
+                // file identity; receipt and sibling mutations also revoke it.
+                fs::write(path, fs::read(path).unwrap()).unwrap();
+                assert!(verified_seed_identity(data, &rootfs, &kernel, &initrd, platform).is_err());
+                verify_installed(data, &info, platform).unwrap();
+            }
         }
     }
 
@@ -3844,7 +3915,7 @@ JSON
             image_space(5 * 1024 * 1024 * 1024, archive, UNPACKED_SET_BYTES)
                 .unwrap_err()
                 .to_string(),
-            "the Browser Engine image needs 7.1 GB of free disk space to download and unpack, and 5.0 GB is free"
+            "the Browser Engine image needs 7.62 GB of free disk space to download and unpack, and 5.37 GB is free"
         );
     }
 

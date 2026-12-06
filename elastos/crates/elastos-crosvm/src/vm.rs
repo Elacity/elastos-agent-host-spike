@@ -379,18 +379,44 @@ impl Drop for RunningVm {
 mod tests {
     use super::*;
 
+    fn test_manifest() -> CapsuleManifest {
+        CapsuleManifest {
+            schema: elastos_common::SCHEMA_V1.into(),
+            version: "0.1.0".into(),
+            name: "test-vm".into(),
+            role: elastos_common::CapsuleRole::App,
+            capsule_type: elastos_common::CapsuleType::MicroVM,
+            entrypoint: "rootfs.ext4".into(),
+            description: None,
+            author: None,
+            runtime_abi: None,
+            bus_contract: None,
+            wit_world_sha256: None,
+            execution: None,
+            projections: Vec::new(),
+            requires: Vec::new(),
+            provides: None,
+            capabilities: Vec::new(),
+            interfaces: Vec::new(),
+            resources: Default::default(),
+            permissions: Default::default(),
+            microvm: None,
+            providers: None,
+            authority: None,
+            icon: None,
+            viewer: None,
+            window_policy: None,
+            model_content: None,
+            agent: None,
+            asks: Vec::new(),
+            signature: None,
+        }
+    }
+
     #[tokio::test]
     async fn start_without_checked_rootfs_refuses_before_kvm() {
         let temp = tempfile::tempdir().unwrap();
-        let manifest: CapsuleManifest = serde_json::from_value(serde_json::json!({
-            "schema": "elastos.capsule/v1",
-            "version": "0.1.0",
-            "name": "test-vm",
-            "role": "app",
-            "type": "microvm",
-            "entrypoint": "rootfs.ext4"
-        }))
-        .unwrap();
+        let manifest = test_manifest();
         let config = VmConfig::from_manifest(&manifest, temp.path(), &temp.path().join("vmlinux"));
         let mut vm = RunningVm::new(config, manifest, temp.path().join("vm.sock"), None);
         let error = vm.start(&temp.path().join("crosvm")).await.unwrap_err();
@@ -401,11 +427,7 @@ mod tests {
     #[tokio::test]
     async fn start_without_checked_kernel_refuses_before_kvm() {
         let temp = tempfile::tempdir().unwrap();
-        let manifest: CapsuleManifest = serde_json::from_value(serde_json::json!({
-            "schema": "elastos.capsule/v1", "version": "0.1.0", "name": "test-vm",
-            "role": "app", "type": "microvm", "entrypoint": "rootfs.ext4"
-        }))
-        .unwrap();
+        let manifest = test_manifest();
         let config = VmConfig::from_manifest(&manifest, temp.path(), &temp.path().join("vmlinux"));
         let rootfs_path = temp.path().join("rootfs.ext4");
         std::fs::write(&rootfs_path, b"rootfs").unwrap();
@@ -418,11 +440,7 @@ mod tests {
     #[tokio::test]
     async fn stop_releases_held_verified_kernel_and_rootfs() {
         let temp = tempfile::tempdir().unwrap();
-        let manifest: CapsuleManifest = serde_json::from_value(serde_json::json!({
-            "schema": "elastos.capsule/v1", "version": "0.1.0", "name": "test-vm",
-            "role": "app", "type": "microvm", "entrypoint": "rootfs.ext4"
-        }))
-        .unwrap();
+        let manifest = test_manifest();
         let config = VmConfig::from_manifest(&manifest, temp.path(), &temp.path().join("vmlinux"));
         let rootfs_path = temp.path().join("rootfs.ext4");
         let kernel_path = temp.path().join("vmlinux");
@@ -444,12 +462,12 @@ mod tests {
     #[test]
     fn crosvm_command_uses_the_held_rootfs_descriptor() {
         let temp = tempfile::tempdir().unwrap();
-        let manifest: CapsuleManifest = serde_json::from_value(serde_json::json!({
-            "schema": "elastos.capsule/v1", "version": "0.1.0", "name": "test-vm",
-            "role": "app", "type": "microvm", "entrypoint": "rootfs.ext4",
-            "microvm": {"kernel": "unsigned-vmlinux"}
-        }))
-        .unwrap();
+        let mut manifest = test_manifest();
+        manifest.microvm = Some(elastos_common::MicroVmConfig {
+            kernel: Some("unsigned-vmlinux".into()),
+            boot_args: "console=ttyS0 reboot=k panic=1 init=/init".into(),
+            ..Default::default()
+        });
         let config = VmConfig::from_manifest(&manifest, temp.path(), &temp.path().join("vmlinux"));
         let args = verified_crosvm_args(&config, 17, 19);
         assert!(

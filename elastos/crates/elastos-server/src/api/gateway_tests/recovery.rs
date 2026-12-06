@@ -435,6 +435,210 @@ async fn import_raw_full_recovery_bundle(
     .await
 }
 
+#[tokio::test]
+async fn full_recovery_import_rebuilds_profile_contexts_without_restart() {
+    use super::home_system::{home_test_get_json, home_test_post_json};
+
+    for register_sync_before_import in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = passkey_authority_with_profile(dir.path(), "Saved Name");
+        let principal =
+            crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
+                .unwrap();
+        let mut state = wallet_test_state(dir.path()).await;
+        let (key, _) = elastos_identity::load_or_create_did(dir.path()).unwrap();
+        let (trusted_key, _) = elastos_runtime::signature::generate_keypair();
+        let service = crate::collaboration_discovery_runtime::CollaborationDiscoveryService::new(
+            ed25519_dalek::SigningKey::from_bytes(&key.to_bytes()),
+            super::home_system::configured_discovery_network_profile_for_test(
+                &trusted_key,
+                "kit-import-profile",
+            ),
+            state.provider_registry.clone().unwrap(),
+        )
+        .await
+        .unwrap();
+        state.collaboration_discovery_service = Some(service.clone());
+        let app = gateway_router(state);
+        let exported =
+            export_full_recovery_bundle_response(&app, dir.path(), &authority, &principal).await;
+        assert_eq!(exported.status(), StatusCode::OK);
+        let exported: Value = serde_json::from_slice(
+            &axum::body::to_bytes(exported.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let bundle = &exported;
+        assert_eq!(exported["included"]["people_identity"], true);
+        let (status, body) = home_test_post_json(
+            &app,
+            "/api/apps/people/profile",
+            &authority.people_token,
+            "null",
+            json!({"display_name": "Changed Name"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            service.register_runtime_owned_contexts(dir.path()).unwrap(),
+            1
+        );
+        if register_sync_before_import {
+            let (status, body) = home_test_post_json(
+                &app,
+                "/api/apps/home/launch",
+                &authority.home_token,
+                "http://localhost:61180",
+                json!({"target": "people"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let before = service.registered_context_snapshot_for_test();
+        assert_eq!(before["direct"][0]["profile_revision"], 2);
+        assert_eq!(before["profile_updates"][0]["profile_revision"], 2);
+        let stale_revision = crate::collaboration_profile_authority::load_profile_authority(
+            dir.path(),
+            &principal.principal_id,
+            &principal.localhost_root,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stale_revision.document().revision, 2);
+
+        let (status, body) = import_raw_full_recovery_bundle(
+            &app,
+            &authority.system_token,
+            &principal.principal_id,
+            &principal.localhost_root,
+            bundle,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["people_identity_restore"]["status"], "restored",
+            "{body}"
+        );
+        // This is the tester's first failure after System reports success.
+        for target in ["home-gui", "people"] {
+            let (status, body) = home_test_post_json(
+                &app,
+                "/api/apps/home/launch",
+                &authority.home_token,
+                "http://localhost:61180",
+                json!({"target": target}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{target}: {body}");
+        }
+        let (status, body) = home_test_get_json(
+            &app,
+            "/api/apps/people/summary",
+            &authority.people_token,
+            "null",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["identity"]["profile"]["display_name"], "Saved Name");
+        let after = service.registered_context_snapshot_for_test();
+        for kind in ["sync", "direct", "profile_updates"] {
+            assert_eq!(after[kind][0]["profile_revision"], 1, "{after}");
+        }
+        // The revision 2 Profile is the one the import replaced. Registration
+        // must refuse it, and the owner must still be able to rename.
+        let device = crate::collaboration_profile_authority::load_existing_device_did(dir.path())
+            .unwrap()
+            .unwrap();
+        let stale_store = std::sync::Arc::new(
+            crate::collaboration_contact_store::CollaborationContactStore::new(
+                dir.path(),
+                &principal.principal_id,
+                &principal.localhost_root,
+                service.network_profile(),
+                &stale_revision,
+                &device,
+            )
+            .unwrap(),
+        );
+        let refuse = |label: &str, result: Result<(), anyhow::Error>| match result {
+            Ok(()) => panic!("{label} accepted revision 2 after import"),
+            Err(error) => {
+                let text = error.to_string();
+                assert!(
+                    text.contains("Profile context no longer matches disk authority"),
+                    "{label} refused with {text}"
+                );
+            }
+        };
+        refuse(
+            "direct message map",
+            service
+                .direct_message_service()
+                .register_runtime_owned_context(
+                    stale_store.clone(),
+                    stale_revision.clone(),
+                    &authority.proof_binding_id,
+                ),
+        );
+        refuse(
+            "profile update map",
+            service
+                .profile_update_service()
+                .register_runtime_owned_context(
+                    stale_store.clone(),
+                    stale_revision.clone(),
+                    &authority.proof_binding_id,
+                ),
+        );
+        refuse(
+            "profile update session map",
+            service.profile_update_service().register_context(
+                stale_store,
+                stale_revision,
+                "stale-session",
+                Some(&authority.proof_binding_id),
+                "stale-grant",
+            ),
+        );
+        let after_refusal = service.registered_context_snapshot_for_test();
+        for kind in ["sync", "direct", "profile_updates"] {
+            assert_eq!(
+                after_refusal[kind][0]["profile_revision"], 1,
+                "{after_refusal}"
+            );
+        }
+        let (status, body) = home_test_post_json(
+            &app,
+            "/api/apps/people/profile",
+            &authority.people_token,
+            "null",
+            json!({"display_name": "Renamed After Import"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for target in ["home-gui", "people"] {
+            let (status, body) = home_test_post_json(
+                &app,
+                "/api/apps/home/launch",
+                &authority.home_token,
+                "http://localhost:61180",
+                json!({"target": target}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{target}: {body}");
+        }
+        let after_rename = service.registered_context_snapshot_for_test();
+        for kind in ["sync", "direct", "profile_updates"] {
+            assert_eq!(
+                after_rename[kind][0]["profile_revision"], 2,
+                "{after_rename}"
+            );
+        }
+    }
+}
+
 async fn import_raw_full_recovery_bundle_with_terminal_retry(
     app: &axum::Router,
     token: &str,
@@ -2292,7 +2496,7 @@ async fn test_full_recovery_repeat_import_honours_v1_completed_outcome() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_owner_recovery_restores_same_home_after_every_passkey_is_lost() {
-    assert_owner_recovery_restores_same_home(false).await;
+    assert_owner_recovery_restores_same_home(false, false).await;
 }
 
 /// The same Kit was already imported on this Home (an earlier recovery or a
@@ -2301,10 +2505,23 @@ async fn test_owner_recovery_restores_same_home_after_every_passkey_is_lost() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_owner_recovery_with_a_kit_imported_here_before_records_its_outcome() {
-    assert_owner_recovery_restores_same_home(true).await;
+    assert_owner_recovery_restores_same_home(true, false).await;
 }
 
-async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
+/// The recovery's auth file is written, then its save fails. The sessions the
+/// written file revoked have ended, so their people's frame shells go even
+/// though the route answers an error.
+#[cfg(unix)]
+#[tokio::test]
+async fn owner_recovery_drops_frame_shells_when_its_save_fails_after_writing() {
+    assert_owner_recovery_restores_same_home(false, true).await;
+}
+
+async fn assert_owner_recovery_restores_same_home(
+    kit_imported_before: bool,
+    fail_after_write: bool,
+) {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {
@@ -2385,6 +2602,21 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
         "http://localhost:61180",
         b"replacement-owner-passkey",
     );
+    // Recovery revokes the sessions of every record under the Kit's principal or
+    // root, here also an older record of the same root under another id. A frame
+    // shell cached for any of them must not outlive them; another person's stays.
+    let sharer = "person:local:owner-root-sharer";
+    root_sharing_principal(dir.path(), sharer, &owner_principal.localhost_root);
+    let seed = super::super::gateway_home_system::seed_frame_shell_for_test;
+    let replaced_shell = seed(&owner_principal.principal_id).await;
+    let sharer_shell = seed(sharer).await;
+    let bystander_shell = seed("person:local:owner-bystander").await;
+    if fail_after_write {
+        crate::auth::inject_recovery_reassignment_test_fault(
+            dir.path(),
+            crate::auth::RecoveryReassignmentTestFault::AfterAuthStateWrite,
+        );
+    }
     let complete = app
         .clone()
         .oneshot(request(
@@ -2397,8 +2629,38 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
     let body = axum::body::to_bytes(complete.into_body(), 65536)
         .await
         .unwrap();
+    if fail_after_write {
+        assert!(!status.is_success(), "{}", String::from_utf8_lossy(&body));
+        let keys = super::super::gateway_home_system::frame_shell_keys().await;
+        assert!(
+            !keys.contains(&replaced_shell),
+            "the replaced owner's shell"
+        );
+        assert!(
+            !keys.contains(&sharer_shell),
+            "the root-sharing record's shell"
+        );
+        assert!(
+            keys.contains(&bystander_shell),
+            "another person's shell stays"
+        );
+        return;
+    }
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let complete: Value = serde_json::from_slice(&body).unwrap();
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
+    assert!(
+        !keys.contains(&replaced_shell),
+        "owner recovery left the replaced owner's frame shell cached"
+    );
+    assert!(
+        !keys.contains(&sharer_shell),
+        "owner recovery left a root-sharing record's frame shell cached"
+    );
+    assert!(
+        keys.contains(&bystander_shell),
+        "another person's shell stays"
+    );
 
     let recovered = crate::auth::load_principal_for_proof_binding(
         dir.path(),
@@ -2642,6 +2904,7 @@ fn recovery_status_reports_pending_journal_and_damage() {
 #[cfg(unix)]
 #[test]
 fn recovery_status_reads_headers_only() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     let dir = tempfile::tempdir().unwrap();
     let principal_id = "person:local:status-headers";
     let protection = crate::auth::store_test_principal_root_protection(dir.path(), principal_id);
@@ -2707,4 +2970,234 @@ fn recovery_status_reports_agents_built_on_a_protected_root() {
     .unwrap();
     assert!(status.protection_configured);
     assert_eq!(status.agents_built, crate::agents::build_allows());
+}
+
+/// The headers a Home's own Recovery Kit import carries.
+fn kit_import_headers(home_token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-elastos-home-token", home_token.parse().unwrap());
+    headers.insert("host", "localhost:61180".parse().unwrap());
+    headers.insert("origin", "http://localhost:61180".parse().unwrap());
+    headers
+}
+
+/// A Recovery Kit for `principal_id`'s freshly stored root protection.
+fn stored_kit(dir: &std::path::Path, principal_id: &str) -> elastos_runtime::auth::RecoveryKitV1 {
+    let stored = crate::auth::store_test_principal_root_protection(dir, principal_id);
+    crate::auth::recovery_kit_from_archive(dir, stored.protectors[0].archive.as_ref().unwrap())
+        .unwrap()
+}
+
+/// Gives another principal id a record under `root`, as an older record of
+/// the same account can have.
+fn root_sharing_principal(dir: &std::path::Path, principal_id: &str, root: &str) {
+    crate::auth::store_test_human_principal(dir, principal_id);
+    crate::auth::mutate_auth_state_for_test(dir, |state| {
+        let record = state
+            .principals
+            .iter_mut()
+            .find(|record| record.principal_id == principal_id)
+            .unwrap();
+        record.localhost_root = root.to_string();
+    });
+}
+
+async fn import_kit_as(
+    state: &GatewayState,
+    importer: &TestPasskeyAuthority,
+    kit: elastos_runtime::auth::RecoveryKitV1,
+    reassign: bool,
+) -> anyhow::Result<crate::api::auth_gateway::RecoveryKitImportResponse> {
+    let record =
+        crate::auth::load_principal_for_proof_binding(&state.data_dir, &importer.proof_binding_id)
+            .unwrap();
+    crate::api::auth_gateway::recovery_kit_import_inner(
+        state,
+        &kit_import_headers(&importer.home_token),
+        crate::api::auth_gateway::RecoveryKitMaterialImport {
+            principal_id: record.principal_id,
+            localhost_root: record.localhost_root,
+            kit,
+            did_recovery_proof: None,
+            reassign_to_current_principal: reassign,
+        },
+    )
+    .await
+}
+
+/// A reassignment onto another account's Kit revokes the importer's former
+/// identity and every record under the Kit's root. Frame shells cached for
+/// each of them go; another person's stays.
+#[tokio::test]
+async fn kit_reassignment_drops_every_ended_persons_frame_shell() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let importer = passkey_authority(dir.path());
+    crate::auth::store_test_principal_root_protection(dir.path(), &importer.principal_id);
+    let other = passkey_authority_with_name_role_credential(
+        dir.path(),
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "kit-reassignment-other",
+    );
+    let other_record =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &other.proof_binding_id).unwrap();
+    let kit = stored_kit(dir.path(), &other.principal_id);
+    let sharer = "person:local:kit-root-sharer";
+    root_sharing_principal(dir.path(), sharer, &other_record.localhost_root);
+    let bystander = "person:local:kit-bystander";
+    let seed = super::super::gateway_home_system::seed_frame_shell_for_test;
+    let importer_shell = seed(&importer.principal_id).await;
+    let other_shell = seed(&other.principal_id).await;
+    let sharer_shell = seed(sharer).await;
+    let bystander_shell = seed(bystander).await;
+
+    let response = import_kit_as(&state, &importer, kit, true)
+        .await
+        .expect("the reassignment commits");
+    assert_eq!(response.status, "reassigned");
+    assert_eq!(response.principal_id, other.principal_id);
+    assert_eq!(
+        response.previous_principal_id.as_deref(),
+        Some(importer.principal_id.as_str())
+    );
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
+    assert!(
+        !keys.contains(&importer_shell),
+        "the importer's former shell"
+    );
+    assert!(!keys.contains(&other_shell), "the replaced account's shell");
+    assert!(
+        !keys.contains(&sharer_shell),
+        "the root-sharing record's shell"
+    );
+    assert!(
+        keys.contains(&bystander_shell),
+        "another person's shell stays"
+    );
+}
+
+/// The reassignment's auth file is written, then its save fails. The sessions
+/// the written file revoked have ended, so every ended person's frame shell
+/// goes even though the import answers an error.
+#[cfg(unix)]
+#[tokio::test]
+async fn kit_reassignment_drops_frame_shells_when_its_save_fails_after_writing() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let importer = passkey_authority(dir.path());
+    crate::auth::store_test_principal_root_protection(dir.path(), &importer.principal_id);
+    let other = passkey_authority_with_name_role_credential(
+        dir.path(),
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "kit-reassignment-fault-other",
+    );
+    let other_record =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &other.proof_binding_id).unwrap();
+    let kit = stored_kit(dir.path(), &other.principal_id);
+    let sharer = "person:local:kit-fault-root-sharer";
+    root_sharing_principal(dir.path(), sharer, &other_record.localhost_root);
+    let seed = super::super::gateway_home_system::seed_frame_shell_for_test;
+    let importer_shell = seed(&importer.principal_id).await;
+    let other_shell = seed(&other.principal_id).await;
+    let sharer_shell = seed(sharer).await;
+    let bystander_shell = seed("person:local:kit-fault-bystander").await;
+    crate::auth::inject_recovery_reassignment_test_fault(
+        dir.path(),
+        crate::auth::RecoveryReassignmentTestFault::AfterAuthStateWrite,
+    );
+
+    let error = import_kit_as(&state, &importer, kit, true)
+        .await
+        .expect_err("the save fails after the auth file is written");
+    assert!(
+        error.to_string().contains("injected recovery reassignment"),
+        "{error}"
+    );
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
+    assert!(
+        !keys.contains(&importer_shell),
+        "the importer's former shell"
+    );
+    assert!(!keys.contains(&other_shell), "the replaced account's shell");
+    assert!(
+        !keys.contains(&sharer_shell),
+        "the root-sharing record's shell"
+    );
+    assert!(
+        keys.contains(&bystander_shell),
+        "another person's shell stays"
+    );
+}
+
+/// A same-account import ends the account's wallet sign-in sessions; its frame
+/// shells go, and another person's stays.
+#[tokio::test]
+async fn same_account_kit_import_drops_the_persons_frame_shell() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let owner = passkey_authority(dir.path());
+    let kit = stored_kit(dir.path(), &owner.principal_id);
+    let seed = super::super::gateway_home_system::seed_frame_shell_for_test;
+    let owner_shell = seed(&owner.principal_id).await;
+    let bystander_shell = seed("person:local:import-bystander").await;
+    let response = import_kit_as(&state, &owner, kit, false)
+        .await
+        .expect("the import commits");
+    assert_eq!(response.status, "imported");
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
+    assert!(!keys.contains(&owner_shell), "the person's frame shell");
+    assert!(
+        keys.contains(&bystander_shell),
+        "another person's shell stays"
+    );
+}
+
+/// A same-account import with a new root key ends the account's wallet sign-in
+/// sessions when the key commits. When its audit row then fails, the person's
+/// frame shells must still be gone.
+#[tokio::test]
+async fn kit_import_drops_the_persons_frame_shell_when_its_audit_fails() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let owner = passkey_authority(dir.path());
+    let record =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id).unwrap();
+    let current =
+        crate::auth::store_test_principal_root_protection(dir.path(), &owner.principal_id);
+    let kit = stored_kit(dir.path(), &owner.principal_id);
+    assert_ne!(kit.data_key_id, current.data_key_id);
+    crate::auth::store_principal_root_protection(dir.path(), current).unwrap();
+    let seed = super::super::gateway_home_system::seed_frame_shell_for_test;
+    let owner_shell = seed(&owner.principal_id).await;
+    let bystander_shell = seed("person:local:audit-bystander").await;
+    crate::api::auth_gateway::fail_next_recovery_import_audit(dir.path());
+
+    let error = import_kit_as(&state, &owner, kit.clone(), false)
+        .await
+        .expect_err("the audit row fails after the key commits")
+        .to_string();
+    assert!(
+        error.contains("injected recovery import audit failure"),
+        "{error}"
+    );
+    let stored = crate::auth::load_principal_root_protection(
+        dir.path(),
+        &owner.principal_id,
+        &record.localhost_root,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(stored.data_key_id, kit.data_key_id, "the new key committed");
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
+    assert!(!keys.contains(&owner_shell), "the person's frame shell");
+    assert!(
+        keys.contains(&bystander_shell),
+        "another person's shell stays"
+    );
 }
