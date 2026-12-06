@@ -3761,11 +3761,21 @@ mod tests {
         check_spawn_progress("helpers").await;
     }
     #[tokio::test(flavor = "current_thread")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn spawn_model_progress() {
         check_spawn_progress("model").await;
     }
 
-    #[cfg(not(elastos_unsupported_os_check))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     async fn check_init_order_progress(raw: bool) {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("refused");
@@ -3802,12 +3812,30 @@ mod tests {
         assert!(result.is_err());
     }
     #[tokio::test(flavor = "current_thread")]
-    #[cfg(not(elastos_unsupported_os_check))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     async fn request_init_order_progress() {
         check_init_order_progress(false).await;
     }
     #[tokio::test(flavor = "current_thread")]
-    #[cfg(not(elastos_unsupported_os_check))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     async fn send_raw_init_order_progress() {
         check_init_order_progress(true).await;
     }

@@ -272,7 +272,7 @@ fn pause_file_step(slot: &Mutex<Option<Arc<FileGate>>>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn assert_file_progress<F: std::future::Future>(
     slot: &Mutex<Option<Arc<FileGate>>>,
     work: F,
@@ -955,14 +955,24 @@ mod tests {
         entered.wait();
         let (read_tx, read_rx) = std::sync::mpsc::channel();
         *budget.after_open_read.lock().unwrap() = Some(read_tx);
+        let (open_tx, open_rx) = std::sync::mpsc::sync_channel(1);
+        let (go_tx, go_rx) = std::sync::mpsc::sync_channel(1);
+        go_tx.send(()).unwrap();
+        *budget.before_open.lock().unwrap() = Some(Arc::new(FileGate {
+            entered: open_tx,
+            release: Mutex::new(go_rx),
+        }));
         let reopen = {
             let budget = budget.clone();
             let key = agent_key.clone();
             std::thread::spawn(move || budget.open(&key, 100))
         };
+        open_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("reopen entered open");
         // An eager read signals before A writes. A serialized read waits for
-        // A's account lock; the bound then releases A and lets that read finish.
-        let _ = read_rx.recv_timeout(std::time::Duration::from_secs(5));
+        // A's account lock; the short bound then releases A and lets it finish.
+        let _ = read_rx.recv_timeout(std::time::Duration::from_millis(150));
         release.wait();
         reserve.join().unwrap().unwrap();
         reopen.join().unwrap().unwrap();

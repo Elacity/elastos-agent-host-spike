@@ -790,7 +790,16 @@ fn close_step(held: &[i32], extra: [i32; 2], cursor: i32) -> (Option<u32>, Optio
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(elastos_unsupported_os_check))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     #[tokio::test(flavor = "current_thread")]
     async fn prepare_executable_progress() {
         let home = tempfile::tempdir().unwrap();

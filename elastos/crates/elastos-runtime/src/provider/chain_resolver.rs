@@ -320,7 +320,17 @@ pub(super) struct ChainResolver {
 }
 
 impl ChainResolver {
-    #[cfg(all(test, not(elastos_unsupported_os_check)))]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     pub(super) fn changed_for_test(binary: &Path, data: &Path) -> Arc<Self> {
         let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
             "../../../../../capsules/chain-provider/capsule.json"
@@ -639,7 +649,16 @@ fn set_resolv_override(path: Option<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(elastos_unsupported_os_check))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     async fn check_restart_progress(stop: bool) {
         use super::*;
         let home = tempfile::tempdir().unwrap();
@@ -678,12 +697,30 @@ mod tests {
         }
     }
     #[tokio::test(flavor = "current_thread")]
-    #[cfg(not(elastos_unsupported_os_check))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     async fn restart_lock_and_recheck_progress() {
         check_restart_progress(false).await;
     }
     #[tokio::test(flavor = "current_thread")]
-    #[cfg(not(elastos_unsupported_os_check))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     async fn restart_shutdown_recheck_progress() {
         check_restart_progress(true).await;
     }
