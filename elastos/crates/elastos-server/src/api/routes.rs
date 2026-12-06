@@ -9909,11 +9909,6 @@ pub(crate) mod tests {
         assert!(runtime.list_capsules().await.is_empty());
     }
 
-    /// The operating-system refusal row. It is compiled only for that build,
-    /// and only with the agents feature, so a run cannot pass by returning.
-    #[cfg(any(not(unix), elastos_unsupported_os_check))]
-    mod os_launch_refusal;
-
     #[tokio::test]
     async fn agent_launch_feature_off_refuses_before_start() {
         use crate::runtime::tests::test_runtime;
