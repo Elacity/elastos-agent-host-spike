@@ -653,6 +653,7 @@ try {
     // Reveal the native overlay with actual scrolling, then return to follow
     // before sampling the drag. Hover and paint can leave a faded thumb inert.
     const box = await room.locator("#agent-harness-stream").boundingBox();
+    assert.ok(box && box.width > 40 && box.height > 200, `the transcript can show a scrollbar: ${JSON.stringify(box)}`);
     await page.mouse.move(box.x + box.width - 40, box.y + box.height / 2);
     const startTop = (await scrollState()).top;
     await page.mouse.wheel(0, -40);
@@ -664,7 +665,6 @@ try {
       return scroller.classList.contains("is-follow-bottom")
         && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 8;
     }, null, { timeout: 5000 });
-    assert.ok(box && box.width > 40 && box.height > 200, `the transcript can show a scrollbar: ${JSON.stringify(box)}`);
     thumbDrag = {
       // The native overlay thumb is inset from the outer edge of the scrollport.
       x: Math.round(box.x + box.width - 6),
