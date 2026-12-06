@@ -1087,7 +1087,7 @@ pub struct AuthorityBound {
 }
 
 impl AuthorityBound {
-    /// Whether this entry lets `action`, one of the Runtime's six action
+    /// Whether this entry lets `action`, one of the Runtime's seven action
     /// words in lower case, be asked for on a resource its pattern covers.
     pub fn allows_action(&self, action: &str) -> bool {
         let listed = |actions: &Vec<AskAction>| actions.iter().any(|it| it.as_str() == action);
@@ -1151,7 +1151,7 @@ pub struct ManifestAsk {
     pub actions: Vec<AskAction>,
 }
 
-/// The Runtime's six action words. They are spelled here because the
+/// The Runtime's seven action words. They are spelled here because the
 /// Runtime's own `Action` lives in a crate that depends on this one; a test
 /// in that crate fails if the two lists differ.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -1163,16 +1163,18 @@ pub enum AskAction {
     Message,
     Delete,
     Admin,
+    Buy,
 }
 
 impl AskAction {
-    pub const ALL: [AskAction; 6] = [
+    pub const ALL: [AskAction; 7] = [
         AskAction::Read,
         AskAction::Write,
         AskAction::Execute,
         AskAction::Message,
         AskAction::Delete,
         AskAction::Admin,
+        AskAction::Buy,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1183,6 +1185,7 @@ impl AskAction {
             AskAction::Message => "message",
             AskAction::Delete => "delete",
             AskAction::Admin => "admin",
+            AskAction::Buy => "buy",
         }
     }
 }
@@ -1331,7 +1334,7 @@ impl ProviderCapabilitySchema {
         for action in &self.actions {
             if !matches!(
                 action.as_str(),
-                "read" | "write" | "execute" | "delete" | "message" | "admin"
+                "read" | "write" | "execute" | "delete" | "message" | "admin" | "buy"
             ) {
                 return Err(format!(
                     "unsupported provider authority action \"{}\"",
@@ -1462,10 +1465,6 @@ pub enum CapsuleRole {
 impl CapsuleRole {
     pub fn is_shell_launchable(&self) -> bool {
         matches!(self, Self::Shell | Self::App | Self::Viewer)
-    }
-
-    pub fn is_content(&self) -> bool {
-        matches!(self, Self::Content)
     }
 
     pub fn is_app_viewer_or_content(&self) -> bool {
@@ -2030,7 +2029,7 @@ mod tests {
     fn v2_manifest_requires_the_v2_wit_hash() {
         assert_eq!(
             elastos_bus_v2_wit_sha256(),
-            "280ad9c8342682cd753504a9f0f54cca8b5e2529228dcff66c2047aabfd8e639"
+            "cf2bd576d41c5c1e63740b18142e5346315998197dc1e3ec1f212fd03b48d33a"
         );
         let mut value = serde_json::json!({
             "schema": SCHEMA_V1, "version": "0.1.0", "name": "v2-fixture",
@@ -4015,7 +4014,9 @@ mod tests {
         // An entry with actions lets exactly those words through; one
         // without lets any word through; and an entry with actions is never
         // equal to a bare pattern.
-        let words = ["read", "write", "execute", "message", "delete", "admin"];
+        let words = [
+            "read", "write", "execute", "message", "delete", "admin", "buy",
+        ];
         let passing = |bound: &AuthorityBound| -> Vec<&str> {
             let all = words.into_iter().chain(["no-such-action", "READ"]);
             all.filter(|word| bound.allows_action(word)).collect()
@@ -4023,7 +4024,7 @@ mod tests {
         assert_eq!(passing(&asked[0]), ["read"]);
         assert_eq!(passing(&asked[1]), ["read", "write"]);
         let bare = AuthorityBound::from("elastos://did/*");
-        assert_eq!(passing(&bare).len(), 8);
+        assert_eq!(passing(&bare).len(), 9);
         assert_ne!(asked[0], "elastos://did/*");
         assert_eq!(bare, "elastos://did/*");
         assert_eq!(
@@ -4085,7 +4086,7 @@ mod tests {
             .collect();
         assert_eq!(
             words,
-            ["read", "write", "execute", "message", "delete", "admin"]
+            ["read", "write", "execute", "message", "delete", "admin", "buy"]
         );
         for action in AskAction::ALL {
             assert_eq!(
@@ -4096,7 +4097,7 @@ mod tests {
         // No wildcard arm: a variant added to the type stops this compiling
         // until it is given an arm here, which points whoever adds it at the
         // list. It does not prove the new variant was added to `ALL`: with a
-        // seventh arm and `ALL` left at six, this still passes.
+        // eighth arm and `ALL` left at seven, this still passes.
         let place = |action: AskAction| match action {
             AskAction::Read => 0,
             AskAction::Write => 1,
@@ -4104,8 +4105,9 @@ mod tests {
             AskAction::Message => 3,
             AskAction::Delete => 4,
             AskAction::Admin => 5,
+            AskAction::Buy => 6,
         };
         let places: Vec<usize> = AskAction::ALL.into_iter().map(place).collect();
-        assert_eq!(places, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(places, [0, 1, 2, 3, 4, 5, 6]);
     }
 }

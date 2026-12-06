@@ -274,6 +274,7 @@ async fn home_frame_comes_from_the_managed_runtime() {
     assert!(refusal.contains("no session"), "{refusal}");
     assert!(refusal.contains("guest session"), "{refusal}");
     assert!(refusal.contains("Home app session"), "{refusal}");
+    assert_eq!(refusal.matches("Home app session").count(), 2, "{refusal}");
 
     // The naming check above stored another person's frame. Put the owner's
     // picture back so the revoke is the owner's document.
@@ -1419,6 +1420,20 @@ async fn runtime_frame_refusal(api_url: &str, secret: &str) -> String {
         }))
         .unwrap(),
     );
+    let home_v1 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!({
+            "v": 1,
+            "payload_b64": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({
+                    "schema": "elastos.home.launch-token/v4"
+                }))
+                .unwrap(),
+            ),
+            "signatures": [],
+            "signer_did": "did:key:z"
+        }))
+        .unwrap(),
+    );
     let home_body = client
         .get(&url)
         .header(AUTHORIZATION, format!("Bearer {home_app}"))
@@ -1428,7 +1443,16 @@ async fn runtime_frame_refusal(api_url: &str, secret: &str) -> String {
         .text()
         .await
         .unwrap();
-    format!("{nobody_body}\n{guest_body}\n{home_body}")
+    let home_v1_body = client
+        .get(&url)
+        .header(AUTHORIZATION, format!("Bearer {home_v1}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    format!("{nobody_body}\n{guest_body}\n{home_body}\n{home_v1_body}")
 }
 
 async fn frame_body(app: &axum::Router, token: &str, query: &str) -> (StatusCode, String) {
@@ -2183,7 +2207,7 @@ async fn test_home_cli_terminal_developer_mode_policy_matrix() {
                         .unwrap();
                     assert_eq!(
                         String::from_utf8_lossy(&body),
-                        "Only the Home owner can use the web terminal."
+                        "Only an admin can use the web terminal."
                     );
                 }
             }
@@ -2827,21 +2851,12 @@ async fn gateway_owned_home_cli_issuer_projects_non_cli_capsules_under_home_auth
     let token = issue_gateway_owned_home_cli_launch_token(dir.path(), "people")
         .unwrap()
         .unwrap();
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&token)
-        .unwrap();
-    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let payload = decode_home_launch_token_payload_for_test(&token);
 
+    assert_eq!(payload["launch_context"]["selected_resource"], "people");
+    assert_eq!(payload["launch_context"]["executable_actor"], "people");
     assert_eq!(
-        payload["payload"]["launch_context"]["selected_resource"],
-        "people"
-    );
-    assert_eq!(
-        payload["payload"]["launch_context"]["executable_actor"],
-        "people"
-    );
-    assert_eq!(
-        payload["payload"]["launch_context"]["authority_actor"],
+        payload["launch_context"]["authority_actor"],
         HOME_CAPSULE_ID
     );
     require_carried_home_launch_token(dir.path(), &token, &["people"]).unwrap();
@@ -6371,13 +6386,12 @@ async fn online_activation_refuses_over_limit_before_protection() {
         .await
         .unwrap();
     let body = String::from_utf8_lossy(&body);
+    // The owner keeps the file name and recovery steps without the disk path.
     assert!(
-        body.contains(
-            "Documents/large.bin is not encrypted and is 17 MiB. Home encrypts existing files \
-             of up to 16 MiB in place."
-        ),
+        body.contains("Documents/large.bin") && body.contains("upload it again in"),
         "{body}"
     );
+    assert!(!body.contains(&dir.path().display().to_string()), "{body}");
     assert!(crate::auth::load_principal_root_protection(
         dir.path(),
         &principal.principal_id,
@@ -6712,11 +6726,10 @@ async fn damaged_home_state_file_leaves_shell_and_summaries_answering() {
             let text = String::from_utf8_lossy(&text);
             assert!(!status.is_success(), "{file} {endpoint}: {text}");
             assert!(
-                text.contains(&format!(
-                    ".AppData/ElastOS/Home/{file} does not carry the label"
-                )),
-                "{file} {endpoint}: {text}"
+                text.contains(file) && text.contains("move the original"),
+                "{text}"
             );
+            assert!(!text.contains(&dir.path().display().to_string()), "{text}");
         }
         assert_eq!(std::fs::read(&path).unwrap(), damaged, "{file}");
     }
@@ -7173,6 +7186,12 @@ async fn test_recovery_readiness_projects_unavailable_and_first_profile_fails_cl
     auth_state.principal_root_protections.push(protection);
     crate::auth::save_auth_state(dir.path(), &auth_state, None).unwrap();
     let before = file_snapshot(dir.path());
+    assert_eq!(
+        before
+            .get("ElastOS/System/Auth/principal-root-lifecycle.lock")
+            .map(Vec::as_slice),
+        Some(&[][..])
+    );
 
     for (path, token, origin) in [
         (
@@ -7211,12 +7230,7 @@ async fn test_recovery_readiness_projects_unavailable_and_first_profile_fails_cl
         .unwrap();
     let text = String::from_utf8(body.to_vec()).unwrap();
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
-    let mut after = file_snapshot(dir.path());
-    assert_eq!(
-        after.remove("ElastOS/System/Auth/principal-root-lifecycle.lock"),
-        Some(Vec::new())
-    );
-    assert_eq!(after, before);
+    assert_eq!(file_snapshot(dir.path()), before);
     assert!(
         crate::collaboration_profile_authority::load_profile_authority(
             dir.path(),
@@ -7702,7 +7716,8 @@ async fn test_home_events_stream_requires_home_authority_and_serves_sse() {
 async fn test_home_summary_and_events_include_browser_wallet_approvals() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
-    let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let browser_token =
+        projection_launch_token_for_authority_context(dir.path(), BROWSER_CAPSULE_ID, &authority);
     let address = "0x1111111111111111111111111111111111111111";
     let account_id = format!("wallet:eip155:20:{address}");
     let provider = MockWalletProvider {
@@ -7720,6 +7735,7 @@ async fn test_home_summary_and_events_include_browser_wallet_approvals() {
         })]),
         approvals: TokioMutex::default(),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app =
         gateway_router(wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await);
@@ -7786,7 +7802,12 @@ async fn test_home_summary_and_events_include_browser_wallet_approvals() {
     assert_eq!(summary_json["notifications"]["attention_count"], 1);
     assert_eq!(
         home_entries_of_kind(&summary_json["notifications"], "wallet_approval_request")[0]["title"],
-        "Transaction approval request"
+        "Send transaction"
+    );
+    assert!(
+        home_entries_of_kind(&summary_json["notifications"], "wallet_approval_request")[0]
+            .get("requesting_origin")
+            .is_none()
     );
 
     let events = app
@@ -8385,6 +8406,30 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
     let mut state = test_state(dir.path());
     state.collaboration_chat_product_port = Some(port.clone());
     let app = gateway_router(state);
+    port.set_community_recovery(crate::collaboration_carrier::CommunityRecoveryView {
+        reason: Some("bootstrap join timed out"),
+        ..Default::default()
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/system/community")
+                .header("x-elastos-home-token", &authority.system_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let summary: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary["detail"], port.community_status()["detail"]);
+    assert!(summary["detail"].as_str().unwrap().contains("Reconnecting"));
     let marker = dir
         .path()
         .join("collaboration-community-membership-v1.json");
@@ -11741,7 +11786,7 @@ async fn test_home_launch_starts_chat_room_capsule_and_reports_runtime_activity(
         &[CHAT_ROOM_CAPSULE_ID],
     )
     .expect("runtime launch grant validates for chat-room");
-    assert_eq!(grant_context.principal_str(), authority.principal_id);
+    assert_eq!(grant_context.0.principal_str(), authority.principal_id);
 
     let summary = app
         .clone()
@@ -11806,7 +11851,7 @@ async fn test_home_launch_starts_chat_room_capsule_and_reports_runtime_activity(
     assert!(payload["runtime_log"]["total_in_memory"].is_null());
     assert_eq!(
         payload["runtime_log"]["note"],
-        "Only the Home owner can see Runtime activity."
+        "Only an admin can see Home activity."
     );
 }
 
@@ -15078,12 +15123,13 @@ async fn test_system_ai_provider_guest_get_forbidden() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, "admin passkey required");
     assert!(!body.contains("sk-or"));
     assert!(!body.contains("sk-vnz"));
 }
 #[cfg(unix)]
 #[tokio::test]
-async fn test_system_ai_provider_requires_a_passkey_bound_admin_session() {
+async fn test_system_ai_provider_requires_an_admin_signin_session() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
     let passkey_admin = passkey_authority_with_name(dir.path(), Some("owner"));
@@ -15132,6 +15178,448 @@ async fn test_system_ai_provider_requires_a_passkey_bound_admin_session() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+fn ai_provider_wallet_grant(
+    data_dir: &std::path::Path,
+    authority: &TestPasskeyAuthority,
+) -> AuthSessionGrantV1 {
+    let actor = crate::auth::load_active_session_grant(
+        data_dir,
+        &authority.session_id,
+        crate::auth::now_ts(),
+    )
+    .unwrap();
+    let grant = crate::auth::wallet_signin::tests::enabled_session_for_actor(data_dir, &actor);
+    assert!(grant.proof_binding_id.starts_with("proof:signin-wallet:"));
+    let principal =
+        crate::auth::load_principal_for_proof_binding(data_dir, &grant.proof_binding_id).unwrap();
+    assert_eq!(principal.principal_id, authority.principal_id);
+    assert!(principal.proof_binding.passkey.is_none());
+    grant
+}
+
+#[tokio::test]
+async fn test_system_ai_provider_wallet_signin_admin_status_and_management() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority(dir.path());
+    let grant = ai_provider_wallet_grant(dir.path(), &authority);
+    let token =
+        issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant).unwrap();
+    let (status, body) =
+        ai_provider_raw(&app, "GET", "/api/apps/system/ai-provider", &token, None).await;
+    assert_eq!(status, StatusCode::OK, "wallet admin GET: {body}");
+    assert_ai_provider_http_omits_secrets(&body);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["can_change"],
+        false,
+        "status change capability"
+    );
+    let (status, body) = ai_provider_raw(
+        &app,
+        "GET",
+        "/api/apps/system/ai-provider",
+        &authority.system_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["can_change"],
+        true,
+        "status change capability"
+    );
+    for (route, request) in [
+        (
+            "/api/apps/system/ai-provider/validate",
+            json!({"provider": "openrouter", "api_key": "sk-or-fixture-valid"}),
+        ),
+        (
+            "/api/apps/system/ai-provider",
+            json!({
+                "provider": "openrouter",
+                "api_key": "sk-or-fixture-valid",
+                "model": "fixture/model"
+            }),
+        ),
+    ] {
+        let (status, body) = ai_provider_raw(&app, "POST", route, &token, Some(request)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body, "admin passkey required");
+    }
+    assert!(!ai_provider_config_path(dir.path()).exists());
+
+    install_valid_hosted_doubles();
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider/validate",
+        &authority.system_token,
+        Some(json!({"provider": "openrouter", "api_key": "sk-or-fixture-valid"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["valid"], true);
+    assert_ai_provider_http_omits_secrets(&body);
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider",
+        &authority.system_token,
+        Some(json!({
+            "provider": "openrouter",
+            "api_key": "sk-or-fixture-valid",
+            "model": "fixture/model"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ai_provider_http_omits_secrets(&body);
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    let id = connection_id(&payload, "openrouter");
+    assert_eq!(connection(&payload, "openrouter")["connected"], true);
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider/share",
+        &token,
+        Some(json!({"id": id, "enabled": true, "terms_ack": "openrouter-5.1-5.2+model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "admin passkey required");
+    assert!(shareable_hosted_ids(dir.path()).is_empty());
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider/share",
+        &authority.system_token,
+        Some(json!({"id": id, "enabled": true, "terms_ack": "openrouter-5.1-5.2+model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(shareable_hosted_ids(dir.path()), vec![id.clone()]);
+    let (status, body) = ai_provider_raw(
+        &app,
+        "DELETE",
+        "/api/apps/system/ai-provider",
+        &token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "admin passkey required");
+    assert_eq!(shareable_hosted_ids(dir.path()), vec![id.clone()]);
+    let (status, body) = ai_provider_raw(
+        &app,
+        "DELETE",
+        "/api/apps/system/ai-provider",
+        &authority.system_token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    clear_hosted_ai_validate_doubles();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(shareable_hosted_ids(dir.path()).is_empty());
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    assert!(!has_provider(&payload, "openrouter"));
+}
+
+#[tokio::test]
+async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_every_route() {
+    for kind in [
+        "local",
+        "guest",
+        "wallet-guest",
+        "revoked",
+        "revoked-wallet",
+        "payment-wallet",
+        "principal-mismatch",
+        "wrong-app",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway_router(test_state(dir.path()));
+        let authority = passkey_authority(dir.path());
+        let token = match kind {
+            // The host's proofless local token, as upstream's row means it.
+            // The fork's `issue_home_launch_token` binds a test proof for any
+            // app but Home, which is not this host token. Its signer is
+            // unix-only, so only this arm is skipped elsewhere.
+            #[cfg(not(unix))]
+            "local" => continue,
+            #[cfg(unix)]
+            "local" => {
+                let local_context = local_home_launch_token_context(dir.path()).unwrap();
+                sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &local_context)
+            }
+            "guest" => {
+                passkey_authority_with_name_role(
+                    dir.path(),
+                    Some("guest"),
+                    crate::auth::RuntimePrincipalRole::Guest,
+                )
+                .system_token
+            }
+            "wallet-guest" => {
+                let grant = ai_provider_wallet_grant(dir.path(), &authority);
+                let mut auth = crate::auth::load_auth_state(dir.path()).unwrap();
+                for principal in &mut auth.principals {
+                    if principal.principal_id == authority.principal_id {
+                        principal.role = crate::auth::RuntimePrincipalRole::Guest;
+                    }
+                }
+                crate::auth::save_auth_state(dir.path(), &auth, None).unwrap();
+                issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                    .unwrap()
+            }
+            "revoked" | "revoked-wallet" => {
+                let token = if kind == "revoked-wallet" {
+                    let grant = ai_provider_wallet_grant(dir.path(), &authority);
+                    issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                        .unwrap()
+                } else {
+                    authority.system_token
+                };
+                crate::auth::revoke_passkey_binding(
+                    dir.path(),
+                    &authority.proof_binding_id,
+                    crate::auth::now_ts(),
+                )
+                .unwrap();
+                token
+            }
+            "payment-wallet" => {
+                let now = crate::auth::now_ts();
+                let principal = crate::auth::upsert_principal_for_binding_as_role_named(
+                    dir.path(),
+                    ProofBinding::evm_account(1, "0x0000000000000000000000000000000000000001", now),
+                    authority.principal_id.clone(),
+                    crate::auth::RuntimePrincipalRole::Admin,
+                    Some("owner"),
+                    now,
+                )
+                .unwrap();
+                assert!(principal.proof_binding_id.starts_with("proof:wallet:"));
+                let mut grant =
+                    crate::auth::load_active_session_grant(dir.path(), &authority.session_id, now)
+                        .unwrap();
+                grant.proof_binding_id = principal.proof_binding_id;
+                grant.session_id = format!("auth:{}", uuid_like_token());
+                grant.grant_id = format!("grant:{}", uuid_like_token());
+                crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+                issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                    .unwrap()
+            }
+            "principal-mismatch" => {
+                // Person B is a stored Human record, so the issuer resolves
+                // B's root. B's grant carries admin A's passkey binding. The
+                // grant issuer refuses it (X34, #1923); a token minted for B's
+                // context with A's binding by the lower-level issuer stands in
+                // for one that got past it, and only the route's principal
+                // check (proof owner == launch principal) refuses that. A
+                // wallet sign-in binding cannot be used here: the auth store
+                // refuses to store a wallet session, and refuses to load one
+                // whose binding names another account.
+                let other = passkey_authority_with_name_role(
+                    dir.path(),
+                    Some("other"),
+                    crate::auth::RuntimePrincipalRole::Guest,
+                );
+                assert_ne!(other.principal_id, authority.principal_id);
+                let now = crate::auth::now_ts();
+                let mut grant =
+                    crate::auth::load_active_session_grant(dir.path(), &authority.session_id, now)
+                        .unwrap();
+                assert_eq!(grant.proof_binding_id, authority.proof_binding_id);
+                grant.principal_id = other.principal_id.clone();
+                grant.session_id = format!("auth:{}", uuid_like_token());
+                grant.grant_id = format!("grant:{}", uuid_like_token());
+                crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+                let refused =
+                    issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                        .unwrap_err();
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("auth session grant proof binding belongs to another principal"),
+                    "{refused:#}"
+                );
+                let root = crate::auth::ResolvedPrincipalRoot::resolve(
+                    dir.path(),
+                    &crate::api::gateway::gateway_home_token::home_launch_auth_data_dir(dir.path()),
+                    &other.principal_id,
+                )
+                .unwrap();
+                let context = HomeLaunchTokenContext::resolved(
+                    root,
+                    grant.session_id.clone(),
+                    Some(grant.proof_binding_id.clone()),
+                    grant.grant_id.clone(),
+                );
+                assert_eq!(context.principal_id(), other.principal_id);
+                issue_home_launch_token_with_context(dir.path(), SYSTEM_CAPSULE_ID, &context)
+                    .unwrap()
+            }
+            "wrong-app" => authority.home_token,
+            _ => unreachable!(),
+        };
+        for (method, route, body) in [
+            ("GET", "/api/apps/system/ai-provider", None),
+            (
+                "POST",
+                "/api/apps/system/ai-provider/validate",
+                Some(json!({"provider": "openrouter", "api_key": "sk-or-fixture-valid"})),
+            ),
+            (
+                "POST",
+                "/api/apps/system/ai-provider",
+                Some(
+                    json!({"provider": "openrouter", "api_key": "sk-or-fixture-valid", "model": "fixture/model"}),
+                ),
+            ),
+            (
+                "POST",
+                "/api/apps/system/ai-provider/share",
+                Some(
+                    json!({"id": "model:fixture", "enabled": true, "terms_ack": "openrouter-5.1-5.2+model"}),
+                ),
+            ),
+            (
+                "DELETE",
+                "/api/apps/system/ai-provider",
+                Some(json!({"id": "model:fixture"})),
+            ),
+            (
+                "DELETE",
+                "/api/apps/system/ai-provider/staged",
+                Some(json!({"id": "model:fixture"})),
+            ),
+            (
+                "POST",
+                "/api/apps/system/approval-lens/revoke",
+                Some(json!({"id": "model:fixture"})),
+            ),
+        ] {
+            let (status, body) = ai_provider_raw(&app, method, route, &token, body).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{kind} {method} {route}: {body}"
+            );
+            // The mismatch reaches the route and is refused by its principal
+            // check, not by the token verifier.
+            if matches!(kind, "guest" | "wallet-guest" | "principal-mismatch") {
+                assert_eq!(body, "admin passkey required", "{kind} {method} {route}");
+            }
+            assert_ai_provider_http_omits_secrets(&body);
+        }
+        assert!(!ai_provider_config_path(dir.path()).exists(), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn test_system_ai_provider_staged_discard_and_revoke_keep_passkey_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority(dir.path());
+    let grant = ai_provider_wallet_grant(dir.path(), &authority);
+    let token =
+        issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant).unwrap();
+    let id = "model:hosted-ffffffffffffffffffffffffffffffff";
+    crate::api::model_provider_config::stage_hosted_key(
+        dir.path(),
+        crate::api::HostedAiProvider::OpenRouter,
+        id,
+        "fixture-key",
+    )
+    .unwrap();
+    for (method, route) in [
+        ("DELETE", "/api/apps/system/ai-provider/staged"),
+        ("POST", "/api/apps/system/approval-lens/revoke"),
+    ] {
+        let (status, body) =
+            ai_provider_raw(&app, method, route, &token, Some(json!({"id": id}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body, "admin passkey required");
+    }
+    assert_eq!(
+        crate::api::model_provider_config::staged_hosted_connections(dir.path())
+            .unwrap()
+            .len(),
+        1
+    );
+    let (status, body) = ai_provider_raw(
+        &app,
+        "DELETE",
+        "/api/apps/system/ai-provider/staged",
+        &authority.system_token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        crate::api::model_provider_config::staged_hosted_connections(dir.path())
+            .unwrap()
+            .is_empty()
+    );
+    use crate::api::model_provider_egress_decision::{ConnectionScope, EgressScope};
+    let scope = EgressScope {
+        offer_id: id.into(),
+        effect: "validate_models".into(),
+        method: "GET".into(),
+        url: "https://example.com/models".into(),
+        origin: "https://example.com".into(),
+        recipient: "example.com".into(),
+        payer: "this Home".into(),
+        provider: "OpenRouter".into(),
+        purpose: "Load hosted model choices".into(),
+        configuration_id: "a".repeat(64),
+    };
+    let connection = ConnectionScope {
+        version: 1,
+        offer_id: id.into(),
+        provider: "OpenRouter".into(),
+        origin: "https://example.com".into(),
+        revision: "b".repeat(64),
+    };
+    let pending = crate::api::model_provider_egress_decision::request_connection(
+        dir.path(),
+        &scope,
+        &connection,
+        Some(&authority.proof_binding_id),
+    )
+    .unwrap();
+    crate::api::model_provider_egress_decision::approve(
+        dir.path(),
+        &pending,
+        &authority.proof_binding_id,
+    )
+    .unwrap();
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/approval-lens/revoke",
+        &token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "admin passkey required");
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/approval-lens/revoke",
+        &authority.system_token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["approval"],
+        "ended"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_system_ai_provider_invalid_key_leaves_that_provider_absent() {
@@ -16501,7 +16989,9 @@ async fn home_shared_content_check_then_get_fetches_a_contacts_linked_file_once(
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["state"], "sender_offline");
     assert_eq!(body["sender_display_name"], "Bob");
-    assert_eq!(body["size_bytes"], 1024);
+    // The rounded post label is a decimal display estimate. The get below
+    // still verifies all 1,024 original bytes against the CID.
+    assert_eq!(body["size_bytes"], 1000);
     let check_id = body["check_id"].as_str().unwrap().to_string();
 
     // Get is Home-shell authority only: the app's own token is refused, and
@@ -16576,10 +17066,14 @@ async fn a_published_file_is_served_only_to_the_publishers_contacts() {
         let dir = bob_dir.path().to_path_buf();
         async move {
             crate::carrier::admit_carrier_peer_content_fetch(
-                &dir,
-                network,
-                &crate::carrier::iroh_transport_observation(&source).unwrap(),
-                &json!({ "cid": cid }),
+                crate::carrier::CarrierPeerContentFetch {
+                    registry: &elastos_runtime::provider::ProviderRegistry::new(),
+                    data_dir: &dir,
+                    network,
+                    transport: &crate::carrier::iroh_transport_observation(&source).unwrap(),
+                    request: &json!({ "cid": cid }),
+                    count_read: true,
+                },
             )
             .await
             .is_ok()
@@ -16687,4 +17181,792 @@ fn an_unresolvable_principal_root_is_not_a_contact() {
         !loader.join().unwrap(),
         "a principal whose stored root does not resolve is not a contact"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exit_refresh_keeps_walletconnect_and_rechecks_browser_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_walletconnect_connector_config(dir.path());
+    let relay = dir.path().join("browser.sock");
+    let config = json!({"backends":[{
+        "id":"source-home-browser-exit", "kind":"stream_relay", "allowed_hosts":["*"],
+        "relay_ipc":{"kind":"unix_socket","path":relay},
+        "adapter_ipc":{"kind":"unix_socket","path":dir.path().join("adapter.sock")}
+    }]});
+    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    let provider = Arc::new(ServicesExitProvider::default());
+    registry
+        .register_sub_provider("exit", provider.clone())
+        .await
+        .unwrap();
+    // Each refresh uses the same durable config: stopped, running, then stopped.
+    for running in [false, true, false] {
+        let listener = running.then(|| std::os::unix::net::UnixListener::bind(&relay).unwrap());
+        let registry = registry.clone();
+        let data = dir.path().to_path_buf();
+        let config = config.clone();
+        tokio::task::spawn_blocking(move || {
+            home_services_refresh_exit_config(&data, "darwin-arm64", &registry, &config)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let applied = provider.applied.lock().await.clone();
+        assert_eq!(applied["backends"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            applied["backends"][usize::from(running)]["id"],
+            "walletconnect-local-exit"
+        );
+        let parsed = exit_provider::parse_config(applied).unwrap();
+        let target = url::Url::parse("tls://relay.walletconnect.org:443").unwrap();
+        assert_eq!(
+            parsed
+                .backends
+                .iter()
+                .find(|backend| backend.allows_target(&target))
+                .unwrap()
+                .id,
+            if running {
+                "source-home-browser-exit"
+            } else {
+                "walletconnect-local-exit"
+            }
+        );
+        drop(listener);
+        if running {
+            std::fs::remove_file(&relay).unwrap();
+        }
+    }
+}
+
+/// A passkey revoke commits before its later steps run. When one of them fails,
+/// the revoked person's cached frame shells must still be gone.
+#[tokio::test]
+async fn passkey_revoke_drops_frame_shells_even_when_a_later_step_fails() {
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let other = passkey_authority_with_name_role_credential(
+        dir.path(),
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "frame-shell-revoke-other",
+    );
+    let key =
+        super::super::gateway_home_system::seed_frame_shell_for_test(&other.principal_id).await;
+    crate::api::auth_gateway::fail_next_passkey_revoke_followup(dir.path());
+    // An account's last passkey goes only by account removal, approved by a
+    // passkey step-up.
+    let removal = json!({
+        "proof_binding_id": other.proof_binding_id,
+        "account_id": other.principal_id,
+        "remove_account": true,
+    });
+    let step_up = crate::api::gateway::issue_passkey_step_up_token_for_test(
+        dir.path(),
+        &owner.system_token,
+        crate::api::gateway::SYSTEM_CAPSULE_ID,
+        "auth.account.remove",
+        &removal,
+    )
+    .unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let response = app
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri(format!(
+                    "/api/auth/passkeys/{}/revoke",
+                    other.proof_binding_id
+                ))
+                .header("x-elastos-home-token", &owner.system_token)
+                .header("x-elastos-step-up-token", step_up)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"remove_account": true, "account_id": other.principal_id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(!status.is_success(), "{body}");
+    assert!(
+        body.contains("injected passkey revoke follow-up failure"),
+        "the revoke committed and a later step failed: {body}"
+    );
+    assert!(
+        crate::auth::load_principal_for_proof_binding(dir.path(), &other.proof_binding_id)
+            .unwrap()
+            .proof_binding
+            .passkey
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+    assert!(
+        !super::super::gateway_home_system::frame_shell_keys()
+            .await
+            .contains(&key),
+        "the revoked person's frame shell stayed cached"
+    );
+}
+
+/// Library's current Documents web projection accepts Downloads selections
+/// through Home launch, without starting a resident or reading the file body.
+#[cfg(unix)]
+#[tokio::test]
+async fn document_launch_home_projection_opens_downloads_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let owner = passkey_authority(dir.path());
+    let root = crate::auth::store_test_principal_root_protection(dir.path(), &owner.principal_id)
+        .localhost_root;
+    let uri = format!("{root}/Downloads/note.md");
+    let path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir.path(),
+        uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"legacy Downloads note").unwrap();
+    let app = gateway_router(state);
+    let token = owner_cli_home_launch_grant(dir.path(), &owner);
+    let opens = crate::auth::principal_root_object_opens(dir.path());
+    for selected in [
+        uri.as_str(),
+        "",
+        " \t ",
+        "elastos://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/apps/home/launch")
+                    .header("x-elastos-home-token", &token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"target":"documents", "query":{"uri":selected}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let route = url::Url::parse("http://localhost")
+            .unwrap()
+            .join(body["route"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            route
+                .query_pairs()
+                .any(|(key, value)| key == "uri" && value == selected),
+            "{body}"
+        );
+    }
+    assert_eq!(crate::auth::principal_root_object_opens(dir.path()), opens);
+    assert_eq!(std::fs::read(path).unwrap(), b"legacy Downloads note");
+}
+
+/// A signed-in owner launches through Home, HTTP launch_capsule, Runtime and
+/// ComponentProvider. The guest reports the actual events stream after a marker.
+#[cfg(unix)]
+#[tokio::test]
+async fn document_launch_gateway_to_resident_authorizes_and_delivers_once() {
+    if !crate::binaries::run_isolated(
+        "api::gateway::gateway_tests::home_system::document_launch_gateway_to_resident_authorizes_and_delivers_once",
+    ) {
+        return;
+    }
+    document_launch_gateway_to_resident_case(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn document_launch_gateway_request_to_resident_without_network() {
+    if !crate::binaries::run_isolated(
+        "api::gateway::gateway_tests::home_system::document_launch_gateway_request_to_resident_without_network",
+    ) {
+        return;
+    }
+    document_launch_gateway_to_resident_case(false).await;
+}
+
+#[cfg(unix)]
+async fn document_launch_gateway_to_resident_case(http: bool) {
+    use elastos_compute::{providers::ComponentProvider, ComputeProvider};
+    use elastos_runtime::signature::{hash_content, sign_capsule};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    assert!(
+        std::env::var_os("ELASTOS_TEST_ISOLATED").is_some(),
+        "ELASTOS_HOME_LAUNCH_TRUSTED_* env vars are process-global; run in an isolated child"
+    );
+    let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let child_data_dir = dir
+        .path()
+        .join("managed-runtimes/home/home/.local/share/elastos");
+    std::fs::create_dir_all(&child_data_dir).unwrap();
+    let _auth = EnvRestore::set(
+        HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
+        dir.path().to_str().unwrap().to_string(),
+    );
+    // The managed Runtime owns child storage; Home owns auth and document data.
+    assert!(!child_data_dir.join("auth-state.json").exists());
+    assert!(!child_data_dir.join("localhost").exists());
+    // Match the source Home fixture used by the passing Home launch tests:
+    // managed Runtime reuse first admits the running executable, independently
+    // of the signed capsule admission configured below.
+    std::fs::write(dir.path().join("config.toml"), "dev_mode = true\n").unwrap();
+    let state = test_state(dir.path());
+    // Publish Home trust exactly as runtime_control does for a child process.
+    // The child keeps its own identity; Home owns signing, auth and objects.
+    let (_, home_did) = elastos_identity::load_or_create_did(dir.path()).unwrap();
+    let (_, child_did) = elastos_identity::load_or_create_did(&child_data_dir).unwrap();
+    assert_ne!(home_did, child_did);
+    let _signer = EnvRestore::set(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, home_did.clone());
+    // A fresh thread has no fixture thread-local overrides, like the HTTP task.
+    let child = child_data_dir.clone();
+    let (auth_dir, signer) = std::thread::spawn(move || {
+        (
+            home_launch_auth_data_dir(&child),
+            load_existing_gateway_runtime_did(&child),
+        )
+    })
+    .join()
+    .unwrap();
+    assert_eq!(auth_dir, dir.path());
+    assert_eq!(signer.as_deref(), Some(home_did.as_str()));
+    let owner = passkey_authority(dir.path());
+    let foreign = passkey_authority_with_name_role_credential(
+        dir.path(),
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "document-other",
+    );
+    let protection =
+        crate::auth::store_test_principal_root_protection(dir.path(), &owner.principal_id);
+    let root = protection.localhost_root;
+    let relative = format!("Documents/{}/{}/note.md", "a".repeat(110), "b".repeat(110));
+    let uri = format!("{root}/{relative}");
+    assert!(uri.len() > 256);
+    let path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir.path(),
+        uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    crate::auth::write_principal_root_object(
+        dir.path(),
+        &owner.principal_id,
+        &root,
+        &uri,
+        &path,
+        b"owner document",
+    )
+    .unwrap();
+    let source = include_str!("../../../../../tests/fixtures/components/v2-resident.wat")
+        .replace(
+            "    ;; A blocked async read",
+            r#"    (global $out (mut i32) (i32.const 4096))
+    (func $observe (result i32)
+      i32.const 128 i32.load8_u i32.const 2 i32.eq
+      if
+        global.get $out i32.const 77 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+        global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
+        global.get $out i32.const 136 i32.load i32.add global.set $out
+        global.get $out i32.const 124 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+      end
+      i32.const 128 i32.load8_u i32.const 3 i32.eq
+      if
+        i32.const 1 i32.const 0 i32.const 4096
+        global.get $out i32.const 4096 i32.sub call $done
+        i32.const 1 return
+      end
+      i32.const 0)
+    ;; A blocked async read"#,
+        )
+        .replace(
+            "        local.get $code i32.const 15 i32.and i32.eqz br_if $again)",
+            r#"        local.get $code i32.const 15 i32.and i32.eqz
+        if
+          call $observe if i32.const 0 return end
+          br $again
+        end)"#,
+        )
+        .replace(
+            "          call $next return",
+            "          call $observe if i32.const 0 return end call $next return",
+        );
+
+    let bytes = wat::parse_str(source).unwrap();
+    let folder = dir.path().join("capsules/documents");
+    std::fs::create_dir_all(folder.join("browser")).unwrap();
+    std::fs::write(folder.join("browser/index.html"), "Documents test").unwrap();
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json("documents")).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    manifest.projections = vec![elastos_common::CapsuleProjection::Web];
+    let key = SigningKey::from_bytes(&[81; 32]);
+    sign_capsule(&key, &mut manifest, &hash_content(&bytes)).unwrap();
+    std::fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(folder.join(&manifest.entrypoint), bytes).unwrap();
+    crate::setup::record_install_cid(dir.path(), &folder, &folder);
+    let foreign_root =
+        crate::auth::store_test_principal_root_protection(dir.path(), &foreign.principal_id)
+            .localhost_root;
+    let foreign_uri = format!("{foreign_root}/Documents/secret.md");
+    let foreign_path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir.path(),
+        foreign_uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(foreign_path.parent().unwrap()).unwrap();
+    crate::auth::write_principal_root_object(
+        dir.path(),
+        &foreign.principal_id,
+        &foreign_root,
+        &foreign_uri,
+        &foreign_path,
+        b"foreign secret",
+    )
+    .unwrap();
+    let provider = Arc::new(ComponentProvider::new());
+    let storage = elastos_storage::providers::LocalFSProvider::new(child_data_dir.join("storage"))
+        .await
+        .unwrap();
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage),
+        Vec::new(),
+        Some(provider.clone()),
+    ));
+    runtime.set_plant_dir_for_test(dir.path());
+    runtime
+        .configure_capsule_admission(
+            dir.path(),
+            &[hex::encode(key.verifying_key().to_bytes())],
+            false,
+        )
+        .await
+        .unwrap();
+    let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+    let sessions = Arc::new(elastos_runtime::session::SessionRegistry::new(
+        audit.clone(),
+    ));
+    let attach = Router::new()
+        .route(
+            "/api/auth/attach",
+            post(crate::api::handlers::attach::attach),
+        )
+        .with_state(crate::api::handlers::attach::AttachState {
+            session_registry: sessions,
+            secret: "document-fixture".into(),
+            shells: Default::default(),
+        });
+    let server = Router::new()
+        .route("/api/health", get(crate::api::routes::health))
+        .merge(attach)
+        .route("/api/capsules", post(crate::api::routes::launch_capsule))
+        .layer(Extension(runtime.clone()))
+        .layer(Extension(audit))
+        .layer(Extension(Some(child_data_dir)));
+    let (_url, task) = if http {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = server.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        write_frame_coords(dir.path(), &url, "document-fixture");
+        (url, Some(task))
+    } else {
+        (String::new(), None)
+    };
+    let app = gateway_router(state);
+    let home = owner_cli_home_launch_grant(dir.path(), &owner);
+    for selected in [
+        "https://example.com/arbitrary.md",
+        &foreign_uri,
+        &format!("{root}/Documents/../secret.md"),
+        &format!("{root}/Documents/missing.md"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/apps/home/launch")
+                    .header("x-elastos-home-token", &home)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"target":"documents","query":{"uri": selected}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("document_launch_uri_unauthorized"));
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+    // Gateway establishes owner eligibility before a selection can reach its signer.
+    let context = home_launch_token_context_from_parts(
+        dir.path(),
+        &owner.principal_id,
+        &owner.session_id,
+        Some(&owner.proof_binding_id),
+        &owner.grant_id,
+    )
+    .unwrap();
+    for selected in [
+        "https://example.com/arbitrary.md",
+        &foreign_uri,
+        &format!("{root}/Documents/../secret.md"),
+    ] {
+        let error =
+            crate::documents::authorize_launch_uri(dir.path(), context.principal_id(), selected)
+                .unwrap_err();
+        assert_eq!(error.to_string(), "document_launch_uri_unauthorized");
+    }
+    // A valid signature carries the owner's selection; admission checks its current eligibility.
+    let private_uri = format!("{root}/.Trash/note.md");
+    let private_path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir.path(),
+        private_uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(private_path.parent().unwrap()).unwrap();
+    std::fs::write(private_path, b"trashed").unwrap();
+    for selected in [
+        &foreign_uri,
+        &private_uri,
+        "https://example.com/arbitrary.md",
+        "elastos://published",
+    ] {
+        let grant = issue_home_projection_launch_token_with_context(
+            dir.path(),
+            selected,
+            "documents",
+            &context,
+        )
+        .unwrap();
+        let response = server
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capsules")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path":folder,"launch_grant":grant}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("document_launch_uri_unauthorized"),
+            "{body:?}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+    // An owner-eligible URI still requires the receiving capsule's Bus v2 contract.
+    let mut legacy_manifest = manifest.clone();
+    legacy_manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V1_CONTRACT.into());
+    legacy_manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v1_wit_sha256());
+    sign_capsule(
+        &key,
+        &mut legacy_manifest,
+        &hash_content(&std::fs::read(folder.join(&manifest.entrypoint)).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    let grant =
+        issue_home_projection_launch_token_with_context(dir.path(), &uri, "documents", &context)
+            .unwrap();
+    let response = server
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capsules")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"path":folder,"launch_grant":grant}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body)
+            .contains("document launch requires the Documents Bus v2 capsule"),
+        "{body:?}"
+    );
+    assert!(runtime.list_capsules().await.is_empty());
+    std::fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let approved =
+        crate::documents::authorize_launch_uri(dir.path(), &owner.principal_id, &uri).unwrap();
+    let other_folder = dir.path().join("capsules/other-app");
+    std::fs::create_dir_all(&other_folder).unwrap();
+    let mut other_manifest = manifest.clone();
+    other_manifest.name = "other-app".into();
+    let other_bytes = std::fs::read(folder.join(&manifest.entrypoint)).unwrap();
+    sign_capsule(&key, &mut other_manifest, &hash_content(&other_bytes)).unwrap();
+    std::fs::write(other_folder.join(&other_manifest.entrypoint), other_bytes).unwrap();
+    std::fs::write(
+        other_folder.join("capsule.json"),
+        serde_json::to_vec(&other_manifest).unwrap(),
+    )
+    .unwrap();
+    crate::setup::record_install_cid(dir.path(), &other_folder, &other_folder);
+    let error = launch_runtime_capsule(
+        dir.path(),
+        &other_folder,
+        "other-app",
+        &context,
+        Some(&approved),
+        |_| async { panic!("an actor mismatch reached transport") },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "document_launch_actor_mismatch");
+    {
+        let grant = issue_home_projection_launch_token_with_context(
+            dir.path(),
+            &uri,
+            "other-app",
+            &context,
+        )
+        .unwrap();
+        let response = server
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capsules")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path":other_folder,"launch_grant":grant}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("document_launch_actor_mismatch"),
+            "{body:?}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+    let mut tampered =
+        issue_home_projection_launch_token_with_context(dir.path(), &uri, "documents", &context)
+            .unwrap();
+    tampered.push('x');
+    let response = server
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capsules")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"path":folder,"launch_grant":tampered}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(runtime.list_capsules().await.is_empty());
+    let downloads_uri = format!("{root}/Downloads/note.md");
+    let downloads_path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir.path(),
+        downloads_uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(downloads_path.parent().unwrap()).unwrap();
+    std::fs::write(&downloads_path, b"Library legacy note").unwrap();
+    let imports: Vec<_> = ["config.json", "notes.markdown"]
+        .into_iter()
+        .map(|name| {
+            crate::documents::documents_import_chat_attachment_local(
+                dir.path(),
+                &owner.principal_id,
+                crate::documents::DocumentsImportChatAttachmentRequest {
+                    attachment_id: name.into(),
+                    file_name: name.into(),
+                    mime: None,
+                    body: "from chat".into(),
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    for selected in [
+        Some(uri.as_str()),
+        Some(downloads_uri.as_str()),
+        Some(imports[0].document_uri.as_str()),
+        Some(imports[1].document_uri.as_str()),
+        Some(""),
+        Some(" \t "),
+        None,
+    ] {
+        let id = if http {
+            let query = selected.map_or_else(|| json!({}), |uri| json!({"uri":uri}));
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/apps/home/launch")
+                        .header("x-elastos-home-token", &home)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"target":"documents","query":query}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["launch_status"], "launched", "{body}");
+            body["capsule_id"].as_str().unwrap().to_string()
+        } else {
+            let router = server.clone();
+            let approved = selected.filter(|uri| !uri.trim().is_empty()).map(|uri| {
+                crate::documents::authorize_launch_uri(dir.path(), context.principal_id(), uri)
+                    .unwrap()
+            });
+            let launched = launch_runtime_capsule(
+                dir.path(),
+                &folder,
+                "documents",
+                &context,
+                approved.as_ref(),
+                |request| async move {
+                    let response = router
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/capsules")
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Body::from(request.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    let body: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(response.into_body(), usize::MAX)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    Ok(GatewayRuntimeLaunchOutcome {
+                        status: "launched".into(),
+                        capsule_id: Some(body["id"].as_str().unwrap().into()),
+                        detail: None,
+                    })
+                },
+            )
+            .await
+            .unwrap();
+            launched.capsule_id.unwrap()
+        };
+        let id = id.as_str();
+        let handle = runtime.get_capsule(id).await.unwrap().handle.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while runtime.get_capsule(id).await.unwrap().status != crate::runtime::CAPSULE_RUNNING {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        provider
+            .deliver_grant_revoked(&handle.id, "end")
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let entry = runtime.get_capsule(id).await.unwrap();
+                if entry.ended_at.is_some() {
+                    break entry;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let report = ended.cause.unwrap();
+        let expected = selected
+            .filter(|uri| !uri.trim().is_empty())
+            .map_or_else(String::new, |uri| format!("M{uri}|"));
+        assert!(
+            report.ends_with(&format!("Denied({expected:?})")),
+            "{report}"
+        );
+        if !expected.is_empty() {
+            assert_eq!(report.matches(&expected).count(), 1);
+        }
+        provider.stop(&handle).await.unwrap();
+    }
+    if let Some(task) = task {
+        task.abort();
+        task.await.unwrap_err();
+    }
 }

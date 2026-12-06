@@ -977,6 +977,7 @@ mod tests {
                     .process_group(pid as i32)
                     .spawn()
                     .unwrap(),
+                executable: None,
             };
             let helper_pid = helper.child.id();
             let mut unrelated = crate::api::server::HostHelperProcess {
@@ -986,6 +987,7 @@ mod tests {
                     .process_group(0)
                     .spawn()
                     .unwrap(),
+                executable: None,
             };
             leader.child.kill().unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(2);

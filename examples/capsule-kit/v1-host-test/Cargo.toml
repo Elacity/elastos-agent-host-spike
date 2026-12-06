@@ -28,3 +28,9 @@ wasmtime = { version = "=48.0.11", default-features = false, features = [
 
 # Keep it outside the main ElastOS Cargo workspace.
 [workspace]
+
+# The Runtime's vendored and patched Carrier crates (elastos/Cargo.toml [patch.crates-io]):
+# this harness links elastos-server, so it must build the same iroh-relay and iroh-gossip.
+[patch.crates-io]
+iroh-relay = { path = "../../../elastos/vendor/iroh-relay" }
+iroh-gossip = { path = "../../../elastos/vendor/iroh-gossip" }

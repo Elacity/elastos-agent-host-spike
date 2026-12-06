@@ -159,6 +159,7 @@ struct LaunchContext {
     cid: Option<String>,
     session: String,
     device: Option<String>,
+    document_uri: Option<String>,
 }
 
 struct ComponentActivation {
@@ -820,7 +821,23 @@ impl ComponentProvider {
             cid,
             session: id.0.clone(),
             device,
+            document_uri: None,
         };
+        Ok(())
+    }
+
+    /// Runtime supplies only the document selected by its verified launch grant.
+    pub async fn set_launch_document(&self, id: &CapsuleId, uri: String) -> Result<()> {
+        let mut entries = self.instances.write().await;
+        let instance = entries
+            .get_mut(id)
+            .ok_or_else(|| ElastosError::CapsuleNotFound(id.0.clone()))?;
+        if instance.status != CapsuleStatus::Loading || instance.starting {
+            return Err(ElastosError::Compute(
+                "launch context is already in use".into(),
+            ));
+        }
+        instance.launch.document_uri = Some(uri);
         Ok(())
     }
 
@@ -1189,6 +1206,14 @@ impl ComponentProvider {
             return Err(ElastosError::Compute(
                 "v2 component is already running".into(),
             ));
+        }
+        // Queue the launch before the worker or any app event producer exists.
+        if let Some(uri) = &instance.launch.document_uri {
+            sender
+                .send(v2::elastos::bus::types::Event::Message(
+                    uri.as_bytes().to_vec(),
+                ))
+                .expect("resident event receiver");
         }
         let reads = self.read_budget.clone();
         let async_hostcall = self.bus_hostcall_async.read().unwrap().clone();
@@ -3591,12 +3616,6 @@ fn random_fill(
     Ok(bytes)
 }
 
-impl v2::elastos::bus::credentials::Host for ComponentState {
-    fn presented(&mut self) -> Vec<v2::elastos::bus::types::Credential> {
-        Vec::new()
-    }
-}
-
 impl v2::elastos::bus::capabilities::Host for ComponentState {}
 impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<ComponentState> {
     /// The same call the v1 request makes: one action, the same bridge line,
@@ -4398,6 +4417,90 @@ mod tests {
             }
             provider.stop(&first).await.unwrap();
             provider.stop(&second).await.unwrap();
+        }
+    }
+
+    /// The Wasm guest reports every Message in stream order, then ends on a
+    /// grant-revoked marker. This exercises the same stream the Documents guest reads.
+    #[tokio::test]
+    async fn v2_launch_document_is_the_first_message_exactly_once() {
+        for document in [Some("localhost://home/Documents/note.md"), None] {
+            let provider = ComponentProvider::new();
+            let source = include_str!("../../../../tests/fixtures/components/v2-resident.wat")
+                .replace(
+                    "    ;; A blocked async read",
+                    r#"    (global $out (mut i32) (i32.const 4096))
+    (func $observe (result i32)
+      i32.const 128 i32.load8_u i32.const 2 i32.eq
+      if
+        global.get $out i32.const 77 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+        global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
+        global.get $out i32.const 136 i32.load i32.add global.set $out
+        global.get $out i32.const 124 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+      end
+      i32.const 128 i32.load8_u i32.const 3 i32.eq
+      if
+        i32.const 1 i32.const 0 i32.const 4096
+        global.get $out i32.const 4096 i32.sub call $done
+        i32.const 1 return
+      end
+      i32.const 0)
+    ;; A blocked async read"#,
+                )
+                .replace(
+                    "        local.get $code i32.const 15 i32.and i32.eqz br_if $again)",
+                    r#"        local.get $code i32.const 15 i32.and i32.eqz
+        if
+          call $observe if i32.const 0 return end
+          br $again
+        end)"#,
+                )
+                .replace(
+                    "          call $next return",
+                    "          call $observe if i32.const 0 return end call $next return",
+                );
+            let mut handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
+            // Raw caller arguments are not the authorized launch selection.
+            handle.args = vec!["localhost://home/Documents/unapproved.md".into()];
+            if let Some(uri) = document {
+                provider
+                    .set_launch_document(&handle.id, uri.into())
+                    .await
+                    .unwrap();
+            }
+            provider.start_resident(&handle).await.unwrap();
+            assert!(provider
+                .set_launch_document(&handle.id, "late".into())
+                .await
+                .is_err());
+            let sender = provider.instances.read().await[&handle.id]
+                .events
+                .clone()
+                .unwrap();
+            sender
+                .send(v2::elastos::bus::types::Event::Message(b"later".to_vec()))
+                .unwrap();
+            sender
+                .send(v2::elastos::bus::types::Event::GrantRevoked("end".into()))
+                .unwrap();
+            let ending = v2_ending(&provider, &handle).await;
+            let expected =
+                document.map_or_else(|| "Mlater|".to_string(), |uri| format!("M{uri}|Mlater|"));
+            assert!(
+                ending.ends_with(&format!("Denied({expected:?})")),
+                "guest report: {ending}"
+            );
+            if let Some(uri) = document {
+                assert_eq!(
+                    ending.matches(&format!("M{uri}|")).count(),
+                    1,
+                    "guest report: {ending}"
+                );
+            }
+            assert!(!ending.contains("unapproved"), "guest report: {ending}");
+            provider.stop(&handle).await.unwrap();
         }
     }
 

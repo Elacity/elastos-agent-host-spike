@@ -799,7 +799,9 @@ mod off {
     }
 
     /// A default build with an agent file: demote and revoke answer as they
-    /// did before agents, and the chain gains no stop row.
+    /// would without agents, and the chain gains no stop row. Upstream v2.0.2
+    /// refuses revoking an account's last passkey as a plain revoke, so
+    /// `revoke` answers that refusal here too.
     #[tokio::test]
     async fn admin_loss_in_a_default_build_answers_success_and_signs_no_stop() {
         for route in ["demote-guest", "revoke"] {
@@ -825,7 +827,15 @@ mod off {
             );
             let path = format!("/api/auth/passkeys/{}/{route}", owner.proof_binding_id);
             let (status, body) = call(&app, &path, &other.system_token, Some(json!({}))).await;
-            assert_eq!(status, StatusCode::OK, "{route}: {body}");
+            if route == "revoke" {
+                assert_eq!(status, StatusCode::CONFLICT, "{route}: {body}");
+                assert!(
+                    body.contains("Keep a passkey on this account"),
+                    "{route}: {body}"
+                );
+            } else {
+                assert_eq!(status, StatusCode::OK, "{route}: {body}");
+            }
             let stops: Vec<_> = crate::auth::load_auth_state(dir.path())
                 .unwrap()
                 .audit

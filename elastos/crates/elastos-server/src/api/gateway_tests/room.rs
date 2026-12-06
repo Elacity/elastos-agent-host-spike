@@ -66,22 +66,19 @@ async fn room_session_bound_fixture(frame_lifetime: u64, outcome: &str, configur
     )
     .unwrap();
     let codec = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let mut envelope: serde_json::Value =
-        serde_json::from_slice(&codec.decode(token).unwrap()).unwrap();
+    let mut payload = decode_home_launch_token_payload_for_test(&token);
     let now = crate::auth::now_ts();
-    let frame_expiry = envelope["payload"]["iat"].as_u64().unwrap() + frame_lifetime;
-    envelope["payload"]["exp"] = frame_expiry.into();
+    let frame_expiry = payload["iat"].as_u64().unwrap() + frame_lifetime;
+    payload["exp"] = frame_expiry.into();
     let (key, _) = elastos_identity::load_or_create_did(dir.path()).unwrap();
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
-        &key,
-        HOME_LAUNCH_TOKEN_DOMAIN,
-        serde_json::to_string(&envelope["payload"])
-            .unwrap()
-            .as_bytes(),
+    let token = codec.encode(
+        crate::signature_envelope::sign_envelope(
+            &key,
+            &serde_json::to_vec(&payload).unwrap(),
+            HOME_LAUNCH_TOKEN_DOMAIN,
+        )
+        .unwrap(),
     );
-    envelope["signature"] = signature.into();
-    envelope["signer_did"] = signer_did.into();
-    let token = codec.encode(serde_json::to_vec(&envelope).unwrap());
     let mut state = test_state(dir.path());
     if configured {
         state.collaboration_chat_product_port =
@@ -352,6 +349,7 @@ async fn test_gateway_carrier_bootstrap_route_returns_live_ticket() {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: dir.path().to_path_buf(),
         data_dir: dir.path().to_path_buf(),
@@ -415,6 +413,7 @@ async fn test_gateway_carrier_bootstrap_prefers_managed_runtime_ticket() {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: dir.path().to_path_buf(),
         data_dir: dir.path().to_path_buf(),
@@ -475,6 +474,7 @@ async fn test_gateway_carrier_bootstrap_publisher_role_uses_gateway_ticket() {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: dir.path().to_path_buf(),
         data_dir: dir.path().to_path_buf(),
@@ -590,6 +590,7 @@ async fn room_bootstrap_reads_the_private_carrier_ticket() {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: dir.path().to_path_buf(),
         data_dir: dir.path().to_path_buf(),
@@ -1151,10 +1152,7 @@ async fn test_chat_room_configured_send_uses_signed_home_authority_and_scoped_po
     let summary: serde_json::Value = serde_json::from_slice(&summary_body).unwrap();
     assert_eq!(summary["transport"]["configured"], true);
     assert_eq!(summary["transport"]["available"], false);
-    assert_eq!(
-        summary["transport"]["status"],
-        "Community is unreachable. Retained messages stay available."
-    );
+    assert_eq!(summary["transport"]["status"], "Connecting to Community…");
     assert!(summary["transport"].get("connected_peer_count").is_none());
     assert!(summary["transport"].get("topic").is_none());
     assert_eq!(summary["browser_access_allowed"], false);
@@ -1704,7 +1702,7 @@ async fn test_chat_room_shell_can_kick_guest_without_exposing_session_token() {
     let app = gateway_router(test_state(dir.path()));
     let authority = passkey_authority(dir.path());
     let home_cookie = signed_home_cookie_for_room_test(&authority);
-    let chat_token = issue_home_launch_token(dir.path(), CHAT_ROOM_CAPSULE_ID).unwrap();
+    let chat_token = app_token_for_authority(dir.path(), CHAT_ROOM_CAPSULE_ID, &authority);
 
     let request = app
             .clone()
@@ -1915,7 +1913,7 @@ async fn test_chat_room_shell_can_approve_browser_access_request() {
             test_browser_request("localhost:61180", "http://localhost:61180")
                 .method("POST")
                 .uri("/api/apps/home/launch")
-                .header("x-elastos-home-token", granted_home_app_token(dir.path()))
+                .header("x-elastos-home-token", &authority.home_token)
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"target":"chat-room"}"#))
                 .unwrap(),
@@ -3494,7 +3492,7 @@ async fn community_attach_publishes_the_library_file_then_posts_its_link_once() 
     assert_eq!(objects[0]["kind"], "text");
     assert_eq!(
         objects[0]["body"],
-        format!("notes.txt · 4 bytes · elastos://{CID}")
+        format!("notes.txt · 4 B · elastos://{CID}")
     );
     assert_eq!(objects[0]["conversation_id"], "file-community");
     assert_eq!(home.port.test_live_unresolved_outgoing().unwrap(), 1);
@@ -3521,6 +3519,10 @@ async fn community_attach_publishes_the_library_file_then_posts_its_link_once() 
 async fn community_attach_checks_the_send_limit_before_publishing() {
     let home = attach_fixture().await;
     home.write("Documents/later.txt", b"later");
+    crate::api::gateway::gateway_tests::seams::arm_chat_send_clock(
+        home.dir.path(),
+        crate::auth::now_ts(),
+    );
     home.fill_send_window(0).await;
 
     let (status, body) = home
@@ -3551,7 +3553,16 @@ async fn community_attach_keeps_the_publication_when_the_post_fails_and_retries_
     )
     .await
     .unwrap();
+    let now = crate::auth::now_ts();
+    crate::api::gateway::gateway_tests::seams::arm_chat_send_clock(home.dir.path(), now);
     home.fill_send_window(0).await;
+    let limited = home
+        .port
+        .check_message_allowed(&home.profile, now)
+        .expect_err("a full send window");
+    assert!(limited
+        .downcast_ref::<crate::collaboration_rate_limit::CommunitySendRateLimited>()
+        .is_some());
 
     // The post is refused by the send limit; the publication stays.
     let (status, failed) = home
@@ -3572,29 +3583,13 @@ async fn community_attach_keeps_the_publication_when_the_post_fails_and_retries_
     );
     assert_eq!(rename["status"], "ok", "{rename}");
     home.write("Documents/moved.txt", b"changed!");
-    let deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_secs(
-            2 * crate::collaboration_rate_limit::COMMUNITY_RATE_WINDOW_SECS + 5,
-        );
-    loop {
-        match home
-            .port
-            .check_message_allowed(&home.profile, crate::auth::now_ts())
-        {
-            Ok(()) => break,
-            Err(error) => assert!(
-                error
-                    .downcast_ref::<crate::collaboration_rate_limit::CommunitySendRateLimited>()
-                    .is_some(),
-                "unexpected send-window error: {error}"
-            ),
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "send window did not roll over"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    let later = now
+        .saturating_add(crate::collaboration_rate_limit::COMMUNITY_RATE_WINDOW_SECS)
+        .saturating_add(1);
+    crate::api::gateway::gateway_tests::seams::arm_chat_send_clock(home.dir.path(), later);
+    home.port
+        .check_message_allowed(&home.profile, later)
+        .expect("the send window has moved on");
     let (status, retried) = home
         .attach("Documents/report.txt", "chat-attach:report")
         .await;

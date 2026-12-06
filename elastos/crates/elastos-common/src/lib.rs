@@ -27,8 +27,9 @@ mod manifest;
 pub mod owned_removal;
 mod pinned_manifest;
 #[cfg(unix)]
+pub mod process_identity;
+#[cfg(unix)]
 pub mod process_lifetime;
-pub mod protected_content;
 #[cfg(unix)]
 #[rustfmt::skip]
 pub mod resolv;
