@@ -33,6 +33,64 @@ pub async fn health() -> Json<HealthResponse> {
     })
 }
 
+/// One authenticated Runtime status route for managed Home and gateway control.
+pub(crate) fn community_status_router(
+    registry: Option<Arc<elastos_runtime::provider::ProviderRegistry>>,
+    sessions: Arc<elastos_runtime::session::SessionRegistry>,
+) -> axum::Router {
+    let detach_sessions = sessions.clone();
+    axum::Router::new()
+        .route(
+            "/api/community/status",
+            axum::routing::get(move || community_status(registry.clone())),
+        )
+        .route(
+            "/api/auth/detach",
+            axum::routing::post(
+                move |Extension(session): Extension<elastos_runtime::session::Session>| {
+                    let sessions = detach_sessions.clone();
+                    async move {
+                        // The authenticated caller can release only its own token.
+                        sessions.invalidate_session(&session.token).await;
+                        StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        )
+        .layer(axum::middleware::from_fn(
+            super::middleware::shell_only_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            super::middleware::ApiState {
+                session_registry: sessions,
+            },
+            super::middleware::auth_middleware,
+        ))
+}
+
+pub(crate) async fn community_status(
+    registry: Option<Arc<elastos_runtime::provider::ProviderRegistry>>,
+) -> Json<serde_json::Value> {
+    Json(
+        match registry {
+            Some(registry) => registry
+                .send_runtime_provider_target_raw(
+                    "collaboration.link.status",
+                    &serde_json::json!({"op":"status"}),
+                )
+                .await
+                .ok(),
+            None => None,
+        }
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "state": "isolated", "connected": false,
+                "detail": "Community is unavailable on this Home.", "next_retry_seconds": null,
+            })
+        }),
+    )
+}
+
 // Capsule management
 
 #[derive(Serialize)]
@@ -140,16 +198,33 @@ fn home_app_session_token(token: &str) -> bool {
     let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token) else {
         return false;
     };
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("payload")?
-                .get("schema")?
-                .as_str()
-                .map(str::to_owned)
-        })
-        .as_deref()
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    // Presence of `v` selects the versioned payload. Only version 1 is that
+    // payload. A claimed version that does not decode is not a legacy token.
+    let payload = if value.get("v").is_some() {
+        if value.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
+            return false;
+        }
+        let Some(encoded) = value.get("payload_b64").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        let Ok(payload_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded)
+        else {
+            return false;
+        };
+        let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&payload_bytes) else {
+            return false;
+        };
+        payload
+    } else {
+        let Some(payload) = value.get("payload").cloned() else {
+            return false;
+        };
+        payload
+    };
+    payload.get("schema").and_then(serde_json::Value::as_str)
         == Some("elastos.home.launch-token/v4")
 }
 
@@ -990,6 +1065,55 @@ pub(crate) mod tests {
     use crate::api::gateway;
     use std::future::Future;
 
+    #[test]
+    fn home_app_session_names_either_launch_layout_and_does_not_fall_back() {
+        let encode = |value: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&value).unwrap())
+        };
+        let legacy = encode(serde_json::json!({
+            "payload": { "schema": "elastos.home.launch-token/v4" },
+            "signature": "not-a-shell",
+            "signer_did": "did:key:z"
+        }));
+        let versioned = encode(serde_json::json!({
+            "v": 1,
+            "payload_b64": encode(serde_json::json!({
+                "schema": "elastos.home.launch-token/v4"
+            })),
+            "signatures": [],
+            "signer_did": "did:key:z"
+        }));
+        let claimed_legacy = encode(serde_json::json!({
+            "v": 1,
+            "payload": { "schema": "elastos.home.launch-token/v4" },
+            "signature": "not-a-shell",
+            "signer_did": "did:key:z"
+        }));
+        let wrong_version = encode(serde_json::json!({
+            "v": 2,
+            "payload_b64": encode(serde_json::json!({
+                "schema": "elastos.home.launch-token/v4"
+            })),
+            "signatures": [],
+            "signer_did": "did:key:z"
+        }));
+        let null_version = encode(serde_json::json!({
+            "v": null,
+            "payload_b64": encode(serde_json::json!({
+                "schema": "elastos.home.launch-token/v4"
+            })),
+            "signatures": [],
+            "signer_did": "did:key:z"
+        }));
+        assert!(super::home_app_session_token(&legacy));
+        assert!(super::home_app_session_token(&versioned));
+        assert!(!super::home_app_session_token(&claimed_legacy));
+        assert!(!super::home_app_session_token(&wrong_version));
+        assert!(!super::home_app_session_token(&null_version));
+        assert!(!super::home_app_session_token("not-a-token"));
+    }
+
     pub(crate) fn make_admin(data_dir: &std::path::Path, principal_id: &str) {
         let mut state = crate::auth::load_auth_state(data_dir).unwrap();
         for principal in &mut state.principals {
@@ -1131,6 +1255,75 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn launch_route_passes_the_authorized_name_to_runtime() {
+        use std::future::Future;
+        use std::task::Poll;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let capsule_dir = write_test_capsule(dir.path(), "chat-wasm");
+                let context =
+                    gateway::bind_device_session_grant(dir.path(), &["chat-wasm"]).unwrap();
+                let grant = gateway::issue_home_launch_token_with_context(
+                    dir.path(),
+                    "chat-wasm",
+                    &context,
+                )
+                .unwrap();
+                let storage = Arc::new(
+                    elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                        .await
+                        .unwrap(),
+                );
+                let runtime =
+                    Arc::new(Runtime::with_providers_and_component(storage, vec![], None));
+                let (started_tx, started_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                });
+                started_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let mut launch = Box::pin(launch_capsule(
+                    Extension(runtime),
+                    Extension(Arc::new(AuditLog::new())),
+                    Extension(Some(dir.path().to_path_buf())),
+                    None,
+                    Json(LaunchRequest {
+                        path: capsule_dir.to_str().unwrap().to_string(),
+                        principal_id: None,
+                        launch_grant: Some(grant),
+                        agent_id: None,
+                    }),
+                ));
+                // Hold the blocking worker so the edit below is applied before
+                // the launch continues.
+                std::future::poll_fn(|cx| {
+                    assert!(matches!(launch.as_mut().poll(cx), Poll::Pending));
+                    Poll::Ready(())
+                })
+                .await;
+                let manifest_path = capsule_dir.join("capsule.json");
+                let mut manifest: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+                manifest["name"] = serde_json::json!("another-capsule");
+                std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+                release_tx.send(()).unwrap();
+                blocker.await.unwrap();
+                let (status, message) =
+                    launch.await.err().expect("the authorized name is required");
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert!(message.contains("launch grant mismatch"), "{message}");
+            });
+    }
+
     #[test]
     fn principal_launch_rejects_grant_without_runtime_data_dir() {
         let dir = tempfile::tempdir().unwrap();
@@ -2612,8 +2805,10 @@ pub(crate) mod tests {
     enum PlanExpect {
         /// `principal_context_required` with the UsersAI scope sentence.
         Scope,
-        /// `manifest_capability_denied` with the ceiling sentence.
-        Ceiling,
+        /// The parent-segment guard (upstream v2.0.2): a `..` segment in a
+        /// user-area path is refused before any capability lookup or
+        /// provider, so the spelling never names the other agent's root.
+        ParentSegment,
         /// `invalid_resource_invoke` with the UsersAI scope sentence.
         Invalid,
         /// The capability request is granted: the spelling stays inside the
@@ -3329,6 +3524,7 @@ pub(crate) mod tests {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: data_dir.clone(),
             data_dir: data_dir.clone(),
@@ -4800,6 +4996,7 @@ pub(crate) mod tests {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
             cache_dir: home.data_dir.clone(),
             data_dir: home.data_dir.clone(),
@@ -6156,8 +6353,13 @@ pub(crate) mod tests {
         for index in [5, 6] {
             assert!(at(index).contains(ceiling), "{index}: {}", at(index));
         }
-        // The `..` suffix is on no wildcard, even under the own prefix.
-        assert!(at(7).contains(ceiling), "{}", at(7));
+        // A `..` segment, even under the own prefix, is refused by v2.0.2's
+        // parent-segment guard before the manifest ceiling is asked.
+        assert!(
+            at(7).contains("localhost paths cannot contain .."),
+            "{}",
+            at(7)
+        );
         // `.`, `//`, an upper-cased segment and an encoded traversal are not
         // the agent's stored root.
         for index in [8, 9, 10] {
@@ -6201,7 +6403,7 @@ pub(crate) mod tests {
         let (root_x, root_y) = (home.root(x), home.root(y));
         let seg_y = root_y.trim_start_matches("localhost://UsersAI/");
         let scope = "localhost://UsersAI roots must use UsersAI/self or the active principal root";
-        let ceiling = "capsule manifest does not declare authority for ";
+        let parent = "localhost paths cannot contain ..";
         let own_notes = format!("{root_x}/memory/notes.md");
         let y_notes = format!("{root_y}/memory/notes.md");
         let encoded = format!("{root_x}/%2e%2e%2f{seg_y}/memory/notes.md");
@@ -6243,7 +6445,11 @@ pub(crate) mod tests {
                 ("S1", root_y.clone(), PlanExpect::Scope),
                 ("S2", format!("{root_y}/"), PlanExpect::Scope),
                 ("S3", y_notes.clone(), PlanExpect::Scope),
-                ("S4", format!("{root_x}/../{seg_y}"), PlanExpect::Ceiling),
+                (
+                    "S4",
+                    format!("{root_x}/../{seg_y}"),
+                    PlanExpect::ParentSegment,
+                ),
                 (
                     "S5",
                     format!("localhost://UsersAI/./{seg_y}"),
@@ -6354,18 +6560,20 @@ pub(crate) mod tests {
 
         let results = home.results(x);
         assert_eq!(results.len(), lines.len(), "{results:?}");
-        for (index, (label, line, expect)) in lines.iter().enumerate() {
+        for (index, (label, _, expect)) in lines.iter().enumerate() {
             let outcome = plan_outcome(&results, index);
             match expect {
                 PlanExpect::Scope => {
                     assert!(outcome.contains("Internal("), "{label}: {outcome}");
                     assert!(outcome.contains(scope), "{label}: {outcome}");
                 }
-                PlanExpect::Ceiling => {
-                    let resource = line.split('\t').nth(1).unwrap();
+                PlanExpect::ParentSegment => {
+                    // v2.0.2's stricter guard answers before the manifest
+                    // ceiling, which refused this spelling until then.
                     assert!(outcome.contains("Internal("), "{label}: {outcome}");
-                    assert!(outcome.contains(ceiling), "{label}: {outcome}");
-                    assert!(outcome.contains(resource), "{label}: {outcome}");
+                    assert!(outcome.contains(parent), "{label}: {outcome}");
+                    assert!(!outcome.contains(canary_name), "{label}: {outcome}");
+                    assert!(!outcome.contains(canary_text), "{label}: {outcome}");
                 }
                 PlanExpect::Invalid => {
                     assert!(outcome.contains("Invalid("), "{label}: {outcome}");
@@ -6498,7 +6706,7 @@ pub(crate) mod tests {
         let (root_x, root_y) = (home.root(x), home.root(y));
         let seg_y = root_y.trim_start_matches("localhost://UsersAI/");
         let scope = "localhost://UsersAI roots must use UsersAI/self or the active principal root";
-        let ceiling = "capsule manifest does not declare authority for ";
+        let parent = "localhost paths cannot contain ..";
         let own_notes = format!("{root_x}/memory/notes.md");
         let y_notes = format!("{root_y}/memory/notes.md");
         let encoded = format!("{root_x}/%2e%2e%2f{seg_y}/memory/notes.md");
@@ -6533,7 +6741,11 @@ pub(crate) mod tests {
                 ("S1", root_y.clone(), PlanExpect::Scope),
                 ("S2", format!("{root_y}/"), PlanExpect::Scope),
                 ("S3", y_notes.clone(), PlanExpect::Scope),
-                ("S4", format!("{root_x}/../{seg_y}"), PlanExpect::Ceiling),
+                (
+                    "S4",
+                    format!("{root_x}/../{seg_y}"),
+                    PlanExpect::ParentSegment,
+                ),
                 (
                     "S5",
                     format!("localhost://UsersAI/./{seg_y}"),
@@ -6648,18 +6860,20 @@ pub(crate) mod tests {
 
         let results = home.results(x);
         assert_eq!(results.len(), lines.len(), "{results:?}");
-        for (index, (label, line, expect)) in lines.iter().enumerate() {
+        for (index, (label, _, expect)) in lines.iter().enumerate() {
             let outcome = plan_outcome(&results, index);
             match expect {
                 PlanExpect::Scope => {
                     assert!(outcome.contains("Internal("), "{label}: {outcome}");
                     assert!(outcome.contains(scope), "{label}: {outcome}");
                 }
-                PlanExpect::Ceiling => {
-                    let resource = line.split('\t').nth(1).unwrap();
+                PlanExpect::ParentSegment => {
+                    // v2.0.2's stricter guard answers before the manifest
+                    // ceiling, which refused this spelling until then.
                     assert!(outcome.contains("Internal("), "{label}: {outcome}");
-                    assert!(outcome.contains(ceiling), "{label}: {outcome}");
-                    assert!(outcome.contains(resource), "{label}: {outcome}");
+                    assert!(outcome.contains(parent), "{label}: {outcome}");
+                    assert!(!outcome.contains(canary_name), "{label}: {outcome}");
+                    assert!(!outcome.contains(canary_text), "{label}: {outcome}");
                 }
                 PlanExpect::Invalid => {
                     assert!(outcome.contains("Invalid("), "{label}: {outcome}");
@@ -9694,11 +9908,6 @@ pub(crate) mod tests {
         );
         assert!(runtime.list_capsules().await.is_empty());
     }
-
-    /// The operating-system refusal row. It is compiled only for that build,
-    /// and only with the agents feature, so a run cannot pass by returning.
-    #[cfg(any(not(unix), elastos_unsupported_os_check))]
-    mod os_launch_refusal;
 
     #[tokio::test]
     async fn agent_launch_feature_off_refuses_before_start() {

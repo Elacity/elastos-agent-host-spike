@@ -5449,6 +5449,7 @@ mod tests {
                 collaboration_presence_product_port: None,
                 collaboration_discovery_service: None,
                 browser_internet: Default::default(),
+                walletconnect: Default::default(),
                 identity_manager: Arc::new(std::sync::OnceLock::new()),
                 cache_dir: root.path().to_path_buf(),
                 data_dir: root.path().to_path_buf(),
@@ -5651,6 +5652,7 @@ mod tests {
                     collaboration_presence_product_port: None,
                     collaboration_discovery_service: None,
                     browser_internet: Default::default(),
+                    walletconnect: Default::default(),
                     identity_manager: Arc::new(std::sync::OnceLock::new()),
                     cache_dir: root.to_path_buf(),
                     data_dir: root.to_path_buf(),
@@ -7190,7 +7192,8 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires explicit ELASTOS_TEST_MODEL_PROVIDER_PATH; private startup retirement recovery"]
         async fn model_retirement_native_startup_withdraws_before_registration() {
-            let f = retirement_fixture().await;
+            let _heavy = crate::test_support::enter_heavy_test().await;
+            let f = Arc::new(retirement_fixture().await);
             f.model.busy.store(true, Ordering::Release);
             let worker = Inventory::open(f.root.path(), false)
                 .unwrap()
@@ -7218,12 +7221,22 @@ mod tests {
                 std::env::var_os("ELASTOS_TEST_MODEL_PROVIDER_PATH").unwrap(),
             );
             assert!(binary.is_absolute());
-            let bridge = elastos_runtime::provider::ProviderBridge::spawn(
-                &crate::test_support::fixture_executable(&binary),
-                config.clone(),
-            )
-            .await
-            .unwrap();
+            let bridge = Arc::new(
+                crate::test_support::on_provider_runtime(
+                    elastos_runtime::provider::ProviderBridge::spawn(
+                        &crate::test_support::fixture_executable(&binary),
+                        config.clone(),
+                    ),
+                )
+                .await
+                .unwrap(),
+            );
+            let settling = bridge.clone();
+            let dir_hold = f.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             let settled =
                 settle_pending_model_startup(f.root.path(), &bridge, &config, worker.as_ref())
                     .await;
@@ -8038,6 +8051,7 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires explicit ELASTOS_TEST_MODEL_PROVIDER_PATH; actual same-process Init refresh proof"]
         async fn model_refresh_real_provider_admission_uses_existing_init_and_slot() {
+            let _heavy = crate::test_support::enter_heavy_test().await;
             use elastos_runtime::provider::{CapsuleProvider, ProviderBridge};
             let binary = std::path::PathBuf::from(
                 std::env::var_os("ELASTOS_TEST_MODEL_PROVIDER_PATH")
@@ -8045,6 +8059,7 @@ mod tests {
             );
             assert!(binary.is_absolute());
             let (root, record, _, registry) = staged_fixture(now().unwrap(), true).await;
+            let root = Arc::new(root);
             let _engine = install_engine(root.path());
             let initial = crate::api::model_provider_bridge_config(root.path()).unwrap();
             assert_eq!(
@@ -8052,10 +8067,19 @@ mod tests {
                 root.path().canonicalize().unwrap()
             );
             let bridge = Arc::new(
-                ProviderBridge::spawn(&crate::test_support::fixture_executable(&binary), initial)
-                    .await
-                    .unwrap(),
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+                    &crate::test_support::fixture_executable(&binary),
+                    initial,
+                ))
+                .await
+                .unwrap(),
             );
+            let settling = bridge.clone();
+            let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             registry
                 .register_sub_provider(
                     "model",
@@ -9118,6 +9142,7 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires explicit ELASTOS_TEST_MODEL_PROVIDER_PATH; parent runs actual provider Init proof"]
         async fn model_startup_binding_real_model_provider_accepts_generated_init() {
+            let _heavy = crate::test_support::enter_heavy_test().await;
             use elastos_runtime::provider::ProviderBridge;
 
             let binary = std::path::PathBuf::from(
@@ -9126,6 +9151,7 @@ mod tests {
             );
             assert!(binary.is_absolute() && std::fs::symlink_metadata(&binary).unwrap().is_file());
             let (root, record, _, registry) = staged_fixture(now().unwrap(), true).await;
+            let root = Arc::new(root);
             admit(root.path(), &record);
             let _engine = install_engine(root.path());
             let mut actual = config(root.path());
@@ -9134,10 +9160,19 @@ mod tests {
                 .await
                 .unwrap();
             let id = actual.extra["offers"][0]["id"].clone();
-            let bridge =
-                ProviderBridge::spawn(&crate::test_support::fixture_executable(&binary), actual)
-                    .await
-                    .unwrap();
+            let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+                &crate::test_support::fixture_executable(&binary),
+                actual,
+            ))
+            .await
+            .unwrap();
+            let bridge = Arc::new(bridge);
+            let settling = bridge.clone();
+            let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             drop(worker);
             let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 let status = bridge.send_raw(&serde_json::json!({"op":"status"})).await?;
@@ -9164,6 +9199,7 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires explicit ELASTOS_TEST_MODEL_PROVIDER_PATH and /usr/bin/python3; isolated small process proof"]
         async fn model_startup_binding_real_provider_long_output_cancel_restart() {
+            let _heavy = crate::test_support::enter_heavy_test().await;
             use elastos_model_contract::{
                 model_input_hash, RuntimeAccessBinding, RuntimeCreateBinding,
                 RUNTIME_ACCESS_BINDING_SCHEMA, RUNTIME_CREATE_BINDING_SCHEMA,
@@ -9177,6 +9213,7 @@ mod tests {
             );
             assert!(binary.is_absolute() && std::fs::symlink_metadata(&binary).unwrap().is_file());
             let (root, record, backend, registry) = staged_fixture(now().unwrap(), true).await;
+            let root = Arc::new(root);
             admit(root.path(), &record);
             // Same verified receipt/path admission as the Init fixture; only the
             // engine's isolated HTTP response is deterministic, not model inference.
@@ -9229,13 +9266,19 @@ server.serve_forever()
             let policy = actual.extra["offers"][0]["policy"].clone();
             assert_eq!(policy["inline_output_bytes_limit"], 65536);
             let bridge = Arc::new(
-                ProviderBridge::spawn(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
                     &crate::test_support::fixture_executable(&binary),
                     actual.clone(),
-                )
+                ))
                 .await
                 .unwrap(),
             );
+            let settling = bridge.clone();
+            let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             drop(worker);
             let active = bridge.clone();
             let mut task = tokio::spawn(async move {
@@ -9373,13 +9416,19 @@ server.serve_forever()
                     .unwrap();
             assert_eq!(restarted_config.extra, actual.extra);
             let restarted = Arc::new(
-                ProviderBridge::spawn(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
                     &crate::test_support::fixture_executable(&binary),
                     restarted_config,
-                )
+                ))
                 .await
                 .unwrap(),
             );
+            let settling = restarted.clone();
+            let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             drop(worker);
             let mut results = Vec::new();
             for (request, expected) in replays {
@@ -9441,12 +9490,20 @@ server.serve_forever()
             )
             .await
             .unwrap();
-            let recovering = ProviderBridge::spawn(
-                &crate::test_support::fixture_executable(&binary),
-                recovery_config.clone(),
-            )
-            .await
-            .unwrap();
+            let recovering = Arc::new(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+                    &crate::test_support::fixture_executable(&binary),
+                    recovery_config.clone(),
+                ))
+                .await
+                .unwrap(),
+            );
+            let settling = recovering.clone();
+            let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             let withdrawal = settle_pending_model_startup(
                 root.path(),
                 &recovering,
@@ -10560,6 +10617,7 @@ server.serve_forever()
         }
 
         async fn preparation_process_with_model(cold: bool, pinned: Option<PinnedModelProof>) {
+            let _heavy = crate::test_support::enter_heavy_test().await;
             use elastos_runtime::provider::{
                 BridgeProviderConfig, CapsuleProvider, ProviderBridge,
             };
@@ -10580,7 +10638,7 @@ server.serve_forever()
                     "ambient provider override differs from pinned fixture prerequisite"
                 );
             }
-            let root = tempfile::tempdir().unwrap();
+            let root = Arc::new(tempfile::tempdir().unwrap());
             let root_path = root.path().canonicalize().unwrap();
             let setup_started = Instant::now();
             // Fixed synthetic sizes only. This whole-buffer fixture is not a
@@ -10819,16 +10877,22 @@ server.serve_forever()
                 "last_used":now().unwrap(),"offline":true
             })).unwrap()).unwrap();
             let bridge = Arc::new(
-                ProviderBridge::spawn(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
                     &crate::test_support::fixture_executable(&native),
                     BridgeProviderConfig {
                         base_path: data.to_string_lossy().into_owned(),
                         ..Default::default()
                     },
-                )
+                ))
                 .await
                 .expect("real native provider Init"),
             );
+            let settling = bridge.clone();
+            let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
             let mut backend = PreparationBackend::new(files, cid.clone());
             backend.native = Some(Arc::new(CapsuleProvider::with_scheme(
@@ -10858,7 +10922,16 @@ server.serve_forever()
             let test_publisher_repo = publisher_repo.clone();
             let real_model = pinned.is_some();
             let pinned_model = pinned.as_ref().map(|p| (p.model, p.provider.clone()));
-            let model_children = Arc::new(Mutex::new(Vec::new()));
+            let model_children = Arc::new(Mutex::new(Vec::<Arc<ProviderBridge>>::new()));
+            let settling = model_children.clone();
+            let dir_hold = root.clone();
+            _heavy.on_release(async move {
+                let bridges = std::mem::take(&mut *settling.lock().unwrap());
+                for bridge in bridges {
+                    let _ = bridge.shutdown().await;
+                }
+                drop(dir_hold);
+            });
             let test_model_children = model_children.clone();
             let mut logs = vec![stdout.try_clone().unwrap(), stderr.try_clone().unwrap()];
             if let Some((_, out, err, _)) = &publisher {
@@ -11173,7 +11246,7 @@ server.serve_forever()
             drop(stdout);
             drop(stderr);
             drop(engine_cleanup);
-            let root_cleanup = root.close();
+            let root_cleanup = fs::remove_dir_all(root.path());
             if let Err(error) = shutdown {
                 cleanup_errors.push(format!("content provider shutdown: {error}"));
             }
