@@ -30,13 +30,22 @@ pub(crate) struct OwnedChild {
 impl OwnedChild {
     /// `command` is a fresh, single-use command for an already verified binary.
     pub(crate) fn spawn(command: &mut Command, hold_start: bool) -> Result<Self> {
-        let (reader, writer) = parent_pipe().context("create child ownership pipe")?;
+        #[cfg(test)]
+        let injected_pipe = NEXT_PARENT_PIPE.with(|slot| slot.borrow_mut().take());
+        #[cfg(not(test))]
+        let injected_pipe = None;
+        let (reader, writer) = match injected_pipe {
+            Some(pipe) => pipe,
+            None => parent_pipe().context("create child ownership pipe")?,
+        };
         let reader_fd = reader.as_raw_fd();
         let writer_fd = writer.as_raw_fd();
         let identity = pipe_identity(reader_fd)?;
         let pipe_marker = format!("{reader_fd}:{}:{}", identity.0, identity.1);
         if hold_start {
             command.env(START_GATE_ENV, &pipe_marker);
+        } else {
+            command.env_remove(START_GATE_ENV);
         }
         command
             .env(PARENT_PIPE_ENV, &pipe_marker)
@@ -732,6 +741,7 @@ fn wait_for_start_release(fd: libc::c_int, budget: Duration) -> Result<super::Pa
 
 #[cfg(test)]
 thread_local! {
+    static NEXT_PARENT_PIPE: std::cell::RefCell<Option<(OwnedFd, OwnedFd)>> = const { std::cell::RefCell::new(None) };
     pub(super) static START_GATE_WAIT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1103,11 +1113,12 @@ mod tests {
                 .stderr(Stdio::null());
             let held = matches!(mode, "release" | "parent-loss");
             // A descendant inherits the old gate marker with a fresh lifetime pipe.
-            let (ancestor_reader, _ancestor_writer) = parent_pipe().unwrap();
             if mode == "descendant" {
+                let (ancestor_reader, ancestor_writer) = parent_pipe().unwrap();
                 let fd = ancestor_reader.as_raw_fd();
                 let (device, inode) = pipe_identity(fd).unwrap();
                 command.env(START_GATE_ENV, format!("{fd}:{device}:{inode}"));
+                drop((ancestor_reader, ancestor_writer));
             }
             let mut child = OwnedChild::spawn(&mut command, held).unwrap();
             if held {
@@ -1123,8 +1134,64 @@ mod tests {
             let status = wait_for_exit(&child).await;
             assert!(status.success(), "{mode}: {status}");
             assert_eq!(ready.exists(), mode != "parent-loss", "{mode}");
+            if !held {
+                assert!(!ready.with_extension("waiting").exists(), "{mode}");
+            }
             child.stop().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn unheld_child_clears_exact_and_inherited_start_gate_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let ready = temp.path().join("ready");
+        let fixture = format!(
+            "{}::parent_watch_fixture",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &fixture, "--ignored", "--nocapture"])
+            .env("ELASTOS_UPDATE_PARENT_WATCH_TEST_READY", &ready)
+            .env("ELASTOS_UPDATE_PARENT_WATCH_GATE_TEST", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (reader, writer) = parent_pipe().unwrap();
+        let fd = reader.as_raw_fd();
+        let (device, inode) = pipe_identity(fd).unwrap();
+        let exact_marker = format!("{fd}:{device}:{inode}");
+        command.env(START_GATE_ENV, &exact_marker);
+        NEXT_PARENT_PIPE.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some((reader, writer));
+        });
+        let mut child = OwnedChild::spawn(&mut command, false).unwrap();
+        let collision_status = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(status) = child.observed_exit().unwrap() {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        child.stop().await.unwrap();
+
+        // The fixture's shell inherits its OS environment, with no command.env.
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &fixture, "--ignored", "--nocapture"])
+            .env(START_GATE_ENV, "inherited")
+            .env("ELASTOS_UPDATE_PARENT_WATCH_INHERIT_TEST", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = command.status().await.unwrap();
+        assert!(
+            matches!(&collision_status, Ok(status) if status.success()) && status.success(),
+            "exact-marker result: {collision_status:?}; inherited-marker status: {status}"
+        );
+        assert!(ready.exists());
+        assert!(!ready.with_extension("waiting").exists());
     }
 
     #[tokio::test]
@@ -1166,6 +1233,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "subprocess fixture for parent_pipe_loss_starts_graceful_shutdown"]
     async fn parent_watch_fixture() {
+        if std::env::var_os("ELASTOS_UPDATE_PARENT_WATCH_INHERIT_TEST").is_some() {
+            assert!(std::env::var(START_GATE_ENV).is_ok());
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "test -z \"${ELASTOS_UPDATE_START_GATE+x}\""]);
+            let mut child = OwnedChild::spawn(&mut command, false).unwrap();
+            let status = wait_for_exit(&child).await;
+            child.stop().await.unwrap();
+            assert!(status.success());
+            return;
+        }
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
         let ready = std::path::PathBuf::from(
