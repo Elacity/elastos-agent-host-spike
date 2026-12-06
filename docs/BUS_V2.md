@@ -50,6 +50,8 @@ Runtime refuses every `peer/*` call from a v2 guest with typed `Unavailable`:
 "Carrier-by-DID is not yet available", before provider or network work. This
 refusal stays until the Carrier-by-DID mapping lands. The dated v1 compatibility
 surface keeps its existing behavior, including peer topic calls.
+Upstream v2.0.2 retired the `drm`, `rights`, `key` and `decrypt` schemes: they
+have no mapped operations and stay reserved names that a capsule cannot claim.
 
 | Layer | Class | Owner / reason | Interface or resource scheme | Action | Operations |
 | --- | --- | --- | --- | --- | --- |
@@ -78,10 +80,6 @@ surface keeps its existing behavior, including peer topic calls.
 | mapped | legacy | 2026-12-03 v1 compatibility; chain provider | chain | Admin | broadcast_transaction node_lifecycle |
 | mapped | legacy | 2026-12-03 v1 compatibility; content provider | content | Read | status fetch |
 | mapped | legacy | 2026-12-03 v1 compatibility; content provider | content | Write | publish ensure repair unpublish |
-| mapped | legacy | 2026-12-03 v1 compatibility; DRM provider | drm | Read | status open has_access_by_content_id is_subscription_active can_stream can_download release open_session render |
-| mapped | legacy | 2026-12-03 v1 compatibility; rights provider | rights | Read | status open has_access_by_content_id is_subscription_active can_stream can_download release open_session render |
-| mapped | legacy | 2026-12-03 v1 compatibility; key provider | key | Read | status open has_access_by_content_id is_subscription_active can_stream can_download release open_session render |
-| mapped | legacy | 2026-12-03 v1 compatibility; decrypt provider | decrypt | Read | status open has_access_by_content_id is_subscription_active can_stream can_download release open_session render |
 | mapped | legacy | 2026-12-03 v1 compatibility; Runtime Net owns network locators | net | Read | status resolve |
 | mapped | legacy | 2026-12-03 v1 compatibility; Runtime Net owns network transport | net | Write | connect stream http |
 | mapped | legacy | 2026-12-03 v1 compatibility; Runtime Exit owns exit selection | exit | Read | status discover_remote_carrier_exits quote |
@@ -92,12 +90,12 @@ surface keeps its existing behavior, including peer topic calls.
 | mapped | legacy | 2026-12-03 v1 compatibility; wallet provider | wallet | Read | status |
 | mapped | legacy | 2026-12-03 v1 compatibility; DID/model provider, not Carrier DID messaging | did | Execute | chat_completions list_backends ping status health list_models get_did resolve sign_chat_message verify verify_did_recovery get_nickname set_nickname get_persona_did |
 | mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider owns content transport | ipfs | Read | cat get_bytes ls health status |
-| mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider owns content transport | ipfs | Write | cat_to_path download_directory add_bytes add_path add_directory pin |
+| mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider owns content transport | ipfs | Write | cat_to_path download_directory add_bytes add_path add_directory pin ensure_started |
 | mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider | ipfs | Delete | unpin |
 | mapped | legacy | 2026-12-03 v1 compatibility; model provider | model | Read | offers_list runs_get runs_events |
 | mapped | legacy | 2026-12-03 v1 compatibility; model provider | model | Execute | runs_create runs_cancel |
 | mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Read | roots list stat read download status events list_runtime_custody open_viewer read_viewer close_viewer |
-| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Write | import_runtime_custody write mkdir rename move copy trash restore publish unpublish repair share buy |
+| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Write | import_runtime_custody write mkdir rename move copy trash restore publish unpublish repair share buy download_owned_copy |
 | mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Delete | delete_permanently empty_trash |
 | mapped | legacy | 2026-12-03 v1 compatibility; Drive adapter owner; provider edge-adapter decision stays separate | operator-drive-adapter | Read | status metadata_index read_bytes |
 | mapped | legacy | 2026-12-03 v1 compatibility; Drive adapter owner; provider edge-adapter decision stays separate | operator-drive-adapter | Write | write_bytes |
