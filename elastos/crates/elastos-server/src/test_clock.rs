@@ -12,10 +12,14 @@
 //! on the real clock (child providers, in-process mocks), so a fixed script
 //! value never falls behind those stamps when a loaded machine is slow.
 //!
-//! The script lives in a thread-local, so a test that arms it cannot leak the
-//! value into a concurrently running test on another thread.
+//! The script is process-wide and keyed by the test that armed it: the Tokio
+//! runtime the arming test runs on, and its thread. A read anywhere on that
+//! runtime (another worker, a blocking-pool thread) or on that thread takes
+//! the script, so no read of the armed test silently falls back to the real
+//! clock. A read from a concurrently running test has another runtime and
+//! another thread, so it never sees the script.
 
-use std::cell::Cell;
+use std::sync::Mutex;
 
 /// One scripted clock reading.
 #[derive(Clone, Copy)]
@@ -43,20 +47,73 @@ struct Script {
     reads: u64,
 }
 
-thread_local! {
-    static SCRIPT: Cell<Option<Script>> = const { Cell::new(None) };
+/// The test that armed a script: its Tokio runtime, when it has one, and its
+/// thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Owner {
+    runtime: Option<tokio::runtime::Id>,
+    thread: std::thread::ThreadId,
 }
 
-/// Disarms the script when dropped.
-///
-/// The script lives in a thread-local, so the guard is deliberately `!Send`:
-/// dropping it on another worker thread would clear that thread's slot and
-/// leave the arming thread's script armed.
-pub(crate) struct ClockGuard(std::marker::PhantomData<std::rc::Rc<()>>);
+impl Owner {
+    fn current() -> Self {
+        Self {
+            runtime: tokio::runtime::Handle::try_current()
+                .ok()
+                .map(|handle| handle.id()),
+            thread: std::thread::current().id(),
+        }
+    }
+
+    /// Whether a read by `reader` belongs to the test that armed this script.
+    fn admits(&self, reader: &Self) -> bool {
+        self.thread == reader.thread || (self.runtime.is_some() && self.runtime == reader.runtime)
+    }
+}
+
+struct Armed {
+    id: u64,
+    owner: Owner,
+    script: Script,
+}
+
+struct Scripts {
+    next_id: u64,
+    armed: Vec<Armed>,
+}
+
+static SCRIPTS: Mutex<Scripts> = Mutex::new(Scripts {
+    next_id: 0,
+    armed: Vec::new(),
+});
+
+fn with_scripts<T>(f: impl FnOnce(&mut Scripts) -> T) -> T {
+    let mut scripts = SCRIPTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut scripts)
+}
+
+/// The armed script the current reader belongs to, if any.
+fn with_current_script<T>(f: impl FnOnce(&mut Script) -> T) -> Option<T> {
+    let reader = Owner::current();
+    with_scripts(|scripts| {
+        scripts
+            .armed
+            .iter_mut()
+            .find(|armed| armed.owner.admits(&reader))
+            .map(|armed| f(&mut armed.script))
+    })
+}
+
+/// Disarms the script when dropped, on whichever thread drops it.
+pub(crate) struct ClockGuard {
+    id: u64,
+}
 
 impl Drop for ClockGuard {
     fn drop(&mut self) {
-        SCRIPT.with(|slot| slot.set(None));
+        with_scripts(|scripts| scripts.armed.retain(|armed| armed.id != self.id));
     }
 }
 
@@ -67,18 +124,24 @@ pub(crate) fn arm(first: u64, rest: u64) -> ClockGuard {
 }
 
 /// Script up to four readings. The last one repeats after the list is used.
+/// Arming again from the same test replaces its earlier script.
 pub(crate) fn arm_steps(steps: &[Reading]) -> ClockGuard {
     assert!(!steps.is_empty() && steps.len() <= 4);
     let mut stored = [Reading::Live; 4];
     stored[..steps.len()].copy_from_slice(steps);
-    SCRIPT.with(|slot| {
-        slot.set(Some(Script {
-            steps: stored,
-            len: u8::try_from(steps.len()).expect("step count fits"),
-            reads: 0,
-        }));
-    });
-    ClockGuard(std::marker::PhantomData)
+    let owner = Owner::current();
+    let script = Script {
+        steps: stored,
+        len: u8::try_from(steps.len()).expect("step count fits"),
+        reads: 0,
+    };
+    with_scripts(|scripts| {
+        scripts.armed.retain(|armed| armed.owner != owner);
+        let id = scripts.next_id;
+        scripts.next_id += 1;
+        scripts.armed.push(Armed { id, owner, script });
+        ClockGuard { id }
+    })
 }
 
 fn step_index(script: &Script) -> usize {
@@ -87,12 +150,10 @@ fn step_index(script: &Script) -> usize {
 
 /// The next scripted reading, or `None` when no test armed the seam.
 pub(crate) fn next() -> Option<u64> {
-    SCRIPT.with(|slot| {
-        let mut script = slot.get()?;
-        let value = script.steps[step_index(&script)].value();
+    with_current_script(|script| {
+        let value = script.steps[step_index(script)].value();
         script.reads += 1;
-        slot.set(Some(script));
-        Some(value)
+        value
     })
 }
 
@@ -101,17 +162,44 @@ pub(crate) fn next() -> Option<u64> {
 /// A test uses this to advance the script while an operation is queued, so
 /// the operation's read happens after the test's chosen step.
 pub(crate) fn set_next(value: u64) {
-    SCRIPT.with(|slot| {
-        let Some(mut script) = slot.get() else {
-            return;
-        };
-        let index = step_index(&script);
+    with_current_script(|script| {
+        let index = step_index(script);
         script.steps[index] = Reading::At(value);
-        slot.set(Some(script));
     });
 }
 
 /// Number of clock reads served by the armed script.
 pub(crate) fn reads() -> u64 {
-    SCRIPT.with(|slot| slot.get().map_or(0, |script| script.reads))
+    with_current_script(|script| script.reads).unwrap_or(0)
+}
+
+mod tests {
+    use super::*;
+
+    /// A read on a worker or a blocking-pool thread of the arming test's
+    /// runtime takes the script; a read from another test's runtime and
+    /// thread does not, and nothing is left armed after the guard drops.
+    #[test]
+    fn script_reaches_every_thread_of_the_arming_runtime_only() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let other = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let _clock = arm(7, 9);
+            let blocking = tokio::task::spawn_blocking(next).await.unwrap();
+            let worker = tokio::spawn(async { next() }).await.unwrap();
+            assert_eq!((blocking, worker), (Some(7), Some(9)));
+            let foreign = std::thread::spawn(move || other.block_on(async { next() }))
+                .join()
+                .unwrap();
+            assert_eq!(foreign, None);
+            assert_eq!(reads(), 2);
+        });
+        assert_eq!(reads(), 0);
+        assert_eq!(runtime.block_on(async { next() }), None);
+    }
 }

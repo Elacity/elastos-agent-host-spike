@@ -14196,6 +14196,13 @@ mod route_17_two_person_purchases {
         // published protected object. A caller may script the open's wall-clock
         // reading so the open can be shown to consume one value for its own
         // decisions while later decisions read the stepped clock.
+        //
+        // Known timing hazard: these readings sit in the past (up to 55 s
+        // behind the wall), while the child decrypt provider purges its
+        // sessions on its own real clock. The viewer session then has only
+        // what is left of its window in real time for the reads below; a
+        // very slow runner can spend it. A safe fix scripts the child's clock
+        // too; re-anchoring these readings would change what the rows prove.
         let steps = match clock {
             Route17OpenClock::Wall => None,
             Route17OpenClock::BehindStep { behind, step } => {

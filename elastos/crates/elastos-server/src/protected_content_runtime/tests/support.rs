@@ -2481,21 +2481,26 @@ pub(super) fn chain_evidence_for_request_at(
     )
     .unwrap();
     let authenticated = validated.authenticated_runtime_release_operation();
-    let (policy, evidence_request) = match authenticated {
+    let (policy, evidence_request, operation_issued_at) = match authenticated {
         elastos_protected_content_contracts::AuthenticatedRuntimeReleaseOperationAnyV1::V1(
             operation,
         ) => (
             operation.statement().policy_body(),
             operation.statement().evidence_request(),
+            operation.statement().issued_at(),
         ),
         elastos_protected_content_contracts::AuthenticatedRuntimeReleaseOperationAnyV1::V2(
             operation,
         ) => (
             operation.statement().policy_body(),
             operation.statement().evidence_request(),
+            operation.statement().issued_at(),
         ),
     };
-    let evidence_issued_at = evidence_now.saturating_sub(1);
+    // Like the chain provider, never stamp evidence before the operation it
+    // answers: a reading one second behind it (or a clock step back) would
+    // otherwise fall outside the operation's window.
+    let evidence_issued_at = evidence_now.saturating_sub(1).max(operation_issued_at);
     let evidence_expires_at = evidence_issued_at
         .saturating_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)
         .min(authenticated.expires_at());

@@ -10,7 +10,7 @@ use elastos_protected_content_contracts::{
     PoolProvisioningAuthorizationV1, RuntimeOperationIssuerKeyV1, SealCompletedV1,
     SealSessionAttestationV1, SignedMintRequestV1, SignedPoolDescriptorAnyV1,
     SignedPoolProvisioningAuthorizationV1, SignedSealCompletedV1, SignedSealSessionAttestationV1,
-    MAX_RUNTIME_CUSTODY_PROVISIONING_LIFETIME_SECS,
+    MAX_RUNTIME_CUSTODY_PROVISIONING_LIFETIME_SECS, RIGHTS_CLOCK_SKEW_SECS,
 };
 use elastos_protected_content_custody::{
     NodeCustodySecretKeyV1, NodeLocalShareStoreV1, PoolProvisionedNodeShareV1,
@@ -148,7 +148,10 @@ impl LoadedCustodyProviderState {
             mint_request_hash: request
                 .canonical_hash()
                 .map_err(|_| CustodyProviderStateRootError::InvalidConfig)?,
-            issued_at: now,
+            // The minter's Home may read its clock up to the allowed skew
+            // ahead of this node. The authorization never starts before the
+            // request it answers; validation below still uses `now`.
+            issued_at: now.max(mint.issued_at),
             expires_at,
         };
         let bytes = statement
@@ -174,7 +177,12 @@ impl LoadedCustodyProviderState {
         now: u64,
     ) -> Result<SignedSealCompletedV1, CustodyProviderStateRootError> {
         self.require_current_pool(expected_pool, descriptor)?;
-        if statement.sealer_node_public_key != self.node_public_key || statement.completed_at > now
+        // The Runtime stamps the completion once and retries with the same
+        // statement. It may start at a session attestation up to the allowed
+        // skew ahead of this reading, and this clock may step back between
+        // publication and signing; keep the contract skew, as elsewhere.
+        if statement.sealer_node_public_key != self.node_public_key
+            || statement.completed_at > now.saturating_add(RIGHTS_CLOCK_SKEW_SECS)
         {
             return Err(CustodyProviderStateRootError::Conflict);
         }
