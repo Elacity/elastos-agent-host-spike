@@ -178,9 +178,49 @@ fn fixture() -> (TempDir, VerifiedBundle) {
 /// Write the stand-in engine `name` into `folder` and make it runnable.
 fn stand_in(folder: &Path, name: &str, script: &str) -> PathBuf {
     let path = folder.join(name);
-    fs::write(&path, script).expect("write a stand-in engine");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("make it runnable");
+    common::build::write_executable(&path, script);
     path
+}
+
+#[test]
+fn stand_in_executables_start_under_concurrent_spawns() {
+    use std::process::Command;
+    use std::sync::Barrier;
+
+    const WORKERS: usize = 8;
+    const ROUNDS: usize = 64;
+    let start = Barrier::new(WORKERS * 2);
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS {
+            scope.spawn(|| {
+                let tmp = TempDir::new("concurrent-stand-ins");
+                start.wait();
+                for round in 0..ROUNDS {
+                    let path = stand_in(
+                        tmp.path(),
+                        &format!("engine {round} ' \" $ ;"),
+                        "#!/bin/sh\nprintf '%s' fixture-ok\n",
+                    );
+                    let output = Command::new(&path)
+                        .output()
+                        .unwrap_or_else(|e| panic!("start fixture {}: {e}", path.display()));
+                    assert!(output.status.success(), "fixture failed: {output:?}");
+                    assert_eq!(output.stdout, b"fixture-ok");
+                    assert!(output.stderr.is_empty(), "fixture stderr: {output:?}");
+                }
+            });
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..ROUNDS {
+                    let status = Command::new("/bin/sh")
+                        .args(["-c", ":"])
+                        .status()
+                        .expect("spawn sibling shell");
+                    assert!(status.success(), "sibling shell failed: {status}");
+                }
+            });
+        }
+    });
 }
 
 /// A stand-in engine that leaves `marker` behind if it is ever started.
