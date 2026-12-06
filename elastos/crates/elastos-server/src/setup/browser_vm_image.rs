@@ -57,21 +57,21 @@ impl std::error::Error for BrowserVmImageInvalid {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct VmImageEntry {
-    path: String,
-    size: u64,
-    sha256: String,
-    cid: String,
-    kernel: VmImageFile,
-    initrd: VmImageFile,
+pub(crate) struct VmImageEntry {
+    pub(crate) path: String,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
+    pub(crate) cid: String,
+    pub(crate) kernel: VmImageFile,
+    pub(crate) initrd: VmImageFile,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct VmImageFile {
-    path: String,
-    size: u64,
-    sha256: String,
+pub(crate) struct VmImageFile {
+    pub(crate) path: String,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
 }
 
 fn valid_image_file(entry: &VmImageFile, path: &str) -> bool {
@@ -85,10 +85,10 @@ fn valid_image_file(entry: &VmImageFile, path: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-pub(super) fn signed_image(info: &PlatformInfo) -> anyhow::Result<Option<VmImageEntry>> {
+pub(crate) fn signed_image(info: &PlatformInfo) -> anyhow::Result<Option<VmImageEntry>> {
     let entry = info.extra.get("vm_image");
     ensure!(
-        entry.is_some() || info.cid.is_none(),
+        entry.is_some() || info.strategy.as_deref() != Some(NAME) || info.cid.is_none(),
         "Browser image has no signed VM image entry"
     );
     let Some(entry) = entry else { return Ok(None) };
@@ -170,7 +170,7 @@ fn signed_image_receipt(entry: &VmImageEntry) -> Value {
 
 // Like AuthState's verified-file cache, use inode plus nanosecond change time:
 // a same-size rewrite with restored mtime still requires verification.
-use elastos_common::browser_vm_seed::{BrowserVmSeedIdentity, FileIdentity};
+use elastos_common::browser_vm_seed::{BrowserVmBootArtifact, BrowserVmSeedIdentity, FileIdentity};
 
 #[derive(Clone, PartialEq, Eq)]
 struct VerifiedSetKey {
@@ -270,10 +270,108 @@ fn verified_sets() -> &'static Mutex<VecDeque<VerifiedSet>> {
 /// Capture only identities whose bytes this process admitted. Alias links may
 /// select the verified target; changed target bytes require another admission.
 pub(crate) fn verified_seed_identity(
+    data: &Path,
     rootfs: &Path,
+    kernel: &Path,
+    initrd: &Path,
     platform: &str,
 ) -> anyhow::Result<BrowserVmSeedIdentity> {
-    verified_seed_identity_in(verified_sets(), rootfs, platform)
+    let mut identity = verified_boot_paths_in(verified_sets(), rootfs, kernel, initrd, platform)?;
+    if platform.starts_with("darwin-") {
+        identity.control_service = Some(checked_control_service(data)?);
+    }
+    Ok(identity)
+}
+
+fn verified_boot_paths_in(
+    cache: &Mutex<VecDeque<VerifiedSet>>,
+    rootfs: &Path,
+    kernel: &Path,
+    initrd: &Path,
+    platform: &str,
+) -> anyhow::Result<BrowserVmSeedIdentity> {
+    let mut identity = verified_seed_identity_in(cache, rootfs, platform)?;
+    bind_boot_alias(
+        identity
+            .kernel
+            .as_mut()
+            .context("Missing admitted kernel")?,
+        kernel,
+    )?;
+    bind_boot_alias(
+        identity
+            .initrd
+            .as_mut()
+            .context("Missing admitted initrd")?,
+        initrd,
+    )?;
+    Ok(identity)
+}
+
+fn bind_boot_alias(artifact: &mut BrowserVmBootArtifact, path: &Path) -> anyhow::Result<()> {
+    let selected = BrowserVmSeedIdentity::read(path)?;
+    ensure!(
+        selected.target == artifact.target,
+        "Browser boot alias selects an unadmitted target"
+    );
+    artifact.link = selected.link;
+    Ok(())
+}
+
+fn checked_control_service(data: &Path) -> anyhow::Result<BrowserVmBootArtifact> {
+    checked_control_service_in(
+        data,
+        std::env::var_os("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE")
+            .as_deref()
+            .map(Path::new),
+    )
+}
+
+fn checked_control_service_in(
+    data: &Path,
+    override_path: Option<&Path>,
+) -> anyhow::Result<BrowserVmBootArtifact> {
+    let source = super::installed_release_source(data)?;
+    if source.is_none() {
+        ensure!(
+            super::source_home_dev_mode(data),
+            "Browser control service requires a signed release or source Home dev opt-in"
+        );
+        let default = data.join("scripts/browser-selkies-control-service.mjs");
+        let path = override_path.unwrap_or(&default);
+        let identity = BrowserVmSeedIdentity::read(path)?;
+        let sha256 = super::compute_sha256_checksum(path)?;
+        identity.check(path).map_err(anyhow::Error::msg)?;
+        return Ok(BrowserVmBootArtifact {
+            link: identity.link,
+            target: identity.target,
+            sha256: super::bare_sha256(&sha256).to_string(),
+        });
+    }
+    ensure!(
+        override_path.is_none(),
+        "Browser control service override is reserved for source Homes"
+    );
+    let source = source.context("Browser control service requires a signed release")?;
+    let binary = fs::canonicalize(&source.install_path)?;
+    // Launch-time VM boot admission uses the host-start reader.
+    let signed =
+        crate::installed_release::read_signed_components(data, &binary, &source, false, true)?;
+    let path = data.join("scripts/browser-selkies-control-service.mjs");
+    let identity = BrowserVmSeedIdentity::read(&path)?;
+    let entry = super::installed_component_entry(
+        data,
+        "browser-selkies-control-service",
+        &path,
+        Some(&signed),
+    )?;
+    super::verify_installed_component_bytes("browser-selkies-control-service", &path, &entry)?;
+    identity.check(&path).map_err(anyhow::Error::msg)?;
+    Ok(BrowserVmBootArtifact {
+        link: identity.link,
+        target: identity.target,
+        sha256: super::bare_sha256(&entry.checksum).to_string(),
+    })
 }
 
 fn verified_seed_identity_in(
@@ -289,14 +387,39 @@ fn verified_seed_identity_in(
         .filter(|entry| entry.verification.result.get().is_some_and(Result::is_ok))
         .map(|entry| entry.key.clone())
         .collect::<Vec<_>>();
-    ensure!(
-        keys.iter().any(|key| {
+    let admitted = keys
+        .iter()
+        .find(|key| {
             key.platform == platform
                 && key.identities[1].1 == identity.target
                 && image_identities(&key.paths).is_ok_and(|current| current == key.identities)
-        }),
-        "Browser rootfs seed has no current Runtime admission; retry Browser open"
-    );
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Browser rootfs seed has no current Runtime admission; retry Browser open"
+            )
+        })?;
+    let verification = cache
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .find(|entry| entry.key == *admitted)
+        .ok_or_else(|| anyhow::anyhow!("Browser image admission expired; retry Browser open"))?
+        .verification
+        .clone();
+    let digests = verification.wait(None)?;
+    let mut identity = identity;
+    identity.sha256 = Some(digests[0].clone());
+    identity.kernel = Some(BrowserVmBootArtifact {
+        link: admitted.identities[2].0.clone(),
+        target: admitted.identities[2].1.clone(),
+        sha256: digests[1].clone(),
+    });
+    identity.initrd = Some(BrowserVmBootArtifact {
+        link: admitted.identities[3].0.clone(),
+        target: admitted.identities[3].1.clone(),
+        sha256: digests[2].clone(),
+    });
     Ok(identity)
 }
 
@@ -1309,6 +1432,131 @@ pub(super) mod tests {
         hex::encode(sha2::Sha256::digest(bytes))
     }
 
+    #[tokio::test]
+    async fn control_service_admission_uses_the_signed_release_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let path = data.join("scripts/browser-selkies-control-service.mjs");
+        fs::create_dir(data.join("scripts")).unwrap();
+        let bytes = b"signed service";
+        fs::write(&path, bytes).unwrap();
+        let platform = super::super::detect_platform();
+        fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&json!({
+                "external": {"browser-selkies-control-service": {
+                    "install_path": "scripts/browser-selkies-control-service.mjs",
+                    "platforms": {platform: {"checksum": format!("sha256:{}", sha(bytes))}}
+                }}, "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(checked_control_service(&data).is_err());
+        let (server, serving, _) = super::super::tests::signed_engine_fixture(&data, "none").await;
+        fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
+        assert!(checked_control_service_in(&data, Some(&path)).is_err());
+        let admitted = checked_control_service(&data).unwrap();
+        assert_eq!(admitted.sha256, sha(bytes));
+        assert_eq!(admitted.admitted_len(), bytes.len() as u64);
+        fs::write(&path, b"forged service").unwrap();
+        let error = checked_control_service(&data).unwrap_err().to_string();
+        assert!(error.contains("failed checksum verification"), "{error}");
+        // Rewriting the local checksum cannot change the publisher's admission.
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(data.join("components.json")).unwrap()).unwrap();
+        manifest["external"]["browser-selkies-control-service"]["platforms"]
+            [super::super::detect_platform()]["checksum"] =
+            json!(format!("sha256:{}", sha(b"forged service")));
+        fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(checked_control_service(&data).is_err());
+        server.close().await;
+        assert_eq!(serving.await.unwrap(), 0);
+    }
+
+    #[test]
+    fn source_control_service_admits_staged_and_override_bytes_only_with_dev_opt_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        fs::create_dir(data.join("scripts")).unwrap();
+        let staged = data.join("scripts/browser-selkies-control-service.mjs");
+        let explicit = data.join("dev-service.mjs");
+        fs::write(&staged, b"staged source").unwrap();
+        fs::write(&explicit, b"explicit source").unwrap();
+        for selected in [None, Some(explicit.as_path())] {
+            assert!(checked_control_service_in(data, selected).is_err());
+        }
+        fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
+        for (selected, path, bytes) in [
+            (None, &staged, b"staged source".as_slice()),
+            (
+                Some(explicit.as_path()),
+                &explicit,
+                b"explicit source".as_slice(),
+            ),
+        ] {
+            let admitted = checked_control_service_in(data, selected).unwrap();
+            admitted.check(path).unwrap();
+            assert_eq!(admitted.sha256, sha(bytes));
+        }
+        fs::create_dir(data.join("installation")).unwrap();
+        assert!(checked_control_service_in(data, Some(&explicit)).is_err());
+        assert!(checked_control_service_in(data, None).is_err());
+    }
+
+    #[test]
+    fn browser_boot_aliases_bind_admitted_kernel_and_initrd_targets() {
+        use std::os::unix::fs::symlink;
+        for platform in ["darwin-arm64", "linux-arm64"] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = cache_fixture(temp.path());
+            let cache = Mutex::new(VecDeque::new());
+            verify_cached_payload_in(&cache, &paths, platform, "legacy", || {
+                verify_payload_paths(&paths, platform)
+            })
+            .unwrap();
+            for alias_dir in ["bin", "browser-vm"] {
+                let directory = temp.path().join(alias_dir);
+                fs::create_dir(&directory).unwrap();
+                let kernel = directory.join("vmlinux");
+                let initrd = directory.join("initrd");
+                symlink(&paths[2], &kernel).unwrap();
+                symlink(&paths[3], &initrd).unwrap();
+                let identity =
+                    verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).unwrap();
+                identity.kernel.as_ref().unwrap().check(&kernel).unwrap();
+                identity.initrd.as_ref().unwrap().check(&initrd).unwrap();
+                let other = directory.join("forged-kernel");
+                fs::write(&other, b"different target").unwrap();
+                fs::remove_file(&kernel).unwrap();
+                symlink(other, &kernel).unwrap();
+                assert!(identity.kernel.as_ref().unwrap().check(&kernel).is_err());
+                assert!(
+                    verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).is_err()
+                );
+                fs::remove_file(&kernel).unwrap();
+                fs::write(&kernel, b"kernel").unwrap();
+                assert!(identity.kernel.as_ref().unwrap().check(&kernel).is_err());
+                assert!(
+                    verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).is_err()
+                );
+                fs::remove_file(&kernel).unwrap();
+                symlink(&paths[2], &kernel).unwrap();
+                verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).unwrap();
+                fs::remove_file(&initrd).unwrap();
+                fs::write(&initrd, b"unadmitted initrd").unwrap();
+                assert!(identity.initrd.as_ref().unwrap().check(&initrd).is_err());
+                assert!(
+                    verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).is_err()
+                );
+            }
+        }
+    }
+
     fn fixture(rootfs: &[u8]) -> Vec<(String, Vec<u8>)> {
         fixture_for_platform(rootfs, &super::super::detect_platform())
     }
@@ -2068,13 +2316,22 @@ JSON
             receipt["target_platform"] = json!(guest_platform(platform).unwrap());
             files[0].1 = serde_json::to_vec(&receipt).unwrap();
             let (bytes, info) = archive(&files);
-            let rootfs = data.join(aliases(platform)[0].0);
-            assert!(verified_seed_identity(&rootfs, platform).is_err());
+            let image_aliases = aliases(platform);
+            let rootfs = data.join(image_aliases[0].0);
+            let kernel = data.join(image_aliases[2].0);
+            let initrd = data.join(image_aliases[3].0);
+            fs::create_dir(data.join("scripts")).unwrap();
+            fs::write(
+                data.join("scripts/browser-selkies-control-service.mjs"),
+                b"source Home control service fixture",
+            )
+            .unwrap();
+            assert!(verified_seed_identity(data, &rootfs, &kernel, &initrd, platform).is_err());
 
             install_archive(data, &bytes, &info, platform).unwrap();
             // The gateway requests this identity on the same open, before any
             // later verify_installed call can populate the process cache.
-            let seed = verified_seed_identity(&rootfs, platform)
+            let seed = verified_seed_identity(data, &rootfs, &kernel, &initrd, platform)
                 .expect("cold acquisition must admit the seed for the first Browser open");
             seed.check(&rootfs).unwrap();
             let paths = FILES.map(|name| data.join(INSTALL_PATH).join(name));
@@ -2092,7 +2349,7 @@ JSON
                 // Even identical bytes rewritten after admission change the
                 // file identity; receipt and sibling mutations also revoke it.
                 fs::write(path, fs::read(path).unwrap()).unwrap();
-                assert!(verified_seed_identity(&rootfs, platform).is_err());
+                assert!(verified_seed_identity(data, &rootfs, &kernel, &initrd, platform).is_err());
                 verify_installed(data, &info, platform).unwrap();
             }
         }
@@ -3429,7 +3686,7 @@ JSON
             );
             let old_receipt = fs::read(&paths[0]).unwrap();
             let mut receipt: Value = serde_json::from_slice(&old_receipt).unwrap();
-            receipt["target_platform"] = json!("linux-amd64");
+            receipt["target_platform"] = json!("linux-x86_64");
             fs::write(&paths[0], serde_json::to_vec(&receipt).unwrap()).unwrap();
             assert!(check("release-two").is_err());
             assert!(cache.lock().unwrap().is_empty());
@@ -3455,7 +3712,9 @@ JSON
             };
             check().unwrap();
             let before = fs::metadata(&paths[1]).unwrap();
-            fs::write(&paths[1], b"changed-image").unwrap();
+            let replacement = temp.path().join("changed-image");
+            fs::write(&replacement, b"changed-image").unwrap();
+            fs::rename(&replacement, &paths[1]).unwrap();
             fs::File::open(&paths[1])
                 .unwrap()
                 .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
@@ -3482,7 +3741,7 @@ JSON
         let cache = Mutex::new(VecDeque::new());
         let result = verify_cached_payload_in(&cache, &paths, "darwin-arm64", "legacy", || {
             let digests = verify_payload_paths(&paths, "darwin-arm64")?;
-            fs::write(&paths[1], b"changed-image")?;
+            fs::write(&paths[1], b"changed-image-bytes")?;
             Ok(digests)
         });
         assert!(result
@@ -3508,15 +3767,28 @@ JSON
             .unwrap();
             let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
             identity.check(&alias).unwrap();
+            let other = temp.path().join("forged-seed");
+            fs::write(&other, b"different target").unwrap();
             fs::remove_file(&alias).unwrap();
-            symlink(&paths[1], &alias).unwrap();
+            symlink(other, &alias).unwrap();
             assert!(identity
                 .check(&alias)
                 .unwrap_err()
                 .contains("changed after Runtime admission"));
-            // The unchanged target can be admitted through the new link.
+            assert!(verified_seed_identity_in(&cache, &alias, platform).is_err());
+            fs::remove_file(&alias).unwrap();
+            fs::write(&alias, b"working-image").unwrap();
+            assert!(identity
+                .check(&alias)
+                .unwrap_err()
+                .contains("changed after Runtime admission"));
+            assert!(verified_seed_identity_in(&cache, &alias, platform).is_err());
+            // The unchanged target can be admitted through a restored link.
+            fs::remove_file(&alias).unwrap();
+            symlink(&paths[1], &alias).unwrap();
             let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
-            fs::write(&paths[1], b"changed-image").unwrap();
+            identity.check(&alias).unwrap();
+            fs::write(&paths[1], b"changed-image-bytes").unwrap();
             assert!(identity.check(&alias).is_err());
             assert!(verified_seed_identity_in(&cache, &alias, platform).is_err());
             assert!(
@@ -3543,9 +3815,9 @@ JSON
                 verify_payload_paths(&paths, "darwin-arm64")
             })
             .unwrap();
-            verified_seed_identity(&paths[1], "darwin-arm64").unwrap();
+            verified_seed_identity_in(verified_sets(), &paths[1], "darwin-arm64").unwrap();
         }
-        verified_seed_identity(&first[1], "darwin-arm64").unwrap();
+        verified_seed_identity_in(verified_sets(), &first[1], "darwin-arm64").unwrap();
         verify_cached_payload(&first, "darwin-arm64", "legacy", None, || {
             panic!("other Homes must retain this Home's verification")
         })

@@ -30,11 +30,14 @@ pub(in crate::api::gateway) async fn resolve_browser_engine_adapter(
         || crate::setup::ensure_browser_vm_image_for_local_engine(data_dir),
     )
     .await?;
+    let data = data_dir.to_path_buf();
     let seed =
         match browser_engine_runtime_image_path(registry, data_dir, &adapter_id, &platform).await {
-            Some(path) => Some(
+            Some((path, kernel, initrd)) => Some(
                 tokio::task::spawn_blocking(move || {
-                    crate::setup::verified_browser_vm_seed_identity(&path, &platform)
+                    crate::setup::verified_browser_vm_seed_identity(
+                        &data, &path, &kernel, &initrd, &platform,
+                    )
                 })
                 .await
                 .map_err(|_| BrowserCompatibilityError::EngineUnavailable)?
@@ -155,7 +158,7 @@ async fn browser_engine_runtime_image_path(
     data_dir: &FsPath,
     adapter_id: &str,
     platform: &str,
-) -> Option<std::path::PathBuf> {
+) -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
     // Inventory capability strings alone do not bind a provider to Runtime's
     // image layout. Match the configured first-party host launcher as well.
     if registry
@@ -207,12 +210,18 @@ async fn browser_engine_runtime_image_path(
         .as_array()?
         .iter()
         .find(|entry| entry["id"] == adapter_id)?;
-    Some(
-        adapter["supervisor"]["env"]["ELASTOS_BROWSER_VM_ROOTFS"]
+    let env = &adapter["supervisor"]["env"];
+    let selected = |key: &str, default: &str| {
+        env[key]
             .as_str()
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| data_dir.join("browser-vm/rootfs.ext4")),
-    )
+            .unwrap_or_else(|| data_dir.join(default))
+    };
+    Some((
+        selected("ELASTOS_BROWSER_VM_ROOTFS", "browser-vm/rootfs.ext4"),
+        selected("ELASTOS_BROWSER_VM_KERNEL", "bin/vmlinux"),
+        selected("ELASTOS_BROWSER_VM_INITRAMFS", "bin/initrd"),
+    ))
 }
 
 fn browser_engine_config_uses_runtime_image(

@@ -1,15 +1,17 @@
+use std::ffi::{CStr, CString, OsStr};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process;
 // On Linux only the linux module runs host programs (crosvm, its backend).
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(target_os = "macos", test))]
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicI32, Ordering},
@@ -893,6 +895,21 @@ async fn run() -> Result<(), String> {
             .expect("Browser VZ profile disk owner")
             .initialize,
     );
+    trace_stage("prepare_rootfs_start", "");
+    owner.launch_rootfs = Some(post_effect_try!(prepare_launch_rootfs(&owner.paths)));
+    trace_stage(
+        "prepared_rootfs",
+        format!(
+            "base={} launch={}",
+            owner.paths.rootfs_path.display(),
+            owner
+                .launch_rootfs
+                .as_ref()
+                .expect("Browser VZ launch rootfs owner")
+                .path
+                .display()
+        ),
+    );
     checkpoint!();
     owner.turn_process = true;
     owner.turn_cleanup = TurnCleanupEvidence::Indeterminate;
@@ -910,25 +927,23 @@ async fn run() -> Result<(), String> {
             return Err(owner.finish_cleanup(error.message, None).await);
         }
     }
-    trace_stage("prepare_rootfs_start", "");
-    owner.launch_rootfs = Some(post_effect_try!(prepare_launch_rootfs(&owner.paths)));
-    trace_stage(
-        "prepared_rootfs",
-        format!(
-            "base={} launch={}",
-            owner.paths.rootfs_path.display(),
-            owner
-                .launch_rootfs
-                .as_ref()
-                .expect("Browser VZ launch rootfs owner")
-                .path
-                .display()
-        ),
-    );
-
     trace_stage("provider_init_start", "");
+    let boot_kernel_path = owner
+        .launch_rootfs
+        .as_ref()
+        .expect("Browser VZ boot files owner")
+        .boot
+        .kernel_path
+        .clone();
+    let boot_initrd_path = owner
+        .launch_rootfs
+        .as_ref()
+        .expect("Browser VZ boot files owner")
+        .boot
+        .initrd_path
+        .clone();
     let provider_config = VzConfig::new()
-        .with_kernel_path(&owner.paths.kernel_path)
+        .with_kernel_path(&boot_kernel_path)
         .with_state_dir(&owner.paths.state_dir)
         .with_rootfs_cache_dir(&owner.paths.rootfs_cache_dir);
     #[cfg(target_os = "linux")]
@@ -953,7 +968,7 @@ async fn run() -> Result<(), String> {
 
     let mut vm_config = VmConfig {
         vm_id: post_effect_try!(browser_vm_id(&owner.transport)),
-        kernel_path: owner.paths.kernel_path.clone(),
+        kernel_path: boot_kernel_path,
         boot_args,
         rootfs_path: owner
             .launch_rootfs
@@ -971,7 +986,7 @@ async fn run() -> Result<(), String> {
         network_disabled: true,
         interactive_stdio: false,
         carrier_socket_path: None,
-        initramfs_path: owner.paths.initramfs_path.clone(),
+        initramfs_path: Some(boot_initrd_path),
     };
     vm_config.data_disk_path = Some(
         owner
@@ -1019,6 +1034,42 @@ async fn run() -> Result<(), String> {
             locks.push(post_effect_try!(lock.file.try_clone()));
         }
         post_effect_try!(provider.retain_writer_locks(&handle, locks));
+        // Bind the crosvm boot to the supervisor's held checked boot
+        // descriptors before start, so the guest boots the checked bytes.
+        let launch = owner
+            .launch_rootfs
+            .as_ref()
+            .expect("Browser VZ boot files owner");
+        let boot = &launch.boot;
+        let kernel_fd = boot
+            .kernel_file
+            .as_ref()
+            .expect("Browser VZ kernel descriptor owner")
+            .as_raw_fd();
+        let initrd_fd = boot
+            .initrd_file
+            .as_ref()
+            .expect("Browser VZ initrd descriptor owner")
+            .as_raw_fd();
+        let seed_fd = boot
+            .rootfs_copy_file
+            .as_ref()
+            .expect("Browser VZ seed descriptor owner")
+            .as_raw_fd();
+        let overlay_fd = launch
+            .overlay_file
+            .as_ref()
+            .expect("Browser VZ overlay descriptor owner")
+            .as_raw_fd();
+        post_effect_try!(provider.retain_launch_boot_descriptors(
+            &handle,
+            linux::LaunchBootDescriptors {
+                kernel_fd,
+                initrd_fd,
+                seed_fd,
+                overlay_fd,
+            },
+        ));
     }
     trace_stage("load_vm_done", "");
     trace_stage("start_vm_start", "");
@@ -2643,19 +2694,203 @@ fn is_anonymous_unix_stream_socket(fd: RawFd) -> bool {
 }
 
 fn validate_owner_only_root_if_present(label: &str, root: &Path) -> Result<(), String> {
-    let Ok(metadata) = fs::metadata(root) else {
-        return Ok(());
-    };
-    if !metadata.is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.permissions().mode() & 0o077 != 0
+    match fs::symlink_metadata(root) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "Browser VZ {label} root is unavailable: {} ({err})",
+            root.display()
+        )),
+        Ok(_) => require_private_directory(label, root),
+    }
+}
+
+/// lstat `root` and refuse a symlink, a foreign owner, or group/other bits.
+fn require_private_directory(label: &str, root: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(root).map_err(|err| {
+        format!(
+            "Browser VZ {label} root is unavailable: {} ({err})",
+            root.display()
+        )
+    })?;
+    if let Some(error) = private_directory_error(label, &metadata, &root.display().to_string()) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn private_directory_error(label: &str, metadata: &fs::Metadata, display: &str) -> Option<String> {
+    if metadata.file_type().is_symlink() {
+        return Some(format!(
+            "Browser VZ {label} root must be a real directory, not a symlink: {display}"
+        ));
+    }
+    if !metadata.is_dir() {
+        return Some(format!(
+            "Browser VZ {label} root must be a real directory: {display}"
+        ));
+    }
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Some(format!(
+            "Browser VZ {label} root must be owned by the current user: {display}"
+        ));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Some(format!(
+            "Browser VZ {label} root must not grant group or other access: {display}"
+        ));
+    }
+    None
+}
+
+fn require_private_fd(label: &str, file: &File, display: &str) -> Result<(), String> {
+    let metadata = file
+        .metadata()
+        .map_err(|err| format!("Browser VZ {label} root metadata failed: {err}"))?;
+    if let Some(error) = private_directory_error(label, &metadata, display) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Create `root` as mode 0700 when it is absent, then open it with `O_NOFOLLOW`.
+///
+/// An existing symlink, a directory owned by someone else, or a directory with
+/// group or other permission bits is refused. This does not chmod through a
+/// symlink.
+fn ensure_private_directory(label: &str, root: &Path) -> Result<File, String> {
+    match fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => create_private_directory(label, root)?,
+        Err(err) => {
+            return Err(format!(
+                "Browser VZ {label} root is unavailable: {} ({err})",
+                root.display()
+            ));
+        }
+    }
+    require_private_directory(label, root)?;
+    let file = open_nofollow_directory(label, root)?;
+    confirm_open_directory(label, root, &file)?;
+    require_private_fd(label, &file, &root.display().to_string())?;
+    Ok(file)
+}
+
+fn create_private_directory(label: &str, root: &Path) -> Result<(), String> {
+    if let Some(parent) = root.parent() {
+        if !parent.as_os_str().is_empty() && fs::symlink_metadata(parent).is_err() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("Browser VZ {label} root creation failed: {err}"))?;
+        }
+    }
+    let c_path = CString::new(root.as_os_str().as_bytes()).map_err(|err| err.to_string())?;
+    if unsafe { libc::mkdir(c_path.as_ptr(), 0o700 as libc::mode_t) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != ErrorKind::AlreadyExists {
+            return Err(format!("Browser VZ {label} root creation failed: {err}"));
+        }
+    }
+    Ok(())
+}
+
+fn nofollow_directory_flags() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+    }
+}
+
+fn open_nofollow_directory(label: &str, path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nofollow_directory_flags())
+        .open(path)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                format!(
+                    "Browser VZ {label} root must be a real directory, not a symlink: {} ({err})",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "Browser VZ {label} root open failed: {} ({err})",
+                    path.display()
+                )
+            }
+        })?;
+    let metadata = file.metadata().map_err(|err| err.to_string())?;
+    if !metadata.is_dir() {
+        return Err(format!(
+            "Browser VZ {label} root must be a real directory: {}",
+            path.display()
+        ));
+    }
+    Ok(file)
+}
+
+fn confirm_open_directory(label: &str, path: &Path, file: &File) -> Result<(), String> {
+    let listed = fs::symlink_metadata(path).map_err(|err| err.to_string())?;
+    let opened = file.metadata().map_err(|err| err.to_string())?;
+    if listed.file_type().is_symlink()
+        || !listed.is_dir()
+        || listed.dev() != opened.dev()
+        || listed.ino() != opened.ino()
     {
         return Err(format!(
-            "Browser VZ {label} root must be an owner-only directory: {}",
-            root.display()
+            "Browser VZ {label} root changed while it was opened: {}",
+            path.display()
         ));
     }
     Ok(())
+}
+
+fn open_directory_at(dir: &File, name: &OsStr) -> Result<File, String> {
+    let c_name = CString::new(name.as_bytes()).map_err(|err| err.to_string())?;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), c_name.as_ptr(), nofollow_directory_flags()) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(format!(
+                "Browser VZ session directory must be a real directory, not a symlink ({err})"
+            ));
+        }
+        return Err(format!("Browser VZ session directory open failed: {err}"));
+    }
+    // SAFETY: `fd` is a new descriptor from `openat`, or we already returned.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata().map_err(|err| err.to_string())?;
+    if !metadata.is_dir() {
+        return Err("Browser VZ session directory must be a real directory".to_string());
+    }
+    Ok(file)
+}
+
+fn mkdir_at(dir: &File, name: &OsStr) -> Result<(), String> {
+    let c_name = CString::new(name.as_bytes()).map_err(|err| err.to_string())?;
+    if unsafe { libc::mkdirat(dir.as_raw_fd(), c_name.as_ptr(), 0o700 as libc::mode_t) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+/// Open the session directory through an `O_NOFOLLOW` handle on its root.
+fn open_private_session(session_dir: &Path) -> Result<File, String> {
+    let root = session_dir
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| "Browser VZ session root is unavailable".to_string())?;
+    let name = session_dir
+        .file_name()
+        .ok_or_else(|| "Browser VZ session directory name is unavailable".to_string())?;
+    require_private_directory("session", root)?;
+    let root_fd = open_nofollow_directory("session", root)?;
+    confirm_open_directory("session", root, &root_fd)?;
+    let session = open_directory_at(&root_fd, name)?;
+    require_private_fd("session", &session, &session_dir.display().to_string())?;
+    Ok(session)
 }
 
 struct TurnPortBindings {
@@ -2908,20 +3143,25 @@ fn create_owned_launch_paths(
         .session_dir
         .parent()
         .ok_or_else(|| "Browser VZ session root is unavailable".to_string())?;
-    fs::create_dir_all(session_root)
-        .map_err(|err| format!("Browser VZ session root creation failed: {err}"))?;
-    fs::set_permissions(session_root, fs::Permissions::from_mode(0o700))
-        .map_err(|err| format!("Browser VZ session root permissions failed: {err}"))?;
+    let session_root_fd = ensure_private_directory("session", session_root)?;
     fs::create_dir(&paths.socket_dir)
         .map_err(|err| format!("Browser VZ binding socket directory creation failed: {err}"))?;
     acquired.socket_directory = true;
     fs::set_permissions(&paths.socket_dir, fs::Permissions::from_mode(0o700))
         .map_err(|err| format!("Browser VZ binding socket permissions failed: {err}"))?;
-    fs::create_dir(&paths.session_dir)
+    let session_name = paths
+        .session_dir
+        .file_name()
+        .ok_or_else(|| "Browser VZ session directory name is unavailable".to_string())?;
+    mkdir_at(&session_root_fd, session_name)
         .map_err(|err| format!("Browser VZ session directory creation failed: {err}"))?;
     acquired.session_directory = true;
-    fs::set_permissions(&paths.session_dir, fs::Permissions::from_mode(0o700))
-        .map_err(|err| format!("Browser VZ session permissions failed: {err}"))?;
+    let session_fd = open_directory_at(&session_root_fd, session_name)?;
+    require_private_fd(
+        "session",
+        &session_fd,
+        &paths.session_dir.display().to_string(),
+    )?;
     let owner = json!({
         "schema": "elastos.browser.vz-socket-owner/v1",
         "binding_hash": transport.authority["binding_hash"],
@@ -3186,10 +3426,48 @@ fn validate_unix_socket_path_budget(label: &str, path: &Path) -> Result<(), Stri
 #[derive(Debug)]
 struct PreparedLaunchRootfs {
     path: PathBuf,
-    _lock: Option<LifetimeFileLock>,
+    boot: PreparedBootFiles,
     /// A Linux launch overlay: removed when the launch ends, before its lease
     /// is released, so a free lease beside an overlay marks a crashed launch.
     overlay: bool,
+    /// The Linux overlay held open after its qcow2 header was verified; the
+    /// crosvm child reopens it through `/proc/self/fd`.
+    #[cfg(target_os = "linux")]
+    overlay_file: Option<File>,
+    /// Dropped last so the overlay and boot copies are unlinked and their
+    /// descriptors closed before releasing the flock.
+    _lock: Option<LifetimeFileLock>,
+}
+
+#[derive(Debug)]
+struct PreparedBootFiles {
+    rootfs_copy_path: PathBuf,
+    kernel_path: PathBuf,
+    initrd_path: PathBuf,
+    owned: [bool; 3],
+
+    /// The held checked copies: the boot reopens these descriptors, not the
+    /// session paths, so a same-UID swap after the check cannot boot.
+    #[cfg(target_os = "linux")]
+    rootfs_copy_file: Option<File>,
+    #[cfg(target_os = "linux")]
+    kernel_file: Option<File>,
+    #[cfg(target_os = "linux")]
+    initrd_file: Option<File>,
+}
+
+impl Drop for PreparedBootFiles {
+    fn drop(&mut self) {
+        for (path, owned) in [
+            (&self.rootfs_copy_path, self.owned[0]),
+            (&self.kernel_path, self.owned[1]),
+            (&self.initrd_path, self.owned[2]),
+        ] {
+            if owned {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
 }
 
 impl PreparedLaunchRootfs {
@@ -3214,60 +3492,443 @@ impl Drop for PreparedLaunchRootfs {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn shared_writable_rootfs() -> bool {
+fn shared_writable_rootfs_requested() -> bool {
     std::env::var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH")
         .map(|value| value == "0" || value.eq_ignore_ascii_case("false"))
         .unwrap_or(false)
 }
 
-fn recheck_verified_rootfs(paths: &LaunchPaths) -> Result<(), String> {
-    paths
-        .verified_rootfs
-        .as_ref()
-        .ok_or_else(|| "Browser launch requires Runtime verified_rootfs identity".to_string())?
-        .check(&paths.rootfs_path)
+/// Match Runtime's explicit source Home opt-in before accepting the legacy
+/// setting. The launch still boots a checked private copy in either mode.
+fn source_home_dev_mode(data_dir: &Path) -> bool {
+    const MAX_CONFIG: u64 = 64 * 1024;
+    let read = || -> Result<bool, String> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(data_dir.join("config.toml"))
+            .map_err(|error| error.to_string())?;
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        if !metadata.is_file() || metadata.len() > MAX_CONFIG {
+            return Ok(false);
+        }
+        let mut text = String::new();
+        file.take(MAX_CONFIG + 1)
+            .read_to_string(&mut text)
+            .map_err(|error| error.to_string())?;
+        if text.len() as u64 > MAX_CONFIG {
+            return Ok(false);
+        }
+        let config: toml::Table = toml::from_str(&text).map_err(|error| error.to_string())?;
+        Ok(config.get("dev_mode").and_then(toml::Value::as_bool) == Some(true))
+    };
+    read().unwrap_or(false)
+}
+
+fn require_private_rootfs_setting(data_dir: &Path) -> Result<(), String> {
+    if shared_writable_rootfs_requested() && !source_home_dev_mode(data_dir) {
+        return Err("Browser shared rootfs boot is refused; use a private launch disk".into());
+    }
+    Ok(())
+}
+
+fn launch_available_bytes(path: &Path) -> Result<u64, String> {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let stats = unsafe { stats.assume_init() };
+    // f_bavail is u32 on macOS and u64 on Linux; widening through u128 keeps
+    // the product exact and gives neither platform a cast to its own type.
+    let available = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
+    Ok(u64::try_from(available).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+fn copy_verified_boot_file(
+    source: &Path,
+    destination: &Path,
+    expected: &str,
+    expected_len: u64,
+    check: impl Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| "Browser private boot artifact directory is unavailable".to_string())?;
+    let name = destination
+        .file_name()
+        .ok_or_else(|| "Browser private boot artifact name is unavailable".to_string())?;
+    let dir = open_nofollow_directory("boot", parent)?;
+    confirm_open_directory("boot", parent, &dir)?;
+    copy_verified_boot_file_in(
+        source,
+        &dir,
+        name,
+        destination,
+        expected,
+        expected_len,
+        check,
+    )
+    .map(|_held: File| ())
+}
+
+fn copy_verified_boot_file_in(
+    source: &Path,
+    destination_dir: &File,
+    destination_name: &OsStr,
+    destination_path: &Path,
+    expected: &str,
+    expected_len: u64,
+    check: impl Fn(&Path) -> Result<(), String>,
+) -> Result<File, String> {
+    if expected.len() != 64
+        || !expected
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err("Browser launch requires signed boot artifact digests".into());
+    }
+    let name = CString::new(destination_name.as_bytes()).map_err(|err| err.to_string())?;
+    check(source)?;
+    let mut held =
+        File::open(source).map_err(|error| format!("Browser boot artifact open: {error}"))?;
+    if !held
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("Browser boot artifact must be a regular file".into());
+    }
+    check(source)?;
+    let mut output = create_private_boot_file(destination_dir, &name)?;
+    let mut created = RemoveBootFile {
+        dir: destination_dir,
+        name: &name,
+        armed: true,
+    };
+    let mut digest = Sha256::new();
+    copy_bounded(&mut held, &mut output, &mut digest, expected_len)?;
+    if format!("{:x}", digest.finalize()) != expected {
+        return Err(
+            "Browser boot artifact changed after Runtime admission; retry Browser open".into(),
+        );
+    }
+    output.sync_all().map_err(|error| error.to_string())?;
+    check(source)?;
+    let stored = hash_bounded(&mut output, expected_len)?;
+    if stored != expected {
+        return Err("Browser private boot artifact differs from signed bytes".into());
+    }
+    confirm_copied_name(destination_dir, &name, &output, destination_path)?;
+    created.armed = false;
+    // The launch keeps this checked description open past the crosvm spawn
+    // and re-dups it above the child's fixed 3..6 lock handoff range, so the
+    // child's lock dup2 cannot clobber the boot input.
+    durable_launch_descriptor(&output)
+}
+
+/// Re-dups a held launch descriptor above the fixed 3..6 handoff range the
+/// crosvm child uses for its writer locks, so the child's lock dup2 can never
+/// clobber a boot input.
+fn durable_launch_descriptor(file: &File) -> Result<File, String> {
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: `fd` is a new descriptor from F_DUPFD_CLOEXEC, or we returned.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Removes a boot file this copy created when the copy does not succeed.
+struct RemoveBootFile<'a> {
+    dir: &'a File,
+    name: &'a CStr,
+    armed: bool,
+}
+
+impl Drop for RemoveBootFile<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = unlink_at(self.dir, self.name);
+        }
+    }
+}
+
+fn create_private_boot_file(dir: &File, name: &CStr) -> Result<File, String> {
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "Browser private boot artifact create: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `fd` is a new descriptor from `openat`, or we already returned.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn unlink_at(dir: &File, name: &CStr) -> std::io::Result<()> {
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn copy_bounded(
+    from: &mut File,
+    to: &mut File,
+    digest: &mut Sha256,
+    expected_len: u64,
+) -> Result<(), String> {
+    let mut copied = 0u64;
+    let mut limited = from.take(expected_len.saturating_add(1));
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = limited
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if count == 0 {
+            break;
+        }
+        if copied.saturating_add(count as u64) > expected_len {
+            return Err("Browser boot artifact is larger than the signed entry".into());
+        }
+        digest.update(&buffer[..count]);
+        to.write_all(&buffer[..count])
+            .map_err(|error| error.to_string())?;
+        copied += count as u64;
+    }
+    if copied != expected_len {
+        return Err("Browser boot artifact is smaller than the signed entry".into());
+    }
+    Ok(())
+}
+
+fn hash_bounded(file: &mut File, expected_len: u64) -> Result<String, String> {
+    file.rewind().map_err(|error| error.to_string())?;
+    let mut digest = Sha256::new();
+    let mut checked = 0u64;
+    let mut limited = file.take(expected_len.saturating_add(1));
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = limited
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if count == 0 {
+            break;
+        }
+        if checked.saturating_add(count as u64) > expected_len {
+            return Err("Browser private boot artifact is larger than the signed entry".into());
+        }
+        digest.update(&buffer[..count]);
+        checked += count as u64;
+    }
+    if checked != expected_len {
+        return Err("Browser private boot artifact differs from signed bytes".into());
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn confirm_copied_name(dir: &File, name: &CStr, file: &File, path: &Path) -> Result<(), String> {
+    let opened = file.metadata().map_err(|err| err.to_string())?;
+    let mut listed = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            listed.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let listed = unsafe { listed.assume_init() };
+    let listed_path = fs::symlink_metadata(path).map_err(|err| err.to_string())?;
+    let kind = listed.st_mode & libc::S_IFMT;
+    // macOS st_dev is 32-bit. Linux st_dev and both hosts' st_ino are 64-bit.
+    #[cfg(target_os = "macos")]
+    let listed_dev = listed.st_dev as u64;
+    #[cfg(not(target_os = "macos"))]
+    let listed_dev = listed.st_dev;
+    let listed_ino = listed.st_ino;
+    if kind != libc::S_IFREG
+        || listed_dev != opened.dev()
+        || listed_ino != opened.ino()
+        || listed_path.file_type().is_symlink()
+        || listed_path.dev() != opened.dev()
+        || listed_path.ino() != opened.ino()
+    {
+        return Err("Browser private boot artifact path does not name the copied file".into());
+    }
+    Ok(())
 }
 
 fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, String> {
+    prepare_launch_rootfs_with_available(paths, launch_available_bytes)
+}
+
+fn prepare_launch_rootfs_with_available(
+    paths: &LaunchPaths,
+    available_bytes: impl Fn(&Path) -> Result<u64, String>,
+) -> Result<PreparedLaunchRootfs, String> {
+    require_private_rootfs_setting(&browser_data_dir())?;
+    let verified = paths
+        .verified_rootfs
+        .as_ref()
+        .ok_or_else(|| "Browser launch requires Runtime verified_rootfs identity".to_string())?;
+    let rootfs_hash = verified
+        .sha256
+        .as_deref()
+        .ok_or_else(|| "Browser launch requires signed rootfs digest".to_string())?;
+    let kernel = verified
+        .kernel
+        .as_ref()
+        .ok_or_else(|| "Browser launch requires signed kernel digest".to_string())?;
+    let initrd = verified
+        .initrd
+        .as_ref()
+        .ok_or_else(|| "Browser launch requires signed initrd digest".to_string())?;
+    let initrd_source = paths
+        .initramfs_path
+        .as_ref()
+        .ok_or_else(|| "Browser launch requires signed initrd path".to_string())?;
+    let session = open_private_session(&paths.session_dir)?;
+    #[cfg(target_os = "linux")]
+    if let Some(session_root) = paths.session_dir.parent() {
+        remove_stale_rootfs_overlays(session_root);
+    }
+    let rootfs_bytes = fs::metadata(&paths.rootfs_path)
+        .map_err(|e| e.to_string())?
+        .len();
+    let boot_bytes = rootfs_bytes
+        .saturating_add(
+            fs::metadata(&paths.kernel_path)
+                .map_err(|e| e.to_string())?
+                .len(),
+        )
+        .saturating_add(
+            fs::metadata(initrd_source)
+                .map_err(|e| e.to_string())?
+                .len(),
+        );
+    let required_before_floor = boot_bytes.saturating_add(if cfg!(target_os = "linux") {
+        rootfs_bytes
+    } else {
+        0
+    });
+    if let Some(refusal) =
+        rootfs_overlay_space_refusal(required_before_floor, available_bytes(&paths.session_dir)?)
+    {
+        return Err(refusal);
+    }
+    // Hold the overlay lease before creating any boot copy so a crash mid-copy
+    // leaves an unlocked lease beside partial files that the next launch cleans.
+    #[cfg(target_os = "linux")]
+    let overlay_lock = {
+        if webrtc_send_overlay_requested() {
+            return Err(
+                "Browser webrtc send overlay edits a rootfs copy; a Linux launch boots an overlay of the read-only seed"
+                    .to_string(),
+            );
+        }
+        let overlay = paths.session_dir.join(ROOTFS_OVERLAY_NAME);
+        LifetimeFileLock::acquire_disk_sidecar(&overlay, "Browser VM rootfs overlay")?
+    };
+    let mut boot = PreparedBootFiles {
+        rootfs_copy_path: paths.session_dir.join("verified-rootfs.ext4"),
+        kernel_path: paths.session_dir.join("verified-vmlinux"),
+        initrd_path: paths.session_dir.join("verified-initrd"),
+        owned: [false; 3],
+        #[cfg(target_os = "linux")]
+        rootfs_copy_file: None,
+        #[cfg(target_os = "linux")]
+        kernel_file: None,
+        #[cfg(target_os = "linux")]
+        initrd_file: None,
+    };
+    let rootfs_copy_file = copy_verified_boot_file_in(
+        &paths.rootfs_path,
+        &session,
+        OsStr::new("verified-rootfs.ext4"),
+        &boot.rootfs_copy_path,
+        rootfs_hash,
+        verified.admitted_len(),
+        |path| verified.check(path),
+    )?;
+    #[cfg(target_os = "linux")]
+    {
+        boot.rootfs_copy_file = Some(rootfs_copy_file);
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(rootfs_copy_file);
+    boot.owned[0] = true;
+    let kernel_file = copy_verified_boot_file_in(
+        &paths.kernel_path,
+        &session,
+        OsStr::new("verified-vmlinux"),
+        &boot.kernel_path,
+        &kernel.sha256,
+        kernel.admitted_len(),
+        |path| kernel.check(path),
+    )?;
+    #[cfg(target_os = "linux")]
+    {
+        boot.kernel_file = Some(kernel_file);
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(kernel_file);
+    boot.owned[1] = true;
+    let initrd_file = copy_verified_boot_file_in(
+        initrd_source,
+        &session,
+        OsStr::new("verified-initrd"),
+        &boot.initrd_path,
+        &initrd.sha256,
+        initrd.admitted_len(),
+        |path| initrd.check(path),
+    )?;
+    #[cfg(target_os = "linux")]
+    {
+        boot.initrd_file = Some(initrd_file);
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(initrd_file);
+    boot.owned[2] = true;
+    for path in [&boot.kernel_path, &boot.initrd_path] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o400))
+            .map_err(|error| format!("protect Browser boot artifact: {error}"))?;
+    }
+    #[cfg(target_os = "linux")]
+    fs::set_permissions(&boot.rootfs_copy_path, fs::Permissions::from_mode(0o400))
+        .map_err(|error| format!("protect Browser rootfs backing: {error}"))?;
     // Every Linux launch boots an overlay, so no guest can write the seed.
     #[cfg(target_os = "linux")]
     {
-        prepare_launch_rootfs_overlay(paths)
+        prepare_launch_rootfs_overlay(paths, overlay_lock, boot, &available_bytes)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        if shared_writable_rootfs() {
-            let lock = LifetimeFileLock::acquire_disk_sidecar(
-                &paths.rootfs_path,
-                "shared writable Browser VZ rootfs",
-            )?;
-            recheck_verified_rootfs(paths)?;
-            return Ok(PreparedLaunchRootfs {
-                path: paths.rootfs_path.clone(),
-                _lock: Some(lock),
-                overlay: false,
-            });
-        }
-        let launch_rootfs = paths.session_dir.join("rootfs.ext4");
-        recheck_verified_rootfs(paths)?;
-        clone_or_copy_writable_rootfs(&paths.rootfs_path, &launch_rootfs).map_err(|err| {
-            format!(
-                "failed to prepare per-launch Browser VM rootfs {} from {}: {}",
-                launch_rootfs.display(),
-                paths.rootfs_path.display(),
-                err
-            )
-        })?;
+        let launch_rootfs = boot.rootfs_copy_path.clone();
         // The Mac overlay is separately shipped and remains part of that
         // host's closure; Linux consumes the admitted guest's baked service.
         #[cfg(target_os = "macos")]
-        overlay_guest_selkies_control_service(&launch_rootfs)?;
+        overlay_guest_selkies_control_service(&launch_rootfs, verified.control_service.as_ref())?;
         overlay_guest_webrtc_send_diagnostic(&launch_rootfs)?;
         Ok(PreparedLaunchRootfs {
             path: launch_rootfs,
-            _lock: None,
+            boot,
             overlay: false,
+            _lock: None,
         })
     }
 }
@@ -3276,14 +3937,21 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
 #[cfg(target_os = "linux")]
 const ROOTFS_OVERLAY_NAME: &str = "rootfs.qcow2";
 
+/// Session boot artifacts owned by the overlay lease on Linux.
+#[cfg(target_os = "linux")]
+const STALE_SESSION_FILES: [&str; 4] = [
+    ROOTFS_OVERLAY_NAME,
+    "verified-rootfs.ext4",
+    "verified-vmlinux",
+    "verified-initrd",
+];
+
 /// Free space a launch keeps beyond its overlay's worst case (every block of
 /// the seed rewritten): the room the Home keeps for update staging.
-#[cfg(any(target_os = "linux", test))]
 const ROOTFS_OVERLAY_FREE_FLOOR: u64 = 4 * 1024 * 1024 * 1024;
 
 /// The refusal when this computer cannot hold a launch overlay's worst case
 /// plus the floor.
-#[cfg(any(target_os = "linux", test))]
 fn rootfs_overlay_space_refusal(seed_bytes: u64, available: u64) -> Option<String> {
     let required = seed_bytes.saturating_add(ROOTFS_OVERLAY_FREE_FLOOR);
     (available < required).then(|| {
@@ -3299,47 +3967,52 @@ fn rootfs_overlay_space_refusal(seed_bytes: u64, available: u64) -> Option<Strin
     })
 }
 
-/// Linux boots a per-launch qcow2 overlay whose backing file is the
-/// read-only seed: guest writes go to the overlay and everything else is
-/// read from the seed, so a launch copies nothing (#90: copying the 4 GiB
-/// seed took minutes on a Jetson SD card and starved the whole host). The
-/// overlay's lease is held from before it exists until it is removed, and by
-/// crosvm's disk workers.
+/// Linux boots a per-launch qcow2 overlay backed by a private copy of the
+/// signed rootfs. The launch owns the copy and its overlay until VM cleanup.
 #[cfg(target_os = "linux")]
-fn prepare_launch_rootfs_overlay(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, String> {
-    if webrtc_send_overlay_requested() {
-        return Err(
-            "Browser webrtc send overlay edits a rootfs copy; a Linux launch boots an overlay of the read-only seed"
-                .to_string(),
-        );
-    }
-    if let Some(session_root) = paths.session_dir.parent() {
-        remove_stale_rootfs_overlays(session_root);
-    }
-    let seed_bytes = fs::metadata(&paths.rootfs_path)
+fn prepare_launch_rootfs_overlay(
+    paths: &LaunchPaths,
+    lock: LifetimeFileLock,
+    boot: PreparedBootFiles,
+    available_bytes: &impl Fn(&Path) -> Result<u64, String>,
+) -> Result<PreparedLaunchRootfs, String> {
+    let seed_bytes = fs::metadata(&boot.rootfs_copy_path)
         .map_err(|error| format!("Browser VM rootfs seed: {error}"))?
         .len();
     if let Some(refusal) =
-        rootfs_overlay_space_refusal(seed_bytes, linux::available_bytes(&paths.session_dir)?)
+        rootfs_overlay_space_refusal(seed_bytes, available_bytes(&paths.session_dir)?)
     {
         return Err(refusal);
     }
     let overlay = paths.session_dir.join(ROOTFS_OVERLAY_NAME);
-    let lock = LifetimeFileLock::acquire_disk_sidecar(&overlay, "Browser VM rootfs overlay")?;
-    let prepared = PreparedLaunchRootfs {
+    let seed_fd = boot
+        .rootfs_copy_file
+        .as_ref()
+        .ok_or("Browser VM rootfs seed descriptor is absent")?
+        .as_raw_fd();
+    let mut prepared = PreparedLaunchRootfs {
         path: overlay,
-        _lock: Some(lock),
+        boot,
         overlay: true,
+        overlay_file: None,
+        _lock: Some(lock),
     };
-    recheck_verified_rootfs(paths)?;
-    linux::create_rootfs_overlay(&linux::crosvm_binary(), &paths.rootfs_path, &prepared.path)
-        .map_err(|error| format!("failed to prepare the Browser VM rootfs overlay: {error}"))?;
+    let held_overlay = linux::create_rootfs_overlay(
+        &linux::crosvm_binary(),
+        &prepared.boot.rootfs_copy_path,
+        seed_fd,
+        &prepared.path,
+    )
+    .map_err(|error| format!("failed to prepare the Browser VM rootfs overlay: {error}"))?;
+    // Hold the verified overlay open above the child lock handoff range; the
+    // crosvm child reopens it read-write through /proc/self/fd at boot.
+    prepared.overlay_file = Some(durable_launch_descriptor(&held_overlay)?);
     Ok(prepared)
 }
 
-/// Removes the overlays that crashed launches left in other session
-/// directories. A live launch holds its overlay's lease; a launch that ended
-/// removed its overlay before releasing the lease.
+/// Removes the overlays and boot copies that crashed launches left in other
+/// session directories. A live launch holds its overlay's lease from before
+/// boot-file copy until after cleanup removes the files.
 #[cfg(target_os = "linux")]
 fn remove_stale_rootfs_overlays(session_root: &Path) {
     let Ok(entries) = fs::read_dir(session_root) else {
@@ -3348,33 +4021,40 @@ fn remove_stale_rootfs_overlays(session_root: &Path) {
     for entry in entries.flatten() {
         let is_session = entry.file_name().to_string_lossy().starts_with("vz-")
             && entry.file_type().is_ok_and(|kind| kind.is_dir());
-        let overlay = entry.path().join(ROOTFS_OVERLAY_NAME);
-        if !is_session || fs::symlink_metadata(&overlay).is_err() {
+        if !is_session {
             continue;
         }
+        let session = entry.path();
+        let has_stale_file = STALE_SESSION_FILES
+            .iter()
+            .any(|name| fs::symlink_metadata(session.join(name)).is_ok());
+        if !has_stale_file {
+            continue;
+        }
+        let overlay = session.join(ROOTFS_OVERLAY_NAME);
         let Ok(lease) = open_lifetime_lock(&disk_lifetime_lock_path(&overlay), false) else {
             continue;
         };
-        if try_lock_exclusive(&lease) == Ok(true) && fs::remove_file(&overlay).is_ok() {
-            trace_stage(
-                "stale_rootfs_overlay_removed",
-                overlay.display().to_string(),
-            );
+        if try_lock_exclusive(&lease) == Ok(true) {
+            let mut removed_any = false;
+            for name in STALE_SESSION_FILES {
+                if fs::remove_file(session.join(name)).is_ok() {
+                    removed_any = true;
+                }
+            }
+            if removed_any {
+                trace_stage(
+                    "stale_rootfs_overlay_removed",
+                    overlay.display().to_string(),
+                );
+            }
         }
     }
 }
 
 #[cfg(any(target_os = "macos", test))]
 const GUEST_SELKIES_CONTROL_SERVICE: &str = "/opt/elastos/bin/browser-selkies-control-service.mjs";
-// Guest file overlays edit a launch's rootfs copy; a Linux launch boots an
-// overlay of the read-only seed instead.
-#[cfg(any(not(target_os = "linux"), test))]
-const GUEST_GSTWEBRTC_APP: &str =
-    "/usr/local/lib/python3.11/dist-packages/selkies_gstreamer/gstwebrtc_app.py";
-#[cfg(any(not(target_os = "linux"), test))]
-const GUEST_SELKIES_START: &str = "/opt/elastos/bin/browser-vm-selkies-start";
-
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(target_os = "macos", test))]
 fn find_debugfs_bin() -> Result<PathBuf, String> {
     if let Ok(explicit) = std::env::var("ELASTOS_DEBUGFS_BIN") {
         let path = PathBuf::from(explicit);
@@ -3401,8 +4081,48 @@ fn find_debugfs_bin() -> Result<PathBuf, String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn source_home_control_override_allowed(data: &Path) -> bool {
+    if !source_home_dev_mode(data) {
+        return false;
+    }
+    // Consumed release state always owns admission, even with dev_mode set.
+    match fs::symlink_metadata(data.join("installation")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    let bytes = match fs::read(data.join("sources.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let Ok(config) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(sources) = config["sources"].as_array() else {
+        return false;
+    };
+    let selected = config["default_source"]
+        .as_str()
+        .filter(|name| !name.is_empty());
+    let source = match selected {
+        Some(name) => sources
+            .iter()
+            .find(|source| source["name"].as_str() == Some(name)),
+        None => sources.first(),
+    };
+    source.is_none_or(|source| source["install_path"].as_str().is_none_or(str::is_empty))
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn host_selkies_control_service_path() -> Result<PathBuf, String> {
     if let Ok(explicit) = std::env::var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE") {
+        // Only the installed release's signed script reaches a production
+        // launch; the override is a source-home dev escape hatch.
+        if !source_home_control_override_allowed(&browser_data_dir()) {
+            return Err(
+                "ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE requires the source-home dev opt-in; production launches use the installed release script".to_string(),
+            );
+        }
         let path = PathBuf::from(explicit);
         if path.is_file() {
             return Ok(path);
@@ -3412,30 +4132,38 @@ fn host_selkies_control_service_path() -> Result<PathBuf, String> {
             path.display()
         ));
     }
-    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-    if let Some(bin_dir) = exe.parent() {
-        if let Some(data_dir) = bin_dir.parent() {
-            let candidate = data_dir.join("scripts/browser-selkies-control-service.mjs");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
+    let candidate = browser_data_dir().join("scripts/browser-selkies-control-service.mjs");
+    if candidate.is_file() {
+        return Ok(candidate);
     }
     Err("Browser selkies control service source is missing".to_string())
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
+fn overlay_guest_selkies_control_service(
+    rootfs: &Path,
+    admitted: Option<&elastos_common::browser_vm_seed::BrowserVmBootArtifact>,
+) -> Result<(), String> {
     let source = host_selkies_control_service_path()?;
+    let admitted =
+        admitted.ok_or("Browser launch requires Runtime-admitted control-service digest")?;
+    let directory = rootfs.parent().ok_or("Browser launch session is absent")?;
+    let session = open_private_session(directory)?;
+    let staging = directory.join("verified-control-service.mjs");
+    let mut checked = copy_verified_boot_file_in(
+        &source,
+        &session,
+        OsStr::new("verified-control-service.mjs"),
+        &staging,
+        &admitted.sha256,
+        admitted.admitted_len(),
+        |path| admitted.check(path),
+    )?;
+    // debugfs consumes only the checked, unnamed copy through its inherited fd.
+    fs::remove_file(&staging).map_err(|error| error.to_string())?;
+    checked.rewind().map_err(|error| error.to_string())?;
+    let fd = checked.as_raw_fd();
     let debugfs = find_debugfs_bin()?;
-    let staging =
-        std::env::temp_dir().join(format!("evz-selkies-control-{}.mjs", std::process::id()));
-    fs::copy(&source, &staging).map_err(|err| {
-        format!(
-            "stage guest Browser control service {} failed: {err}",
-            source.display()
-        )
-    })?;
     let rm = Command::new(&debugfs)
         .args([
             "-w",
@@ -3452,28 +4180,34 @@ fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
         .and_then(|mut child| child.wait())
         .map_err(|err| format!("debugfs rm guest Browser control service failed: {err}"))?;
     if !rm.success() {
-        let _ = fs::remove_file(&staging);
         return Err("debugfs rm guest Browser control service failed".to_string());
     }
-    let write = Command::new(&debugfs)
+    let mut write = Command::new(&debugfs);
+    write
         .args([
             "-w",
             "-R",
-            &format!(
-                "write {} {GUEST_SELKIES_CONTROL_SERVICE}",
-                staging.display()
-            ),
+            &format!("write /dev/fd/{fd} {GUEST_SELKIES_CONTROL_SERVICE}"),
             rootfs
                 .as_os_str()
                 .to_str()
                 .ok_or_else(|| "per-launch Browser VM rootfs path is not UTF-8".to_string())?,
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: only async-signal-safe fcntl runs after fork; checked owns fd.
+    unsafe {
+        write.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let write = write
         .spawn_gated()
         .and_then(|mut child| child.wait())
         .map_err(|err| format!("debugfs write guest Browser control service failed: {err}"))?;
-    let _ = fs::remove_file(&staging);
     if !write.success() {
         return Err("debugfs write guest Browser control service failed".to_string());
     }
@@ -3484,13 +4218,6 @@ fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
-fn host_data_script(name: &str) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let candidate = exe.parent()?.parent()?.join("scripts").join(name);
-    candidate.is_file().then_some(candidate)
-}
-
 fn webrtc_send_overlay_requested() -> bool {
     std::env::var("ELASTOS_BROWSER_WEBRTC_SEND_OVERLAY")
         .ok()
@@ -3499,155 +4226,10 @@ fn webrtc_send_overlay_requested() -> bool {
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
-fn host_webrtc_send_overlay_sources() -> Option<(PathBuf, PathBuf)> {
-    let gst = std::env::var("ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| host_data_script("browser-webrtc-send-gstwebrtc.py"));
-    let start = std::env::var("ELASTOS_BROWSER_WEBRTC_SEND_SELKIES_START")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| host_data_script("browser-webrtc-send-selkies-start.sh"));
-    match (gst, start) {
-        (Some(gst), Some(start)) if gst.is_file() && start.is_file() => Some((gst, start)),
-        _ => None,
+fn overlay_guest_webrtc_send_diagnostic(_rootfs: &Path) -> Result<(), String> {
+    if webrtc_send_overlay_requested() {
+        return Err("Browser WebRTC overlay requires signed-release admission; environment-selected files are refused".to_string());
     }
-}
-
-#[cfg(any(not(target_os = "linux"), test))]
-fn sha256_file_label(path: &Path) -> Result<String, String> {
-    let bytes =
-        fs::read(path).map_err(|err| format!("read overlay {} failed: {err}", path.display()))?;
-    Ok(sha256_label(&bytes))
-}
-
-#[cfg(any(not(target_os = "linux"), test))]
-fn require_overlay_input_hash(env_name: &str, actual: &str) -> Result<(), String> {
-    let expected = std::env::var(env_name).map_err(|_| {
-        format!("{env_name} is required when Browser webrtc send overlay is enabled")
-    })?;
-    let expected = expected
-        .strip_prefix("sha256:")
-        .unwrap_or(expected.as_str());
-    let actual = actual.strip_prefix("sha256:").unwrap_or(actual);
-    if expected != actual {
-        return Err(format!("{env_name} does not match overlay input"));
-    }
-    Ok(())
-}
-
-#[cfg(any(not(target_os = "linux"), test))]
-fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<(), String> {
-    let debugfs = find_debugfs_bin()?;
-    let staging = std::env::temp_dir().join(format!(
-        "evz-overlay-{}-{}",
-        std::process::id(),
-        source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("guest")
-    ));
-    fs::copy(source, &staging)
-        .map_err(|err| format!("stage guest overlay {} failed: {err}", source.display()))?;
-    let rootfs_text = rootfs
-        .as_os_str()
-        .to_str()
-        .ok_or_else(|| "per-launch Browser VM rootfs path is not UTF-8".to_string())?;
-    let rm = Command::new(&debugfs)
-        .args(["-w", "-R", &format!("rm {guest_path}"), rootfs_text])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn_gated()
-        .and_then(|mut child| child.wait())
-        .map_err(|err| format!("debugfs rm {guest_path} failed: {err}"))?;
-    if !rm.success() {
-        let _ = fs::remove_file(&staging);
-        return Err(format!("debugfs rm {guest_path} failed"));
-    }
-    let write = Command::new(&debugfs)
-        .args([
-            "-w",
-            "-R",
-            &format!("write {} {guest_path}", staging.display()),
-            rootfs_text,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn_gated()
-        .and_then(|mut child| child.wait())
-        .map_err(|err| format!("debugfs write {guest_path} failed: {err}"))?;
-    let _ = fs::remove_file(&staging);
-    if !write.success() {
-        return Err(format!("debugfs write {guest_path} failed"));
-    }
-    Ok(())
-}
-
-#[cfg(any(not(target_os = "linux"), test))]
-fn overlay_guest_webrtc_send_diagnostic(rootfs: &Path) -> Result<(), String> {
-    if !webrtc_send_overlay_requested() {
-        return Ok(());
-    }
-    let Some((gst, start)) = host_webrtc_send_overlay_sources() else {
-        return Err(
-            "Browser webrtc send overlay is enabled but host overlay files are absent".to_string(),
-        );
-    };
-    let gst_hash = sha256_file_label(&gst)?;
-    let start_hash = sha256_file_label(&start)?;
-    require_overlay_input_hash("ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC_SHA256", &gst_hash)?;
-    require_overlay_input_hash(
-        "ELASTOS_BROWSER_WEBRTC_SEND_SELKIES_START_SHA256",
-        &start_hash,
-    )?;
-    overlay_guest_file(rootfs, &gst, GUEST_GSTWEBRTC_APP)?;
-    overlay_guest_file(rootfs, &start, GUEST_SELKIES_START)?;
-    emit_stderr_line(&format!(
-        "browser-vz-engine-supervisor stage=guest_webrtc_send_overlay gst={} gst_sha256={} start={} start_sha256={}",
-        gst.display(),
-        gst_hash,
-        start.display(),
-        start_hash
-    ));
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn clone_or_copy_writable_rootfs(source: &Path, destination: &Path) -> std::io::Result<()> {
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::remove_file(destination) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-
-    #[cfg(target_os = "macos")]
-    let cloned = matches!(
-        std::process::Command::new("/bin/cp")
-            .arg("-c")
-            .arg(source)
-            .arg(destination)
-            .spawn_gated().and_then(|mut child| child.wait()),
-        Ok(status) if status.success()
-    );
-    #[cfg(not(target_os = "macos"))]
-    let cloned = false;
-
-    if !cloned {
-        // A failed clone can leave a partial copy with the immutable seed mode.
-        // Recreate the owned destination before the fallback opens it for writes.
-        match fs::remove_file(destination) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        fs::copy(source, destination)?;
-    }
-    // The seed can be immutable. Guest overlays and the writable VZ attachment
-    // own only this launch's copy, including when cp preserves the seed mode.
-    fs::set_permissions(destination, fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 
@@ -5491,9 +6073,11 @@ async fn wait_for_shutdown_or_transport_expiry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elastos_common::browser_vm_seed::{BrowserVmBootArtifact, BrowserVmSeedIdentity};
     use std::ffi::CString;
     use std::os::fd::{FromRawFd, IntoRawFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::{mpsc, Mutex};
 
     #[test]
@@ -5506,6 +6090,48 @@ mod tests {
     }
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn admitted_boot_set(rootfs: &Path, kernel: &Path, initrd: &Path) -> BrowserVmSeedIdentity {
+        let artifact = |path: &Path| {
+            let identity = BrowserVmSeedIdentity::read(path).unwrap();
+            BrowserVmBootArtifact {
+                link: identity.link,
+                target: identity.target,
+                sha256: format!("{:x}", Sha256::digest(fs::read(path).unwrap())),
+            }
+        };
+        let mut root = BrowserVmSeedIdentity::read(rootfs).unwrap();
+        root.sha256 = Some(format!("{:x}", Sha256::digest(fs::read(rootfs).unwrap())));
+        root.kernel = Some(artifact(kernel));
+        root.initrd = Some(artifact(initrd));
+        root
+    }
+
+    fn create_private_session(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        if let Some(parent) = path.parent() {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    fn launch_paths_for(root: &Path, session_dir: PathBuf) -> LaunchPaths {
+        LaunchPaths {
+            verified_rootfs: None,
+            kernel_path: root.join("kernel"),
+            rootfs_path: root.join("rootfs"),
+            initramfs_path: None,
+            state_dir: root.join("state"),
+            rootfs_cache_dir: root.join("cache"),
+            session_dir,
+            socket_dir: root.join("socket"),
+            control_socket_path: root.join("socket/c.sock"),
+            runtime_stream_path: root.join("runtime.sock"),
+            control_port: DEFAULT_CONTROL_PORT,
+            memory_mib: 2048,
+            vcpu_count: 2,
+        }
+    }
 
     #[test]
     fn browser_vm_vcpus_linux_reserves_host_capacity() {
@@ -6253,7 +6879,21 @@ mod tests {
             _lock: Some(
                 LifetimeFileLock::acquire_disk_sidecar(&rootfs_path, "test rootfs").unwrap(),
             ),
+            boot: PreparedBootFiles {
+                rootfs_copy_path: root.path().join("verified-rootfs"),
+                kernel_path: root.path().join("kernel"),
+                initrd_path: root.path().join("initrd"),
+                owned: [false; 3],
+                #[cfg(target_os = "linux")]
+                rootfs_copy_file: None,
+                #[cfg(target_os = "linux")]
+                kernel_file: None,
+                #[cfg(target_os = "linux")]
+                initrd_file: None,
+            },
             overlay: false,
+            #[cfg(target_os = "linux")]
+            overlay_file: None,
         });
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -8010,6 +8650,82 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
         let _source = EnvVarRestore::capture("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE");
+        let _data_dir = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        let tmp = tempfile::tempdir().unwrap();
+        // The dev gate must pass before the debugfs check runs: opt the
+        // pinned data dir into source-home dev mode.
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("config.toml"), b"dev_mode = true\n").unwrap();
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", &data_dir);
+        let source = tmp.path().join("browser-selkies-control-service.mjs");
+        fs::write(
+            &source,
+            b"export function flushAndUnmountBrowserProfileDisk() {}\n",
+        )
+        .unwrap();
+        let session = tmp.path().join("session");
+        create_private_session(&session);
+        let rootfs = session.join("rootfs.ext4");
+        fs::write(&rootfs, b"rootfs").unwrap();
+        let admitted = admitted_boot_set(&rootfs, &source, &source).kernel.unwrap();
+        std::env::set_var("ELASTOS_DEBUGFS_BIN", tmp.path().join("absent-debugfs"));
+        std::env::set_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", &source);
+        let error = overlay_guest_selkies_control_service(&rootfs, Some(&admitted)).unwrap_err();
+        assert!(
+            error.contains("ELASTOS_DEBUGFS_BIN is not a file"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn macos_control_service_changed_bytes_refuse_before_guest_write() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
+        let _source = EnvVarRestore::capture("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE");
+        let _data_dir = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("session");
+        create_private_session(&session);
+        let source = tmp.path().join("service.mjs");
+        let rootfs = session.join("rootfs.ext4");
+        fs::write(&rootfs, b"seed").unwrap();
+        fs::write(tmp.path().join("config.toml"), b"dev_mode = true\n").unwrap();
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", tmp.path());
+        std::env::set_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", &source);
+        let debugfs = tmp.path().join("debugfs");
+        // Model debugfs's write by reading the inherited file into the disk.
+        fs::write(&debugfs, "#!/bin/sh\ncase \"$3\" in\nwrite*) set -- $3 \"$4\"; /bin/cat \"$2\" > \"$4\";;\nesac\n").unwrap();
+        fs::set_permissions(&debugfs, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("ELASTOS_DEBUGFS_BIN", &debugfs);
+        let signed = b"signed service";
+        fs::write(&source, signed).unwrap();
+        let admitted = admitted_boot_set(&rootfs, &source, &source).kernel.unwrap();
+        overlay_guest_selkies_control_service(&rootfs, Some(&admitted)).unwrap();
+        assert_eq!(fs::read(&rootfs).unwrap(), signed);
+        fs::write(&rootfs, b"seed").unwrap();
+        fs::write(&source, b"forged service").unwrap();
+        let error = overlay_guest_selkies_control_service(&rootfs, Some(&admitted)).unwrap_err();
+        assert!(error.contains("changed after Runtime admission"), "{error}");
+        // Isolate the signed-byte gate from the identity gate: retain the signed
+        // digest while supplying the changed file's current metadata. Removing
+        // the digest comparison makes this plant write the forged guest bytes.
+        let mut changed = admitted_boot_set(&rootfs, &source, &source).kernel.unwrap();
+        changed.sha256 = admitted.sha256;
+        let error = overlay_guest_selkies_control_service(&rootfs, Some(&changed)).unwrap_err();
+        assert!(error.contains("changed after Runtime admission"), "{error}");
+        assert_eq!(fs::read(&rootfs).unwrap(), b"seed");
+        assert!(!session.join("verified-control-service.mjs").exists());
+        assert!(overlay_guest_selkies_control_service(&rootfs, None)
+            .unwrap_err()
+            .contains("requires Runtime-admitted control-service digest"));
+    }
+
+    #[test]
+    fn selkies_control_service_override_requires_source_home_dev_mode() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _source = EnvVarRestore::capture("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE");
+        let _data_dir = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("browser-selkies-control-service.mjs");
         fs::write(
@@ -8017,17 +8733,34 @@ mod tests {
             b"export function flushAndUnmountBrowserProfileDisk() {}\n",
         )
         .unwrap();
-        let rootfs = tmp.path().join("rootfs.ext4");
-        fs::write(&rootfs, b"rootfs").unwrap();
-        std::env::set_var("ELASTOS_DEBUGFS_BIN", tmp.path().join("absent-debugfs"));
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", &data_dir);
+        // Without the dev opt-in the override is refused before any path
+        // check, so an injected guest script cannot ride a production launch.
         std::env::set_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", &source);
-        let error = overlay_guest_selkies_control_service(&rootfs).unwrap_err();
+        let error = host_selkies_control_service_path().unwrap_err();
         assert!(
-            error.contains("ELASTOS_DEBUGFS_BIN is not a file"),
+            error.contains("requires the source-home dev opt-in"),
+            "{error}"
+        );
+        // With the dev opt-in the override names the launched script.
+        fs::write(data_dir.join("config.toml"), b"dev_mode = true\n").unwrap();
+        assert_eq!(host_selkies_control_service_path().unwrap(), source);
+        fs::write(data_dir.join("sources.json"), br#"{"default_source":"release","sources":[{"name":"release","install_path":"/release/elastos"}]}"#).unwrap();
+        assert!(host_selkies_control_service_path().is_err());
+        fs::remove_file(data_dir.join("sources.json")).unwrap();
+        fs::create_dir(data_dir.join("installation")).unwrap();
+        assert!(host_selkies_control_service_path().is_err());
+        fs::remove_dir(data_dir.join("installation")).unwrap();
+        // The default service stays in this Home's staged scripts directory.
+        std::env::remove_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE");
+        let error = host_selkies_control_service_path().unwrap_err();
+        assert!(
+            error.contains("Browser selkies control service source is missing"),
             "{error}"
         );
     }
-
     #[test]
     fn overlay_webrtc_send_is_noop_without_opt_in() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
@@ -8048,7 +8781,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_webrtc_send_fails_closed_without_bound_hashes() {
+    fn overlay_webrtc_send_refuses_even_attacker_matching_hashes() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _overlay = EnvVarRestore::capture("ELASTOS_BROWSER_WEBRTC_SEND_OVERLAY");
         let _gst = EnvVarRestore::capture("ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC");
@@ -8064,15 +8797,22 @@ mod tests {
         fs::write(&start, b"guest-start").unwrap();
         std::env::set_var("ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC", &gst);
         std::env::set_var("ELASTOS_BROWSER_WEBRTC_SEND_SELKIES_START", &start);
-        std::env::remove_var("ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC_SHA256");
-        std::env::remove_var("ELASTOS_BROWSER_WEBRTC_SEND_SELKIES_START_SHA256");
+        std::env::set_var(
+            "ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC_SHA256",
+            sha256_label(b"guest-gst"),
+        );
+        std::env::set_var(
+            "ELASTOS_BROWSER_WEBRTC_SEND_SELKIES_START_SHA256",
+            sha256_label(b"guest-start"),
+        );
         let rootfs = tmp.path().join("rootfs.ext4");
         fs::write(&rootfs, b"rootfs").unwrap();
         let error = overlay_guest_webrtc_send_diagnostic(&rootfs).unwrap_err();
         assert!(
-            error.contains("ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC_SHA256"),
+            error.contains("requires signed-release admission"),
             "{error}"
         );
+        assert_eq!(fs::read(&rootfs).unwrap(), b"rootfs");
     }
 
     #[test]
@@ -8106,7 +8846,13 @@ mod tests {
         fs::write(&seed, b"immutable guest image").unwrap();
         fs::set_permissions(&seed, fs::Permissions::from_mode(0o444)).unwrap();
 
-        clone_or_copy_writable_rootfs(&seed, &launch).unwrap();
+        fs::create_dir_all(launch.parent().unwrap()).unwrap();
+        let identity = BrowserVmSeedIdentity::read(&seed).unwrap();
+        let expected = format!("{:x}", Sha256::digest(fs::read(&seed).unwrap()));
+        copy_verified_boot_file(&seed, &launch, &expected, identity.admitted_len(), |path| {
+            identity.check(path)
+        })
+        .unwrap();
 
         assert_eq!(fs::metadata(&seed).unwrap().mode() & 0o777, 0o444);
         assert_eq!(fs::metadata(&launch).unwrap().mode() & 0o777, 0o600);
@@ -8125,8 +8871,234 @@ mod tests {
     }
 
     #[test]
+    fn held_descriptor_copy_ignores_a_replaced_seed_path() {
+        use std::cell::Cell;
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = tmp.path().join("rootfs.ext4");
+        let old = tmp.path().join("old.ext4");
+        let private = tmp.path().join("verified-rootfs.ext4");
+        fs::write(&seed, b"signed-image").unwrap();
+        let identity = BrowserVmSeedIdentity::read(&seed).unwrap();
+        let expected = format!("{:x}", Sha256::digest(b"signed-image"));
+        let calls = Cell::new(0);
+        copy_verified_boot_file(
+            &seed,
+            &private,
+            &expected,
+            identity.admitted_len(),
+            |path| {
+                let call = calls.get();
+                calls.set(call + 1);
+                if call < 2 {
+                    identity.check(path)?;
+                }
+                if call == 1 {
+                    fs::rename(path, &old).unwrap();
+                    fs::write(path, b"forged-image").unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&private).unwrap(), b"signed-image");
+        assert_eq!(fs::read(&seed).unwrap(), b"forged-image");
+    }
+
+    #[test]
+    fn same_size_write_after_identity_check_is_refused_by_digest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = tmp.path().join("rootfs.ext4");
+        let private = tmp.path().join("verified-rootfs.ext4");
+        fs::write(&seed, b"signed-image").unwrap();
+        let identity = BrowserVmSeedIdentity::read(&seed).unwrap();
+        let expected = format!("{:x}", Sha256::digest(b"signed-image"));
+        identity.check(&seed).unwrap();
+        fs::write(&seed, b"forged-image").unwrap();
+        let admitted_len = b"signed-image".len() as u64;
+        let error = copy_verified_boot_file(&seed, &private, &expected, admitted_len, |_| Ok(()))
+            .unwrap_err();
+        assert!(error.contains("changed after Runtime admission"), "{error}");
+        assert!(!private.exists());
+        fs::write(&private, b"foreign").unwrap();
+        assert!(
+            copy_verified_boot_file(&seed, &private, &expected, admitted_len, |_| Ok(())).is_err()
+        );
+        assert_eq!(fs::read(&private).unwrap(), b"foreign");
+    }
+
+    #[test]
+    fn copy_refuses_bytes_past_the_admitted_length() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = tmp.path().join("rootfs.ext4");
+        let private = tmp.path().join("verified-rootfs.ext4");
+        let bytes = vec![b'a'; 256 * 1024];
+        fs::write(&seed, &bytes).unwrap();
+        let expected = format!("{:x}", Sha256::digest(&bytes));
+        let error =
+            copy_verified_boot_file(&seed, &private, &expected, 32, |_| Ok(())).unwrap_err();
+        assert!(error.contains("larger than the signed entry"), "{error}");
+        assert!(!private.exists());
+    }
+
+    #[test]
+    fn symlinked_session_root_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let attacker = tmp.path().join("attacker");
+        fs::create_dir_all(attacker.join("vz-launch")).unwrap();
+        fs::set_permissions(&attacker, fs::Permissions::from_mode(0o777)).unwrap();
+        let link = tmp.path().join("evzs");
+        std::os::unix::fs::symlink(&attacker, &link).unwrap();
+        let error = require_private_directory("session", &link).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+
+        let paths = launch_paths_for(tmp.path(), link.join("vz-binding"));
+        let transport = transport_fixture('s');
+        let mut acquired = AcquiredLaunchPaths::default();
+        let error = create_owned_launch_paths(&paths, &transport, &mut acquired).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert!(
+            attacker.join("vz-binding").symlink_metadata().is_err(),
+            "session directory was created through the symlink"
+        );
+        assert!(attacker
+            .join("vz-launch")
+            .join("verified-vmlinux")
+            .symlink_metadata()
+            .is_err());
+    }
+
+    #[test]
+    fn session_root_with_group_or_other_bits_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("evzs");
+        fs::create_dir(&root).unwrap();
+        for mode in [0o755, 0o770, 0o707, 0o701] {
+            fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+            let error = require_private_directory("session", &root).unwrap_err();
+            assert!(error.contains("group or other"), "{mode:o} {error}");
+            let paths = launch_paths_for(tmp.path(), root.join("vz-binding"));
+            let transport = transport_fixture('g');
+            let mut acquired = AcquiredLaunchPaths::default();
+            let error = create_owned_launch_paths(&paths, &transport, &mut acquired).unwrap_err();
+            assert!(error.contains("group or other"), "{mode:o} {error}");
+            assert!(!root.join("vz-binding").exists());
+        }
+    }
+
+    #[test]
+    fn foreign_owned_session_root_is_refused_when_one_exists() {
+        let euid = unsafe { libc::geteuid() };
+        let candidates = [
+            "/var/root",
+            "/private/var/root",
+            "/private/etc",
+            "/bin",
+            "/usr",
+            "/etc",
+            "/",
+        ];
+        let found = candidates.iter().map(Path::new).find(|path| {
+            fs::symlink_metadata(path).is_ok_and(|meta| {
+                meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() != euid
+            })
+        });
+        if euid == 0 {
+            assert!(
+                found.is_none(),
+                "root can own a foreign directory in this test"
+            );
+            return;
+        }
+        let path = found.expect("a directory owned by another user");
+        let error = require_private_directory("session", path).unwrap_err();
+        assert!(
+            error.contains("owned by the current user"),
+            "{error} for {}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn owned_private_session_root_receives_the_session_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("evzs");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = launch_paths_for(tmp.path(), root.join("vz-binding"));
+        let transport = transport_fixture('p');
+        let mut acquired = AcquiredLaunchPaths::default();
+        create_owned_launch_paths(&paths, &transport, &mut acquired).unwrap();
+        let meta = fs::symlink_metadata(&paths.session_dir).unwrap();
+        assert!(meta.is_dir());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        let root_meta = fs::symlink_metadata(&root).unwrap();
+        assert!(!root_meta.file_type().is_symlink());
+        assert_eq!(root_meta.mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn prepare_launch_refuses_a_symlinked_session_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _per_launch = EnvVarRestore::capture("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
+        std::env::remove_var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
+        let seed = tmp.path().join("rootfs.ext4");
+        let kernel = tmp.path().join("kernel");
+        let initrd = tmp.path().join("initrd");
+        fs::write(&seed, b"rootfs-bytes").unwrap();
+        fs::write(&kernel, b"kernel").unwrap();
+        fs::write(&initrd, b"initrd").unwrap();
+        let attacker = tmp.path().join("attacker");
+        fs::create_dir_all(attacker.join("vz-launch")).unwrap();
+        fs::set_permissions(&attacker, fs::Permissions::from_mode(0o777)).unwrap();
+        let link = tmp.path().join("evzs");
+        std::os::unix::fs::symlink(&attacker, &link).unwrap();
+        let mut paths = launch_paths_for(tmp.path(), link.join("vz-launch"));
+        paths.verified_rootfs = Some(admitted_boot_set(&seed, &kernel, &initrd));
+        paths.kernel_path = kernel;
+        paths.rootfs_path = seed;
+        paths.initramfs_path = Some(initrd);
+        let error = prepare_launch_rootfs(&paths).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        for name in [
+            "verified-vmlinux",
+            "verified-rootfs.ext4",
+            "verified-initrd",
+        ] {
+            assert!(
+                attacker
+                    .join("vz-launch")
+                    .join(name)
+                    .symlink_metadata()
+                    .is_err(),
+                "{name} was written through the symlink"
+            );
+        }
+    }
+
+    #[test]
+    fn image_recheck_precedes_turnserver_start() {
+        let source = fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/bin/browser-vz-engine-supervisor/unix.rs"
+        ))
+        .unwrap();
+        let launch = source
+            .split("async fn run() -> Result<(), String> {")
+            .nth(1)
+            .unwrap();
+        let recheck = launch
+            .find("owner.launch_rootfs = Some(post_effect_try!(prepare_launch_rootfs")
+            .unwrap();
+        let turn = launch.find("match LaunchTurn::start(").unwrap();
+        assert!(recheck < turn);
+    }
+
+    #[test]
     fn launch_refuses_seed_changed_after_runtime_admission() {
-        for setting in ["0", "1"] {
+        for setting in ["1", "true"] {
             let tmp = tempfile::tempdir().unwrap();
             let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
             let _per_launch = EnvVarRestore::capture("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
@@ -8142,14 +9114,15 @@ mod tests {
             std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", &crosvm);
             let seed = tmp.path().join("rootfs.ext4");
             fs::write(&seed, vec![0x5a; 64 * 1024]).unwrap();
-            let paths = LaunchPaths {
-                verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(
-                    &seed,
-                )
-                .ok(),
-                kernel_path: tmp.path().join("kernel"),
+            let kernel = tmp.path().join("kernel");
+            let initrd = tmp.path().join("initrd");
+            fs::write(&kernel, b"kernel").unwrap();
+            fs::write(&initrd, b"initrd").unwrap();
+            let mut paths = LaunchPaths {
+                verified_rootfs: Some(admitted_boot_set(&seed, &kernel, &initrd)),
+                kernel_path: kernel,
                 rootfs_path: seed.clone(),
-                initramfs_path: None,
+                initramfs_path: Some(initrd),
                 state_dir: tmp.path().join("state"),
                 rootfs_cache_dir: tmp.path().join("rootfs-cache"),
                 session_dir: tmp.path().join("bvm/vz-launch"),
@@ -8160,20 +9133,30 @@ mod tests {
                 memory_mib: 2048,
                 vcpu_count: 2,
             };
-            fs::create_dir_all(&paths.session_dir).unwrap();
+            create_private_session(&paths.session_dir);
 
             fs::write(&seed, vec![0x78; 64 * 1024]).unwrap();
             let error = prepare_launch_rootfs(&paths).unwrap_err();
             assert!(error.contains("changed after Runtime admission"), "{error}");
-            assert!(!paths.session_dir.join("rootfs.ext4").exists());
+            assert!(!paths.session_dir.join("verified-rootfs.ext4").exists());
             assert!(!paths.session_dir.join("rootfs.qcow2").exists());
+
+            fs::write(&seed, vec![0x5a; 64 * 1024]).unwrap();
+            paths.verified_rootfs = Some(admitted_boot_set(
+                &seed,
+                &paths.kernel_path,
+                paths.initramfs_path.as_ref().unwrap(),
+            ));
+            fs::write(&paths.kernel_path, b"forged").unwrap();
+            let error = prepare_launch_rootfs(&paths).unwrap_err();
+            assert!(error.contains("changed after Runtime admission"), "{error}");
+            assert!(!paths.session_dir.join("verified-rootfs.ext4").exists());
+            assert!(!paths.session_dir.join("verified-vmlinux").exists());
         }
     }
 
     #[test]
-    fn the_shared_seed_setting_never_hands_a_linux_guest_the_seed() {
-        // ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH=0 selects the shared writable
-        // seed on macOS only; a Linux launch still boots its own overlay.
+    fn the_shared_seed_setting_refuses_every_guest() {
         let tmp = tempfile::tempdir().unwrap();
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _per_launch = EnvVarRestore::capture("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
@@ -8205,36 +9188,47 @@ mod tests {
             memory_mib: 2048,
             vcpu_count: 2,
         };
-        fs::create_dir_all(&paths.session_dir).unwrap();
+        create_private_session(&paths.session_dir);
 
-        let prepared = prepare_launch_rootfs(&paths).unwrap();
-        #[cfg(target_os = "linux")]
-        {
-            assert_eq!(prepared.path, paths.session_dir.join(ROOTFS_OVERLAY_NAME));
-            assert!(prepared.overlay);
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            assert_eq!(prepared.path, seed, "macOS keeps the shared seed setting");
-            assert!(!prepared.overlay);
-        }
+        let error = prepare_launch_rootfs(&paths).unwrap_err();
+        assert!(error.contains("shared rootfs boot is refused"), "{error}");
+        assert!(!paths.session_dir.join("verified-rootfs.ext4").exists());
+    }
+
+    #[test]
+    fn legacy_shared_seed_setting_requires_explicit_source_home_dev_mode() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _per_launch = EnvVarRestore::capture("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
+        std::env::set_var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH", "0");
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config.toml");
+        assert!(require_private_rootfs_setting(temp.path()).is_err());
+        fs::write(&config, b"dev_mode = false\n").unwrap();
+        assert!(require_private_rootfs_setting(temp.path()).is_err());
+        fs::write(&config, b"dev_mode = true\n").unwrap();
+        require_private_rootfs_setting(temp.path()).unwrap();
+        fs::rename(&config, temp.path().join("saved.toml")).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("saved.toml"), &config).unwrap();
+        assert!(require_private_rootfs_setting(temp.path()).is_err());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_launch_boots_an_overlay_of_the_untouched_seed_and_removes_it() {
+    fn linux_launch_boots_an_overlay_of_the_verified_private_copy_and_removes_it() {
         let tmp = tempfile::tempdir().unwrap();
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _per_launch = EnvVarRestore::capture("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
         let _crosvm = EnvVarRestore::capture("ELASTOS_BROWSER_VM_CROSVM_BIN");
         std::env::remove_var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
-        // crosvm's create_qcow2, faked: records its call, writes a v3 header.
+        // crosvm's create_qcow2, faked: records its call and writes a v3
+        // header whose backing path is the child's argument $3, the way
+        // create_qcow2 bakes the backing path into the header.
         let calls = tmp.path().join("crosvm-calls");
         let crosvm = tmp.path().join("crosvm");
         fs::write(
             &crosvm,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf 'QFI\\373\\000\\000\\000\\003' > \"$4\"\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nbacking=\"$3\"\nsize=${{#backing}}\nprintf 'QFI\\373' > \"$4\"\nprintf '\\000\\000\\000\\003' >> \"$4\"\nprintf '\\000\\000\\000\\000\\000\\000\\000\\064' >> \"$4\"\nprintf '\\000\\000\\000' >> \"$4\"\nprintf \"\\\\$(printf '%03o' \"$size\")\" >> \"$4\"\ndd if=/dev/zero bs=1 count=16 >> \"$4\" 2>/dev/null\nprintf '\\000\\000\\000\\001' >> \"$4\"\nprintf '\\000\\000\\000\\000\\000\\000\\020\\000' >> \"$4\"\nprintf '\\000\\000\\000\\000' >> \"$4\"\nprintf '%s' \"$backing\" >> \"$4\"\ndd if=/dev/zero bs=1 count=8 seek=4096 of=\"$4\" conv=notrunc 2>/dev/null\n",
                 calls.display()
             ),
         )
@@ -8246,6 +9240,10 @@ mod tests {
         let seed_bytes = vec![0x5a; 256 * 1024];
         fs::write(&seed, &seed_bytes).unwrap();
         fs::set_permissions(&seed, fs::Permissions::from_mode(0o600)).unwrap();
+        let kernel = tmp.path().join("kernel");
+        let initrd = tmp.path().join("initrd");
+        fs::write(&kernel, b"kernel").unwrap();
+        fs::write(&initrd, b"initrd").unwrap();
         let seed_identity = |metadata: fs::Metadata| {
             (
                 metadata.ino(),
@@ -8257,11 +9255,10 @@ mod tests {
         };
         let before = seed_identity(fs::metadata(&seed).unwrap());
         let paths = LaunchPaths {
-            verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(&seed)
-                .ok(),
-            kernel_path: tmp.path().join("kernel"),
+            verified_rootfs: Some(admitted_boot_set(&seed, &kernel, &initrd)),
+            kernel_path: kernel,
             rootfs_path: seed.clone(),
-            initramfs_path: None,
+            initramfs_path: Some(initrd),
             state_dir: tmp.path().join("state"),
             rootfs_cache_dir: tmp.path().join("rootfs-cache"),
             session_dir: tmp.path().join("bvm/vz-launch"),
@@ -8272,27 +9269,52 @@ mod tests {
             memory_mib: 2048,
             vcpu_count: 2,
         };
-        fs::create_dir_all(&paths.session_dir).unwrap();
+        create_private_session(&paths.session_dir);
 
+        let held_seed = File::open(&seed).unwrap();
+        let checked_path = paths.session_dir.join("checked-overlay.qcow2");
+        let checked =
+            linux::create_rootfs_overlay(&crosvm, &seed, held_seed.as_raw_fd(), &checked_path)
+                .unwrap();
+        let original = fs::read(&checked_path).unwrap();
+        fs::rename(&checked_path, tmp.path().join("original-overlay.qcow2")).unwrap();
+        fs::write(&checked_path, b"forged-overlay").unwrap();
+        let held = durable_launch_descriptor(&checked).unwrap();
+        assert_eq!(
+            fs::read(format!("/proc/self/fd/{}", held.as_raw_fd())).unwrap(),
+            original
+        );
+        fs::remove_file(&checked_path).unwrap();
+        fs::write(&calls, b"").unwrap();
         let prepared = prepare_launch_rootfs(&paths).unwrap();
         let overlay = paths.session_dir.join(ROOTFS_OVERLAY_NAME);
         assert_eq!(prepared.path, overlay);
         let metadata = fs::metadata(&overlay).unwrap();
         assert_eq!(metadata.mode() & 0o777, 0o600);
-        assert_eq!(metadata.len(), 8, "the launch copies nothing of the seed");
+        let seed_fd = prepared.boot.rootfs_copy_file.as_ref().unwrap().as_raw_fd();
+        assert_eq!(metadata.len(), 4104);
+        assert_eq!(
+            fs::read(&prepared.boot.rootfs_copy_path).unwrap(),
+            seed_bytes
+        );
         assert_eq!(
             fs::read_to_string(&calls).unwrap(),
             format!(
-                "create_qcow2 --backing-file {} {}\n",
-                seed.canonicalize().unwrap().display(),
+                "create_qcow2 --backing-file /proc/self/fd/{seed_fd} {}\n",
                 overlay.display()
             )
         );
+        // The create call named the held seed descriptor, and a same-UID
+        // swap of the checked copy's path cannot reach it: the descriptor
+        // still holds the checked bytes.
+        let swapped = tmp.path().join("swapped-seed.ext4");
+        fs::rename(&prepared.boot.rootfs_copy_path, &swapped).unwrap();
+        fs::write(&prepared.boot.rootfs_copy_path, b"forged-after-check").unwrap();
         assert_eq!(
-            fs::read_dir(&paths.session_dir).unwrap().count(),
-            2,
-            "overlay and its lease only"
+            fs::read(format!("/proc/self/fd/{seed_fd}")).unwrap(),
+            seed_bytes
         );
+        assert_eq!(fs::read_dir(&paths.session_dir).unwrap().count(), 5);
         // The launch holds the overlay's lease (crosvm's disk workers get it too).
         let lease = open_lifetime_lock(&disk_lifetime_lock_path(&overlay), false).unwrap();
         assert!(!try_lock_exclusive(&lease).unwrap());
@@ -8300,6 +9322,7 @@ mod tests {
         // The launch's end removes the overlay before its lease is free.
         drop(prepared);
         assert!(!overlay.exists());
+        assert!(!paths.session_dir.join("verified-rootfs.ext4").exists());
         assert!(try_lock_exclusive(&lease).unwrap());
         drop(lease);
         assert_eq!(fs::read(&seed).unwrap(), seed_bytes);
@@ -8342,6 +9365,135 @@ mod tests {
         assert!(other.exists());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_stale_cleanup_reclaims_crashed_copies_before_free_space_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _per_launch = EnvVarRestore::capture("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
+        let _crosvm = EnvVarRestore::capture("ELASTOS_BROWSER_VM_CROSVM_BIN");
+        std::env::remove_var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
+        let crosvm = tmp.path().join("crosvm");
+        fs::write(
+            &crosvm,
+            "#!/bin/sh\nbacking=\"$3\"\nsize=${#backing}\nprintf 'QFI\\373' > \"$4\"\nprintf '\\000\\000\\000\\003' >> \"$4\"\nprintf '\\000\\000\\000\\000\\000\\000\\000\\064' >> \"$4\"\nprintf '\\000\\000\\000' >> \"$4\"\nprintf \"\\\\$(printf '%03o' \"$size\")\" >> \"$4\"\ndd if=/dev/zero bs=1 count=16 >> \"$4\" 2>/dev/null\nprintf '\\000\\000\\000\\001' >> \"$4\"\nprintf '\\000\\000\\000\\000\\000\\000\\020\\000' >> \"$4\"\nprintf '\\000\\000\\000\\000' >> \"$4\"\nprintf '%s' \"$backing\" >> \"$4\"\ndd if=/dev/zero bs=1 count=8 seek=4096 of=\"$4\" conv=notrunc 2>/dev/null\n",
+        )
+        .unwrap();
+        fs::set_permissions(&crosvm, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", &crosvm);
+
+        let seed = tmp.path().join("rootfs.ext4");
+        let kernel = tmp.path().join("kernel");
+        let initrd = tmp.path().join("initrd");
+        let seed_bytes = vec![0x5a; 64 * 1024];
+        fs::write(&seed, &seed_bytes).unwrap();
+        fs::write(&kernel, b"kernel-bytes").unwrap();
+        fs::write(&initrd, b"initrd-bytes").unwrap();
+
+        let session_root = tmp.path().join("bvm");
+        let next_session = session_root.join("vz-next");
+        create_private_session(&next_session);
+
+        // Crashed post-overlay launch: overlay and boot copies beside a free lease.
+        let crashed_overlay = session_root.join("vz-crashed-overlay");
+        fs::create_dir(&crashed_overlay).unwrap();
+        let crashed_overlay_disk = crashed_overlay.join(ROOTFS_OVERLAY_NAME);
+        let lease =
+            LifetimeFileLock::acquire_disk_sidecar(&crashed_overlay_disk, "crashed").unwrap();
+        drop(lease);
+        fs::write(&crashed_overlay_disk, b"QFI\xfb").unwrap();
+        fs::write(crashed_overlay.join("verified-rootfs.ext4"), &seed_bytes).unwrap();
+        fs::write(crashed_overlay.join("verified-vmlinux"), b"stale-kernel").unwrap();
+        fs::write(crashed_overlay.join("verified-initrd"), b"stale-initrd").unwrap();
+
+        // Crashed mid-copy launch: partial boot copies without an overlay file,
+        // beside the lease acquired before boot-file copy started.
+        let crashed_copy = session_root.join("vz-crashed-copy");
+        fs::create_dir(&crashed_copy).unwrap();
+        let crashed_copy_disk = crashed_copy.join(ROOTFS_OVERLAY_NAME);
+        let lease =
+            LifetimeFileLock::acquire_disk_sidecar(&crashed_copy_disk, "crashed copy").unwrap();
+        drop(lease);
+        fs::write(crashed_copy.join("verified-rootfs.ext4"), &seed_bytes).unwrap();
+        fs::write(crashed_copy.join("verified-vmlinux"), b"partial-kernel").unwrap();
+
+        // Live mid-copy launch: holds its lease and has no overlay yet; must survive.
+        let live_copy = session_root.join("vz-live-copy");
+        fs::create_dir(&live_copy).unwrap();
+        let live_overlay = live_copy.join(ROOTFS_OVERLAY_NAME);
+        let _live_copy_lease =
+            LifetimeFileLock::acquire_disk_sidecar(&live_overlay, "live copy").unwrap();
+        fs::write(live_copy.join("verified-rootfs.ext4"), &seed_bytes).unwrap();
+
+        let mut paths = launch_paths_for(tmp.path(), next_session);
+        paths.verified_rootfs = Some(admitted_boot_set(&seed, &kernel, &initrd));
+        paths.kernel_path = kernel.clone();
+        paths.rootfs_path = seed.clone();
+        paths.initramfs_path = Some(initrd.clone());
+
+        let needed = (seed_bytes.len() as u64) * 2
+            + fs::metadata(&kernel).unwrap().len()
+            + fs::metadata(&initrd).unwrap().len()
+            + ROOTFS_OVERLAY_FREE_FLOOR;
+
+        // Only fits if both crashed sessions' files are reclaimed before the
+        // free-space check runs.
+        let prepared = prepare_launch_rootfs_with_available(&paths, |_| {
+            let mut stale = 0u64;
+            for path in [
+                crashed_overlay.join(ROOTFS_OVERLAY_NAME),
+                crashed_overlay.join("verified-rootfs.ext4"),
+                crashed_overlay.join("verified-vmlinux"),
+                crashed_overlay.join("verified-initrd"),
+                crashed_copy.join("verified-rootfs.ext4"),
+                crashed_copy.join("verified-vmlinux"),
+            ] {
+                if let Ok(meta) = fs::metadata(&path) {
+                    stale += meta.len();
+                }
+            }
+            Ok(needed.saturating_sub(stale))
+        })
+        .expect("stale overlay and partial boot copies must be reclaimed before space check");
+        drop(prepared);
+
+        for name in STALE_SESSION_FILES {
+            assert!(
+                !crashed_overlay.join(name).exists(),
+                "stale {name} left in crashed overlay session"
+            );
+            assert!(
+                !crashed_copy.join(name).exists(),
+                "stale {name} left in crashed copy session"
+            );
+        }
+        assert!(
+            live_copy.join("verified-rootfs.ext4").exists(),
+            "live mid-copy session was removed"
+        );
+
+        // The overlay lease must be acquired before copying any boot file:
+        // holding it blocks the launch with resources_in_use even when the
+        // seed has been tampered with, and writes no verified-rootfs.ext4.
+        let locked_session = session_root.join("vz-locked");
+        create_private_session(&locked_session);
+        let locked_disk = locked_session.join(ROOTFS_OVERLAY_NAME);
+        let _held = LifetimeFileLock::acquire_disk_sidecar(&locked_disk, "held overlay").unwrap();
+        fs::write(&seed, vec![0x78; seed_bytes.len()]).unwrap();
+        let mut locked_paths = launch_paths_for(tmp.path(), locked_session.clone());
+        locked_paths.verified_rootfs = paths.verified_rootfs.clone();
+        locked_paths.kernel_path = kernel;
+        locked_paths.rootfs_path = seed;
+        locked_paths.initramfs_path = Some(initrd);
+        let error =
+            prepare_launch_rootfs_with_available(&locked_paths, |_| Ok(u64::MAX)).unwrap_err();
+        assert!(
+            error.contains("resources_in_use"),
+            "expected lease check before boot-file copy, got: {error}"
+        );
+        assert!(!locked_session.join("verified-rootfs.ext4").exists());
+    }
+
     #[test]
     fn a_launch_refuses_an_overlay_the_disk_could_not_hold() {
         // The worst case is every seed block rewritten, plus the update floor.
@@ -8358,7 +9510,7 @@ mod tests {
 
     #[cfg(not(target_os = "linux"))]
     #[test]
-    fn shared_writable_rootfs_rejects_a_second_vm_owner() {
+    fn shared_writable_rootfs_refuses_before_a_vm_owner() {
         let tmp = tempfile::tempdir().unwrap();
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _restore = EnvVarRestore::capture("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
@@ -8383,7 +9535,8 @@ mod tests {
             memory_mib: 2048,
             vcpu_count: 2,
         };
-        let owner = prepare_launch_rootfs(&paths).unwrap();
+        let error = prepare_launch_rootfs(&paths).unwrap_err();
+        assert!(error.contains("shared rootfs boot is refused"), "{error}");
         let lock_path = disk_lifetime_lock_path(&paths.rootfs_path);
         assert_eq!(
             lock_path,
@@ -8393,17 +9546,9 @@ mod tests {
                 DISK_LIFETIME_LOCK_SUFFIX
             ))
         );
-        assert_eq!(fs::metadata(&lock_path).unwrap().mode() & 0o777, 0o600);
+        assert!(!lock_path.exists());
         assert_disk_inode_is_unlocked(&paths.rootfs_path);
-
-        let error = prepare_launch_rootfs(&paths).unwrap_err();
-        let typed: Value = serde_json::from_str(&error).unwrap();
-        assert_eq!(typed["code"], "resources_in_use");
-        assert_eq!(typed["resource"], "shared writable Browser VZ rootfs");
-        assert_eq!(typed["path"], paths.rootfs_path.to_string_lossy().as_ref());
-
-        drop(owner);
-        prepare_launch_rootfs(&paths).unwrap();
+        assert!(!paths.session_dir.join("verified-rootfs.ext4").exists());
     }
 
     fn assert_disk_inode_is_unlocked(disk_path: &Path) {

@@ -58,7 +58,10 @@ pub(crate) fn start_background_verification(
 }
 
 pub(crate) fn verified_seed_identity(
+    _data: &Path,
     _rootfs: &Path,
+    _kernel: &Path,
+    _initrd: &Path,
     _platform: &str,
 ) -> anyhow::Result<elastos_common::browser_vm_seed::BrowserVmSeedIdentity> {
     Err(unsupported())
