@@ -16,7 +16,14 @@ async fn post_from(
     body: Value,
     origin: &'static str,
 ) -> (StatusCode, Value) {
+    static PEER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let address = std::net::Ipv4Addr::from(
+        0x7f00_0000 + PEER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    );
     let mut request = test_browser_request("localhost:61180", origin)
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            address, 1234,
+        ))))
         .method("POST")
         .uri(format!("{BASE}/{action}"));
     if let Some(token) = token {
@@ -709,4 +716,93 @@ async fn publisher_trust_saved_rows_require_matching_fingerprint_and_positive_ti
             .0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn request_requires_a_loopback_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let did = crate::crypto::encode_did_key(
+        &ed25519_dalek::SigningKey::from_bytes(&[37; 32]).verifying_key(),
+    )
+    .unwrap();
+    let direct = Router::new()
+        .route(
+            "/api/home/publisher-trust/request",
+            axum::routing::post(super::super::gateway_home_publisher_trust::request),
+        )
+        .with_state(test_state(dir.path()));
+    for app in [&app, &direct] {
+        for peer in [
+            None,
+            Some("192.0.2.1:1234"),
+            Some("[::ffff:192.0.2.1]:1234"),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(format!("{BASE}/request"))
+                .header(HOST, "localhost:61180")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "127.0.0.1");
+            if let Some(peer) = peer {
+                request = request.extension(axum::extract::ConnectInfo(
+                    peer.parse::<std::net::SocketAddr>().unwrap(),
+                ));
+            }
+            let response = app
+            .clone()
+            .oneshot(
+                request
+                    .body(Body::from(
+                        serde_json::to_vec(
+                            &json!({"requester_secret": SECRET, "did": did, "app_name": "test"}),
+                        )
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{peer:?}");
+        }
+    }
+}
+#[tokio::test]
+async fn request_limits_each_loopback_peer_and_accepts_mapped_ipv4() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let did = crate::crypto::encode_did_key(
+        &ed25519_dalek::SigningKey::from_bytes(&[37; 32]).verifying_key(),
+    )
+    .unwrap();
+    for attempt in 0..5 {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("{BASE}/request"))
+            .header(HOST, "localhost:61180")
+            .header(CONTENT_TYPE, "application/json")
+            .extension(axum::extract::ConnectInfo(
+                "[::ffff:127.255.255.250]:1234"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
+            ))
+            .body(Body::from(
+                serde_json::to_vec(&json!({"requester_secret":SECRET,"did":did,"app_name":"test"}))
+                    .unwrap(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            if attempt == 4 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::OK
+            }
+        );
+        if attempt == 4 {
+            assert!(response.headers().contains_key("retry-after"));
+        }
+    }
+    register(&app).await;
 }

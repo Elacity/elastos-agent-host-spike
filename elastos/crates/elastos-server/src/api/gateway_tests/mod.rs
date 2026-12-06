@@ -1473,3 +1473,5 @@ fn a_new_home_has_minted_no_agent_launch_grant() {
 }
 
 mod publisher_trust;
+
+mod route_census;

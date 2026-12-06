@@ -146,9 +146,16 @@ async fn post_json(
 }
 
 fn terminal_request() -> axum::http::request::Builder {
+    static PEER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let address = std::net::Ipv4Addr::from(
+        0x7f00_0000 + PEER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    );
     Request::builder()
         .method("POST")
         .uri("/api/home/cli-mint/request")
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            address, 1234,
+        ))))
         .header(HOST, "localhost:61180")
 }
 
@@ -605,6 +612,10 @@ async fn request_refuses_a_null_origin() {
     let request = Request::builder()
         .method("POST")
         .uri("/api/home/cli-mint/request")
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            1234,
+        ))))
         .header(HOST, "localhost:61180")
         .header("origin", "null");
     let (status, body) = post_json(
@@ -739,6 +750,9 @@ async fn request_refuses_a_capsule_token_with_a_null_origin() {
     let request = test_browser_request("localhost:61180", "null")
         .method("POST")
         .uri("/api/home/cli-mint/request")
+        .extension(axum::extract::ConnectInfo(
+            "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+        ))
         .header("x-elastos-home-token", token);
     let (status, body) = post_json(
         &app,
@@ -1205,8 +1219,15 @@ async fn serve_app(data_dir: &std::path::Path) -> (Router, String) {
     .unwrap();
     let router = app(data_dir);
     let served = router.clone();
+    // Serve the way gateway_server does: the request route admits only a
+    // loopback socket peer, so the real client needs its ConnectInfo.
     tokio::spawn(async move {
-        axum::serve(listener, served).await.unwrap();
+        axum::serve(
+            listener,
+            served.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     (router, format!("http://{addr}"))
 }
@@ -2124,4 +2145,81 @@ async fn command_unanswered_registration_asks_again_without_blaming_a_stopped_ho
     );
     assert!(!stderr.contains("Home is not running"), "{stderr}");
     assert_eq!(code, 1);
+}
+
+#[tokio::test]
+async fn request_requires_a_loopback_peer() {
+    let _mint = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let direct = Router::new()
+        .route(
+            "/api/home/cli-mint/request",
+            axum::routing::post(super::super::gateway_home_cli_mint::home_cli_mint_request),
+        )
+        .with_state(test_state(dir.path()));
+    for app in [&app, &direct] {
+        for peer in [
+            None,
+            Some("192.0.2.1:1234"),
+            Some("[::ffff:192.0.2.1]:1234"),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/home/cli-mint/request")
+                .header(HOST, "localhost:61180")
+                .header("x-forwarded-for", "127.0.0.1");
+            if let Some(peer) = peer {
+                request = request.extension(axum::extract::ConnectInfo(
+                    peer.parse::<std::net::SocketAddr>().unwrap(),
+                ));
+            }
+            let (status, body) = post_json(
+                app,
+                request,
+                json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{peer:?}: {body}");
+        }
+    }
+}
+#[tokio::test]
+async fn request_limits_each_loopback_peer_and_accepts_mapped_ipv4() {
+    let _mint = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    for attempt in 0..5 {
+        let request = terminal_request()
+            .extension(axum::extract::ConnectInfo(
+                "[::ffff:127.255.255.250]:1234"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
+            ))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({"schema": REQUEST_SCHEMA,"requester_secret":SECRET}))
+                    .unwrap(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            if attempt == 4 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::OK
+            }
+        );
+        if attempt == 4 {
+            assert!(response.headers().contains_key("retry-after"));
+        }
+    }
+    let (status, body) = post_json(
+        &app,
+        terminal_request(),
+        json!({"schema": REQUEST_SCHEMA,"requester_secret":SECRET}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

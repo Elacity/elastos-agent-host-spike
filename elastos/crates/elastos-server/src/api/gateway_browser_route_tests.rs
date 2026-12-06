@@ -10006,7 +10006,9 @@ async fn test_browser_operator_admission_separate_session_quota_replay_and_hando
             session_registry: sessions.clone(),
             secret: "private-test-attach".into(),
             shells: crate::api::handlers::attach::AttachShells::default(),
+            data_dir: None,
         }),
+        HeaderMap::new(),
         Json(crate::api::handlers::attach::AttachRequest {
             secret: "private-test-attach".into(),
             scope: "client".into(),

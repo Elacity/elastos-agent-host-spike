@@ -826,15 +826,47 @@ fn take_live_for_stop(data_dir: &Path) -> Option<AgentPlane> {
     slot.live.take()
 }
 
+/// Owner authority travels from the gateway independently of the attach shell.
+fn carried_owner_launch(
+    data_dir: Option<&Path>,
+    headers: &axum::http::HeaderMap,
+) -> Result<crate::api::gateway::RequiredHomeLaunchToken, Box<Response>> {
+    let verified = (|| -> anyhow::Result<_> {
+        let dir = data_dir.ok_or_else(|| anyhow::anyhow!("owner authority is unavailable"))?;
+        let token = crate::api::gateway::single_home_launch_token_header(headers)?
+            .ok_or_else(|| anyhow::anyhow!("owner launch context is required"))?;
+        crate::api::gateway::require_carried_home_launch_token(
+            dir,
+            &token,
+            &[crate::api::gateway::HOME_CAPSULE_ID, "inbox"],
+        )
+    })();
+    verified.map_err(|_| {
+        Box::new(
+            (
+                StatusCode::FORBIDDEN,
+                "a gateway-signed owner context is required",
+            )
+                .into_response(),
+        )
+    })
+}
+
 /// A grant whose asker has no live capsule is refused. The shell session is
 /// not the asker; the pending request names the guest.
-async fn grant_if_asker_is_live(
+pub(super) async fn grant_if_asker_is_live(
     State(state): State<crate::api::handlers::CapabilityState>,
     Extension(session): Extension<Session>,
     Extension(runtime): Extension<Arc<crate::runtime::Runtime>>,
     Extension(data_dir): Extension<Option<PathBuf>>,
+    headers: axum::http::HeaderMap,
     Json(input): Json<crate::api::handlers::GrantRequestInput>,
 ) -> Response {
+    let launch = match carried_owner_launch(data_dir.as_deref(), &headers) {
+        Ok(launch) => launch,
+        Err(response) => return *response,
+    };
+    let caller = launch.context.principal_id();
     #[cfg(test)]
     if let Some(dir) = data_dir.as_deref() {
         if crate::api::gateway::gateway_tests::seams::take_grant_kind(dir, "timeout") {
@@ -849,16 +881,20 @@ async fn grant_if_asker_is_live(
         if !live {
             return (StatusCode::CONFLICT, "the asking session has ended").into_response();
         }
-        if let Some(dir) = data_dir.as_deref() {
-            if let Some(record) = runtime.agent_session(request.session_id.as_str()).await {
-                if let Err(error) = crate::agents::refuse_inactive_agent(dir, &record.agent_id) {
-                    return (StatusCode::CONFLICT, error.to_string()).into_response();
-                }
-                let owner = crate::agents::owner_of(dir, &record.agent_id).unwrap_or_default();
-                if !crate::agents::owner_is_admin_now(dir, &owner).unwrap_or(false) {
-                    return (StatusCode::FORBIDDEN, crate::agents::OWNER_NOT_ADMIN).into_response();
-                }
-            }
+        let Some(record) = runtime.agent_session(request.session_id.as_str()).await else {
+            return (StatusCode::FORBIDDEN, "the ask has no agent owner").into_response();
+        };
+        if record.owner != caller {
+            return (StatusCode::FORBIDDEN, "the ask belongs to another owner").into_response();
+        }
+        let dir = data_dir
+            .as_deref()
+            .expect("verified owner has a Home store");
+        if let Err(error) = crate::agents::refuse_inactive_agent(dir, &record.agent_id) {
+            return (StatusCode::CONFLICT, error.to_string()).into_response();
+        }
+        if !crate::agents::owner_is_admin_now(dir, caller).unwrap_or(false) {
+            return (StatusCode::FORBIDDEN, crate::agents::OWNER_NOT_ADMIN).into_response();
         }
     }
     match crate::api::handlers::grant_request(State(state), Extension(session), Json(input)).await {
@@ -943,6 +979,7 @@ pub(crate) fn router(config: ServerConfig) -> anyhow::Result<Router> {
                     session_registry,
                     secret,
                     shells: crate::api::handlers::attach::AttachShells::default(),
+                    data_dir: data_dir.clone(),
                 }),
         );
     }
@@ -981,19 +1018,27 @@ async fn attach_shell_only(req: Request<Body>, next: Next) -> Response {
     }
 }
 
-async fn list_owner_pending(
+pub(super) async fn list_owner_pending(
     axum::extract::State(state): axum::extract::State<crate::api::handlers::CapabilityState>,
     Extension(runtime): Extension<Arc<crate::runtime::Runtime>>,
     Extension(_session): Extension<Session>,
-) -> Json<serde_json::Value> {
+    Extension(data_dir): Extension<Option<PathBuf>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let launch = match carried_owner_launch(data_dir.as_deref(), &headers) {
+        Ok(launch) => launch,
+        Err(response) => return *response,
+    };
     let mut requests = Vec::new();
     for ask in state.pending_store.list_pending().await {
         let session_id = ask.session_id.to_string();
-        let agent_id = runtime
-            .agent_session(&session_id)
-            .await
-            .map(|row| row.agent_id)
-            .unwrap_or_default();
+        let Some(record) = runtime.agent_session(&session_id).await else {
+            continue;
+        };
+        if record.owner != launch.context.principal_id() {
+            continue;
+        }
+        let agent_id = record.agent_id;
         requests.push(serde_json::json!({
             "request_id": ask.id.to_string(), "session_id": session_id, "agent_id": agent_id,
             "resource": ask.resource.to_string(), "action": ask.action.to_string(),
@@ -1001,7 +1046,7 @@ async fn list_owner_pending(
             "expires_at": ask.expires_at.unix_secs,
         }));
     }
-    Json(serde_json::json!({ "requests": requests }))
+    Json(serde_json::json!({ "requests": requests })).into_response()
 }
 
 #[derive(serde::Deserialize)]

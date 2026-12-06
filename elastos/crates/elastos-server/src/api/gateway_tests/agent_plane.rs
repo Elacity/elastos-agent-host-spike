@@ -46,10 +46,8 @@ const MEMORY_BODY: &str = r#"(func $body
     (drop (memory.grow (i32.const 1)))
     (br $again)))"#;
 
-/// Gives the Home owner's record a live passkey binding. The agent routes
-/// admit only a passkey-rooted person, so every owner session these tests
-/// use (`system_token`, and the device session it rebinds) has one. The
-/// record keeps its proof binding id; only the binding itself changes.
+/// Gives the fixture Home owner a canonical live passkey binding. Agent ask
+/// approvals use its actual proof id, as the real step-up verifier requires.
 fn give_owner_a_passkey(data: &Path, owner: &str) {
     let now = crate::auth::now_ts();
     let mut state = crate::auth::load_auth_state(data).unwrap();
@@ -71,6 +69,7 @@ fn give_owner_a_passkey(data: &Path, owner: &str) {
             revoked_at: None,
         },
     );
+    record.proof_binding_id = record.proof_binding.id();
     crate::auth::save_auth_state(data, &state, None).unwrap();
 }
 
@@ -763,14 +762,17 @@ async fn agent_runtime_refuses_every_non_agent_start() {
     let token = plane.token().await;
     let client = reqwest::Client::new();
     assert!(!home.data.join("agent-capability-audit.jsonl").exists());
+    let owner_token = inbox_token(&home.data, &home.owner, &home.proof);
     let post = |path: &str, body: Value| {
         let client = client.clone();
         let url = format!("{}{path}", plane.url);
         let token = token.clone();
+        let owner_token = owner_token.clone();
         async move {
             let response = client
                 .post(url)
                 .header("authorization", format!("Bearer {token}"))
+                .header("x-elastos-home-token", &owner_token)
                 .json(&body)
                 .send()
                 .await
@@ -822,6 +824,7 @@ async fn agent_runtime_refuses_every_non_agent_start() {
     let pending = client
         .get(format!("{}/api/capability/pending", plane.url))
         .header("authorization", format!("Bearer {token}"))
+        .header("x-elastos-home-token", &owner_token)
         .send()
         .await
         .unwrap();
@@ -933,6 +936,7 @@ async fn agent_runtime_refuses_every_non_agent_start() {
     let listed = client
         .get(format!("{}/api/capsules", plane.url))
         .header("authorization", format!("Bearer {token}"))
+        .header("x-elastos-home-token", &owner_token)
         .send()
         .await
         .unwrap()
@@ -949,7 +953,18 @@ async fn agent_runtime_refuses_every_non_agent_start() {
 #[tokio::test]
 async fn a_restart_shows_no_orphan_ask() {
     let home = Home::open();
+    let agent = home.create_agent("Restart", "bafkreirestartask");
     let plane = home.plane().await;
+    plane
+        .runtime()
+        .insert_agent_session_for_test(crate::runtime::AgentSessionRecord {
+            agent_id: agent,
+            owner: home.owner.clone(),
+            host_cid: REGISTRY_CID.into(),
+            launch_id: "restart-ask".into(),
+            session_id: "capsule:restart-ask".into(),
+        })
+        .await;
     let (store, _, _) = plane
         .runtime()
         .instance_authority_plane()
@@ -968,6 +983,10 @@ async fn a_restart_shows_no_orphan_ask() {
     let pending = client
         .get(format!("{}/api/capability/pending", plane.url))
         .header("authorization", format!("Bearer {token}"))
+        .header(
+            "x-elastos-home-token",
+            inbox_token(&home.data, &home.owner, &home.proof),
+        )
         .send()
         .await
         .unwrap()
@@ -985,6 +1004,10 @@ async fn a_restart_shows_no_orphan_ask() {
     let pending = client
         .get(format!("{}/api/capability/pending", plane.url))
         .header("authorization", format!("Bearer {token}"))
+        .header(
+            "x-elastos-home-token",
+            inbox_token(&home.data, &home.owner, &home.proof),
+        )
         .send()
         .await
         .unwrap()
@@ -1689,6 +1712,10 @@ async fn a_grant_with_no_live_session_is_refused_on_the_plane() {
     let response = client
         .post(format!("{}/api/capability/grant", plane.url))
         .header("authorization", format!("Bearer {token}"))
+        .header(
+            "x-elastos-home-token",
+            inbox_token(&home.data, &home.owner, &home.proof),
+        )
         .json(&json!({"request_id": request.id.as_str(), "duration": "session"}))
         .send()
         .await
@@ -1860,29 +1887,41 @@ async fn the_owner_answer_is_refused_at_the_inbox_route() {
         ("guest", &guest_token, &guest.principal_id),
     ] {
         let (status, body) = post_inbox(&state, token, &action).await;
-        assert_eq!(status, 403, "{who}: {body}");
-        assert!(
-            body.contains("belongs to a different principal"),
+        assert_eq!(
+            status,
+            if who == "guest" { 403 } else { 409 },
             "{who}: {body}"
         );
-        assert!(body.contains(principal), "{who}: {body}");
-        assert!(body.contains("Notes"), "{who}: {body}");
         assert!(
-            !body.contains("the asking session has ended"),
+            body.contains(if who == "guest" {
+                crate::agents::OWNER_NOT_ADMIN
+            } else {
+                "that request is no longer pending"
+            }),
             "{who}: {body}"
         );
+        assert!(!body.contains("Notes"), "{who}: {body}");
+        assert!(!body.contains(principal), "{who}: {body}");
     }
     let ended_action = format!("capability-deny-request:agent:{}", ended.id.as_str());
     let (status, body) = post_inbox(&state, &owner_token, &ended_action).await;
     assert_eq!(status, 409, "{body}");
-    assert!(body.contains("the asking session has ended"), "{body}");
+    assert!(body.contains("that request is no longer pending"), "{body}");
     assert!(!body.contains("belongs to a different principal"), "{body}");
     let (status, body) = post_inbox(&state, &owner_token, &action).await;
     assert_eq!(status, 200, "{body}");
     plane.shutdown().await;
 }
 
-async fn http_approve(addr: &str, token: &str, request_id: &str) -> (u16, String) {
+async fn http_approve(data_dir: &Path, addr: &str, token: &str, request_id: &str) -> (u16, String) {
+    let step_up = super::super::gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
+        data_dir,
+        token,
+        "inbox",
+        "agent_ask.approve",
+        &json!({"request_id":request_id}),
+    )
+    .ok();
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/apps/inbox/actions"))
         .header("host", addr)
@@ -1892,6 +1931,7 @@ async fn http_approve(addr: &str, token: &str, request_id: &str) -> (u16, String
         .body(
             json!({
                 "action_id": format!("capability-approve-request:agent:{request_id}"),
+                "step_up_token": step_up,
             })
             .to_string(),
         )
@@ -1969,7 +2009,7 @@ async fn plant_pending(home: &Home, session: &str, agent_id: &str) -> String {
     runtime
         .insert_agent_session_for_test(crate::runtime::AgentSessionRecord {
             agent_id: agent_id.to_string(),
-            owner: home.owner.clone(),
+            owner: crate::agents::owner_of(&home.data, agent_id).unwrap(),
             host_cid: REGISTRY_CID.to_string(),
             launch_id: format!("launch-{session}"),
             session_id: session.to_string(),
@@ -1999,7 +2039,7 @@ async fn an_audit_failure_on_the_inbox_mints_nothing() {
     let request_id = plant_pending(&home, "capsule:audit-fail", &agent).await;
     let token = inbox_token(&home.data, &home.owner, &home.proof);
     super::seams::arm_grant_fault(&home.data, false);
-    let (status, body) = http_approve(&gateway.addr, &token, &request_id).await;
+    let (status, body) = http_approve(&home.data, &gateway.addr, &token, &request_id).await;
     assert_ne!(status, 200, "{body}");
     assert_eq!(body, "Nothing ran. Approve this ask again.");
     assert!(!body.contains(&home.data.display().to_string()), "{body}");
@@ -2025,7 +2065,7 @@ async fn a_crash_before_the_send_is_not_sent() {
     let request_id = plant_pending(&home, "capsule:crash-mint", &agent).await;
     let token = inbox_token(&home.data, &home.owner, &home.proof);
     super::seams::arm_grant_kind(&home.data, "before-send");
-    let (status, body) = http_approve(&gateway.addr, &token, &request_id).await;
+    let (status, body) = http_approve(&home.data, &gateway.addr, &token, &request_id).await;
     assert_ne!(status, 200, "{body}");
     assert!(body.contains("crash before the send"), "{body}");
     let rows = grant_audit(&home.data, &request_id);
@@ -2068,7 +2108,7 @@ async fn a_plane_refusal_signs_that_the_grant_was_not_given() {
     let gateway = Gateway::start(&home.data).await;
     let request_id = plant_pending(&home, "capsule:not-live-inbox", &agent).await;
     let token = inbox_token(&home.data, &home.owner, &home.proof);
-    let (status, body) = http_approve(&gateway.addr, &token, &request_id).await;
+    let (status, body) = http_approve(&home.data, &gateway.addr, &token, &request_id).await;
     assert_eq!(status, 409, "{body}");
     let rows = grant_audit(&home.data, &request_id);
     assert!(rows.iter().any(|row| row.1 == "approved"), "{rows:?}");
@@ -2087,8 +2127,8 @@ async fn two_inbox_approvals_mint_one_grant() {
     let session = home.launch(&agent, &dir).await;
     let request_id = plant_pending(&home, &session, &agent).await;
     let token = inbox_token(&home.data, &home.owner, &home.proof);
-    let first = http_approve(&gateway.addr, &token, &request_id);
-    let second = http_approve(&gateway.addr, &token, &request_id);
+    let first = http_approve(&home.data, &gateway.addr, &token, &request_id);
+    let second = http_approve(&home.data, &gateway.addr, &token, &request_id);
     let (left, right) = tokio::join!(first, second);
     let statuses = [left.0, right.0];
     assert!(
@@ -2427,7 +2467,7 @@ async fn a_crash_after_the_mint_is_unresolved_and_the_guest_file_stays() {
     let request_id = plant_pending(&home, &session, &agent).await;
     let token = inbox_token(&home.data, &home.owner, &home.proof);
     super::seams::arm_grant_kind(&home.data, "after-mint");
-    let (status, body) = http_approve(&gateway.addr, &token, &request_id).await;
+    let (status, body) = http_approve(&home.data, &gateway.addr, &token, &request_id).await;
     assert_ne!(status, 200, "{body}");
     assert!(body.contains("crash after the mint"), "{body}");
     assert!(usable_grant(&home.data, &request_id).await);
@@ -2475,7 +2515,7 @@ async fn a_failed_minted_row_is_unresolved_and_the_grant_stays() {
     let request_id = plant_pending(&home, &session, &agent).await;
     let token = inbox_token(&home.data, &home.owner, &home.proof);
     super::seams::arm_grant_kind(&home.data, "minted-row");
-    let (status, body) = http_approve(&gateway.addr, &token, &request_id).await;
+    let (status, body) = http_approve(&home.data, &gateway.addr, &token, &request_id).await;
     assert_ne!(status, 200, "{body}");
     assert!(body.contains("the minted row failed"), "{body}");
     let rows = grant_audit(&home.data, &request_id);
@@ -2516,7 +2556,7 @@ async fn a_plane_timeout_is_unresolved() {
     let request_id = plant_pending(&home, "capsule:timeout", &agent).await;
     let token = inbox_token(&home.data, &home.owner, &home.proof);
     super::seams::arm_grant_kind(&home.data, "timeout");
-    let (status, body) = http_approve(&gateway.addr, &token, &request_id).await;
+    let (status, body) = http_approve(&home.data, &gateway.addr, &token, &request_id).await;
     assert_ne!(status, 200, "{body}");
     assert!(body.contains("the plane timed out"), "{body}");
     let rows = grant_audit(&home.data, &request_id);
@@ -3208,7 +3248,8 @@ async fn demotion_stops_the_running_agent_and_closes_its_plans() {
     assert_eq!(seen, 200, "{summary}");
     assert!(!summary.contains("agent_plan"), "{summary}");
     assert!(!summary.contains("capability-request:agent:"), "{summary}");
-    let (answer, answer_body) = http_approve(&gateway.addr, &guest_inbox, ask.id.as_str()).await;
+    let (answer, answer_body) =
+        http_approve(&home.data, &gateway.addr, &guest_inbox, ask.id.as_str()).await;
     assert_eq!(answer, 403, "{answer_body}");
     assert_eq!(answer_body, crate::agents::OWNER_NOT_ADMIN);
     assert!(!store
@@ -4922,7 +4963,7 @@ async fn an_audit_failure_on_a_sent_grant_names_the_next_start() {
     let request_id = plant_pending(&home, "capsule:audit-sent", &agent).await;
     let token = inbox_token(&home.data, &home.owner, &home.proof);
     super::seams::arm_grant_kind(&home.data, "sent");
-    let (status, body) = http_approve(&gateway.addr, &token, &request_id).await;
+    let (status, body) = http_approve(&home.data, &gateway.addr, &token, &request_id).await;
     assert_ne!(status, 200, "{body}");
     assert_eq!(
         body,
@@ -6076,8 +6117,8 @@ async fn a_demotion_while_the_approval_waits_on_its_gate_refuses_it_by_name() {
     let request_id = plant_pending(&home, "capsule:gate-demote", &agent).await;
     let token = inbox_token(&home.data, &owner.principal_id, &owner.proof_binding_id);
     let pause = super::seams::arm_answer_gate_pause(&home.data);
-    let (addr, id) = (gateway.addr.clone(), request_id.clone());
-    let approve = tokio::spawn(async move { http_approve(&addr, &token, &id).await });
+    let (addr, id, data_dir) = (gateway.addr.clone(), request_id.clone(), home.data.clone());
+    let approve = tokio::spawn(async move { http_approve(&data_dir, &addr, &token, &id).await });
     tokio::time::timeout(Duration::from_secs(15), pause.entered.notified())
         .await
         .expect("the approval did not reach its gate");
@@ -6116,6 +6157,10 @@ async fn the_plane_refuses_a_grant_when_the_owner_is_not_an_admin() {
     let response = reqwest::Client::new()
         .post(format!("{}/api/capability/grant", gateway.agent_url))
         .header("authorization", format!("Bearer {shell}"))
+        .header(
+            "x-elastos-home-token",
+            inbox_token(&home.data, &owner.principal_id, &owner.proof_binding_id),
+        )
         .json(&json!({"request_id": request_id, "duration": "session"}))
         .send()
         .await
@@ -7015,4 +7060,362 @@ async fn a_failed_note_after_the_signed_ok_does_not_append_again() {
         "a rolled-off ok was appended again"
     );
     assert!(crate::agents::owed_stop_rows(&home.data).is_empty());
+}
+
+#[tokio::test]
+async fn route_gates_red_agent_approval_needs_step_up() {
+    let home = Home::open();
+    let agent = home.create_agent("Notes", "bafkreistepupgate");
+    let gateway = Gateway::start(&home.data).await;
+    register_live(&home, "capsule:stepupgate", &agent).await;
+    let request_id = plant_pending(&home, "capsule:stepupgate", &agent).await;
+    let token = inbox_token(&home.data, &home.owner, &home.proof);
+    let state = super::test_state(&home.data);
+    let (status, body) = post_inbox(
+        &state,
+        &token,
+        &format!("capability-approve-request:agent:{request_id}"),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(grant_audit(&home.data, &request_id).is_empty());
+    assert!(!usable_grant(&home.data, &request_id).await);
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn route_gates_red_plane_checks_signed_owner() {
+    let home = Home::open();
+    let agent = home.create_agent("Notes", "bafkreiownergate");
+    let gateway = Gateway::start(&home.data).await;
+    register_live(&home, "capsule:ownergate", &agent).await;
+    let request_id = plant_pending(&home, "capsule:ownergate", &agent).await;
+    let other = super::passkey_authority_with_name_role_credential(
+        &home.data,
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "ownergate-other",
+    );
+    let other_token = super::app_token_for_authority(&home.data, "inbox", &other);
+    let shell = shell_token(&gateway.agent_url, &gateway.secret).await;
+    let client = reqwest::Client::new();
+    let pending: Value = client
+        .get(format!("{}/api/capability/pending", gateway.agent_url))
+        .bearer_auth(&shell)
+        .header("x-elastos-home-token", &other_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending["requests"], json!([]), "{pending}");
+    let response = client
+        .post(format!("{}/api/capability/grant", gateway.agent_url))
+        .bearer_auth(&shell)
+        .header("x-elastos-home-token", &other_token)
+        .json(&json!({"request_id": request_id, "duration":"session"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    assert!(!usable_grant(&home.data, &request_id).await);
+    gateway.shutdown().await;
+}
+
+async fn memory_owner_routes(
+    home: &Home,
+    agent: &str,
+) -> (
+    axum::Router,
+    String,
+    Arc<elastos_runtime::capability::PendingRequestStore>,
+) {
+    use elastos_runtime::capability::{
+        CapabilityManager, CapabilityStore, PendingRequestStore, PolicyEvaluator,
+    };
+    let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+    let store = Arc::new(CapabilityStore::new());
+    let metrics = Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new());
+    let manager = Arc::new(CapabilityManager::new(
+        store.clone(),
+        audit.clone(),
+        metrics,
+    ));
+    let pending = Arc::new(PendingRequestStore::new(audit.clone()));
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(home.data.join("memory-storage"))
+                .await
+                .unwrap(),
+        ),
+        vec![],
+        None,
+    ));
+    let session = "capsule:memory-owner";
+    runtime
+        .insert_agent_session_for_test(crate::runtime::AgentSessionRecord {
+            agent_id: agent.into(),
+            owner: home.owner.clone(),
+            host_cid: REGISTRY_CID.into(),
+            launch_id: "memory-launch".into(),
+            session_id: session.into(),
+        })
+        .await;
+    runtime
+        .register_capsule(crate::runtime::RunningCapsuleInfo {
+            id: session.into(),
+            name: "memory-agent".into(),
+            status: crate::runtime::CAPSULE_RUNNING.into(),
+            capsule_type: elastos_common::CapsuleType::Wasm,
+            handle: None,
+            session_id: session.into(),
+            principal: Some(agent.into()),
+            cause: None,
+            ended_at: None,
+        })
+        .await;
+    let ask = pending
+        .create_request_with_reason(
+            elastos_runtime::session::SessionId::from_string(session),
+            elastos_runtime::capability::ResourceId::new("elastos://document/memory-note"),
+            elastos_runtime::capability::Action::Read,
+            "read a note".into(),
+        )
+        .await;
+    let app = axum::Router::new()
+        .route(
+            "/api/capability/pending",
+            axum::routing::get(crate::api::agent_plane::list_owner_pending),
+        )
+        .route(
+            "/api/capability/grant",
+            axum::routing::post(crate::api::agent_plane::grant_if_asker_is_live),
+        )
+        .layer(axum::Extension(runtime))
+        .layer(axum::Extension(Some(home.data.clone())))
+        .layer(axum::Extension(elastos_runtime::session::Session::new(
+            elastos_runtime::session::SessionType::Shell,
+            None,
+        )))
+        .with_state(crate::api::handlers::CapabilityState {
+            pending_store: pending.clone(),
+            capability_manager: manager,
+            capability_store: store,
+            policy_evaluator: Arc::new(PolicyEvaluator::new(
+                Box::new(elastos_runtime::capability::evaluator::ShellPassthroughVerifier),
+                audit,
+            )),
+            v2_guests: None,
+        });
+    (app, ask.id.to_string(), pending)
+}
+
+#[tokio::test]
+async fn route_gates_red_memory_pending_hides_another_owners_ask() {
+    use tower::ServiceExt;
+    let home = Home::open();
+    let agent = home.create_agent("Memory", "bafkreimemoryowner");
+    let (app, _, _) = memory_owner_routes(&home, &agent).await;
+    let other = super::passkey_authority_with_name_role_credential(
+        &home.data,
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "memory-other",
+    );
+    let token = super::app_token_for_authority(&home.data, "inbox", &other);
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/capability/pending")
+                .header("x-elastos-home-token", token)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let pending: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(pending["requests"], json!([]));
+}
+
+#[tokio::test]
+async fn route_gates_red_memory_grant_refuses_another_owner() {
+    use tower::ServiceExt;
+    let home = Home::open();
+    let agent = home.create_agent("Memory", "bafkreimemorygrant");
+    let (app, id, pending) = memory_owner_routes(&home, &agent).await;
+    let other = super::passkey_authority_with_name_role_credential(
+        &home.data,
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "memory-other-grant",
+    );
+    let token = super::app_token_for_authority(&home.data, "inbox", &other);
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/capability/grant")
+                .header("x-elastos-home-token", token)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"request_id":id,"duration":"session"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+    assert!(pending.get_request(&id).await.unwrap().is_pending());
+}
+
+#[tokio::test]
+async fn route_gates_red_memory_agent_approval_needs_step_up() {
+    let home = Home::open();
+    let token = inbox_token(&home.data, &home.owner, &home.proof);
+    let launch =
+        super::super::require_carried_home_launch_token(&home.data, &token, &["inbox"]).unwrap();
+    assert!(super::super::agent_ask_step_up(&home.data, &launch, None, "memory-ask").is_err());
+}
+
+#[tokio::test]
+async fn agent_ask_step_up_is_exact_and_single_use() {
+    let home = Home::open();
+    let token = inbox_token(&home.data, &home.owner, &home.proof);
+    let launch =
+        super::super::require_carried_home_launch_token(&home.data, &token, &["inbox"]).unwrap();
+    let step_up = super::super::gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
+        &home.data,
+        &token,
+        "inbox",
+        "agent_ask.approve",
+        &json!({"request_id":"bound-ask"}),
+    )
+    .unwrap();
+    assert!(
+        super::super::agent_ask_step_up(&home.data, &launch, Some(&step_up), "another-ask")
+            .is_err()
+    );
+    assert!(
+        super::super::agent_ask_step_up(&home.data, &launch, Some(&step_up), "bound-ask").is_ok()
+    );
+    assert!(
+        super::super::agent_ask_step_up(&home.data, &launch, Some(&step_up), "bound-ask").is_err()
+    );
+}
+
+#[tokio::test]
+async fn memory_owner_routes_require_signed_context_and_admit_the_owner() {
+    use tower::ServiceExt;
+    let home = Home::open();
+    let agent = home.create_agent("Memory", "bafkreimemorysigned");
+    let (app, id, _) = memory_owner_routes(&home, &agent).await;
+    for header in [None, Some("bad")] {
+        for (method, path, body) in [
+            ("GET", "/api/capability/pending", String::new()),
+            (
+                "POST",
+                "/api/capability/grant",
+                json!({"request_id":id,"duration":"session"}).to_string(),
+            ),
+        ] {
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json");
+            if let Some(header) = header {
+                request = request.header("x-elastos-home-token", header);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(axum::body::Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        }
+    }
+    let token = inbox_token(&home.data, &home.owner, &home.proof);
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/capability/pending")
+                .header("x-elastos-home-token", &token)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let pending: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(pending["requests"][0]["request_id"], id);
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/capability/grant")
+                .header("x-elastos-home-token", &token)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"request_id":id,"duration":"session"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn agent_ask_http_refuses_missing_wrong_and_spent_proofs_without_audit() {
+    async fn answer(addr: &str, token: &str, id: &str, proof: Option<&str>) -> u16 {
+        reqwest::Client::new().post(format!("http://{addr}/api/apps/inbox/actions"))
+            .header("host", addr).header("origin", "null").header("x-elastos-home-token", token)
+            .json(&json!({"action_id":format!("capability-approve-request:agent:{id}"),"step_up_token":proof}))
+            .send().await.unwrap().status().as_u16()
+    }
+    let home = Home::open();
+    let agent = home.create_agent("Proof", "bafkreiproofbinding");
+    let gateway = Gateway::start(&home.data).await;
+    register_live(&home, "capsule:proof-binding", &agent).await;
+    let id = plant_pending(&home, "capsule:proof-binding", &agent).await;
+    let token = inbox_token(&home.data, &home.owner, &home.proof);
+    let wrong = super::super::gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
+        &home.data,
+        &token,
+        "inbox",
+        "agent_ask.approve",
+        &json!({"request_id":"another-ask"}),
+    )
+    .unwrap();
+    let spent = super::super::gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
+        &home.data,
+        &token,
+        "inbox",
+        "agent_ask.approve",
+        &json!({"request_id":id}),
+    )
+    .unwrap();
+    let launch =
+        super::super::require_carried_home_launch_token(&home.data, &token, &["inbox"]).unwrap();
+    super::super::agent_ask_step_up(&home.data, &launch, Some(&spent), &id).unwrap();
+    for proof in [None, Some(wrong.as_str()), Some(spent.as_str())] {
+        assert_eq!(answer(&gateway.addr, &token, &id, proof).await, 403);
+        assert!(grant_audit(&home.data, &id).is_empty());
+        assert!(!usable_grant(&home.data, &id).await);
+        let (pending, _, _) = crate::api::agent_plane::plane_runtime(&home.data)
+            .unwrap()
+            .instance_authority_plane()
+            .unwrap();
+        assert!(pending.get_request(&id).await.unwrap().is_pending());
+    }
+    let (status, body) = http_deny(&gateway.addr, &token, &id).await;
+    assert_eq!(status, 200, "{body}");
+    gateway.shutdown().await;
 }

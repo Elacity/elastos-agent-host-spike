@@ -497,6 +497,7 @@ pub(super) async fn home_summary(
         append_inbox_requests(
             &state,
             context,
+            HOME_CAPSULE_ID,
             wallet_approvals.approval_requests,
             &mut notifications,
         )
@@ -1571,16 +1572,12 @@ async fn home_attach_frame_shell(
     client: &reqwest::Client,
     api_url: &str,
     attach_secret: &str,
-    context: &HomeLaunchTokenContext,
+    launch_token: &str,
 ) -> anyhow::Result<String> {
-    let principal = context.principal_id();
     Ok(client
         .post(format!("{}/api/auth/attach", api_url))
-        .json(&serde_json::json!({
-            "secret": attach_secret,
-            "scope": "shell",
-            "principal": principal,
-        }))
+        .header("x-elastos-home-token", launch_token)
+        .json(&serde_json::json!({"secret": attach_secret, "scope": "shell"}))
         .send()
         .await?
         .error_for_status()?
@@ -1630,6 +1627,7 @@ async fn frame_shell(
     api_url: &str,
     secret: &str,
     context: &HomeLaunchTokenContext,
+    sign_launch: impl FnOnce() -> anyhow::Result<String>,
 ) -> Option<(reqwest::Client, String)> {
     let prefix = frame_runtime_prefix(api_url, secret);
     let key = format!("{prefix}{}", context.principal_id());
@@ -1665,7 +1663,8 @@ async fn frame_shell(
         }
         FrameLookup::Mint(client, guard) => (client, guard),
     };
-    let token = home_attach_frame_shell(&client, api_url, secret, context)
+    let launch_token = sign_launch().ok()?;
+    let token = home_attach_frame_shell(&client, api_url, secret, &launch_token)
         .await
         .ok();
     if let Some(token) = &token {
@@ -1811,9 +1810,11 @@ pub(super) async fn testing_frame_shell_for_session(
         "grant",
         crate::auth::PrincipalKind::Human,
     );
-    frame_shell(api_url, secret, &context)
-        .await
-        .map(|(_, token)| token)
+    frame_shell(api_url, secret, &context, || {
+        Ok("test-frame-launch-context".to_string())
+    })
+    .await
+    .map(|(_, token)| token)
 }
 
 async fn frame_bytes(mut response: reqwest::Response) -> Vec<u8> {
@@ -1894,7 +1895,11 @@ async fn managed_frame_nodes(
         return Vec::new();
     };
     let principal = context.principal_id();
-    let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, context).await
+    let Some((client, shell)) =
+        frame_shell(&coords.api_url, &coords.attach_secret, context, || {
+            issue_home_launch_token_with_context(data_dir, HOME_CAPSULE_ID, context)
+        })
+        .await
     else {
         return Vec::new();
     };
@@ -1904,7 +1909,10 @@ async fn managed_frame_nodes(
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
             let Some((client, shell)) =
-                frame_shell(&coords.api_url, &coords.attach_secret, context).await
+                frame_shell(&coords.api_url, &coords.attach_secret, context, || {
+                    issue_home_launch_token_with_context(data_dir, HOME_CAPSULE_ID, context)
+                })
+                .await
             else {
                 return Vec::new();
             };
@@ -6520,6 +6528,7 @@ async fn home_realtime_snapshot(
     append_inbox_requests(
         state,
         context,
+        HOME_CAPSULE_ID,
         wallet_approvals.approval_requests,
         &mut notifications,
     )

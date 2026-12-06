@@ -2,6 +2,7 @@
 use super::*;
 use axum::http::{header::HOST, Method};
 use std::collections::BTreeSet;
+use std::sync::Mutex;
 
 #[derive(Clone, Default)]
 pub(super) struct GatewayFrontDoor {
@@ -130,6 +131,118 @@ pub(super) fn cli_mint_request_origin_allowed(headers: &HeaderMap) -> bool {
     }
 }
 
+/// A middleware-issued admission is carried to the handler, so the same
+/// request consumes its quota once. Only this module can construct the mark.
+#[derive(Clone)]
+pub(super) struct LocalRequestAdmission {
+    home: PathBuf,
+    peer: std::net::IpAddr,
+    bucket: usize,
+}
+
+#[derive(Default)]
+struct LocalRequestLimiter {
+    peers: std::collections::BTreeMap<
+        (PathBuf, std::net::IpAddr),
+        [std::collections::VecDeque<std::time::Instant>; 2],
+    >,
+}
+
+impl LocalRequestLimiter {
+    fn admit(
+        &mut self,
+        home: PathBuf,
+        peer: std::net::IpAddr,
+        bucket: usize,
+        now: std::time::Instant,
+    ) -> Result<(), u64> {
+        const WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
+        self.peers.retain(|_, windows| {
+            for starts in windows.iter_mut() {
+                while starts
+                    .front()
+                    .is_some_and(|start| now.saturating_duration_since(*start) >= WINDOW)
+                {
+                    starts.pop_front();
+                }
+            }
+            windows.iter().any(|starts| !starts.is_empty())
+        });
+        let key = (home, peer);
+        if !self.peers.contains_key(&key) && self.peers.len() >= 256 {
+            return Err(300);
+        }
+        let starts = &mut self.peers.entry(key).or_default()[bucket];
+        if starts.len() >= 4 {
+            let wait = WINDOW.saturating_sub(now.saturating_duration_since(starts[0]));
+            return Err(wait.as_secs() + u64::from(wait.subsec_nanos() != 0));
+        }
+        starts.push_back(now);
+        Ok(())
+    }
+}
+
+/// Socket identity owns local request registration. Forwarded headers have
+/// no role. The table and each peer's independent request pools are bounded.
+pub(super) fn admit_local_request(
+    data_dir: &FsPath,
+    peer: Option<std::net::SocketAddr>,
+    path: &str,
+    carried: Option<&LocalRequestAdmission>,
+) -> Result<LocalRequestAdmission, Box<Response>> {
+    let peer = peer
+        .map(|peer| peer.ip().to_canonical())
+        .filter(|ip| ip.is_loopback())
+        .ok_or_else(|| {
+            Box::new(
+                (
+                    StatusCode::FORBIDDEN,
+                    "local request requires a loopback peer",
+                )
+                    .into_response(),
+            )
+        })?;
+    let bucket = match path {
+        "/api/home/cli-mint/request" => 0,
+        "/api/home/publisher-trust/request" => 1,
+        _ => {
+            return Err(Box::new(
+                (StatusCode::FORBIDDEN, "unknown local request").into_response(),
+            ))
+        }
+    };
+    let home = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if carried.is_some_and(|mark| mark.home == home && mark.peer == peer && mark.bucket == bucket) {
+        return Ok(LocalRequestAdmission { home, peer, bucket });
+    }
+    static LIMITER: std::sync::OnceLock<Mutex<LocalRequestLimiter>> = std::sync::OnceLock::new();
+    let mut limiter = LIMITER
+        .get_or_init(|| Mutex::new(LocalRequestLimiter::default()))
+        .lock()
+        .map_err(|_| {
+            Box::new(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "local request admission is unavailable",
+                )
+                    .into_response(),
+            )
+        })?;
+    limiter
+        .admit(home.clone(), peer, bucket, std::time::Instant::now())
+        .map_err(|seconds| {
+            Box::new(
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", seconds.to_string())],
+                    "Too many local requests. Try again later.",
+                )
+                    .into_response(),
+            )
+        })?;
+    Ok(LocalRequestAdmission { home, peer, bucket })
+}
+
 fn cli_mint_request(path: &str, method: &Method, headers: &HeaderMap) -> bool {
     method == Method::POST
         && matches!(
@@ -209,7 +322,7 @@ pub(super) fn public_publisher_bootstrap(
 pub(super) async fn gateway_admission(
     State(state): State<GatewayState>,
     Extension(frontdoor): Extension<GatewayFrontDoor>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let headers = request.headers();
@@ -326,6 +439,7 @@ pub(super) async fn gateway_admission(
     // and the waiting list stay on the launch gate.
     let mut browser_launch_renewal = None;
     let cli_mint_request = cli_mint_request(path, method, headers);
+
     // The wallet attempt and WalletConnect transport routes skip this gate;
     // each checks its own admission, and the launch-token binding they reach
     // refuses an agent principal.
@@ -383,6 +497,23 @@ pub(super) async fn gateway_admission(
     }
     let private_wallet = path.starts_with("/api/auth/wallet") || wallet_attempt;
     let opaque = origin == Some("null");
+    if method == Method::POST
+        && matches!(
+            path,
+            "/api/home/cli-mint/request" | "/api/home/publisher-trust/request"
+        )
+    {
+        let peer = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|peer| peer.0);
+        let admitted = match admit_local_request(&state.data_dir, peer, path, None) {
+            Ok(admitted) => admitted,
+            Err(response) => return *response,
+        };
+        request.extensions_mut().insert(admitted);
+    }
+
     let mut response = if let Some(response) = browser_launch_renewal {
         response
     } else {
@@ -403,4 +534,53 @@ pub(super) async fn gateway_admission(
         );
     }
     response
+}
+
+#[cfg(test)]
+mod local_request_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn local_request_pools_are_bounded_separate_and_expire() {
+        let mut limiter = LocalRequestLimiter::default();
+        let now = Instant::now();
+        let peer = "127.0.0.1".parse().unwrap();
+        for bucket in 0..2 {
+            for _ in 0..4 {
+                assert!(limiter
+                    .admit(PathBuf::from("home-a"), peer, bucket, now)
+                    .is_ok());
+            }
+            assert_eq!(
+                limiter.admit(PathBuf::from("home-a"), peer, bucket, now),
+                Err(300)
+            );
+        }
+        assert!(limiter.admit(PathBuf::from("home-b"), peer, 0, now).is_ok());
+        for address in 2..=255u32 {
+            assert!(limiter
+                .admit(
+                    PathBuf::from("home-a"),
+                    std::net::Ipv4Addr::from(0x7f00_0000 + address).into(),
+                    0,
+                    now
+                )
+                .is_ok());
+        }
+        assert_eq!(limiter.peers.len(), 256);
+        assert_eq!(
+            limiter.admit(PathBuf::from("home-c"), peer, 0, now),
+            Err(300)
+        );
+        assert!(limiter
+            .admit(
+                PathBuf::from("home-c"),
+                peer,
+                0,
+                now + Duration::from_secs(300)
+            )
+            .is_ok());
+        assert_eq!(limiter.peers.len(), 1);
+    }
 }

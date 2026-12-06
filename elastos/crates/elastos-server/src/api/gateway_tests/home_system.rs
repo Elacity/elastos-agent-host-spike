@@ -133,7 +133,7 @@ async fn home_frame_comes_from_the_managed_runtime() {
     ));
     let secret = "frame-attach";
     let (api_url, runtime_task, frame_shells, _frame_audit, _sessions) =
-        spawn_frame_runtime(runtime, secret).await;
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
 
@@ -390,6 +390,7 @@ fn write_frame_coords_at(dir: &std::path::Path, api_url: &str, secret: &str, pid
 
 #[cfg(unix)]
 async fn spawn_frame_runtime(
+    data_dir: &std::path::Path,
     runtime: Arc<crate::runtime::Runtime>,
     secret: &str,
 ) -> (
@@ -413,6 +414,7 @@ async fn spawn_frame_runtime(
             session_registry: sessions.clone(),
             secret: secret.to_string(),
             shells: shells.clone(),
+            data_dir: Some(data_dir.to_path_buf()),
         });
     let app = Router::new()
         .route("/api/health", get(crate::api::routes::health))
@@ -483,7 +485,8 @@ async fn a_frame_poll_that_gets_401_attaches_once_more() {
         None,
     ));
     let secret = "frame-attach-401";
-    let (api_url, task, shells, audit, sessions) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, task, shells, audit, sessions) =
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
     let (status, body) = frame_body(&app, &owner.home_token, "app=app-frame").await;
@@ -514,7 +517,8 @@ async fn a_thousand_frame_polls_keep_one_shell_and_a_restart_mints_once() {
         None,
     ));
     let secret = "frame-attach-poll";
-    let (api_url, task, shells, audit, _sessions) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, task, shells, audit, _sessions) =
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
     let (first_status, second_status) = tokio::join!(
@@ -572,7 +576,7 @@ async fn a_thousand_frame_polls_keep_one_shell_and_a_restart_mints_once() {
         None,
     ));
     let (next_url, next_task, next_shells, next_audit, _next_sessions) =
-        spawn_frame_runtime(restarted, "frame-attach-next").await;
+        spawn_frame_runtime(dir.path(), restarted, "frame-attach-next").await;
     write_frame_coords(dir.path(), &next_url, "frame-attach-next");
     for _ in 0..2 {
         let (status, body) = frame_body(&app, &owner.home_token, "app=app-frame").await;
@@ -599,7 +603,7 @@ async fn a_thousand_frame_polls_keep_one_shell_and_a_restart_mints_once() {
         None,
     ));
     let (evict_url, evict_task, evict_shells, _, _) =
-        spawn_frame_runtime(third, "frame-attach-evict").await;
+        spawn_frame_runtime(dir.path(), third, "frame-attach-evict").await;
     evict_shells.note_frame("not-a-session", "person");
     let missed = reqwest::Client::new()
         .get(format!("{evict_url}/api/residents/frame?app=a&principal=p"))
@@ -790,20 +794,21 @@ async fn an_evicted_frame_shell_gets_401_and_the_poll_attaches_once() {
         None,
     ));
     let secret = "frame-attach-evict-shell";
-    let (api_url, task, shells, audit, _sessions) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, task, shells, audit, _sessions) =
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
     let (status, body) = frame_body(&app, &owner.home_token, "app=kept").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let old = shells.frame_tokens()[0].clone();
     let client = reqwest::Client::new();
-    for n in 0..crate::api::handlers::attach::FRAME_SHELL_CAP {
+    for _ in 0..crate::api::handlers::attach::FRAME_SHELL_CAP {
         client
             .post(format!("{api_url}/api/auth/attach"))
+            .header("x-elastos-home-token", &owner.home_token)
             .json(&json!({
                 "secret": secret,
                 "scope": "shell",
-                "principal": format!("person:local:other-{n}"),
             }))
             .send()
             .await
@@ -872,7 +877,8 @@ async fn thirty_three_principals_each_get_their_frame_again() {
         Some(provider.clone()),
     ));
     let secret = "frame-thirty-three";
-    let (api_url, task, shells, audit, sessions) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, task, shells, audit, sessions) =
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
     let query = format!("app={app_id}");
@@ -982,7 +988,8 @@ async fn ordinary_attaches_do_not_change_a_frame_answer() {
         Some(provider.clone()),
     ));
     let secret = "frame-ordinary-attach";
-    let (api_url, task, shells, _audit, _sessions) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, task, shells, _audit, _sessions) =
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
     let query = format!("app={app_id}");
@@ -1033,13 +1040,13 @@ async fn ordinary_attaches_do_not_change_a_frame_answer() {
     assert_eq!(first_ordinary, last_ordinary);
     assert_eq!(first_ordinary.0, StatusCode::FORBIDDEN);
     assert_eq!(first_ordinary.1, "shell has no frame principal");
-    for n in 0..9 {
+    for _ in 0..9 {
         client
             .post(format!("{api_url}/api/auth/attach"))
+            .header("x-elastos-home-token", &owner.home_token)
             .json(&json!({
                 "secret": secret,
                 "scope": "shell",
-                "principal": format!("person:local:frame-{n}"),
             }))
             .send()
             .await
@@ -17585,6 +17592,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
             session_registry: sessions,
             secret: "document-fixture".into(),
             shells: Default::default(),
+            data_dir: None,
         });
     let server = Router::new()
         .route("/api/health", get(crate::api::routes::health))

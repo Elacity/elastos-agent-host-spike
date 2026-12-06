@@ -35,6 +35,7 @@ pub(super) async fn inbox_summary(
     append_inbox_requests(
         &state,
         &context,
+        INBOX_CAPSULE_ID,
         wallet_approvals.approval_requests,
         &mut notifications,
     )
@@ -74,6 +75,7 @@ pub(super) async fn inbox_summary(
 pub(super) async fn append_inbox_requests(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
+    actor: &str,
     wallet_approvals: Vec<SystemWalletApprovalSummary>,
     notifications: &mut HomeNotificationsSummary,
 ) {
@@ -145,7 +147,7 @@ pub(super) async fn append_inbox_requests(
         wallet_approvals,
         crate::public_metadata_consent::public_metadata_offered(&state.data_dir),
     );
-    let (home_asks, agent_asks) = live_pending(&state.data_dir).await;
+    let (home_asks, agent_asks) = live_pending(&state.data_dir, context, actor).await;
     // Runtime capability requests are the admin's to answer.
     if ensure_admin_context(&state.data_dir, context).is_ok() {
         if let Some(card) = gateway_update_notice::notification(&state.data_dir, context).await {
@@ -200,7 +202,14 @@ pub(crate) async fn inbox_request_entries_for_test(
         kind,
     );
     let mut notifications = HomeNotificationsSummary::default();
-    append_inbox_requests(&state, &context, Vec::new(), &mut notifications).await;
+    append_inbox_requests(
+        &state,
+        &context,
+        INBOX_CAPSULE_ID,
+        Vec::new(),
+        &mut notifications,
+    )
+    .await;
     notifications
         .entries
         .into_iter()
@@ -402,16 +411,22 @@ async fn cached_shell(
 
 async fn read_pending(
     coords: &crate::runtime_control::RuntimeCoords,
+    owner_token: Option<&str>,
 ) -> anyhow::Result<Vec<RuntimeCapabilityPendingRequest>> {
     let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(2))
         .build()?;
+    let pending_request = |shell: &str| {
+        let request = client
+            .get(format!("{}/api/capability/pending", coords.api_url))
+            .header(AUTHORIZATION, format!("Bearer {shell}"));
+        match owner_token {
+            Some(token) => request.header("x-elastos-home-token", token),
+            None => request,
+        }
+    };
     let mut shell = cached_shell(&client, coords).await?;
-    let mut response = client
-        .get(format!("{}/api/capability/pending", coords.api_url))
-        .header(AUTHORIZATION, format!("Bearer {shell}"))
-        .send()
-        .await?;
+    let mut response = pending_request(&shell).send().await?;
     if response.status() == StatusCode::UNAUTHORIZED {
         if let Ok(mut map) = shell_cache().lock() {
             map.remove(&coords.api_url);
@@ -422,11 +437,7 @@ async fn read_pending(
         if let Ok(mut map) = shell_cache().lock() {
             map.insert(coords.api_url.clone(), shell.clone());
         }
-        response = client
-            .get(format!("{}/api/capability/pending", coords.api_url))
-            .header(AUTHORIZATION, format!("Bearer {shell}"))
-            .send()
-            .await?;
+        response = pending_request(&shell).send().await?;
     }
     Ok(response
         .error_for_status()?
@@ -437,6 +448,8 @@ async fn read_pending(
 
 async fn live_pending(
     data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    actor: &str,
 ) -> (
     Vec<RuntimeCapabilityPendingRequest>,
     Vec<RuntimeCapabilityPendingRequest>,
@@ -452,11 +465,16 @@ async fn live_pending(
     }
     retain_shell_urls(&keep);
     let home = rows_from(match home_coords {
-        Some(coords) => Some(read_pending(&coords).await),
+        Some(coords) => Some(read_pending(&coords, None).await),
         None => None,
     });
     let agent = rows_from(match agent_coords {
-        Some(coords) => Some(read_pending(&coords).await),
+        Some(coords) => Some(
+            match issue_home_launch_token_with_context(data_dir, actor, context) {
+                Ok(token) => read_pending(&coords, Some(&token)).await,
+                Err(error) => Err(error),
+            },
+        ),
         None => None,
     });
     (home, agent)
@@ -763,8 +781,9 @@ async fn dispatch_inbox_action(
         crate::jev_approval_lens::HOSTED_HTTP_APPROVE_PREFIX,
     ]
     .iter()
-    .any(|prefix| action_id.starts_with(prefix))
-        || action_id == WALLET_PRICE_HTTP_APPROVE_ACTION_ID
+    .any(|prefix| {
+        action_id.starts_with(prefix) && !action_id.starts_with("capability-approve-request:agent:")
+    }) || action_id == WALLET_PRICE_HTTP_APPROVE_ACTION_ID
         || action_id == CREATOR_CHANNELS_HTTP_APPROVE_ACTION_ID
         || action_id == MARKETPLACE_DIRECTORY_HTTP_APPROVE_ACTION_ID;
     let _approving_passkey = if positive {
@@ -987,7 +1006,14 @@ async fn dispatch_inbox_action(
             .strip_prefix("agent:")
             .filter(|id| !id.is_empty())
         {
-            return answer_agent_ask(data_dir, context.principal_id(), id, approve).await;
+            return answer_agent_ask(
+                data_dir,
+                launch,
+                action.step_up_token.as_deref(),
+                id,
+                approve,
+            )
+            .await;
         }
         return match approve {
             true => approve_runtime_capability_request(data_dir, request_id).await,
@@ -1287,6 +1313,7 @@ async fn decide_capability(
     coords: &crate::runtime_control::RuntimeCoords,
     request_id: &str,
     approve: bool,
+    owner_token: Option<&str>,
 ) -> anyhow::Result<String> {
     let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
@@ -1309,12 +1336,14 @@ async fn decide_capability(
             "Denied.",
         )
     };
-    let response = client
+    let request = client
         .post(format!("{}/api/capability/{path}", coords.api_url))
-        .header(AUTHORIZATION, format!("Bearer {shell}"))
-        .json(&body)
-        .send()
-        .await?;
+        .header(AUTHORIZATION, format!("Bearer {shell}"));
+    let request = match owner_token {
+        Some(token) => request.header("x-elastos-home-token", token),
+        None => request,
+    };
+    let response = request.json(&body).send().await?;
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -1338,7 +1367,7 @@ pub(super) async fn approve_runtime_capability_request(
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    decide_capability(&coords, request_id, true).await
+    decide_capability(&coords, request_id, true, None).await
 }
 
 pub(super) async fn deny_runtime_capability_request(
@@ -1348,19 +1377,43 @@ pub(super) async fn deny_runtime_capability_request(
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    decide_capability(&coords, request_id, false).await
+    decide_capability(&coords, request_id, false, None).await
+}
+
+pub(super) fn agent_ask_step_up(
+    data_dir: &std::path::Path,
+    launch: &RequiredHomeLaunchToken,
+    token: Option<&str>,
+    request_id: &str,
+) -> anyhow::Result<()> {
+    let token = token.ok_or_else(|| {
+        anyhow::anyhow!("fresh passkey verification is required to approve an agent ask")
+    })?;
+    consume_passkey_step_up_token(
+        data_dir,
+        token,
+        launch,
+        180,
+        "agent_ask.approve",
+        &serde_json::json!({"request_id": request_id}),
+    )?;
+    Ok(())
 }
 
 async fn answer_agent_ask(
     data_dir: &std::path::Path,
-    caller: &str,
+    launch: &RequiredHomeLaunchToken,
+    step_up_token: Option<&str>,
     request_id: &str,
     approve: bool,
 ) -> anyhow::Result<String> {
+    let caller = launch.context.principal_id();
+    let owner_token =
+        issue_home_launch_token_with_context(data_dir, INBOX_CAPSULE_ID, &launch.context)?;
     let coords = crate::api::agent_plane::live_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("agent runtime is not running"))?;
-    let pending = read_pending(&coords).await?;
+    let pending = read_pending(&coords, Some(&owner_token)).await?;
     let Some(ask) = pending.iter().find(|row| row.request_id == request_id) else {
         let person = crate::auth::stored_principal_record(data_dir, caller)
             .ok()
@@ -1369,7 +1422,7 @@ async fn answer_agent_ask(
         if person && !crate::agents::owner_is_admin_now(data_dir, caller)? {
             anyhow::bail!(crate::agents::OWNER_NOT_ADMIN);
         }
-        anyhow::bail!("that request is no longer pending");
+        anyhow::bail!("not_granted: that request is no longer pending");
     };
     if ask.agent_id.is_empty() {
         anyhow::bail!("the asking session has ended");
@@ -1386,13 +1439,13 @@ async fn answer_agent_ask(
     }
     if let Err(error) = crate::agents::stored_agent(data_dir, caller, &ask.agent_id) {
         let _ = sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied");
-        let _ = decide_capability(&coords, request_id, false).await;
+        let _ = decide_capability(&coords, request_id, false, Some(&owner_token)).await;
         return Err(error);
     }
     if ask.resource.starts_with("localhost://") && own_rest(&ask.resource, &agent.root).is_none() {
         sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied")
             .map_err(|error| super::inbox_audit_refusal(error, "Deny this ask again."))?;
-        decide_capability(&coords, request_id, false).await?;
+        decide_capability(&coords, request_id, false, Some(&owner_token)).await?;
         anyhow::bail!("a path outside the agent's own folder is not pending");
     }
     // One answer at a time, so two approvals of one ask mint one grant.
@@ -1406,12 +1459,13 @@ async fn answer_agent_ask(
     if !approve {
         sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied")
             .map_err(|error| super::inbox_audit_refusal(error, "Deny this ask again."))?;
-        return decide_capability(&coords, request_id, false).await;
+        return decide_capability(&coords, request_id, false, Some(&owner_token)).await;
     }
-    let again = read_pending(&coords).await?;
+    let again = read_pending(&coords, Some(&owner_token)).await?;
     let Some(row) = again.iter().find(|item| item.request_id == request_id) else {
         anyhow::bail!("not_granted: the grant was already given");
     };
+    agent_ask_step_up(data_dir, launch, step_up_token, request_id)?;
     // The signed approval exists before the mint. A crash before the send
     // leaves that row and no grant. `sent` is the marker that the request
     // left this process. After that marker, a crash, a timeout, or a failed
@@ -1438,6 +1492,7 @@ async fn answer_agent_ask(
         let _ = hurried
             .post(format!("{}/api/capability/grant", coords.api_url))
             .header(AUTHORIZATION, format!("Bearer {shell}"))
+            .header("x-elastos-home-token", &owner_token)
             .json(&serde_json::json!({
                 "request_id": request_id,
                 "duration": "session",
@@ -1455,7 +1510,7 @@ async fn answer_agent_ask(
         );
         anyhow::bail!("the plane timed out");
     }
-    match decide_capability(&coords, request_id, true).await {
+    match decide_capability(&coords, request_id, true, Some(&owner_token)).await {
         Err(error) if plane_refused(&error) => {
             revoke_capability(&coords, request_id).await;
             let _ = sign_agent_grant(

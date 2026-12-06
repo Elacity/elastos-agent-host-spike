@@ -223,9 +223,21 @@ struct MintRecord {
 }
 
 pub(super) async fn home_cli_mint_request(
+    State(state): State<GatewayState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    admitted: Option<Extension<gateway_frontdoor::LocalRequestAdmission>>,
     headers: HeaderMap,
     Json(input): Json<RequestBody>,
 ) -> Response {
+    if let Err(response) = gateway_frontdoor::admit_local_request(
+        &state.data_dir,
+        peer.map(|peer| peer.0),
+        "/api/home/cli-mint/request",
+        admitted.as_ref().map(|mark| &mark.0),
+    ) {
+        return *response;
+    }
+
     if !super::gateway_frontdoor::cli_mint_request_origin_allowed(&headers) {
         return mint_error(anyhow::anyhow!(REQUEST_ORIGIN_REFUSED));
     }

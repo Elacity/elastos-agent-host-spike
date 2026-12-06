@@ -141,9 +141,20 @@ fn request_origin(headers: &HeaderMap) -> anyhow::Result<()> {
 }
 pub(super) async fn request(
     State(state): State<GatewayState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    admitted: Option<Extension<gateway_frontdoor::LocalRequestAdmission>>,
     headers: HeaderMap,
     Json(input): Json<RequestBody>,
 ) -> Response {
+    if let Err(response) = gateway_frontdoor::admit_local_request(
+        &state.data_dir,
+        peer.map(|peer| peer.0),
+        "/api/home/publisher-trust/request",
+        admitted.as_ref().map(|mark| &mark.0),
+    ) {
+        return *response;
+    }
+
     blocking(move || {
         request_origin(&headers)?;
         let hash = secret_hash(&input.requester_secret)?;

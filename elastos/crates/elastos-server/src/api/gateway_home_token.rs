@@ -2142,7 +2142,9 @@ fn require_internal_shell_origin(headers: &HeaderMap) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn single_home_launch_token_header(headers: &HeaderMap) -> anyhow::Result<Option<String>> {
+pub(in crate::api) fn single_home_launch_token_header(
+    headers: &HeaderMap,
+) -> anyhow::Result<Option<String>> {
     let mut values = headers.get_all("x-elastos-home-token").iter();
     let Some(value) = values.next() else {
         return Ok(None);

@@ -1,6 +1,14 @@
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 
-use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
 use elastos_runtime::session::{SessionRegistry, SessionType};
 
 /// Frame shells this process keeps. The gateway frame slot uses this same cap.
@@ -75,6 +83,8 @@ pub struct AttachState {
     /// The expected secret (from runtime-coords.json).
     pub secret: String,
     pub shells: AttachShells,
+    /// Home authority store, or None when this endpoint serves ordinary attaches only.
+    pub data_dir: Option<PathBuf>,
 }
 
 #[derive(serde::Deserialize)]
@@ -84,21 +94,7 @@ pub struct AttachRequest {
     /// Requested scope: "shell" or "client" (default: "client").
     #[serde(default = "default_scope")]
     pub scope: String,
-    /// The principal a frame shell is bound to. Empty for every other attach.
-    ///
-    /// The holder of the attach secret, the reader of runtime-coords.json, can
-    /// POST any principal string. This handler stores that string on the new
-    /// shell token. AttachState carries the session registry, the secret, and
-    /// the shell notes. The session it creates is owned by the device DID
-    /// (`local_session_owner`). Home launch records and the Home person do not
-    /// reach this handler, so a principal those records would not name is
-    /// accepted. `home_attach_frame_shell` is the gateway mint: it posts only
-    /// the principal on the verified `HomeLaunchTokenContext`, and a caller of
-    /// that function cannot supply a different one. A later frame read with
-    /// the shell token returns the frame for the principal stored here. The
-    /// query principal is ignored. A second process that holds the same secret
-    /// can POST a principal these records do not name, and this handler
-    /// accepts that post.
+    /// Legacy input, ignored. A signed Home launch header binds a frame shell.
     #[serde(default)]
     pub principal: String,
 }
@@ -118,15 +114,42 @@ pub struct AttachResponse {
 /// Compares the posted secret with the process secret and returns a session token.
 pub async fn attach(
     State(state): State<AttachState>,
+    headers: HeaderMap,
     Json(body): Json<AttachRequest>,
 ) -> impl IntoResponse {
-    if body.secret != state.secret {
+    if !bool::from(
+        Sha256::digest(body.secret.as_bytes()).ct_eq(&Sha256::digest(state.secret.as_bytes())),
+    ) {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({"error": "invalid attach secret"})),
         )
             .into_response();
     }
+
+    let frame_principal = if headers.contains_key("x-elastos-home-token") {
+        let verified = (|| -> anyhow::Result<_> {
+            let dir = state
+                .data_dir
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("frame authority is unavailable"))?;
+            let token = crate::api::gateway::single_home_launch_token_header(&headers)?
+                .ok_or_else(|| anyhow::anyhow!("frame launch context is required"))?;
+            crate::api::gateway::require_carried_home_launch_token(
+                dir,
+                &token,
+                &[crate::api::gateway::HOME_CAPSULE_ID],
+            )
+        })();
+        match verified {
+            Ok(launch) => Some(launch.context.principal_id().to_string()),
+            Err(_) => {
+                return (StatusCode::FORBIDDEN, "invalid frame launch context").into_response()
+            }
+        }
+    } else {
+        None
+    };
 
     let session_type = match body.scope.as_str() {
         "shell" => SessionType::Shell,
@@ -137,10 +160,10 @@ pub async fn attach(
         .session_registry
         .create_session(session_type, None)
         .await;
-    if session.is_shell() && !body.principal.is_empty() {
+    if let Some(principal) = frame_principal.filter(|_| session.is_shell()) {
         // The dropped shell is a dead session. The next poll is 401 and
         // attaches once more. An ordinary shell is not in this list.
-        if let Some(old) = state.shells.note_frame(&session.token, &body.principal) {
+        if let Some(old) = state.shells.note_frame(&session.token, &principal) {
             state.session_registry.invalidate_session(&old).await;
         }
     }
@@ -167,10 +190,47 @@ mod tests {
             session_registry: Arc::new(SessionRegistry::new(Arc::new(AuditLog::new()))),
             secret: secret.to_string(),
             shells: AttachShells::default(),
+            data_dir: None,
         };
         Router::new()
             .route("/api/auth/attach", post(attach))
             .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn attach_ignores_body_principal() {
+        let shells = AttachShells::default();
+        let state = AttachState {
+            session_registry: Arc::new(SessionRegistry::new(Arc::new(AuditLog::new()))),
+            secret: "secret".to_string(),
+            shells: shells.clone(),
+            data_dir: None,
+        };
+        let app = Router::new()
+            .route("/api/auth/attach", post(attach))
+            .with_state(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/attach")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"secret":"secret","scope":"shell","principal":"someone-else"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            shells.frame_principal(body["token"].as_str().unwrap()),
+            None
+        );
     }
 
     #[tokio::test]
@@ -233,6 +293,106 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn frame_attach_requires_a_single_valid_home_context() {
+        use crate::api::gateway as home;
+        let dir = tempfile::tempdir().unwrap();
+        let context =
+            home::bind_device_session_grant(dir.path(), &[crate::api::gateway::HOME_CAPSULE_ID])
+                .unwrap();
+        let token = home::issue_home_launch_token_with_context(
+            dir.path(),
+            crate::api::gateway::HOME_CAPSULE_ID,
+            &context,
+        )
+        .unwrap();
+        let expired = home::issue_expired_home_launch_token_with_context(
+            dir.path(),
+            crate::api::gateway::HOME_CAPSULE_ID,
+            &context,
+        )
+        .unwrap();
+        let shells = AttachShells::default();
+        let state = AttachState {
+            session_registry: Arc::new(SessionRegistry::new(Arc::new(AuditLog::new()))),
+            secret: "secret".into(),
+            shells: shells.clone(),
+            data_dir: Some(dir.path().into()),
+        };
+        let app = Router::new()
+            .route("/api/auth/attach", post(attach))
+            .with_state(state);
+        for (header, duplicate, expected) in [
+            (&token[..], false, StatusCode::OK),
+            ("bad", false, StatusCode::FORBIDDEN),
+            (&expired[..], false, StatusCode::FORBIDDEN),
+            ("", false, StatusCode::FORBIDDEN),
+            (&token[..], true, StatusCode::FORBIDDEN),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/auth/attach")
+                .header("content-type", "application/json")
+                .header("x-elastos-home-token", header);
+            if duplicate {
+                request = request.header("x-elastos-home-token", header);
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    request
+                        .body(Body::from(
+                            r#"{"secret":"secret","scope":"shell","principal":"body-principal"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    shells
+                        .frame_principal(body["token"].as_str().unwrap())
+                        .as_deref(),
+                    Some(context.principal_id())
+                );
+            }
+        }
+        for secret in ["", "s", "secret-with-extra-length"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/attach")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::json!({"secret":secret}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let response = test_router("secret")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/attach")
+                    .header("content-type", "application/json")
+                    .header("x-elastos-home-token", token)
+                    .body(Body::from(r#"{"secret":"secret","scope":"shell"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
     /// Verify that the attach route works when merged with other routers
     /// that have auth middleware. This catches the routing bug where
     /// auth middleware intercepts the public attach endpoint.
@@ -247,6 +407,7 @@ mod tests {
             session_registry: registry.clone(),
             secret: "the-secret".to_string(),
             shells: AttachShells::default(),
+            data_dir: None,
         };
         let attach_routes = Router::new()
             .route("/api/auth/attach", post(attach))

@@ -304,6 +304,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             session_registry: session_registry.clone(),
             secret,
             shells: attach_shells.clone(),
+            data_dir: data_dir.clone(),
         };
         Router::new()
             .route("/api/auth/attach", post(handlers::attach::attach))
