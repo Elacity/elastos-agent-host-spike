@@ -446,7 +446,12 @@ pub(super) async fn home_summary(
             {
                 return home_error_response(err);
             }
-            let browser_state = match home_browser_state(&state.data_dir, context) {
+            let browser_state = {
+                let data = state.data_dir.clone();
+                let context = context.clone();
+                blocking_capsule_inventory(move || home_browser_state(&data, &context)).await
+            };
+            let browser_state = match browser_state {
                 Ok(state) => state,
                 Err(err) => return home_error_response(err),
             };
@@ -473,7 +478,7 @@ pub(super) async fn home_summary(
         };
 
     let mut notifications = home_state.notifications;
-    let capsule_catalog = capsule_catalog_summary(&state.data_dir);
+    let capsule_catalog = capsule_catalog_summary_async(&state.data_dir).await;
     let active_shell = match home_active_shell_summary_from_catalog(
         &state.data_dir,
         context.as_ref(),
@@ -1532,21 +1537,63 @@ type FlightMap = Mutex<Vec<(String, Arc<FrameFlight>)>>;
 struct FrameSlot {
     client: reqwest::Client,
     shells: Vec<(String, String)>,
+    /// Each cached shell's key with every sign-in session it was handed to.
+    served: Vec<(String, String)>,
+    /// The latest sessions an auth commit ended. A mint or a cache hit that
+    /// raced that commit finds its session here and is not cached.
+    ended: std::collections::VecDeque<String>,
     prefix: String,
+}
+
+/// Sessions one cached shell may be handed to before it is minted afresh.
+const FRAME_SHELL_SESSIONS_CAP: usize = 64;
+/// Ended sessions kept to catch a mint that raced their end.
+const FRAME_SHELL_ENDED_CAP: usize = 256;
+
+impl FrameSlot {
+    /// Records that `session` holds the cached shell under `key`. A shell
+    /// handed to a session that already ended, or to the cap of sessions,
+    /// leaves the cache instead, so no cached shell is held by a session the
+    /// commit hook cannot see.
+    fn served_to(&mut self, key: &str, session: &str) {
+        if !self.shells.iter().any(|(saved, _)| saved == key) {
+            return;
+        }
+        let held = self.served.iter().filter(|(saved, _)| saved == key);
+        if held.clone().any(|(_, served)| served == session) {
+            return;
+        }
+        if held.count() >= FRAME_SHELL_SESSIONS_CAP || self.ended.iter().any(|s| s == session) {
+            self.shells.retain(|(saved, _)| saved != key);
+            self.forget_dropped();
+            return;
+        }
+        self.served.push((key.to_string(), session.to_string()));
+    }
+
+    /// Forgets the sessions of shells no longer cached.
+    fn forget_dropped(&mut self) {
+        let shells = &self.shells;
+        self.served
+            .retain(|(key, _)| shells.iter().any(|(saved, _)| saved == key));
+    }
 }
 
 #[cfg(test)]
 static FRAME_FLIGHT_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn frame_slot() -> &'static tokio::sync::Mutex<FrameSlot> {
-    static SLOT: OnceLock<tokio::sync::Mutex<FrameSlot>> = OnceLock::new();
+/// Never held across an await, so an auth commit can drop shells synchronously.
+fn frame_slot() -> &'static Mutex<FrameSlot> {
+    static SLOT: OnceLock<Mutex<FrameSlot>> = OnceLock::new();
     SLOT.get_or_init(|| {
-        tokio::sync::Mutex::new(FrameSlot {
+        Mutex::new(FrameSlot {
             client: crate::tls_provider::reqwest_client_builder()
                 .timeout(elastos_compute::providers::V2_FRAME_ROUTE_DEADLINE)
                 .build()
                 .unwrap_or_else(|_| crate::tls_provider::reqwest_client()),
             shells: Vec::new(),
+            served: Vec::new(),
+            ended: std::collections::VecDeque::new(),
             prefix: String::new(),
         })
     })
@@ -1558,7 +1605,6 @@ fn frame_flights() -> &'static FlightMap {
 }
 
 struct FlightGuard {
-    key: String,
     flight: Arc<FrameFlight>,
 }
 
@@ -1566,7 +1612,8 @@ impl Drop for FlightGuard {
     fn drop(&mut self) {
         let mut flights = frame_flights().lock().expect("flights");
         let before = flights.len();
-        flights.retain(|(saved, _)| saved != &self.key);
+        // This flight only: a later flight for the same key stays.
+        flights.retain(|(_, flight)| !Arc::ptr_eq(flight, &self.flight));
         if flights.len() != before {
             self.flight.0.notify_waiters();
         }
@@ -1610,6 +1657,43 @@ async fn home_attach_frame_shell(
         .token)
 }
 
+enum FrameLookup {
+    Cached(reqwest::Client, String),
+    InFlight(reqwest::Client, Arc<FrameFlight>),
+    Mint(reqwest::Client, FlightGuard),
+}
+
+/// The cached shell, the mint already in flight, or a new flight to mint. The
+/// frame slot lock stays inside this synchronous step.
+fn frame_lookup(prefix: &str, key: &str, session: &str) -> FrameLookup {
+    let mut slot = frame_slot().lock().expect("frame shells");
+    if slot.prefix != prefix {
+        slot.shells.clear();
+        slot.served.clear();
+        slot.prefix = prefix.to_string();
+        for (_, flight) in std::mem::take(&mut *frame_flights().lock().expect("flights")) {
+            flight.0.notify_waiters();
+        }
+    }
+    let client = slot.client.clone();
+    if let Some(token) = slot
+        .shells
+        .iter()
+        .find(|(saved, _)| saved == key)
+        .map(|(_, token)| token.clone())
+    {
+        slot.served_to(key, session);
+        return FrameLookup::Cached(client, token);
+    }
+    let mut flights = frame_flights().lock().expect("flights");
+    if let Some((_, flight)) = flights.iter().find(|(saved, _)| saved == key) {
+        return FrameLookup::InFlight(client, Arc::clone(flight));
+    }
+    let flight = Arc::new((tokio::sync::Notify::new(), Mutex::new(None)));
+    flights.push((key.to_string(), Arc::clone(&flight)));
+    FrameLookup::Mint(client, FlightGuard { flight })
+}
+
 async fn frame_shell(
     api_url: &str,
     secret: &str,
@@ -1617,70 +1701,53 @@ async fn frame_shell(
 ) -> Option<(reqwest::Client, String)> {
     let prefix = frame_runtime_prefix(api_url, secret);
     let key = format!("{prefix}{}", context.principal_id());
-    let client;
-    let guard;
-    {
-        let mut slot = frame_slot().lock().await;
-        if slot.prefix != prefix {
-            slot.shells.clear();
-            slot.prefix = prefix.clone();
-            for (_, flight) in std::mem::take(&mut *frame_flights().lock().expect("flights")) {
-                flight.0.notify_waiters();
-            }
-        }
-        if let Some((_, token)) = slot.shells.iter().find(|(saved, _)| saved == &key) {
-            return Some((slot.client.clone(), token.clone()));
-        }
-        client = slot.client.clone();
-        let existing = frame_flights()
-            .lock()
-            .expect("flights")
-            .iter()
-            .find(|(saved, _)| saved == &key)
-            .map(|(_, flight)| Arc::clone(flight));
-        if let Some(flight) = existing {
+    let session = context.session_id();
+    let (client, guard) = match frame_lookup(&prefix, &key, session) {
+        FrameLookup::Cached(client, token) => return Some((client, token)),
+        FrameLookup::InFlight(client, flight) => {
+            // Enabled before the settled check, so a finish in between still wakes it.
             let notified = flight.0.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            // This flight, not the key: a later flight for the same key does
+            // not keep this waiter asleep.
             let settled = flight.1.lock().expect("frame").is_some()
-                || frame_flights()
+                || !frame_flights()
                     .lock()
                     .expect("flights")
                     .iter()
-                    .all(|(saved, _)| saved != &key);
+                    .any(|(_, held)| Arc::ptr_eq(held, &flight));
             #[cfg(test)]
             FRAME_FLIGHT_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            drop(slot);
             if !settled {
                 notified.await;
             }
             let found = flight.1.lock().expect("frame").clone().flatten();
+            if found.is_some() {
+                frame_slot()
+                    .lock()
+                    .expect("frame shells")
+                    .served_to(&key, session);
+            }
             return found.map(|token| (client, token));
         }
-        let flight = Arc::new((tokio::sync::Notify::new(), Mutex::new(None)));
-        frame_flights()
-            .lock()
-            .expect("flights")
-            .push((key.clone(), Arc::clone(&flight)));
-        guard = FlightGuard {
-            key: key.clone(),
-            flight,
-        };
-    }
+        FrameLookup::Mint(client, guard) => (client, guard),
+    };
     let token = home_attach_frame_shell(&client, api_url, secret, context)
         .await
         .ok();
-    let mut slot = frame_slot().lock().await;
-    if slot.prefix == prefix {
-        if let Some(token) = &token {
+    if let Some(token) = &token {
+        let mut slot = frame_slot().lock().expect("frame shells");
+        if slot.prefix == prefix {
             slot.shells.retain(|(saved, _)| saved != &key);
             let room = crate::api::handlers::attach::FRAME_SHELL_CAP - 1;
             let drop_n = slot.shells.len().saturating_sub(room);
             slot.shells.drain(0..drop_n);
             slot.shells.push((key.clone(), token.clone()));
+            slot.forget_dropped();
+            slot.served_to(&key, session);
         }
     }
-    drop(slot);
     *guard.flight.1.lock().expect("frame") = Some(token.clone());
     drop(guard);
     token.map(|token| (client, token))
@@ -1688,28 +1755,78 @@ async fn frame_shell(
 
 async fn drop_frame_shell(api_url: &str, secret: &str, principal: &str) {
     let key = frame_key(api_url, secret, principal);
-    frame_slot()
-        .lock()
-        .await
-        .shells
-        .retain(|(saved, _)| saved != &key);
+    let mut slot = frame_slot().lock().expect("frame shells");
+    slot.shells.retain(|(saved, _)| saved != &key);
+    slot.forget_dropped();
 }
 
 /// Forgets every cached frame shell of `principal`. A sign-out, a session
 /// revoke, and a passkey revoke call this, so a window whose session ended
 /// leaves no attach token behind. Another window of that person mints again.
 pub(in crate::api) async fn drop_frame_shells_for(principal: &str) {
-    let mut slot = frame_slot().lock().await;
+    let mut slot = frame_slot().lock().expect("frame shells");
     let prefix = slot.prefix.clone();
     slot.shells
         .retain(|(saved, _)| saved.strip_prefix(prefix.as_str()) != Some(principal));
+    slot.forget_dropped();
+}
+
+/// The auth commit hook. Every commit that ends sign-in sessions calls this
+/// with their ids before any later step can fail. A cached shell handed to
+/// any of them is forgotten, so a window whose session ended leaves no attach
+/// token behind, whichever route ended it.
+pub(crate) fn drop_frame_shells_served_to(ended_sessions: &[&str]) {
+    if ended_sessions.is_empty() {
+        return;
+    }
+    let mut slot = frame_slot().lock().expect("frame shells");
+    for session in ended_sessions {
+        if slot.ended.len() >= FRAME_SHELL_ENDED_CAP {
+            slot.ended.pop_front();
+        }
+        slot.ended.push_back((*session).to_string());
+    }
+    let ended: Vec<String> = slot
+        .served
+        .iter()
+        .filter(|(_, session)| ended_sessions.contains(&session.as_str()))
+        .map(|(key, _)| key.clone())
+        .collect();
+    if ended.is_empty() {
+        return;
+    }
+    slot.shells.retain(|(saved, _)| !ended.contains(saved));
+    slot.forget_dropped();
+}
+
+/// Caches a frame shell for `principal` under the current Runtime prefix, as a
+/// served frame would, and returns its key.
+#[cfg(test)]
+pub(crate) async fn seed_frame_shell_for_test(principal: &str) -> String {
+    let mut slot = frame_slot().lock().expect("frame shells");
+    let key = format!("{}{principal}", slot.prefix);
+    slot.shells.push((key.clone(), "seeded-frame-shell".into()));
+    key
+}
+
+/// Caches a frame shell for `principal` as a frame served to `session` would,
+/// and returns its key.
+#[cfg(test)]
+pub(crate) async fn seed_frame_shell_served_for_test(principal: &str, session: &str) -> String {
+    let mut slot = frame_slot().lock().expect("frame shells");
+    let key = format!("{}{principal}", slot.prefix);
+    if !slot.shells.iter().any(|(saved, _)| saved == &key) {
+        slot.shells.push((key.clone(), "seeded-frame-shell".into()));
+    }
+    slot.served_to(&key, session);
+    key
 }
 
 #[cfg(test)]
-pub(super) async fn frame_shell_keys() -> Vec<String> {
+pub(crate) async fn frame_shell_keys() -> Vec<String> {
     frame_slot()
         .lock()
-        .await
+        .expect("frame shells")
         .shells
         .iter()
         .map(|(key, _)| key.clone())
@@ -1744,9 +1861,20 @@ pub(super) async fn testing_frame_shell(
     secret: &str,
     principal: &str,
 ) -> Option<String> {
+    testing_frame_shell_for_session(api_url, secret, principal, "session").await
+}
+
+/// A frame shell asked for by `principal`'s window signed in as `session`.
+#[cfg(test)]
+pub(super) async fn testing_frame_shell_for_session(
+    api_url: &str,
+    secret: &str,
+    principal: &str,
+    session: &str,
+) -> Option<String> {
     let context = HomeLaunchTokenContext::for_test(
         principal,
-        "session",
+        session,
         None,
         "grant",
         crate::auth::PrincipalKind::Human,
@@ -4518,11 +4646,23 @@ fn home_services_stage_exit_config(
     Ok(file)
 }
 
-fn home_services_refresh_exit_config(
+pub(in crate::api::gateway) fn home_services_refresh_exit_config(
+    data_dir: &std::path::Path,
+    platform: &str,
     registry: &elastos_runtime::provider::ProviderRegistry,
     config: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    let request_id = hex::encode(Sha256::digest(serde_json::to_vec(config)?));
+    let walletconnect = crate::setup::walletconnect::local_exit(data_dir, platform);
+    let browser_running = walletconnect.is_some()
+        && tokio::runtime::Handle::current().block_on(
+            crate::setup::walletconnect::browser_helper_running(config, platform),
+        );
+    let config = crate::setup::walletconnect::exit_config(
+        config.clone(),
+        walletconnect.as_ref().map(|(_, provider)| provider),
+        browser_running,
+    );
+    let request_id = hex::encode(Sha256::digest(serde_json::to_vec(&config)?));
     let request =
         serde_json::json!({"op":"refresh_config", "request_id":request_id, "config":config});
     let result = tokio::runtime::Handle::current().block_on(async {
@@ -4556,10 +4696,22 @@ fn home_services_commit_exit_config(
         .map(serde_json::from_slice)
         .transpose()?
         .unwrap_or_else(|| serde_json::json!({}));
-    if let Err(error) = home_services_refresh_exit_config(registry, config) {
+    if let Err(error) = home_services_refresh_exit_config(
+        data_dir,
+        &crate::setup::detect_platform(),
+        registry,
+        config,
+    ) {
         // A missing/malformed ACK may follow application. Retain the durable
         // pending decision and explicitly report an unconfirmed compensation.
-        if home_services_refresh_exit_config(registry, &previous_config).is_err() {
+        if home_services_refresh_exit_config(
+            data_dir,
+            &crate::setup::detect_platform(),
+            registry,
+            &previous_config,
+        )
+        .is_err()
+        {
             anyhow::bail!("Exit activation and provider rollback remain unconfirmed");
         }
         return Err(error);
@@ -4582,7 +4734,12 @@ fn home_services_commit_exit_config(
         } else {
             Ok(())
         };
-        let provider_restored = home_services_refresh_exit_config(registry, &previous_config);
+        let provider_restored = home_services_refresh_exit_config(
+            data_dir,
+            &crate::setup::detect_platform(),
+            registry,
+            &previous_config,
+        );
         if restored.is_err() || provider_restored.is_err() {
             anyhow::bail!("Exit activation rollback remains unconfirmed");
         }
@@ -5761,6 +5918,7 @@ pub(super) fn append_home_service_access_notifications(
             approval_effect.to_string()
         };
         notifications.entries.push(HomeNotificationEntrySummary {
+            requesting_origin: None,
             id,
             source_app: INBOX_CAPSULE_ID.to_string(),
             kind: "service_access_request".to_string(),
@@ -5790,6 +5948,7 @@ pub(super) fn append_home_service_access_notifications(
         let (service_noun, _) =
             home_services_request_notification_copy(&request.service_kind, &request.service_uri);
         notifications.entries.push(HomeNotificationEntrySummary {
+            requesting_origin: None,
             id,
             source_app: INBOX_CAPSULE_ID.to_string(),
             kind: "service_access_grant".to_string(),
@@ -6047,6 +6206,26 @@ pub(super) fn require_admin_principal(
     require_admin_proof_binding(data_dir, context.proof_binding_id())
 }
 
+/// Account role check for actions whose consumer separately requires a fresh passkey.
+pub(super) fn require_admin_signin_principal(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<()> {
+    let id = context
+        .proof_binding_id()
+        .ok_or_else(|| anyhow::anyhow!("admin sign-in required"))?;
+    let p =
+        crate::auth::load_principal_for_proof_binding(&home_launch_auth_data_dir(data_dir), id)?;
+    crate::auth::ensure_proof_binding_not_revoked(&p)?;
+    anyhow::ensure!(
+        p.principal_id == context.principal_id()
+            && crate::auth::is_admin(&p)
+            && (p.proof_binding.passkey.is_some() || id.starts_with("proof:signin-wallet:")),
+        "admin sign-in required"
+    );
+    Ok(())
+}
+
 fn require_admin_proof_binding(
     data_dir: &std::path::Path,
     proof_binding_id: Option<&str>,
@@ -6056,7 +6235,7 @@ fn require_admin_proof_binding(
     };
     let principal = crate::auth::load_principal_for_proof_binding(data_dir, proof_binding_id)?;
     crate::auth::ensure_proof_binding_not_revoked(&principal)?;
-    if !crate::auth::is_admin(&principal) {
+    if !crate::auth::is_admin(&principal) || principal.proof_binding.passkey.is_none() {
         anyhow::bail!("admin passkey required");
     }
     Ok(())
@@ -6432,6 +6611,13 @@ async fn home_realtime_snapshot(
     }
     // Hosted access decisions are owner Inbox items (gateway_inbox::owner_hosted_routes);
     // a request, decision, End or expiry reaches Inbox and System as `inbox.changed`.
+    // The public metadata card changes detail without changing kind; its own
+    // line carries what the card shows (META-PUBLIC A45-F3). Admins only.
+    if let Some(public_metadata) =
+        super::gateway_public_ipfs::public_metadata_realtime_signature(state, context)
+    {
+        notification_signature.push(public_metadata);
+    }
     #[cfg(unix)]
     if ensure_admin_context(&state.data_dir, context).is_ok() {
         match crate::api::model_provider_egress_decision::realtime_signature(&state.data_dir) {
@@ -6806,7 +6992,12 @@ pub(super) async fn home_browser_state_get(
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
-    match home_browser_state(&state.data_dir, &context) {
+    let inventory_result = {
+        let data = state.data_dir.clone();
+        let context = context.clone();
+        blocking_capsule_inventory(move || home_browser_state(&data, &context)).await
+    };
+    match inventory_result {
         Ok(state) => Json(state).into_response(),
         Err(err) => home_error_response(err),
     }
@@ -6821,7 +7012,12 @@ pub(super) async fn home_browser_state_update(
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
-    match home_save_browser_state(&state.data_dir, &context, input) {
+    let inventory_result = {
+        let data = state.data_dir.clone();
+        let context = context.clone();
+        blocking_capsule_inventory(move || home_save_browser_state(&data, &context, input)).await
+    };
+    match inventory_result {
         Ok(state) => Json(state).into_response(),
         Err(err) => gateway_assistant_workspace_v2::migration_error_response(&err)
             .unwrap_or_else(|| home_error_response(err)),
@@ -6833,7 +7029,11 @@ pub(super) async fn home_active_shell_get(
     headers: HeaderMap,
 ) -> Response {
     let context = require_home_active_shell_token_context(&state.data_dir, &headers).ok();
-    match home_active_shell_summary(&state.data_dir, context.as_ref()) {
+    let inventory_result = {
+        let data = state.data_dir.clone();
+        blocking_capsule_inventory(move || home_active_shell_summary(&data, context.as_ref())).await
+    };
+    match inventory_result {
         Ok(summary) => Json(summary).into_response(),
         Err(err) => home_error_response(err),
     }
@@ -6848,7 +7048,15 @@ pub(super) async fn home_active_shell_update(
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
-    match home_save_active_shell(&state.data_dir, &context, input.active.trim()) {
+    let inventory_result = {
+        let data = state.data_dir.clone();
+        let context = context.clone();
+        blocking_capsule_inventory(move || {
+            home_save_active_shell(&data, &context, input.active.trim())
+        })
+        .await
+    };
+    match inventory_result {
         Ok(summary) => Json(summary).into_response(),
         Err(err) => {
             if let Some(response) =
@@ -6862,7 +7070,7 @@ pub(super) async fn home_active_shell_update(
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             };
-            (status, text).into_response()
+            (status, gateway_shown_text("home", text, &err)).into_response()
         }
     }
 }
@@ -7296,11 +7504,11 @@ fn home_save_active_shell(
     })
 }
 
-fn home_browser_principal_id(context: &HomeLaunchTokenContext) -> String {
+pub(super) fn home_browser_principal_id(context: &HomeLaunchTokenContext) -> String {
     context.principal_id().to_string()
 }
 
-fn home_browser_localhost_root(context: &HomeLaunchTokenContext) -> String {
+pub(super) fn home_browser_localhost_root(context: &HomeLaunchTokenContext) -> String {
     context.root().localhost_root().to_string()
 }
 
@@ -8312,7 +8520,7 @@ pub(super) async fn system_summary(
                 system_runtime_log(&state.data_dir).await
             } else {
                 SystemRuntimeLogSummary {
-                    note: Some("Only the Home owner can see Runtime activity.".to_string()),
+                    note: Some("Only an admin can see Home activity.".to_string()),
                     ..SystemRuntimeLogSummary::default()
                 }
             }
@@ -8555,7 +8763,20 @@ pub(super) async fn system_guest_registration_update(
     if !crate::auth::is_admin(&principal) {
         return system_error_response(anyhow::anyhow!("admin passkey required"));
     }
-    match crate::auth::set_guest_registration_enabled(&state.data_dir, req.enabled, now_ts()) {
+    match crate::auth::set_guest_registration_enabled_approved(
+        &state.data_dir,
+        req.enabled,
+        now_ts(),
+        || {
+            super::super::auth_gateway::wallet_session_approval(
+                &state,
+                &headers,
+                &context,
+                "auth.account.guest-registration",
+                &serde_json::json!({"enabled":req.enabled}),
+            )
+        },
+    ) {
         Ok(_) => Json(system_access_summary(&state.data_dir, &context)).into_response(),
         Err(err) => system_error_response(err),
     }
@@ -8578,11 +8799,11 @@ fn system_community_membership_summary(state: &GatewayState) -> serde_json::Valu
         "configured": membership.is_some(),
         "joined": joined,
         "detail": if membership.is_none() {
-            "Community is not configured on this Home."
+            "Community is unavailable on this Home.".to_string()
         } else if joined {
-            "This Home joins Community. Its owner can leave while keeping contacts, Direct messages and history."
+            state.collaboration_chat_product_port.as_ref().and_then(|port| port.conversation_transport_view().status).unwrap_or_default()
         } else {
-            crate::collaboration_release_network::COMMUNITY_LEFT_DETAIL
+            crate::collaboration_release_network::COMMUNITY_LEFT_DETAIL.to_string()
         },
     })
 }
@@ -8613,7 +8834,7 @@ pub(super) async fn system_community_membership_update(
     let Some(port) = state.collaboration_chat_product_port.as_ref() else {
         return (
             StatusCode::CONFLICT,
-            "Community is not configured on this Home.",
+            "Community is unavailable on this Home.",
         )
             .into_response();
     };
@@ -9363,7 +9584,7 @@ fn update_profile_for_context(
 
 /// Refresh this Home's own delivery contexts after its Profile changed, so
 /// editing your name never stops your contacts from reaching you.
-fn refresh_runtime_owned_contexts_after_profile_change(
+pub(super) fn refresh_runtime_owned_contexts_after_profile_change(
     data_dir: &std::path::Path,
     discovery_service: Option<
         &crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
@@ -11822,3 +12043,7 @@ mod home_frame_binding_tests {
         assert_eq!(home_frame_binding_refusal(dir.path(), &unbound), None);
     }
 }
+
+#[cfg(test)]
+#[path = "gateway_tests/cs_child_saves/home_rows.rs"]
+mod cs_rows;

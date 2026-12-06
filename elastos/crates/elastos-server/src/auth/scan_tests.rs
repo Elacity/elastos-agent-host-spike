@@ -152,6 +152,7 @@ fn header_budget(files: usize) -> u64 {
 #[cfg(unix)]
 #[test]
 fn start_ready_with_100_mib_envelope_over_64_mib_total_and_1100_files() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     let home = Home::new("person:local:scan-large-home");
     home.write_envelope("Documents/film.mov", &vec![0x11; 100 * MIB]);
     for index in 0..5 {
@@ -286,6 +287,7 @@ fn start_refuses_plaintext_with_names() {
 #[cfg(unix)]
 #[test]
 fn migration_refusals_name_the_file_before_any_write() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     let assert_untouched = |home: &Home, backup_dir: &Path| {
         assert!(!home.journal_exists());
         assert!(!backup_dir.exists());
@@ -569,11 +571,8 @@ fn linked_declared_folder_is_refused_by_name() {
     std::os::unix::fs::symlink(elsewhere.path(), &documents).unwrap();
     assert_eq!(
         home.ready().unwrap_err().to_string(),
-        format!(
-            "Documents is a link. Protected Home folders hold only regular files and folders. \
-             Move it out of {}, then try again.",
-            documents.parent().unwrap().display()
-        )
+        "Documents is a link. Protected Home folders hold only regular files and folders. \
+         Move it out of your Home's data folder, then try again."
     );
 
     // A link above an exact declaration.
@@ -591,11 +590,8 @@ fn linked_declared_folder_is_refused_by_name() {
         verify_declared_principal_roots_ready(home.data_dir(), &declarations)
             .unwrap_err()
             .to_string(),
-        format!(
-            "Documents/notes is a link. Protected Home folders hold only regular files and \
-             folders. Move it out of {}, then try again.",
-            notes.parent().unwrap().display()
-        )
+        "Documents/notes is a link. Protected Home folders hold only regular files and \
+         folders. Move it out of your Home's data folder, then try again."
     );
 }
 
@@ -631,7 +627,7 @@ fn names_with_line_breaks_or_bidi_render_on_one_line() {
         "{message}"
     );
     assert!(
-        message.contains("/Documents/x\\u{2066}\\u{a}Error: y, then try again."),
+        message.ends_with("Move it out of your Home's data folder, then try again."),
         "{message}"
     );
 }

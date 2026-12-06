@@ -58,6 +58,9 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_gateway_launch_for", (true, "")),
         ("require_gateway_launch", (true, "")),
         ("require_runtime_wallet_authority", (true, "")),
+        // Upstream 2.0.2: an app capsule's own launch token, for the apps the
+        // caller names (agents refused), like require_runtime_wallet_authority.
+        ("require_app_runtime_wallet_authority", (true, "")),
         (
             "require_internal_shell_runtime_wallet_authority",
             (true, ""),
@@ -159,6 +162,16 @@ fn other_api_header_gate_decisions() -> BTreeMap<&'static str, &'static str> {
         ("require_wallet_link_context", "WalletConnect actor only"),
         ("require_wallet_app_launch_authority", "Wallet actor only"),
         ("require_system_admin", "System actor and admin passkey"),
+        // Upstream 2.0.2 gates with fixed non-Home actors.
+        (
+            "require_system_passkey_admin",
+            "System actor and admin passkey (require_system_admin)",
+        ),
+        ("require_custody_admin", "Custody actor and admin passkey"),
+        (
+            "require_attempt",
+            "WalletConnect sign-in attempt headers, no launch token",
+        ),
     ])
 }
 
@@ -228,6 +241,9 @@ fn rows() -> Vec<AuthorityRow> {
     const SITE: &str = "elastos-server/src/api/gateway_site.rs";
     const CONNECTORS: &str = "elastos-server/src/api/gateway_wallet_connectors.rs";
     const HOME_CONNECTOR: &str = "elastos-server/src/api/gateway_home_wallet_connector.rs";
+    const WALLET_ACCOUNTS: &str = "elastos-server/src/api/gateway_wallet_accounts.rs";
+    const WALLET_SIGNIN: &str = "elastos-server/src/api/gateway_wallet_signin.rs";
+    const WALLETCONNECT: &str = "elastos-server/src/api/gateway_walletconnect.rs";
     let row = |file, function, gate, count, authority| AuthorityRow {
         file,
         function,
@@ -631,8 +647,20 @@ fn rows() -> Vec<AuthorityRow> {
             "runtime-admin:active principal+self or admin filter"),
         row(AUTH, "passkey_promote_admin_inner", "require_auth_home_or_system_context", 1,
             "runtime-admin:active principal+is_admin"),
-        row(AUTH, "passkey_revoke_inner", "require_auth_home_or_system_context", 1,
-            "runtime-admin:revoke_passkey_for_actor"),
+        // Upstream 2.0.2 moved the revoke body into the scoped function; the
+        // old name is now a test-only wrapper.
+        row(AUTH, "passkey_revoke_scoped_inner", "require_auth_home_or_system_context", 1,
+            "runtime-admin:revoke_passkey_for_actor_approved"),
+        row(AUTH, "passkey_revoke_scoped_inner", "require_home_launch_token_binding", 1,
+            "runtime-admin:account removal consumes a passkey step-up bound to this launch"),
+        row(AUTH, "wallet_session_approval", "require_home_launch_token_binding", 1,
+            "runtime-admin:a wallet sign-in session consumes a passkey step-up for the operation; account administration needs is_admin"),
+        row(WALLET_ACCOUNTS, "wallet_inventory", "require_home_launch_token_binding", 1,
+            "delegates:wallet via runtime_wallet_authority ListAccounts; the launch's own session lists its sign-in methods"),
+        row(WALLET_SIGNIN, "actor", "require_home_launch_token_binding", 1,
+            "home-own:the launch's own live session grant for this person's wallet sign-in methods"),
+        row(WALLETCONNECT, "internet", "require_runtime_wallet_authority", 1,
+            "runtime-admin:WalletConnect internet consent; a new request needs ensure_admin_context"),
         row(AUTH, "recovery_kit_import_inner", "require_auth_home_or_system_context", 1,
             "runtime-admin:active passkey principal+request binding; conditional did via verify_did_recovery_import_proof"),
         row(AUTH, "recovery_status_inner", "require_auth_home_or_system_context", 1,
@@ -1512,6 +1540,8 @@ fn home_sources_name_only_the_listed_protected_key_and_share_symbols() {
             || file == "elastos-server/src/api/auth_gateway.rs"
             || file == "elastos-server/src/api/viewer_gateway.rs"
             || file == "elastos-server/src/api/gateway_provider_proxy.rs"
+            // Upstream 2.0.2 split the proxy into these three files.
+            || file.starts_with("elastos-server/src/api/gateway_provider_proxy/")
             || file.starts_with("elastos-server/src/api/gateway_home_")
         {
             files.insert(file, text);
@@ -1537,7 +1567,23 @@ fn home_sources_name_only_the_listed_protected_key_and_share_symbols() {
             }
         }
     }
-    let open: BTreeMap<(String, String), usize> = BTreeMap::new();
+    // OPEN rows for P2-4 follow-up. Upstream 2.0.2's creator publish (moved
+    // into the proxy's creator_publish.rs) names two public types whose names
+    // match the protected pattern: a pool's public identity and a royalty
+    // split. Neither is key or share material.
+    let open: BTreeMap<(String, String), usize> = [
+        (
+            "elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
+            "CustodyPoolIdentityV1",
+        ),
+        (
+            "elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
+            "RuntimeMintRoyaltyShare",
+        ),
+    ]
+    .into_iter()
+    .map(|(file, name)| ((file.to_string(), name.to_string()), 1))
+    .collect();
     assert_eq!(
         hits, open,
         "new Home key/share symbol; record an OPEN row for P2-4 follow-up"

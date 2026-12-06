@@ -1,3 +1,4 @@
+import { formatBytes as formatSize } from "./byte-format.js?v=download-progress-20261112";
 // Home opens an app's web link or shared file after the person sees the exact address
 // and chooses Open link (#430). App documents have no popup permission.
 //
@@ -147,11 +148,13 @@ export function requestHomeSharedContent({ context, data, prompt, fetchJson }) {
 export async function openHomeSharedFile({ cid, name }, { openTarget, fetchLocal = globalThis.fetch, signal } = {}) {
   const response = await fetchLocal(`/content/${encodeURIComponent(cid)}`, { cache: "no-store", signal });
   if (!response.ok) throw new Error("Could not read the local file");
+  const sizeHeader = response.headers.get("content-length");
+  const size = sizeHeader !== null && /^\d+$/.test(sizeHeader) && Number.isSafeInteger(Number(sizeHeader)) ? sizeHeader : undefined;
   await response.body?.cancel();
   if (signal?.aborted) return;
   const fileName = sharedFileName(name);
   return openTarget("library", {
-    query: { cid, ...(fileName ? { name: fileName } : {}) },
+    query: { cid, ...(size !== undefined ? { size } : {}), ...(fileName ? { name: fileName } : {}) },
   });
 }
 
@@ -500,14 +503,4 @@ export function createHomeExternalLinkPrompt({
       close();
     },
   };
-}
-
-function formatSize(bytes) {
-  if (bytes < 1024) return `${bytes} bytes`;
-  const power = bytes < 1024 ** 2 ? 1 : bytes < 1024 ** 3 ? 2 : 3;
-  const scaled = bytes * 10 / 1024 ** power;
-  const floor = Math.floor(scaled);
-  // Rust's post formatter rounds exact halves to the even decimal.
-  const rounded = scaled - floor === 0.5 ? floor + floor % 2 : Math.round(scaled);
-  return `${(rounded / 10).toFixed(1)} ${['', 'KB', 'MB', 'GB'][power]}`;
 }
