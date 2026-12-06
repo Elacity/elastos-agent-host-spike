@@ -46,6 +46,7 @@ enum Request {
     Release(Option<String>, oneshot::Sender<Result<(), String>>),
     Reconcile(Vec<(String, String)>, oneshot::Sender<Result<(), String>>),
     ProviderExited,
+    Isolation(oneshot::Sender<Option<engine_plan::NetworkIsolation>>),
 }
 struct Running {
     offer: Arc<Offer>,
@@ -60,6 +61,9 @@ struct Running {
     retry_at: Option<Instant>,
     retry_delay: Duration,
     deadline: Instant,
+    /// Set while a begun stop may still wait for the reap.
+    stop_deadline: Option<Instant>,
+    escalate_at: Option<Instant>,
 }
 fn remove_engine_socket(socket: &std::path::Path) -> Result<(), String> {
     let removal = match fs::symlink_metadata(socket) {
@@ -114,50 +118,66 @@ impl Running {
         remove_engine_socket(&self.socket)?;
         Ok(self.reaped)
     }
-    async fn stop(&mut self) -> Result<(), String> {
+    /// Request the stop once and fix its two deadlines. A generation that is
+    /// already closing keeps what its first stop recorded.
+    fn begin_stop(&mut self) {
+        if self.closing || self.reaper_lost {
+            return;
+        }
+        self.closing = true;
+        self.defer_stop_check();
+        self.child.request_stop();
+        let budget = Duration::from_millis(self.offer.settings.shutdown_timeout_ms);
+        let now = Instant::now();
+        self.stop_deadline = Some(now + budget);
+        self.escalate_at = Some(now + (budget / 2).min(Duration::from_secs(1)));
+    }
+    /// Wait for the begun stop. Every step is recorded on `self`, so the owner
+    /// may drop this future to serve a request and poll a new one afterwards.
+    /// Once the deadline has passed, a later call checks once and returns.
+    async fn drive_stop(&mut self) -> Result<(), String> {
         if self.reaper_lost {
             return Err("engine release refused: reaper lost".into());
         }
-        if self.closing {
+        let Some(deadline) = self.stop_deadline else {
             return if self.try_finish_stop()? {
                 Ok(())
             } else {
                 Err("engine release refused: cleanup pending".into())
             };
-        }
-        self.closing = true;
-        self.defer_stop_check();
-        self.child.request_stop();
+        };
         let generation = self.child.payload_generation;
         let socket = self.socket();
         // Watcher completion and payload death are separate events. Record the
         // successful reap before later cleanup can fail, then wait for both.
-        let stop_budget = Duration::from_millis(self.offer.settings.shutdown_timeout_ms);
-        let timeout = tokio::time::sleep(stop_budget);
-        let escalation = tokio::time::sleep((stop_budget / 2).min(Duration::from_secs(1)));
-        tokio::pin!(escalation);
-        let mut escalated = false;
-        tokio::pin!(timeout);
         loop {
             let gone = local_model_broker::process_birth(generation.0) != Some(generation.1);
             if gone && self.reaped {
+                self.stop_deadline = None;
                 remove_engine_socket(&socket)?;
                 return Ok(());
             }
+            let escalate = self.escalate_at;
             tokio::select! {
                 status = self.child.process.status_mut(), if !self.reaped => {
                     if status.is_err() {
                         self.reaper_lost = true;
+                        self.stop_deadline = None;
                         return Err("engine release refused: reaper lost".into());
                     }
                     self.reaped = true;
                     self.child.process.mark_reaped();
                 }
-                _ = &mut escalation, if !escalated => { self.child.process.force_kill(); escalated = true; }
-                _ = &mut timeout => return Err("engine release refused: reap timeout".into()),
+                _ = tokio::time::sleep_until(escalate.unwrap_or(deadline)), if escalate.is_some() => { self.child.process.force_kill(); self.escalate_at = None; }
+                _ = tokio::time::sleep_until(deadline) => { self.stop_deadline = None; return Err("engine release refused: reap timeout".into()); }
                 _ = tokio::time::sleep(Duration::from_millis(2)) => {}
             }
         }
+    }
+    /// Shutdown and direct callers wait here; the owner's loop polls `drive_stop`.
+    async fn stop(&mut self) -> Result<(), String> {
+        self.begin_stop();
+        self.drive_stop().await
     }
 }
 pub(super) struct EngineActivity(Arc<std::sync::atomic::AtomicUsize>);
@@ -227,6 +247,7 @@ impl EngineOwner {
             authority,
             elastos_common::local_engine::host_memory,
             active.clone(),
+            engine_plan::Netns::from_operator(std::env::var_os("ELASTOS_ENGINE_NETNS").as_deref()),
         ));
         Self {
             slots,
@@ -380,6 +401,13 @@ impl EngineOwner {
             owner.provider_exited().await;
         });
     }
+    /// Engine status: the running generation's network isolation, if one runs.
+    /// `Unavailable` is the recorded downgrade on a host without namespaces.
+    pub(super) async fn network_isolation(&self) -> Option<engine_plan::NetworkIsolation> {
+        let (reply, receive) = oneshot::channel();
+        self.requests.send(Request::Isolation(reply)).await.ok()?;
+        receive.await.ok()?
+    }
     pub(super) async fn provider_exited(&self) {
         let _ = self.requests.send(Request::ProviderExited).await;
     }
@@ -429,6 +457,7 @@ fn launch(
     authority: &ProviderAuthority,
     read_memory: elastos_common::local_engine::HostMemoryReader,
     cancelled: &std::sync::atomic::AtomicBool,
+    netns: engine_plan::Netns,
 ) -> Result<Running, StartRefusal> {
     let admitted = rights::admit_engine(authority)?;
     let _engine = offer.engine.held_cancellable(cancelled)?;
@@ -477,6 +506,7 @@ fn launch(
         lib_dir: PathBuf::new(),
         weight: offer.weight.path.clone(),
         bind_dir: fs::canonicalize(bind.path()).map_err(|error| error.to_string())?,
+        netns,
     };
     let socket = engine_plan::socket_path(&inputs.bind_dir)?;
     let (stdin, to_child) = pipe()?;
@@ -506,6 +536,9 @@ fn launch(
         return Err("engine ensure refused: launch cancelled".into());
     }
     let child = child::start(spec)?;
+    if child.network == engine_plan::NetworkIsolation::Unavailable {
+        tracing::warn!(target: "elastos::engine_isolation", offer = %offer.id, "{}", engine_plan::NETWORK_ISOLATION_UNAVAILABLE);
+    }
     drain_output(
         child
             .from_child
@@ -526,6 +559,8 @@ fn launch(
         retry_at: None,
         retry_delay: Duration::from_millis(25),
         deadline,
+        stop_deadline: None,
+        escalate_at: None,
     })
 }
 fn drain_output(fd: OwnedFd) -> Result<(), String> {
@@ -606,6 +641,7 @@ async fn actor(
     authority: ProviderAuthority,
     read_memory: elastos_common::local_engine::HostMemoryReader,
     active: Arc<std::sync::atomic::AtomicUsize>,
+    netns: engine_plan::Netns,
 ) {
     let mut running: Option<Running> = None;
     let mut waiters: Vec<EnsureReply> = Vec::new();
@@ -621,7 +657,16 @@ async fn actor(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut health: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Probe> + Send>>> =
         None;
+    // One stop runs at a time and the loop below polls it, so a slow stop
+    // holds no other request. Its outcome settles these when it ends.
+    let mut stop_active = false;
+    let mut stop_replies: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
+    let mut requeue: Option<Arc<Offer>> = None;
+    let mut switching: Option<(Arc<Offer>, EnsureReply)> = None;
     loop {
+        if stop_active {
+            health = None;
+        }
         if health.is_none() {
             if let Some(r) = running.as_ref().filter(|r| !r.ready && !r.closing) {
                 let (socket, generation, alias) = (
@@ -635,6 +680,38 @@ async fn actor(
         let launch_pending = launching.is_some();
         tokio::select! {
             result = async {
+                match running.as_mut().filter(|_| stop_active) {
+                    Some(r) => r.drive_stop().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                stop_active = false;
+                if result.is_ok() { running = None; health = None; }
+                for reply in stop_replies.drain(..) { let _ = reply.send(result.clone()); }
+                waiters.retain(|reply| !reply.is_closed());
+                deferred.retain(|(_, reply)| !reply.is_closed());
+                let switched = switching.take();
+                match (&result, requeue.take()) {
+                    (Ok(()), Some(offer)) => {
+                        for reply in waiters.drain(..) {
+                            if deferred.len() < MAX_DEFERRED_ENSURES { deferred.push_back((offer.clone(), reply)); }
+                            else { let _ = reply.send(Err("engine ensure refused: deferred queue full".into())); }
+                        }
+                    }
+                    _ => {
+                        let stopped = if switched.is_some() { "engine ensure refused: switched generation" } else { "engine ensure refused: engine stopped" };
+                        let reason = result.clone().err().unwrap_or_else(|| stopped.into());
+                        for reply in waiters.drain(..) { let _ = reply.send(Err(reason.clone().into())); }
+                    }
+                }
+                match (switched, result) {
+                    // The Ensure that asked for the switch is next in line.
+                    (Some(next), Ok(())) => deferred.push_front(next),
+                    (Some((_, reply)), Err(reason)) => { let _ = reply.send(Err(reason.into())); }
+                    _ => {}
+                }
+            }
+            result = async {
                 match launching.as_mut() {
                     Some((_, task, _)) => task.await,
                     None => std::future::pending().await,
@@ -643,15 +720,15 @@ async fn actor(
                 let (_, _, cancelled) = launching.take().unwrap();
                 let result = result.unwrap_or_else(|_| Err("engine ensure refused: launch worker failed".into()));
                 if cancelled.load(std::sync::atomic::Ordering::Acquire) || revoked || waiters.iter().all(|r| r.is_closed()) {
-                    let stopped = match result {
+                    match result {
                         Ok(mut child) => {
-                            let result = child.stop().await;
-                            if result.is_err() { running = Some(child); }
-                            result
+                            child.begin_stop();
+                            running = Some(child);
+                            stop_active = true;
+                            stop_replies.append(&mut releases);
                         }
-                        Err(_) => Ok(())
-                    };
-                    for reply in releases.drain(..) { let _ = reply.send(stopped.clone()); }
+                        Err(_) => { for reply in releases.drain(..) { let _ = reply.send(Ok(())); } }
+                    }
                     for reply in waiters.drain(..) { let _ = reply.send(Err("engine ensure refused: launch cancelled".into())); }
                 } else {
                     match result {
@@ -675,24 +752,13 @@ async fn actor(
                         pressure_check = Instant::now() + Duration::from_secs(1);
                         let mut delivered = false;
                         for reply in waiters.drain(..) { delivered |= reply.send(Ok((r.socket(), r.child.payload_generation))).is_ok(); }
-                        if !delivered && !warm && r.stop().await.is_ok() { running = None; health = None; }
+                        if !delivered && !warm { r.begin_stop(); stop_active = true; }
                     }
                 } else if let Some(r) = running.as_mut().filter(|r| r.retry_unhealthy) {
-                    let offer = r.offer.clone();
-                    match r.stop().await {
-                        Ok(()) => {
-                            running = None;
-                            deferred.retain(|(_, reply)| !reply.is_closed());
-                            for reply in waiters.drain(..).filter(|reply| !reply.is_closed()) {
-                                if deferred.len() < MAX_DEFERRED_ENSURES {
-                                    deferred.push_back((offer.clone(), reply));
-                                } else {
-                                    let _ = reply.send(Err("engine ensure refused: deferred queue full".into()));
-                                }
-                            }
-                        }
-                        Err(reason) => { for reply in waiters.drain(..) { let _ = reply.send(Err(reason.clone().into())); } }
-                    }
+                    // A stopped warm engine's waiters start again; a failed stop refuses them.
+                    requeue = Some(r.offer.clone());
+                    r.begin_stop();
+                    stop_active = true;
                 } else {
                     // A cold engine can refuse connections or report loading until its deadline.
                     tokio::time::sleep(Duration::from_millis(2)).await;
@@ -700,7 +766,7 @@ async fn actor(
             }
 
             request = async {
-                if !launch_pending {
+                if !launch_pending && !stop_active {
                     if let Some((offer, reply)) = deferred.pop_front() { return Some(Request::Ensure(offer, reply)); }
                 }
                 requests.recv().await
@@ -708,25 +774,27 @@ async fn actor(
                 Some(Request::Reconcile(identities, reply)) => {
                     let valid = |offer: &Offer| identities.iter().any(|(id, alias)| *id == offer.id && *alias == offer.alias);
                     deferred.retain(|(offer, _)| valid(offer));
+                    switching = switching.take().filter(|(offer, _)| valid(offer));
                     let retire_running = running.as_ref().is_some_and(|r| !valid(&r.offer));
                     let retire_launch = launching.as_ref().is_some_and(|(offer, _, _)| !valid(offer));
                     committed = Some(identities);
                     if retire_launch {
                         launching.as_ref().unwrap().2.store(true, std::sync::atomic::Ordering::Release);
                         releases.push(reply);
+                    } else if retire_running {
+                        running.as_mut().unwrap().begin_stop();
+                        stop_active = true;
+                        stop_replies.push(reply);
                     } else {
-                        let result = if retire_running { running.as_mut().unwrap().stop().await } else { Ok(()) };
-                        if retire_running && result.is_ok() { running = None; health = None; }
-                        let _ = reply.send(result);
+                        let _ = reply.send(Ok(()));
                     }
                     if retire_running || retire_launch { for waiter in waiters.drain(..) { let _ = waiter.send(Err("engine ensure refused: retired".into())); } }
                 }
                 Some(Request::ProviderExited) => {
                     revoked = true;
                     if let Some((_, _, cancelled)) = &launching { cancelled.store(true, std::sync::atomic::Ordering::Release); }
-                    if let Some(r) = running.as_mut() {
-                        if r.stop().await.is_ok() { running = None; health = None; }
-                    }
+                    if let Some(r) = running.as_mut() { r.begin_stop(); stop_active = true; }
+                    if let Some((_, reply)) = switching.take() { let _ = reply.send(Err("engine ensure refused: provider exited".into())); }
                     for reply in waiters.drain(..) { let _ = reply.send(Err("engine ensure refused: provider exited".into())); }
                     for (_, reply) in deferred.drain(..) { let _ = reply.send(Err("engine ensure refused: provider exited".into())); }
                 }
@@ -748,12 +816,18 @@ async fn actor(
                         }
                         continue;
                     }
+                    if stop_active {
+                        // The engine slot is busy stopping: wait behind it, bounded.
+                        deferred.retain(|(_, reply)| !reply.is_closed());
+                        if deferred.len() >= MAX_DEFERRED_ENSURES { let _ = reply.send(Err("engine ensure refused: deferred queue full".into())); }
+                        else { deferred.push_back((offer, reply)); }
+                        continue;
+                    }
                     if running.as_ref().is_some_and(|r| r.closing || r.offer.id != offer.id || r.offer.alias != offer.alias || r.child.process.exit_watch().borrow().is_some() || local_model_broker::process_birth(r.child.payload_generation.0) != Some(r.child.payload_generation.1)) {
-                        if let Some(r) = running.as_mut() {
-                            if let Err(reason) = r.stop().await { let _ = reply.send(Err(reason.into())); continue; }
-                        }
-                        running = None; health = None;
-                        for reply in waiters.drain(..) { let _ = reply.send(Err("engine ensure refused: switched generation".into())); }
+                        if let Some(r) = running.as_mut() { r.begin_stop(); }
+                        stop_active = true;
+                        switching = Some((offer, reply));
+                        continue;
                     }
                     if running.is_none() {
                         let now = Instant::now();
@@ -764,7 +838,7 @@ async fn actor(
                         let worker_cancelled = cancelled.clone();
                         let worker_offer = offer.clone();
                         let worker_authority = authority.clone();
-                        launching = Some((offer, tokio::task::spawn_blocking(move || launch(worker_offer, &worker_authority, read_memory, &worker_cancelled)), cancelled));
+                        launching = Some((offer, tokio::task::spawn_blocking(move || launch(worker_offer, &worker_authority, read_memory, &worker_cancelled, netns)), cancelled));
                         waiters.push(reply);
                         continue;
                     }
@@ -784,6 +858,7 @@ async fn actor(
                         } else { retained.push_back((offer, waiter)); }
                     }
                     deferred = retained;
+                    if let Some((_, waiter)) = switching.take_if(|(offer, _)| id.as_ref().is_none_or(|id| *id == offer.id)) { let _ = waiter.send(Err("engine ensure refused: released".into())); }
                     if let Some((offer, _, cancelled)) = &launching {
                         if id.as_ref().is_none_or(|id| *id == offer.id) {
                             cancelled.store(true, std::sync::atomic::Ordering::Release);
@@ -792,13 +867,15 @@ async fn actor(
                         continue;
                     }
                     let matched = running.as_ref().is_some_and(|r| id.as_ref().is_none_or(|id| *id == r.offer.id));
-                    let result = if matched {
-                        let result = running.as_mut().unwrap().stop().await;
-                        if result.is_ok() { running = None; health = None; }
-                        result
-                    } else { Ok(()) };
-                    if matched { for waiter in waiters.drain(..) { let _ = waiter.send(Err("engine ensure refused: released".into())); } }
-                    let _ = reply.send(result);
+                    if matched {
+                        for waiter in waiters.drain(..) { let _ = waiter.send(Err("engine ensure refused: released".into())); }
+                        running.as_mut().unwrap().begin_stop();
+                        stop_active = true;
+                        stop_replies.push(reply);
+                    } else { let _ = reply.send(Ok(())); }
+                }
+                Some(Request::Isolation(reply)) => {
+                    let _ = reply.send(running.as_ref().map(|r| r.child.network));
                 }
                 None => {
                     if let Some((_, task, cancelled)) = launching.take() {
@@ -818,7 +895,7 @@ async fn actor(
                 if let Some(r) = running.as_mut() {
                     if r.reaper_lost { continue; }
                     if r.closing {
-                        if r.retry_at.is_none_or(|at| Instant::now() >= at) && r.try_finish_stop() == Ok(true) { running = None; health = None; }
+                        if !stop_active && r.retry_at.is_none_or(|at| Instant::now() >= at) && r.try_finish_stop() == Ok(true) { running = None; health = None; }
                         continue;
                     }
                     let failed = r.child.process.exit_watch().borrow().is_some();
@@ -827,20 +904,9 @@ async fn actor(
                     let pressure = !failed && !r.closing && r.ready && waiters.is_empty() && active.load(std::sync::atomic::Ordering::Acquire) == 0 && Instant::now() >= pressure_check && { pressure_check = Instant::now() + Duration::from_secs(1); read_memory().is_ok_and(|memory| memory.pressure == elastos_common::local_engine::MemoryPressure::Critical) };
                     if failed || abandoned || expired || pressure {
                         let retry = failed && r.retry_unhealthy && !abandoned && !r.closing && !waiters.is_empty();
-                        let offer = r.offer.clone();
-                        let result = r.stop().await;
-                        if result.is_ok() {
-                            running = None; health = None;
-                            waiters.retain(|reply| !reply.is_closed());
-                            if retry && !waiters.is_empty() {
-                                for reply in waiters.drain(..) {
-                                    if deferred.len() < MAX_DEFERRED_ENSURES { deferred.push_back((offer.clone(), reply)); }
-                                    else { let _ = reply.send(Err("engine ensure refused: deferred queue full".into())); }
-                                }
-                        continue;
-                            }
-                        }
-                        for reply in waiters.drain(..) { let _ = reply.send(Err(result.clone().err().unwrap_or_else(|| "engine ensure refused: engine stopped".into()).into())); }
+                        requeue = retry.then(|| r.offer.clone());
+                        r.begin_stop();
+                        stop_active = true;
                     }
                 }
             }

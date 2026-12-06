@@ -50,6 +50,8 @@ const RECORD_LEN: usize = 12;
 const EXEC_TAG: u32 = 7;
 const DUP2_TAG: u32 = 8;
 const GROUP_TAG: u32 = 10;
+const NETNS_TAG: u32 = 12;
+const ID_MAP_TAG: u32 = 13;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -279,6 +281,7 @@ pub(super) fn start_generic(
         })
         .as_ref()
         .map_err(|error| LaunchError::BeforeFork(error.clone()))?;
+    let isolate_netns = prepared.isolate_netns();
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     launcher
         .send(Job {
@@ -293,18 +296,34 @@ pub(super) fn start_generic(
             probe: LaunchProbe::default(),
         })
         .map_err(|_| LaunchError::BeforeFork("child launcher refused: launcher stopped".into()))?;
-    result
+    let (pid, prepared) = result
         .recv()
-        .map_err(|_| LaunchError::BeforeFork("child launcher refused: reply closed".into()))?
-        .map(|(pid, prepared)| super::super::child::Started {
-            launched: super::Launched {
-                pid,
-                prepared,
-                to_child: stdio.to_child,
-                from_child: stdio.from_child,
-                omitted_libraries: landlock_plan::take_omitted_libraries(),
-            },
-        })
+        .map_err(|_| LaunchError::BeforeFork("child launcher refused: reply closed".into()))??;
+    let network = match isolate_netns {
+        None => Default::default(),
+        Some(policy) => match engine_network(pid, policy) {
+            Some(network) => network,
+            None => {
+                // Unreadable, or shared under the strict switch: fail closed.
+                reap_unconfined(pid);
+                return Err(LaunchError::ChildFailed {
+                    pid,
+                    reason: "engine start refused: the private network namespace is unconfirmed"
+                        .into(),
+                });
+            }
+        },
+    };
+    Ok(super::super::child::Started {
+        launched: super::Launched {
+            pid,
+            prepared,
+            to_child: stdio.to_child,
+            from_child: stdio.from_child,
+            omitted_libraries: landlock_plan::take_omitted_libraries(),
+        },
+        network,
+    })
 }
 
 fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
@@ -398,6 +417,34 @@ pub(super) fn with_launch_fd<T>(fd: i32, body: impl FnOnce() -> T) -> T {
         slot.set(previous);
         result
     })
+}
+
+/// One `id id 1` map line and its length. Rendered before fork.
+type IdMapLine = ([u8; 32], usize);
+
+fn id_map_line(id: u32) -> IdMapLine {
+    let text = format!("{id} {id} 1\n");
+    let mut line = [0u8; 32];
+    line[..text.len()].copy_from_slice(text.as_bytes());
+    (line, text.len())
+}
+
+/// Whether the started engine left this process's network namespace. The
+/// parent reads the kernel's answer; it does not take the child's word.
+fn engine_network(
+    pid: libc::pid_t,
+    policy: super::super::engine_plan::Netns,
+) -> Option<super::super::engine_plan::NetworkIsolation> {
+    use super::super::engine_plan::NetworkIsolation;
+    let own = std::fs::read_link("/proc/self/ns/net").ok()?;
+    let child = std::fs::read_link(format!("/proc/{pid}/ns/net")).ok()?;
+    if own != child {
+        Some(NetworkIsolation::Private)
+    } else if policy.require {
+        None
+    } else {
+        Some(NetworkIsolation::Unavailable)
+    }
 }
 
 fn open_dev_null() -> Result<OwnedFd, String> {
@@ -564,6 +611,10 @@ fn launch(
         }
     };
     let stderr_fd = stderr_null.as_raw_fd();
+    // The id map lines are rendered here: the child only copies their bytes.
+    let netns = prepared.isolate_netns();
+    let uid_map = id_map_line(unsafe { libc::geteuid() });
+    let gid_map = id_map_line(unsafe { libc::getegid() });
     let armed_grandchild = armed_grandchild_bytes();
     let owner_death = OWNER_DEATH.with(std::cell::Cell::get);
     let owner_pid = unsafe { libc::getpid() };
@@ -614,6 +665,22 @@ fn launch(
                 pipe[1],
                 &error_record(DUP2_TAG, unsafe { *libc::__errno_location() }),
             );
+        }
+        // The namespaces come before PR_SET_PDEATHSIG: a credential change may
+        // clear that signal, and nothing after this step changes credentials.
+        if let Some(policy) = netns {
+            match enter_private_netns(
+                policy.denied_for_test(),
+                &uid_map.0[..uid_map.1],
+                &gid_map.0[..gid_map.1],
+            ) {
+                Ok(None) => {}
+                // The host forbids unprivileged namespaces and nothing changed.
+                // The parent reads the namespace and records the downgrade.
+                Ok(Some(_)) if !policy.require => {}
+                Ok(Some(errno)) => write_record_and_exit(pipe[1], &error_record(NETNS_TAG, errno)),
+                Err((tag, errno)) => write_record_and_exit(pipe[1], &error_record(tag, errno)),
+            }
         }
         if owner_death {
             if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
@@ -943,6 +1010,47 @@ fn write_record_and_exit(fd: i32, record: &[u8; RECORD_LEN]) -> ! {
     unsafe { libc::_exit(127) }
 }
 
+/// Give the engine a user and network namespace of its own. Only
+/// async-signal-safe calls and bytes rendered before fork run here.
+/// `Ok(Some(errno))`: the host refused the namespaces and nothing changed.
+/// `Err`: any other failure, including a half-entered namespace.
+fn enter_private_netns(
+    denied_for_test: bool,
+    uid_map: &[u8],
+    gid_map: &[u8],
+) -> Result<Option<i32>, (u32, i32)> {
+    if denied_for_test {
+        return Ok(Some(libc::EPERM));
+    }
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
+        let errno = unsafe { *libc::__errno_location() };
+        return if errno == libc::EPERM || errno == libc::EACCES {
+            Ok(Some(errno))
+        } else {
+            Err((NETNS_TAG, errno))
+        };
+    }
+    // The same uid and gid stay mapped, never 0: exec leaves the engine no
+    // capability in its namespaces. setgroups is denied before the gid map.
+    for (path, line) in [
+        (c"/proc/self/setgroups", &b"deny"[..]),
+        (c"/proc/self/uid_map", uid_map),
+        (c"/proc/self/gid_map", gid_map),
+    ] {
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err((ID_MAP_TAG, unsafe { *libc::__errno_location() }));
+        }
+        let wrote = unsafe { libc::write(fd, line.as_ptr().cast(), line.len()) };
+        let errno = unsafe { *libc::__errno_location() };
+        unsafe { libc::close(fd) };
+        if wrote != line.len() as isize {
+            return Err((ID_MAP_TAG, if wrote < 0 { errno } else { libc::EIO }));
+        }
+    }
+    Ok(None)
+}
+
 fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> String {
     if bytes.len() != RECORD_LEN {
         return format!("seccomp install report refused: the child reported {} bytes and one record is {RECORD_LEN}", bytes.len());
@@ -962,6 +1070,22 @@ fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> Strin
     if tag == GROUP_TAG {
         return format!(
             "provider start is refused: the process group could not be set: errno {errno}"
+        );
+    }
+    if tag == NETNS_TAG && (errno == libc::EPERM || errno == libc::EACCES) {
+        return format!(
+            "engine start refused: {} (errno {errno})",
+            super::super::engine_plan::NETWORK_ISOLATION_UNAVAILABLE
+        );
+    }
+    if tag == NETNS_TAG {
+        return format!(
+            "engine start refused: the private network namespace could not be created: errno {errno}"
+        );
+    }
+    if tag == ID_MAP_TAG {
+        return format!(
+            "engine start refused: the namespace id maps could not be written: errno {errno}"
         );
     }
     if tag == 3 {
@@ -1741,6 +1865,38 @@ mod tests {
             after_accept.contains("reap_unconfined"),
             "an unconfined child is killed and reaped before its error returns"
         );
+    }
+
+    #[test]
+    fn the_namespace_step_is_named_and_comes_before_the_owner_death_signal() {
+        let unavailable = super::super::super::engine_plan::NETWORK_ISOLATION_UNAVAILABLE;
+        for errno in [libc::EPERM, libc::EACCES] {
+            let reason = decode(&error_record(NETNS_TAG, errno), None);
+            assert!(reason.contains(unavailable), "{reason}");
+        }
+        let reason = decode(&error_record(NETNS_TAG, libc::ENOSPC), None);
+        assert!(!reason.contains(unavailable), "{reason}");
+        assert!(reason.contains("private network namespace"), "{reason}");
+        let reason = decode(&error_record(ID_MAP_TAG, libc::EPERM), None);
+        assert!(reason.contains("id maps"), "{reason}");
+        let (line, length) = id_map_line(1000);
+        assert_eq!(&line[..length], b"1000 1000 1\n");
+        assert_eq!(id_map_line(u32::MAX).1, 24);
+        // The host's refusal is a downgrade only when nothing changed.
+        assert_eq!(enter_private_netns(true, b"", b""), Ok(Some(libc::EPERM)));
+        let body = include_str!("failure_record.rs");
+        let child = body.split("if pid == 0 {").nth(1).unwrap();
+        let child = child.split("drop(stderr_null);").next().unwrap();
+        let entered = child
+            .find("enter_private_netns(")
+            .expect("the child enters");
+        let armed = child
+            .find("libc::PR_SET_PDEATHSIG")
+            .expect("the child arms");
+        let installed = child
+            .find("preexec_installer::install(")
+            .expect("it installs");
+        assert!(entered < armed && armed < installed);
     }
 
     #[test]

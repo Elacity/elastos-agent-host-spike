@@ -74,7 +74,7 @@ plant('shared-ensure', R+'s3_j_owned_generation_stop_and_restart', [edit(P+'engi
     'r.closing || r.offer.id != offer.id', 'r.closing || !waiters.is_empty() || r.offer.id != offer.id')])
 plant('startup-cancel', R+'s3_l_last_startup_waiter_cancellation_reaps_but_a_joiner_keeps_launch', [edit(P+'engine_owner.rs',
     'let abandoned = !r.ready && !r.retry_unhealthy && waiters.is_empty();', 'let abandoned = false;'), edit(P+'engine_owner.rs',
-    'if !delivered && !warm && r.stop().await.is_ok()', 'if !delivered && false && r.stop().await.is_ok()')])
+    'if !delivered && !warm { r.begin_stop();', 'if !delivered && false { r.begin_stop();')])
 plant('provider-reaper', R+'s3_l_provider_sigkill_uses_reaper_hook_without_broker_monitor', [edit(P+'engine_owner.rs',
     '            owner.provider_exited().await;', '            drop(owner);')])
 plant('provider-revoke', R+'s3_l_provider_exit_revokes_queued_ensures_and_reaps_within_50ms_and_5s', [edit(P+'engine_owner.rs',
@@ -141,6 +141,10 @@ plant('engine-filter-install', R+'s3_f_engine_weight_bind_and_separate_authority
     'seccomp_program::engine_program(&admitted, host_audit_arch())',
     'seccomp_program::program(RuntimeProviderId::Model, &admitted, host_audit_arch())')], hosts=('linux',))
 
+# Without its private network namespace the engine's abstract listener is the
+# host's: the test connects to it and reads the recorded isolation.
+plant('engine-netns', R+'s3_f_engine_weight_bind_and_separate_authority_probes', [edit(P+'preexec_installer.rs',
+    '    prepared.isolate_netns = Some(inputs.netns);', '    let _ = inputs.netns;')], hosts=('linux',))
 
 # Round 3 process-creation and shared socket preparation rows.
 CREATION = 'provider::seccomp_program::tests::s3_c_engine_and_provider_allow_threads_and_refuse_process_creation'
@@ -194,10 +198,12 @@ plant('r27-refresh-vacant-slot', 'provider::registry::tests::r27_partial_drop_co
 
 def kill_group(proc):
     # start_new_session makes the saved PID the group ID even after leader exit.
+    # macOS answers EPERM, not ESRCH, while the group holds only dead members
+    # that are not reaped yet: a second call after an interrupt can meet that.
     pgid = proc.pid
     try:
         os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
     try:
         proc.wait(timeout=1)
@@ -205,7 +211,7 @@ def kill_group(proc):
         pass
     try:
         os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
     proc.wait()
 

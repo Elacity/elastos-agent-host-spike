@@ -93,9 +93,16 @@ pub(super) struct Prepared {
     filters: Vec<libc::sock_filter>,
     /// The held rule descriptors, sorted before fork.
     fds: Vec<i32>,
+    /// Engine launches only: the child enters a private network namespace
+    /// before it installs this plan.
+    isolate_netns: Option<super::super::engine_plan::Netns>,
 }
 
 impl Prepared {
+    pub(super) fn isolate_netns(&self) -> Option<super::super::engine_plan::Netns> {
+        self.isolate_netns
+    }
+
     pub(super) fn added_rule(&self, index: usize) -> Option<(&'static str, &std::path::Path)> {
         self.plan
             .rules
@@ -203,7 +210,12 @@ fn assemble_filter(plan: landlock_plan::Plan, filter: Vec<[u32; 4]>) -> Result<P
     let filters = to_sock_filters(filter)?;
     let mut fds: Vec<i32> = plan.held.iter().flatten().map(AsRawFd::as_raw_fd).collect();
     fds.sort_unstable();
-    Ok(Prepared { plan, filters, fds })
+    Ok(Prepared {
+        plan,
+        filters,
+        fds,
+        isolate_netns: None,
+    })
 }
 
 pub(super) fn prepare(
@@ -223,10 +235,14 @@ pub(super) fn prepare_engine(
 ) -> Result<Prepared, String> {
     let admitted = super::super::rights::admit_engine(authority)?;
     let plan = landlock_plan::build_engine(authority, inputs, landlock_plan::kernel_abi()?)?;
-    assemble_filter(
+    let mut prepared = assemble_filter(
         plan,
         seccomp_program::engine_program(&admitted, host_audit_arch()),
-    )
+    )?;
+    // Abstract Unix sockets belong to a network namespace, and neither Landlock
+    // nor the bind rule reaches them. Only the engine may bind and listen.
+    prepared.isolate_netns = Some(inputs.netns);
+    Ok(prepared)
 }
 
 pub(super) fn prepare_model(
@@ -690,6 +706,7 @@ mod tests {
                         lib_dir: libs,
                         weight,
                         bind_dir: base.join("bind"),
+                        netns: Default::default(),
                     },
                     3,
                 )

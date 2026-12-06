@@ -277,6 +277,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
             prepared,
             omitted_libraries: Vec::new(),
         },
+        network: Default::default(),
         owner,
     })
 }

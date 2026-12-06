@@ -175,7 +175,10 @@ pub(super) fn start_generic_child(
             spec.root,
             spec.stdio,
         )
-        .map(|launched| super::child::Started { launched })
+        .map(|launched| super::child::Started {
+            launched,
+            network: Default::default(),
+        })
     }
 }
 

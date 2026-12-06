@@ -3170,8 +3170,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
 
-    // Both delayed-reap tests own the same process-global fence hook.
-    static REAP_TEST_LOCK: Mutex<()> = Mutex::const_new(());
+    // Every delayed-reap test owns the same process-global fence hook.
+    use super::super::child::tests::REAP_HOLD_LOCK as REAP_TEST_LOCK;
 
     fn sleeping_reap_child() -> libc::pid_t {
         // Resolve the bound before fork: only signal-safe syscalls run in the child.

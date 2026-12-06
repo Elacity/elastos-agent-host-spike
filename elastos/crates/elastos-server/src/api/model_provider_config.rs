@@ -1905,6 +1905,7 @@ pub(crate) async fn save_hosted_offer(
             secret: read_hosted_secret(data_dir, &offer_id)?,
             staged: read_staged_hosted_key(data_dir, &offer_id)?,
             written: None,
+            written_key: hosted_key_digest(api_key),
         };
         write_hosted_secret(data_dir, &offer_id, api_key)?;
         if let Some(index) = index {
@@ -1930,12 +1931,18 @@ pub(crate) async fn save_hosted_offer(
     ai_provider_status(data_dir)
 }
 
-/// One hosted offer's state before a save, and the entry that save wrote.
+/// One hosted offer's state before a save, and the entry and key that save wrote.
 struct HostedSaveUndo {
     offer: Option<serde_json::Value>,
     secret: Option<String>,
     staged: Option<StagedHostedKey>,
     written: Option<serde_json::Value>,
+    written_key: [u8; 32],
+}
+
+/// The digest of a hosted key as `read_hosted_secret` returns it.
+fn hosted_key_digest(key: &str) -> [u8; 32] {
+    <sha2::Sha256 as sha2::Digest>::digest(key.trim().as_bytes()).into()
 }
 
 /// The refresh stopped before Init, so live state never changed. Put this one
@@ -1958,6 +1965,12 @@ fn restore_hosted_offer_after_failed_save(
         return Ok(());
     };
     if undo.written.as_ref() != Some(&offers[index]) {
+        return Ok(());
+    }
+    // The entry names the key file, never the key, so it still matches after a
+    // later save rotated only the key. That save owns the offer and its key.
+    let on_disk = read_hosted_secret(data_dir, offer_id)?;
+    if on_disk.as_deref().map(hosted_key_digest) != Some(undo.written_key) {
         return Ok(());
     }
     match undo.offer {
@@ -3591,6 +3604,57 @@ mod projection_recovery_tests {
             .unwrap()
             .is_empty());
         assert!(read_hosted_secret(&home, HOSTED_1).unwrap().is_none());
+    }
+
+    // Two saves that change only one offer's key write the same offer entry,
+    // because the entry names the key file and never the key. The earlier
+    // save's rollback must leave the later, confirmed key alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r39_failed_save_does_not_undo_a_later_key_rotation() {
+        fn key_only(api_key: &'static str) -> HostedOfferSave<'static> {
+            HostedOfferSave {
+                provider: HostedAiProvider::OpenRouter,
+                api_key,
+                model: "fixture/model",
+                expected_response_model: None,
+                privacy: None,
+                name: "Fixture",
+                instance_id: Some(HOSTED_1),
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let (registry, _recorder) = recording_registry().await;
+        let registry = Arc::new(registry);
+        save_fixture(&home, &registry, HOSTED_1).await.unwrap();
+        let entry = load_model_provider_operator_offers(&home).unwrap();
+        let _worker = busy_preparation_worker(&home);
+        // Hold the first save's refresh so the second save lands in between.
+        let gate = model_refresh_gate(&home).lock_owned().await;
+        let first = tokio::spawn({
+            let (home, registry) = (home.clone(), registry.clone());
+            async move { save_hosted_offer(&home, Some(&registry), key_only("key-a")).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while read_hosted_secret(&home, HOSTED_1).unwrap().as_deref() != Some("key-a") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        save_hosted_offer(&home, None, key_only("key-b"))
+            .await
+            .unwrap();
+        assert_eq!(load_model_provider_operator_offers(&home).unwrap(), entry);
+        drop(gate);
+        let error = first.await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "model activation pending");
+        assert_eq!(
+            read_hosted_secret(&home, HOSTED_1).unwrap().as_deref(),
+            Some("key-b"),
+            "the failed save put its earlier key over a later rotation"
+        );
+        assert_eq!(load_model_provider_operator_offers(&home).unwrap(), entry);
     }
 
     // The engine fixture needs a host with a Runtime-owned local model profile.

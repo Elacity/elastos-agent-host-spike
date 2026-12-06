@@ -11,6 +11,15 @@ import time
 import unittest
 from pathlib import Path
 
+# The fixture cargo is a Python script, and the driver's one timeout also
+# bounds the baseline run. On a loaded machine an interpreter start can take
+# over a second, so the fast paths get ten. The timeout modes sleep 300 s:
+# they always reach the limit, and a driver that fails to kill them outlasts
+# DRIVER_WAIT. A driver run holds at most two such limits, with a
+# second for each group kill.
+PLANT_TIMEOUT = '10'
+DRIVER_WAIT = 60
+
 
 class CurrentPlantAnchors(unittest.TestCase):
     def test_every_plant_targets_current_source(self):
@@ -67,7 +76,7 @@ assert not {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}.intersection(
 root = pathlib.Path(__file__).parent
 mode = os.environ.get('PLANT_FIXTURE_MODE')
 if mode == 'baseline-timeout' or (mode == 'restored-timeout' and (root / 'started').exists()):
-    time.sleep(30)
+    time.sleep(300)  # far past DRIVER_WAIT: only the driver's kill ends this run
 source = root / 'capsules/model-provider/src/local_llama.rs'
 if 'engines.remove(id); return Ok(())' not in source.read_text():
     if mode == 'baseline-change':
@@ -95,7 +104,7 @@ while True:
         driver = Path(__file__).with_name('engine_owner_plants.py')
         self.command = [sys.executable, str(driver), '--repo', str(self.root),
                         '--lease', str(lease), '--output', str(self.root / 'logs'),
-                        '--plant-timeout', '1', 'timeout']
+                        '--plant-timeout', PLANT_TIMEOUT, 'timeout']
         self.env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'])
 
     def git(self, *args):
@@ -103,7 +112,7 @@ while True:
                                        stderr=subprocess.STDOUT)
 
     def wait_for(self, predicate, proc):
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + DRIVER_WAIT
         while not predicate():
             self.assertIsNone(proc.poll(), 'driver exited before plant started')
             self.assertLess(time.monotonic(), deadline, 'plant did not start')
@@ -142,25 +151,25 @@ while True:
 
     def test_timeout_caught_restores_file_and_kills_grandchild(self):
         proc = self.launch()
-        output = proc.communicate(timeout=8)[0]
+        output = proc.communicate(timeout=DRIVER_WAIT)[0]
         self.assertEqual(proc.returncode, 0, output)
         results = json.loads((self.root / 'logs/results.json').read_text())
-        self.assertEqual(results, [dict(name='timeout', result='caught (timed out after 1 s)')])
+        self.assertEqual(results, [dict(name='timeout', result='caught (timed out after ' + PLANT_TIMEOUT + ' s)')])
         self.assert_restored_and_stopped()
 
     def test_timeout_before_test_start_is_invalid(self):
         self.env['PLANT_FIXTURE_MODE'] = 'compile-timeout'
         proc = self.launch()
-        output = proc.communicate(timeout=8)[0]
+        output = proc.communicate(timeout=DRIVER_WAIT)[0]
         self.assertEqual(proc.returncode, 1, output)
         results = json.loads((self.root / 'logs/results.json').read_text())
         self.assertEqual(results, [dict(
-            name='timeout', result='INVALID: timed out after 1 s before test start')])
+            name='timeout', result='INVALID: timed out after ' + PLANT_TIMEOUT + ' s before test start')])
         self.assert_restored_and_stopped()
 
     def test_unknown_plant_name_is_refused(self):
         result = subprocess.run(self.command + ['no-such-plant'], env=self.env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=DRIVER_WAIT)
         self.assertEqual(result.returncode, 2, result.stdout)
         self.assertIn(b'unknown plant name: no-such-plant', result.stdout)
         self.assertEqual(self.source.read_bytes(), self.original)
@@ -177,19 +186,19 @@ while True:
         _plants, excluded = self.other_host_only_plant()
         self.command.append(excluded)
         proc = self.launch()
-        output = proc.communicate(timeout=8)[0]
+        output = proc.communicate(timeout=DRIVER_WAIT)[0]
         self.assertEqual(proc.returncode, 0, output)
         results = json.loads((self.root / 'logs/results.json').read_text())
         self.assertEqual(results, [
             dict(name=excluded, result='NOT RUN: host ' + sys.platform),
-            dict(name='timeout', result='caught (timed out after 1 s)')])
+            dict(name='timeout', result='caught (timed out after ' + PLANT_TIMEOUT + ' s)')])
         self.assert_restored_and_stopped()
 
     def test_only_host_excluded_plants_selects_nothing(self):
         _plants, excluded = self.other_host_only_plant()
         command = self.command[:-1] + [excluded]
         result = subprocess.run(command, env=self.env, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=5)
+                                stderr=subprocess.STDOUT, timeout=DRIVER_WAIT)
         self.assertEqual(result.returncode, 2, result.stdout)
         self.assertIn(b'no plants selected', result.stdout)
 
@@ -206,7 +215,7 @@ while True:
         command = self.command[:-1] + ['runtime-death']
         # The fixture cargo passes every test that is not the local_llama plant.
         result = subprocess.run(command, env=self.env, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=8)
+                                stderr=subprocess.STDOUT, timeout=DRIVER_WAIT)
         self.assertEqual(result.returncode, 1, result.stdout)
         results = json.loads((self.root / 'logs/results.json').read_text())
         self.assertEqual(results, [dict(name='runtime-death', result='SURVIVED')])
@@ -214,27 +223,27 @@ while True:
     def test_baseline_timeout_is_blocked(self):
         self.env['PLANT_FIXTURE_MODE'] = 'baseline-timeout'
         proc = self.launch()
-        output = proc.communicate(timeout=8)[0]
+        output = proc.communicate(timeout=DRIVER_WAIT)[0]
         self.assertEqual(proc.returncode, 1, output)
         results = json.loads((self.root / 'logs/results.json').read_text())
-        self.assertEqual(results, [dict(name='timeout', result='BLOCKED: baseline timed out after 1 s')])
+        self.assertEqual(results, [dict(name='timeout', result='BLOCKED: baseline timed out after ' + PLANT_TIMEOUT + ' s')])
         self.assertEqual(self.source.read_bytes(), self.original)
         self.assertFalse(self.marker.exists())
 
     def test_restored_timeout_is_invalid(self):
         self.env['PLANT_FIXTURE_MODE'] = 'restored-timeout'
         proc = self.launch()
-        output = proc.communicate(timeout=8)[0]
+        output = proc.communicate(timeout=DRIVER_WAIT)[0]
         self.assertEqual(proc.returncode, 1, output)
         results = json.loads((self.root / 'logs/results.json').read_text())
         self.assertEqual(results[-1], dict(name='timeout-restored',
-                         result='INVALID: restored baseline timed out after 1 s'))
+                         result='INVALID: restored baseline timed out after ' + PLANT_TIMEOUT + ' s'))
         self.assert_restored_and_stopped()
 
     def test_diff_mismatch_after_failed_baseline_fails_loudly(self):
         self.env['PLANT_FIXTURE_MODE'] = 'baseline-change'
         proc = self.launch()
-        output = proc.communicate(timeout=8)[0]
+        output = proc.communicate(timeout=DRIVER_WAIT)[0]
         self.assertEqual(proc.returncode, 1, output)
         results = json.loads((self.root / 'logs/results.json').read_text())
         self.assertEqual(results[0]['result'], 'BLOCKED: baseline failed')
@@ -248,7 +257,7 @@ while True:
                 command = self.command.copy()
                 command[command.index('--plant-timeout') + 1] = value
                 result = subprocess.run(command, env=self.env, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, timeout=5)
+                                        stderr=subprocess.STDOUT, timeout=DRIVER_WAIT)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(self.source.read_bytes(), self.original)
                 self.assertFalse(self.marker.exists())
@@ -259,7 +268,7 @@ while True:
         self.wait_for(lambda: self.marker.exists() and self.heartbeat.exists(), proc)
         self.assertIn(b'engines.remove(id); return Ok(())', self.source.read_bytes())
         proc.send_signal(signal.SIGTERM)
-        output = proc.communicate(timeout=8)[0]
+        output = proc.communicate(timeout=DRIVER_WAIT)[0]
         self.assertEqual(proc.returncode, 128 + signal.SIGTERM, output)
         self.assert_restored_and_stopped()
 

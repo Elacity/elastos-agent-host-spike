@@ -254,6 +254,13 @@ impl Fixture {
         }
     }
     pub(in crate::provider) async fn owner(&self, authority: ProviderAuthority) -> EngineOwner {
+        self.owner_with(authority, Default::default()).await
+    }
+    async fn owner_with(
+        &self,
+        authority: ProviderAuthority,
+        netns: engine_plan::Netns,
+    ) -> EngineOwner {
         let (requests, receiver) = mpsc::channel(128);
         let owner = EngineOwner {
             slots: Arc::new(RwLock::new(BTreeMap::new())),
@@ -265,6 +272,7 @@ impl Fixture {
             authority,
             ample_memory,
             owner.active.clone(),
+            netns,
         ));
         let mut config = self.config.clone();
         owner.refresh(&mut config).await.unwrap();
@@ -427,6 +435,17 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
     let outside = PathBuf::from(&fixture.config.base_path).join("bind-b/outside.sock");
     let _outside_listener = std::os::unix::net::UnixListener::bind(&outside).unwrap();
     let owner = fixture.owner(authority()).await;
+    // The engine tries this host listener, and holds one of its own named
+    // after the alias. Abstract names are outside Landlock and the bind rule.
+    #[cfg(target_os = "linux")]
+    let (alias, _host_abstract) = {
+        use std::os::linux::net::SocketAddrExt;
+        let alias = slot_alias(&owner, "slot-a").await.unwrap();
+        let name =
+            std::os::unix::net::SocketAddr::from_abstract_name(format!("{alias}-out")).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind_addr(&name).unwrap();
+        (alias, listener)
+    };
     let (socket, generation) = owner.ensure("slot-a").await.unwrap();
     let mut stream = UnixStream::connect(socket).await.unwrap();
     assert!(local_model_broker::matches_generation(&stream, generation));
@@ -441,12 +460,116 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
         .position(|bytes| bytes == b"\r\n\r\n")
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&response[at + 4..]).unwrap();
+    let isolation = owner.network_isolation().await;
+    // Bit 11 says the engine's abstract listener is bound and listening, so a
+    // refused connection below is the namespace and not a missing listener.
+    #[cfg(target_os = "linux")]
+    let reached = {
+        use std::os::linux::net::SocketAddrExt;
+        let name = std::os::unix::net::SocketAddr::from_abstract_name(&alias).unwrap();
+        std::os::unix::net::UnixStream::connect_addr(&name)
+    };
     owner.release(Some("slot-a")).await.unwrap();
     assert_eq!(
         body["probes"],
-        if cfg!(target_os = "linux") { 1023 } else { 511 },
+        if cfg!(target_os = "linux") { 4095 } else { 511 },
         "{body}"
     );
+    #[cfg(target_os = "linux")]
+    {
+        if unprivileged_netns_available() {
+            assert_eq!(isolation, Some(engine_plan::NetworkIsolation::Private));
+            assert_eq!(
+                reached
+                    .expect_err("the host reached the engine's abstract socket")
+                    .kind(),
+                std::io::ErrorKind::ConnectionRefused
+            );
+        } else {
+            // This host forbids unprivileged namespaces. The engine still
+            // starts, and the downgrade is what the owner reports.
+            assert_eq!(isolation, Some(engine_plan::NetworkIsolation::Unavailable));
+            drop(reached);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(
+        isolation,
+        Some(engine_plan::NetworkIsolation::NotApplicable)
+    );
+    assert_eq!(owner.network_isolation().await, None);
+}
+
+/// Ask the kernel what the launcher asks: may this user take a user and a
+/// network namespace? The forked child only calls unshare and _exit.
+#[cfg(target_os = "linux")]
+fn unprivileged_netns_available() -> bool {
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        let entered = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } == 0;
+        unsafe { libc::_exit(if entered { 0 } else { 1 }) }
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+}
+
+// A host that forbids unprivileged namespaces answers unshare with EPERM. The
+// hook gives the child that answer on any host, so both policies run here.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r39_refused_namespace_is_a_recorded_downgrade_and_the_strict_switch_refuses() {
+    let fixture = Fixture::new();
+    let denied = engine_plan::Netns {
+        require: false,
+        deny_for_test: true,
+    };
+    let owner = fixture.owner_with(authority(), denied).await;
+    let (socket, generation) = owner.ensure("slot-a").await.unwrap();
+    assert!(socket.exists());
+    assert_eq!(
+        owner.network_isolation().await,
+        Some(engine_plan::NetworkIsolation::Unavailable),
+        "the downgrade is not visible in the engine status"
+    );
+    assert_eq!(
+        fs::read_link(format!("/proc/{}/ns/net", generation.0)).unwrap(),
+        fs::read_link("/proc/self/ns/net").unwrap(),
+        "the simulated refusal still left the host namespace"
+    );
+    owner.release(Some("slot-a")).await.unwrap();
+    assert_eq!(owner.network_isolation().await, None);
+    let strict = engine_plan::Netns {
+        require: true,
+        deny_for_test: true,
+    };
+    let owner = fixture.owner_with(authority(), strict).await;
+    let refusal = owner.ensure("slot-a").await.unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains(engine_plan::NETWORK_ISOLATION_UNAVAILABLE),
+        "{refusal}"
+    );
+    assert_eq!(owner.network_isolation().await, None);
+    owner.release(None).await.unwrap();
+}
+
+#[test]
+fn r39_only_the_exact_operator_value_requires_the_namespace() {
+    let policy = |value: Option<&str>| {
+        engine_plan::Netns::from_operator(value.map(std::ffi::OsStr::new)).require
+    };
+    assert!(policy(Some("require")));
+    for other in [None, Some(""), Some("1"), Some("Require"), Some("required")] {
+        assert!(!policy(other), "{other:?}");
+    }
+    assert_eq!(
+        engine_plan::Netns::default(),
+        engine_plan::Netns::from_operator(None)
+    );
+    assert!(!engine_plan::Netns::default().denied_for_test());
 }
 
 const ENGINE_COPIES: usize = if cfg!(target_os = "macos") { 2 } else { 1 };
@@ -759,7 +882,13 @@ async fn s3_l_provider_exit_revokes_queued_ensures_and_reaps_within_50ms_and_5s(
         requests,
         active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
-    tokio::spawn(actor(receiver, authority(), memory, owner.active.clone()));
+    tokio::spawn(actor(
+        receiver,
+        authority(),
+        memory,
+        owner.active.clone(),
+        Default::default(),
+    ));
     owner.refresh(&mut fixture.config).await.unwrap();
     let generation = owner.ensure("slot-a").await.unwrap();
     // The next warm probe is slow, so the queued Ensure is still waiting when
@@ -1033,6 +1162,8 @@ async fn stop_waits_for_payload_after_reap_and_cleanup_retry_keeps_owner() {
             retry_at: None,
             retry_delay: Duration::from_millis(25),
             deadline: Instant::now(),
+            stop_deadline: None,
+            escalate_at: None,
         };
         let mut stop = tokio::spawn(async move {
             let result = running.stop().await;
@@ -1113,6 +1244,7 @@ async fn broker_preserves_low_memory_admission_code_and_byte_counts() {
             authority(),
             read_memory,
             owner.active.clone(),
+            Default::default(),
         ));
         owner.refresh(&mut fixture.config).await.unwrap();
         let pid = std::process::id();
@@ -1231,6 +1363,7 @@ async fn r9_launch_work_keeps_the_owner_responsive() {
         authority(),
         slow_memory,
         owner.active.clone(),
+        Default::default(),
     ));
     owner.refresh(&mut fixture.config).await.unwrap();
     let copy = owner.clone();
@@ -1317,6 +1450,7 @@ async fn r9_release_cancels_deferred_ensures_before_acknowledging() {
         authority(),
         slow_memory,
         owner.active.clone(),
+        Default::default(),
     ));
     owner.refresh(&mut fixture.config).await.unwrap();
     let first = owner.assigned("slot-a").await.unwrap();
@@ -1384,6 +1518,9 @@ pub(in crate::provider) async fn broker_sink_owner(
                     let _ = reply.send(Ok(()));
                 }
                 Request::ProviderExited => break,
+                Request::Isolation(reply) => {
+                    let _ = reply.send(None);
+                }
             }
         }
     });
@@ -1433,7 +1570,13 @@ async fn r18_reused_warm_engine_idle_exit_does_not_launch_or_delay_release() {
         requests,
         active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
-    tokio::spawn(actor(receiver, authority(), memory, owner.active.clone()));
+    tokio::spawn(actor(
+        receiver,
+        authority(),
+        memory,
+        owner.active.clone(),
+        Default::default(),
+    ));
     owner.refresh(&mut fixture.config).await.unwrap();
     let first = owner.ensure("slot-a").await.unwrap();
     assert_eq!(first, owner.ensure("slot-a").await.unwrap());
@@ -1525,6 +1668,7 @@ async fn held_launch<const N: usize>() -> HeldStart<N> {
         authority(),
         held_memory::<N>,
         owner.active.clone(),
+        Default::default(),
     ));
     let mut config = fixture.config.clone();
     owner.refresh(&mut config).await.unwrap();
@@ -1779,6 +1923,8 @@ async fn r19_stop_keeps_lost_reaper_failure_on_retry() {
         retry_at: None,
         retry_delay: Duration::from_millis(25),
         deadline: Instant::now(),
+        stop_deadline: None,
+        escalate_at: None,
     };
     for _ in 0..2 {
         assert!(running.stop().await.unwrap_err().contains("reaper lost"));
@@ -1927,6 +2073,7 @@ async fn r24_sigstopped_watcher_is_killed_and_reaped_within_configured_timeout()
             &authority(),
             ample_memory,
             &std::sync::atomic::AtomicBool::new(false),
+            Default::default(),
         )
     })
     .await
@@ -1968,7 +2115,13 @@ async fn r24_idle_critical_pressure_releases_engine_after_active_stream_closes()
         requests,
         active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
-    tokio::spawn(actor(receiver, authority(), memory, owner.active.clone()));
+    tokio::spawn(actor(
+        receiver,
+        authority(),
+        memory,
+        owner.active.clone(),
+        Default::default(),
+    ));
     owner.refresh(&mut fixture.config).await.unwrap();
     let activity = owner.activity();
     let first = owner.ensure("slot-a").await.unwrap();
@@ -1997,6 +2150,7 @@ async fn r24_launch_checks_cancellation_during_artifact_verification() {
             &authority(),
             elastos_common::local_engine::host_memory,
             &std::sync::atomic::AtomicBool::new(true),
+            Default::default(),
         )
     })
     .await
@@ -2153,6 +2307,8 @@ async fn r30_closing_checks_back_off_and_release_stays_responsive_after_reaper_l
         retry_at: None,
         retry_delay: Duration::from_millis(25),
         deadline: Instant::now(),
+        stop_deadline: None,
+        escalate_at: None,
     };
     for millis in [25, 50, 100, 200, 400, 800, 1600, 3200, 5000, 5000] {
         let now = Instant::now();
@@ -2241,4 +2397,100 @@ async fn r33_hosted_refresh_prunes_single_drifted_local_offer() {
     owner.commit_refresh(slots).await.unwrap();
     assert!(owner.assigned("slot-a").await.is_err());
     owner.release(None).await.unwrap();
+}
+
+/// The pid Runtime's one reaper waits on: the watcher on macOS, the engine on Linux.
+fn reaper_pid(engine: u32) -> libc::pid_t {
+    #[cfg(target_os = "macos")]
+    {
+        let listed = std::process::Command::new("/bin/ps")
+            .args(["-o", "ppid=", "-p", &engine.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8(listed.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        engine as libc::pid_t
+    }
+}
+
+// A stop that cannot finish must not hold the owner. Linux stops with SIGKILL,
+// so SIGSTOP alone wedges nothing there: the fence's reap hold keeps the one
+// reaper from answering on both hosts, and macOS also stops the watcher.
+#[tokio::test]
+async fn r39_wedged_stop_keeps_the_owner_serving_other_requests() {
+    use elastos_provider_fence::process_group::test_hooks::set_reap_hold_pid;
+    let _hold_tests = child::tests::REAP_HOLD_LOCK.lock().await;
+    struct Unhold;
+    impl Drop for Unhold {
+        fn drop(&mut self) {
+            set_reap_hold_pid(0);
+        }
+    }
+    let mut fixture = Fixture::new();
+    fixture.config.extra["offers"][0]["adapter"]["settings"]["shutdown_timeout_ms"] =
+        serde_json::json!(4000);
+    let owner = fixture.owner(authority()).await;
+    let generation = owner.ensure("slot-a").await.unwrap();
+    let offer = owner.assigned("slot-a").await.unwrap();
+    let held = reaper_pid(generation.1 .0);
+    let _unhold = Unhold;
+    set_reap_hold_pid(held);
+    #[cfg(target_os = "macos")]
+    assert_eq!(unsafe { libc::kill(held, libc::SIGSTOP) }, 0);
+    let (reply, mut wedged) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Release(Some(offer.id.clone()), reply))
+        .await
+        .unwrap();
+    // The owner's queue is ordered: each request below is behind that release.
+    let bound = Duration::from_millis(50);
+    let (reply, kept) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Reconcile(
+            vec![(offer.id.clone(), offer.alias.clone())],
+            reply,
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(bound, kept)
+        .await
+        .expect("Reconcile waited for the wedged stop")
+        .unwrap()
+        .unwrap();
+    let (reply, other) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Release(Some("another-offer".into()), reply))
+        .await
+        .unwrap();
+    tokio::time::timeout(bound, other)
+        .await
+        .expect("a Release for another offer waited for the wedged stop")
+        .unwrap()
+        .unwrap();
+    owner.provider_exited().await;
+    let refused = tokio::time::timeout(bound, owner.ensure("slot-a"))
+        .await
+        .expect("the provider exit was not served during the wedged stop")
+        .unwrap_err();
+    assert!(refused.to_string().contains("provider exited"), "{refused}");
+    assert!(
+        matches!(wedged.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+        "the stop finished early, so nothing above was served during a wedge"
+    );
+    set_reap_hold_pid(0);
+    tokio::time::timeout(Duration::from_secs(5), wedged)
+        .await
+        .expect("the released reaper did not finish the stop")
+        .unwrap()
+        .unwrap();
+    absent(generation.1, &generation.0, Duration::from_secs(5)).await;
 }

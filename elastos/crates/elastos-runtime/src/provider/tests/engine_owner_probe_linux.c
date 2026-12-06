@@ -154,6 +154,18 @@ __attribute__((noreturn)) void probe(long *stack) {
     int pair[2]; probes|=denied(raw(SOCKETPAIR,1,1,0,(long)pair))<<9;
     raw(CLOSE,other,0,0,0);
     probes|=denied_domain(2)<<4; probes|=denied_domain(10)<<5; probes|=denied_domain(16)<<6;
+    /* Abstract names belong to the network namespace: Landlock and the bind
+     * rule do not reach them. Hold a listener named after the alias for the
+     * host to try, and try the host's "<alias>-out" listener from here. */
+    struct address inside={0}, outward={0}; inside.family=outward.family=1;
+    int named=length(alias); if(named>90) finish(88);
+    for(int i=0;alias[i];i++) { inside.path[1+i]=alias[i]; outward.path[1+i]=alias[i]; }
+    outward.path[1+named]='-'; outward.path[2+named]='o'; outward.path[3+named]='u'; outward.path[4+named]='t';
+    long abstract=raw(SOCKET,1,1,0,0), outbound=raw(SOCKET,1,1,0,0);
+    long reached=raw(CONNECT,outbound,(long)&outward,3+named+4,0);
+    probes|=(reached==-13 || reached==-1 || reached==-111)<<10;
+    raw(CLOSE,outbound,0,0,0);
+    probes|=(raw(BIND,abstract,(long)&inside,3+named,0)==0 && raw(LISTEN,abstract,1,0,0)==0)<<11;
     long server=raw(SOCKET,1,1,0,0); if(server<0) finish(83);
     struct address own=address(path);
 #ifdef COLD_DELAY_MS

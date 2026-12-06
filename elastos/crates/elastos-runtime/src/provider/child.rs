@@ -30,6 +30,7 @@ pub struct ChildSpec<'a> {
 
 pub(super) struct Started {
     pub launched: Launched,
+    pub network: super::engine_plan::NetworkIsolation,
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     pub owner: OwnerGuard,
 }
@@ -40,6 +41,8 @@ pub struct Child {
     stop_channel: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
     pub process: ForkChild,
     pub payload_generation: (u32, u64),
+    /// Engine status: `Unavailable` is a recorded downgrade, not a refusal.
+    pub network: super::engine_plan::NetworkIsolation,
     pub to_child: OwnedFd,
     pub from_child: OwnedFd,
 }
@@ -53,6 +56,7 @@ impl Child {
             stop_channel: std::sync::Arc::new(std::sync::Mutex::new(None)),
             process,
             payload_generation,
+            network: Default::default(),
             to_child: null.try_clone().unwrap().into(),
             from_child: null.into(),
         }
@@ -92,6 +96,7 @@ pub fn start(spec: ChildSpec<'_>) -> Result<Child, String> {
     }
     note_checked_start();
     let started = os_entry::start_generic_child(spec)?;
+    let network = started.network;
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     let payload_generation = (started.owner.pid, started.owner.birth);
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
@@ -129,6 +134,7 @@ pub fn start(spec: ChildSpec<'_>) -> Result<Child, String> {
         stop_channel,
         process,
         payload_generation,
+        network,
         to_child: started.launched.to_child,
         from_child: started.launched.from_child,
     })
@@ -170,6 +176,10 @@ pub(in crate::provider) mod tests {
         },
         path::{Path, PathBuf},
     };
+
+    /// The fence's reap hold is one process-wide slot, so its tests take turns.
+    pub(in crate::provider) static REAP_HOLD_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     #[test]
     fn watch_reexec_fixture() {

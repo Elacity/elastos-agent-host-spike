@@ -29,6 +29,7 @@ fn fixture() -> (tempfile::TempDir, EngineInputs) {
             lib_dir,
             weight,
             bind_dir,
+            netns: Default::default(),
         },
     )
 }
