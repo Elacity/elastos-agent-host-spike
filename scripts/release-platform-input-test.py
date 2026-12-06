@@ -26,6 +26,12 @@ spec = importlib.util.spec_from_file_location("platform_input", Path(__file__).w
 inputs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inputs)
 
+fixture_spec = importlib.util.spec_from_file_location(
+    "release_fixture_records", Path(__file__).with_name("release-fixture-records.py"))
+fixture_records = importlib.util.module_from_spec(fixture_spec)
+fixture_spec.loader.exec_module(fixture_records)
+
+
 signer_spec = importlib.util.spec_from_file_location("release_signer_fixture", Path(__file__).with_name("release-signer.py"))
 signer = importlib.util.module_from_spec(signer_spec)
 sys.modules[signer_spec.name] = signer
@@ -119,10 +125,10 @@ class PlatformInputTest(unittest.TestCase):
         explicit = os.environ.get("ELASTOS_REAL_BUNDLE_CID_BIN")
         if explicit:
             self.assertTrue(Path(explicit).is_file(), "explicit real bundle-cid binary is missing")
-            return Path(explicit)
+            return Path(explicit).resolve()
         built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
         if not explicit and built.is_file():
-            return built
+            return fixture_records.stage_bundle_helper(built, cleanup=self.addCleanup)
         # Trusted helpers need protected ancestors; the input scratch may be
         # under world-writable /tmp, so keep this executable in the checkout.
         scratch = tempfile.TemporaryDirectory(prefix=".bundle-cid-helper-",
@@ -151,7 +157,7 @@ class PlatformInputTest(unittest.TestCase):
     def make_bundle(self, platform):
         root = self.root / platform
         artifact_dir = root / "artifacts"
-        artifact_dir.mkdir(parents=True)
+        artifact_dir.mkdir(parents=True, mode=0o700)
         runtime = artifact_dir / f"elastos-{platform}"
         runtime.write_bytes(binary(platform))
         runtime.chmod(0o755)

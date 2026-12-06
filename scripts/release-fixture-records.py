@@ -1,7 +1,11 @@
 """Signed capsule records for isolated CI Homes, using the production signer."""
+import atexit
 import importlib.util
 import io
 import json
+import os
+import shutil
+import tempfile
 from pathlib import Path
 import subprocess
 import stat
@@ -17,7 +21,47 @@ def signer():
     return module
 
 
-def bundle_helper():
+def stage_bundle_helper(source, cleanup=None):
+    """Give Cargo output private ownership and modes before signer admission."""
+    source = Path(source).resolve(strict=True)
+    if not source.is_file():
+        raise ValueError("bundle CID helper must be a regular file")
+    module = signer()
+    for candidate in (os.environ.get("TMPDIR"), os.environ.get("XDG_RUNTIME_DIR"),
+                      os.environ.get("HOME"), str(Path(__file__).resolve().parent.parent)):
+        if not candidate:
+            continue
+        try:
+            parent = Path(candidate).resolve(strict=True)
+            os.close(module.directory_fd(parent, trusted=True))
+            if parent.stat().st_uid != os.getuid():
+                continue
+            break
+        except (OSError, ValueError):
+            continue
+    else:
+        raise ValueError("owned, signer-protected helper parent required")
+    folder = Path(tempfile.mkdtemp(prefix="elastos-bundle-cid-", dir=parent)).resolve()
+    try:
+        os.chmod(folder, 0o700)
+        os.close(module.directory_fd(folder, trusted=True))
+        dest = folder / "bundle-cid"
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+        with os.fdopen(fd, "wb") as output, source.open("rb") as input_file:
+            shutil.copyfileobj(input_file, output)
+            output.flush()
+            os.fchmod(output.fileno(), 0o500)
+        if cleanup:
+            cleanup(shutil.rmtree, folder, True)
+        else:
+            atexit.register(shutil.rmtree, folder, True)
+        return dest
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def bundle_helper(cleanup=None):
     """Compile the source helper, including when only Runtime was built by CI."""
     root = Path(__file__).resolve().parent.parent
     result = subprocess.run(["cargo", "build", "--offline", "--locked", "-p", "elastos-bundle-identity",
@@ -26,7 +70,7 @@ def bundle_helper():
     artifacts = [json.loads(line) for line in result.stdout.splitlines()]
     binary, = [item["executable"] for item in artifacts if item.get("reason") == "compiler-artifact"
                and item.get("target", {}).get("name") == "bundle-cid" and item.get("executable")]
-    return Path(binary).resolve()
+    return stage_bundle_helper(binary, cleanup=cleanup)
 
 
 def bind(manifest, read_artifact, helper):

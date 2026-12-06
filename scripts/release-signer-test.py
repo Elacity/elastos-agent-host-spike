@@ -27,6 +27,12 @@ S = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = S
 spec.loader.exec_module(S)
 
+fixture_spec = importlib.util.spec_from_file_location(
+    "release_fixture_records", Path(__file__).with_name("release-fixture-records.py"))
+fixture_records = importlib.util.module_from_spec(fixture_spec)
+fixture_spec.loader.exec_module(fixture_records)
+
+
 # RFC 8032 public verification vector. Only its public key is present here.
 PUBLIC = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
 DID = S.public_did(PUBLIC)
@@ -36,7 +42,7 @@ WORKFLOW, WORKFLOW_TREE = "9" * 40, "8" * 40
 DEVELOP_TREE, WORKFLOW_BLOB = "f" * 40, "7" * 40
 
 
-def real_bundle_cid_binary():
+def real_bundle_cid_binary(cleanup=None):
     """The built folder-CID helper. A missing path is a refusal, not a stand-in."""
     explicit = os.environ.get("ELASTOS_REAL_BUNDLE_CID_BIN")
     if explicit:
@@ -45,7 +51,7 @@ def real_bundle_cid_binary():
             raise AssertionError("explicit real bundle-cid binary is missing")
         return path.resolve()
     built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
-    return built.resolve() if built.is_file() else None
+    return fixture_records.stage_bundle_helper(built, cleanup=cleanup) if built.is_file() else None
 
 
 def private_group(uid=None, gid=None):
@@ -213,7 +219,7 @@ class SignerTests(unittest.TestCase):
         self.root.mkdir()
         self.snapshot = self.base / "snapshot"
         self.snapshot.mkdir(mode=0o700)
-        built = real_bundle_cid_binary()
+        built = real_bundle_cid_binary(cleanup=self.addCleanup)
         if built is not None and not built.is_symlink():
             self.helper = built
             self.real_helper = True
@@ -1055,6 +1061,7 @@ class SignerTests(unittest.TestCase):
     def test_cli_names_approved_delivery_before_confirmation_and_cancellation_precedes_backend(self):
         policy_path = self.base / "operator-policy.json"
         policy_path.write_bytes(S.json_bytes(self.policy))
+        policy_path.chmod(0o600)
         output_path = self.base / "publication"
         prompt = io.StringIO()
         with mock.patch.object(sys, "argv", [str(SOURCE), "--policy", str(policy_path), "--input-root", str(self.root), "--output-root", str(output_path)]), \
@@ -1620,6 +1627,7 @@ class SignerTests(unittest.TestCase):
             self.approve_community_input()
             policy_path = self.base / f"policy-{conversation}.json"
             policy_path.write_bytes(S.json_bytes(self.policy))
+            policy_path.chmod(0o600)
             output = self.base / f"output-{conversation}"
             argv = [str(SOURCE), "--operation", "community-profile", "--manifest", "community-profile-input.json",
                     "--policy", str(policy_path), "--input-root", str(self.root), "--output-root", str(output)]
@@ -1644,6 +1652,7 @@ class SignerTests(unittest.TestCase):
         self.community_input()
         policy_path = self.base / "operator-policy.json"
         policy_path.write_bytes(S.json_bytes(self.policy))
+        policy_path.chmod(0o600)
         output = self.base / "community-publication"
         argv = [str(SOURCE), "--operation", "community-profile", "--manifest", "community-profile-input.json",
                 "--policy", str(policy_path), "--input-root", str(self.root), "--output-root", str(output)]
@@ -1653,6 +1662,7 @@ class SignerTests(unittest.TestCase):
             if case == "policy-operation":
                 policy["operation"] = "release"
             policy_path.write_bytes(S.json_bytes(policy))
+            policy_path.chmod(0o600)
             if case == "policy-in-input":
                 inside = self.root / "operator-policy.json"
                 inside.write_bytes(S.json_bytes(policy))
@@ -1693,6 +1703,7 @@ class SignerTests(unittest.TestCase):
         )
         for name, options, policy, detail in cases:
             policy_path.write_bytes(S.json_bytes(policy))
+            policy_path.chmod(0o600)
             with self.subTest(case=name), mock.patch.object(sys, "argv", base + options), \
                  mock.patch.object(S, "pinned_tools") as tools, \
                  mock.patch.object(S, "github_json") as remote, \
@@ -1711,6 +1722,7 @@ class SignerTests(unittest.TestCase):
         self.community_input()
         policy_path = self.base / "operator-policy.json"
         policy_path.write_bytes(S.json_bytes(self.policy))
+        policy_path.chmod(0o600)
         output = self.base / "community-publication"
         argv = [str(SOURCE), "--operation", "community-profile", "--manifest", "community-profile-input.json",
                 "--policy", str(policy_path), "--input-root", str(self.root), "--output-root", str(output)]
@@ -2028,6 +2040,7 @@ class ModelCatalogTests(unittest.TestCase):
 
     def cli(self, base, policy, typed):
         (base / "policy.json").write_bytes(S.json_bytes(policy))
+        (base / "policy.json").chmod(0o600)
         argv = [str(SOURCE), "--policy", str(base / "policy.json"), "--input-root", str(base / "input"),
                 "--model-catalog", "payload.json", "--output-root", str(base / "catalog")]
         prompt = io.StringIO()
@@ -2375,7 +2388,7 @@ class CapsuleRecordTests(unittest.TestCase):
         self.assertEqual(backend.calls, [("sign", digest), ("verify", digest, backend.signature)])
 
     def bundle_cid_binary(self):
-        helper = real_bundle_cid_binary()
+        helper = real_bundle_cid_binary(cleanup=self.addCleanup)
         if helper is None:
             self.skipTest("folder CID proof needs the built bundle-cid binary")
         return helper
@@ -2520,7 +2533,7 @@ class CapsuleRecordTests(unittest.TestCase):
         over_manifest = {"external": {"large": {"install_path": "capsules/large", "platforms": {"*": {
             "release_path": "large.tar.gz", "extract_path": "pkg", "install_path": "capsules/large",
             "cid": over_cid, "checksum": "sha256:" + S.sha256(over), "size": len(over)}}}}}
-        helper = real_bundle_cid_binary()
+        helper = real_bundle_cid_binary(cleanup=self.addCleanup)
         if helper is None:
             self.skipTest("build bundle-cid for the real walk budget proof")
         with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):

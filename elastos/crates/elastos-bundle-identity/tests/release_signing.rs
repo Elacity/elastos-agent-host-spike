@@ -66,7 +66,8 @@ fn failed_only_on_installer_timeout(script: &str, stderr: &str) -> bool {
                     .is_some_and(|count| count.parse::<usize>().is_ok())
         })
         && stderr.lines().any(|line| {
-            line.starts_with("subprocess.TimeoutExpired:")
+            (line.starts_with("fixture_subprocess_timeout.SubprocessTimeoutError:")
+                || line.starts_with("subprocess.TimeoutExpired:"))
                 && line.contains("install-bootstrap-test.py")
                 && line.contains("timed out after ")
         })
@@ -80,6 +81,18 @@ fn installer_timeout_classifier_requires_only_that_timeout() {
         subprocess.TimeoutExpired: Command '['python3', 'install-bootstrap-test.py']' timed out after 120 seconds\n\
         Ran 100 tests in 121s\n\nFAILED (errors=1)\n";
     assert!(failed_only_on_installer_timeout(script, timeout));
+    let fixture_timeout = timeout.replace(
+        "subprocess.TimeoutExpired: Command '['python3', 'install-bootstrap-test.py']' timed out after 120 seconds",
+        "fixture_subprocess_timeout.SubprocessTimeoutError: installer: command ['python3', 'install-bootstrap-test.py'] timed out after 120.01s; ceiling 120.00s (120 * 1)\nstderr (tail):\ninstaller output",
+    );
+    assert!(failed_only_on_installer_timeout(script, &fixture_timeout));
+    assert!(!failed_only_on_installer_timeout(
+        script,
+        &fixture_timeout.replace(
+            "installer output",
+            "FAIL: test_installer (__main__.InstallerTests)"
+        ),
+    ));
     for summary in [
         "errors=1, skipped=2",
         "errors=1, expected failures=1",
