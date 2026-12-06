@@ -1744,9 +1744,24 @@ impl ProviderBridge {
             &created_root.name,
         );
         let stdio = Self::protocol_pipes()?;
-        let launched =
-            super::os_entry::start_provider(provider, authority, binary_path, checked, stdio)
-                .map_err(BridgeError::Refused)?;
+        super::rights::check_rights_against_runtime_templates(
+            provider,
+            authority,
+            super::rights_table::RIGHTS,
+        )
+        .map_err(BridgeError::Refused)?;
+        let prepared = super::os_entry::prepare_executable(binary_path)
+            .await
+            .map_err(BridgeError::Refused)?;
+        let launched = super::os_entry::start_provider(
+            provider,
+            authority,
+            binary_path,
+            prepared,
+            checked,
+            stdio,
+        )
+        .map_err(BridgeError::Refused)?;
 
         let bridge = Self::bridge_from_launch(launched)?;
         let mut start = ConfinedStart {
@@ -1880,12 +1895,36 @@ impl ProviderBridge {
         authority: &ProviderAuthority,
         binary_path: &CheckedExecutable,
         data_dir: &Path,
-        mut config: ProviderConfig,
+        config: ProviderConfig,
         attach_resolver: bool,
     ) -> Result<Confined, BridgeError> {
         // Admission is the first refusal, before a chain directory is created.
         super::os_entry::admit_path_allow(component_key, authority)
             .map_err(BridgeError::Refused)?;
+        let prepared = super::os_entry::prepare_executable(binary_path)
+            .await
+            .map_err(BridgeError::Refused)?;
+        Self::spawn_path_allow_prepared(
+            component_key,
+            authority,
+            binary_path,
+            data_dir,
+            config,
+            attach_resolver,
+            prepared,
+        )
+        .await
+    }
+
+    pub(super) async fn spawn_path_allow_prepared(
+        component_key: &str,
+        authority: &ProviderAuthority,
+        binary_path: &CheckedExecutable,
+        data_dir: &Path,
+        mut config: ProviderConfig,
+        attach_resolver: bool,
+        prepared: PreparedExecutable,
+    ) -> Result<Confined, BridgeError> {
         // A symlinked data directory is the real directory it names. The fence
         // and the helper both use that directory, so a read matches the grant.
         let data_dir = &std::fs::canonicalize(data_dir).map_err(BridgeError::Io)?;
@@ -1901,6 +1940,7 @@ impl ProviderBridge {
             component_key,
             authority,
             binary_path,
+            prepared,
             data_dir,
             stdio,
         )
@@ -2046,7 +2086,8 @@ impl ProviderBridge {
         let ipc_path = std::fs::canonicalize(ipc_dir.path()).map_err(BridgeError::Spawn)?;
         let journal = model_journal_for_sandbox(&config)?;
         let prepared = binary_path
-            .verify_at_spawn()
+            .verify_at_spawn_blocking()
+            .await
             .map_err(BridgeError::Refused)?;
         let mut policy = model_file_policy(
             prepared.exec_path(),
@@ -2222,7 +2263,8 @@ impl ProviderBridge {
         }
         config.extra["runtime_local_sockets"] = serde_json::json!(sockets);
         let prepared = binary_path
-            .verify_at_spawn()
+            .verify_at_spawn_blocking()
+            .await
             .map_err(BridgeError::Refused)?;
         let mut command = Command::new(prepared.exec_path());
         super::linux_model_seccomp::install_on_command(&mut command).map_err(BridgeError::Spawn)?;
@@ -2562,7 +2604,8 @@ impl ProviderBridge {
         shutdown_timeout: std::time::Duration,
     ) -> Result<Self, BridgeError> {
         let prepared = binary_path
-            .verify_at_spawn()
+            .verify_at_spawn_blocking()
+            .await
             .map_err(BridgeError::Refused)?;
         let command = Command::new(prepared.exec_path());
         Self::spawn_command(
@@ -2583,7 +2626,8 @@ impl ProviderBridge {
         config: ProviderConfig,
     ) -> Result<Self, BridgeError> {
         let prepared = binary_path
-            .verify_at_spawn()
+            .verify_at_spawn_blocking()
+            .await
             .map_err(BridgeError::Refused)?;
         let command = Command::new(prepared.exec_path());
         Self::spawn_command(
@@ -2866,13 +2910,13 @@ impl ProviderBridge {
         } else {
             None
         };
-        // A chain Init holds the resolver's Init order from dispatch to record.
+        // Prepare files before taking the Init order; hold it from dispatch to record.
         let recorder = accepted.as_ref().and_then(|_| self.chain_resolver());
+        let hop = self.prepare_chain_dispatch().await?;
         let _order = match &recorder {
             Some(resolver) => Some(resolver.init_order().lock().await),
             None => None,
         };
-        let hop = self.prepare_chain_dispatch().await?;
         let observed = hop.observed;
         let result = match hop.target.clone() {
             Some(bridge) => tokio::time::timeout(REQUEST_TIMEOUT, bridge.request_raw(req)).await,
@@ -2932,10 +2976,6 @@ impl ProviderBridge {
         let recorder = (request["op"] == "init")
             .then(|| self.chain_resolver())
             .flatten();
-        let _order = match &recorder {
-            Some(resolver) => Some(resolver.init_order().lock().await),
-            None => None,
-        };
         let hop = match self.prepare_chain_dispatch().await {
             Ok(hop) => hop,
             Err(error) => {
@@ -2945,6 +2985,10 @@ impl ProviderBridge {
                 }
                 return Err(error);
             }
+        };
+        let _order = match &recorder {
+            Some(resolver) => Some(resolver.init_order().lock().await),
+            None => None,
         };
         let line = match hop.target.clone() {
             Some(bridge) => {

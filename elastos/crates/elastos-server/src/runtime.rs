@@ -2518,7 +2518,11 @@ impl Runtime {
         wire_home_runtime(&data_dir, &self.plan_book);
         #[cfg(test)]
         self.set_plant_dir_for_test(&data_dir);
-        self.model_budget.bind_home(data_dir.clone());
+        let budget = self.model_budget.clone();
+        let budget_home = data_dir.clone();
+        tokio::task::spawn_blocking(move || budget.bind_home(budget_home))
+            .await
+            .expect("model budget Home binding worker failed");
         // A detached activation's end settles through this pair, so it is held
         // from here rather than read again at the end.
         *self
@@ -4051,8 +4055,13 @@ impl Runtime {
             key: AgentKey::from_admission(&admission),
         };
         if ceiling > 0 {
-            self.model_budget
-                .open(&model_admission.key, ceiling)
+            let budget = self.model_budget.clone();
+            let key = model_admission.key.clone();
+            tokio::task::spawn_blocking(move || budget.open(&key, ceiling))
+                .await
+                .map_err(|_| {
+                    ElastosError::InvalidManifest("model budget admission worker failed".into())
+                })?
                 .map_err(|refusal| {
                     ElastosError::InvalidManifest(format!(
                         "model budget admission refused: {refusal:?}"

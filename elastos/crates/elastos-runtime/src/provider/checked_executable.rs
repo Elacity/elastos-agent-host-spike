@@ -403,7 +403,15 @@ impl CheckedExecutable {
         })
     }
 
+    pub async fn verify_at_spawn_blocking(&self) -> Result<PreparedExecutable, String> {
+        let executable = self.duplicate();
+        tokio::task::spawn_blocking(move || executable.verify_at_spawn())
+            .await
+            .map_err(|_| "provider executable verification worker failed".to_string())?
+    }
+
     pub fn verify_at_spawn(&self) -> Result<PreparedExecutable, String> {
+        pause_verification(&self.path);
         if let Some(reason) = &self.refusal {
             return Err(reason.clone());
         }
@@ -787,8 +795,31 @@ impl CheckedExecutable {
     }
 }
 
+#[cfg(test)]
+type VerifyGate = (
+    std::sync::Arc<std::sync::Barrier>,
+    std::sync::Arc<std::sync::Barrier>,
+);
+#[cfg(test)]
+static VERIFY_GATES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, VerifyGate>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+fn pause_verification(path: &Path) {
+    let gate = VERIFY_GATES.lock().unwrap().get(path).cloned();
+    if let Some((entered, release)) = gate {
+        entered.wait();
+        release.wait();
+    }
+}
+
+#[cfg(not(test))]
+fn pause_verification(_path: &Path) {}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+
     use super::*;
 
     #[test]
@@ -1030,6 +1061,44 @@ mod copy_gate {
             text.lines()
                 .any(|line| line.trim() == ["if !self.private_copy_required", " {"].concat()),
             "Linux keeps every native provider inode unless the bundle flag is set"
+        );
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    #[tokio::test(flavor = "current_thread")]
+    async fn verification_leaves_the_executor_free() {
+        use std::sync::{Arc, Barrier};
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("unused");
+        let executable = super::CheckedExecutable::refused(&path, "test refusal".into());
+        super::VERIFY_GATES
+            .lock()
+            .unwrap()
+            .insert(path.clone(), (entered.clone(), release.clone()));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            entered.wait();
+            entered_tx.send(()).unwrap();
+            let progressed = progress_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_ok();
+            release.wait();
+            progressed
+        });
+        let (result, ()) = tokio::join!(executable.verify_at_spawn_blocking(), async {
+            entered_rx.await.unwrap();
+            let _ = progress_tx.send(());
+        });
+        super::VERIFY_GATES.lock().unwrap().remove(&path);
+        assert!(result.is_err());
+        assert!(
+            watcher.join().unwrap(),
+            "sibling runs while verification is blocked"
         );
     }
 }

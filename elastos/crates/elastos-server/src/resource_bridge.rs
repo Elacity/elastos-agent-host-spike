@@ -9,8 +9,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::sync::Condvar;
 use std::sync::RwLock as StdRwLock;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::local_http::LoopbackHttpBaseUrl;
@@ -546,7 +548,7 @@ pub(crate) const PLAN_PARK_SECS: u64 = 30;
 pub(crate) const PLAN_WAIT_FULL: &str = "too many agents are waiting for a plan decision";
 
 /// One Home's parked plan waits: how many waits are held and how many
-/// notifies this Home has seen. The state and its condition variable are
+/// notifies this Home has seen. The state and its notification are
 /// per Home, so a notify for another Home cannot wake this one.
 struct HomePlanWaitState {
     held: usize,
@@ -555,7 +557,7 @@ struct HomePlanWaitState {
 
 struct HomePlanWait {
     state: Mutex<HomePlanWaitState>,
-    cv: Condvar,
+    notify: tokio::sync::Notify,
 }
 
 /// Live plan waits per Home. Entries hold `Weak` refs, so a Home with no
@@ -629,7 +631,7 @@ fn wake_plan_wait(wait: &Arc<HomePlanWait>) {
         let mut state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
         state.generation = state.generation.wrapping_add(1);
     }
-    wait.cv.notify_all();
+    wait.notify.notify_waiters();
 }
 
 struct PlanWaitPermit {
@@ -676,7 +678,7 @@ fn try_acquire_plan_wait(home: &Path) -> Option<PlanWaitPermit> {
                         held: 0,
                         generation: 0,
                     }),
-                    cv: Condvar::new(),
+                    notify: tokio::sync::Notify::new(),
                 });
                 map.insert(key.clone(), Arc::downgrade(&wait));
                 wait
@@ -1126,34 +1128,26 @@ fn a_notify_for_another_home_leaves_this_homes_wait_alone() {
             panic!("another Home's notify must not wake this Home's wait");
         }
 
-        // The positive half parks a real waiter: the waiter holds this
-        // Home's state lock until it sits inside its condvar wait, so this
-        // Home's notify cannot lose its wake. The waiter re-parks on a
-        // spurious wakeup and only reports a wake the generation confirms.
+        // Enable the notification before signalling that the waiter is ready.
+        // A notify between that signal and the await remains registered.
         let (parked_tx, parked_rx) = std::sync::mpsc::channel();
         let waiter = {
             let wait = Arc::clone(&permit._permit.wait);
             std::thread::spawn(move || {
-                let mut state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
-                parked_tx.send(()).expect("parked signal");
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                loop {
-                    let generation = state.generation;
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    let (guard, waited) = wait
-                        .cv
-                        .wait_timeout(state, remaining)
-                        .unwrap_or_else(|err| err.into_inner());
-                    state = guard;
-                    if waited.timed_out() {
-                        return TestParkOutcome::TimedOut;
-                    }
-                    if state.generation != generation {
-                        return TestParkOutcome::WokenByNotify;
-                    }
-                    // A spurious wakeup: park again for the rest of the
-                    // window.
-                }
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let notified = wait.notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        parked_tx.send(()).expect("parked signal");
+                        match tokio::time::timeout(Duration::from_secs(5), notified).await {
+                            Ok(()) => TestParkOutcome::WokenByNotify,
+                            Err(_) => TestParkOutcome::TimedOut,
+                        }
+                    })
             })
         };
         parked_rx
@@ -1281,34 +1275,86 @@ fn plan_result_is_unsettled(value: &serde_json::Value) -> bool {
         && value["result"]["message"] == "agent plan has no settled result"
 }
 
-/// Park the status read until the row changes, the guest is stopped, or the
-/// park bound passes. The wait is a condition variable on this host thread.
-/// It is not a loop that polls, and it spends no guest fuel: it runs inside
-/// the Bus call, whose time the compute deadline does not count.
-fn park_for_agent_plan_result(
+/// Read and expire plan files on a file worker. Cancellation owns no wait permit.
+async fn read_agent_plan_result(
+    bridge_ctx: &BridgeContext,
+    data_dir: &Path,
+    request_id: &str,
+    owner_id: &str,
+    requester_id: &str,
+    expire: bool,
+) -> serde_json::Value {
+    let data_dir = data_dir.to_path_buf();
+    let request_id = request_id.to_string();
+    let owner_id = owner_id.to_string();
+    let requester_id = requester_id.to_string();
+    let capsule_id = bridge_ctx.capsule_id.clone();
+    let session_id = bridge_ctx.session_id.clone();
+    tokio::task::spawn_blocking(move || {
+        if expire {
+            let _ = crate::api::gateway::expire_pending_agent_plans(&data_dir);
+        }
+        plan_result_value(
+            &data_dir,
+            &request_id,
+            &owner_id,
+            &requester_id,
+            &capsule_id,
+            &session_id,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        resource_error_response(
+            "agent_plan_result_refused",
+            "agent plan result worker failed",
+        )
+    })
+}
+
+#[cfg(test)]
+struct PlanParkWaiting<'a>(&'a Path);
+
+#[cfg(test)]
+impl<'a> PlanParkWaiting<'a> {
+    fn new(home: &'a Path) -> Self {
+        set_plan_park_waiting(home, true);
+        Self(home)
+    }
+}
+
+#[cfg(test)]
+impl Drop for PlanParkWaiting<'_> {
+    fn drop(&mut self) {
+        set_plan_park_waiting(self.0, false);
+    }
+}
+
+/// Park a status read until the row changes, the guest stops, or the bound
+/// passes. The async wait lets the guest's Bus timeout cancel this call.
+async fn park_for_agent_plan_result(
     bridge_ctx: &BridgeContext,
     data_dir: &Path,
     request_id: &str,
     owner_id: &str,
     requester_id: &str,
 ) -> serde_json::Value {
-    let _ = crate::api::gateway::expire_pending_agent_plans(data_dir);
-    let read = || {
-        plan_result_value(
+    let read = |expire| {
+        read_agent_plan_result(
+            bridge_ctx,
             data_dir,
             request_id,
             owner_id,
             requester_id,
-            &bridge_ctx.capsule_id,
-            &bridge_ctx.session_id,
+            expire,
         )
     };
-    let first = read();
+    let first = read(true).await;
     if !plan_result_is_unsettled(&first) {
         return first;
     }
     if instance_has_ended(bridge_ctx) {
-        let settled = read();
+        let settled = read(false).await;
         if !plan_result_is_unsettled(&settled) {
             return settled;
         }
@@ -1320,24 +1366,26 @@ fn park_for_agent_plan_result(
     let wait = &permit.wait;
     let deadline = Instant::now() + plan_park_limit(data_dir);
     loop {
+        let notified = wait.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let generation = wait
             .state
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .generation;
-        let current = read();
+        let current = read(false).await;
         if !plan_result_is_unsettled(&current) {
             return current;
         }
         if instance_has_ended(bridge_ctx) {
-            let settled = read();
+            let settled = read(false).await;
             if !plan_result_is_unsettled(&settled) {
                 return settled;
             }
             return resource_error_response("stopped", "the agent was stopped");
         }
-        let _ = crate::api::gateway::expire_pending_agent_plans(data_dir);
-        let after_expiry = read();
+        let after_expiry = read(true).await;
         if !plan_result_is_unsettled(&after_expiry) {
             return after_expiry;
         }
@@ -1346,22 +1394,22 @@ fn park_for_agent_plan_result(
             return current;
         }
         let remaining = deadline.saturating_duration_since(now);
-        let state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
-        if state.generation != generation {
-            drop(state);
+        if wait
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .generation
+            != generation
+        {
             continue;
         }
-        #[cfg(test)]
-        set_plan_park_waiting(data_dir, true);
-        let (guard, waited) = wait
-            .cv
-            .wait_timeout(state, remaining)
-            .unwrap_or_else(|err| err.into_inner());
-        #[cfg(test)]
-        set_plan_park_waiting(data_dir, false);
-        drop(guard);
-        if waited.timed_out() {
-            return read();
+        let timed_out = {
+            #[cfg(test)]
+            let _waiting = PlanParkWaiting::new(data_dir);
+            tokio::time::timeout(remaining, notified).await.is_err()
+        };
+        if timed_out {
+            return read(false).await;
         }
     }
 }
@@ -3006,7 +3054,7 @@ async fn dispatch_admitted_effect(
     // and token checks every invoke passes: the Runtime writes one pending
     // record from its own context and runs nothing.
     if dispatch.scheme == "inspect" && dispatch.operation == SUBMIT_AGENT_PLAN_OPERATION {
-        let response = submit_agent_plan_response(bridge_ctx, &request["body"]);
+        let response = submit_agent_plan_response(bridge_ctx, &request["body"]).await;
         let outcome = match response.get("type").and_then(|value| value.as_str()) {
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
@@ -3053,7 +3101,7 @@ async fn dispatch_admitted_effect(
                 );
             }
             if let Some(ref budget) = bridge_ctx.model_budget {
-                match reserve_model_create(budget, bridge_ctx, &dispatch.request, token) {
+                match reserve_model_create(budget, bridge_ctx, &dispatch.request, token).await {
                     Ok(request) => dispatch.request = request,
                     Err(refusal) => {
                         return finish_component_invoke(
@@ -3170,7 +3218,7 @@ fn acting_agent_owner(data_dir: &Path, requester_id: &str) -> anyhow::Result<Str
 /// The Runtime's answer to an agent plan submission: one pending record built
 /// from the caller's Runtime context, returned whole. The record's principal
 /// is the owner on the requesting agent's stored record; the step is not run.
-fn submit_agent_plan_response(
+async fn submit_agent_plan_response(
     bridge_ctx: &BridgeContext,
     plan: &serde_json::Value,
 ) -> serde_json::Value {
@@ -3197,7 +3245,8 @@ fn submit_agent_plan_response(
             request_id,
             &owner_id,
             requester_id,
-        );
+        )
+        .await;
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3831,7 +3880,7 @@ fn cache_model_offers(budget: &ModelDispatchBudget, result: &serde_json::Value) 
     }
 }
 
-fn reserve_model_create(
+async fn reserve_model_create(
     budget: &ModelDispatchBudget,
     ctx: &BridgeContext,
     request: &serde_json::Value,
@@ -3870,15 +3919,16 @@ fn reserve_model_create(
     binding
         .validate(offer_id, operation, input)
         .map_err(|_| invalid("invalid model run binding"))?;
-    budget
-        .account
-        .reserve_for_offer(
-            &budget.agent,
-            &RunKey::of(&binding, &bound.revision),
-            bound.tokens,
-            Some(offer_id),
-        )
-        .map_err(budget_refusal_response)?;
+    let account = budget.account.clone();
+    let agent = budget.agent.clone();
+    let run = RunKey::of(&binding, &bound.revision);
+    let offer = offer_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        account.reserve_for_offer(&agent, &run, bound.tokens, Some(&offer))
+    })
+    .await
+    .map_err(|_| resource_error_response("denied", "model budget worker failed"))?
+    .map_err(budget_refusal_response)?;
     Ok(serde_json::json!({
         "op": "runs_create", "offer_id": offer_id, "operation": operation,
         "input": input, "runtime_binding": binding,
@@ -5258,7 +5308,17 @@ pub(crate) mod tests {
         session_id: &str,
     ) -> serde_json::Value {
         let bridge_ctx = plan_wait_bridge(data_dir, requester_id, capsule_id, session_id);
-        super::park_for_agent_plan_result(&bridge_ctx, data_dir, request_id, owner_id, requester_id)
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::park_for_agent_plan_result(
+                &bridge_ctx,
+                data_dir,
+                request_id,
+                owner_id,
+                requester_id,
+            ))
     }
 
     #[cfg(unix)]
@@ -5269,6 +5329,62 @@ pub(crate) mod tests {
         session_id: &str,
     ) -> BridgeContext {
         plan_wait_bridge(data_dir, requester_id, capsule_id, session_id)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn bus_timeout_cancels_a_parked_plan_and_releases_its_permit() {
+        let home = tempfile::tempdir().unwrap();
+        let owner = "person:owner";
+        let requester = "agent:requester";
+        let ctx = plan_wait_bridge(home.path(), requester, "capsule:agent", "session:agent");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let created = crate::api::gateway::submit_pending_agent_plan(
+            home.path(), owner, requester, &ctx.capsule_id, &ctx.session_id,
+            &serde_json::json!({"steps": [{"scheme": "availability", "operation": "status", "request": {}}]}), now,
+        ).unwrap();
+        let request_id = created["request_id"].as_str().unwrap();
+        retain_agent_plan_dispatch_authority(request_id, owner, &ctx, &created["request"]).unwrap();
+        crate::api::gateway::seams::set_plan_park_ms(home.path(), 10_000);
+        let sentinel = hold_plan_wait_for_test(home.path()).unwrap();
+        let home_key = crate::auth_state_files::home_key(home.path());
+        let (result, observed) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                super::park_for_agent_plan_result(&ctx, home.path(), request_id, owner, requester)
+            ),
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let waiting = plan_park_waiting_homes()
+                        .lock()
+                        .unwrap()
+                        .contains_key(&home_key);
+                    if waiting {
+                        assert!(plan_waits_block_another_start(home.path()));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }),
+        );
+        assert!(observed.is_ok(), "the call held its permit while parked");
+        assert!(
+            result.is_err(),
+            "the Bus timeout fires before the park limit"
+        );
+        assert!(
+            !plan_waits_block_another_start(home.path()),
+            "cancelled wait releases its permit"
+        );
+        assert!(!plan_park_waiting_homes()
+            .lock()
+            .unwrap()
+            .contains_key(&home_key));
+        drop(sentinel);
+        forget_one_agent_plan_authority(request_id);
     }
 
     fn bridge_context() -> BridgeContext {
@@ -12671,6 +12787,59 @@ pub(crate) mod tests {
         handle_request(&line.to_string(), &Some(ctx.clone()))
             .await
             .unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn model_reservation_leaves_the_executor_free() {
+        use std::sync::Barrier;
+        let account = Arc::new(ModelBudget::new());
+        let agent = AgentKey::for_test("agent:test");
+        account.open(&agent, 100).unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        *account.before_charge.lock().unwrap() =
+            Some((agent.principal().into(), entered.clone(), release.clone()));
+        let budget = ModelDispatchBudget {
+            agent,
+            account,
+            offers: Arc::new(StdRwLock::new(HashMap::from([(
+                "offer:test".into(),
+                ModelOfferBound {
+                    tokens: 1,
+                    revision: "sha256:00".into(),
+                },
+            )]))),
+        };
+        let ctx = bridge_context();
+        let token = ctx.capability_manager.grant(
+            &ctx.capsule_id,
+            ResourceId::new("elastos://model/*"),
+            Action::Execute,
+            TokenConstraints::default(),
+            None,
+        );
+        let request = serde_json::json!({"offer_id": "offer:test", "operation": "text.generate", "input": {"prompt": "hello"}, "runtime_binding": {"request_id": "test:1"}});
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            entered.wait();
+            entered_tx.send(()).unwrap();
+            let progressed = progress_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            release.wait();
+            progressed
+        });
+        let (result, ()) = tokio::join!(
+            async { reserve_model_create(&budget, &ctx, &request, &token).await },
+            async {
+                entered_rx.await.unwrap();
+                let _ = progress_tx.send(());
+            }
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            watcher.join().unwrap(),
+            "sibling runs while reserve waits on file work"
+        );
     }
 
     #[cfg(unix)]

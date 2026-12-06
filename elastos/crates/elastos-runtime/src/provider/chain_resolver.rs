@@ -444,7 +444,7 @@ impl ChainResolver {
         &self,
         host: &ProviderBridge,
     ) -> Result<(Option<Arc<ProviderBridge>>, u64), BridgeError> {
-        let _lock = self.restart.lock().await;
+        let lock = self.restart.lock().await;
         if self.off.load(Ordering::Acquire) {
             return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
         }
@@ -453,8 +453,24 @@ impl ChainResolver {
             Err(()) => return Ok(self.sampled()),
         };
         let held = *self.held.lock().unwrap_or_else(|err| err.into_inner());
-        if now != held {
-            self.restart_once(host).await?;
+        if now == held {
+            return Ok(self.sampled());
+        }
+        // Dispatch keeps its restart lock available while file verification runs.
+        drop(lock);
+        let prepared = super::os_entry::prepare_executable(&self.inputs.binary).await;
+        let _lock = self.restart.lock().await;
+        if self.off.load(Ordering::Acquire) {
+            return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
+        }
+        // Another caller can finish the restart while verification runs.
+        let current = match read_identity(&self.inputs.resolv) {
+            Ok(identity) => identity,
+            Err(()) => return Ok(self.sampled()),
+        };
+        let held = *self.held.lock().unwrap_or_else(|err| err.into_inner());
+        if current != held {
+            self.restart_once(host, prepared).await?;
         }
         Ok(self.sampled())
     }
@@ -470,7 +486,11 @@ impl ChainResolver {
             .clone()
     }
 
-    async fn restart_once(&self, host: &ProviderBridge) -> Result<(), BridgeError> {
+    async fn restart_once(
+        &self,
+        host: &ProviderBridge,
+        prepared: Result<super::checked_executable::PreparedExecutable, String>,
+    ) -> Result<(), BridgeError> {
         // Bump before the await so a call already on the old helper sees the
         // change without a second flag.
         self.generation.fetch_add(1, Ordering::Release);
@@ -491,19 +511,21 @@ impl ChainResolver {
         // A replacement does not attach another resolver. The host bridge is
         // the one the caller holds, and this start is the same fence.
         let attach_resolver = false;
-        let spawned = match &replay {
-            Some(_) => {
-                ProviderBridge::spawn_path_allow_with(
+        let spawned = match (&replay, prepared) {
+            (Some(_), Ok(prepared)) => {
+                ProviderBridge::spawn_path_allow_prepared(
                     &self.inputs.component_key,
                     &self.inputs.authority,
                     &self.inputs.binary,
                     &self.inputs.data_dir,
                     config,
                     attach_resolver,
+                    prepared,
                 )
                 .await
             }
-            None => Err(BridgeError::Refused(CHAIN_IS_OFF.to_string())),
+            (Some(_), Err(reason)) => Err(BridgeError::Refused(reason)),
+            (None, _) => Err(BridgeError::Refused(CHAIN_IS_OFF.to_string())),
         };
         // The follow-ups go to the new helper in the order the live helper
         // took them. A refused one stops this helper: chain is off rather than
@@ -602,7 +624,7 @@ mod tests {
         let src = include_str!("chain_resolver.rs");
         let production = src.split("mod tests").next().unwrap();
         assert!(
-            production.contains("ProviderBridge::spawn_path_allow_with("),
+            production.contains("ProviderBridge::spawn_path_allow_prepared("),
             "deleting the restart's spawn_path_allow turns this red"
         );
         assert!(

@@ -82,12 +82,13 @@ pub(super) fn start(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
     checked: super::CheckedDirectory<'_>,
-    executable: &CheckedExecutable,
+    executable: (&CheckedExecutable, PreparedExecutable),
     args: &[&CStr],
     stdin_read: Option<i32>,
     stdout_write: Option<i32>,
 ) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
-    let (prepared, verified) = prepare(provider, admitted, checked, executable)?;
+    let (executable, verified) = executable;
+    let (prepared, verified) = prepare_verified(provider, admitted, checked, executable, verified)?;
     let _hold_verified = verified;
     with_launch_fd(_hold_verified.fd(), || {
         launch(
@@ -119,6 +120,16 @@ fn prepare(
     let verified = executable
         .verify_at_spawn()
         .map_err(LaunchError::BeforeFork)?;
+    prepare_verified(provider, admitted, checked, executable, verified)
+}
+
+fn prepare_verified(
+    provider: RuntimeProviderId,
+    admitted: &AdmittedRights,
+    checked: super::CheckedDirectory<'_>,
+    executable: &CheckedExecutable,
+    verified: PreparedExecutable,
+) -> Result<(preexec_installer::Prepared, PreparedExecutable), LaunchError> {
     let (dev, ino, held) = directory_identity(checked.path).map_err(LaunchError::BeforeFork)?;
     if dev != checked.dev || ino != checked.ino {
         return Err(LaunchError::BeforeFork(
@@ -923,6 +934,34 @@ fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn start(
+        provider: RuntimeProviderId,
+        admitted: &AdmittedRights,
+        checked: super::super::CheckedDirectory<'_>,
+        executable: &CheckedExecutable,
+        args: &[&CStr],
+        stdin_read: Option<i32>,
+        stdout_write: Option<i32>,
+    ) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
+        CString::new(executable.path().as_os_str().as_bytes()).map_err(|_| {
+            LaunchError::BeforeFork(
+                "landlock probe refused: PROVIDER_EXECUTABLE path contains NUL".into(),
+            )
+        })?;
+        let verified = executable
+            .verify_at_spawn()
+            .map_err(LaunchError::BeforeFork)?;
+        super::start(
+            provider,
+            admitted,
+            checked,
+            (executable, verified),
+            args,
+            stdin_read,
+            stdout_write,
+        )
+    }
+
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
 

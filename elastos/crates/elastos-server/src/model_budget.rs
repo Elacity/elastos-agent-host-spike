@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use elastos_model_contract::{model_run_id, RuntimeCreateBinding};
 
@@ -224,15 +224,23 @@ pub(crate) enum Refusal {
     HostedRun,
 }
 
-/// Every agent's account in this process, behind one mutex.
-///
-/// One `Mutex` and not a per-agent atomic CAS: a reservation moves the agent's
-/// `held` total and its `holds` map together, and `open` inserts into the same
-/// map, so one lock makes the whole check-then-add atomic without a retry loop.
+#[cfg(test)]
+type ChargeGate = (
+    String,
+    std::sync::Arc<std::sync::Barrier>,
+    std::sync::Arc<std::sync::Barrier>,
+);
+
+/// Each agent owns one account lock. The map lock only finds or inserts that
+/// account; file reads, lock waits, and writes run with the account lock alone.
 #[derive(Debug, Default)]
 pub(crate) struct ModelBudget {
-    agents: Mutex<HashMap<String, Account>>,
+    agents: Mutex<HashMap<String, Arc<Mutex<Account>>>>,
     home: Mutex<Option<PathBuf>>,
+    #[cfg(test)]
+    after_open_read: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    #[cfg(test)]
+    pub(crate) before_charge: Mutex<Option<ChargeGate>>,
     /// Test-only: a planted check-then-add calls `after_read_gate` between its
     /// read and its write; the concurrency row installs a barrier here so every
     /// racer finishes reading before any racer adds.
@@ -314,21 +322,48 @@ impl ModelBudget {
             Some(dir) => Some(crate::agents::wait_agent_file_lock(dir).map_err(Refusal::Record)?),
             None => None,
         };
-        let mut agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
-        let loaded = match home.as_deref() {
-            Some(dir) => Some(model_spend(dir, agent.principal()).map_err(Refusal::Record)?),
-            None => None,
+        let load = || -> Result<Option<(String, u64)>, Refusal> {
+            let loaded = match home.as_deref() {
+                Some(dir) => Some(model_spend(dir, agent.principal()).map_err(Refusal::Record)?),
+                None => None,
+            };
+            #[cfg(test)]
+            if let Some(read) = self.after_open_read.lock().unwrap().clone() {
+                let _ = read.send(());
+            }
+            Ok(loaded)
         };
-        let account = agents.entry(agent.0.clone()).or_default();
-        if let Some((owner, spent)) = loaded {
-            account.owner = Some(owner);
-            // A restart counts the unused part of a charged block as spent.
-            // A later open never lowers a total this process already holds.
-            account.held = account.held.max(spent);
-            account.charged = account.charged.max(spent);
+        let apply = |account: &mut Account, loaded: Option<(String, u64)>| {
+            if let Some((owner, spent)) = loaded {
+                account.owner = Some(owner);
+                // A reopen counts the unused part of a charged block as spent.
+                account.held = account.held.max(spent);
+                account.charged = account.charged.max(spent);
+            }
+            account.ceiling = ceiling;
+        };
+        loop {
+            let account = self
+                .agents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&agent.0)
+                .cloned();
+            if let Some(account) = account {
+                let mut account = account.lock().unwrap_or_else(PoisonError::into_inner);
+                apply(&mut account, load()?);
+                return Ok(());
+            }
+            // Publish a first account only after its file read succeeds.
+            let mut fresh = Account::default();
+            apply(&mut fresh, load()?);
+            let mut agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
+            if let std::collections::hash_map::Entry::Vacant(slot) = agents.entry(agent.0.clone()) {
+                slot.insert(Arc::new(Mutex::new(fresh)));
+                return Ok(());
+            }
+            // Another open published first. Read again under its account lock.
         }
-        account.ceiling = ceiling;
-        Ok(())
     }
 
     /// Holds `tokens` for `run` — minted from the production binding through
@@ -365,8 +400,24 @@ impl ModelBudget {
             Some(dir) => Some(crate::agents::wait_agent_file_lock(dir).map_err(Refusal::Record)?),
             None => None,
         };
-        let mut agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
-        let account = agents.get_mut(&agent.0).ok_or(Refusal::UnknownAgent)?;
+        let account = self
+            .agents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&agent.0)
+            .cloned()
+            .ok_or(Refusal::UnknownAgent)?;
+        let mut account = account.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        {
+            let hook = self.before_charge.lock().unwrap().clone();
+            if let Some((id, entered, release)) = hook {
+                if id == agent.0 {
+                    entered.wait();
+                    release.wait();
+                }
+            }
+        }
         if run.principal != agent.0 {
             return Err(Refusal::RunForOtherAgent);
         }
@@ -443,21 +494,32 @@ impl ModelBudget {
 
     #[cfg(test)]
     pub(crate) fn held_for_test(&self, agent: &AgentKey) -> u64 {
-        self.agents
+        let account = self
+            .agents
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&agent.0)
-            .map(|account| account.held)
+            .cloned();
+        account
+            .map(|account| account.lock().unwrap_or_else(PoisonError::into_inner).held)
             .unwrap_or(0)
     }
 
     #[cfg(test)]
     pub(crate) fn charged_for_test(&self, agent: &AgentKey) -> u64 {
-        self.agents
+        let account = self
+            .agents
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&agent.0)
-            .map(|account| account.charged)
+            .cloned();
+        account
+            .map(|account| {
+                account
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .charged
+            })
             .unwrap_or(0)
     }
 
@@ -803,6 +865,81 @@ mod tests {
             Err(Refusal::Record(crate::agents::ALREADY_RETIRED))
         );
         assert_eq!(budget.held_for_test(&b), 80);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reopen_reads_the_floor_after_the_same_agents_reserve() {
+        let (dir, _owner, agent) = planted_agent();
+        let (budget, agent_key) = opened_on(dir.path(), &agent, 100);
+        let budget = Arc::new(budget);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        *budget.before_charge.lock().unwrap() =
+            Some((agent.clone(), entered.clone(), release.clone()));
+        let reserve = {
+            let budget = budget.clone();
+            let key = agent_key.clone();
+            std::thread::spawn(move || budget.reserve(&key, &run_key(&agent, "before-reopen"), 10))
+        };
+        entered.wait();
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        *budget.after_open_read.lock().unwrap() = Some(read_tx);
+        let reopen = {
+            let budget = budget.clone();
+            let key = agent_key.clone();
+            std::thread::spawn(move || budget.open(&key, 100))
+        };
+        // An eager read signals before A writes. A serialized read waits for
+        // A's account lock; the bound then releases A and lets that read finish.
+        let _ = read_rx.recv_timeout(std::time::Duration::from_secs(5));
+        release.wait();
+        reserve.join().unwrap().unwrap();
+        reopen.join().unwrap().unwrap();
+        assert_eq!(budget.charged_for_test(&agent_key), 13);
+        assert_eq!(
+            budget.held_for_test(&agent_key),
+            13,
+            "reopen counts the unused charged block as spent"
+        );
+    }
+
+    /// The hook stops A before its write takes the Home file lock.
+    #[cfg(unix)]
+    #[test]
+    fn b_reserves_while_a_waits_to_write() {
+        let (dir, owner, first) = planted_agent();
+        let second = crate::agents::tests::plant_another_dispatch(dir.path(), &owner, "slow-b");
+        let budget = Arc::new(ModelBudget::new());
+        budget.bind_home(dir.path().to_path_buf());
+        let a = key(&first);
+        let b = key(&second);
+        budget.open(&a, 100).unwrap();
+        budget.open(&b, 100).unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        *budget.before_charge.lock().unwrap() =
+            Some((first.clone(), entered.clone(), release.clone()));
+        let left = {
+            let budget = budget.clone();
+            std::thread::spawn(move || budget.reserve(&a, &run_key(&first, "slow"), 10))
+        };
+        entered.wait();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let right = {
+            let budget = budget.clone();
+            std::thread::spawn(move || {
+                tx.send(budget.reserve(&b, &run_key(&second, "fast"), 10))
+                    .unwrap()
+            })
+        };
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        release.wait();
+        assert!(left.join().unwrap().is_ok());
+        right.join().unwrap();
+        assert!(result
+            .expect("B completes while A's write is blocked")
+            .is_ok());
     }
 
     /// Two agents charge together. Each spend lands. A held file lock does not

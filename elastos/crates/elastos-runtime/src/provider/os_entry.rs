@@ -114,11 +114,52 @@ mod preexec_installer;
 ))]
 const UNSUPPORTED_OS: &str = "provider start is refused: this operating system has no confinement, so the provider binary does not start";
 
+/// Verify file bytes away from the executor, before entering an OS launcher.
+pub(super) async fn prepare_executable(
+    executable: &super::CheckedExecutable,
+) -> Result<super::checked_executable::PreparedExecutable, String> {
+    #[cfg(any(
+        elastos_unsupported_os_check,
+        not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))
+    ))]
+    {
+        let _ = executable;
+        Err(UNSUPPORTED_OS.to_string())
+    }
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::CString::new(executable.path().as_os_str().as_bytes()).map_err(|_| {
+                "landlock probe refused: PROVIDER_EXECUTABLE path contains NUL".to_string()
+            })?;
+        }
+        executable.verify_at_spawn_blocking().await
+    }
+}
+
 /// Admit `authority` for `provider`, then hand the process to this OS.
 pub(super) fn start_provider(
     provider: RuntimeProviderId,
     authority: &ProviderAuthority,
     executable: &super::CheckedExecutable,
+    prepared: super::checked_executable::PreparedExecutable,
     checked: CheckedDirectory<'_>,
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
@@ -127,7 +168,7 @@ pub(super) fn start_provider(
         authority,
         rights_table::RIGHTS,
     )?;
-    dispatch(provider, &admitted, executable, checked, stdio)
+    dispatch(provider, &admitted, executable, prepared, checked, stdio)
 }
 
 /// Generic starts own their stdio and launch resources until the single reaper finishes.
@@ -221,17 +262,19 @@ pub(crate) fn start_path_allow(
     component_key: &str,
     authority: &ProviderAuthority,
     executable: &super::CheckedExecutable,
+    prepared: super::checked_executable::PreparedExecutable,
     data_dir: &Path,
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
     let (provider, admitted) = admit_path_allow(component_key, authority)?;
-    start_path_allow_os(provider, &admitted, executable, data_dir, stdio)
+    start_path_allow_os(provider, &admitted, executable, prepared, data_dir, stdio)
 }
 
 fn start_path_allow_os(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
     executable: &super::CheckedExecutable,
+    prepared: super::checked_executable::PreparedExecutable,
     data_dir: &Path,
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
@@ -241,7 +284,7 @@ fn start_path_allow_os(
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        let verified = executable.verify_at_spawn()?;
+        let verified = prepared;
         let abi = super::landlock_plan::kernel_abi()?;
         let (_confinement, plan) =
             super::landlock_plan::with_interpreter_fd(verified.fd(), || {
@@ -294,7 +337,7 @@ fn start_path_allow_os(
             executable.path(),
             5,
         )?;
-        launch_macos_path_allow(&confinement, &plan, executable, data_dir, stdio)
+        launch_macos_path_allow(&confinement, &plan, prepared, data_dir, stdio)
     }
     #[cfg(any(
         elastos_unsupported_os_check,
@@ -307,7 +350,7 @@ fn start_path_allow_os(
         ))
     ))]
     {
-        let _ = (provider, admitted, executable, data_dir);
+        let _ = (provider, admitted, executable, prepared, data_dir);
         let _ = (stdio.stdin, stdio.stdout, stdio.to_child, stdio.from_child);
         Err(UNSUPPORTED_OS.to_string())
     }
@@ -350,11 +393,10 @@ fn confirm_allow_list_roots(plan: &super::landlock_plan::Plan) -> Result<(), Str
 fn launch_macos_path_allow(
     confinement: &super::path_allow::HelperConfinement,
     plan: &super::landlock_plan::Plan,
-    executable: &super::CheckedExecutable,
+    prepared: super::checked_executable::PreparedExecutable,
     data_dir: &Path,
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
-    let prepared = executable.verify_at_spawn()?;
     let binary = std::fs::canonicalize(prepared.exec_path()).map_err(|error| {
         format!("provider start is refused: cannot resolve provider executable: {error}")
     })?;
@@ -425,6 +467,7 @@ fn dispatch(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
     executable: &super::CheckedExecutable,
+    prepared: super::checked_executable::PreparedExecutable,
     checked: CheckedDirectory<'_>,
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
@@ -437,7 +480,7 @@ fn dispatch(
         provider,
         admitted,
         checked,
-        executable,
+        (executable, prepared),
         args,
         Some(stdio.stdin.as_raw_fd()),
         Some(stdio.stdout.as_raw_fd()),
@@ -462,6 +505,7 @@ fn dispatch(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
     executable: &super::CheckedExecutable,
+    prepared: super::checked_executable::PreparedExecutable,
     checked: CheckedDirectory<'_>,
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
@@ -473,9 +517,8 @@ fn dispatch(
                 .to_string(),
         );
     }
-    // Re-check the signed digest now and start the verified copy, never the
-    // caller's pathname.
-    let prepared = executable.verify_at_spawn()?;
+    // Start the copy whose signed digest the file worker checked.
+    let _ = executable;
     macos_start(prepared, checked, stdio, profile)
 }
 
@@ -759,6 +802,7 @@ fn dispatch(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
     executable: &super::CheckedExecutable,
+    _prepared: super::checked_executable::PreparedExecutable,
     checked: CheckedDirectory<'_>,
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
@@ -783,6 +827,52 @@ fn close_step(held: &[i32], extra: [i32; 2], cursor: i32) -> (Option<u32>, Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepare_for_test(
+        executable: &super::super::CheckedExecutable,
+    ) -> Result<super::super::checked_executable::PreparedExecutable, String> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::prepare_executable(executable))
+    }
+
+    fn start_provider(
+        provider: RuntimeProviderId,
+        authority: &ProviderAuthority,
+        executable: &super::super::CheckedExecutable,
+        checked: CheckedDirectory<'_>,
+        stdio: ChildStdio,
+    ) -> Result<Launched, String> {
+        super::super::rights::check_rights_against_runtime_templates(
+            provider,
+            authority,
+            rights_table::RIGHTS,
+        )?;
+        let prepared = prepare_for_test(executable)?;
+        super::start_provider(provider, authority, executable, prepared, checked, stdio)
+    }
+
+    fn start_path_allow(
+        component_key: &str,
+        authority: &ProviderAuthority,
+        executable: &super::super::CheckedExecutable,
+        data_dir: &Path,
+        stdio: ChildStdio,
+    ) -> Result<Launched, String> {
+        admit_path_allow(component_key, authority)?;
+        let prepared = prepare_for_test(executable)?;
+        super::start_path_allow(
+            component_key,
+            authority,
+            executable,
+            prepared,
+            data_dir,
+            stdio,
+        )
+    }
+
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(
@@ -1735,7 +1825,7 @@ mod tests {
         assert!(!production.contains("applied_rows"));
         let normalised: String = production.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(normalised.contains(
-            "failure_record::start( provider, admitted, checked, executable, args, Some(stdio.stdin.as_raw_fd()), Some(stdio.stdout.as_raw_fd()), )"
+            "failure_record::start( provider, admitted, checked, (executable, prepared), args, Some(stdio.stdin.as_raw_fd()), Some(stdio.stdout.as_raw_fd()), )"
         ));
         assert!(production.contains("render_macos_profile(provider, admitted)"));
         assert!(
@@ -2483,7 +2573,9 @@ fn main() {
         let started = super::launch_macos_path_allow(
             &confinement,
             &plan,
-            &super::super::CheckedExecutable::for_test(&binary),
+            super::super::CheckedExecutable::for_test(&binary)
+                .verify_at_spawn()
+                .unwrap(),
             &data,
             stdio,
         );
