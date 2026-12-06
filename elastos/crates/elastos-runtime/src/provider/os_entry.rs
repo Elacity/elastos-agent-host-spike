@@ -101,38 +101,13 @@ pub(super) fn arm_failure_after_grandchild(fail: bool) {
 #[path = "preexec_installer.rs"]
 mod preexec_installer;
 
-#[cfg(any(
-    test,
-    elastos_unsupported_os_check,
-    not(any(
-        target_os = "macos",
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )
-    ))
-))]
 const UNSUPPORTED_OS: &str = "provider start is refused: this operating system has no confinement, so the provider binary does not start";
 
 /// Verify file bytes away from the executor, before entering an OS launcher.
 pub(super) async fn prepare_executable(
     executable: &super::CheckedExecutable,
 ) -> Result<super::checked_executable::PreparedExecutable, String> {
-    #[cfg(any(
-        elastos_unsupported_os_check,
-        not(any(
-            target_os = "macos",
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            )
-        ))
-    ))]
-    {
-        let _ = executable;
-        Err(UNSUPPORTED_OS.to_string())
-    }
-    #[cfg(all(
+    if !cfg!(all(
         not(elastos_unsupported_os_check),
         any(
             target_os = "macos",
@@ -141,25 +116,24 @@ pub(super) async fn prepare_executable(
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         )
-    ))]
-    {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            std::ffi::CString::new(executable.path().as_os_str().as_bytes()).map_err(|_| {
-                "landlock probe refused: PROVIDER_EXECUTABLE path contains NUL".to_string()
-            })?;
-        }
-        executable.verify_at_spawn_blocking().await
+    )) {
+        return Err(UNSUPPORTED_OS.to_string());
     }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(executable.path().as_os_str().as_bytes()).map_err(|_| {
+            "landlock probe refused: PROVIDER_EXECUTABLE path contains NUL".to_string()
+        })?;
+    }
+    executable.verify_at_spawn_blocking().await
 }
 
 /// Admit `authority` for `provider`, then hand the process to this OS.
-pub(super) fn start_provider(
+pub(super) async fn start_provider(
     provider: RuntimeProviderId,
     authority: &ProviderAuthority,
     executable: &super::CheckedExecutable,
-    prepared: super::checked_executable::PreparedExecutable,
     checked: CheckedDirectory<'_>,
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
@@ -168,6 +142,8 @@ pub(super) fn start_provider(
         authority,
         rights_table::RIGHTS,
     )?;
+    require_grant(&admitted)?;
+    let prepared = prepare_executable(executable).await?;
     dispatch(provider, &admitted, executable, prepared, checked, stdio)
 }
 
@@ -259,25 +235,13 @@ pub(crate) fn admit_path_allow(
 /// outside the Seatbelt parameters and the Landlock rules. Admission is the
 /// same gate `start_provider` uses, and it runs before either OS arm.
 pub(crate) fn start_path_allow(
-    component_key: &str,
-    authority: &ProviderAuthority,
+    admission: (RuntimeProviderId, AdmittedRights),
     executable: &super::CheckedExecutable,
     prepared: super::checked_executable::PreparedExecutable,
     data_dir: &Path,
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
-    let (provider, admitted) = admit_path_allow(component_key, authority)?;
-    start_path_allow_os(provider, &admitted, executable, prepared, data_dir, stdio)
-}
-
-fn start_path_allow_os(
-    provider: RuntimeProviderId,
-    admitted: &AdmittedRights,
-    executable: &super::CheckedExecutable,
-    prepared: super::checked_executable::PreparedExecutable,
-    data_dir: &Path,
-    stdio: ChildStdio,
-) -> Result<Launched, String> {
+    let (provider, ref admitted) = admission;
     #[cfg(all(
         not(elastos_unsupported_os_check),
         target_os = "linux",
@@ -826,6 +790,21 @@ fn close_step(held: &[i32], extra: [i32; 2], cursor: i32) -> (Option<u32>, Optio
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(elastos_unsupported_os_check))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn prepare_executable_progress() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("refused");
+        let executable = super::super::CheckedExecutable::refused(&path, "test refusal".into());
+        let result = super::super::checked_executable::assert_verification_progress(
+            &path,
+            super::prepare_executable(&executable),
+            || {},
+        )
+        .await;
+        assert_eq!(result.err().as_deref(), Some("test refusal"));
+    }
+
     use super::*;
 
     fn prepare_for_test(
@@ -845,13 +824,13 @@ mod tests {
         checked: CheckedDirectory<'_>,
         stdio: ChildStdio,
     ) -> Result<Launched, String> {
-        super::super::rights::check_rights_against_runtime_templates(
-            provider,
-            authority,
-            rights_table::RIGHTS,
-        )?;
-        let prepared = prepare_for_test(executable)?;
-        super::start_provider(provider, authority, executable, prepared, checked, stdio)
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::start_provider(
+                provider, authority, executable, checked, stdio,
+            ))
     }
 
     fn start_path_allow(
@@ -861,16 +840,9 @@ mod tests {
         data_dir: &Path,
         stdio: ChildStdio,
     ) -> Result<Launched, String> {
-        admit_path_allow(component_key, authority)?;
+        let admission = admit_path_allow(component_key, authority)?;
         let prepared = prepare_for_test(executable)?;
-        super::start_path_allow(
-            component_key,
-            authority,
-            executable,
-            prepared,
-            data_dir,
-            stdio,
-        )
+        super::start_path_allow(admission, executable, prepared, data_dir, stdio)
     }
 
     #[cfg(all(
@@ -1400,7 +1372,7 @@ mod tests {
         }
         let production = production_source();
         let start = production
-            .split_once("pub(super) fn start_provider(")
+            .split_once("pub(super) async fn start_provider(")
             .expect("start_provider")
             .1
             .split_once("pub(crate) fn admit_path_allow(")

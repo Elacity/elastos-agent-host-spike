@@ -115,6 +115,11 @@ impl AdmissionContext {
 
 #[cfg(all(test, unix))]
 impl AdmissionContext {
+    pub(crate) fn with_model_ceiling_for_test(mut self, ceiling: u64) -> Self {
+        self.model_token_ceiling = ceiling;
+        self
+    }
+
     /// A context for a Start that returns before it reads the manifest.
     pub(crate) fn for_test(actor: &str) -> Self {
         let manifest = format!(

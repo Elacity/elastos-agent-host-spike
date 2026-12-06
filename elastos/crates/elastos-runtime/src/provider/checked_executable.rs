@@ -403,7 +403,7 @@ impl CheckedExecutable {
         })
     }
 
-    pub async fn verify_at_spawn_blocking(&self) -> Result<PreparedExecutable, String> {
+    pub(super) async fn verify_at_spawn_blocking(&self) -> Result<PreparedExecutable, String> {
         let executable = self.duplicate();
         tokio::task::spawn_blocking(move || executable.verify_at_spawn())
             .await
@@ -797,8 +797,8 @@ impl CheckedExecutable {
 
 #[cfg(test)]
 type VerifyGate = (
-    std::sync::Arc<std::sync::Barrier>,
-    std::sync::Arc<std::sync::Barrier>,
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 );
 #[cfg(test)]
 static VERIFY_GATES: std::sync::LazyLock<
@@ -806,11 +806,85 @@ static VERIFY_GATES: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(test)]
+struct ArmedVerifyGate(PathBuf);
+
+#[cfg(test)]
+impl Drop for ArmedVerifyGate {
+    fn drop(&mut self) {
+        VERIFY_GATES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+fn arm_verify_gate(
+    path: &Path,
+) -> (
+    ArmedVerifyGate,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (entered, receiver) = std::sync::mpsc::sync_channel(1);
+    let (release, waiter) = std::sync::mpsc::sync_channel(1);
+    VERIFY_GATES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(
+            path.to_path_buf(),
+            (entered, std::sync::Arc::new(std::sync::Mutex::new(waiter))),
+        );
+    (ArmedVerifyGate(path.to_path_buf()), receiver, release)
+}
+
+/// A watcher on an OS thread releases the file step even if the executor stalls.
+#[cfg(test)]
+pub(super) async fn assert_verification_progress<F: std::future::Future>(
+    path: &Path,
+    work: F,
+    progress: impl FnOnce(),
+) -> F::Output {
+    let (_armed, entered, release) = arm_verify_gate(path);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        let reached = entered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        let _ = ready_tx.send(());
+        let progressed = progress_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok();
+        let _ = release.send(());
+        reached && progressed
+    });
+    let (result, ()) = tokio::join!(work, async {
+        ready_rx.await.unwrap();
+        progress();
+        let _ = progress_tx.send(());
+    });
+    assert!(
+        watcher.join().unwrap(),
+        "sibling must progress during file verification"
+    );
+    result
+}
+
+#[cfg(test)]
 fn pause_verification(path: &Path) {
-    let gate = VERIFY_GATES.lock().unwrap().get(path).cloned();
+    let gate = VERIFY_GATES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(path)
+        .cloned();
     if let Some((entered, release)) = gate {
-        entered.wait();
-        release.wait();
+        let _ = entered.send(());
+        release
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("bounded verification release");
     }
 }
 
@@ -1069,36 +1143,15 @@ mod copy_gate {
 mod executor_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn verification_leaves_the_executor_free() {
-        use std::sync::{Arc, Barrier};
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("unused");
         let executable = super::CheckedExecutable::refused(&path, "test refusal".into());
-        super::VERIFY_GATES
-            .lock()
-            .unwrap()
-            .insert(path.clone(), (entered.clone(), release.clone()));
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
-        let watcher = std::thread::spawn(move || {
-            entered.wait();
-            entered_tx.send(()).unwrap();
-            let progressed = progress_rx
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .is_ok();
-            release.wait();
-            progressed
-        });
-        let (result, ()) = tokio::join!(executable.verify_at_spawn_blocking(), async {
-            entered_rx.await.unwrap();
-            let _ = progress_tx.send(());
-        });
-        super::VERIFY_GATES.lock().unwrap().remove(&path);
-        assert!(result.is_err());
-        assert!(
-            watcher.join().unwrap(),
-            "sibling runs while verification is blocked"
-        );
+        assert!(super::assert_verification_progress(
+            &path,
+            executable.verify_at_spawn_blocking(),
+            || {}
+        )
+        .await
+        .is_err());
     }
 }

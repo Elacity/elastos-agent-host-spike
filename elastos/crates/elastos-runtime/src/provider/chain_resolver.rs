@@ -320,6 +320,37 @@ pub(super) struct ChainResolver {
 }
 
 impl ChainResolver {
+    #[cfg(all(test, not(elastos_unsupported_os_check)))]
+    pub(super) fn changed_for_test(binary: &Path, data: &Path) -> Arc<Self> {
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../../../capsules/chain-provider/capsule.json"
+        ))
+        .unwrap();
+        let resolv = data.join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 127.0.0.1").unwrap();
+        Arc::new(Self {
+            inputs: Inputs {
+                component_key: "chain-provider".into(),
+                authority: manifest.authority.unwrap(),
+                binary: CheckedExecutable::refused(binary, "test refusal".into()),
+                data_dir: data.to_path_buf(),
+                resolv,
+                config: std::sync::Mutex::new(InitLog {
+                    first: ProviderConfig::default(),
+                    rest: Vec::new(),
+                    overflowed: false,
+                }),
+            },
+            held: std::sync::Mutex::new(ResolverIdentity::Absent),
+            replacement: std::sync::Mutex::new(None),
+            restart: AsyncMutex::new(()),
+            init_order: AsyncMutex::new(()),
+            off: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            restarts: AtomicU64::new(0),
+        })
+    }
+
     pub(super) fn prepare(
         component_key: &str,
         authority: &ProviderAuthority,
@@ -445,34 +476,25 @@ impl ChainResolver {
         host: &ProviderBridge,
     ) -> Result<(Option<Arc<ProviderBridge>>, u64), BridgeError> {
         let lock = self.restart.lock().await;
-        if self.off.load(Ordering::Acquire) {
-            return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
-        }
-        let now = match read_identity(&self.inputs.resolv) {
-            Ok(identity) => identity,
-            Err(()) => return Ok(self.sampled()),
-        };
-        let held = *self.held.lock().unwrap_or_else(|err| err.into_inner());
-        if now == held {
+        if !self.needs_restart()? {
             return Ok(self.sampled());
         }
         // Dispatch keeps its restart lock available while file verification runs.
         drop(lock);
         let prepared = super::os_entry::prepare_executable(&self.inputs.binary).await;
         let _lock = self.restart.lock().await;
-        if self.off.load(Ordering::Acquire) {
-            return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
-        }
-        // Another caller can finish the restart while verification runs.
-        let current = match read_identity(&self.inputs.resolv) {
-            Ok(identity) => identity,
-            Err(()) => return Ok(self.sampled()),
-        };
-        let held = *self.held.lock().unwrap_or_else(|err| err.into_inner());
-        if current != held {
+        if self.needs_restart()? {
             self.restart_once(host, prepared).await?;
         }
         Ok(self.sampled())
+    }
+
+    fn needs_restart(&self) -> Result<bool, BridgeError> {
+        if self.off.load(Ordering::Acquire) {
+            return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
+        }
+        Ok(read_identity(&self.inputs.resolv)
+            .is_ok_and(|now| now != *self.held.lock().unwrap_or_else(|err| err.into_inner())))
     }
 
     fn sampled(&self) -> (Option<Arc<ProviderBridge>>, u64) {
@@ -513,14 +535,14 @@ impl ChainResolver {
         let attach_resolver = false;
         let spawned = match (&replay, prepared) {
             (Some(_), Ok(prepared)) => {
-                ProviderBridge::spawn_path_allow_prepared(
+                ProviderBridge::spawn_path_allow_with(
                     &self.inputs.component_key,
                     &self.inputs.authority,
                     &self.inputs.binary,
                     &self.inputs.data_dir,
                     config,
                     attach_resolver,
-                    prepared,
+                    Some(prepared),
                 )
                 .await
             }
@@ -617,6 +639,55 @@ fn set_resolv_override(path: Option<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(elastos_unsupported_os_check))]
+    async fn check_restart_progress(stop: bool) {
+        use super::*;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("refused");
+        let resolver = ChainResolver::changed_for_test(&path, home.path());
+        let host = ProviderBridge::from_io(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            tokio::io::sink(),
+        );
+        let result = super::super::checked_executable::assert_verification_progress(
+            &path,
+            resolver.before(&host),
+            || {
+                assert!(
+                    resolver.restart.try_lock().is_ok(),
+                    "restart lock available during verification"
+                );
+                if stop {
+                    resolver.off.store(true, Ordering::Release);
+                } else {
+                    *resolver.held.lock().unwrap() =
+                        read_identity(&resolver.inputs.resolv).unwrap();
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            resolver.restarts(),
+            0,
+            "concurrent restart or shutdown wins"
+        );
+        if stop {
+            assert!(matches!(result, Err(BridgeError::Refused(reason)) if reason == CHAIN_IS_OFF));
+        } else {
+            assert!(result.is_ok());
+        }
+    }
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(not(elastos_unsupported_os_check))]
+    async fn restart_lock_and_recheck_progress() {
+        check_restart_progress(false).await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(not(elastos_unsupported_os_check))]
+    async fn restart_shutdown_recheck_progress() {
+        check_restart_progress(true).await;
+    }
+
     use super::{read_identity, ResolverIdentity};
 
     #[test]
@@ -624,7 +695,7 @@ mod tests {
         let src = include_str!("chain_resolver.rs");
         let production = src.split("mod tests").next().unwrap();
         assert!(
-            production.contains("ProviderBridge::spawn_path_allow_prepared("),
+            production.contains("ProviderBridge::spawn_path_allow_with("),
             "deleting the restart's spawn_path_allow turns this red"
         );
         assert!(

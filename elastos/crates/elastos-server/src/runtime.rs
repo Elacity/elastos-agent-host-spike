@@ -6318,6 +6318,57 @@ pub(crate) mod tests {
         assert_eq!(runtime.model_budget.bound_home_for_test(), Some(data_dir));
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn registry_budget_bind_progress() {
+        let (runtime, home) = test_runtime().await;
+        let audit = Arc::new(AuditLog::new());
+        let capabilities = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit.clone(),
+            Arc::new(MetricsManager::new()),
+        ));
+        let pending =
+            Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit));
+        crate::model_budget::assert_file_progress(
+            &runtime.model_budget.before_bind_home,
+            runtime.set_provider_registry(
+                Arc::new(ProviderRegistry::new()),
+                capabilities,
+                pending,
+                home.path().join("home"),
+            ),
+        )
+        .await;
+        assert_eq!(
+            runtime.model_budget.bound_home_for_test(),
+            Some(home.path().join("home"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn admission_budget_open_progress() {
+        let (runtime, home) = test_runtime().await;
+        let admission = crate::agent_admission::AdmissionContext::for_test("test-agent")
+            .with_model_ceiling_for_test(100);
+        let result = crate::model_budget::assert_file_progress(
+            &runtime.model_budget.before_open,
+            runtime.run_local_admitted_mode(
+                home.path(),
+                Vec::new(),
+                admission,
+                LaunchMode::Bounded,
+                None,
+            ),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "empty component refuses after opening the budget"
+        );
+    }
+
     /// Within one process, one Home has one plan book for dispatch and Stop.
     /// A second live book fails. The installed two-process path runs no agent
     /// today and its proof comes with the package.

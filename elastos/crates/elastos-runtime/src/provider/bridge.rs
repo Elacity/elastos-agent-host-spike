@@ -1744,24 +1744,10 @@ impl ProviderBridge {
             &created_root.name,
         );
         let stdio = Self::protocol_pipes()?;
-        super::rights::check_rights_against_runtime_templates(
-            provider,
-            authority,
-            super::rights_table::RIGHTS,
-        )
-        .map_err(BridgeError::Refused)?;
-        let prepared = super::os_entry::prepare_executable(binary_path)
-            .await
-            .map_err(BridgeError::Refused)?;
-        let launched = super::os_entry::start_provider(
-            provider,
-            authority,
-            binary_path,
-            prepared,
-            checked,
-            stdio,
-        )
-        .map_err(BridgeError::Refused)?;
+        let launched =
+            super::os_entry::start_provider(provider, authority, binary_path, checked, stdio)
+                .await
+                .map_err(BridgeError::Refused)?;
 
         let bridge = Self::bridge_from_launch(launched)?;
         let mut start = ConfinedStart {
@@ -1883,6 +1869,7 @@ impl ProviderBridge {
             data_dir,
             config,
             true,
+            None,
         )
         .await
     }
@@ -1895,36 +1882,18 @@ impl ProviderBridge {
         authority: &ProviderAuthority,
         binary_path: &CheckedExecutable,
         data_dir: &Path,
-        config: ProviderConfig,
-        attach_resolver: bool,
-    ) -> Result<Confined, BridgeError> {
-        // Admission is the first refusal, before a chain directory is created.
-        super::os_entry::admit_path_allow(component_key, authority)
-            .map_err(BridgeError::Refused)?;
-        let prepared = super::os_entry::prepare_executable(binary_path)
-            .await
-            .map_err(BridgeError::Refused)?;
-        Self::spawn_path_allow_prepared(
-            component_key,
-            authority,
-            binary_path,
-            data_dir,
-            config,
-            attach_resolver,
-            prepared,
-        )
-        .await
-    }
-
-    pub(super) async fn spawn_path_allow_prepared(
-        component_key: &str,
-        authority: &ProviderAuthority,
-        binary_path: &CheckedExecutable,
-        data_dir: &Path,
         mut config: ProviderConfig,
         attach_resolver: bool,
-        prepared: PreparedExecutable,
+        prepared: Option<PreparedExecutable>,
     ) -> Result<Confined, BridgeError> {
+        let admission = super::os_entry::admit_path_allow(component_key, authority)
+            .map_err(BridgeError::Refused)?;
+        let prepared = match prepared {
+            Some(prepared) => prepared,
+            None => super::os_entry::prepare_executable(binary_path)
+                .await
+                .map_err(BridgeError::Refused)?,
+        };
         // A symlinked data directory is the real directory it names. The fence
         // and the helper both use that directory, so a read matches the grant.
         let data_dir = &std::fs::canonicalize(data_dir).map_err(BridgeError::Io)?;
@@ -1936,15 +1905,9 @@ impl ProviderBridge {
             insert_chain_operator_settings(&mut config);
         }
         let stdio = Self::protocol_pipes()?;
-        let launched = super::os_entry::start_path_allow(
-            component_key,
-            authority,
-            binary_path,
-            prepared,
-            data_dir,
-            stdio,
-        )
-        .map_err(BridgeError::Refused)?;
+        let launched =
+            super::os_entry::start_path_allow(admission, binary_path, prepared, data_dir, stdio)
+                .map_err(BridgeError::Refused)?;
         let bridge = Self::bridge_from_launch(launched)?;
         if attach_resolver && component_key == "chain-provider" {
             bridge.install_chain_resolver(super::chain_resolver::ChainResolver::prepare(
@@ -3745,6 +3708,110 @@ impl Provider for CapsuleProvider {
 
 #[cfg(test)]
 mod tests {
+    async fn check_spawn_progress(route: &str) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("refused");
+        let executable = CheckedExecutable::refused(&path, "test refusal".into());
+        let base = std::fs::canonicalize(home.path()).unwrap();
+        let config = ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"offers": [], "journal_dir": base.join("providers/model-provider/journal")}),
+            ..Default::default()
+        };
+        let work = async {
+            match route {
+                "timeouts" => ProviderBridge::spawn_with_timeouts(
+                    &executable,
+                    config,
+                    INIT_TIMEOUT,
+                    SHUTDOWN_TIMEOUT,
+                )
+                .await
+                .map(|_| ()),
+                "helpers" => ProviderBridge::spawn_with_owned_helpers(&executable, config)
+                    .await
+                    .map(|_| ()),
+                #[cfg(target_os = "macos")]
+                "model" => ProviderBridge::spawn_confined_model_with_engine_bundle(
+                    &executable,
+                    config,
+                    None,
+                )
+                .await
+                .map(|_| ()),
+                #[cfg(target_os = "linux")]
+                "model" => ProviderBridge::spawn_confined_model_linux(&executable, config)
+                    .await
+                    .map(|_| ()),
+                _ => panic!("unknown route"),
+            }
+        };
+        let result =
+            super::super::checked_executable::assert_verification_progress(&path, work, || {})
+                .await;
+        assert!(matches!(result, Err(BridgeError::Refused(reason)) if reason == "test refusal"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_timeouts_progress() {
+        check_spawn_progress("timeouts").await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_owned_helpers_progress() {
+        check_spawn_progress("helpers").await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_model_progress() {
+        check_spawn_progress("model").await;
+    }
+
+    #[cfg(not(elastos_unsupported_os_check))]
+    async fn check_init_order_progress(raw: bool) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("refused");
+        let resolver =
+            super::super::chain_resolver::ChainResolver::changed_for_test(&path, home.path());
+        let bridge = ProviderBridge::from_io(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            tokio::io::sink(),
+        );
+        bridge.install_chain_resolver(resolver.clone());
+        let work = async {
+            if raw {
+                bridge
+                    .send_raw(&serde_json::json!({"op": "init"}))
+                    .await
+                    .map(|_| ())
+            } else {
+                bridge
+                    .request(ProviderRequest::Init {
+                        config: ProviderConfig::default(),
+                    })
+                    .await
+                    .map(|_| ())
+            }
+        };
+        let result =
+            super::super::checked_executable::assert_verification_progress(&path, work, || {
+                assert!(
+                    resolver.init_order().try_lock().is_ok(),
+                    "verification keeps Init order available"
+                );
+            })
+            .await;
+        assert!(result.is_err());
+    }
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(not(elastos_unsupported_os_check))]
+    async fn request_init_order_progress() {
+        check_init_order_progress(false).await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(not(elastos_unsupported_os_check))]
+    async fn send_raw_init_order_progress() {
+        check_init_order_progress(true).await;
+    }
+
     use super::*;
     #[cfg(target_os = "macos")]
     use elastos_model_contract::{model_input_hash, RUNTIME_CREATE_BINDING_SCHEMA};

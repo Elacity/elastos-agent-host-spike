@@ -235,6 +235,10 @@ type ChargeGate = (
 /// account; file reads, lock waits, and writes run with the account lock alone.
 #[derive(Debug, Default)]
 pub(crate) struct ModelBudget {
+    #[cfg(test)]
+    pub(crate) before_bind_home: Mutex<Option<std::sync::Arc<FileGate>>>,
+    #[cfg(test)]
+    pub(crate) before_open: Mutex<Option<std::sync::Arc<FileGate>>>,
     agents: Mutex<HashMap<String, Arc<Mutex<Account>>>>,
     home: Mutex<Option<PathBuf>>,
     #[cfg(test)]
@@ -246,6 +250,68 @@ pub(crate) struct ModelBudget {
     /// racer finishes reading before any racer adds.
     #[cfg(test)]
     after_read: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct FileGate {
+    entered: std::sync::mpsc::SyncSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+fn pause_file_step(slot: &Mutex<Option<Arc<FileGate>>>) {
+    let gate = slot.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(gate) = gate {
+        let _ = gate.entered.send(());
+        gate.release
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("bounded file step release");
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn assert_file_progress<F: std::future::Future>(
+    slot: &Mutex<Option<Arc<FileGate>>>,
+    work: F,
+) -> F::Output {
+    struct Clear<'a>(&'a Mutex<Option<Arc<FileGate>>>);
+    impl Drop for Clear<'_> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+    }
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    *slot.lock().unwrap() = Some(Arc::new(FileGate {
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+    }));
+    let _clear = Clear(slot);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        let entered = entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        let _ = ready_tx.send(());
+        let progress = progress_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok();
+        let _ = release_tx.send(());
+        entered && progress
+    });
+    let (result, ()) = tokio::join!(work, async {
+        ready_rx.await.unwrap();
+        let _ = progress_tx.send(());
+    });
+    assert!(
+        watcher.join().unwrap(),
+        "sibling must progress during model budget file work"
+    );
+    result
 }
 
 type Block = Result<(u64, u64, Option<u64>), (u64, u64)>;
@@ -298,6 +364,8 @@ impl ModelBudget {
     }
 
     pub(crate) fn bind_home(&self, data_dir: PathBuf) {
+        #[cfg(test)]
+        pause_file_step(&self.before_bind_home);
         // The managed runtime's copy of this call writes nothing.
         if !crate::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
             let _ = crate::agents::raise_spend_file_to_signed_floor(&data_dir);
@@ -316,6 +384,8 @@ impl ModelBudget {
     /// lower what is already held or charged. The stored spend is read under
     /// the agents lock. A failed read opens nothing.
     pub(crate) fn open(&self, agent: &AgentKey, ceiling: u64) -> Result<(), Refusal> {
+        #[cfg(test)]
+        pause_file_step(&self.before_open);
         refuse_agent_lock_first()?;
         let home = self.home_dir();
         let _waited = match home.as_deref() {
