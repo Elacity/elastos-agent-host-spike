@@ -5133,20 +5133,21 @@ fn invoke_audit_time() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
-/// Test hook: one Home's component-invoke audit writes take this long, as a
-/// busy disk would make them.
-#[cfg(test)]
-static SLOW_INVOKE_AUDIT: Mutex<BTreeMap<PathBuf, Duration>> = Mutex::new(BTreeMap::new());
+/// Test hook: one Home's component-invoke audit writes stop at this gate, as
+/// a busy disk would hold them, until the test opens the gate.
+#[cfg(all(test, unix))]
+static INVOKE_AUDIT_GATE: Mutex<BTreeMap<PathBuf, Arc<crate::progress_gate::ProgressGate>>> =
+    Mutex::new(BTreeMap::new());
 
-#[cfg(test)]
-fn slow_invoke_audit_for_test(data_dir: &Path) {
-    let delay = SLOW_INVOKE_AUDIT
+#[cfg(all(test, unix))]
+fn invoke_audit_gate_for_test(data_dir: &Path) {
+    let gate = INVOKE_AUDIT_GATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&crate::auth_state_files::home_key(data_dir))
-        .copied();
-    if let Some(delay) = delay {
-        std::thread::sleep(delay);
+        .cloned();
+    if let Some(gate) = gate {
+        gate.wait();
     }
 }
 
@@ -5155,8 +5156,8 @@ fn slow_invoke_audit_for_test(data_dir: &Path) {
 /// auth state.
 fn record_component_invoke_event(event: &InvokeAuditRecord) -> Result<()> {
     let data_dir = event.data_dir.as_path();
-    #[cfg(test)]
-    slow_invoke_audit_for_test(data_dir);
+    #[cfg(all(test, unix))]
+    invoke_audit_gate_for_test(data_dir);
     // The person an agent acts for is read from the actor's stored record, so
     // an agent's every bridge call names both. A person record holds no owner,
     // and an event for one keeps the reason it has always had.
@@ -10862,68 +10863,65 @@ pub(crate) mod tests {
         assert_eq!(local["response"]["code"], "invalid_localhost_path");
     }
 
-    /// Makes one Home's invoke audit writes slow until the returned value
-    /// drops.
+    /// Holds one Home's invoke audit writes at a gate until the returned
+    /// value drops.
     #[cfg(unix)]
-    struct SlowInvokeAudit(PathBuf);
+    struct InvokeAuditGate(PathBuf);
 
     #[cfg(unix)]
-    impl SlowInvokeAudit {
-        fn new(data_dir: &Path, delay: Duration) -> Self {
-            SLOW_INVOKE_AUDIT
+    impl InvokeAuditGate {
+        fn new(data_dir: &Path, gate: &Arc<crate::progress_gate::ProgressGate>) -> Self {
+            let key = crate::auth_state_files::home_key(data_dir);
+            INVOKE_AUDIT_GATE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(crate::auth_state_files::home_key(data_dir), delay);
-            Self(crate::auth_state_files::home_key(data_dir))
+                .insert(key.clone(), gate.clone());
+            Self(key)
         }
     }
 
     #[cfg(unix)]
-    impl Drop for SlowInvokeAudit {
+    impl Drop for InvokeAuditGate {
         fn drop(&mut self) {
-            SLOW_INVOKE_AUDIT
+            INVOKE_AUDIT_GATE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&self.0);
         }
     }
 
-    /// A slow audit write does not hold a Bus call's reply. Each call writes
-    /// two records; written on the request path, each call would take at
-    /// least two slow writes. The reply comes well inside one, and every
-    /// record still lands, in call order, "requested" before "completed".
+    /// An audit write does not hold a Bus call's reply. Each call queues two
+    /// records, and the first write stops at a closed gate. Both replies
+    /// return with the gate still closed; written on the request path, the
+    /// first reply would wait there until the watchdog opened it. Every record
+    /// then lands, in call order, "requested" before "completed".
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_slow_invoke_audit_write_does_not_hold_the_bus_reply() {
         let (temp, ctx, object_uri) = journal_context("person:local:journal-owner");
-        let slow = Duration::from_millis(600);
-        let _slow = SlowInvokeAudit::new(temp.path(), slow);
+        let gate = crate::progress_gate::ProgressGate::new();
+        let _gate = InvokeAuditGate::new(temp.path(), &gate);
         let mut audit_ids = Vec::new();
         for id in [841, 842] {
             let token = bridge_token(&ctx, &object_uri, Action::Read);
-            let started = Instant::now();
             let read = handle_request(
                 &journal_read_line(id, JOURNAL_SELF_URI, token),
                 &Some(ctx.clone()),
             )
             .await
             .unwrap();
-            let took = started.elapsed();
-            assert!(
-                took < slow,
-                "the reply waited {took:?} on audit writes of {slow:?} each"
-            );
             assert_eq!(read["response"]["result"]["status"], "error");
             audit_ids.push(read["response"]["audit"].as_str().unwrap().to_string());
         }
-        let sibling = tokio::spawn(async {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        });
-        tokio::time::timeout(Duration::from_millis(200), sibling)
+        tokio::time::timeout(Duration::from_secs(5), gate.arrived())
             .await
-            .expect("a sibling task progresses while audit writes are pending")
-            .unwrap();
+            .expect("the first audit write reaches the gate");
+        gate.open();
         flush_component_invoke_audit(temp.path()).await;
+        assert!(
+            gate.opened_before_watchdog(),
+            "a Bus reply waited on its audit write"
+        );
         let landed: Vec<_> = remote_invoke_audit(temp.path())
             .into_iter()
             .map(|(event_type, result, audit_id, _)| (event_type, result, audit_id))
@@ -10967,18 +10965,42 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// A full writer queue makes the next Bus call wait for room. Every record
-    /// still lands, once, in the order it was queued.
+    /// A full writer queue makes the next Bus call wait for room. The queue
+    /// holds one job. The writer takes the first record and stops at a closed
+    /// gate; the second record fills the queue, and the third send stays
+    /// pending until the gate opens. Every record still lands, once, in the
+    /// order it was queued.
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "current_thread")]
     async fn a_full_invoke_audit_queue_waits_and_drops_nothing() {
         let temp = tempfile::tempdir().unwrap();
         install_invoke_audit_writer_for_test(temp.path(), 1);
-        let _slow = SlowInvokeAudit::new(temp.path(), Duration::from_millis(20));
-        for n in 0..8 {
+        let gate = crate::progress_gate::ProgressGate::new();
+        let _gate = InvokeAuditGate::new(temp.path(), &gate);
+        queue_component_invoke_audit(queued_invoke_record(temp.path(), 0)).await;
+        tokio::time::timeout(Duration::from_secs(5), gate.arrived())
+            .await
+            .expect("the writer holds the first record at the gate");
+        queue_component_invoke_audit(queued_invoke_record(temp.path(), 1)).await;
+        let mut third = Box::pin(queue_component_invoke_audit(queued_invoke_record(
+            temp.path(),
+            2,
+        )));
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(third.as_mut(), cx).is_pending(),
+                "the third send waits while the queue is full"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        gate.open();
+        third.await;
+        for n in 3..8 {
             queue_component_invoke_audit(queued_invoke_record(temp.path(), n)).await;
         }
         flush_component_invoke_audit(temp.path()).await;
+        assert!(gate.opened_before_watchdog());
         let expected: Vec<_> = (0..8)
             .map(|n| format!("component-invoke:queued-{n:02}"))
             .collect();
@@ -10994,12 +11016,14 @@ pub(crate) mod tests {
     }
 
     /// The writer is not a task of the Runtime that queued the record: a
-    /// record queued from a Runtime that then ends is still written.
+    /// record queued from a Runtime that then ends is still written. The
+    /// writes stay at a closed gate until that Runtime has ended.
     #[cfg(unix)]
     #[test]
     fn invoke_audit_queued_from_an_ended_runtime_still_lands() {
         let temp = tempfile::tempdir().unwrap();
-        let _slow = SlowInvokeAudit::new(temp.path(), Duration::from_millis(50));
+        let gate = crate::progress_gate::ProgressGate::new();
+        let _gate = InvokeAuditGate::new(temp.path(), &gate);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -11009,7 +11033,9 @@ pub(crate) mod tests {
             }
         });
         drop(runtime);
+        gate.open();
         futures_lite::future::block_on(flush_component_invoke_audit(temp.path()));
+        assert!(gate.opened_before_watchdog());
         let expected: Vec<_> = (0..3)
             .map(|n| format!("component-invoke:queued-{n:02}"))
             .collect();

@@ -3455,41 +3455,6 @@ pub(crate) mod tests {
 
     pub(crate) static HOME_CMD_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn cli_device_grant_wait_leaves_the_executor_running() {
-        let _env = HOME_CMD_ENV_LOCK.lock().await;
-        let home = tempfile::tempdir().unwrap();
-        let parent = home.path().join("ElastOS/System");
-        std::fs::create_dir_all(&parent).unwrap();
-        let lock = std::fs::File::create(parent.join("device-launch-grant.json.lock")).unwrap();
-        lock.lock().unwrap();
-        let holder = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(lock);
-        });
-        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let sibling = {
-            let ticks = ticks.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-            })
-        };
-        tokio::task::yield_now().await;
-        let token = issue_capsule_launch_token(home.path(), HOME_CLI_CAPSULE_NAME).await;
-        let progress = ticks.load(std::sync::atomic::Ordering::SeqCst);
-        sibling.abort();
-        holder.join().unwrap();
-        token.expect("the device grant still issues a launch token");
-        assert!(
-            progress >= 5,
-            "the sibling task ran {progress} times during the lock wait"
-        );
-    }
-
     /// The CLI creates its device grant on a blocking thread. Another thread
     /// holds the grant's file lock until a sibling task on this one-thread
     /// runtime runs. The sibling first runs when this task yields, so a create

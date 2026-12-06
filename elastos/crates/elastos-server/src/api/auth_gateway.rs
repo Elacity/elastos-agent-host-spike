@@ -436,21 +436,22 @@ pub async fn btc_verify(
     }
 }
 
-/// Test hook: auth file work for one Home takes this long, as a busy disk
-/// would make it.
-#[cfg(test)]
-static SLOW_IDENTITY_IO: std::sync::Mutex<BTreeMap<std::path::PathBuf, std::time::Duration>> =
-    std::sync::Mutex::new(BTreeMap::new());
+/// Test hook: auth file work for one Home stops at this gate, as a busy disk
+/// would hold it, until the test opens the gate.
+#[cfg(all(test, unix))]
+static IDENTITY_IO_GATE: std::sync::Mutex<
+    BTreeMap<std::path::PathBuf, std::sync::Arc<crate::progress_gate::ProgressGate>>,
+> = std::sync::Mutex::new(BTreeMap::new());
 
-#[cfg(test)]
-fn slow_identity_io_for_test(data_dir: &std::path::Path) {
-    let delay = SLOW_IDENTITY_IO
+#[cfg(all(test, unix))]
+fn identity_io_gate_for_test(data_dir: &std::path::Path) {
+    let gate = IDENTITY_IO_GATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&crate::auth_state_files::home_key(data_dir))
-        .copied();
-    if let Some(delay) = delay {
-        std::thread::sleep(delay);
+        .cloned();
+    if let Some(gate) = gate {
+        gate.wait();
     }
 }
 
@@ -465,12 +466,12 @@ where
     F: FnOnce(&mut elastos_identity::IdentityManager) -> anyhow::Result<T> + Send + 'static,
 {
     let manager = state.identity_manager()?.lock_owned().await;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         let mut manager = manager;
-        #[cfg(test)]
-        slow_identity_io_for_test(&data_dir);
+        #[cfg(all(test, unix))]
+        identity_io_gate_for_test(&data_dir);
         #[cfg(all(test, unix))]
         tests::apply_identity_fault_for_test(&data_dir);
         work(&mut manager)
@@ -489,8 +490,8 @@ pub async fn passkey_status(State(state): State<GatewayState>) -> Response {
     let data_dir = state.data_dir.clone();
     let auth_data_dir = super::gateway::home_launch_auth_data_dir(&data_dir);
     let read = tokio::task::spawn_blocking(move || {
-        #[cfg(test)]
-        slow_identity_io_for_test(&data_dir);
+        #[cfg(all(test, unix))]
+        identity_io_gate_for_test(&data_dir);
         let wallet = crate::auth::wallet_signin::availability(&auth_data_dir).unwrap_or((
             false,
             false,
@@ -925,8 +926,8 @@ async fn passkey_add_begin_inner(
     let remembered = ceremony_id.clone();
     let options = tokio::task::spawn_blocking(move || {
         let mut options = options;
-        #[cfg(test)]
-        slow_identity_io_for_test(&data_dir);
+        #[cfg(all(test, unix))]
+        identity_io_gate_for_test(&data_dir);
         // Picker text follows the name Home currently shows. A missing or damaged
         // Profile affects only this label, so the stored account name remains usable.
         let profile = crate::collaboration_profile_authority::load_profile_authority(
@@ -1655,8 +1656,8 @@ async fn passkey_revoke_scoped_inner(
         proof_binding_id.clone(),
     );
     let (manager, removed_credentials) = tokio::task::spawn_blocking(move || {
-        #[cfg(test)]
-        slow_identity_io_for_test(&data_dir);
+        #[cfg(all(test, unix))]
+        identity_io_gate_for_test(&data_dir);
         let removed: Vec<_> = crate::auth::list_passkey_principals(&data_dir)?
             .into_iter()
             .filter(|p| {
@@ -6135,60 +6136,59 @@ mod tests {
         }
     }
 
-    /// Auth file work under the sign-in manager runs off the executor. On a
-    /// one-thread runtime a sibling task keeps running while a status read
-    /// and an owner-recovery begin wait on a slow disk; on a worker thread it
-    /// would not run at all until they finished.
+    /// Auth file work under the sign-in manager runs off the executor. The
+    /// file work of a status read, then of an owner-recovery begin, stops at a
+    /// gate that a sibling task on this one-thread runtime opens. File work on
+    /// the runtime's only thread would keep the sibling out until the
+    /// watchdog opened the gate.
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn slow_sign_in_file_work_leaves_the_executor_running() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::progress_gate::ProgressGate;
         let temp = tempfile::tempdir().unwrap();
         let state = test_gateway_state(temp.path());
         state.identity_manager().unwrap();
-        let ticks = std::sync::Arc::new(AtomicUsize::new(0));
-        let ticker = {
-            let ticks = ticks.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    ticks.fetch_add(1, Ordering::SeqCst);
-                }
-            })
-        };
-        tokio::task::yield_now().await;
-        struct SlowIdentityIo(std::path::PathBuf);
-        impl Drop for SlowIdentityIo {
-            fn drop(&mut self) {
-                SLOW_IDENTITY_IO.lock().unwrap().remove(&self.0);
+        struct IdentityIoGate(std::path::PathBuf);
+        impl IdentityIoGate {
+            fn hold(&self) -> std::sync::Arc<ProgressGate> {
+                let gate = ProgressGate::new();
+                IDENTITY_IO_GATE
+                    .lock()
+                    .unwrap()
+                    .insert(self.0.clone(), gate.clone());
+                gate
             }
         }
-        let slow = SlowIdentityIo(crate::auth_state_files::home_key(temp.path()));
-        SLOW_IDENTITY_IO
-            .lock()
-            .unwrap()
-            .insert(slow.0.clone(), std::time::Duration::from_millis(300));
+        impl Drop for IdentityIoGate {
+            fn drop(&mut self) {
+                IDENTITY_IO_GATE.lock().unwrap().remove(&self.0);
+            }
+        }
+        let held = IdentityIoGate(crate::auth_state_files::home_key(temp.path()));
 
-        let before = ticks.load(Ordering::SeqCst);
+        let gate = held.hold();
+        let sibling = gate.spawn_sibling();
         let _status = passkey_status(State(state.clone())).await;
-        let during_status = ticks.load(Ordering::SeqCst) - before;
+        sibling.await.unwrap();
+        let status_opened = gate.opened_before_watchdog();
 
+        let gate = held.hold();
+        let sibling = gate.spawn_sibling();
         let mut headers = HeaderMap::new();
         headers.insert(OWNER_RECOVERY_HEADER, HeaderValue::from_static("not-armed"));
-        let before = ticks.load(Ordering::SeqCst);
         let begin = owner_recovery_begin_inner(&state, &headers).await;
-        let during_begin = ticks.load(Ordering::SeqCst) - before;
+        sibling.await.unwrap();
+        let begin_opened = gate.opened_before_watchdog();
 
-        drop(slow);
-        ticker.abort();
+        drop(held);
         assert!(begin.is_err(), "no owner recovery is armed on this Home");
         assert!(
-            during_status >= 5,
-            "the sibling task ran {during_status} times during a 300 ms status read"
+            status_opened,
+            "the status read's file work kept the sibling task from running"
         );
         assert!(
-            during_begin >= 5,
-            "the sibling task ran {during_begin} times during a 300 ms recovery begin"
+            begin_opened,
+            "the recovery begin's file work kept the sibling task from running"
         );
     }
 

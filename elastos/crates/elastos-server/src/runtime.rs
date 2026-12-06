@@ -54,22 +54,24 @@ pub(crate) fn release_planted_host_panic() {
     HOST_PANIC_RELEASE.store(true, Ordering::Release);
 }
 
-/// Test only: a component folder start's walk of these folders takes this
-/// long, as a large folder on a busy disk would.
-#[cfg(test)]
-static SLOW_FOLDER_WALK: StdMutex<std::collections::BTreeMap<PathBuf, std::time::Duration>> =
-    StdMutex::new(std::collections::BTreeMap::new());
+/// Test only: a component folder start's walk of these folders stops at this
+/// gate, as a large folder on a busy disk would hold it, until the test opens
+/// the gate.
+#[cfg(all(test, unix))]
+static FOLDER_WALK_GATE: StdMutex<
+    std::collections::BTreeMap<PathBuf, Arc<crate::progress_gate::ProgressGate>>,
+> = StdMutex::new(std::collections::BTreeMap::new());
 
-#[cfg(test)]
-fn slow_folder_walk_for_test(path: &Path) {
+#[cfg(all(test, unix))]
+fn folder_walk_gate_for_test(path: &Path) {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let delay = SLOW_FOLDER_WALK
+    let gate = FOLDER_WALK_GATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&path)
-        .copied();
-    if let Some(delay) = delay {
-        std::thread::sleep(delay);
+        .cloned();
+    if let Some(gate) = gate {
+        gate.wait();
     }
 }
 
@@ -4451,8 +4453,8 @@ impl Runtime {
         // thread, so the executor keeps serving other requests meanwhile.
         let walk_path = path.to_path_buf();
         let walked = tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            slow_folder_walk_for_test(&walk_path);
+            #[cfg(all(test, unix))]
+            folder_walk_gate_for_test(&walk_path);
             bundle_admission::walk_folder(&walk_path, bundle_admission::BUNDLE_WALK_BUDGET)
         })
         .await
@@ -8331,9 +8333,10 @@ pub(crate) mod tests {
         assert_eq!(signer, Signer::Key { did });
     }
 
-    /// A component folder start walks and hashes its folder off the executor.
-    /// On this one-thread runtime a sibling task keeps running through a
-    /// 300 ms walk; a walk on the worker would stop it until the walk ended.
+    /// A component folder start walks and hashes its folder off the
+    /// executor. The walk stops at a gate that a sibling task on this
+    /// one-thread runtime opens; a walk on the runtime's only thread would
+    /// keep the sibling out until the watchdog opened the gate.
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_slow_folder_start_walk_leaves_the_executor_running() {
@@ -8351,59 +8354,35 @@ pub(crate) mod tests {
         signed_component_folder(&capsule_dir, "slow-walk", &key);
         crate::setup::record_install_cid(temp_dir.path(), &capsule_dir, &capsule_dir);
 
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let ticker = {
-            let ticks = ticks.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    ticks.fetch_add(1, Ordering::SeqCst);
-                }
-            })
-        };
-        tokio::task::yield_now().await;
-        struct SlowFolderWalk(PathBuf);
-        impl Drop for SlowFolderWalk {
+        struct FolderWalkGate(PathBuf);
+        impl Drop for FolderWalkGate {
             fn drop(&mut self) {
-                SLOW_FOLDER_WALK.lock().unwrap().remove(&self.0);
+                FOLDER_WALK_GATE.lock().unwrap().remove(&self.0);
             }
         }
-        let slow = SlowFolderWalk(capsule_dir.canonicalize().unwrap());
-        SLOW_FOLDER_WALK
+        let gate = crate::progress_gate::ProgressGate::new();
+        let held = FolderWalkGate(capsule_dir.canonicalize().unwrap());
+        FOLDER_WALK_GATE
             .lock()
             .unwrap()
-            .insert(slow.0.clone(), std::time::Duration::from_millis(300));
-        let at_walk = Arc::new(AtomicUsize::new(usize::MAX));
-        let after_walk = Arc::new(AtomicUsize::new(usize::MAX));
+            .insert(held.0.clone(), gate.clone());
+        let walks = Arc::new(AtomicUsize::new(0));
+        let sibling = gate.spawn_sibling();
         let launched = runtime
-            .run_local_with_signer_observed(
-                &capsule_dir,
-                Vec::new(),
-                {
-                    let (ticks, at_walk) = (ticks.clone(), at_walk.clone());
-                    move |_| at_walk.store(ticks.load(Ordering::SeqCst), Ordering::SeqCst)
-                },
-                {
-                    let (ticks, after_walk) = (ticks.clone(), after_walk.clone());
-                    move |_| after_walk.store(ticks.load(Ordering::SeqCst), Ordering::SeqCst)
-                },
-            )
+            .run_local_with_signer_observed(&capsule_dir, Vec::new(), |_| {}, {
+                let walks = walks.clone();
+                move |_| {
+                    walks.fetch_add(1, Ordering::SeqCst);
+                }
+            })
             .await;
-        drop(slow);
-        ticker.abort();
+        sibling.await.unwrap();
+        drop(held);
         launched.expect("the walked folder still starts");
-        let (at_walk, after_walk) = (
-            at_walk.load(Ordering::SeqCst),
-            after_walk.load(Ordering::SeqCst),
-        );
+        assert_eq!(walks.load(Ordering::SeqCst), 1, "one gate walk");
         assert!(
-            at_walk != usize::MAX && after_walk != usize::MAX,
-            "one gate walk"
-        );
-        assert!(
-            after_walk - at_walk >= 5,
-            "the sibling task ran {} times during a 300 ms folder walk",
-            after_walk - at_walk
+            gate.opened_before_watchdog(),
+            "the folder walk kept the sibling task from running"
         );
     }
 

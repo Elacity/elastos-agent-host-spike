@@ -197,15 +197,17 @@ impl std::fmt::Display for InternetOff {
 }
 impl std::error::Error for InternetOff {}
 
+/// Checks the granted consent's owner and capability, and returns the id of
+/// the consent it checked.
 pub(in crate::api) async fn check_owner(
     state: &GatewayState,
     audit_success: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     check_owner_inner(state, audit_success)
         .await
         .map_err(|_| InternetOff.into())
 }
-async fn check_owner_inner(state: &GatewayState, audit_success: bool) -> anyhow::Result<()> {
+async fn check_owner_inner(state: &GatewayState, audit_success: bool) -> anyhow::Result<String> {
     let data = &state.data_dir;
     let c = load(data)?
         .ok_or_else(|| anyhow::anyhow!("Review WalletConnect internet access in Inbox"))?;
@@ -236,7 +238,7 @@ async fn check_owner_inner(state: &GatewayState, audit_success: bool) -> anyhow:
             audit_success,
         )
         .await?;
-    Ok(())
+    Ok(c.id)
 }
 pub(super) async fn step_up_request(
     state: &GatewayState,
@@ -676,9 +678,12 @@ pub(super) async fn storage(
                 .await??;
             return Ok(BTreeMap::new());
         }
-        if method == axum::http::Method::POST {
-            check_owner(&state, false).await?;
-        }
+        // A write is pinned to the consent its owner check passed.
+        let consent_id = if method == axum::http::Method::POST {
+            Some(check_owner(&state, false).await?)
+        } else {
+            None
+        };
         drop(guard);
         let (state, headers, method) = (state.clone(), headers.clone(), method.clone());
         tokio::task::spawn_blocking(move || {
@@ -687,15 +692,16 @@ pub(super) async fn storage(
             // Removal and storage commits share this lock. Revalidate after acquiring
             // it so a write admitted before principal removal cannot recreate keys.
             connector_authority(&state, &headers)?;
-            // `inner` is no longer held, so a Turn Off may have run since the
-            // owner check. It records the refusal before it clears storage
-            // under this lock: a write that finds it refused here writes nothing.
-            if method == axum::http::Method::POST
-                && load(&state.data_dir)
+            // `inner` is no longer held, so a Turn Off, and even a new grant,
+            // may have run since the owner check. Turn Off records the refusal
+            // before it clears storage under this lock: a write that finds its
+            // consent refused or replaced here writes nothing.
+            if consent_id.as_ref().is_some_and(|consent_id| {
+                load(&state.data_dir)
                     .ok()
                     .flatten()
-                    .is_none_or(|c| c.status != "granted")
-            {
+                    .is_none_or(|c| c.id != *consent_id || c.status != "granted")
+            }) {
                 return Err(InternetOff.into());
             }
             let mut values: BTreeMap<String, serde_json::Value> =
