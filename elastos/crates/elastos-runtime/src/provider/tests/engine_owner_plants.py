@@ -58,6 +58,15 @@ plant('slot-refresh', R+'s3_l_later_init_assigns_the_last_of_64_slots_without_wi
 plant('peer-identity', R+'s3_id_other_process_and_stale_birth_are_rejected_before_request_bytes', [edit(P+'local_model_broker.rs',
     '    peer_pid(stream).ok() == Some(generation.0) && process_birth(generation.0) == Some(generation.1)',
     '    let _ = (stream, generation); true')])
+# The two identity gates in the broker's forward path, each removed whole.
+B = 'provider::local_model_broker::tests::'
+plant('broker-client-gate', B+'r40_wrong_provider_client_is_refused_before_request_bytes', [edit(P+'local_model_broker.rs',
+    '''    if expected == 0
+        || peer_pid(client)? != expected
+        || process_birth(expected) != Some(provider_birth.load(Ordering::Acquire))
+    {''', '    if false {')])
+plant('broker-engine-gate', B+'r40_wrong_engine_generation_is_refused_before_request_bytes', [edit(P+'local_model_broker.rs',
+    '    if !matches_generation(&engine, generation) {', '    if false {')])
 plant('old-launcher', R+'s3_j_owned_generation_stop_and_restart', [edit(P+'child.rs',
     '    let payload_generation = (started.owner.pid, started.owner.birth);',
     '    let payload_generation = (started.launched.pid as u32, super::local_model_broker::process_birth(started.launched.pid as u32).unwrap());')], hosts=('darwin',))

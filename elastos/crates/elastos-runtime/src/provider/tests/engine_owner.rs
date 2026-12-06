@@ -1493,6 +1493,18 @@ pub(in crate::provider) async fn broker_sink_owner(
     broker: &str,
     engine: PathBuf,
 ) -> EngineOwner {
+    let pid = std::process::id();
+    let own = (pid, local_model_broker::process_birth(pid).unwrap());
+    broker_sink_owner_naming(fixture, broker, engine, own).await
+}
+
+/// Every Ensure answers `engine` with `generation`, whoever listens there.
+pub(in crate::provider) async fn broker_sink_owner_naming(
+    fixture: &Fixture,
+    broker: &str,
+    engine: PathBuf,
+    generation: Generation,
+) -> EngineOwner {
     let (requests, mut receive) = mpsc::channel(8);
     let owner = EngineOwner {
         slots: Arc::new(RwLock::new(BTreeMap::new())),
@@ -1505,11 +1517,7 @@ pub(in crate::provider) async fn broker_sink_owner(
         while let Some(request) = receive.recv().await {
             match request {
                 Request::Ensure(_, reply) => {
-                    let pid = std::process::id();
-                    let _ = reply.send(Ok((
-                        engine.clone(),
-                        (pid, local_model_broker::process_birth(pid).unwrap()),
-                    )));
+                    let _ = reply.send(Ok((engine.clone(), generation)));
                 }
                 Request::Release(_, reply) => {
                     let _ = reply.send(Ok(()));

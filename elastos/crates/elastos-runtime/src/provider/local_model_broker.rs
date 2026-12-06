@@ -855,6 +855,126 @@ mod tests {
         owner.provider_exited().await;
     }
 
+    const R40_REQUEST: &[u8] = b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    /// A live process that is not this one, with its true birth.
+    fn r40_other_process() -> (u32, u64) {
+        let parent = unsafe { libc::getppid() } as u32;
+        (parent, process_birth(parent).unwrap())
+    }
+
+    // The broker serves one provider process. A peer with another PID, or
+    // the right PID after its birth changed, is refused before the broker
+    // reads the request, asks the owner or connects to the engine.
+    #[tokio::test]
+    async fn r40_wrong_provider_client_is_refused_before_request_bytes() {
+        use super::super::engine_owner::tests::{broker_sink_owner, Fixture};
+        let fixture = Fixture::new();
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let path = root.path().join("assigned.sock");
+        let engine_path = root.path().join("engine.sock");
+        let engine = UnixListener::bind(&engine_path).unwrap();
+        let owner = broker_sink_owner(&fixture, path.to_str().unwrap(), engine_path).await;
+        let pid = std::process::id();
+        let birth = process_birth(pid).unwrap();
+        let other = r40_other_process();
+        for (label, expected) in [
+            ("another process", other),
+            ("a stale birth", (pid, birth + 1)),
+            ("no provider", (0, birth)),
+        ] {
+            let (mut client, mut accepted) = UnixStream::pair().unwrap();
+            client.write_all(R40_REQUEST).await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                forward(
+                    &mut accepted,
+                    path.to_str().unwrap(),
+                    &owner,
+                    &AtomicU32::new(expected.0),
+                    &AtomicU64::new(expected.1),
+                    &BrokerBudget::new(),
+                    &mut false,
+                ),
+            )
+            .await;
+            let reached = tokio::time::timeout(Duration::from_millis(50), engine.accept()).await;
+            assert!(reached.is_err(), "{label}: the broker reached the engine");
+            let error = result
+                .unwrap_or_else(|_| panic!("{label}: the broker served the request"))
+                .expect_err(label);
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{label}");
+            assert_eq!(error.to_string(), "wrong model client", "{label}");
+            let mut unread = vec![0; R40_REQUEST.len()];
+            accepted.read_exact(&mut unread).await.unwrap();
+            assert_eq!(unread, R40_REQUEST, "{label}: request bytes were consumed");
+        }
+        owner.provider_exited().await;
+    }
+
+    // Ensure names one engine generation. A listener at that socket that is
+    // another process, or the named PID with another birth, gets no request
+    // bytes: the broker checks the connected peer first.
+    #[tokio::test]
+    async fn r40_wrong_engine_generation_is_refused_before_request_bytes() {
+        use super::super::engine_owner::tests::{broker_sink_owner_naming, Fixture};
+        let fixture = Fixture::new();
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let path = root.path().join("assigned.sock");
+        let pid = std::process::id();
+        let birth = process_birth(pid).unwrap();
+        for (label, named) in [
+            ("another process", r40_other_process()),
+            ("a stale birth", (pid, birth + 1)),
+        ] {
+            // This test process listens at the engine socket, so the peer the
+            // broker connects to is (pid, birth) and never the named one.
+            let engine_path = root.path().join(format!("engine-{}.sock", named.0));
+            let _ = std::fs::remove_file(&engine_path);
+            let engine = UnixListener::bind(&engine_path).unwrap();
+            let received = tokio::spawn(async move {
+                let (mut stream, _) = engine.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let _ = stream.read_to_end(&mut bytes).await;
+                bytes
+            });
+            let owner =
+                broker_sink_owner_naming(&fixture, path.to_str().unwrap(), engine_path, named)
+                    .await;
+            let (mut client, mut accepted) = UnixStream::pair().unwrap();
+            client.write_all(R40_REQUEST).await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                forward(
+                    &mut accepted,
+                    path.to_str().unwrap(),
+                    &owner,
+                    &AtomicU32::new(pid),
+                    &AtomicU64::new(birth),
+                    &BrokerBudget::new(),
+                    &mut false,
+                ),
+            )
+            .await;
+            // A dropped or finished forward closes its engine stream.
+            let received = tokio::time::timeout(Duration::from_secs(2), received)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                received.is_empty(),
+                "{label}: {} request bytes reached the wrong engine",
+                received.len()
+            );
+            let error = result
+                .unwrap_or_else(|_| panic!("{label}: the broker served the request"))
+                .expect_err(label);
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{label}");
+            assert_eq!(error.to_string(), "wrong model engine", "{label}");
+            owner.provider_exited().await;
+        }
+    }
+
     #[tokio::test]
     async fn r23_post_body_is_preserved_while_ensure_waits() {
         use super::super::engine_owner::tests::{broker_sink_owner, Fixture};
