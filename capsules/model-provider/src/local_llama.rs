@@ -727,7 +727,13 @@ mod tests {
                 .await,
             Err(LocalLlamaFault::Timeout)
         );
-        assert_eq!(reasons.recv().await.unwrap(), "fault");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), reasons.recv())
+                .await
+                .expect("Runtime release acknowledgement timed out")
+                .unwrap(),
+            "fault"
+        );
         assert!(!engines.retains_artifacts().await);
         broker.abort();
     }
@@ -761,7 +767,13 @@ mod tests {
         );
         send.send(true).unwrap();
         assert_eq!(endpoint.await, Err(LocalLlamaFault::Failed));
-        assert_eq!(reasons.recv().await.unwrap(), "stop");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), reasons.recv())
+                .await
+                .expect("Runtime release acknowledgement timed out")
+                .unwrap(),
+            "stop"
+        );
         assert!(!engines.retains_artifacts().await);
         broker.abort();
     }
@@ -832,7 +844,13 @@ mod tests {
             warm(&engines).await;
             assert!(engines.retains_artifacts().await);
             engines.close_offer_reason("a", reason).await.unwrap();
-            assert_eq!(reasons.recv().await.unwrap(), reason);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), reasons.recv())
+                    .await
+                    .expect("Runtime release acknowledgement timed out")
+                    .unwrap(),
+                reason
+            );
             assert!(!engines.retains_artifacts().await);
             engines.close_offer("a").await.unwrap();
             assert!(reasons.try_recv().is_err());

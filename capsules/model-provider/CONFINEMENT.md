@@ -1,23 +1,28 @@
 # model-provider confinement
 
-`confine.sb` is the one oracle for the model provider's confinement profile
-(one file, P10): the profile the Runtime generates for this provider must match
-it. Runtime source renders the model profile. The production model start does
-not use that profile: `spawn_confined_model_with_engine_bundle` in
-`provider/bridge.rs` applies the bridge's own inline Seatbelt policy. Installed Mac
-engine acceptance is tracked under B3-R. The file starts
-with `(version 1)`, then
-`(deny default)`, then `(deny network*)`. The provider reads line-delimited
-JSON on stdin and writes one JSON answer per line on stdout. The profile
-grants it no socket and no listener. Every operation that no rule grants is
-refused (P3, P11).
+`confine.sb` is the one oracle for the model provider's lab file-profile
+contract (one file, P10), with `tests/fixtures/confine/declared-rights.json`
+as its rights source. The shared test generator must match this oracle.
+Production starts use `ProviderBridge::spawn_model_checked` in
+`provider/bridge.rs`, `model_plan::ModelInputs::new`, and `child::start`.
+On macOS, `ModelInputs::render` in `provider/model_plan.rs` supplies the
+Seatbelt profile through the pinned Runtime watcher. On Linux x86_64 and
+aarch64, Runtime applies Landlock and seccomp. `SECURITY.md` and
+`docs/MODEL_PROVIDER.md` describe the same ownership boundary.
+
+The oracle starts with `(version 1)`, then `(deny default)`, then
+`(deny network*)`. The provider reads line-delimited JSON on stdin and writes
+one JSON answer per line on stdout. The oracle grants storage and executable
+access; production adds the Runtime-selected broker socket grants.
+Every operation that the applied policy does not grant is refused (P3, P11).
 
 ## Parameters
 
 This file uses only the three parameter tokens every file profile binds. The
 generated profile binds the same three, and the tests pass them with
-`sandbox-exec -D`. The Runtime renders the profile; the production model start
-uses the bridge's inline policy instead (see "Runtime source" below).
+`sandbox-exec -D`. Production `model_plan::ModelInputs::render` uses checked
+literal paths instead of these lab parameter tokens (see "The Runtime half"
+below).
 
 - `PROVIDER_EXECUTABLE`: the canonical path of the provider binary.
 - `STORAGE_ROOT`: the model journal root. That is
@@ -25,8 +30,9 @@ uses the bridge's inline policy instead (see "Runtime source" below).
   `journal_dir`.
 - `STORAGE_PARENT`: the parent of `STORAGE_ROOT`. The tests create it before
   launch. `model_provider_ops_under_profile` shows the provider then creates
-  `STORAGE_ROOT` itself at its first `init`. The production model start uses
-  the bridge's inline policy, and this lab test does not prove an installed start.
+  `STORAGE_ROOT` itself at its first `init`. Production checks the journal
+  root before `child::start`; this lab test covers the oracle launcher.
+  Installed acceptance uses the production path.
 
 All three are resolved paths. The sandbox matches the resolved path, so a
 path through a link (macOS `/var` is `/private/var`) would match nothing.
@@ -35,13 +41,12 @@ path through a link (macOS `/var` is `/private/var`) would match nothing.
 
 The model provider presents the same file-profile contract as `did-provider`
 and `wallet-provider`, as an oracle: one profile file, the same head forms,
-the same three parameter tokens and the same three shared rules. Its Runtime
-half is "The Runtime bridge change" in `../did-provider/CONFINEMENT.md` and
-`../wallet-provider/CONFINEMENT.md`: the Runtime generates each provider's
-profile from its approved declared rights, one generator covers
-`model-provider` too, and the profile it generates for this provider must
-match this file, with the same three parameters bound to the same paths. A
-lab generator, `generate_profile` in
+the same three parameter tokens and the same three shared rules. "The Runtime
+bridge change" in `../did-provider/CONFINEMENT.md` and
+`../wallet-provider/CONFINEMENT.md` describes that file-profile contract.
+The production model plan uses checked paths and adds broker socket access;
+the lab generator checks the oracle's storage and executable rights.
+The lab generator, `generate_profile` in
 `capsules/wallet-provider/tests/common/profile_generator.rs`, builds a
 profile from a declared-rights file and the contract head. The model test
 target includes that one file by `#[path]`, as the did and wallet targets
@@ -68,16 +73,18 @@ stand-in counts zero connections, and this is not the Runtime's refusal.
 generated text, `Launch::Profile` applies that file, and `init` answers
 `journal_access_denied`. This is not the Runtime's refusal.
 `model_declared_rights_read_on_the_did_and_wallet_template` reads this oracle
-and this declared-rights file. Runtime profile rendering and comparison source
-live in `elastos/crates/elastos-runtime/src/provider/macos_profile.rs`; the
-generic macOS entry in `provider/os_entry.rs` can start a provider under a
-rendered profile through `/usr/bin/sandbox-exec`, but no production caller
-starts the model through it. The model's production launch is
-`spawn_confined_model_with_engine_bundle` in `provider/bridge.rs`, which applies
-the bridge's own inline Seatbelt policy; installed Mac engine behavior is
-assessed under B3-R.
-The `sandbox-exec -f confine.sb` launch is the tests' launch (see "Tests"),
-not the Runtime's.
+and this declared-rights file. The generic macOS file-profile renderer lives
+in `elastos/crates/elastos-runtime/src/provider/macos_profile.rs`.
+Production model launch uses `ProviderBridge::spawn_model_checked`, which
+builds `model_plan::ModelInputs` and passes it to `child::start`.
+On macOS, `model_plan::ModelInputs::render` starts with `(deny default)` and
+`(deny network*)`, grants checked storage paths and selected broker sockets,
+and the pinned Runtime watcher applies the result. Runtime's `engine_plan.rs`
+and `engine_owner.rs` separately confine and own the engine process, health,
+memory admission, release, and reap. The provider owns journaling, token
+counting, protocol adaptation, and cancel/release signaling.
+The `sandbox-exec -f confine.sb` launch is the tests' oracle launch.
+Installed acceptance exercises the production provider and engine plans.
 
 `allow_rules_trace_to_declared_rights` traces every allow rule in this oracle
 to exactly one approved declared right in the `rights` array of
@@ -341,9 +348,10 @@ The launcher starts the provider no other way, as F-cc19a shows. The reason
 reaches the test through the launcher's stderr channel, as F-cc19b shows.
 For the Runtime's refusal of such a start, see "The Runtime bridge change"
 in `../did-provider/CONFINEMENT.md`. The lab writer in that did section is
-test code. Runtime source for profile rendering, the generic macOS entry and
-the model's inline launch policy lives in `elastos/crates/elastos-runtime/src/provider/`; installed acceptance
-is B3-R.
+test code. Runtime source in `elastos/crates/elastos-runtime/src/provider/`
+uses `model_plan.rs` and `child::start` for the model provider and
+`engine_plan.rs` with `engine_owner.rs` for its engine. Installed acceptance
+exercises those production paths.
 
 `standin_refuses_a_start_it_cannot_apply` refuses a declared value with no
 rights list and starts nothing, and a generated profile whose last `)` is
@@ -363,21 +371,20 @@ The recorded path is that file. This evidence is for the lab launcher.
 
 ### The local engine
 
-A local model run needs three things, and this profile grants none of them:
+Runtime owns local engine admission and execution. The provider accepts local
+offer descriptors at `init`; `ProviderInitExtra::validate` in
+`src/config.rs` validates the Runtime socket map. The provider uses
+`runtime_local_sockets` and `runtime_local_aliases` through
+`LocalLlamaEngines::with_runtime_sockets` and its ensure path in
+`src/local_llama.rs`. It sends ensure and inference requests over the
+Runtime broker's Unix socket with the Runtime-selected alias.
 
-- Reads of the engine and model files under `base_path`, outside
-  `STORAGE_ROOT`. The `init` check reads them (`src/config.rs:815`), and so
-  does the run's hash (`src/config.rs:858`).
-- Executing the configured engine. `PROVIDER_EXECUTABLE` covers the guard,
-  which re-executes the provider binary (`src/local_llama.rs:550`), but not
-  the engine itself.
-- The engine transport: a loopback port the provider reserves for each start
-  (`src/local_llama.rs:704`), or the Unix socket an init config passes in
-  `runtime_local_sockets`.
-
-Runtime owns the engine process. This profile accepts the offer descriptors
-and creates the journal. It does not grant engine execution, a read of the
-weight, or a bind on the engine socket. Those grants are the engine plan.
+Runtime's `engine_plan.rs` grants the engine its executable, weight reads,
+and private socket bind. Runtime's `engine_owner.rs` verifies admission and
+owns start, health, release, and reap. The provider owns protocol adaptation
+and journal storage. Production `model_plan.rs` grants the provider access to
+selected broker sockets. The lab oracle grants only its file-profile rights,
+so a local inference request under that oracle is refused.
 
 - `model_local_offer_metadata_is_accepted_under_profile` proves the confined
   `init` answers ok, creates `runs/` under `STORAGE_ROOT`, and leaves the
@@ -385,8 +392,8 @@ weight, or a bind on the engine socket. Those grants are the engine plan.
 - `model_local_offer_accepted_when_unconfined` is the control: the same
   `init` without the profile answers `status: ok` with the offer ready.
 
-The profile still has no engine grant. A grant that lets a local run complete
-changes the shared file-profile contract: its one check,
+The oracle keeps engine authority with Runtime. A grant that lets a local run
+complete changes the shared file-profile contract: its one check,
 `both_file_profiles_bind_one_storage_parameter_contract` (see Tests), and its
 Runtime half, "The Runtime bridge change" in `../did-provider/CONFINEMENT.md`.
 The Runtime half of any extension is Anders's (P4).
@@ -578,9 +585,9 @@ paths, and speaks the normal stdin/stdout protocol. `sandbox-exec` reads
 profile takes effect without a rebuild. A fixture launch runs a test-time copy
 of `confine.sb` with fixture rules appended. The copy is read from the same
 source, so a profile edit reaches it too. The `init` config carries one hosted
-offer, which touches no file at `init`. A local engine offer reads files
-outside `STORAGE_ROOT`, and this profile does not grant them: see "What the
-profile does not grant".
+offer, which touches no file at `init`. A local offer supplies metadata;
+Runtime owns engine and weight access, as described in "What the profile
+does not grant".
 
 - `model_provider_ops_under_profile`: `STORAGE_PARENT` exists at launch and
   `STORAGE_ROOT` does not. The test drives `init`, `status` and `offers_list`,

@@ -80,6 +80,12 @@ impl Fixture {
         Self::with_bundle(dynamic, false)
     }
     fn with_bundle(dynamic: bool, bundled: bool) -> Self {
+        Self::build(dynamic, bundled, 0)
+    }
+    fn with_cold_delay(ms: u64) -> Self {
+        Self::build(false, false, ms)
+    }
+    fn build(dynamic: bool, bundled: bool, cold_delay_ms: u64) -> Self {
         let root = match std::env::var_os("ELASTOS_S3_OWNER_RECEIPT") {
             Some(receipt) => {
                 tempfile::tempdir_in(std::path::Path::new(&receipt).parent().unwrap()).unwrap()
@@ -157,6 +163,9 @@ impl Fixture {
             std::os::unix::fs::symlink(library_name, bundle.join(alias)).unwrap();
         }
         let mut compiler = compiler();
+        if cold_delay_ms > 0 {
+            compiler.arg(format!("-DCOLD_DELAY_MS={cold_delay_ms}"));
+        }
         if bundled {
             #[cfg(target_os = "linux")]
             compiler.arg("-Wl,--no-as-needed");
@@ -298,6 +307,8 @@ async fn broker_request(path: &str, request: &[u8]) -> String {
 #[tokio::test]
 async fn s3_j_owned_generation_stop_and_restart() {
     let mut fixture = Fixture::new();
+    fixture.config.extra["offers"][0]["adapter"]["settings"]["shutdown_timeout_ms"] =
+        serde_json::json!(2000);
     let broker_path = fixture._root.path().join("slot-a.sock");
     let slot = broker_path.to_str().unwrap();
     fixture.config.extra["runtime_local_sockets"]["a"] = serde_json::json!(slot);
@@ -325,8 +336,42 @@ async fn s3_j_owned_generation_stop_and_restart() {
     drop(stream);
     let answer = broker_request(slot, b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}").await;
     assert!(answer.contains("\"answer\":\"answer\""), "{answer}");
+    let reply = broker_request(
+        first.0.to_str().unwrap(),
+        b"POST /slow-on-probe HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let offer = owner.assigned(slot).await.unwrap();
+    let (reply, ensured) = oneshot::channel();
+    let (joined, received) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(offer.clone(), reply))
+        .await
+        .unwrap();
+    owner
+        .requests
+        .send(Request::Ensure(offer, joined))
+        .await
+        .unwrap();
+    for receive in [ensured, received] {
+        assert_eq!(
+            tokio::time::timeout(START_WAIT, receive)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            first
+        );
+    }
+    let release_started = Instant::now();
     let stopped = broker_request(slot, b"POST /release HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\nContent-Type: application/json\r\n\r\n{\"reason\":\"stop\"}").await;
     assert!(stopped.starts_with("HTTP/1.1 204"), "{stopped}");
+    assert!(
+        release_started.elapsed() < Duration::from_millis(750),
+        "release waited for force-kill escalation"
+    );
     assert_eq!(local_model_broker::process_birth(first.1 .0), None);
     assert!(!first.0.exists());
     let second = owner.ensure(slot).await.unwrap();
@@ -453,7 +498,9 @@ async fn s3_l_switch_crash_stale_socket_and_shared_ensure() {
 
 #[tokio::test]
 async fn s3_l_last_startup_waiter_cancellation_reaps_but_a_joiner_keeps_launch() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::with_cold_delay(1000);
+    fixture.config.extra["offers"][0]["adapter"]["settings"]["health_timeout_ms"] =
+        serde_json::json!(HEALTH_MS.max(5_000));
     let owner = fixture.owner(authority()).await;
     let offer = owner.assigned("slot-a").await.unwrap();
     let (reply, mut cancelled) = oneshot::channel();
@@ -463,7 +510,7 @@ async fn s3_l_last_startup_waiter_cancellation_reaps_but_a_joiner_keeps_launch()
         .await
         .unwrap();
     tokio::time::timeout(START_WAIT, async {
-        while engine_dirs(&fixture).is_empty() {
+        while engine_dirs(&fixture).is_empty() || Arc::strong_count(&offer) != 3 {
             assert!(
                 matches!(
                     cancelled.try_recv(),
@@ -476,8 +523,13 @@ async fn s3_l_last_startup_waiter_cancellation_reaps_but_a_joiner_keeps_launch()
     })
     .await
     .unwrap();
+    actor_barrier(&owner).await;
+    assert!(matches!(
+        cancelled.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
     drop(cancelled);
-    tokio::time::timeout(START_WAIT, async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         while !engine_dirs(&fixture).is_empty() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -671,11 +723,37 @@ async fn s3_r_provider_starts_with_missing_or_changed_engine_row() {
 
 #[tokio::test]
 async fn s3_l_provider_exit_revokes_queued_ensures_and_reaps_within_50ms_and_5s() {
-    let fixture = Fixture::new();
-    let owner = fixture.owner(authority()).await;
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn memory() -> Result<
+        elastos_common::local_engine::HostMemory,
+        elastos_common::local_engine::LocalLlamaFault,
+    > {
+        READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ample_memory()
+    }
+    let mut fixture = Fixture::new();
+    let (requests, receiver) = mpsc::channel(128);
+    let owner = EngineOwner {
+        slots: Arc::new(RwLock::new(BTreeMap::new())),
+        requests,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    tokio::spawn(actor(receiver, authority(), memory, owner.active.clone()));
+    owner.refresh(&mut fixture.config).await.unwrap();
     let generation = owner.ensure("slot-a").await.unwrap();
     owner.provider_exited().await;
-    assert!(owner.ensure("slot-a").await.is_err());
+    let before = READS.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(owner
+        .ensure("slot-a")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("provider exited"));
+    assert_eq!(
+        READS.load(std::sync::atomic::Ordering::SeqCst),
+        before,
+        "revoked Ensure reached launch memory admission"
+    );
     absent(generation.1, &generation.0, Duration::from_millis(50)).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(local_model_broker::process_birth(generation.1 .0), None);

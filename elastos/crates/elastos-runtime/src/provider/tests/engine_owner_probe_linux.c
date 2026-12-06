@@ -156,6 +156,10 @@ __attribute__((noreturn)) void probe(long *stack) {
     probes|=denied_domain(2)<<4; probes|=denied_domain(10)<<5; probes|=denied_domain(16)<<6;
     long server=raw(SOCKET,1,1,0,0); if(server<0) finish(83);
     struct address own=address(path);
+#ifdef COLD_DELAY_MS
+    long cold_delay[2]={COLD_DELAY_MS/1000,(COLD_DELAY_MS%1000)*1000000};
+    raw(PPOLL,0,0,(long)cold_delay,0);
+#endif
     if(raw(BIND,server,(long)&own,sizeof own,0)<0 || raw(LISTEN,server,16,0,0)<0) finish(85);
     int exit_on_probe=0, slow_on_probe=0, wrong_alias=0;
     for(;;) {

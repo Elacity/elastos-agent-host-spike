@@ -413,7 +413,10 @@ The artifact-create worker, `run_http_artifact_create_worker_inner`, calls `requ
 
 The Runtime names the socket. `capsules/model-provider/src/config.rs:111` says the Runtime-owned hosted HTTPS effect socket carries no provider key. `capsules/model-provider/src/config.rs:113` is the field `runtime_hosted_socket`.
 
-The macOS bridge writes that field into the provider config in `spawn_confined_model_with_engine_bundle`. `elastos/crates/elastos-runtime/src/provider/bridge.rs:774` is that write.
+On macOS, `ProviderBridge::spawn_model_checked` in
+`elastos/crates/elastos-runtime/src/provider/bridge.rs` binds `hosted.sock`
+and writes `runtime_hosted_socket` before `model_plan::ModelInputs::new`
+and `child::start`.
 
 On macOS, apply_local_model_sockets copies the stored hosted socket into the same field. `elastos/crates/elastos-runtime/src/provider/registry.rs:841` is that copy.
 

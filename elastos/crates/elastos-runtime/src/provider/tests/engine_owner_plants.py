@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Slice-3 mutation plants. Run on an idle checkout; each source edit is restored.
 
-Usage: python3 s3_plants.py --repo PATH --lease EXISTING_LOCK --output DIR [NAME ...]
+Usage: python3 engine_owner_plants.py --repo PATH --lease EXISTING_LOCK --output DIR [NAME ...]
 The supplied persistent shared build lease covers baseline, mutation and restore.
 A failing baseline is BLOCKED, never a killed plant. Compile failures are INVALID.
-The driver invokes no Git commands and changes no CI, audit or scan rules.
+Git diffs verify that every planted file returns to its original working state.
 """
 import argparse
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import tempfile
 
 P = 'elastos/crates/elastos-runtime/src/provider/'
 M = 'capsules/model-provider/src/'
@@ -109,7 +112,17 @@ for name, relative, access, directory in [
 for name, old, new in [('a-weight','"ENGINE_WEIGHT" => 4,','"ENGINE_WEIGHT" => 0,'),('unix-bind','"ENGINE_BIND" => 4 | 2 | (1 << 9),','"ENGINE_BIND" => 4,')]:
     plant('engine-drop-'+name, R+'s3_f_engine_weight_bind_and_separate_authority_probes', [edit(P+'engine_plan.rs', old, new)], hosts=('linux',))
     token = 'ENGINE_WEIGHT' if name == 'a-weight' else 'network-bind'
-    plant('engine-drop-'+name, R+'s3_f_engine_weight_bind_and_separate_authority_probes', [edit(P+'engine_plan.rs', '    for rule in engine_row(&admitted).rules {', '    for rule in engine_row(&admitted).rules {\n        if rule.contains("'+token+'") { continue; }')], hosts=('darwin',))
+    edits = [edit(P+'engine_plan.rs', '    for rule in engine_row(&admitted).rules {', '    for rule in engine_row(&admitted).rules {\n        if rule.contains("'+token+'") { continue; }')]
+    if name == 'unix-bind':
+        # Seatbelt's inbound rule also grants bind. Remove both network grants,
+        # while retaining the engine row's file-read/file-write authority.
+        edits.append(edit(P+'engine_plan.rs', '\n'.join([
+            '    lines.push(format!(',
+            '        "(allow network-inbound (literal {}))",',
+            '        literal(&socket_path(&inputs.bind_dir)?)?',
+            '    ));',
+        ]), '    // plant: inbound and bind authority removed'))
+    plant('engine-drop-'+name, R+'s3_f_engine_weight_bind_and_separate_authority_probes', edits, hosts=('darwin',))
 for name, access, mac_rule in [('exec',5,'process-exec file-read*'),('weight',4,'file-read*')]:
     extra = '''    let path = inputs.roots[0].0.ancestors().nth(3).unwrap().to_path_buf();
     held.push(Some(hold_directory_path(&path).unwrap())); file_pins.push(None);
@@ -149,13 +162,73 @@ plant('release-refusal-ignored', 'execution::tests::coordinator_retirement_close
     '        if response.status() != reqwest::StatusCode::NO_CONTENT {', '        if response.status().as_u16() == 599 {')], provider=True)
 
 
+# Each rejected-slot invariant has a separate, single-edit falsifier.
+plant('r33-hosted-prune', 'provider::registry::tests::r33_hosted_save_remove_refresh_prunes_last_local_offer', [edit(P+'engine_owner.rs',
+    '        if local_count > 0 && slots.is_empty() && offers.len() == local_count {',
+    '        if local_count > 0 && slots.is_empty() {')])
+plant('r27-start-vacant-slot', 'provider::bridge::tests::r27_model_start_returns_rejected_offer_socket_to_vacant_pool', [edit(P+'bridge.rs',
+    '            if !retained.contains_key(id) {',
+    '            if false && !retained.contains_key(id) {')])
+plant('r27-prune-sockets', 'provider::registry::tests::r27_partial_drop_commits_pruned_init_and_returns_slot_to_pool', [edit(P+'engine_owner.rs',
+    '        sockets.retain(|id, _| aliases.contains_key(id));',
+    '        let _ = &aliases;')])
+plant('r27-prune-admitted', 'provider::registry::tests::r27_partial_drop_commits_pruned_init_and_returns_slot_to_pool', [edit(P+'engine_owner.rs',
+    '''            admitted.retain(|entry| {
+                entry["offer_id"]
+                    .as_str()
+                    .is_some_and(|id| aliases.contains_key(id))
+            });''',
+    '''            admitted.retain(|entry| {
+                let _ = entry;
+                true
+            });''')])
+plant('r27-refresh-vacant-slot', 'provider::registry::tests::r27_partial_drop_commits_pruned_init_and_returns_slot_to_pool', [edit(P+'registry.rs',
+    '                    pool.vacant = all.difference(&used).cloned().collect();',
+    '                    let _ = (&all, &used);')])
+
+
+def kill_group(proc):
+    # start_new_session makes the saved PID the group ID even after leader exit.
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def restore(originals):
+    for path, original in originals.items():
+        mode = path.stat().st_mode
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+            temporary = Path(temp.name)
+            try:
+                temp.write(original)
+                temp.flush()
+                os.chmod(temporary, mode)
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', required=True, type=Path)
     parser.add_argument('--lease', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--plant-timeout', type=float, default=900)
     parser.add_argument('names', nargs='*')
     args = parser.parse_args()
+    if not math.isfinite(args.plant_timeout) or args.plant_timeout <= 0:
+        parser.error('--plant-timeout must be finite and greater than zero')
     args.output.mkdir(parents=True, exist_ok=True)
     selected = [p for p in PLANTS if sys.platform in p['hosts'] and (not args.names or p['name'] in args.names)]
     if not selected:
@@ -163,55 +236,125 @@ def main():
     env = os.environ.copy()
     env['ELASTOS_MODEL_PROVIDER_TEST_FREE_MEMORY'] = str(32*1024**3)
     results, baselines = [], {}
+    active_proc, active_originals = None, {}
+    signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    timeout_note = f'timed out after {args.plant_timeout:g} s'
+
+    def interrupted(signum, _frame):
+        for sig in signals:
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            if active_proc is not None:
+                kill_group(active_proc)
+        finally:
+            try:
+                restore(active_originals)
+            finally:
+                raise SystemExit(128 + signum)
+
+    def diff(path):
+        return subprocess.check_output(['git', '-C', str(args.repo), 'diff', '--', path])
+
     def run(p, label):
+        nonlocal active_proc
         command = ['cargo','test','--offline','--lib']
         if p['provider']:
             command += ['--manifest-path', str(args.repo/'capsules/model-provider/Cargo.toml')]
         else:
             command += ['--manifest-path', str(args.repo/'elastos/Cargo.toml'), '-p','elastos-server' if p.get('server') else 'elastos-runtime']
-
         if p.get('server'): command += ['--features','prototype-agents']
         command += [p['test'],'--','--exact','--nocapture']
-        proc = subprocess.run(command, cwd=args.repo if p['provider'] else args.repo/'elastos', env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        (args.output/(label+'.log')).write_text(proc.stdout)
-        return proc.returncode, proc.stdout
+        log_path = args.output/(label+'.log')
+        timed_out = False
+        with log_path.open('wb') as log_file:
+            # Deliver pending signals only after the child is registered.
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+            try:
+                active_proc = subprocess.Popen(
+                    command, cwd=args.repo if p['provider'] else args.repo/'elastos',
+                    env=env, stdout=log_file, stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask))
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            try:
+                active_proc.wait(timeout=args.plant_timeout)
+            except subprocess.TimeoutExpired:
+                kill_group(active_proc)
+                timed_out = True
+            code = active_proc.returncode
+            active_proc = None
+        return code, log_path.read_text(errors='replace'), timed_out
+
     with args.lease.open('rb') as lease:
         fcntl.flock(lease, fcntl.LOCK_EX|fcntl.LOCK_NB)
-        for p in selected:
-            name = p['name']
-            if p['test'] not in baselines:
-                code, log = run(p, name+'-baseline')
-                baselines[p['test']] = code == 0 and '1 passed;' in log
-            if not baselines[p['test']]:
-                results.append(dict(name=name,result='BLOCKED: baseline failed'))
+        paths = sorted({path for p in selected for path, _, _ in p['edits']})
+        snapshots = {path: diff(path) for path in paths}
+        previous = {}
+        try:
+            for sig in signals:
+                previous[sig] = signal.signal(sig, interrupted)
+            for p in selected:
+                name = p['name']
+                if p['test'] not in baselines:
+                    code, log, timed_out = run(p, name+'-baseline')
+                    baselines[p['test']] = (code == 0 and '1 passed;' in log and not timed_out,
+                                            timeout_note if timed_out else 'failed')
+                passed, failure = baselines[p['test']]
+                if not passed:
+                    results.append(dict(name=name,result='BLOCKED: baseline '+failure))
+                    print(name, results[-1]['result'], flush=True)
+                    continue
+                active_originals = {}
+                try:
+                    for path, old, new in p['edits']:
+                        path = args.repo/path
+                        active_originals.setdefault(path, path.read_bytes())
+                        text = path.read_text()
+                        if text.count(old) != 1:
+                            raise ValueError('plant anchor count '+str(text.count(old))+': '+str(path))
+                        path.write_text(text.replace(old,new))
+                    code, log, timed_out = run(p, name+'-plant')
+                    result = ('caught ('+timeout_note+')' if timed_out else
+                              'KILLED' if code and ('test '+p['test']+' ... FAILED') in log else
+                              'SURVIVED' if code == 0 else 'INVALID: compilation or harness failure')
+                    results.append(dict(name=name,result=result))
+                except ValueError as error:
+                    results.append(dict(name=name,result='INVALID: '+str(error)))
+                finally:
+                    restore(active_originals)
+                    active_originals = {}
                 print(name, results[-1]['result'], flush=True)
-                continue
-            originals = {}
+            # Rebuild restored source and recheck every baseline that passed.
+            for test, (passed, _) in baselines.items():
+                if not passed:
+                    continue
+                p = next(p for p in selected if p['test']==test)
+                code, log, timed_out = run(p, p['name']+'-restored')
+                if timed_out or code != 0 or '1 passed;' not in log:
+                    failure = timeout_note if timed_out else 'failed'
+                    results.append(dict(name=p['name']+'-restored', result='INVALID: restored baseline '+failure))
+        finally:
             try:
-                for path, old, new in p['edits']:
-                    path = args.repo/path
-                    originals.setdefault(path, path.read_bytes())
-                    text = path.read_text()
-                    if text.count(old) != 1:
-                        raise ValueError('plant anchor count '+str(text.count(old))+': '+str(path))
-                    path.write_text(text.replace(old,new))
-                code, log = run(p, name+'-plant')
-                result = 'KILLED' if code and ('test '+p['test']+' ... FAILED') in log else 'SURVIVED' if code == 0 else 'INVALID: compilation or harness failure'
-                results.append(dict(name=name,result=result))
-            except ValueError as error:
-                results.append(dict(name=name,result='INVALID: '+str(error)))
+                try:
+                    if active_proc is not None:
+                        kill_group(active_proc)
+                finally:
+                    restore(active_originals)
             finally:
-                for path, original in originals.items():
-                    path.write_bytes(original)
-            print(name, results[-1]['result'], flush=True)
-        # Rebuild restored source and recheck every baseline that passed.
-        for test in baselines:
-            p = next(p for p in selected if p['test']==test)
-            code, log = run(p, p['name']+'-restored')
-            if baselines[test] and (code != 0 or '1 passed;' not in log):
-                results.append(dict(name=p['name']+'-restored', result='INVALID: restored baseline failed'))
-    (args.output/'results.json').write_text(json.dumps(results,indent=2)+'\n')
-    return 0 if all(r['result']=='KILLED' for r in results) else 1
+                for path in paths:
+                    try:
+                        matches = diff(path) == snapshots[path]
+                    except (OSError, subprocess.CalledProcessError):
+                        matches = False
+                    if not matches:
+                        message = 'INVALID: git diff mismatch: '+path
+                        print(message, file=sys.stderr, flush=True)
+                        results.append(dict(name=path, result=message))
+                (args.output/'results.json').write_text(json.dumps(results,indent=2)+'\n')
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
+    return 0 if all(r['result']=='KILLED' or r['result'].startswith('caught (timed out after ') for r in results) else 1
 
 
 if __name__ == '__main__':
