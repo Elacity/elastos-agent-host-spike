@@ -140,16 +140,33 @@ fn home_app_session_token(token: &str) -> bool {
     let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token) else {
         return false;
     };
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("payload")?
-                .get("schema")?
-                .as_str()
-                .map(str::to_owned)
-        })
-        .as_deref()
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    // Presence of `v` selects the versioned payload. Only version 1 is that
+    // payload. A claimed version that does not decode is not a legacy token.
+    let payload = if value.get("v").is_some() {
+        if value.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
+            return false;
+        }
+        let Some(encoded) = value.get("payload_b64").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        let Ok(payload_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded)
+        else {
+            return false;
+        };
+        let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&payload_bytes) else {
+            return false;
+        };
+        payload
+    } else {
+        let Some(payload) = value.get("payload").cloned() else {
+            return false;
+        };
+        payload
+    };
+    payload.get("schema").and_then(serde_json::Value::as_str)
         == Some("elastos.home.launch-token/v4")
 }
 
@@ -989,6 +1006,55 @@ pub(crate) mod tests {
     use super::*;
     use crate::api::gateway;
     use std::future::Future;
+
+    #[test]
+    fn home_app_session_names_either_launch_layout_and_does_not_fall_back() {
+        let encode = |value: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&value).unwrap())
+        };
+        let legacy = encode(serde_json::json!({
+            "payload": { "schema": "elastos.home.launch-token/v4" },
+            "signature": "not-a-shell",
+            "signer_did": "did:key:z"
+        }));
+        let versioned = encode(serde_json::json!({
+            "v": 1,
+            "payload_b64": encode(serde_json::json!({
+                "schema": "elastos.home.launch-token/v4"
+            })),
+            "signatures": [],
+            "signer_did": "did:key:z"
+        }));
+        let claimed_legacy = encode(serde_json::json!({
+            "v": 1,
+            "payload": { "schema": "elastos.home.launch-token/v4" },
+            "signature": "not-a-shell",
+            "signer_did": "did:key:z"
+        }));
+        let wrong_version = encode(serde_json::json!({
+            "v": 2,
+            "payload_b64": encode(serde_json::json!({
+                "schema": "elastos.home.launch-token/v4"
+            })),
+            "signatures": [],
+            "signer_did": "did:key:z"
+        }));
+        let null_version = encode(serde_json::json!({
+            "v": null,
+            "payload_b64": encode(serde_json::json!({
+                "schema": "elastos.home.launch-token/v4"
+            })),
+            "signatures": [],
+            "signer_did": "did:key:z"
+        }));
+        assert!(super::home_app_session_token(&legacy));
+        assert!(super::home_app_session_token(&versioned));
+        assert!(!super::home_app_session_token(&claimed_legacy));
+        assert!(!super::home_app_session_token(&wrong_version));
+        assert!(!super::home_app_session_token(&null_version));
+        assert!(!super::home_app_session_token("not-a-token"));
+    }
 
     pub(crate) fn make_admin(data_dir: &std::path::Path, principal_id: &str) {
         let mut state = crate::auth::load_auth_state(data_dir).unwrap();

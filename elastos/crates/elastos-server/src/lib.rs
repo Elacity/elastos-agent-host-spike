@@ -85,6 +85,7 @@ pub mod operator_control;
 pub mod ownership;
 pub(crate) mod page_launch;
 pub mod protected_content_config;
+pub mod protected_content_play_receipt;
 pub mod protected_content_runtime;
 pub mod provider_resource;
 pub mod publisher_key;
@@ -99,6 +100,7 @@ pub mod runtime;
 pub mod runtime_control;
 pub mod setup;
 pub mod shares;
+pub mod signature_envelope;
 pub mod sources;
 pub mod stage_cmd;
 #[cfg(unix)]

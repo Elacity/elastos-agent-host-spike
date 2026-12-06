@@ -4328,6 +4328,33 @@ async fn restart_home_fixture() {
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
     child::watch_parent().unwrap();
+    let journal = data.join(".elastos.update-journal.json");
+    if restarting && journal.exists() {
+        // spawn returns before record_started replaces the claim with the child's
+        // PID. Observe that replacement before startup admission reads the journal;
+        // otherwise its open descriptor can be unlinked by the controller.
+        tokio::select! {
+            _ = wait_for_fixture(
+                "controller did not record fixture Home's running PID and generation",
+                || {
+                    fs::read(&journal)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .is_some_and(|record| {
+                            let restart = &record["restart"];
+                            restart["generation"].as_str() == Some(generation.as_str())
+                                && restart["pid"].as_u64()
+                                    == Some(u64::from(std::process::id()))
+                                && matches!(
+                                    restart["phase"].as_str(),
+                                    Some("previous_running" | "candidate_running")
+                                )
+                        })
+                },
+            ) => {},
+            _ = term.recv() => return,
+        }
+    }
     crate::install_transaction::authorize_host_start(&data, &data.join("installed-runtime"))
         .unwrap();
     // DID admission reads release signers while the update journal still owns
@@ -4374,7 +4401,7 @@ async fn restart_home_fixture() {
         eprintln!("fixture previous start refused");
         std::process::exit(9);
     }
-    // Delay only readiness; startup journal reads run concurrently with the controller.
+    // Delay readiness after startup admission observes the controller's running receipt.
     write_private(
         &data.join(format!("readiness-step-{generation}")),
         &if restarting { delay } else { 0 },

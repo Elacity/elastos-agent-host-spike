@@ -653,6 +653,18 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",
+        "legacy_session_cookie_token",
+        "load_or_create_did",
+        1,
+        mark(
+            "home-own",
+            "single device signer",
+            "Home",
+            "This device key signs the verified launch payload into the legacy session cookie a published Home reads",
+        ),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_token.rs",
         "local_home_launch_token_context",
         "HomeLaunchTokenContext::resolved",
         1,
@@ -1259,6 +1271,13 @@ fn rows() -> Vec<HeldRow> {
         "read_policy_authority_key",
         1,
         mark("dkm", "custody policy key", "custody nodes", "Custody composition reads the policy authority key"),
+    ),
+    row(
+        "elastos-server/src/protected_content_play_receipt.rs",
+        "sign",
+        "load_existing_did",
+        1,
+        mark("dkm", "play receipt signer", "viewer", "A protected-content play receipt is signed by this device key"),
     ),
     row(
         "elastos-server/src/protected_content_runtime.rs",

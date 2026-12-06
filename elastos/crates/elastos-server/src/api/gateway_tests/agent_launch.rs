@@ -407,9 +407,7 @@ fn plain_host_row(principal: &str) -> crate::runtime::RunningCapsuleInfo {
 }
 
 fn grant_payload(token: &str) -> Value {
-    let bytes = URL_SAFE_NO_PAD.decode(token).unwrap();
-    let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-    envelope["payload"].clone()
+    decode_home_launch_token_payload_for_test(token)
 }
 
 async fn guests(world: &World) -> usize {

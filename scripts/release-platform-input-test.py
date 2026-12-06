@@ -22,10 +22,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 
-# These timeouts bound hangs on a loaded machine.
-HANG_GUARD_SECONDS = 120
-
-
 spec = importlib.util.spec_from_file_location("platform_input", Path(__file__).with_name("release-platform-input.py"))
 inputs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inputs)
@@ -40,6 +36,13 @@ provenance_spec.loader.exec_module(provenance)
 git_env_spec = importlib.util.spec_from_file_location("fixture_git_env", Path(__file__).with_name("fixture-git-env.py"))
 fixture_git = importlib.util.module_from_spec(git_env_spec)
 git_env_spec.loader.exec_module(fixture_git)
+
+
+timeout_spec = importlib.util.spec_from_file_location(
+    "fixture_subprocess_timeout", Path(__file__).with_name("fixture-subprocess-timeout.py"))
+timeouts = importlib.util.module_from_spec(timeout_spec)
+sys.modules[timeout_spec.name] = timeouts
+timeout_spec.loader.exec_module(timeouts)
 
 
 def binary(platform):
@@ -1853,20 +1856,21 @@ prepare_release_signing_input "$6/native-inputs" "$7" "$8"
         output = self.root / "unsigned-out"
         env = os.environ.copy()
         env["ELASTOS_BUNDLE_CID_BIN"] = str(self.root / "missing-bundle-cid")
-        refused = subprocess.run(
+        refused = timeouts.run_subprocess(
             ["bash", str(repo / "scripts/publish-release.sh"),
              "--version", "1.2.3-alpha.1", "--channel", "canary",
              "--prepare-only", str(output),
              "--publisher-did", "did:key:fixture",
              "--platform-input", f"aarch64-darwin={self.root}"],
-            cwd=repo, env=env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+            cwd=repo, env=env, capture_output=True, text=True,
+            timeout=120, label="publish-release.sh missing bundle CID helper",
         )
         self.assertNotEqual(refused.returncode, 0, refused.stdout)
         self.assertIn("bundle CID helper is missing", refused.stderr)
         self.assertFalse(output.exists())
-        usage = subprocess.run(
+        usage = timeouts.run_subprocess(
             ["bash", str(repo / "scripts/release-publish.sh"), "policy", "1.2.3-alpha.1"],
-            cwd=repo, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+            cwd=repo, capture_output=True, text=True, timeout=120, label="release-publish.sh policy usage",
         )
         self.assertNotEqual(usage.returncode, 0)
         self.assertIn("usage: policy VERSION SIGNER KEY OPENSSL BUNDLE_CID", usage.stderr)
@@ -1919,16 +1923,17 @@ prepare_release_signing_input "$6/native-inputs" "$7" "$8"
         key_path = (planted / "key").resolve()
         signer_path.write_text("# fixture signer\n")
         key_path.write_bytes(b"fixture key")
-        openssl = subprocess.run(["bash", "-c", "realpath \"$(command -v openssl)\""],
-                                 check=True, capture_output=True, text=True).stdout.strip()
+        openssl = timeouts.run_subprocess(["bash", "-c", "realpath \"$(command -v openssl)\""],
+                                 check=True, capture_output=True, text=True,
+                                 timeout=15, label="openssl path").stdout.strip()
         policy_env = os.environ.copy()
         policy_env["PATH"] = str(planted) + os.pathsep + policy_env.get("PATH", "")
         policy_env["RELEASE_WORK"] = str((planted / "work").resolve())
         policy_env["RELEASE_APPROVAL"] = str(approval_path)
-        signed = subprocess.run(
+        signed = timeouts.run_subprocess(
             ["bash", str(repo / "scripts/release-publish.sh"), "policy", version,
              str(signer_path), str(key_path), openssl, str(helper)],
-            cwd=repo, env=policy_env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+            cwd=repo, env=policy_env, capture_output=True, text=True, timeout=120, label="release-publish.sh policy",
         )
         self.assertEqual(signed.returncode, 0, signed.stderr)
         policy = json.loads((work / "policy.json").read_text())
@@ -2416,9 +2421,9 @@ class ReleaseSignerInputTest(unittest.TestCase):
         # CI's existing release-input gate runs these public-data/fake-backend
         # cases with the same isolated interpreter flags as the signer.
         script = Path(__file__).with_name("release-signer-test.py").resolve()
-        result = subprocess.run(
+        result = timeouts.run_subprocess(
             [sys.executable, "-I", "-S", str(script)],
-            cwd=script.parent.parent, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+            cwd=script.parent.parent, capture_output=True, text=True, timeout=120, label="release-signer-test.py",
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -2438,10 +2443,13 @@ class InstallerAdmissionTest(unittest.TestCase):
         # transports, binaries and signing seeds in this suite are unit fixtures.
         # Allow slow fixture launches while bounding a deadlocked child suite.
         script = Path(__file__).with_name("install-bootstrap-test.py").resolve()
-        result = subprocess.run(
+        # This runs the whole installer suite (over 100 tests). It takes about
+        # 3 minutes on a quiet Mac and up to 5 under full load, so the base
+        # ceiling is 15 minutes: a real hang still fails, a busy host does not.
+        result = timeouts.run_subprocess(
             [sys.executable, str(script), "--bash", "/bin/bash"],
-            cwd=script.parent.parent, capture_output=True, text=True,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, timeout=HANG_GUARD_SECONDS,
+            cwd=script.parent.parent, capture_output=True, text=True, timeout=900, label="install-bootstrap-test.py",
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -2451,7 +2459,8 @@ def load_tests(loader, tests, pattern):
     # loader keeps unittest -k filters; explicit class/method selections retain
     # unittest's normal behavior and do not enter this module hook.
     for name in ("release-upstream-input-test.py", "release-source-upstream-test.py", "release-provenance-seal-test.py",
-                 "browser-host-release-test.py", "browser-upstream-build-test.py"):
+                 "browser-host-release-test.py", "browser-upstream-build-test.py",
+                 "fixture-subprocess-timeout-test.py"):
         sibling_spec = importlib.util.spec_from_file_location(
             name.replace("-", "_").removesuffix(".py"), Path(__file__).with_name(name))
         sibling = importlib.util.module_from_spec(sibling_spec)
