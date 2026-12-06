@@ -2061,3 +2061,63 @@ async fn r30_closing_checks_back_off_and_release_stays_responsive_after_reaper_l
     assert!(running.stop().await.unwrap_err().contains("reaper lost"));
     owner.release(None).await.unwrap();
 }
+
+#[tokio::test]
+async fn r33_local_only_drift_still_refuses_and_structural_errors_stay_fatal() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let mut config = fixture.config.clone();
+    config.extra["offers"][0]["adapter"]["engine"]["sha256"] =
+        serde_json::json!(format!("sha256:{}", "0".repeat(64)));
+    assert!(owner.prepare_refresh(&mut config).await.is_err());
+    for field in ["id", "socket", "receipt"] {
+        let mut config = fixture.config.clone();
+        config.extra["offers"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"id":"hosted", "adapter":{"kind":"openai_compatible_text"}}));
+        match field {
+            "id" => {
+                config.extra["offers"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("id");
+            }
+            "socket" => {
+                config.extra["runtime_local_sockets"] = serde_json::json!({});
+            }
+            _ => {
+                config.extra["runtime_engine_receipts"] = serde_json::json!({});
+            }
+        }
+        assert!(owner.prepare_refresh(&mut config).await.is_err(), "{field}");
+    }
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r33_hosted_refresh_prunes_single_drifted_local_offer() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let mut config = fixture.config.clone();
+    config.extra["offers"][0]["adapter"]["engine"]["sha256"] =
+        serde_json::json!(format!("sha256:{}", "0".repeat(64)));
+    config.extra["offers"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id":"hosted", "adapter":{"kind":"open_ai_compatible_text"}}));
+    config.extra["runtime_admitted_offers"] = serde_json::json!([{"offer_id":"a"}]);
+    let slots = owner.prepare_refresh(&mut config).await.unwrap();
+    assert!(slots.is_empty());
+    assert_eq!(config.extra["offers"].as_array().unwrap().len(), 1);
+    assert_eq!(config.extra["offers"][0]["id"], "hosted");
+    assert_eq!(config.extra["runtime_local_sockets"], serde_json::json!({}));
+    assert_eq!(config.extra["runtime_local_aliases"], serde_json::json!({}));
+    assert_eq!(
+        config.extra["runtime_admitted_offers"],
+        serde_json::json!([])
+    );
+    owner.commit_refresh(slots).await.unwrap();
+    assert!(owner.assigned("slot-a").await.is_err());
+    owner.release(None).await.unwrap();
+}

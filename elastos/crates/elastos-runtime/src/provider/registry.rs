@@ -3499,6 +3499,82 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
+    async fn r33_hosted_save_remove_refresh_prunes_last_local_offer() {
+        use super::super::engine_owner::tests::{authority, slot_alias, Fixture};
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let registry = ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                vec!["slot-b".into()],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner.clone());
+        let provider = Arc::new(PrivateIpfsMock::default());
+        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":1}}));
+        registry
+            .register_sub_provider("model", provider.clone())
+            .await
+            .unwrap();
+        let mut config = fixture.config.clone();
+        config.extra["offers"][0]["adapter"]["engine"]["sha256"] =
+            serde_json::json!(format!("sha256:{}", "0".repeat(64)));
+        let hosted =
+            serde_json::json!({"id":"hosted-a", "adapter":{"kind":"open_ai_compatible_text"}});
+        config.extra["offers"]
+            .as_array_mut()
+            .unwrap()
+            .push(hosted.clone());
+        config.extra["runtime_admitted_offers"] = serde_json::json!([{"offer_id":"a"}]);
+        for saving in [true, false] {
+            let mut update = config.clone();
+            if saving {
+                let mut second = hosted.clone();
+                second["id"] = serde_json::json!("hosted-b");
+                update.extra["offers"].as_array_mut().unwrap().push(second);
+            }
+            let accepted = registry
+                .refresh_local_model_configuration(&update)
+                .await
+                .unwrap();
+            let expected = if saving { 2 } else { 1 };
+            assert_eq!(accepted.extra["offers"].as_array().unwrap().len(), expected);
+            assert_eq!(accepted.extra["offers"][0], hosted);
+            assert_eq!(
+                accepted.extra["runtime_local_sockets"],
+                serde_json::json!({})
+            );
+            assert_eq!(
+                accepted.extra["runtime_local_aliases"],
+                serde_json::json!({})
+            );
+            assert_eq!(
+                accepted.extra["runtime_admitted_offers"],
+                serde_json::json!([])
+            );
+            let requests = provider.requests.lock().await;
+            assert_eq!(
+                requests.last().unwrap()["config"],
+                serde_json::to_value(&accepted).unwrap()
+            );
+            drop(requests);
+            assert!(slot_alias(&owner, "slot-a").await.is_none());
+            let pool = registry.local_model_sockets.read().await;
+            let pool = pool.as_ref().unwrap();
+            assert!(pool.assigned.is_empty());
+            assert_eq!(
+                pool.vacant,
+                vec!["slot-a".to_string(), "slot-b".to_string()]
+            );
+        }
+        assert_eq!(provider.requests.lock().await.len(), 2);
+        registry.unregister_sub_provider("model").await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
     async fn r27_refresh_returns_reconcile_failure_after_pool_commit() {
         use super::super::engine_owner::tests::failed_reconcile_owner;
         let registry = ProviderRegistry::new();

@@ -34,13 +34,15 @@ rights. The did provider and the wallet provider start through
 Seatbelt profile whose first lines are `(deny default)` and `(deny network*)`,
 using a verified copy of the binary. On Linux x86_64 and aarch64 the
 child installs the admitted rights rows between fork and exec. Every other
-operating system refuses that start. The model provider uses its own
-launcher and starts on macOS and Linux. macOS runs it with `sandbox-exec` under
-a Seatbelt profile that begins with `(allow default)`, then denies outbound
-network and file read and write except the paths that profile names. Linux
-x86_64 and aarch64 attach a seccomp filter to the model command: the filter
-allows Unix sockets for the private local engine path and refuses Internet
-sockets. Another Linux architecture refuses that start. The trusted shell helper
+operating system refuses that start. Runtime starts the model provider and its
+separate `llama-server` child through `child::start`, using `model_plan.rs` and
+`engine_plan.rs`. On macOS, both use Seatbelt profiles that begin with
+`(deny default)` and `(deny network*)`, through a pinned Runtime watcher.
+On Linux x86_64 and aarch64, both use Landlock and seccomp confinement.
+Runtime's `engine_owner` owns engine start, health, memory admission,
+idle and pressure release, and reap. Runtime brokers private engine sockets;
+the model provider owns journaling, token counting, protocol adaptation, and
+cancel/release signaling. The trusted shell helper
 also runs as a native host process. The web Terminal is disabled by default;
 host developer mode and closed guest registration are required to enable it.
 An enabled Terminal runs commands with the host user's rights.

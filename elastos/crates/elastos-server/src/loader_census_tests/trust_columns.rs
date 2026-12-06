@@ -121,7 +121,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_confined_model_with_engine_bundle",
+            function: "spawn_confined_model",
             call: "command",
             class: "os-tool",
             trust_root: "release-signature",

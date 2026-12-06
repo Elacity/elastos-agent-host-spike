@@ -1636,24 +1636,6 @@ impl ProviderBridge {
         ),
         BridgeError,
     > {
-        Self::spawn_confined_model_with_engine_bundle(binary, config, None).await
-    }
-
-    #[cfg(target_os = "macos")]
-    pub async fn spawn_confined_model_with_engine_bundle(
-        binary: &CheckedExecutable,
-        config: ProviderConfig,
-        _bundle: Option<&Path>,
-    ) -> Result<
-        (
-            Self,
-            BTreeMap<String, String>,
-            Vec<String>,
-            ProviderConfig,
-            tokio::net::UnixListener,
-        ),
-        BridgeError,
-    > {
         let (bridge, sockets, vacant, config, listener) =
             Self::spawn_model_checked(binary, config).await?;
         Ok((
@@ -5976,6 +5958,170 @@ int main(void) {
         assert_eq!(next.extra["runtime_local_sockets"]["b"], rejected_socket);
         assert!(next.extra["runtime_local_sockets"].get("bad").is_none());
         assert_eq!(next.extra["journal_dir"], accepted.extra["journal_dir"]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn r33_model_config(fixture: &super::super::engine_owner::tests::Fixture) -> ProviderConfig {
+        let mut config = fixture.config.clone();
+        config.extra["journal_dir"] = serde_json::json!(
+            Path::new(&config.base_path).join("providers/model-provider/journal")
+        );
+        config.extra["runtime_provider_authority"] =
+            serde_json::to_value(committed_authority("model")).unwrap();
+        config.extra["runtime_admitted_offers"] = serde_json::json!([{"offer_id":"a"}]);
+        config.extra["offers"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id":"hosted-a", "title":"Hosted model", "operation":"text.generate",
+                "input_modalities":["text/plain"], "output_modalities":["text/plain"], "enabled":true,
+                "policy":{"concurrency_limit":1,"input_bytes_limit":1024,"inline_output_bytes_limit":1024,"event_bytes_limit":1024,"runtime_ms_limit":1000,"retention_secs":60,"cancel_settlement_timeout_ms":1000},
+                "adapter":{"kind":"open_ai_compatible_text", "api_url":"https://example.test/v1/chat/completions", "api_key":"fixture-key", "model":"fixture-model", "hosted":{"backend_provider_label":"Fixture Provider", "selection_mode":"pinned", "privacy_policy_ref":"fixture:privacy:v1", "terms_ref":"fixture:terms:v1", "upstream_routing_fallback_assertion":"operator_asserted_disabled"}}
+            }));
+        config
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn r33_assert_hosted_only(config: &ProviderConfig, hosted_count: usize) {
+        assert_eq!(
+            config.extra["offers"].as_array().unwrap().len(),
+            hosted_count
+        );
+        assert!(config.extra["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|offer| offer["adapter"]["kind"] == "open_ai_compatible_text"));
+        assert_eq!(config.extra["runtime_local_sockets"], serde_json::json!({}));
+        assert_eq!(config.extra["runtime_local_aliases"], serde_json::json!({}));
+        assert_eq!(
+            config.extra["runtime_admitted_offers"],
+            serde_json::json!([])
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn r33_hosted_start_prunes_single_drifted_local_offer() {
+        let fixture = super::super::engine_owner::tests::Fixture::new();
+        let base = Path::new(&fixture.config.base_path);
+        let binary = build_confined_probe(base, Path::new(""), "ok");
+        let config = r33_model_config(&fixture);
+        std::fs::write(
+            config.extra["offers"][0]["adapter"]["engine"]["path"]
+                .as_str()
+                .unwrap(),
+            b"drift",
+        )
+        .unwrap();
+        let (bridge, sockets, vacant, accepted, listener) =
+            ProviderBridge::spawn_model_checked(&CheckedExecutable::for_test(&binary), config)
+                .await
+                .unwrap();
+        bridge.shutdown().await.unwrap();
+        drop(listener);
+        assert!(sockets.is_empty());
+        assert_eq!(vacant.len(), MAX_LOCAL_MODEL_SLOTS);
+        assert_eq!(
+            vacant
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            MAX_LOCAL_MODEL_SLOTS
+        );
+        r33_assert_hosted_only(&accepted, 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn r33_hosted_save_remove_refresh_reaps_drifted_local_generation() {
+        let fixture = super::super::engine_owner::tests::Fixture::new();
+        let base = Path::new(&fixture.config.base_path);
+        let binary = build_confined_probe(base, Path::new(""), "ok");
+        let config = r33_model_config(&fixture);
+        let (bridge, sockets, vacant, accepted, listener) = ProviderBridge::spawn_model_checked(
+            &CheckedExecutable::for_test(&binary),
+            config.clone(),
+        )
+        .await
+        .unwrap();
+        let bridge = Arc::new(bridge);
+        let registry = super::super::registry::ProviderRegistry::new();
+        bridge.register_local_model_ownership(&registry).await;
+        registry
+            .set_local_model_sockets(sockets.clone(), vacant)
+            .await;
+        registry
+            .register_sub_provider(
+                "model",
+                Arc::new(super::super::CapsuleProvider::with_scheme(
+                    bridge.clone(),
+                    "model",
+                )),
+            )
+            .await
+            .unwrap();
+        let owner = bridge.model_owner.get().unwrap();
+        let (socket, generation) = owner.ensure(&sockets["a"]).await.unwrap();
+        std::fs::write(
+            config.extra["offers"][0]["adapter"]["engine"]["path"]
+                .as_str()
+                .unwrap(),
+            b"drift",
+        )
+        .unwrap();
+        let mut update = config.clone();
+        update.extra["runtime_hosted_socket"] = accepted.extra["runtime_hosted_socket"].clone();
+        let mut second = update.extra["offers"][1].clone();
+        second["id"] = serde_json::json!("hosted-b");
+        update.extra["offers"].as_array_mut().unwrap().push(second);
+        let saved = registry
+            .refresh_local_model_configuration(&update)
+            .await
+            .unwrap();
+        r33_assert_hosted_only(&saved, 2);
+        for _ in 0..250 {
+            if super::super::local_model_broker::process_birth(generation.0) != Some(generation.1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_ne!(
+            super::super::local_model_broker::process_birth(generation.0),
+            Some(generation.1)
+        );
+        assert!(!socket.exists());
+        assert!(owner.assigned(&sockets["a"]).await.is_err());
+        update.extra["offers"].as_array_mut().unwrap().pop();
+        let removed = registry
+            .refresh_local_model_configuration(&update)
+            .await
+            .unwrap();
+        r33_assert_hosted_only(&removed, 1);
+        // The accepted projection returns every slot for later local activation.
+        let mut next = config;
+        let local = next.extra["offers"][0].clone();
+        next.extra["offers"] = serde_json::json!((0..MAX_LOCAL_MODEL_SLOTS)
+            .map(|index| {
+                let mut offer = local.clone();
+                offer["id"] = serde_json::json!(format!("local-{index}"));
+                offer
+            })
+            .collect::<Vec<_>>());
+        registry.apply_local_model_sockets(&mut next).await.unwrap();
+        let assigned: BTreeMap<String, String> =
+            serde_json::from_value(next.extra["runtime_local_sockets"].clone()).unwrap();
+        assert_eq!(
+            assigned
+                .values()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            MAX_LOCAL_MODEL_SLOTS
+        );
+        assert!(assigned.values().any(|socket| socket == &sockets["a"]));
+        registry.unregister_sub_provider("model").await.unwrap();
+        registry.clear_local_model_ownership().await;
+        drop(listener);
     }
 
     #[cfg(target_os = "linux")]

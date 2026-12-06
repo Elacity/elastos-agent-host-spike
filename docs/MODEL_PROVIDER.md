@@ -83,16 +83,23 @@ capped by the cgroup limits above. On macOS it is a ceiling, not free memory:
 total memory less wired and compressor-occupied pages, which macOS fills by
 compressing other apps' memory or dropping file cache. A macOS critical memory
 pressure level, or an unreadable one, also refuses with `model_memory_unavailable`;
-warning pressure does not. While a model loads or generates, the provider reads
-the macOS pressure level about once a second; at critical it stops the run and
-its engine, which releases the weights Metal keeps wired, and the run fails with
-`model_memory_critical`. Each model-provider
-process runs one local engine at a time, stops it after 60 s without requests
-and starts it again on the next request. Runtime's host lock protects its Home
-data root. Distinct data roots use separate locks and providers, including
-under the same OS account. For supported Local AI operation, run one active
-Home per device. Each provider checks the device's memory when it starts its
-engine.
+warning pressure does not. While a model loads or generates, the provider
+checks memory pressure and asks Runtime to release the engine at critical
+pressure. The provider reports `model_memory_critical` for the affected run.
+Runtime owns one active local engine per Home. The provider asks Runtime to
+release it after 60 s without requests and to start it on the next request.
+Runtime owns engine start, health, memory admission, pressure and idle release,
+and reap. The provider owns
+journaling, token counting, protocol adaptation, and cancel/release signaling.
+
+Runtime starts the model provider and its separate confined `llama-server`
+child through `child::start`, with `model_plan.rs` and `engine_plan.rs`.
+On macOS, a pinned Runtime watcher applies Seatbelt profiles that begin with
+`(deny default)` and `(deny network*)`. On Linux x86_64 and aarch64, the children
+use Landlock and seccomp. Runtime brokers the private engine sockets.
+Runtime's host lock protects its Home data root. Distinct data roots use
+separate locks and providers, including under the same OS account. For
+supported Local AI operation, run one active Home per device.
 
 The owning Runtime DID signs the service offer, which names the admitted
 provider capability and contains only bounded capability and policy facts. The
@@ -493,9 +500,10 @@ pass installed lifecycle tests before it can be shared:
    than initial defaults.
 2. Use llama.cpp as the common first engine for macOS Metal and later Jetson
    CUDA. Pin engine and model provenance. Runtime verifies installed artifacts;
-   the model provider owns start, health, limits, streaming, cancellation,
-   shutdown, restart, and orphan cleanup. Consider MLX only if the common
-   engine path proves insufficient.
+   Runtime owns confined engine start, health, memory admission, idle and
+   pressure release, restart, and reap. The model provider owns journaling,
+   token counting, protocol adaptation, and cancel/release signaling. Consider
+   MLX only if the common engine path proves insufficient.
 3. Deliver owner-bound hosted instances through the existing model-provider
    capsule and the OpenAI-compatible Chat Completions seam. OpenRouter and
    Venice remain required adapters. A user can create several named instances

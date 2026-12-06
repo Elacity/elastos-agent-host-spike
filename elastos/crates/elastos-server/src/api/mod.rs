@@ -31,8 +31,6 @@ pub use model_provider_config::publish_model_offer_projection;
 pub mod model_provider_egress;
 #[cfg(unix)]
 mod model_provider_egress_decision;
-#[cfg(target_os = "macos")]
-pub use model_provider_config::model_provider_engine_bundle;
 pub(crate) use model_provider_config::{
     ai_provider_status, any_hosted_model_shared, hosted_model_offer_hint, hosted_model_share_cards,
     load_model_provider_operator_offers, offer_is_shareable, operator_has_hosted_offer,

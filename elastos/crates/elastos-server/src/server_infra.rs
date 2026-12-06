@@ -1795,26 +1795,16 @@ async fn setup_server_infrastructure_impl(
                     };
                     #[cfg(target_os = "macos")]
                     let bridge_result = match confinement {
-                        Ok(()) => {
-                            let root = Path::new(&model_config.base_path);
-                            let bundle = api::model_provider_engine_bundle(root).map_err(|_| {
-                                provider::bridge::BridgeError::InitFailed(
-                                    "model engine confinement unavailable".into(),
-                                )
-                            });
-                            match bundle {
-                                Ok(bundle) => provider::ProviderBridge::spawn_confined_model_with_engine_bundle(
-                                    &path,
-                                    model_config.clone(),
-                                    bundle.as_deref(),
-                                )
-                                .await
-                                .map(|(bridge, sockets, vacant, config, listener)| {
-                                    (bridge, Some((sockets, vacant)), config, Some(listener))
-                                }),
-                                Err(refusal) => Err(refusal),
-                            }
-                        }
+                        Ok(()) => provider::ProviderBridge::spawn_confined_model(
+                            &path,
+                            model_config.clone(),
+                        )
+                        .await
+                        .map(
+                            |(bridge, sockets, vacant, config, listener)| {
+                                (bridge, Some((sockets, vacant)), config, Some(listener))
+                            },
+                        ),
                         Err(refusal) => Err(refusal),
                     };
                     #[cfg(target_os = "linux")]

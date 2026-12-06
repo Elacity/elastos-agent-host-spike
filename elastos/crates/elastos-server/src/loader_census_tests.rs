@@ -123,7 +123,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
+            "spawn_confined_model",
             "command",
             "host process",
             "admitted rights+checked directory+bound executable",
@@ -1190,7 +1190,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
+            "spawn_confined_model",
             "Self::spawn_model_checked(binary, config).await?",
         ),
         (

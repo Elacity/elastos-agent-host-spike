@@ -318,7 +318,7 @@ impl EngineOwner {
                 Err(reason) => admission_error = Some(reason),
             }
         }
-        if local_count > 0 && slots.is_empty() {
+        if local_count > 0 && slots.is_empty() && offers.len() == local_count {
             return Err(admission_error.unwrap_or_else(|| "engine admission refused".into()));
         }
         if let Some(offers) = config.extra["offers"].as_array_mut() {
