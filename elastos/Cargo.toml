@@ -38,7 +38,9 @@ rust-version = "1.95"
 
 [profile.dev]
 opt-level = 0
-debug = "line-tables-only"    # Enough for backtraces, ~60% less artifact size
+# Matches [profile.test] below so a nested `cargo rustc` (dev) reuses the artifacts `cargo test`
+# built; the linked-start fixtures assert that reuse. See the [profile.test] note for why it is off.
+debug = false
 
 [profile.dev.package."*"]
 opt-level = 1                 # Optimize deps (compiled once, run many times)
