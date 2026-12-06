@@ -282,7 +282,6 @@ impl RealBridge {
     }
 
     /// Stage a bundle whose entrypoint is `bytes`, signed by `key`.
-    #[cfg(unix)]
     async fn staged_bytes(
         &self,
         name: &str,
@@ -1689,6 +1688,9 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
         &body[..body.find("\n    }\n").unwrap()]
     };
     let start = body_of("pub(crate) async fn start_by_bundle(");
+    let closure = body_of("async fn admit_bundle_closure(");
+    let resident = body_of("pub(crate) async fn start_resident_by_bundle_observed(");
+    let trust_now = body_of("async fn trust_now(");
     let member = body_of("fn admit_closure_member(");
     // The first `pub(crate) fn check(` in the file is not the maker. The
     // impl that owns the type is the anchor, and the close matches that
@@ -1697,6 +1699,8 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let maker = fn_body(&source, "impl VerifiedBundle {", "pub(crate) fn check(");
     let walk = ["checked_bundle", "_within_reported("].concat();
     assert_eq!(start.matches(&walk).count(), 0);
+    assert_eq!(closure.matches(&walk).count(), 0);
+    assert_eq!(resident.matches(&walk).count(), 0);
     assert_eq!(member.matches(&walk).count(), 0);
     // The one walk lives in the closure verifier. The member calls it, then
     // the moment after it, then the one maker. The CID, the signature, the
@@ -1738,45 +1742,73 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
         "{places:?}"
     );
     assert_eq!(maker.matches("VerifiedBundle {").count(), 1);
-    // Who is trusted is read once, by the start, before the first bundle;
-    // the member check is handed that reading and takes none of its own;
-    // and the reading is let go before anything is loaded.
-    let reading = "let trust = self.signature_verifier.read().await;";
-    assert_eq!(start.matches(reading).count(), 1);
-    assert_eq!(start.matches("signature_verifier").count(), 1);
+    // Who is trusted is read once, by the shared closure walk via `trust_now`,
+    // before the first bundle; the member check is handed that reading and
+    // takes none of its own; and the reading is let go before anything is
+    // loaded. No production admission site reads `signature_verifier` directly
+    // outside `trust_now`.
+    let reading = "let trust = self.trust_now().await;";
+    assert_eq!(closure.matches(reading).count(), 1);
+    assert_eq!(closure.matches("trust_now").count(), 1);
+    assert!(!closure.contains("signature_verifier"));
+    assert!(!start.contains("signature_verifier"));
+    assert!(!resident.contains("signature_verifier"));
     assert_eq!(
-        start
+        closure
             .matches(", &trust, &mut left, &mut after_walk)")
             .count(),
         2
     );
     assert!(!member.contains("signature_verifier"));
     assert!(!member.contains("self.check_bundle_signature"));
-    let let_go = start.find("drop(trust);").expect("let go");
-    assert!(start.find(reading).unwrap() < start.find(".admit_closure_member(").unwrap());
-    assert!(start.rfind(".admit_closure_member(").unwrap() < let_go);
-    assert!(let_go < start.find("load_admitted").unwrap());
+    assert!(trust_now.contains("self.signature_verifier.read().await"));
+    assert!(trust_now.contains("write.downgrade()"));
+    let let_go = closure.find("drop(trust);").expect("let go");
+    assert!(closure.find(reading).unwrap() < closure.find(".admit_closure_member(").unwrap());
+    assert!(closure.rfind(".admit_closure_member(").unwrap() < let_go);
     // The bundle asked for and each pinned one go through that function, and
     // nothing else in the server's code judges a bundle's manifest.
-    assert_eq!(start.matches(".admit_closure_member(").count(), 2);
+    assert_eq!(closure.matches(".admit_closure_member(").count(), 2);
+    assert_eq!(start.matches(".admit_bundle_closure(").count(), 1);
+    assert_eq!(resident.matches(".admit_bundle_closure(").count(), 1);
     let production = &source[..source.find("\npub(crate) mod tests {").unwrap()];
     assert_eq!(production.matches(".admit_closure_member(").count(), 2);
+    assert_eq!(production.matches(".admit_bundle_closure(").count(), 2);
     assert_eq!(production.matches("admit_bundle_manifest(").count(), 1);
+    assert_eq!(
+        production.matches("self.signature_verifier.read()").count(),
+        2,
+        "only trust_now reads signature_verifier directly"
+    );
+    assert_eq!(
+        production.matches("self.trust_now().await").count(),
+        4,
+        "every admission site reads trust via trust_now()"
+    );
     // The budget of a start is the server's one walk budget and nothing
-    // else: the start hands it over to its observed form, and the folder
-    // gate's two walks name the same constant. What is left starts as that
-    // budget and is changed at two places, each of which only takes away
+    // else: both by-CID starts hand it over to their observed forms, and the
+    // folder gate's two walks name the same constant. What is left starts as
+    // that budget and is changed at two places, each of which only takes away
     // from it.
     // Folder admission also subtracts its reported root walk from that budget.
-    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 4);
+    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 5);
     assert!(
         production.contains("budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report)")
     );
     let handed_over = "let budget = bundle_admission::BUNDLE_WALK_BUDGET;\n        \
                        self.run_by_bundle_observed(data_dir, cid, args, principal_id, budget, |_| {})";
     assert_eq!(production.matches(handed_over).count(), 1);
+    let resident_handed_over = "let budget = bundle_admission::BUNDLE_WALK_BUDGET;\n        \
+                                self.start_resident_by_bundle_observed(data_dir, cid, principal, budget, |_| {})";
+    assert_eq!(production.matches(resident_handed_over).count(), 1);
     assert_eq!(production.matches("run_by_bundle_observed(").count(), 2);
-    assert_eq!(start.matches("let mut left = budget;").count(), 1);
+    assert_eq!(
+        production
+            .matches("start_resident_by_bundle_observed(")
+            .count(),
+        2
+    );
+    assert_eq!(closure.matches("let mut left = budget;").count(), 1);
     assert_eq!(production.matches("&mut left").count(), 2);
     assert_eq!(production.matches("left.max_").count(), 4);
     for shrinks in [
@@ -1785,20 +1817,24 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     ] {
         assert_eq!(member.matches(shrinks).count(), 1, "{shrinks}");
     }
-    // No other file of the server calls the observed form but this one.
+    // No other file of the server calls the observed forms but this one.
     let mut files = Vec::new();
     rust_files(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
         &mut files,
     );
-    let observed = ["run_by_bundle", "_observed("].concat();
-    let mut callers: Vec<String> = files
-        .iter()
-        .filter(|path| fs::read_to_string(path).expect("read").contains(&observed))
-        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-        .collect();
-    callers.sort();
-    assert_eq!(callers, ["bundle_start_tests.rs", "runtime.rs"]);
+    for observed in [
+        ["run_by_bundle", "_observed("].concat(),
+        ["start_resident_by_bundle", "_observed("].concat(),
+    ] {
+        let mut callers: Vec<String> = files
+            .iter()
+            .filter(|path| fs::read_to_string(path).expect("read").contains(&observed))
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        callers.sort();
+        assert_eq!(callers, ["bundle_start_tests.rs", "runtime.rs"]);
+    }
     // The start itself is called by the observed form and by the open for a
     // page, and nowhere else; the open hands over the same one budget.
     let start_itself = ["start_by", "_bundle("].concat();
@@ -1823,7 +1859,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
             .count(),
         1
     );
-    for body in [start, member, maker] {
+    for body in [start, closure, resident, member, maker] {
         for never in [
             "fs::read",
             "read_to_string",
@@ -1853,13 +1889,20 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
                    args,\n            principal_id,\n            None,\n            \
                    LaunchMode::Bounded,\n        )";
     assert_eq!(start.matches(bounded).count(), 1);
+    let detached =
+        "self.start_loaded(\n            component,\n            &mut handle,\n            \
+                    Vec::new(),\n            Some(principal.into_bridge_principal_string()),\n            \
+                    None,\n            LaunchMode::Detached,\n        )";
+    assert_eq!(resident.matches(detached).count(), 1);
     // One capsule is loaded, from the walked bytes and the judged manifest:
-    // sealed when that manifest has no asks, unsealed when it has. The
-    // `bytes` in that match are the ones `into_component` just bound. A
-    // load that calls `into_component` and then compiles some other buffer
-    // does not have this text.
+    // sealed when that manifest has no asks on the bounded path, unsealed on
+    // the resident path so `ui::present` stays reachable while `asks` still
+    // enforces the bridge ceiling. The `bytes` in those loads are the ones
+    // `into_component` just bound.
     assert!(!start.contains("starts.component"));
     assert!(!start.contains("starts.manifest"));
+    assert!(!resident.contains("starts.component"));
+    assert!(!resident.contains("starts.manifest"));
     let load = "let (manifest, bytes) = starts.into_component();\n        \
                 let loaded = match manifest.asks.is_empty() {\n            \
                 true => component.load_admitted_sealed(bytes, manifest).await,\n            \
@@ -1870,7 +1913,16 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert_eq!(start.matches("bytes =").count(), 0);
     assert_eq!(start.matches(".load_admitted_sealed(").count(), 1);
     assert_eq!(start.matches(".load_admitted(").count(), 1);
+    let resident_load = "let (manifest, bytes) = starts.into_component();\n        \
+                         let loaded = component.load_admitted(bytes, manifest).await;";
+    assert_eq!(resident.matches(resident_load).count(), 1);
+    assert_eq!(resident.matches("starts.into_component()").count(), 1);
+    assert_eq!(resident.matches("let bytes").count(), 0);
+    assert_eq!(resident.matches("bytes =").count(), 0);
+    assert_eq!(resident.matches(".load_admitted_sealed(").count(), 0);
+    assert_eq!(resident.matches(".load_admitted(").count(), 1);
     for never in ["start_loaded", "load_admitted", "provider"] {
+        assert!(!closure.contains(never), "{never}");
         assert!(!member.contains(never), "{never}");
         assert!(!maker.contains(never), "{never}");
     }
@@ -1937,19 +1989,34 @@ fn verified_bundle_has_one_maker_and_start_by_bundle_takes_it() {
         }
     }
     assert!(elsewhere.is_empty(), "{elsewhere:?}");
+    let closure = {
+        let body = &source[source.find("async fn admit_bundle_closure(").unwrap()..];
+        &body[..body.find("\n    }\n").unwrap()]
+    };
+    assert_eq!(
+        closure
+            .matches("(VerifiedBundle, AcceptedSignature)")
+            .count(),
+        1
+    );
     let start = {
         let body = &source[source.find("pub(crate) async fn start_by_bundle(").unwrap()..];
         &body[..body.find("\n    }\n").unwrap()]
     };
-    assert_eq!(
-        start.matches("(VerifiedBundle, AcceptedSignature)").count(),
-        1
-    );
     let load = "let (manifest, bytes) = starts.into_component();\n        \
                 let loaded = match manifest.asks.is_empty() {\n            \
                 true => component.load_admitted_sealed(bytes, manifest).await,\n            \
                 false => component.load_admitted(bytes, manifest).await,\n        };";
     assert_eq!(start.matches(load).count(), 1);
+    let resident = {
+        let body = &source[source
+            .find("pub(crate) async fn start_resident_by_bundle_observed(")
+            .unwrap()..];
+        &body[..body.find("\n    }\n").unwrap()]
+    };
+    let resident_load = "let (manifest, bytes) = starts.into_component();\n        \
+                         let loaded = component.load_admitted(bytes, manifest).await;";
+    assert_eq!(resident.matches(resident_load).count(), 1);
 }
 
 /// The pins come off a manifest at one place in the server: where the start
@@ -7367,4 +7434,1109 @@ async fn provider_install_stage_names_operation_count_limit() {
         .unwrap()
         .is_empty());
     assert!(home.calls().is_empty());
+}
+
+fn v2_manifest(name: &str, asks: serde_json::Value) -> String {
+    let mut json: serde_json::Value = serde_json::from_str(&manifest(name)).unwrap();
+    json["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+    json["wit_world_sha256"] = serde_json::json!(elastos_common::elastos_bus_v2_wit_sha256());
+    if !asks.is_null() {
+        json["asks"] = asks;
+    }
+    json.to_string()
+}
+
+fn write_approved_publishers_config(dir: &Path, keys: &[&SigningKey]) {
+    let mut text = String::new();
+    for signing_key in keys {
+        let publisher_did = did(&signing_key.verifying_key());
+        let fp = crate::publisher_key::fingerprint(&signing_key.verifying_key());
+        text.push_str(&format!(
+            "[[trusted_publishers]]\ndid = {publisher_did:?}\nfingerprint = {fp:?}\napproved_at = 1700000000\n\n"
+        ));
+    }
+    fs::write(dir.join("config.toml"), text).unwrap();
+}
+
+async fn wait_capsule_running(runtime: &Runtime, id: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(entry) = runtime.get_capsule(id).await {
+                if entry.status == crate::runtime::CAPSULE_RUNNING {
+                    return;
+                }
+                if entry.ended_at.is_some() {
+                    panic!(
+                        "resident {id} ended before reaching running: {} ({:?})",
+                        entry.status, entry.cause
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("resident {id} did not reach running"));
+}
+
+/// A small Bus v2 resident derived from `v2-present-loop.wat` that presents one
+/// plain paragraph (`Block::text("v2-resident!")`) and then waits on its events
+/// stream until stop.
+fn v2_present_text_component() -> Vec<u8> {
+    let source = include_str!("../../../tests/fixtures/components/v2-present-loop.wat")
+        .replace("\r\n", "\n");
+    let source = source.replace("(import \"host\" ", "(import \"elastos:bus/ui@2.0.0\" ");
+    let source = source.replace(
+        "(with \"host\" (instance $host))",
+        "(with \"elastos:bus/ui@2.0.0\" (instance $host))",
+    );
+    // `present` reads one block at 192. A paragraph (case 1) points at one
+    // plain span (case 0) at 160, and that span's text is "v2-resident!" at
+    // 128. Same canonical layout as `v2-present.wat`.
+    let source = source.replace(
+        "(data (i32.const 128) \"g\")\n    \
+         (data (i32.const 192) \"\\06\\00\\00\\00\\80\\00\\00\\00\\01\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\")",
+        "(data (i32.const 128) \"v2-resident!\")\n    \
+         (data (i32.const 160) \"\\00\\00\\00\\00\\80\\00\\00\\00\\0c\\00\\00\\00\")\n    \
+         (data (i32.const 192) \"\\01\\00\\00\\00\\a0\\00\\00\\00\\01\\00\\00\\00\")",
+    );
+    let source = source.replace(
+        "(global $left (mut i32) (i32.const 10))",
+        "(global $left (mut i32) (i32.const 1))",
+    );
+    let source = source.replace(
+        "if call $finish return end",
+        "if global.get $set i32.const 4 i32.shl i32.const 2 i32.or return end",
+    );
+    let source = source.replace(
+        "    (func (export \"run\") (param $stream i32) (result i32)\n      \
+         local.get $stream global.set $events\n      \
+         call $new global.set $set\n      \
+         global.get $events i32.const 8 i32.const 1 call $read drop\n      \
+         call $step)\n    \
+         (func (export \"callback\") (param $event i32) (param $handle i32) (param $result i32) (result i32)\n      \
+         local.get $event i32.const 1 i32.eq\n      \
+         if\n        \
+         local.get $result i32.const 15 i32.and i32.const 2 i32.ne\n        \
+         if unreachable end\n        \
+         i32.const 256 i32.load8_u\n        \
+         if unreachable end\n        \
+         call $step\n        \
+         return\n      \
+         end\n      \
+         global.get $set i32.const 4 i32.shl i32.const 2 i32.or))",
+        "    (func (export \"run\") (param $stream i32) (result i32)\n      \
+         (local $code i32)\n      \
+         local.get $stream global.set $events\n      \
+         call $new global.set $set\n      \
+         global.get $events i32.const 8 i32.const 1 call $read local.set $code\n      \
+         local.get $code i32.const -1 i32.eq\n      \
+         if\n        \
+         global.get $events global.get $set call $join\n      \
+         end\n      \
+         call $step)\n    \
+         (func (export \"callback\") (param $event i32) (param $handle i32) (param $result i32) (result i32)\n      \
+         local.get $event i32.const 1 i32.eq\n      \
+         if\n        \
+         local.get $result i32.const 15 i32.and i32.const 2 i32.ne\n        \
+         if unreachable end\n        \
+         i32.const 256 i32.load8_u\n        \
+         if unreachable end\n        \
+         call $step\n        \
+         return\n      \
+         end\n      \
+         local.get $event i32.const 2 i32.eq\n      \
+         if\n        \
+         local.get $result i32.const 15 i32.and i32.eqz\n        \
+         if\n          \
+         global.get $events i32.const 8 i32.const 1 call $read drop\n          \
+         global.get $set i32.const 4 i32.shl i32.const 2 i32.or\n          \
+         return\n        \
+         end\n        \
+         call $finish\n        \
+         return\n      \
+         end\n      \
+         global.get $set i32.const 4 i32.shl i32.const 2 i32.or))",
+    );
+    assert!(
+        source.contains("v2-resident!"),
+        "text frame was not patched"
+    );
+    assert!(
+        source.contains("(import \"elastos:bus/ui@2.0.0\" \"present\""),
+        "core import module was not patched"
+    );
+    assert!(
+        source.contains("local.get $event i32.const 2 i32.eq"),
+        "stream close callback was not patched"
+    );
+    wat::parse_str(&source).expect("v2 present text component")
+}
+
+/// KT3-e PR1: `shared_home_bundle_and_trust_dir` resolves the parent Home dir
+/// for both staged bundles (`capsules/by-cid`) and `[[trusted_publishers]]`,
+/// and `trust_now()` reloads live approve, revoke, oversize and invalid
+/// `config.toml` changes without re-calling `configure_capsule_admission`.
+#[tokio::test]
+async fn trust_now_reloads_live_approve_revoke_and_oversize_config_across_parent_and_child_dirs() {
+    let anchor = key(131);
+    let publisher = key(132);
+    let parent = tempfile::tempdir().unwrap();
+    let child = tempfile::tempdir().unwrap();
+    let sources = tempfile::tempdir().unwrap();
+
+    let _home_dir_guard = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+    assert_eq!(
+        crate::runtime::shared_home_bundle_and_trust_dir(child.path()),
+        parent.path()
+    );
+
+    // Build the managed child Runtime trusting only `anchor` as its base key.
+    let child_storage = Arc::new(
+        LocalFSProvider::new(child.path().join("storage"))
+            .await
+            .unwrap(),
+    );
+    let runtime = Arc::new(Runtime::with_providers_and_component(
+        child_storage,
+        Vec::new(),
+        Some(Arc::new(ComponentProvider::new())),
+    ));
+    runtime
+        .configure_capsule_admission(
+            child.path(),
+            &[hex::encode(anchor.verifying_key().to_bytes())],
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Stage bundles only into `parent`, never into `child`.
+    let stager_storage = Arc::new(
+        LocalFSProvider::new(sources.path().join("stager-storage"))
+            .await
+            .unwrap(),
+    );
+    let stager = Runtime::with_providers_and_component(stager_storage, Vec::new(), None);
+    stager
+        .configure_capsule_admission(
+            sources.path(),
+            &[
+                hex::encode(anchor.verifying_key().to_bytes()),
+                hex::encode(publisher.verifying_key().to_bytes()),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+
+    let quiet = quiet_component();
+    let v2_bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+
+    let write_folder = |name: &str, manifest_text: &str, bytes: &[u8]| {
+        let folder = sources.path().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("capsule.json"), manifest_text).unwrap();
+        fs::write(folder.join(ENTRYPOINT), bytes).unwrap();
+        folder
+    };
+    let v1_folder = write_folder("v1-live", &manifest("v1-live"), &quiet);
+    let v1_cid = bundle_cid(&v1_folder).unwrap();
+    let v1_sig = sources.path().join("v1-live.sig.json");
+    fs::write(&v1_sig, signed(&v1_cid, &publisher)).unwrap();
+    stage_bundle(&stager, parent.path(), &v1_folder, &v1_sig)
+        .await
+        .unwrap();
+
+    let v2_folder = write_folder(
+        "v2-live",
+        &v2_manifest("v2-live", serde_json::json!([])),
+        &v2_bytes,
+    );
+    let v2_cid = bundle_cid(&v2_folder).unwrap();
+    let v2_sig = sources.path().join("v2-live.sig.json");
+    fs::write(&v2_sig, signed(&v2_cid, &publisher)).unwrap();
+    stage_bundle(&stager, parent.path(), &v2_folder, &v2_sig)
+        .await
+        .unwrap();
+
+    let anchor_folder = write_folder("anchor-kept", &manifest("anchor-kept"), &quiet);
+    let anchor_cid = bundle_cid(&anchor_folder).unwrap();
+    let anchor_sig = sources.path().join("anchor-kept.sig.json");
+    fs::write(&anchor_sig, signed(&anchor_cid, &anchor)).unwrap();
+    stage_bundle(&stager, parent.path(), &anchor_folder, &anchor_sig)
+        .await
+        .unwrap();
+
+    // Folder start fixture: manifest signed by base key `anchor`, while the
+    // by-CID slot in `parent` is signed by `publisher`. This isolates
+    // `by_cid_slot_accepts` (both `shared_home_bundle_and_trust_dir` and
+    // `trust_now`) on the folder start path.
+    let mut folder_manifest: elastos_common::CapsuleManifest =
+        serde_json::from_str(&manifest("folder-live")).unwrap();
+    elastos_runtime::signature::sign_capsule(
+        &anchor,
+        &mut folder_manifest,
+        &elastos_runtime::signature::hash_content(&quiet),
+    )
+    .unwrap();
+    let signed_folder = write_folder(
+        "folder-live",
+        &serde_json::to_string(&folder_manifest).unwrap(),
+        &quiet,
+    );
+    let folder_cid = bundle_cid(&signed_folder).unwrap();
+    let folder_lab_cid: elastos_bundle_identity::LabCid = folder_cid.parse().unwrap();
+    let folder_slot = bundle_slot(parent.path(), &folder_lab_cid);
+    fs::create_dir_all(&folder_slot).unwrap();
+    fs::copy(
+        signed_folder.join("capsule.json"),
+        folder_slot.join("capsule.json"),
+    )
+    .unwrap();
+    fs::copy(signed_folder.join(ENTRYPOINT), folder_slot.join(ENTRYPOINT)).unwrap();
+    fs::write(
+        bundle_signature_path(parent.path(), &folder_lab_cid),
+        signed(&folder_cid, &publisher),
+    )
+    .unwrap();
+    assert!(
+        !child.path().join("capsules").exists(),
+        "child dir holds no bundle store"
+    );
+
+    let v1_lab_cid: elastos_bundle_identity::LabCid = v1_cid.parse().unwrap();
+    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
+
+    // Before approval: base key works across child -> parent; publisher is refused everywhere.
+    assert_eq!(
+        runtime
+            .run_by_bundle(child.path(), &anchor_cid, Vec::new(), None)
+            .await
+            .unwrap()
+            .0
+            .manifest
+            .name,
+        "anchor-kept"
+    );
+    assert_eq!(
+        runtime
+            .check_bundle_signature(&v1_sig, &v1_lab_cid)
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    assert_eq!(
+        runtime
+            .run_by_bundle(child.path(), &v1_cid, Vec::new(), None)
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    assert_eq!(
+        runtime
+            .start_resident_by_bundle(child.path(), &v2_cid, person())
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    let folder_err = runtime
+        .run_local(&signed_folder, Vec::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        folder_err.contains("is not installed"),
+        "by_cid_slot_accepts must refuse unapproved publisher: {folder_err}"
+    );
+
+    // Approving in child/config.toml alone has no effect: trust_dir is parent.
+    write_approved_publishers_config(child.path(), &[&publisher]);
+    assert_eq!(
+        runtime
+            .run_by_bundle(child.path(), &v1_cid, Vec::new(), None)
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    fs::remove_file(child.path().join("config.toml")).unwrap();
+
+    // Live approve in parent/config.toml WITHOUT calling configure_capsule_admission again.
+    write_approved_publishers_config(parent.path(), &[&publisher]);
+    assert_eq!(
+        runtime
+            .check_bundle_signature(&v1_sig, &v1_lab_cid)
+            .await
+            .unwrap()
+            .signer_did,
+        did(&publisher.verifying_key())
+    );
+    assert_eq!(
+        runtime
+            .run_by_bundle(child.path(), &v1_cid, Vec::new(), None)
+            .await
+            .unwrap()
+            .0
+            .manifest
+            .name,
+        "v1-live"
+    );
+    let (v2_handle, v2_accepted) = runtime
+        .start_resident_by_bundle(child.path(), &v2_cid, person())
+        .await
+        .unwrap();
+    assert_eq!(v2_accepted.signer_did, did(&publisher.verifying_key()));
+    wait_capsule_running(&runtime, v2_handle.id.as_str()).await;
+    let stopped = runtime
+        .stop_capsule_by_id(v2_handle.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(
+        runtime
+            .run_local(&signed_folder, Vec::new())
+            .await
+            .unwrap()
+            .manifest
+            .name,
+        "folder-live"
+    );
+
+    // Live revoke in parent/config.toml: publisher refused again, base key still works.
+    write_approved_publishers_config(parent.path(), &[]);
+    assert_eq!(
+        runtime
+            .check_bundle_signature(&v1_sig, &v1_lab_cid)
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    assert_eq!(
+        runtime
+            .run_by_bundle(child.path(), &v1_cid, Vec::new(), None)
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    assert_eq!(
+        runtime
+            .start_resident_by_bundle(child.path(), &v2_cid, person())
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    assert!(runtime.run_local(&signed_folder, Vec::new()).await.is_err());
+    assert_eq!(
+        runtime
+            .run_by_bundle(child.path(), &anchor_cid, Vec::new(), None)
+            .await
+            .unwrap()
+            .0
+            .manifest
+            .name,
+        "anchor-kept"
+    );
+
+    // Re-approve, then fail closed on oversize (> MAX_CONFIG_BYTES) and invalid config.toml.
+    write_approved_publishers_config(parent.path(), &[&publisher]);
+    assert!(runtime
+        .check_bundle_signature(&v1_sig, &v1_lab_cid)
+        .await
+        .is_ok());
+
+    let mut oversize = fs::read_to_string(parent.path().join("config.toml")).unwrap();
+    oversize.push('#');
+    oversize.push_str(&"a".repeat(crate::config_file::MAX_CONFIG_BYTES as usize));
+    fs::write(parent.path().join("config.toml"), oversize).unwrap();
+    assert_eq!(
+        runtime
+            .check_bundle_signature(&v1_sig, &v1_lab_cid)
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    assert_eq!(
+        runtime
+            .start_resident_by_bundle(child.path(), &v2_cid, person())
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    assert_eq!(
+        runtime
+            .run_by_bundle(child.path(), &anchor_cid, Vec::new(), None)
+            .await
+            .unwrap()
+            .0
+            .manifest
+            .name,
+        "anchor-kept"
+    );
+
+    fs::write(parent.path().join("config.toml"), "trusted_publishers = [").unwrap();
+    assert_eq!(
+        runtime
+            .check_bundle_signature(&v1_sig, &v1_lab_cid)
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    assert_eq!(
+        runtime
+            .start_resident_by_bundle(child.path(), &v2_cid, person())
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+}
+
+/// KT3-e PR1: `start_resident_by_bundle` holds one trust reading across its
+/// entire closure walk, including when `trust_now()` reloads under the write
+/// lock and downgrades via `write.downgrade()`, and releases the lock before
+/// loading and on mid-walk refusal.
+#[tokio::test]
+async fn resident_bundle_start_holds_one_trust_reading_across_closure_walk() {
+    let anchor = key(133);
+    let publisher = key(134);
+    let home = Home::trusting(&[&anchor, &publisher]).await;
+
+    let v2_bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let helper = home
+        .staged(
+            "helper",
+            &manifest("helper"),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    let mut root_json: serde_json::Value =
+        serde_json::from_str(&v2_manifest("v2-root", serde_json::json!([]))).unwrap();
+    root_json["requires"] = serde_json::json!([
+        {"name": "helper", "kind": "capsule", "cid": helper}
+    ]);
+    let root = home
+        .staged("v2-root", &root_json.to_string(), &v2_bytes, &publisher)
+        .await;
+
+    let mut missing_json: serde_json::Value =
+        serde_json::from_str(&v2_manifest("v2-missing", serde_json::json!([]))).unwrap();
+    missing_json["requires"] = serde_json::json!([
+        {"name": "gone", "kind": "capsule", "cid": crate::bundle_admission::tests::CID_A}
+    ]);
+    let missing_root = home
+        .staged(
+            "v2-missing",
+            &missing_json.to_string(),
+            &v2_bytes,
+            &publisher,
+        )
+        .await;
+
+    // Drop `publisher` from base keys, then approve it live in `config.toml`
+    // so the resident start exercises the `trust_now()` write-lock reload +
+    // `write.downgrade()` path.
+    home.trust(&[&anchor]).await;
+    write_approved_publishers_config(home.dir.path(), &[&publisher]);
+
+    assert!(home.runtime.trust_can_change_now());
+    let mut walked = Vec::new();
+    let mut during_walks = Vec::new();
+    let (handle, accepted) = home
+        .runtime
+        .start_resident_by_bundle_observed(
+            &home.data(),
+            &root,
+            Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON)),
+            BUNDLE_WALK_BUDGET,
+            |cid| {
+                walked.push(cid.to_string());
+                during_walks.push(home.runtime.trust_can_change_now());
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(walked, [root.as_str(), helper.as_str()]);
+    assert_eq!(during_walks, [false, false]);
+    assert_eq!(accepted.signer_did, did(&publisher.verifying_key()));
+    assert!(
+        home.runtime.trust_can_change_now(),
+        "trust lock is released after the closure walk while the resident runs"
+    );
+    wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+    let stopped = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+
+    // Mid-walk refusal also releases the trust lock.
+    let mut refused_walks = Vec::new();
+    let refusal = home
+        .runtime
+        .start_resident_by_bundle_observed(
+            &home.data(),
+            &missing_root,
+            Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON)),
+            BUNDLE_WALK_BUDGET,
+            |_| refused_walks.push(home.runtime.trust_can_change_now()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal,
+        under(
+            "gone",
+            BundleRefusal::Missing(crate::bundle_admission::tests::CID_A.to_string())
+        )
+    );
+    assert_eq!(refused_walks, [false]);
+    assert!(home.runtime.trust_can_change_now());
+}
+
+/// KT3-e PR1: `start_resident_by_bundle` admits only a Bus v2 program for a
+/// verified human principal, refusing v1, content, page, provider, and
+/// missing/empty/agent principals, while bounded `run_by_bundle` still refuses v2.
+#[tokio::test]
+async fn start_resident_by_bundle_refuses_v1_content_page_provider_and_bad_principals() {
+    let publisher = key(135);
+    let home = Home::trusting(&[&publisher]).await;
+    let v2_bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let v2_cid = home
+        .staged(
+            "v2-ok",
+            &v2_manifest("v2-ok", serde_json::json!([])),
+            &v2_bytes,
+            &publisher,
+        )
+        .await;
+    let v1_cid = home
+        .staged(
+            "v1-core",
+            &manifest("v1-core"),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    let page_cid = home
+        .staged(
+            "page",
+            &page_manifest("page", &[("v1-core", &v1_cid)]).to_string(),
+            b"page bytes",
+            &publisher,
+        )
+        .await;
+    let content_cid = home
+        .staged(
+            "content",
+            &content_manifest("content", &[("page", &page_cid)]).to_string(),
+            b"content bytes",
+            &publisher,
+        )
+        .await;
+    let provider_cid = home
+        .staged(
+            "example-provider",
+            &provider_manifest().to_string(),
+            b"native fixture",
+            &publisher,
+        )
+        .await;
+
+    // Positive control: v2 program starts with a verified human principal.
+    let (handle, accepted) = home
+        .runtime
+        .start_resident_by_bundle(
+            &home.data(),
+            &v2_cid,
+            Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(handle.manifest.name, "v2-ok");
+    assert_eq!(accepted.signer_did, did(&publisher.verifying_key()));
+    wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+    let stopped = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+
+    // Missing, whitespace-only, and agent principals are refused before load.
+    let none_err = home
+        .runtime
+        .start_resident_by_bundle(&home.data(), &v2_cid, None)
+        .await
+        .unwrap_err();
+    assert_eq!(none_err.code(), "bundle_start_failed");
+    assert!(
+        none_err.to_string().contains("verified human principal"),
+        "{none_err}"
+    );
+    let blank_err = home
+        .runtime
+        .start_resident_by_bundle(
+            &home.data(),
+            &v2_cid,
+            Some(crate::resource_bridge::BridgePrincipal::for_test("   ")),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blank_err.code(), "bundle_start_failed");
+    assert!(
+        blank_err.to_string().contains("verified human principal"),
+        "{blank_err}"
+    );
+    let agent_err = home
+        .runtime
+        .start_resident_by_bundle(
+            &home.data(),
+            &v2_cid,
+            Some(crate::resource_bridge::BridgePrincipal::for_test(
+                "agent:v2:0123456789abcdef0123456789abcdef",
+            )),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(agent_err.code(), "bundle_start_failed");
+    assert!(
+        agent_err
+            .to_string()
+            .contains(crate::agent_admission::UNADMITTED_AGENT_PRINCIPAL),
+        "{agent_err}"
+    );
+
+    for principal_id in [
+        "device:did:key:z6MkiTestDevice",
+        "remote:0123456789abcdef0123456789abcdef",
+        "person:local:",
+        "person:local:a:b",
+        "person:local:bad id",
+        "person:local:trailing ",
+        "person:local:trailing\n",
+        "person:local:control\u{7f}",
+        "capsule:foo",
+    ] {
+        let err = home
+            .runtime
+            .start_resident_by_bundle(
+                &home.data(),
+                &v2_cid,
+                Some(crate::resource_bridge::BridgePrincipal::for_test(
+                    principal_id,
+                )),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "bundle_start_failed", "{principal_id:?}: {err}");
+        assert!(
+            err.to_string().contains("verified human principal"),
+            "{principal_id:?}: {err}"
+        );
+    }
+
+    // Staged v1 program is refused as not a Bus v2 component.
+    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
+    let v1_err = home
+        .runtime
+        .start_resident_by_bundle(&home.data(), &v1_cid, person())
+        .await
+        .unwrap_err();
+    assert_eq!(v1_err.code(), "bundle_not_a_component");
+    assert!(
+        v1_err
+            .to_string()
+            .contains(elastos_common::ELASTOS_BUS_V2_CONTRACT),
+        "{v1_err}"
+    );
+
+    // Staged content, page, and provider bundles are refused by member kind.
+    for (label, cid) in [
+        ("content", &content_cid),
+        ("page", &page_cid),
+        ("provider", &provider_cid),
+    ] {
+        let err = home
+            .runtime
+            .start_resident_by_bundle(&home.data(), cid, person())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "bundle_member_kind_refused", "{label}: {err}");
+    }
+
+    // Bounded start_by_bundle still refuses v2 with BOUNDED_V2_REFUSAL.
+    let bounded_err = home.run(&v2_cid, Some(PERSON)).await.unwrap_err();
+    assert_eq!(
+        bounded_err.to_string(),
+        format!(
+            "bundle_start_failed: {}",
+            crate::runtime::BOUNDED_V2_REFUSAL
+        )
+    );
+
+    // Only the positive-control resident was ever registered.
+    let listed = home.runtime.list_capsules().await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].session_id, handle.id.as_str());
+    assert_eq!(listed[0].status, crate::runtime::CAPSULE_STOPPED);
+    assert!(home.calls().is_empty());
+}
+
+/// The resident guest observes the admitted CID and its own instance IDs.
+/// Reading an absent device identity leaves the Home without identity files.
+#[tokio::test]
+async fn start_resident_by_bundle_binds_guest_context() {
+    use elastos_compute::ComputeProvider;
+
+    let publisher = key(137);
+    let home = Home::trusting(&[&publisher]).await;
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-context.wat"
+    ))
+    .unwrap();
+    let cid = home
+        .staged(
+            "v2-context",
+            &v2_manifest("v2-context", serde_json::json!([])),
+            &bytes,
+            &publisher,
+        )
+        .await;
+    let component = home.runtime.component_guests().unwrap();
+    #[cfg(unix)]
+    let devices = ["-", "existing"];
+    // Off Unix, the Runtime always binds an absent device DID.
+    #[cfg(not(unix))]
+    let devices = ["-"];
+    for device in devices {
+        #[cfg(unix)]
+        let device = if device == "existing" {
+            elastos_identity::store::load_or_create_did(&home.data())
+                .unwrap()
+                .1
+        } else {
+            device.to_string()
+        };
+        let (handle, _) = home
+            .runtime
+            .start_resident_by_bundle(
+                &home.data(),
+                &cid,
+                Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON)),
+            )
+            .await
+            .unwrap();
+        wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+        component
+            .deliver_grant_revoked(&handle.id, "context-probe")
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(entry) = home.runtime.get_capsule(handle.id.as_str()).await {
+                    if entry.ended_at.is_some() {
+                        break entry;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("context guest ends after the probe");
+        let report = format!("{cid}|{0}|{0}|{device}", handle.id.as_str());
+        assert!(
+            ended.cause.as_deref().unwrap().contains(&report),
+            "{ended:?}"
+        );
+        component.stop(&handle).await.unwrap();
+        assert_eq!(home.data().join("identity").exists(), device != "-");
+    }
+}
+
+/// KT3-e PR1: a Bus v2 resident with `asks: []` is loaded unsealed so
+/// `ui::present` stores a readable frame for its bound principal, while any
+/// resource capability hostcall is denied by the empty `asks` ceiling (with an
+/// asking positive control on the same guest bytes filing a pending request).
+#[tokio::test]
+async fn asks_empty_v2_resident_presents_frame_while_resource_hostcall_is_denied() {
+    let publisher = key(136);
+    let bridge = RealBridge::trusting(&[&publisher]).await;
+    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
+
+    // Part 1: `asks: []` v2 resident presents a text frame via `ui::present`.
+    let presenter_cid = bridge
+        .staged_bytes(
+            "v2-present-empty-asks",
+            &v2_manifest("v2-present-empty-asks", serde_json::json!([])),
+            &v2_present_text_component(),
+            &publisher,
+        )
+        .await;
+    let (presenter, _) = bridge
+        .runtime
+        .start_resident_by_bundle(&bridge.data(), &presenter_cid, person())
+        .await
+        .unwrap();
+    let presenter_id = presenter.id.as_str();
+    let guests = bridge
+        .runtime
+        .component_guests()
+        .expect("component provider");
+    let frame = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(frame) = guests.read_v2_frame(Some(PERSON), presenter_id).await {
+                return frame;
+            }
+            if let Some(entry) = bridge.runtime.get_capsule(presenter_id).await {
+                if entry.ended_at.is_some() {
+                    panic!(
+                        "presenter ended without storing a frame: {} ({:?})",
+                        entry.status, entry.cause
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("asks: [] v2 resident must present a frame");
+    assert_eq!(
+        frame.nodes,
+        vec![elastos_compute::providers::bus2_ui::Block::text(
+            "v2-resident!"
+        )]
+    );
+    assert!(guests.read_v2_frame(None, presenter_id).await.is_none());
+    assert!(guests
+        .read_v2_frame(Some("person:local:other"), presenter_id)
+        .await
+        .is_none());
+    assert_eq!(bridge.runtime.ceiling_of(presenter_id), Some(Vec::new()));
+    let stopped = bridge
+        .runtime
+        .stop_capsule_by_id(presenter_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+    assert!(guests
+        .read_v2_frame(Some(PERSON), presenter_id)
+        .await
+        .is_none());
+
+    // Part 2: `asks: []` v2 resident calling `capabilities::request` is denied
+    // by the empty ceiling before any pending request or provider call, while
+    // the same guest bytes with `asks` file a pending capability request.
+    let conformance_bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/components/bus-v2/bus-v2-conformance.component.wasm"),
+    )
+    .unwrap();
+    let silent_cid = bridge
+        .staged_bytes(
+            "v2-conformance-silent",
+            &v2_manifest("v2-conformance-silent", serde_json::json!([])),
+            &conformance_bytes,
+            &publisher,
+        )
+        .await;
+    let (silent, _) = bridge
+        .runtime
+        .start_resident_by_bundle(&bridge.data(), &silent_cid, person())
+        .await
+        .unwrap();
+    wait_capsule_running(&bridge.runtime, silent.id.as_str()).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        bridge.runtime.ceiling_of(silent.id.as_str()),
+        Some(Vec::new())
+    );
+    assert!(
+        bridge.pending.list_requests().await.is_empty(),
+        "asks: [] resident must not file a pending capability request"
+    );
+    assert!(
+        bridge.provider.requests.lock().await.is_empty(),
+        "asks: [] resident must not reach any provider"
+    );
+    let stopped = bridge
+        .runtime
+        .stop_capsule_by_id(silent.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(bridge.runtime.ceiling_of(silent.id.as_str()), None);
+
+    // Positive control: the same fixture with its declared ask files a pending request.
+    let ask_resource = "elastos://conformance/bus-v2-fixture";
+    let asking_cid = bridge
+        .staged_bytes(
+            "v2-conformance-asking",
+            &v2_manifest(
+                "v2-conformance-asking",
+                serde_json::json!([{"resource": ask_resource, "actions": ["read"]}]),
+            ),
+            &conformance_bytes,
+            &publisher,
+        )
+        .await;
+    let (asking, _) = bridge
+        .runtime
+        .start_resident_by_bundle(&bridge.data(), &asking_cid, person())
+        .await
+        .unwrap();
+    let pending = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(req) = bridge
+                .pending
+                .list_pending()
+                .await
+                .into_iter()
+                .find(|req| req.session_id.0 == asking.id.0)
+            {
+                return req;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("asking v2 resident must file its pending capability request");
+    assert_eq!(pending.resource.as_str(), ask_resource);
+    assert_eq!(pending.action, Action::Read);
+    assert_eq!(
+        bridge.runtime.ceiling_of(asking.id.as_str()),
+        Some(vec![format!("{ask_resource} [read]")])
+    );
+    bridge
+        .pending
+        .deny_request_by(
+            pending.id.as_str(),
+            "test denied",
+            elastos_runtime::capability::pending::Settler::Shell,
+        )
+        .await
+        .unwrap();
+    let stopped = bridge
+        .runtime
+        .stop_capsule_by_id(asking.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(bridge.runtime.ceiling_of(asking.id.as_str()), None);
+}
+
+/// KT3-e PR1 revoke boundary: revoking a publisher in `config.toml` does not
+/// fence an admission that already took its trust reading (that in-flight
+/// start may complete), while any start beginning after the atomic replace is
+/// refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start_completes() {
+    let anchor = key(137);
+    let publisher = key(138);
+    let home = Home::trusting(&[&anchor, &publisher]).await;
+
+    let v2_bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let helper = home
+        .staged(
+            "revoke-helper",
+            &manifest("revoke-helper"),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    let mut root_json: serde_json::Value =
+        serde_json::from_str(&v2_manifest("v2-revoke-root", serde_json::json!([]))).unwrap();
+    root_json["requires"] = serde_json::json!([
+        {"name": "revoke-helper", "kind": "capsule", "cid": helper}
+    ]);
+    let root = home
+        .staged(
+            "v2-revoke-root",
+            &root_json.to_string(),
+            &v2_bytes,
+            &publisher,
+        )
+        .await;
+
+    // Trust `publisher` only through `[[trusted_publishers]]` in `config.toml`.
+    home.trust(&[&anchor]).await;
+    let trust_dir = home.dir.path();
+    let data_dir = home.data();
+    write_approved_publishers_config(trust_dir, &[&publisher]);
+    let publisher_did = did(&publisher.verifying_key());
+    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
+
+    // Revoke `publisher` atomically via `config_file::update` after the first
+    // bundle is walked, while this in-flight admission still holds its
+    // pre-revoke trust reading.
+    let mut revoked = false;
+    let (handle, accepted) = home
+        .runtime
+        .start_resident_by_bundle_observed(&data_dir, &root, person(), BUNDLE_WALK_BUDGET, |cid| {
+            if !revoked && cid.to_string() == root {
+                crate::config_file::update(trust_dir, |config| {
+                    if let Some(rows) = config
+                        .get_mut("trusted_publishers")
+                        .and_then(toml::Value::as_array_mut)
+                    {
+                        rows.retain(|row| {
+                            row.get("did").and_then(toml::Value::as_str)
+                                != Some(publisher_did.as_str())
+                        });
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                revoked = true;
+            }
+        })
+        .await
+        .unwrap();
+    assert!(revoked, "revoke ran during the in-flight closure walk");
+    assert_eq!(accepted.signer_did, publisher_did);
+    wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+
+    // Any start beginning after the atomic revoke is refused, even while the
+    // pre-revoke resident is still running.
+    assert_eq!(
+        home.runtime
+            .start_resident_by_bundle(&data_dir, &root, person())
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    assert_eq!(
+        home.runtime
+            .run_by_bundle(&data_dir, &helper, Vec::new(), None)
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+
+    let stopped = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
 }
