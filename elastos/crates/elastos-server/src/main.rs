@@ -2,6 +2,7 @@
 
 use elastos_server::binaries::checked_native_provider;
 
+mod build_cmd;
 mod capsule_cmd;
 mod capsule_publish_cmd;
 mod chat_cmd;
@@ -401,6 +402,13 @@ enum Commands {
         /// Capsule type: wasm (default), bus2 (draft), or content/data object
         #[arg(long, default_value = "wasm")]
         r#type: String,
+    },
+
+    /// Build a Bus v2 capsule in a directory
+    #[command(name = "build-capsule")]
+    BuildCapsule {
+        /// Capsule directory
+        dir: PathBuf,
     },
 
     /// Open a shared capsule by URI through content availability
@@ -1588,6 +1596,10 @@ async fn run() -> anyhow::Result<()> {
 
         Commands::Init { name, r#type } => {
             init_cmd::run_init(name, r#type)?;
+        }
+
+        Commands::BuildCapsule { dir } => {
+            build_cmd::run(dir)?;
         }
 
         Commands::Open { uri, browser, port } => {
