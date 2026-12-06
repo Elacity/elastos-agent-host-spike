@@ -191,11 +191,21 @@ fn installed_release_cid_comes_from_verified_signed_head() {
 
 #[tokio::test]
 async fn signed_checked_provider_starts() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     let (fixture, path, _) = start_fixture();
+    let fixture = std::sync::Arc::new(fixture);
     let checked = crate::binaries::checked_native_provider_with_data_dir(&fixture.data, &path);
-    let bridge = elastos_runtime::provider::ProviderBridge::spawn(&checked, Default::default())
-        .await
-        .unwrap();
+    let bridge = crate::test_support::on_provider_runtime(
+        elastos_runtime::provider::ProviderBridge::spawn(&checked, Default::default()),
+    )
+    .await
+    .unwrap();
+    let bridge = std::sync::Arc::new(bridge);
+    let settling = bridge.clone();
+    heavy.on_release(async move {
+        let _ = settling.shutdown().await;
+        drop(fixture);
+    });
     bridge.shutdown().await.unwrap();
 }
 
@@ -1721,4 +1731,62 @@ fn a_pinned_home_document_waits_for_dependency_admission() {
     fixture
         .load()
         .expect("the installed release remains admitted");
+}
+
+#[test]
+fn installed_node_requires_signed_executable_bytes_and_owned_alias() {
+    let mut fixture = Fixture::new();
+    let binary = fixture.data.join("libexec/browser/node/fixture/bin/node");
+    let alias = fixture.data.join("bin/node");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    fs::write(&binary, b"signed node executable").unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&binary, &alias).unwrap();
+    let mut components = json!({"schema":"elastos.components/v1", "capsules":{}, "profiles":{},
+    "external":{"node":{"platforms":{(crate::setup::detect_platform()):{
+        "install_path":"libexec/browser/node/fixture", "binary_path":"bin/node",
+        "extract_path":"node-fixture", "checksum":format!("sha256:{}", "a".repeat(64)),
+        "executable_checksum":format!("sha256:{:x}", Sha256::digest(b"signed node executable"))
+    }}}}});
+    fs::write(
+        fixture.data.join("components.json"),
+        serde_json::to_vec(&components).unwrap(),
+    )
+    .unwrap();
+    fixture.bind_components();
+    crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    let foreign_node = foreign.path().join("node");
+    fs::copy(&binary, &foreign_node).unwrap();
+    assert_eq!(fs::read(&foreign_node).unwrap(), fs::read(&binary).unwrap());
+    fs::remove_file(&alias).unwrap();
+    symlink(&foreign_node, &alias).unwrap();
+    let error =
+        crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap_err();
+    assert!(
+        error.to_string().contains("signed install path"),
+        "{error:#}"
+    );
+    fs::remove_file(&alias).unwrap();
+    symlink(&binary, &alias).unwrap();
+    crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap();
+    fs::write(&binary, b"replaced node executable").unwrap();
+    let error =
+        crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap_err();
+    assert!(format!("{error:#}").contains("signed release digest"));
+    fs::write(&binary, b"signed node executable").unwrap();
+    components["external"]["node"]["platforms"][crate::setup::detect_platform()]
+        .as_object_mut()
+        .unwrap()
+        .remove("executable_checksum");
+    fs::write(
+        fixture.data.join("components.json"),
+        serde_json::to_vec(&components).unwrap(),
+    )
+    .unwrap();
+    fixture.bind_components();
+    let error =
+        crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap_err();
+    assert!(error.to_string().contains("signed digest"), "{error:#}");
 }

@@ -424,12 +424,49 @@ pub(crate) struct ObjectStore<'a> {
     pub path: &'a Path,
 }
 
+/// Read an owned agent document under the existing object mutation lock.
+/// Bound the opened envelope before decrypting and the returned plaintext.
+pub(crate) fn read_protected_agent_document(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+    object_uri: &str,
+    path: &Path,
+) -> anyhow::Result<Vec<u8>> {
+    let _guard = auth::PrincipalRootObjectMutation::acquire(data_dir)?;
+    let resolved = auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?;
+    anyhow::ensure!(
+        resolved.kind() == Some(auth::PrincipalKind::Agent)
+            && resolved.localhost_root() == localhost_root,
+        "agent document requires its stored agent root"
+    );
+    auth::validate_principal_root_object_path(data_dir, object_uri, path)?;
+    let protection = auth::load_principal_root_protection(data_dir, principal_id, localhost_root)?
+        .ok_or_else(|| anyhow!("protected agent document unavailable"))?;
+    let store = ObjectStore {
+        data_dir,
+        path,
+        expected: PrincipalRootObjectExpectation {
+            principal_id,
+            localhost_root,
+            object_uri,
+            data_key_id: Some(&protection.data_key_id),
+        },
+    };
+    let opened = store.open_protected_bounded(128 * 1024)?;
+    let key = auth::principal_root_data_key_from_protection(data_dir, &protection)?;
+    let bytes = opened.read(&key)?;
+    anyhow::ensure!(bytes.len() <= 64 * 1024, "agent document too large");
+    Ok(bytes)
+}
+
 /// A checked head keeps the existing open descriptor across key acquisition.
 pub(crate) struct ProtectedRead<'a> {
     store: &'a ObjectStore<'a>,
     file: File,
     prefix: Vec<u8>,
     damage: auth::PrincipalRootObjectDamage,
+    max_bytes: u64,
 }
 
 /// Encoding finishes before the adapter applies its existing parent policy.
@@ -487,9 +524,18 @@ impl ObjectStore<'_> {
     }
 
     pub(crate) fn open_protected(&self) -> anyhow::Result<ProtectedRead<'_>> {
+        self.open_protected_bounded(u64::MAX)
+    }
+
+    /// Bound the envelope on the same descriptor used for classification and read.
+    pub(crate) fn open_protected_bounded(
+        &self,
+        max_bytes: u64,
+    ) -> anyhow::Result<ProtectedRead<'_>> {
         self.guard_read()?;
         let path = self.path;
         let (mut file, len) = auth::open_principal_root_object_file(path)?;
+        anyhow::ensure!(len <= max_bytes, "protected object exceeds size limit");
         let mut whole_read_budget = auth::MAX_MIGRATION_OBJECT_BYTES;
         let probe = auth::classify_principal_root_object_file(
             &mut file,
@@ -518,6 +564,7 @@ impl ObjectStore<'_> {
             file,
             prefix: probe.prefix,
             damage,
+            max_bytes,
         })
     }
 
@@ -528,6 +575,27 @@ impl ObjectStore<'_> {
             self.expected.object_uri,
             damage,
         ))
+    }
+
+    /// Launch admission refuses only labels that the viewer can never open.
+    /// Plaintext stays eligible for migration; unreadable and unchecked labels
+    /// defer full content and authenticity checks to the viewer's open path.
+    pub(crate) fn validate_viewer_header(&self) -> anyhow::Result<()> {
+        self.guard_read()?;
+        let (mut file, len) = auth::open_principal_root_object_file(self.path)?;
+        let mut no_whole_reads = 0;
+        let probe = auth::classify_principal_root_object_file(
+            &mut file,
+            len,
+            &self.expected,
+            &mut no_whole_reads,
+        )?;
+        if let PrincipalRootObjectFileClass::Damaged(damage) = probe.class {
+            if auth::principal_root_object_label_never_opens(&damage) {
+                return Err(self.damaged(damage));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn content_bound(&self) -> anyhow::Result<u64> {
@@ -556,14 +624,13 @@ impl ObjectStore<'_> {
         let too_large = || {
             anyhow!(
                 "{}: {} is not encrypted and is larger \
-             than 16 MiB, so Home will not encrypt it in place. Move it out of {}, then upload \
-             it again in Library.",
+             than 16 MiB, so Home will not encrypt it in place. Move it out of your Home's \
+             data folder, then upload it again in Library.",
                 auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED,
                 auth::principal_root_home_relative_path(
                     self.expected.localhost_root,
                     self.expected.object_uri
                 ),
-                auth::principal_root_disk_folder(self.data_dir, self.expected.object_uri),
             )
         };
         let (file, len) = auth::open_principal_root_object_file(path)?;
@@ -630,8 +697,23 @@ impl ObjectStore<'_> {
 impl ProtectedRead<'_> {
     pub(crate) fn read(mut self, data_key: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
         let path = self.store.path;
-        let bytes = auth::read_principal_root_object_rest(&mut self.file, self.prefix)
-            .with_context(|| format!("failed to read {path:?}"))?;
+        let bytes = if self.max_bytes == u64::MAX {
+            auth::read_principal_root_object_rest(&mut self.file, self.prefix)
+                .with_context(|| format!("failed to read {path:?}"))?
+        } else {
+            use std::io::{Seek, SeekFrom};
+            let mut bytes = self.prefix;
+            self.file.seek(SeekFrom::Start(bytes.len() as u64))?;
+            Read::by_ref(&mut self.file)
+                .take(self.max_bytes.saturating_sub(bytes.len() as u64) + 1)
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("failed to read {path:?}"))?;
+            anyhow::ensure!(
+                bytes.len() as u64 <= self.max_bytes,
+                "protected object exceeds size limit"
+            );
+            bytes
+        };
         auth::decrypt_principal_root_object_envelope_bytes(data_key, &self.store.expected, &bytes)
             .map_err(|_| self.store.damaged(self.damage))
     }

@@ -19,7 +19,6 @@ pub(super) const DIRECTORY_OPEN_FLAGS: libc::c_int =
 pub(super) const DIRECTORY_OPEN_FLAGS: libc::c_int =
     libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
 
-#[cfg(any(test, target_os = "macos"))]
 fn stat_identity(info: &libc::stat) -> (u64, u64) {
     #[cfg(target_os = "linux")]
     let dev = info.st_dev;
@@ -85,7 +84,6 @@ pub(super) fn open_pinned_regular_file(path: &CStr, dev: u64, ino: u64) -> Resul
 /// The caller passes [`DIRECTORY_OPEN_FLAGS`]. The returned descriptor is the
 /// directory those flags opened. A mismatch returns [`libc::ESTALE`] and does
 /// not leave the descriptor open.
-#[cfg(any(test, target_os = "macos"))]
 pub(super) fn open_pinned_directory(
     path: &CStr,
     flags: libc::c_int,

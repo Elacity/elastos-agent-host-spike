@@ -938,8 +938,17 @@ async fn validate_runtime_coords(
         }
         return None;
     }
+    // A blank attach secret never proves a runtime (upstream 2.0.2). Unlike a
+    // failed health or attach read it is not transient, so the file goes, and
+    // still only while it holds the bytes this call judged.
+    if coords.attach_secret.is_empty() {
+        if std::fs::read(path).ok().as_deref() == Some(judged) {
+            let _ = std::fs::remove_file(path);
+        }
+        return None;
+    }
     let api_base = LoopbackHttpBaseUrl::parse(&coords.api_url).ok()?;
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .ok()?;
@@ -961,7 +970,7 @@ async fn attach_secret_matches(
     attach_secret: &str,
 ) -> bool {
     if attach_secret.is_empty() {
-        return true;
+        return false;
     }
 
     client
@@ -982,7 +991,7 @@ async fn attach_secret_matches(
 async fn runtime_version_from_health(api_url: &str) -> Option<String> {
     let api_base = LoopbackHttpBaseUrl::parse(api_url).ok()?;
 
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .ok()?;
@@ -1080,7 +1089,7 @@ pub async fn attach_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<AttachT
         )
     })?;
 
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()?;
 
@@ -1699,15 +1708,21 @@ async fn reuse_makes_no_private_copy() {
     let fixture = crate::installed_release::tests::Fixture::bound_to(&install.path);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = axum::Router::new().route(
-        "/api/health",
-        axum::routing::get(|| async {
-            axum::Json(serde_json::json!({
-                "status": "ok",
-                "version": env!("ELASTOS_VERSION"),
-            }))
-        }),
-    );
+    let app = axum::Router::new()
+        .route(
+            "/api/health",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "status": "ok",
+                    "version": env!("ELASTOS_VERSION"),
+                }))
+            }),
+        )
+        // A reused runtime proves itself by its attach secret (a blank one never does).
+        .route(
+            "/api/auth/attach",
+            axum::routing::post(|| async { axum::Json(serde_json::json!({ "token": "t" })) }),
+        );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let health = format!("http://{addr}/api/health");
     let client = reqwest::Client::new();
@@ -1742,7 +1757,7 @@ async fn reuse_makes_no_private_copy() {
     );
     let coords = RuntimeCoords {
         api_url: format!("http://{addr}"),
-        attach_secret: String::new(),
+        attach_secret: "reuse-fixture-secret".to_string(),
         pid: sleeper.0.id(),
         runtime_kind: RUNTIME_KIND_MANAGED_HOME.to_string(),
         binary_sha256: fixture.binary_sha256(),
@@ -2176,6 +2191,43 @@ mod tests {
         }
         server.abort();
         assert!(ready.is_some());
+    }
+
+    #[tokio::test]
+    async fn read_runtime_coords_rejects_an_empty_attach_secret() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/api/health",
+            get(|| async { Json(serde_json::json!({"status": "ok"})) }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let temp_dir = tempfile::tempdir().unwrap();
+        let coords_path = temp_dir.path().join("runtime-coords.json");
+        std::fs::write(
+            &coords_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "api_url": format!("http://{addr}"),
+                "attach_secret": "",
+                "pid": std::process::id(),
+                "runtime_kind": RUNTIME_KIND_OPERATOR,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let coords = read_runtime_coords(&coords_path).await;
+        server.abort();
+        assert!(
+            coords.is_none(),
+            "an empty attach secret is not this runtime"
+        );
+        assert!(
+            !coords_path.exists(),
+            "a blank secret does not stay as proof"
+        );
     }
 
     #[test]

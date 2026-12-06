@@ -253,7 +253,6 @@ fn admission_inventory() -> Vec<Vec<String>> {
                 "clock",
                 "random",
                 "ui",
-                "credentials",
             ],
         ),
         expected_core_builtins(),
@@ -265,7 +264,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
         "ALLOWED_V2_CORE_BUILTINS",
         "FORBIDDEN_AUTHORITY_MARKERS",
     ];
-    let counts = [5, 9, 42, 15];
+    let counts = [5, 8, 42, 15];
     let mut actual = Vec::new();
     for ((name, pinned), count) in names.into_iter().zip(expected).zip(counts) {
         let list = source_list(&source, name);
@@ -406,7 +405,6 @@ fn row_3_wit_world() {
             "clock",
             "random",
             "ui",
-            "credentials",
         ],
     )
     .unwrap();
@@ -427,7 +425,6 @@ fn row_3_scratch_wit_when_supplied() {
                 "clock",
                 "random",
                 "ui",
-                "credentials",
             ],
         )
         .unwrap();
@@ -604,6 +601,6 @@ fn summary() {
         naming.len(),
         lists.len(),
         check_wit(&v1, "world product-capsule-v1", &["runtime", "identity", "capabilities", "providers"]).unwrap(),
-        check_wit(&v2, "world product-capsule-v2", &["runtime", "identity", "capabilities", "providers", "clock", "random", "ui", "credentials"]).unwrap()
+        check_wit(&v2, "world product-capsule-v2", &["runtime", "identity", "capabilities", "providers", "clock", "random", "ui"]).unwrap()
     );
 }
