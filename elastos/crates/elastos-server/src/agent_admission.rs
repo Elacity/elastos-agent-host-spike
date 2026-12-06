@@ -585,7 +585,6 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
-        home.bind_components();
         let dir = home.data.join("capsules").join(AGENT_HOST);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -596,7 +595,86 @@ pub(crate) mod tests {
         std::fs::write(dir.join(&manifest.entrypoint), ENTRYPOINT).unwrap();
         std::fs::write(dir.join(".elastos-cid"), AGENT_HOST_CID).unwrap();
         std::fs::write(dir.join(".elastos-artifact-sha256"), &sha256).unwrap();
+        publish_agent_folders(&mut home);
         home
+    }
+
+    /// Freeze each fixture folder as a v2 release member. A manifest mutation
+    /// in a signature test gets a new release record, so that test reaches the
+    /// signature boundary instead of failing the installed-folder check first.
+    /// Every record is the release publisher's. A dependency pin is the store
+    /// signature the caller already wrote.
+    pub(crate) fn publish_agent_folders(home: &mut Fixture) {
+        let publisher = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+        let mut external = serde_json::Map::new();
+        let mut records = Vec::new();
+        for name in [AGENT_HOST, "pinned-dep"] {
+            let folder = home.data.join("capsules").join(name);
+            if !folder.is_dir() {
+                continue;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("pkg");
+            crate::setup::copy_dir_recursive(&folder, &source).unwrap();
+            for marker in [
+                ".elastos-cid",
+                ".elastos-artifact-sha256",
+                ".elastos-executable-sha256",
+            ] {
+                let path = source.join(marker);
+                if path.exists() {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut archive = tar::Builder::new(encoder);
+            archive.append_dir_all("pkg", &source).unwrap();
+            let archive = archive.into_inner().unwrap().finish().unwrap();
+            let sha = hex::encode(sha2::Sha256::digest(&archive));
+            let cid = crate::setup::catalog_head_cid(&archive).unwrap();
+            let info: crate::setup::PlatformInfo = serde_json::from_value(serde_json::json!({
+                "install_path":format!("capsules/{name}"), "extract_path":"pkg",
+                "release_path":format!("{name}.tar.gz"), "cid":cid,
+                "checksum":format!("sha256:{sha}"), "size":archive.len()
+            }))
+            .unwrap();
+            crate::setup::write_platform_cache_metadata(&info, &folder).unwrap();
+            let row = crate::capsule_record::AdmittedRow::for_test(name, &info);
+            crate::setup::atomic_write_file(
+                &crate::release_closure::archive_path(&home.data, &row).unwrap(),
+                &archive,
+            )
+            .unwrap();
+            records.push(crate::capsule_record::signed_record(&publisher, serde_json::json!({
+                "schema":crate::capsule_record::SCHEMA, "name":name, "platform":"*",
+                "capsule_version":null, "sha256":sha, "size":archive.len(), "cid":cid,
+                "bundle_cid":crate::stage_cmd::bundle_cid(&folder).unwrap(),
+                "release_path":info.release_path, "signer_did":crate::crypto::encode_signing_key_did(&publisher)
+            })));
+            external.insert(
+                name.to_string(),
+                serde_json::json!({"platforms":{"*":info}}),
+            );
+        }
+        let components = serde_json::to_vec(
+            &serde_json::json!({"profiles":{}, "capsules":{}, "external":external}),
+        )
+        .unwrap();
+        std::fs::write(home.data.join("components.json"), &components).unwrap();
+        let release = signed_release(
+            serde_json::json!({"schema":"elastos.release/v1", "version":"0.7.0", "channel":"stable",
+            "platforms":{(crate::update::detect_release_platform()):{
+                "binary":descriptor(&std::fs::read(home.data.join("runtime")).unwrap()), "components":descriptor(&components)}},
+            "capsule_records":records}),
+            "elastos.release.v1",
+        );
+        let head = signed_release(
+            serde_json::json!({"schema":"elastos.release.head/v1", "version":"0.7.0", "channel":"stable",
+            "latest_release_cid":crate::setup::catalog_head_cid(&release).unwrap(),
+            "release_sha256":hex::encode(sha2::Sha256::digest(&release))}),
+            "elastos.release.head.v1",
+        );
+        home.publish_exact("0.7.0", head, release);
     }
 
     fn refusal(data_dir: &Path, agent_host: &str) -> String {
@@ -614,7 +692,18 @@ pub(crate) mod tests {
         let home = installed_agent_host(Signed::ByPublisher);
         let host = verify_agent_host(&home.data, AGENT_HOST).unwrap();
         assert_eq!(host.package().name, AGENT_HOST);
-        assert_eq!(host.package().registry_cid, AGENT_HOST_CID);
+        let pins = crate::setup::installed_release_pins(&home.data)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            host.package().registry_cid,
+            pins.resolve(AGENT_HOST, false)
+                .unwrap()
+                .info()
+                .cid
+                .as_deref()
+                .unwrap()
+        );
     }
 
     #[test]
@@ -629,10 +718,8 @@ pub(crate) mod tests {
     #[test]
     fn a_package_with_no_components_entry_is_refused() {
         let home = installed_agent_host(Signed::ByPublisher);
-        assert_eq!(
-            refusal(&home.data, "other-host"),
-            "agent host 'other-host' has no entry in the signed components record"
-        );
+        assert!(refusal(&home.data, "other-host")
+            .starts_with("agent host 'other-host' is not in the signed release:"));
     }
 
     #[test]
@@ -759,7 +846,7 @@ pub(crate) mod tests {
     /// An Agent Host whose manifest pins `pinned-dep`, signed by the release
     /// key. `dep_signer` signs the dependency bundle.
     fn host_pinning(dep_signer: u8) -> (Fixture, String) {
-        let home = installed_agent_host(Signed::ByPublisher);
+        let mut home = installed_agent_host(Signed::ByPublisher);
         let scratch = tempfile::tempdir().unwrap();
         let folder = scratch.path().join("pinned-dep");
         std::fs::create_dir(&folder).unwrap();
@@ -831,6 +918,8 @@ pub(crate) mod tests {
             hex::encode(stranger.verifying_key().to_bytes())
         );
         std::fs::write(home.data.join("config.toml"), &config).unwrap();
+        crate::setup::copy_dir_recursive(&folder, &home.data.join("capsules/pinned-dep")).unwrap();
+        publish_agent_folders(&mut home);
         (home, config)
     }
 
@@ -853,7 +942,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_cid_written_after_the_signature_is_refused() {
-        let (home, _) = host_pinning(71);
+        let (mut home, _) = host_pinning(71);
         let path = home
             .data
             .join("capsules")
@@ -874,6 +963,7 @@ pub(crate) mod tests {
         let mut value = serde_json::to_value(&manifest).unwrap();
         value["requires"][0]["cid"] = serde_json::json!(cid);
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        publish_agent_folders(&mut home);
         let reason = refusal(&home.data, AGENT_HOST);
         assert!(reason.contains("not signed by the key"), "{reason}");
     }
@@ -912,7 +1002,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_pinned_agent_host_starts() {
-        let (home, _) = host_pinning(71);
+        let (mut home, _) = host_pinning(71);
         let dir = home.data.join("capsules").join(AGENT_HOST);
         let wasm = crate::runtime::tests::quiet_component();
         let mut manifest: CapsuleManifest =
@@ -945,6 +1035,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("app.component.wasm"), &wasm).unwrap();
+        publish_agent_folders(&mut home);
         let walked = walk_launch(&dir).unwrap();
         #[cfg(all(unix, not(elastos_unsupported_os_check)))]
         close_walked_launch(&home.data, &walked).unwrap();
@@ -1057,9 +1148,17 @@ pub(crate) mod tests {
             name: AGENT_HOST.to_string(),
             platform,
             capsule_version: None,
-            sha256: sha,
+            sha256: sha.clone(),
             size: archive.len() as u64,
             cid: cid.clone(),
+            bundle_cid: {
+                let temp = tempfile::tempdir().unwrap();
+                tar::Archive::new(flate2::read::GzDecoder::new(archive.as_slice()))
+                    .unpack(temp.path())
+                    .unwrap();
+                crate::setup::write_platform_cache_metadata(&serde_json::from_value(serde_json::json!({"extract_path": "pkg", "cid": cid, "checksum": format!("sha256:{}", sha)})).unwrap(), &temp.path().join("pkg")).unwrap();
+                crate::stage_cmd::bundle_cid(&temp.path().join("pkg")).unwrap()
+            },
             release_path: format!("{AGENT_HOST}-capsule.tar.gz"),
             signer_did: did,
         };
@@ -1098,6 +1197,7 @@ pub(crate) mod tests {
         let dest = home.data.join(row.info().install_path.as_ref().unwrap());
         let (_temp, folder) = crate::release_closure::unpack(&archive, &row).unwrap();
         crate::setup::atomic_copy_dir(&folder, &dest).unwrap();
+        crate::setup::write_platform_cache_metadata(row.info(), &dest).unwrap();
         crate::setup::atomic_write_file(
             &crate::release_closure::archive_path(&home.data, &row).unwrap(),
             &archive,

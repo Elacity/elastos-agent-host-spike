@@ -14,6 +14,14 @@ import subprocess
 from pathlib import Path
 
 
+def fixture_records_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("release_fixture_records", Path(__file__).with_name("release-fixture-records.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def sha(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -324,7 +332,10 @@ def sign_install(home, data, runtime, environment, preserve_source=False):
         version = subprocess.run([str(runtime), "--version"], capture_output=True, text=True,
                                  env=environment(home), cwd=home, timeout=30, check=True).stdout.strip().removeprefix("elastos ")
         assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version)
-        release = json.dumps(sign({"schema": "elastos.release/v1", "version": version, "channel": channel,
+        fixture = fixture_records_module()
+        components = fixture.installed(data, component_platform(), fixture.bundle_helper())
+        capsule_records = fixture.records(components, version, sign)
+        release = json.dumps(sign({"capsule_records": capsule_records, "schema": "elastos.release/v1", "version": version, "channel": channel,
             "platforms": {release_platform(): {"binary": descriptor(runtime),
                                                "components": descriptor(data / "components.json")}}},
             "elastos.release.v1"), sort_keys=True, separators=(",", ":")).encode()

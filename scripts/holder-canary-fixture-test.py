@@ -22,6 +22,30 @@ CANONICAL_SIGNER_DID = "did:key:z6MkvDqGT54cXesYGvABpF1UapVNwjCqRcafi4Px6Thv5T3Z
 
 
 class HolderFixtureTests(unittest.TestCase):
+    def setUp(self):
+        # These tests mock Runtime signing. Folder naming is independently
+        # exercised with the compiled CLI in release-fixture-records-test.py.
+        spec = importlib.util.spec_from_file_location("fixture_records_test", Path(__file__).with_name("release-fixture-records.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        helper = Path(temporary.name) / "helper"
+        helper.write_text("#!/bin/sh\nprintf '%s\\n' '" + fixture.raw_cid(bytes(32)) + "'\n")
+        helper.chmod(0o700)
+        module.bundle_helper = lambda: helper
+        # subprocess.run is mocked by each test, so isolate only this unit's
+        # folder naming subprocess from its Runtime-signing mock.
+        real_installed = module.installed
+        real_run = subprocess.run
+        def installed(*args):
+            with patch.object(module.subprocess, "run", real_run):
+                return real_installed(*args)
+        module.installed = installed
+        context = patch.object(fixture, "fixture_records_module", return_value=module, create=True)
+        context.start()
+        self.addCleanup(context.stop)
+
     def test_blank_installed_checksum_names_component(self):
         with tempfile.TemporaryDirectory() as directory:
             data = Path(directory)
@@ -302,6 +326,7 @@ class HolderFixtureTests(unittest.TestCase):
                  patch.object(fixture, "release_platform", return_value="x86_64-linux"):
                 fixture.sign_install(home, data, runtime, lambda path: {"HOME": str(path)})
             self.assertEqual(domains, ["elastos.release.v1", "elastos.release.head.v1"])
+            self.assertEqual(json.loads((data / "ElastOS/SystemServices/Publisher/release.json").read_bytes())["payload"]["capsule_records"], [])
             self.assertFalse((data / ".ci-publisher.key").exists())
             publisher = data / "ElastOS/SystemServices/Publisher"
             release_bytes = (publisher / "release.json").read_bytes()
@@ -453,7 +478,7 @@ class HolderFixtureTests(unittest.TestCase):
             info = actual["external"]["home-cli"]["platforms"]["linux-amd64"]
             self.assertEqual(info["executable_checksum"], "sha256:" + fixture.sha(renderer))
             self.assertEqual((data / "capsules/home-cli/.elastos-artifact-sha256").read_text(),
-                             archive[7:] + "\n")
+                             info["checksum"][7:] + "\n")
             self.assertEqual((data / "capsules/home-cli/.elastos-executable-sha256").read_text(),
                              fixture.sha(renderer) + "\n")
             release = json.loads((data / "ElastOS/SystemServices/Publisher/release.json").read_text())
@@ -467,6 +492,45 @@ class HolderFixtureTests(unittest.TestCase):
                 renderer.write_bytes(b"changed")
                 with self.assertRaisesRegex(AssertionError, "differs from catalogue digest"):
                     fixture.prepare_installed_components(data)
+
+    def test_signed_engine_metadata_keeps_the_libexec_archive_and_sealed_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            engine = data / "libexec/llama"
+            metadata = data / "capsules/llama-server"
+            engine.mkdir(parents=True)
+            metadata.mkdir(parents=True)
+            checksum = "sha256:" + hashlib.sha256(b"upstream archive").hexdigest()
+            receipt = {"schema": "elastos.local-model-engine/v2", "version": "upstream",
+                       "platform": "linux-amd64", "archive_sha256": checksum, "entries": []}
+            (engine / "llama-server").write_bytes(b"engine")
+            (engine / ".elastos-engine.json").write_text(json.dumps(receipt))
+            (metadata / "capsule.json").write_text('{"name":"llama-server"}')
+            marker = metadata / ".elastos-artifact-sha256"
+            marker.write_text(checksum[7:] + "\n")
+            marker.chmod(0o400)
+            metadata.chmod(0o500)
+            module = fixture.fixture_records_module()
+            row = {"release_path":"llama.tar.gz", "extract_path":"llama", "checksum":checksum,
+                   "cid":fixture.raw_cid(bytes(32)), "size":123, "install_path":"libexec/llama", "binary_path":"llama-server"}
+            manifest = {"external":{"llama-server":{"version":"upstream", "platforms":{"linux-amd64":row},
+                "capsule_metadata":{"platforms":{"linux-amd64":{**row, "binary_path":None, "install_path":"capsules/llama-server"}}}}}}
+            (data / "components.json").write_text(json.dumps(manifest))
+            try:
+                actual = module.installed(data, "linux-amd64", module.bundle_helper())
+                component = actual["external"]["llama-server"]
+                self.assertEqual(component["platforms"]["linux-amd64"]["checksum"], checksum)
+                self.assertEqual(json.loads((engine / ".elastos-engine.json").read_text()), receipt)
+                self.assertEqual(stat.S_IMODE(metadata.stat().st_mode), 0o500)
+                self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o400)
+                self.assertNotEqual(component["capsule_metadata"]["platforms"]["linux-amd64"]["release_path"], row["release_path"])
+                records = module.records(actual, "2.0.1-rc.1", lambda payload, domain: {
+                    "payload":payload, "signer_did":CANONICAL_SIGNER_DID, "signature":"fixture"})
+                self.assertEqual(len(records), 2)
+                with patch.object(fixture, "component_platform", return_value="linux-amd64"):
+                    fixture.prepare_installed_components(data)
+            finally:
+                metadata.chmod(0o700)
 
     def test_archive_binary_uses_its_capsule_metadata_receipts(self):
         with tempfile.TemporaryDirectory() as directory:

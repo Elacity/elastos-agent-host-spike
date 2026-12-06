@@ -2551,9 +2551,8 @@ sys.exit(result.returncode)
     def test_dead_and_zombie_processes_leave_no_stale_coords(self):
         self.child.terminate()
         # Poll ps without reaping first, so an exited child is a zombie.
-        for _ in range(100):
-            if PROCESSES["process_snapshot"](self.child.pid) is None:
-                break
+        deadline = time.monotonic() + timeouts.scaled_timeout(5)
+        while PROCESSES["process_snapshot"](self.child.pid) is not None and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertIsNone(PROCESSES["process_snapshot"](self.child.pid))
         PROCESSES["stop_installation"](str(self.data), str(self.binary), False)
