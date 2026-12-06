@@ -2469,6 +2469,22 @@ pub(super) fn signed_runtime_custody_provisioning_at(
     .unwrap()
 }
 
+/// The chain provider's `protected_content_rights_evidence_window`
+/// (capsules/chain-provider/src/main.rs), line for line. Evidence never starts
+/// before the operation it answers, so a reading behind the operation's start
+/// stays inside its window; the expiry stays anchored to the actual reading.
+fn chain_rights_evidence_window(
+    operation_issued_at: u64,
+    operation_expires_at: u64,
+    now: u64,
+) -> Option<(u64, u64)> {
+    let acquired_at = now.max(operation_issued_at);
+    let expires_at = now
+        .checked_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)?
+        .min(operation_expires_at);
+    (expires_at > acquired_at).then_some((acquired_at, expires_at))
+}
+
 pub(super) fn chain_evidence_for_request_at(
     request: &RightsProviderRequestV1,
     now_unix_seconds: u64,
@@ -2497,13 +2513,13 @@ pub(super) fn chain_evidence_for_request_at(
             operation.statement().issued_at(),
         ),
     };
-    // Like the chain provider, never stamp evidence before the operation it
-    // answers: a reading one second behind it (or a clock step back) would
-    // otherwise fall outside the operation's window.
-    let evidence_issued_at = evidence_now.saturating_sub(1).max(operation_issued_at);
-    let evidence_expires_at = evidence_issued_at
-        .saturating_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)
-        .min(authenticated.expires_at());
+    // The mock reads its clock one second behind `evidence_now`.
+    let (evidence_issued_at, evidence_expires_at) = chain_rights_evidence_window(
+        operation_issued_at,
+        authenticated.expires_at(),
+        evidence_now.saturating_sub(1),
+    )
+    .expect("the chain provider refuses evidence with an empty window");
     let evidence = RightsEvaluationEvidenceV1::new(
         authenticated.operation_hash(),
         authenticated.release_request_hash(),
@@ -8411,6 +8427,61 @@ fn chain_test_evidence_stays_inside_release_operation_window() {
         );
         assert_eq!(evidence.expires_at(), expires_at);
     }
+}
+
+/// A mock reading up to the allowed skew behind the operation's start stamps
+/// evidence at that start, as the chain provider does, but never lets it live
+/// longer than the provider would: the expiry stays at the reading plus the
+/// evidence lifetime. An empty window is refused, as the provider refuses it.
+#[test]
+fn chain_test_evidence_expiry_under_skew_matches_the_chain_provider() {
+    use elastos_protected_content_contracts::test_fixtures as fixture;
+    use elastos_protected_content_contracts::{
+        RuntimeReleaseOperationAnyV1, RIGHTS_CLOCK_SKEW_SECS,
+    };
+
+    let supplied = fixture::pool_release_fixture(&fixture::PoolReleaseSpecV1::new(
+        xwing_public_key_bytes,
+        policy_body(),
+        NOW,
+    ));
+    let issued_at = supplied.operation.statement().issued_at();
+    let expires_at = supplied.operation.statement().expires_at();
+    assert!(expires_at > issued_at + MAX_RIGHTS_EVIDENCE_LIFETIME_SECS);
+    let operation = RuntimeReleaseOperationAnyV1::V2(supplied.operation);
+    let request =
+        RightsProviderRequestV1::new_evaluate_any(fixture::node_public_key(1), &operation).unwrap();
+    // The mock reads one second behind `evidence_now`.
+    let reading = issued_at - RIGHTS_CLOCK_SKEW_SECS;
+    let data = chain_evidence_for_request_at(&request, issued_at, reading + 1, true);
+    let evidence =
+        elastos_protected_content_rights::parse_chain_rights_evidence_data(&data).unwrap();
+    assert_eq!(evidence.acquired_at(), issued_at);
+    assert_eq!(
+        evidence.expires_at(),
+        reading + MAX_RIGHTS_EVIDENCE_LIFETIME_SECS
+    );
+    let validated = ValidatedRightsProviderRequestV1::decode_and_validate_at(
+        &request.to_json_vec().unwrap(),
+        issued_at,
+    )
+    .unwrap();
+    assert_eq!(
+        evidence.validate_against_runtime_release_any_at(
+            validated.authenticated_runtime_release_operation(),
+            issued_at,
+        ),
+        Ok(())
+    );
+    // An operation that ends before the reading's evidence could start.
+    assert_eq!(
+        chain_rights_evidence_window(issued_at, issued_at, reading),
+        None
+    );
+    assert_eq!(
+        chain_rights_evidence_window(issued_at, issued_at + 1, reading),
+        Some((issued_at, issued_at + 1))
+    );
 }
 
 /// The fake provider's two stamping modes, read from the receipt `status`

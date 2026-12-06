@@ -58,20 +58,6 @@ use crate::protected_content_runtime::{
     PROTECTED_CONTENT_OBJECT_EPC1_PATH, PROTECTED_CONTENT_REPLICATION_POLICY, PROTECT_PROVIDER_ID,
 };
 
-/// The completion closes the session this node attested, so it never starts
-/// before that attestation. The attestation may start up to the allowed skew
-/// after this node's reading when the minter's clock runs ahead; the
-/// publication checks before this keep the actual reading.
-fn completion_after_session_start(
-    mut statement: SealCompletedV1,
-    attestation: &SignedSealSessionAttestationV1,
-) -> SealCompletedV1 {
-    statement.completed_at = statement
-        .completed_at
-        .max(attestation.statement().issued_at);
-    statement
-}
-
 /// Authorities captured at Open and carried unchanged to publication.
 pub struct RemoteSealOpenAuthority {
     pub descriptor: SignedPoolDescriptorAnyV1,
@@ -302,13 +288,13 @@ impl RemoteObjectUploadStaging {
             crate::auth::now_ts,
         )
         .await?;
-        let statement = result.prepare_completion(
+        result.prepare_completion(
             &self.descriptor,
             &self.request,
             current.node,
             crate::auth::now_ts(),
-        )?;
-        Ok(completion_after_session_start(statement, &self.attestation))
+            self.attestation.statement().issued_at,
+        )
     }
 
     /// Record the signed completion before releasing the reply to the minter.
@@ -1176,72 +1162,6 @@ mod tests {
             };
             Ok(serde_json::json!({"status": "ok", "data": reply}))
         }
-    }
-
-    /// A completion stamped at this node's reading never starts before the
-    /// session attestation it closes: that attestation starts at a minter
-    /// clock up to the allowed skew ahead. A later reading stays as it is.
-    #[test]
-    fn completion_never_starts_before_the_session_it_closes() {
-        use elastos_protected_content_contracts::test_fixtures::key_envelope_for;
-        use elastos_protected_content_contracts::{
-            Digest32, EncryptedContentIdentityV1, RecipientPublicKeyBytesV1,
-            SealSessionAttestationV1,
-        };
-        let now = 2_000_000_000;
-        let xwing = |seed: u8| -> [u8; elastos_protected_content_contracts::PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
-            use x_wing::kem::{Decapsulator as _, KeyExport as _};
-            x_wing::DecapsulationKey::from([seed; x_wing::DECAPSULATION_KEY_SIZE])
-                .encapsulation_key()
-                .to_bytes()
-                .into()
-        };
-        let bundle = pool_bundle(xwing, now);
-        let epoch = bundle.epoch_identity().unwrap();
-        let session = SealSessionAttestationV1 {
-            pool: pool_did(),
-            epoch,
-            sealer_node_public_key: node_public_key(1),
-            seal_session_id: [0x08; 16],
-            descriptor_digest: Digest32::new([0x09; 32]),
-            seal_session_public_key: RecipientPublicKeyBytesV1::new(xwing(0x31)).unwrap(),
-            mint_request_hash: Digest32::new([0x0a; 32]),
-            issued_at: now + 3,
-            expires_at: now + 30,
-        };
-        let signature = signing_key(1).sign(&session.canonical_bytes().unwrap());
-        let attestation =
-            SignedSealSessionAttestationV1::new(session, signature.to_bytes()).unwrap();
-        let completion = |completed_at| SealCompletedV1 {
-            pool: pool_did(),
-            epoch,
-            descriptor_digest: Digest32::new([0x09; 32]),
-            sealer_node_public_key: node_public_key(1),
-            sealer_device_did: "did:key:zFixtureSealer".into(),
-            content_publisher_did: "did:key:zFixturePublisher".into(),
-            mint_request_hash: Digest32::new([0x0a; 32]),
-            content_access_id: ContentAccessIdV1::new([0x06; 16]).unwrap(),
-            key_envelope: key_envelope_for(
-                &bundle,
-                &EncryptedContentIdentityV1::new(Digest32::new([0x0b; 32]), 4096).unwrap(),
-            ),
-            content_identity: vec![1],
-            content_key_commitment: Digest32::new([0x0c; 32]),
-            package_cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi".into(),
-            file_cids: vec![(
-                "object.epc1".into(),
-                "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi".into(),
-            )],
-            availability_receipt: vec![1],
-            completed_at,
-        };
-        let behind = completion_after_session_start(completion(now), &attestation);
-        assert_eq!(behind, completion(now + 3));
-        behind.canonical_bytes().unwrap();
-        assert_eq!(
-            completion_after_session_start(completion(now + 4), &attestation),
-            completion(now + 4)
-        );
     }
 
     #[tokio::test]

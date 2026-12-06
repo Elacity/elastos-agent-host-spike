@@ -1472,6 +1472,48 @@ mod pool_release {
         node.provider.stop();
     }
 
+    /// A buyer Home whose clock runs the allowed skew ahead of this node signs
+    /// its rights decision from that clock. Over IPC the provider issues the
+    /// pool contributions from the decision's start, not from its own earlier
+    /// reading, so the release succeeds instead of failing the decision window.
+    #[test]
+    fn v2_release_behind_a_buyer_clock_ahead_starts_at_the_decision() {
+        use elastos_protected_content_contracts::{
+            NodeRightsDecisionStatementV1, RIGHTS_CLOCK_SKEW_SECS,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut node = PoolNode::start(temp.path(), None, None, true);
+        let fixture = pool_release_fixture(&node.spec());
+        let operation = fixture.authenticated();
+        // `node.now` is ten seconds before the provider's first reading.
+        let ahead = node.now + 10 + RIGHTS_CLOCK_SKEW_SECS;
+        let usual =
+            signed_node_rights_decision(&operation, POOL_NODE, RightsDecisionV1::Allowed, node.now);
+        let statement = NodeRightsDecisionStatementV1::new(
+            operation.operation_hash(),
+            operation.rights_request_hash(),
+            operation.binding().clone(),
+            operation.action(),
+            node_public_key(POOL_NODE),
+            RightsDecisionV1::Allowed,
+            Digest32::new([0x90; 32]),
+            ahead,
+            usual.statement().expires_at(),
+        )
+        .unwrap();
+        let signature = node_signing_key(POOL_NODE)
+            .sign(&statement.canonical_bytes().unwrap())
+            .to_bytes()
+            .to_vec();
+        let decision = SignedNodeRightsDecisionV1::new(statement, signature).unwrap();
+        let (request, response) = node.release(&fixture.operation, &decision);
+        let contributions = contributions_of(&request, &response);
+        assert_eq!(contributions.len(), 1);
+        assert!(contributions[0].statement().issued_at() >= ahead);
+        node.provider.stop();
+    }
+
     #[test]
     fn guard_v2_release_to_buyer_made_key_is_refused() {
         let temp = tempfile::tempdir().unwrap();

@@ -94,13 +94,16 @@ fn with_scripts<T>(f: impl FnOnce(&mut Scripts) -> T) -> T {
     f(&mut scripts)
 }
 
-/// The armed script the current reader belongs to, if any.
+/// The armed script the current reader belongs to, if any. When the reader
+/// belongs to more than one (a test armed outside its runtime, then again on
+/// another thread inside it), the latest arming wins.
 fn with_current_script<T>(f: impl FnOnce(&mut Script) -> T) -> Option<T> {
     let reader = Owner::current();
     with_scripts(|scripts| {
         scripts
             .armed
             .iter_mut()
+            .rev()
             .find(|armed| armed.owner.admits(&reader))
             .map(|armed| f(&mut armed.script))
     })
@@ -124,7 +127,9 @@ pub(crate) fn arm(first: u64, rest: u64) -> ClockGuard {
 }
 
 /// Script up to four readings. The last one repeats after the list is used.
-/// Arming again from the same test replaces its earlier script.
+/// Arming again from the same test replaces its earlier script, from any
+/// thread whose reads that script would take: another worker or a
+/// blocking-pool thread of the same runtime, or the same thread.
 pub(crate) fn arm_steps(steps: &[Reading]) -> ClockGuard {
     assert!(!steps.is_empty() && steps.len() <= 4);
     let mut stored = [Reading::Live; 4];
@@ -136,7 +141,7 @@ pub(crate) fn arm_steps(steps: &[Reading]) -> ClockGuard {
         reads: 0,
     };
     with_scripts(|scripts| {
-        scripts.armed.retain(|armed| armed.owner != owner);
+        scripts.armed.retain(|armed| !armed.owner.admits(&owner));
         let id = scripts.next_id;
         scripts.next_id += 1;
         scripts.armed.push(Armed { id, owner, script });
@@ -201,5 +206,47 @@ mod tests {
         });
         assert_eq!(reads(), 0);
         assert_eq!(runtime.block_on(async { next() }), None);
+    }
+
+    /// Arming again replaces the test's earlier script from any thread whose
+    /// reads that script would take, while the earlier guard is still alive.
+    /// The earlier script is gone, not only shadowed: dropping the later
+    /// guard leaves nothing armed.
+    #[test]
+    fn arming_again_replaces_the_script_from_any_thread_of_the_test() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        // Another thread of the same runtime re-arms.
+        runtime.block_on(async {
+            let _first = arm(1, 1);
+            let second = tokio::task::spawn_blocking(|| arm(2, 2)).await.unwrap();
+            assert_eq!(next(), Some(2));
+            assert_eq!(tokio::spawn(async { next() }).await.unwrap(), Some(2));
+            drop(second);
+            assert_eq!(next(), None);
+        });
+
+        // The same thread re-arms inside a runtime after arming outside it.
+        let current = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _replaced = arm(3, 3);
+        current.block_on(async {
+            let _inside = arm(4, 4);
+            assert_eq!(next(), Some(4));
+        });
+        assert_eq!(next(), None);
+
+        // A script armed outside the runtime shares no thread or runtime with
+        // one armed on a blocking-pool thread, so both stay; a read that
+        // belongs to both takes the later one.
+        let _kept = arm(5, 5);
+        runtime.block_on(async {
+            let _blocking = tokio::task::spawn_blocking(|| arm(6, 6)).await.unwrap();
+            assert_eq!(next(), Some(6));
+        });
+        assert_eq!(next(), Some(5));
     }
 }

@@ -1116,7 +1116,7 @@ async fn remote_seal_publication_requires_finality_and_authorized_manifest_befor
     };
     use elastos_protected_content_contracts::{
         ClearLayoutV1, ClearPartIndexV1, MintPieceAadV1, MintRequestV1, RemoteShareAdmissionV1,
-        SignedMintRequestV1, SignedPoolDescriptorAnyV1,
+        SealCompletedV1, SignedMintRequestV1, SignedPoolDescriptorAnyV1, RIGHTS_CLOCK_SKEW_SECS,
     };
     use elastos_protected_content_custody::{
         seal_mint_piece_v1, NodeCustodySecretKeyV1, RemoteObjectSealerV1,
@@ -1277,8 +1277,40 @@ async fn remote_seal_publication_requires_finality_and_authorized_manifest_befor
     let publication = publish(&receipts).await.unwrap();
     content.requests.lock().await.clear();
     let statement = publication
-        .prepare_completion(&descriptor, &request, node, NOW)
+        .prepare_completion(&descriptor, &request, node, NOW, NOW)
         .unwrap();
+    assert_eq!(statement.completed_at, NOW);
+    // The session attestation starts at a minter clock up to the allowed skew
+    // ahead of this node's reading. The completion closes that session, so it
+    // starts with it, and this node's custody provider signs it. A reading
+    // after the session start is kept as it is.
+    let skewed = publication
+        .prepare_completion(
+            &descriptor,
+            &request,
+            node,
+            NOW,
+            NOW + RIGHTS_CLOCK_SKEW_SECS,
+        )
+        .unwrap();
+    assert_eq!(skewed.completed_at, NOW + RIGHTS_CLOCK_SKEW_SECS);
+    assert_eq!(
+        SealCompletedV1 {
+            completed_at: NOW,
+            ..skewed.clone()
+        },
+        statement
+    );
+    roots[0]
+        .sign_remote_seal_completion(pool_did(), &descriptor, &request, skewed, NOW)
+        .unwrap();
+    assert_eq!(
+        publication
+            .prepare_completion(&descriptor, &request, node, NOW + 4, NOW + 3)
+            .unwrap()
+            .completed_at,
+        NOW + 4
+    );
     assert!(roots[1]
         .sign_remote_seal_completion(pool_did(), &descriptor, &request, statement.clone(), NOW)
         .is_err());
@@ -1288,7 +1320,7 @@ async fn remote_seal_publication_requires_finality_and_authorized_manifest_befor
         node_signing_key(POOL_AUTHORITY_SEED).sign(&different_mint.canonical_bytes().unwrap());
     let different_mint = SignedMintRequestV1::new(different_mint, signature.to_bytes()).unwrap();
     let replayed_publication = publication
-        .prepare_completion(&descriptor, &different_mint, node, NOW)
+        .prepare_completion(&descriptor, &different_mint, node, NOW, NOW)
         .unwrap();
     assert!(roots[0]
         .sign_remote_seal_completion(
