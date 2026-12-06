@@ -27,6 +27,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
+use tracing::{instrument::WithSubscriber, Instrument};
 
 use super::checked_executable::PreparedExecutable;
 use super::registry::{
@@ -55,11 +56,15 @@ fn swap_after_verify() {}
 
 /// Timeout for provider requests (30 seconds)
 pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Above this, a provider call is slow enough to be worth a DEBUG line even
+/// when it succeeded: it is the kind of thing someone asking "where did the
+/// time go" needs, and it is rare enough not to drown the log.
+const SLOW_PROVIDER_REQUEST_MS: u64 = 1_000;
 /// How often a still-pending raw provider request is named at warn.
 const PENDING_REQUEST_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Timeout for provider init (10 seconds)
-const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Timeout for provider shutdown (5 seconds)
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -441,7 +446,9 @@ fn model_file_policy(
     Ok(policy)
 }
 
-pub use super::bridge_protocol::{BridgeError, ProviderConfig, ProviderRequest, ProviderResponse};
+pub use super::bridge_protocol::{
+    is_bridge_transport_failure, BridgeError, ProviderConfig, ProviderRequest, ProviderResponse,
+};
 
 // === ProviderBridge ===
 
@@ -2025,11 +2032,41 @@ impl ProviderBridge {
             .clone()
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     pub(super) fn chain_resolver_restarts(&self) -> u64 {
         self.chain_resolver()
             .map(|resolver| resolver.restarts())
             .unwrap_or(0)
+    }
+
+    /// What the next chain restart sends: the first Init's `extra`, the
+    /// kept Inits, and whether the log overflowed.
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    pub(super) fn chain_restart_plan(
+        &self,
+    ) -> Option<(serde_json::Value, Vec<serde_json::Value>, bool)> {
+        self.chain_resolver()
+            .map(|resolver| resolver.restart_plan())
     }
 
     /// Kill the forked helper without a protocol shutdown. A call that is
@@ -2185,6 +2222,10 @@ impl ProviderBridge {
         config.extra["runtime_hosted_socket"] = serde_json::json!(hosted_socket);
         let mut command = Command::new("/usr/bin/sandbox-exec");
         command.arg("-p").arg(policy).arg(prepared.exec_path());
+        // The unsupported-OS check build compiles this path without the macOS launch helpers.
+        #[cfg(not(elastos_unsupported_os_check))]
+        super::os_entry::macos_close_descriptors(command.as_std_mut())
+            .map_err(BridgeError::Refused)?;
         let mut bridge = Self::spawn_command(
             prepared,
             command,
@@ -2921,7 +2962,14 @@ impl ProviderBridge {
         } else {
             None
         };
+        // A chain Init holds the resolver's Init order from dispatch to record.
+        let recorder = accepted.as_ref().and_then(|_| self.chain_resolver());
+        let _order = match &recorder {
+            Some(resolver) => Some(resolver.init_order().lock().await),
+            None => None,
+        };
         let hop = self.prepare_chain_dispatch().await?;
+        let observed = hop.observed;
         let result = match hop.target.clone() {
             Some(bridge) => tokio::time::timeout(REQUEST_TIMEOUT, bridge.request_raw(req)).await,
             None => tokio::time::timeout(REQUEST_TIMEOUT, self.request_raw(req)).await,
@@ -2932,8 +2980,10 @@ impl ProviderBridge {
         };
         let result = self.finish_chain_dispatch(hop, result);
         if matches!(result, Ok(ProviderResponse::Ok { .. })) {
-            if let (Some(config), Some(resolver)) = (accepted, self.chain_resolver()) {
-                resolver.record_accepted(config);
+            if let (Some(config), Some(resolver)) = (accepted, &recorder) {
+                let raw = serde_json::to_value(&config).map_err(BridgeError::Serde)?;
+                self.race_restart_before_record().await?;
+                resolver.record_accepted(observed, &raw).await?;
             }
         }
         result
@@ -2943,6 +2993,20 @@ impl ProviderBridge {
     async fn request_raw(&self, req: ProviderRequest) -> Result<ProviderResponse, BridgeError> {
         let line = self
             .send_json_line(req, None, super::dispatch::current())
+            .await?;
+        serde_json::from_str(line.trim()).map_err(BridgeError::Serde)
+    }
+
+    /// A raw request on this bridge's own pipe, like `request_raw`: no chain
+    /// resolver hop and no Init record. The chain restart replays its kept
+    /// Inits to the replacement through this, which keeps the restart from
+    /// calling back into `send_raw`.
+    pub(super) async fn send_raw_line(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, BridgeError> {
+        let line = self
+            .send_json_line(request, None, super::dispatch::current())
             .await?;
         serde_json::from_str(line.trim()).map_err(BridgeError::Serde)
     }
@@ -2959,6 +3023,15 @@ impl ProviderBridge {
         let dispatch_run = recorded_run.clone();
         #[cfg(not(target_os = "macos"))]
         let dispatch_run = None;
+        // A raw chain Init (the Runtime's refresh) holds the resolver's Init
+        // order from dispatch to record.
+        let recorder = (request["op"] == "init")
+            .then(|| self.chain_resolver())
+            .flatten();
+        let _order = match &recorder {
+            Some(resolver) => Some(resolver.init_order().lock().await),
+            None => None,
+        };
         let hop = match self.prepare_chain_dispatch().await {
             Ok(hop) => hop,
             Err(error) => {
@@ -2980,6 +3053,7 @@ impl ProviderBridge {
                     .await
             }
         };
+        let observed = hop.observed;
         let line = match self.finish_chain_dispatch(hop, line) {
             Ok(line) => line,
             Err(error) => {
@@ -3006,6 +3080,17 @@ impl ProviderBridge {
         }
         #[cfg(target_os = "macos")]
         self.retire_terminal_model_run(&response);
+        // A raw Init is the Runtime's chain refresh. The resolver records it
+        // as sent (a flat Init has no `extra`), in the order the helper took
+        // it; a restart since the dispatch is `chain_resolver_changed`.
+        if response["status"] == "ok" {
+            if let Some(resolver) = &recorder {
+                self.race_restart_before_record().await?;
+                resolver
+                    .record_accepted(observed, &request["config"])
+                    .await?;
+            }
+        }
         Ok(response)
     }
 
@@ -3050,6 +3135,30 @@ impl ProviderBridge {
         Ok(())
     }
 
+    /// Test seam: a resolver change after the helper accepted an Init and
+    /// before the Init is recorded.
+    #[cfg(test)]
+    async fn race_restart_before_record(&self) -> Result<(), BridgeError> {
+        if !super::chain_resolver::take_race_before_record() {
+            return Ok(());
+        }
+        if let Some(path) = super::chain_resolver::resolv_override() {
+            let next = path.with_extension("race");
+            let _ = std::fs::write(&next, b"nameserver 192.0.2.98\n");
+            let _ = std::fs::rename(&next, &path);
+        }
+        if let Some(resolver) = self.chain_resolver() {
+            resolver.before(self).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    async fn race_restart_before_record(&self) -> Result<(), BridgeError> {
+        let _ = self;
+        Ok(())
+    }
+
     fn finish_chain_dispatch<T>(
         &self,
         hop: ChainHop,
@@ -3077,6 +3186,12 @@ impl ProviderBridge {
         T: Serialize + Send + 'static,
     {
         let io = Arc::clone(&self.io);
+        // Cancellation still detaches the whole write/drain transaction. Carry
+        // only its diagnostic context across that task boundary.
+        let request_span = tracing::Span::current();
+        let action_traced = request_span
+            .metadata()
+            .is_some_and(|metadata| metadata.name() == "action_trace");
         #[cfg(target_os = "macos")]
         let bindings = Arc::clone(&self.hosted_run_bindings);
         tokio::spawn(async move {
@@ -3099,36 +3214,71 @@ impl ProviderBridge {
             // wait while it lasts instead of only after it ends.
             let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
             let pending_op = op.clone();
+            // MAX means the serial pipe is still queued. Once acquired, keep
+            // that fixed wait separately from the subsequent fence/write/read
+            // duration. This is timing only; it never controls dispatch.
+            let queue_wait = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+            let pending_queue_wait = queue_wait.clone();
+            if action_traced {
+                tracing::info!(op = %op, bridge_role = "provider", phase = "queued", "provider request queued");
+            }
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = &mut stop_rx => break,
                         _ = tokio::time::sleep(PENDING_REQUEST_WARN_INTERVAL) => {
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let acquired_ms = pending_queue_wait.load(std::sync::atomic::Ordering::Acquire);
+                            let (phase, queue_wait_ms, execution_ms) = if acquired_ms == u64::MAX {
+                                ("queued", elapsed_ms, 0)
+                            } else {
+                                ("executing", acquired_ms, elapsed_ms.saturating_sub(acquired_ms))
+                            };
                             tracing::warn!(
                                 op = %pending_op,
+                                bridge_role = "provider",
+                                phase,
+                                queue_wait_ms,
+                                execution_ms,
                                 elapsed_secs = started.elapsed().as_secs(),
                                 "provider request still pending"
                             );
                         }
                     }
                 }
-            });
+            }.instrument(tracing::Span::current()).with_current_subscriber());
             let mut io = io.lock().await;
-            tracing::debug!(
-                op = %op,
-                lock_wait_ms = started.elapsed().as_millis() as u64,
-                "provider request sent"
-            );
+            let queue_wait_ms = started.elapsed().as_millis() as u64;
+            queue_wait.store(queue_wait_ms, std::sync::atomic::Ordering::Release);
+            // Give frequent polling operations their own filter without hiding
+            // mint diagnostics or the long-wait warnings above.
+            let polling = matches!(op.as_str(), "events" | "wallet_contract");
+            // TRACE: everything this line carries, the settled line below
+            // repeats with the outcome and the duration attached. Two lines per
+            // request doubles the cost of every polled wait and tells a reader
+            // nothing the second line does not.
+            if polling {
+                tracing::trace!(
+                    target: "elastos_runtime::provider::bridge::polling",
+                    op = %op,
+                    lock_wait_ms = started.elapsed().as_millis() as u64,
+                    "provider request sent"
+                );
+            } else {
+                tracing::trace!(
+                    op = %op,
+                    lock_wait_ms = started.elapsed().as_millis() as u64,
+                    "provider request sent"
+                );
+            }
             let result: Result<String, BridgeError> = async {
                 let dispatch_guard = match fence {
-                    Some(fence) => Some(fence.enter().await.map_err(|message| {
-                        BridgeError::Io(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            message,
-                        ))
-                    })?),
+                    Some(fence) => Some(fence.enter().await.map_err(BridgeError::DispatchRefused)?),
                     None => None,
                 };
+                if action_traced {
+                    tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, "provider request dispatched");
+                }
                 io.writer
                     .write_all(json.as_bytes())
                     .await
@@ -3160,14 +3310,39 @@ impl ProviderBridge {
             }
             .await;
             let _ = stop_tx.send(());
-            tracing::debug!(
-                op = %op,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                ok = result.is_ok(),
-                "provider request settled"
-            );
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            // Includes dispatch-fence wait, write/flush and response read,
+            // not a claim about the child provider's CPU execution time.
+            let execution_ms = elapsed_ms.saturating_sub(queue_wait_ms);
+            let ok = result.is_ok();
+            if action_traced {
+                tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, execution_ms, elapsed_ms, ok, "provider request completed");
+            }
+            // A request that succeeded quickly is noise. The long waits here
+            // are polled, so the same op settles every few seconds for minutes
+            // and buries the calls that happened once. Worth DEBUG is a call
+            // that failed, or one slow enough to explain where the time went --
+            // which is exactly what a reader chasing a stalled mint is looking
+            // for. The rest stays at TRACE for whoever wants the transcript.
+            let noteworthy = !ok || elapsed_ms >= SLOW_PROVIDER_REQUEST_MS;
+            match (polling, noteworthy) {
+                (true, true) => tracing::debug!(
+                    target: "elastos_runtime::provider::bridge::polling",
+                    op = %op, elapsed_ms, ok, "provider request settled"
+                ),
+                (true, false) => tracing::trace!(
+                    target: "elastos_runtime::provider::bridge::polling",
+                    op = %op, elapsed_ms, ok, "provider request settled"
+                ),
+                (false, true) => {
+                    tracing::debug!(op = %op, elapsed_ms, ok, "provider request settled");
+                }
+                (false, false) => {
+                    tracing::trace!(op = %op, elapsed_ms, ok, "provider request settled");
+                }
+            }
             result
-        })
+        }.instrument(request_span).with_current_subscriber())
         .await
         .map_err(|err| BridgeError::TaskJoin(err.to_string()))?
     }
@@ -4216,6 +4391,246 @@ mod tests {
         assert_eq!(call.await.unwrap().unwrap()["status"], "ok");
     }
 
+    #[derive(Clone, Default)]
+    struct BridgeTraceCapture(
+        Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+    );
+
+    #[derive(Default)]
+    struct BridgeTraceFields(std::collections::BTreeMap<String, String>);
+
+    impl tracing::field::Visit for BridgeTraceFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().into(), format!("{value:?}"));
+        }
+    }
+
+    impl<S> tracing_subscriber::Layer<S> for BridgeTraceCapture
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::Id,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = BridgeTraceFields::default();
+            attrs.record(&mut fields);
+            ctx.span(id).unwrap().extensions_mut().insert(fields);
+        }
+
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = BridgeTraceFields::default();
+            if let Some(span) = ctx.event_span(event) {
+                for ancestor in span.scope().from_root() {
+                    if let Some(parent) = ancestor.extensions().get::<BridgeTraceFields>() {
+                        fields.0.extend(parent.0.clone());
+                    }
+                }
+            }
+            event.record(&mut fields);
+            fields
+                .0
+                .insert("level".into(), event.metadata().level().to_string());
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn action_trace_bridge_detached_queue_and_execution_keep_correlation_without_payloads() {
+        use tracing::{instrument::WithSubscriber, Instrument};
+        use tracing_subscriber::prelude::*;
+        let capture = BridgeTraceCapture::default();
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
+        let (span, sibling) = tracing::dispatcher::with_default(&dispatch, || {
+            let root = tracing::info_span!(
+                "action_trace",
+                action_id = "fixture-action",
+                request_id = "fixture-request"
+            );
+            let chain = tracing::info_span!(parent: &root, "action_trace", stage = "chain_lookup", provider_id = "chain");
+            let object = tracing::info_span!(parent: &root, "action_trace", stage = "persist", provider_id = "object");
+            (chain, object)
+        });
+        let (read, mut provider_write) = tokio::io::duplex(4096);
+        let (provider_read, write) = tokio::io::duplex(4096);
+        let bridge = Arc::new(ProviderBridge::from_io(
+            tokio::io::BufReader::new(read),
+            write,
+        ));
+        // Hold the actual serial I/O lock, so this request has not reached the provider.
+        let queue_guard = bridge.io.lock().await;
+        let caller_bridge = bridge.clone();
+        let caller = tokio::spawn(async move {
+            caller_bridge.send_raw(&serde_json::json!({
+                "op":"resolve_market_item", "token":"NEVER_LOG_TOKEN", "path":"NEVER_LOG_PATH", "body":"NEVER_LOG_BODY"
+            })).await
+        }.instrument(span).with_subscriber(dispatch.clone()));
+        // Poll the caller, detached send, and slow-warning task before advancing.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // Production timing uses the monotonic wall clock, independently of
+        // Tokio's paused warning clock. Make the controlled queue nonzero.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        tokio::time::advance(PENDING_REQUEST_WARN_INTERVAL).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // An overlapping sibling stage must not relabel the queued chain
+        // operation: both inherit root IDs, each owns its provider fields.
+        async {
+            tracing::info!("sibling stage probe");
+        }
+        .instrument(sibling)
+        .with_subscriber(dispatch)
+        .await;
+        let queued = capture.0.lock().unwrap().clone();
+        assert!(
+            queued
+                .iter()
+                .any(|e| e.get("phase").is_some_and(|v| v == "\"queued\"")
+                    && e.get("request_id")
+                        .is_some_and(|v| v == "\"fixture-request\"")),
+            "queued warning must retain the HTTP action/request span: {queued:?}"
+        );
+        drop(queue_guard);
+        let mut reader = tokio::io::BufReader::new(provider_read);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).await.unwrap();
+        assert!(
+            request_line.contains("NEVER_LOG_TOKEN"),
+            "the actual request is preserved"
+        );
+        tokio::time::advance(PENDING_REQUEST_WARN_INTERVAL).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        provider_write
+            .write_all(b"{\"status\":\"ok\"}\n")
+            .await
+            .unwrap();
+        provider_write.flush().await.unwrap();
+        assert_eq!(caller.await.unwrap().unwrap()["status"], "ok");
+        let events = capture.0.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.get("phase").is_some_and(|v| v == "\"executing\"")
+                    && e.contains_key("queue_wait_ms")
+                    && e.contains_key("execution_ms")),
+            "execution warning must separate queue and provider wait: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e
+                .get("message")
+                .is_some_and(|v| v == "provider request dispatched")
+                && e.get("level").is_some_and(|v| v == "INFO")
+                && e.contains_key("queue_wait_ms")),
+            "traced dispatch timing must be visible at INFO: {events:?}"
+        );
+        for event in events.iter().filter(|e| {
+            e.get("message")
+                .is_some_and(|m| m.starts_with("provider request"))
+        }) {
+            assert_eq!(
+                event.get("action_id").map(String::as_str),
+                Some("\"fixture-action\"")
+            );
+            assert_eq!(
+                event.get("request_id").map(String::as_str),
+                Some("\"fixture-request\"")
+            );
+            assert_eq!(
+                event.get("provider_id").map(String::as_str),
+                Some("\"chain\"")
+            );
+        }
+        let completed = events
+            .iter()
+            .find(|event| {
+                event
+                    .get("message")
+                    .is_some_and(|message| message == "provider request completed")
+            })
+            .expect("a traced completion has separate timings");
+        let millis = |key: &str| completed.get(key).unwrap().parse::<u64>().unwrap();
+        assert!(
+            millis("queue_wait_ms") >= 10,
+            "the controlled queue wait must be measured"
+        );
+        assert_eq!(
+            millis("elapsed_ms"),
+            millis("queue_wait_ms") + millis("execution_ms"),
+            "execution duration must exclude the separately measured queue wait"
+        );
+        let sibling = events
+            .iter()
+            .find(|event| {
+                event
+                    .get("message")
+                    .is_some_and(|message| message == "sibling stage probe")
+            })
+            .unwrap();
+        assert_eq!(
+            sibling.get("provider_id").map(String::as_str),
+            Some("\"object\"")
+        );
+        assert_eq!(
+            sibling.get("action_id").map(String::as_str),
+            Some("\"fixture-action\"")
+        );
+        assert_eq!(
+            sibling.get("request_id").map(String::as_str),
+            Some("\"fixture-request\"")
+        );
+        let rendered = format!("{events:?}");
+        for secret in ["NEVER_LOG_TOKEN", "NEVER_LOG_PATH", "NEVER_LOG_BODY"] {
+            assert!(!rendered.contains(secret), "trace leaked request data");
+        }
+    }
+
+    #[tokio::test]
+    async fn action_trace_bridge_untraced_calls_do_not_add_info_events() {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::prelude::*;
+        let capture = BridgeTraceCapture::default();
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
+        let (read, mut provider_write) = tokio::io::duplex(4096);
+        let (provider_read, write) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(read), write);
+        let provider = tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(provider_read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            provider_write
+                .write_all(b"{\"status\":\"ok\"}\n")
+                .await
+                .unwrap();
+            provider_write.flush().await.unwrap();
+        });
+        bridge
+            .send_raw(&serde_json::json!({"op":"read_part"}))
+            .with_subscriber(dispatch)
+            .await
+            .unwrap();
+        provider.await.unwrap();
+        assert!(
+            !capture
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| { event.get("level").is_some_and(|level| level == "INFO") }),
+            "background and playback calls must not gain per-call INFO noise"
+        );
+    }
+
     #[tokio::test]
     async fn test_bridge_request_response() {
         // Simulate a provider using DuplexStream
@@ -4385,6 +4800,29 @@ mod tests {
         );
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::rename(&staged, path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_bridge_shutdown_delivers_protocol_shutdown_once_and_is_idempotent() {
+        let (client_reader, server_writer) = tokio::io::duplex(4096);
+        let (server_reader, client_writer) = tokio::io::duplex(4096);
+        let bridge =
+            ProviderBridge::from_io(tokio::io::BufReader::new(client_reader), client_writer);
+        let server = tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(server_reader).lines();
+            let first = lines.next_line().await.unwrap().unwrap();
+            let mut writer = server_writer;
+            // Matches the real wire protocol: ProviderResponse::Ok tagged by
+            // "status" (bridge.rs:88-99), not the sketch's ad hoc {"id","ok"}.
+            writer.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+            first
+        });
+        bridge.shutdown().await.unwrap();
+        bridge.shutdown().await.unwrap(); // idempotent
+        assert!(server.await.unwrap().contains("\"shutdown\""));
+        assert!(bridge
+            .shutdown_completed
+            .load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[cfg(unix)]
@@ -6118,6 +6556,12 @@ int main(void) {
             .status()
             .unwrap();
         assert!(canonicalized.success());
+        // Plant an inheritable regular descriptor. The old launch leaked it
+        // even when every file opened by Rust already had CLOEXEC set.
+        let leak = std::fs::File::open(&model).unwrap();
+        let leak_fd = unsafe { libc::fcntl(leak.as_raw_fd(), libc::F_DUPFD, 20) };
+        assert!(leak_fd >= 20);
+        let leak = unsafe { OwnedFd::from_raw_fd(leak_fd) };
         let (bridge, sockets, vacant, confined_config, _hosted_listener) =
             ProviderBridge::spawn_confined_model(&CheckedExecutable::for_test(&script), config)
                 .await
@@ -6178,6 +6622,7 @@ int main(void) {
         assert_eq!(data["base_canonical_errno"], 0);
         assert_eq!(data["inherited_regular_fds"], 0);
         assert_eq!(data["inherited_writable_regular_fds"], 0);
+        drop(leak);
         bridge.shutdown().await.unwrap();
         assert!(!Path::new(&sockets["fixture-local"]).exists());
         std::fs::write(&listed_library, b"changed fixture library").unwrap();
@@ -7754,6 +8199,49 @@ int main(void) {
             .unwrap();
         let body = &function[..function.find("\nfn ").unwrap_or(function.len())];
         assert!(!body.contains("tracing") && !body.contains("eprintln") && !body.contains("log::"));
+    }
+
+    #[test]
+    fn transport_failure_is_only_an_exited_process_or_pipe_io() {
+        let carried = |error: BridgeError| ProviderError::Provider(error.to_string());
+        assert!(is_bridge_transport_failure(&carried(
+            BridgeError::ProcessExited
+        )));
+        assert!(is_bridge_transport_failure(&carried(BridgeError::Io(
+            std::io::Error::from(std::io::ErrorKind::BrokenPipe)
+        ))));
+        assert!(!is_bridge_transport_failure(&carried(BridgeError::Timeout)));
+        assert!(!is_bridge_transport_failure(&carried(
+            BridgeError::Provider {
+                code: "not_ready".into(),
+                message: "I/O error: inside the provider".into(),
+            }
+        )));
+        assert!(!is_bridge_transport_failure(&ProviderError::NoProvider(
+            "public-ipfs".into()
+        )));
+        assert!(!is_bridge_transport_failure(&carried(
+            BridgeError::DispatchRefused("Browser internet access has stopped".into())
+        )));
+    }
+
+    /// A request its dispatch fence refuses leaves the provider untouched, so
+    /// it is never a transport failure (no respawn).
+    #[tokio::test]
+    async fn a_dispatch_fence_refusal_is_not_a_transport_failure() {
+        let (client_read, _server_write) = tokio::io::duplex(4096);
+        let (_server_read, client_write) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(client_read), client_write);
+        let fence = super::super::dispatch::DispatchFence::new(|| Ok(()));
+        fence.revoke().await;
+        let error = fence
+            .scope(bridge.send_raw(&serde_json::json!({"op": "ensure_started"})))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BridgeError::DispatchRefused(_)), "{error}");
+        // As CapsuleProvider carries it.
+        let carried = ProviderError::Provider(error.to_string());
+        assert!(!is_bridge_transport_failure(&carried), "{carried}");
     }
 }
 

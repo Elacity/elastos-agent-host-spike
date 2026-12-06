@@ -172,6 +172,45 @@ fn columns() -> Vec<TrustColumn> {
             evidence: [".spa", "wn()"].concat(),
             os_path: "",
         },
+        // macos_start verifies spec.executable via verify_at_spawn, checks the
+        // storage root, renders the admitted Seatbelt plan, and re-execs a
+        // private copy pinned to a fresh hash of current_exe() on disk. This
+        // checks copy integrity; it supplies no independent Runtime identity.
+        TrustColumn {
+            file: "elastos-runtime/src/provider/child_macos.rs",
+            function: "macos_start",
+            call: "command",
+            class: "n/a",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(&watch_binary)"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-runtime/src/provider/child_macos.rs",
+            function: "macos_start",
+            call: "spawn()",
+            class: "n/a",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: "let watch_copy = CheckedExecutable::pinned(&runtime, &pin)?".into(),
+            os_path: "",
+        },
+        // The re-execed elastos watcher installs its own Seatbelt profile and
+        // execs /usr/bin/sandbox-exec with the Seatbelt plan and verified
+        // CheckedExecutable copy built by macos_start. watch itself does not
+        // verify the executable bytes. The inherited engine argv binds the checked
+        // child copy to the admitted profile prepared by macos_start.
+        TrustColumn {
+            file: "elastos-runtime/src/provider/child_macos.rs",
+            function: "watch",
+            call: "command",
+            class: "n/a",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new(\"/usr", "/bin/sandbox-exec\")"].concat(),
+            os_path: "",
+        },
         TrustColumn {
             file: "elastos-server/src/agent_admission.rs",
             function: "verify_agent_host",
@@ -414,18 +453,22 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
             os_path: "",
         },
+        // Upstream 2.0.2 moved these starts to protected_content_runtime/custody.rs.
+        // Both custody registrations call spawn_custody_provider; neither
+        // checks the binary itself (the boot path's caller does, through
+        // start_custody_provider_at_boot; ProviderPlane::register does not).
         TrustColumn {
-            file: "elastos-server/src/protected_content_runtime.rs",
-            function: "register_inactive_custody_provider",
+            file: "elastos-server/src/protected_content_runtime/custody.rs",
+            function: "spawn_custody_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
             trust_root: "none",
             verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via ProviderPlane::register"].concat(),
+            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl through start_custody_provider_at_boot; not verified via ProviderPlane::register through register_custody_host_provider"].concat(),
             os_path: "",
         },
         TrustColumn {
-            file: "elastos-server/src/protected_content_runtime.rs",
+            file: "elastos-server/src/protected_content_runtime/custody.rs",
             function: "register_protect_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
@@ -435,13 +478,25 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
-            file: "elastos-server/src/protected_content_runtime.rs",
+            file: "elastos-server/src/protected_content_runtime/custody.rs",
             function: "register_protected_content_decrypt_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
+            os_path: "",
+        },
+        // The public metadata store resolves the verified ipfs-provider for
+        // its own Home and starts it from the checked, held executable.
+        TrustColumn {
+            file: "elastos-server/src/public_ipfs_store.rs",
+            function: "launch_public_provider",
+            call: "ProviderBridge::spawn",
+            class: "n/a",
+            trust_root: "components-json-in-data-dir",
+            verified_when: "at-every-start",
+            evidence: ["provider::ProviderBr", "idge::spawn"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -706,7 +761,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/serve_cmd.rs",
-            function: "load_microvm_capsule",
+            function: "load_serve_microvm",
             call: "provider.load",
             class: "n/a",
             trust_root: "none",
@@ -825,6 +880,9 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["ProviderBridge::", "spawn_confined("].concat(),
             os_path: "",
         },
+        // The local Exit helpers (provider read 2): spawn_browser_local_exit
+        // re-checks the signed digest at every start and runs the checked,
+        // held bytes; the command is built from that prepared executable.
         TrustColumn {
             file: "elastos-server/src/server_infra.rs",
             function: "spawn_browser_local_exit",
@@ -1267,20 +1325,22 @@ struct CallerPath {
 fn caller_paths() -> Vec<CallerPath> {
     let infra = "elastos-server/src/server_infra.rs";
     let host = "elastos-server/src/provider_host.rs";
-    let runtime = "elastos-server/src/protected_content_runtime.rs";
+    let runtime = "elastos-server/src/protected_content_runtime/custody.rs";
     vec![
+        // Both direct callers of the custody spawn are custody.rs
+        // registrations that check nothing themselves.
         CallerPath {
             row_file: runtime,
-            row_function: "register_inactive_custody_provider",
-            caller_file: infra,
-            caller_function: "setup_server_infrastructure_impl",
-            check: Some(["verify_provider_", "binary(\"custody-provider\""].concat()),
+            row_function: "spawn_custody_provider",
+            caller_file: runtime,
+            caller_function: "register_custody_provider",
+            check: None,
         },
         CallerPath {
             row_file: runtime,
-            row_function: "register_inactive_custody_provider",
-            caller_file: host,
-            caller_function: "register",
+            row_function: "spawn_custody_provider",
+            caller_file: runtime,
+            caller_function: "register_custody_host_provider",
             check: None,
         },
         CallerPath {
@@ -1723,7 +1783,9 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
             ["&checked_native_provider", "(&path)"].concat(),
-            4,
+            // Upstream 2.0.2 removed the four legacy drm, rights, key and
+            // decrypt starts; decrypt and protect start in custody.rs.
+            0,
         ),
         (
             "elastos-server/src/server_infra.rs",
@@ -1838,15 +1900,30 @@ fn trust_column_counts_and_chokepoint_queue() {
     // The three carrier-service rows are a signed installed component,
     // checked at every start, so they leave none, never, other, and to_gate.
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
+    // The v2.0.2 sync: + launch_public_provider (n/a, components-json,
+    // at-every-start); the local Exit command and spawn() moved from
+    // none/never to release-signature/at-every-start.
+    // Merge 6: main's S6 moved the same two local Exit rows plus four more
+    // (probe_arm64_model_engine, generate_with_migration). The shared two
+    // count once: none 45 - 2 (sync) - 6 (main) + 2 (shared) = 39,
+    // release-signature 35 + 2 + 6 - 2 = 41, at-every-start 45 + 3 + 6 - 2 = 52,
+    // never 45 - 2 - 6 + 2 = 39, to_gate 28 - 2 - 6 + 2 = 22.
     // Archive extraction now uses the Rust tar reader; its host-process row is gone.
     // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
-    assert_eq!(columns.len(), 107);
-    assert_eq!(classes.get("n/a"), Some(&58));
+    // Merging main into the sync: base 107, + 1 (sync) - 1 (main's tar row) = 107.
+    // The two macos_start watcher rows and the watch child row supply no
+    // independent trust check: each has root none and verified_when never.
+    // Merge total: 106 base + 1 sync row + 3 main watcher rows = 110.
+    assert_eq!(columns.len(), 111);
+    assert_eq!(classes.get("n/a"), Some(&62));
+    // Post-sync worker merge: +1 caller-pinned worker row; its existing launch
+    // row moves from release-signature to caller-pinned-checksum. Total 111.
+    assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
     assert_eq!(classes.get("os-tool"), Some(&2));
     assert_eq!(classes.get("other"), Some(&34));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
-    assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
+    assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
     assert_eq!(
@@ -1855,12 +1932,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&39));
+        assert_eq!(roots.get("none"), Some(&42));
         assert_eq!(roots.get("release-signature"), Some(&40));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&44));
+        assert_eq!(roots.get("none"), Some(&47));
         assert_eq!(roots.get("release-signature"), Some(&35));
     }
     assert_eq!(
@@ -1868,17 +1945,18 @@ fn trust_column_counts_and_chokepoint_queue() {
         Some(&1)
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
+    assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&52));
+    assert_eq!(times.get("at-every-start"), Some(&53));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&47));
+        assert_eq!(times.get("at-every-start"), Some(&48));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&39));
+    assert_eq!(times.get("never"), Some(&42));
     assert_eq!(to_gate, 22);
 }
 

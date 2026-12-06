@@ -920,6 +920,7 @@ async function run() {
     resetDocumentsFixture();
     const manualPage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     trackPage(manualPage, consoleErrors, pageErrors, failedRequests, errorResponses);
+    await manualPage.clock.install();
     try {
       await manualPage.goto(`http://127.0.0.1:${port}/apps/documents/?home_origin=${encodeURIComponent("https://home.example")}#home_token=documents-layout-token`);
       await manualPage.locator('.document-list-item[data-doc-did="doc-beta"]').click();
@@ -976,22 +977,28 @@ async function run() {
 
       // New keeps an edited document too, and a new one is listed until saved.
       await manualPage.locator("#editor").fill("# Alpha\n\nAlso kept.");
+      await manualPage.clock.pauseAt(await manualPage.evaluate(() => Date.now() + 1000));
       await manualPage.locator("#new-document").click();
       // New focuses the title field on a short timer (documents.js
-      // startDraftDocument, 10 ms). A fill focuses and selects its field, then
-      // sends the text to whatever holds focus, so wait for the page's own
-      // focus step before filling: otherwise the body's text can land in the
-      // title and the draft is kept as "FreshA new idea.".
+      // startDraftDocument, 10 ms). The page clock is paused above, so that
+      // timer is still pending here: the wait checks the cleared fields only,
+      // and the steps below run the timer after the person focuses the editor.
       await manualPage.waitForFunction(() => document.getElementById("title-input")?.value === "" &&
-        document.getElementById("editor")?.value === "" && document.activeElement?.id === "title-input",
-        null, { timeout: BROWSER_WAIT_TIMEOUT_MS });
+        document.getElementById("editor")?.value === "", null, { timeout: BROWSER_WAIT_TIMEOUT_MS });
       assert(!(await manualPage.locator("#confirm-modal.open").count()), "New must not ask.");
       await manualPage.locator("#title-input").fill("Fresh");
-      await manualPage.locator("#editor").fill("A new idea.");
+      // A pending New focus action must respect the person's next input target.
+      await manualPage.locator("#editor").focus();
+      await manualPage.clock.runFor(20);
+      await manualPage.keyboard.insertText("A new idea.");
+      await manualPage.clock.resume();
+      assert(await manualPage.locator("#title-input").inputValue() === "Fresh" &&
+        await manualPage.locator("#editor").inputValue() === "A new idea.",
+        "New must keep body typing in the editor after the person focuses it.");
       // Beta keeps this draft only if the page already marks the new document
       // unsaved when it is clicked: keepUnsavedCurrent reads state.dirty. The
       // title and editor input handlers call setDirty in the same call that
-      // handles the typing, so both fills have set the Save button's
+      // handles the typing, so the fill and the typing have set the Save button's
       // has-unsaved class before this one-shot read. Read the page once here,
       // with no waiting, so the assertion below prints the title, body and
       // unsaved mark the page held when Beta was clicked. A timeout in the

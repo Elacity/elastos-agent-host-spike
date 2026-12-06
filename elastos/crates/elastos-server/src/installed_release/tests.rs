@@ -191,11 +191,21 @@ fn installed_release_cid_comes_from_verified_signed_head() {
 
 #[tokio::test]
 async fn signed_checked_provider_starts() {
+    let heavy = crate::test_support::enter_heavy_test().await;
     let (fixture, path, _) = start_fixture();
+    let fixture = std::sync::Arc::new(fixture);
     let checked = crate::binaries::checked_native_provider_with_data_dir(&fixture.data, &path);
-    let bridge = elastos_runtime::provider::ProviderBridge::spawn(&checked, Default::default())
-        .await
-        .unwrap();
+    let bridge = crate::test_support::on_provider_runtime(
+        elastos_runtime::provider::ProviderBridge::spawn(&checked, Default::default()),
+    )
+    .await
+    .unwrap();
+    let bridge = std::sync::Arc::new(bridge);
+    let settling = bridge.clone();
+    heavy.on_release(async move {
+        let _ = settling.shutdown().await;
+        drop(fixture);
+    });
     bridge.shutdown().await.unwrap();
 }
 

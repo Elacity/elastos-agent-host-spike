@@ -54,11 +54,7 @@ async fn open(
 }
 
 fn token_life(token: &str) -> (u64, u64) {
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(token)
-        .unwrap();
-    let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let payload = &envelope["payload"];
+    let payload = decode_home_launch_token_payload_for_test(token);
     (
         payload["iat"].as_u64().unwrap(),
         payload["exp"].as_u64().unwrap(),

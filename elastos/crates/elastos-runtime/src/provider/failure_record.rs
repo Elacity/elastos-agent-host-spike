@@ -41,12 +41,18 @@ fn apply_pre_fork_storage_swap(storage_root: &Path) {
 #[cfg(not(test))]
 fn apply_pre_fork_storage_swap(_storage_root: &Path) {}
 
+#[cfg(test)]
+thread_local! {
+    static OBSERVED_FORK_TID: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicI32>>> = const { std::cell::RefCell::new(None) };
+}
+
 const RECORD_LEN: usize = 12;
 const EXEC_TAG: u32 = 7;
 const DUP2_TAG: u32 = 8;
 const GROUP_TAG: u32 = 10;
 const WORKER_TAG: u32 = 11;
 const WORKER_PARENT_TAG: u32 = 12;
+const OWNER_DEATH_TAG: u32 = 13;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -92,6 +98,31 @@ pub(super) fn start(
     stdin_read: Option<i32>,
     stdout_write: Option<i32>,
 ) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
+    let (prepared, verified) = prepare(provider, admitted, checked, executable)?;
+    let _hold_verified = verified;
+    with_launch_fd(_hold_verified.fd(), || {
+        launch(
+            &prepared,
+            executable,
+            args,
+            NORMAL_TEST_HOOK,
+            LaunchStdio {
+                stdin: stdin_read,
+                stdout: stdout_write,
+                stderr: None,
+            },
+            None,
+        )
+    })
+    .map(|pid| (pid, _hold_verified))
+}
+
+fn prepare(
+    provider: RuntimeProviderId,
+    admitted: &AdmittedRights,
+    checked: super::CheckedDirectory<'_>,
+    executable: &CheckedExecutable,
+) -> Result<(preexec_installer::Prepared, PreparedExecutable), LaunchError> {
     // The NUL check is the before-fork reason this row names. It runs before
     // the executable check, which refuses a path that cannot be opened.
     let _path = CString::new(executable.path().as_os_str().as_bytes()).map_err(|_| {
@@ -133,22 +164,135 @@ pub(super) fn start(
     .map_err(LaunchError::BeforeFork)?;
     // A test may replace the opened directory after its identity is in the plan.
     apply_pre_fork_storage_swap(storage.path);
-    let _hold_verified = verified;
-    with_launch_fd(_hold_verified.fd(), || {
-        launch(
-            &prepared,
+    Ok((prepared, verified))
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct LaunchProbe {
+    stop_after_launch: bool,
+    fork_tid: Option<std::sync::Arc<std::sync::atomic::AtomicI32>>,
+}
+#[cfg(not(test))]
+#[derive(Default)]
+struct LaunchProbe {
+    _private: (),
+}
+#[cfg(test)]
+impl LaunchProbe {
+    fn observe(&self) {
+        OBSERVED_FORK_TID.with(|slot| *slot.borrow_mut() = self.fork_tid.clone());
+    }
+    fn stop(&self) -> bool {
+        self.stop_after_launch
+    }
+}
+#[cfg(not(test))]
+impl LaunchProbe {
+    fn observe(&self) {}
+    fn stop(&self) -> bool {
+        false
+    }
+}
+#[cfg(test)]
+fn note_fork_tid() {
+    OBSERVED_FORK_TID.with(|slot| {
+        if let Some(tid) = slot.borrow().as_ref() {
+            tid.store(
+                unsafe { libc::syscall(libc::SYS_gettid) } as i32,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+    });
+}
+#[cfg(not(test))]
+fn note_fork_tid() {}
+
+struct Job {
+    prepared: preexec_installer::Prepared,
+    verified: PreparedExecutable,
+    executable: CheckedExecutable,
+    args: Vec<CString>,
+    stdin: OwnedFd,
+    stdout: OwnedFd,
+    reply: std::sync::mpsc::SyncSender<Result<(libc::pid_t, PreparedExecutable), LaunchError>>,
+    probe: LaunchProbe,
+}
+
+static LAUNCHER: std::sync::OnceLock<Result<std::sync::mpsc::Sender<Job>, String>> =
+    std::sync::OnceLock::new();
+
+pub(super) fn start_generic(
+    provider: RuntimeProviderId,
+    admitted: &AdmittedRights,
+    checked: super::CheckedDirectory<'_>,
+    executable: CheckedExecutable,
+    args: Vec<CString>,
+    stdin: OwnedFd,
+    stdout: OwnedFd,
+) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
+    let executable = executable.require_private_copy();
+    let (prepared, verified) = prepare(provider, admitted, checked, &executable)?;
+    let launcher = LAUNCHER
+        .get_or_init(|| {
+            let (sender, jobs) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("confined-child-launcher".into())
+                .spawn(move || launcher_loop(jobs))
+                .map(|_| sender)
+                .map_err(|error| format!("child launcher refused: {error}"))
+        })
+        .as_ref()
+        .map_err(|error| LaunchError::BeforeFork(error.clone()))?;
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    launcher
+        .send(Job {
+            prepared,
+            verified,
             executable,
             args,
-            NORMAL_TEST_HOOK,
-            LaunchStdio {
-                stdin: stdin_read,
-                stdout: stdout_write,
-                stderr: None,
-            },
-            None,
-        )
-    })
-    .map(|pid| (pid, _hold_verified))
+            stdin,
+            stdout,
+            reply,
+            probe: LaunchProbe::default(),
+        })
+        .map_err(|_| LaunchError::BeforeFork("child launcher refused: launcher stopped".into()))?;
+    result
+        .recv()
+        .map_err(|_| LaunchError::BeforeFork("child launcher refused: reply closed".into()))?
+}
+
+fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
+    for job in jobs {
+        job.probe.observe();
+        let args: Vec<_> = job.args.iter().map(CString::as_c_str).collect();
+        let result = with_launch_fd(job.verified.fd(), || {
+            OWNER_DEATH.with(|armed| armed.set(true));
+            let result = launch(
+                &job.prepared,
+                &job.executable,
+                &args,
+                NORMAL_TEST_HOOK,
+                LaunchStdio {
+                    stdin: Some(job.stdin.as_raw_fd()),
+                    stdout: Some(job.stdout.as_raw_fd()),
+                    stderr: None,
+                },
+                None,
+            );
+            OWNER_DEATH.with(|armed| armed.set(false));
+            result
+        })
+        .map(|pid| (pid, job.verified));
+        // Release both child ends before returning the pid. EOF belongs to the owner.
+        drop((job.stdin, job.stdout));
+        if let Err(std::sync::mpsc::SendError(Ok((pid, _verified)))) = job.reply.send(result) {
+            reap_unconfined(pid);
+        }
+        if job.probe.stop() {
+            break;
+        }
+    }
 }
 
 /// Start a child whose Landlock plan and seccomp filter are already prepared.
@@ -192,6 +336,7 @@ fn directory_identity(path: &Path) -> Result<(u64, u64, OwnedFd), String> {
 }
 
 thread_local! {
+    static OWNER_DEATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LAUNCH_FD: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
 }
 
@@ -304,6 +449,9 @@ fn launch(
     stdio: LaunchStdio,
     data_dir: Option<&CStr>,
 ) -> Result<libc::pid_t, LaunchError> {
+    prepared
+        .confirm_storage_roots()
+        .map_err(LaunchError::BeforeFork)?;
     // One verify: with_launch_fd already checked a staged descriptor.
     let staged = LAUNCH_FD.with(|slot| slot.replace(-1));
     let held;
@@ -376,6 +524,9 @@ fn launch(
     let stderr_fd = stdio.stderr.unwrap_or_else(|| stderr_null.as_raw_fd());
     let armed_grandchild = armed_grandchild_bytes();
     let expected_parent = launch_parent(test_hook);
+    let owner_death = OWNER_DEATH.with(std::cell::Cell::get);
+    let owner_pid = unsafe { libc::getpid() };
+    note_fork_tid();
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         let error = std::io::Error::last_os_error();
@@ -448,6 +599,29 @@ fn launch(
                 pipe[1],
                 &error_record(DUP2_TAG, unsafe { *libc::__errno_location() }),
             );
+        }
+        if owner_death {
+            if unsafe {
+                libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            } != 0
+            {
+                write_record_and_exit(
+                    pipe[1],
+                    &error_record(OWNER_DEATH_TAG, unsafe { *libc::__errno_location() }),
+                );
+            }
+            if unsafe { libc::getppid() } != owner_pid {
+                unsafe {
+                    libc::raise(libc::SIGKILL);
+                    libc::_exit(127);
+                }
+            }
         }
         child_test_hook(test_hook, pipe[1]);
         if let Err(failure) =
@@ -770,6 +944,9 @@ fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> Strin
     let tag = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
     let index = u32::from_ne_bytes(bytes[4..8].try_into().unwrap());
     let errno = i32::from_ne_bytes(bytes[8..].try_into().unwrap());
+    if tag == OWNER_DEATH_TAG {
+        return format!("child start refused: PR_SET_PDEATHSIG failed with errno {errno}");
+    }
     if tag == EXEC_TAG {
         return format!("provider exec refused: execve failed with errno {errno}");
     }
@@ -807,6 +984,246 @@ mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn generic_fork_runs_on_the_launcher_and_launcher_exit_kills_child() {
+        use std::sync::{
+            atomic::{AtomicI32, Ordering},
+            mpsc, Arc,
+        };
+        let fixture = super::super::super::child::tests::Fixture::new();
+        let spec = fixture.spec();
+        let executable = spec.executable.require_private_copy();
+        let (prepared, verified) =
+            prepare(spec.provider, &spec.admitted, spec.root, &executable).unwrap();
+        let (sender, jobs) = mpsc::channel();
+        let (tid_sender, tid_receiver) = mpsc::sync_channel(1);
+        let caller_tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+        let launcher = std::thread::spawn(move || {
+            tid_sender
+                .send(unsafe { libc::syscall(libc::SYS_gettid) } as i32)
+                .unwrap();
+            launcher_loop(jobs);
+        });
+        let launcher_tid = tid_receiver.recv().unwrap();
+        let fork_tid = Arc::new(AtomicI32::new(0));
+        let (reply, result) = mpsc::sync_channel(1);
+        sender
+            .send(Job {
+                prepared,
+                verified,
+                executable,
+                args: spec.args,
+                stdin: spec.stdio.stdin,
+                stdout: spec.stdio.stdout,
+                reply,
+                probe: LaunchProbe {
+                    stop_after_launch: true,
+                    fork_tid: Some(fork_tid.clone()),
+                },
+            })
+            .ok()
+            .unwrap();
+        let (pid, _verified) = result.recv().unwrap().unwrap();
+        launcher.join().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if waited == 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, &mut status, 0);
+            }
+        }
+        assert_eq!(fork_tid.load(Ordering::SeqCst), launcher_tid);
+        assert_ne!(launcher_tid, caller_tid);
+        assert_eq!(waited, pid, "child survived the launcher thread");
+        assert!(libc::WIFSIGNALED(status));
+        assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+        std::thread::sleep(std::time::Duration::from_millis(4950));
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[test]
+    fn generic_exec_uses_the_checked_copy_after_the_source_changes() {
+        use sha2::{Digest, Sha256};
+        let fixture = super::super::super::child::tests::Fixture::new();
+        let spec = fixture.spec();
+        let executable = spec.executable.require_private_copy();
+        let expected = Sha256::digest(std::fs::read(executable.path()).unwrap());
+        let (prepared, verified) =
+            prepare(spec.provider, &spec.admitted, spec.root, &executable).unwrap();
+        std::fs::write(executable.path(), b"planted replacement").unwrap();
+        let (sender, jobs) = std::sync::mpsc::channel();
+        let launcher = std::thread::spawn(move || launcher_loop(jobs));
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        sender
+            .send(Job {
+                prepared,
+                verified,
+                executable,
+                args: spec.args,
+                stdin: spec.stdio.stdin,
+                stdout: spec.stdio.stdout,
+                reply,
+                probe: LaunchProbe::default(),
+            })
+            .ok()
+            .unwrap();
+        let (pid, verified) = result.recv().unwrap().unwrap();
+        let actual = std::fs::metadata(format!("/proc/{pid}/exe")).unwrap();
+        let held = std::fs::metadata(format!("/proc/self/fd/{}", verified.fd())).unwrap();
+        let actual_digest = Sha256::digest(std::fs::read(format!("/proc/{pid}/exe")).unwrap());
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        let mut status = 0;
+        while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                panic!("waitpid failed");
+            }
+        }
+        drop(sender);
+        launcher.join().unwrap();
+        assert_eq!((actual.dev(), actual.ino()), (held.dev(), held.ino()));
+        assert_eq!(actual_digest, expected);
+    }
+
+    #[test]
+    fn generic_swapped_storage_refuses_without_a_pid() {
+        let fixture = super::super::super::child::tests::Fixture::new();
+        let spec = fixture.spec();
+        let canary = spec.root.path.with_file_name("canary");
+        std::fs::create_dir(&canary).unwrap();
+        set_pre_fork_storage_swap(Some(canary));
+        match start_generic(
+            spec.provider,
+            &spec.admitted,
+            spec.root,
+            spec.executable,
+            spec.args,
+            spec.stdio.stdin,
+            spec.stdio.stdout,
+        ) {
+            Err(LaunchError::BeforeFork(reason)) => {
+                assert!(
+                    reason.contains("STORAGE_ROOT") && reason.contains("before fork"),
+                    "{reason}"
+                );
+            }
+            Ok((pid, _verified)) => {
+                reap_unconfined(pid);
+                panic!("stale storage started a child");
+            }
+            Err(error) => panic!("stale storage must be refused before fork: {error:?}"),
+        }
+    }
+
+    #[test]
+    fn generic_swapped_storage_refuses_before_fork() {
+        let fixture = super::super::super::child::tests::Fixture::new();
+        let spec = fixture.spec();
+        let canary = spec.root.path.with_file_name("canary");
+        std::fs::create_dir(&canary).unwrap();
+        std::fs::write(canary.join("kept"), b"kept").unwrap();
+        std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = std::fs::symlink_metadata(&canary).unwrap();
+        set_pre_fork_storage_swap(Some(canary));
+        let result = start_generic(
+            spec.provider,
+            &spec.admitted,
+            spec.root,
+            spec.executable,
+            spec.args,
+            spec.stdio.stdin,
+            spec.stdio.stdout,
+        );
+        match result {
+            Err(LaunchError::BeforeFork(reason)) => {
+                assert!(
+                    reason.contains("STORAGE_ROOT") && reason.contains("before fork"),
+                    "{reason}"
+                );
+            }
+            Ok((pid, _verified)) => {
+                reap_unconfined(pid);
+                panic!("stale storage started a child with PID {pid}");
+            }
+            Err(error) => panic!("stale storage must be refused with zero PIDs: {error:?}"),
+        }
+        assert_eq!(std::fs::read(spec.root.path.join("kept")).unwrap(), b"kept");
+        let after = std::fs::symlink_metadata(spec.root.path).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(after.permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn generic_failed_install_refuses_and_reaps_its_pid() {
+        let fixture = super::super::super::child::tests::Fixture::new();
+        let spec = fixture.spec();
+        let executable = spec.executable.require_private_copy();
+        let (mut prepared, verified) =
+            prepare(spec.provider, &spec.admitted, spec.root, &executable).unwrap();
+        prepared.drop_held_for_test(0);
+        let (sender, jobs) = std::sync::mpsc::channel();
+        let launcher = std::thread::spawn(move || launcher_loop(jobs));
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        sender
+            .send(Job {
+                prepared,
+                verified,
+                executable,
+                args: spec.args,
+                stdin: spec.stdio.stdin,
+                stdout: spec.stdio.stdout,
+                reply,
+                probe: LaunchProbe::default(),
+            })
+            .ok()
+            .unwrap();
+        drop(sender);
+        let result = result.recv().unwrap();
+        launcher.join().unwrap();
+        let (pid, reason) = expect_child_refusal(result);
+        assert!(reason.contains("landlock install refused"), "{reason}");
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    fn expect_child_refusal(
+        result: Result<(libc::pid_t, PreparedExecutable), LaunchError>,
+    ) -> (libc::pid_t, String) {
+        match result {
+            Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
+            Err(error) => panic!("the installed rule must refuse after fork: {error:?}"),
+            Ok((pid, _verified)) => {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                let mut status = 0;
+                while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                        break;
+                    }
+                }
+                panic!("the broken install unexpectedly started pid {pid}");
+            }
+        }
+    }
 
     fn static_elf_header() -> [u8; 64] {
         let mut header = [0u8; 64];
@@ -921,6 +1338,28 @@ mod tests {
         );
         assert!(
             matches!(result, Err(LaunchError::BeforeFork(ref reason)) if reason == "landlock probe refused: PROVIDER_EXECUTABLE path contains NUL")
+        );
+    }
+
+    #[test]
+    fn owner_death_and_worker_isolation_have_distinct_reports() {
+        assert_eq!(
+            decode(&error_record(OWNER_DEATH_TAG, libc::EPERM), None),
+            format!(
+                "child start refused: PR_SET_PDEATHSIG failed with errno {}",
+                libc::EPERM
+            )
+        );
+        assert_eq!(
+            decode(&error_record(WORKER_TAG, libc::EPERM), None),
+            format!(
+                "worker start is refused: launch isolation failed with errno {}",
+                libc::EPERM
+            )
+        );
+        assert_eq!(
+            decode(&error_record(WORKER_PARENT_TAG, 0), None),
+            "worker start is refused: the launch parent exited"
         );
     }
 

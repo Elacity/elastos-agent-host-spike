@@ -4300,10 +4300,12 @@ async fn test_browser_provider_crash_blocks_until_terminal_proof_then_allows_new
 async fn test_browser_personal_sign_queues_wallet_inbox_approval() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
-    let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let browser_token =
+        projection_launch_token_for_authority_context(dir.path(), BROWSER_CAPSULE_ID, &authority);
     let browser_wallet_authority =
         runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &browser_token);
-    let inbox_token = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let inbox_token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
     let address = "0x1111111111111111111111111111111111111111";
     let account_id = format!("wallet:eip155:1:{address}");
     let provider = MockWalletProvider {
@@ -4322,6 +4324,7 @@ async fn test_browser_personal_sign_queues_wallet_inbox_approval() {
         })]),
         approvals: TokioMutex::default(),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let (state, wallet_provider) =
         wallet_test_state_with_recording_provider(dir.path(), provider).await;
@@ -4395,7 +4398,7 @@ async fn test_browser_personal_sign_queues_wallet_inbox_approval() {
     assert_eq!(inbox_json["notifications"]["attention_count"], 1);
     assert_eq!(
         home_entries_of_kind(&inbox_json["notifications"], "wallet_approval_request")[0]["title"],
-        "Browser signature request"
+        "Sign a message"
     );
 }
 
@@ -4403,8 +4406,10 @@ async fn test_browser_personal_sign_queues_wallet_inbox_approval() {
 async fn test_browser_typed_data_sign_queues_wallet_inbox_approval() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
-    let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
-    let inbox_token = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let browser_token =
+        projection_launch_token_for_authority_context(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let inbox_token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
     let address = "0x1111111111111111111111111111111111111111";
     let account_id = format!("wallet:eip155:20:{address}");
     let provider = MockWalletProvider {
@@ -4423,6 +4428,7 @@ async fn test_browser_typed_data_sign_queues_wallet_inbox_approval() {
         })]),
         approvals: TokioMutex::default(),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app = gateway_router(wallet_test_state_with_provider(dir.path(), provider).await);
     let typed_data = json!({
@@ -4496,7 +4502,7 @@ async fn test_browser_typed_data_sign_queues_wallet_inbox_approval() {
     assert_eq!(inbox_json["notifications"]["attention_count"], 1);
     assert_eq!(
         home_entries_of_kind(&inbox_json["notifications"], "wallet_approval_request")[0]["title"],
-        "Browser typed data signature request"
+        "Sign typed data"
     );
 }
 
@@ -4606,6 +4612,7 @@ async fn browser_wallet_read_timeout_test_state(
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -4667,6 +4674,7 @@ async fn verify_browser_wallet_read_timeout_boundary(delay_wallet_refresh: bool)
         })]),
         approvals: TokioMutex::default(),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     });
     let chain: Arc<dyn Provider> = Arc::new(MockChainProvider);
     let delayed = Arc::new(DelayedFirstRawProvider::new(if delay_wallet_refresh {
@@ -4776,6 +4784,7 @@ async fn test_browser_chain_reads_route_through_chain_provider_without_inbox_app
         })]),
         approvals: TokioMutex::default(),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let (state, wallet_provider) =
         wallet_chain_test_state_with_recording_wallet_provider(dir.path(), provider).await;
@@ -5083,10 +5092,12 @@ async fn test_browser_chain_reads_route_through_chain_provider_without_inbox_app
 async fn test_browser_eth_send_transaction_queues_wallet_inbox_approval() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
-    let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let browser_token =
+        projection_launch_token_for_authority_context(dir.path(), BROWSER_CAPSULE_ID, &authority);
     let browser_wallet_authority =
         runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &browser_token);
-    let inbox_token = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let inbox_token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
     let address = "0x1111111111111111111111111111111111111111";
     let account_id = format!("wallet:eip155:20:{address}");
     let provider = MockWalletProvider {
@@ -5104,6 +5115,7 @@ async fn test_browser_eth_send_transaction_queues_wallet_inbox_approval() {
         })]),
         approvals: TokioMutex::default(),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let (state, wallet_provider) =
         wallet_chain_test_state_with_recording_wallet_provider(dir.path(), provider).await;
@@ -5186,7 +5198,7 @@ async fn test_browser_eth_send_transaction_queues_wallet_inbox_approval() {
     assert_eq!(inbox_json["notifications"]["attention_count"], 1);
     assert_eq!(
         home_entries_of_kind(&inbox_json["notifications"], "wallet_approval_request")[0]["title"],
-        "Transaction approval request"
+        "Send transaction"
     );
 }
 
@@ -5213,6 +5225,7 @@ async fn test_browser_eth_send_transaction_allows_external_connector_approval() 
         })]),
         approvals: TokioMutex::default(),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app =
         gateway_router(wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await);
@@ -5328,6 +5341,7 @@ async fn test_browser_wallet_approval_status_returns_completed_signature() {
             origin,
         )]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app = gateway_router(wallet_test_state_with_provider(dir.path(), provider).await);
     let query = url::form_urlencoded::Serializer::new(String::new())
@@ -5506,6 +5520,7 @@ async fn test_browser_completed_transaction_approval_broadcasts_through_chain_pr
             "Browser page requests eth_sendTransaction on esc-mainnet",
         )]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app =
         gateway_router(wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await);
@@ -5627,6 +5642,7 @@ async fn test_browser_transaction_broadcast_record_failure_does_not_rebroadcast_
             "Browser page requests eth_sendTransaction on esc-mainnet; record-fails",
         )]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app =
         gateway_router(wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await);
@@ -5704,6 +5720,7 @@ async fn test_browser_uncertain_broadcast_reconciles_by_wallet_hash_without_rebr
             "Browser uncertain broadcast recovery",
         )]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let state = wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await;
     let app = gateway_router(state.clone());
@@ -5779,6 +5796,7 @@ async fn test_browser_chain_provider_unavailable_recovers_after_restart_without_
         accounts: TokioMutex::default(),
         approvals: TokioMutex::new(vec![approval.clone()]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let unavailable_app =
         gateway_router(wallet_test_state_with_provider(dir.path(), unavailable_provider).await);
@@ -5808,6 +5826,7 @@ async fn test_browser_chain_provider_unavailable_recovers_after_restart_without_
         accounts: TokioMutex::default(),
         approvals: TokioMutex::new(vec![approval]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let restarted_app = gateway_router(
         wallet_chain_test_state_with_wallet_provider(dir.path(), restarted_provider).await,
@@ -5862,6 +5881,7 @@ async fn test_browser_stale_wallet_operation_binding_is_rejected_before_broadcas
         accounts: TokioMutex::default(),
         approvals: TokioMutex::new(vec![approval]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app =
         gateway_router(wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await);
@@ -5910,6 +5930,7 @@ async fn test_browser_indeterminate_broadcast_never_rebroadcasts_without_chain_e
             "Browser indeterminate broadcast",
         )]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app =
         gateway_router(wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await);
@@ -5962,6 +5983,7 @@ async fn test_browser_wallet_hash_mismatch_fails_before_chain_dispatch() {
             "Browser receipt mismatch",
         )]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app =
         gateway_router(wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await);
@@ -6009,6 +6031,7 @@ async fn test_browser_audit_failure_is_pending_and_retry_does_not_rebroadcast() 
             "Browser audit-fails once",
         )]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app =
         gateway_router(wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await);
@@ -6122,6 +6145,7 @@ async fn external_browser_transaction_app(
             }
         })]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     (
         gateway_router(wallet_chain_test_state_with_wallet_provider(data_dir, provider).await),
@@ -6153,6 +6177,7 @@ async fn test_browser_requested_audit_failure_prevents_managed_chain_dispatch() 
             "Browser requested-audit-fails",
         )]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app =
         gateway_router(wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await);
@@ -6289,6 +6314,52 @@ async fn test_browser_external_transaction_remains_indeterminate_without_chain_e
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(String::from_utf8_lossy(&body).contains("never rebroadcasts"));
     }
+}
+
+/// A connector broadcasts through its own RPC, so the hash it returns can
+/// reach the Chain's sources seconds later. That first answer is "not yet":
+/// the creator and buyer paths wait on it, and asking again completes the
+/// same transaction.
+#[tokio::test]
+async fn test_browser_external_transaction_seen_late_by_the_chain_completes_on_the_next_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let transaction_hash = "0x9999999999999999999999999999999999999999999999999999999999999999";
+    let (app, browser_token, request_id) = external_browser_transaction_app(
+        dir.path(),
+        transaction_hash,
+        "Browser external transaction seen late by the Chain",
+    )
+    .await;
+    let broadcast = || {
+        app.clone().oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/browser/wallet/broadcast-transaction")
+                .header("x-elastos-home-token", browser_token.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"request_id":"{request_id}"}}"#)))
+                .unwrap(),
+        )
+    };
+
+    hide_mock_chain_transaction(transaction_hash, true);
+    let response = broadcast().await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let error = (status, String::from_utf8_lossy(&body).into_owned());
+    assert!(chain_has_not_seen_transaction(&error), "{error:?}");
+
+    hide_mock_chain_transaction(transaction_hash, false);
+    let response = broadcast().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["transaction_hash"], transaction_hash);
+    assert_eq!(payload["completion_status"], "complete");
 }
 
 #[tokio::test]
@@ -8585,6 +8656,7 @@ async fn test_browser_net_provider_fails_closed_without_adapter_provider() {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(dir.path()),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: dir.path().to_path_buf(),
         data_dir: dir.path().to_path_buf(),
@@ -8749,9 +8821,12 @@ async fn test_raw_browser_engine_and_exit_provider_proxy_routes_are_unavailable(
 async fn test_browser_account_access_creates_review_only_inbox_handoff_without_disclosure() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
-    let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
-    let wallet_token = app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &authority);
-    let inbox_token = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let browser_token =
+        projection_launch_token_for_authority_context(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let wallet_token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let inbox_token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
     let address = "0x1111111111111111111111111111111111111111";
     let account_id = format!("wallet:eip155:20:{address}");
     let provider = MockWalletProvider {
@@ -8770,6 +8845,7 @@ async fn test_browser_account_access_creates_review_only_inbox_handoff_without_d
         })]),
         approvals: TokioMutex::default(),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app = gateway_router(wallet_test_state_with_provider(dir.path(), provider).await);
     let response = app
@@ -8889,7 +8965,10 @@ async fn test_browser_account_access_creates_review_only_inbox_handoff_without_d
         .iter()
         .find(|entry| entry["kind"] == "wallet_approval_request")
         .unwrap();
-    assert_eq!(notification["title"], "Browser account access request");
+    assert_eq!(
+        notification["title"],
+        "Share your wallet address with this site"
+    );
     assert_eq!(
         notification["action_ref"]["action_id"],
         format!("wallet-review-request:{request_id}")
@@ -8942,6 +9021,7 @@ async fn test_browser_account_access_creates_review_for_connector_account() {
         })]),
         approvals: TokioMutex::default(),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app = gateway_router(wallet_test_state_with_provider(dir.path(), provider).await);
     let response = app
@@ -8985,8 +9065,10 @@ async fn test_browser_account_access_uses_selected_connector_when_managed_accoun
 {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
-    let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
-    let wallet_token = app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let browser_token =
+        projection_launch_token_for_authority_context(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let wallet_token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
     let managed_address = "0x1111111111111111111111111111111111111111";
     let connector_address = "0x3333333333333333333333333333333333333333";
     let managed_account_id = format!("wallet:eip155:20:{managed_address}");
@@ -9026,6 +9108,7 @@ async fn test_browser_account_access_uses_selected_connector_when_managed_accoun
             "account_id": connector_account_id,
             "set_at": crate::auth::now_ts()
         })]),
+        ..MockWalletProvider::default()
     };
     let app = gateway_router(wallet_test_state_with_provider(dir.path(), provider).await);
     let response = app
@@ -9106,6 +9189,7 @@ async fn test_browser_account_access_status_returns_only_exact_origin_bound_gran
         accounts: TokioMutex::default(),
         approvals: TokioMutex::new(vec![exact, tampered]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app = gateway_router(wallet_test_state_with_provider(dir.path(), provider).await);
     let query = url::form_urlencoded::Serializer::new(String::new())
@@ -9200,6 +9284,7 @@ async fn test_browser_account_access_status_reads_the_clock_once_under_a_step() 
         accounts: TokioMutex::default(),
         approvals: TokioMutex::new(vec![exact]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app = gateway_router(wallet_test_state_with_provider(dir.path(), provider).await);
     let query = url::form_urlencoded::Serializer::new(String::new())
@@ -11180,21 +11265,19 @@ async fn browser_internet_end_accepts_only_its_home_launched_browser_frame() {
 
     // Age the real Home projection using this isolated fixture's signing key.
     let codec = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let mut envelope: Value = serde_json::from_slice(&codec.decode(&browser).unwrap()).unwrap();
+    let mut payload = decode_home_launch_token_payload_for_test(&browser);
     let now = now_ts();
-    envelope["payload"]["iat"] = json!(now - HOME_LAUNCH_TOKEN_TTL_SECS - 1);
-    envelope["payload"]["exp"] = json!(now - 1);
+    payload["iat"] = json!(now - HOME_LAUNCH_TOKEN_TTL_SECS - 1);
+    payload["exp"] = json!(now - 1);
     let (key, _) = elastos_identity::load_or_create_did(dir.path()).unwrap();
-    let (signature, signer) = crate::crypto::domain_separated_sign(
-        &key,
-        HOME_LAUNCH_TOKEN_DOMAIN,
-        serde_json::to_string(&envelope["payload"])
-            .unwrap()
-            .as_bytes(),
+    let expired = codec.encode(
+        crate::signature_envelope::sign_envelope(
+            &key,
+            &serde_json::to_vec(&payload).unwrap(),
+            HOME_LAUNCH_TOKEN_DOMAIN,
+        )
+        .unwrap(),
     );
-    envelope["signature"] = json!(signature);
-    envelope["signer_did"] = json!(signer);
-    let expired = codec.encode(serde_json::to_vec(&envelope).unwrap());
     assert_eq!(
         require_carried_home_launch_token(dir.path(), &expired, &[BROWSER_CAPSULE_ID])
             .unwrap_err()
@@ -12081,6 +12164,104 @@ async fn browser_internet_summary_never_creates_or_renews_a_request() {
 }
 
 #[tokio::test]
+async fn browser_internet_expired_request_keeps_inbox_allow_with_fresh_passkey() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let browser = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &owner);
+    let inbox = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &owner);
+    let app = gateway_router(internet_test_state(dir.path()));
+    let (_, pending) = internet_route(
+        &app,
+        &browser,
+        "/api/apps/browser/internet",
+        Some(json!({"action":"request"})),
+    )
+    .await;
+    let old_step = gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
+        dir.path(),
+        &inbox,
+        INBOX_CAPSULE_ID,
+        "browser.internet.grant",
+        &pending["request"],
+    )
+    .unwrap();
+    let path = dir.path().join("browser-internet.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["expires_at"] = json!(0);
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let (_, summary) = internet_route(&app, &inbox, "/api/apps/inbox/summary", None).await;
+    let entry = summary["notifications"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "browser-internet:permission")
+        .expect("expired Browser request keeps an Allow entry in Inbox");
+    assert_eq!(entry["kind"], "browser_internet_decision");
+    assert_eq!(entry["action_ref"]["action_id"], "browser-internet-request");
+    assert_eq!(summary["notifications"]["unread_count"], 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        record,
+        "reading Inbox does not renew the request"
+    );
+    let old_action = format!(
+        "browser-internet-allow:{}",
+        pending["request"]["request_id"].as_str().unwrap()
+    );
+    let (status, _) = internet_route(
+        &app,
+        &inbox,
+        "/api/apps/inbox/actions",
+        Some(json!({"action_id":old_action,"step_up_token":old_step})),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "expiry still blocks the old Allow");
+    let (_, fresh) = internet_route(
+        &app,
+        &inbox,
+        "/api/apps/browser/internet",
+        Some(json!({"action":"request"})),
+    )
+    .await;
+    assert_ne!(
+        fresh["request"]["request_id"],
+        pending["request"]["request_id"]
+    );
+    let action = format!(
+        "browser-internet-allow:{}",
+        fresh["request"]["request_id"].as_str().unwrap()
+    );
+    let (status, _) = internet_route(
+        &app,
+        &inbox,
+        "/api/apps/inbox/actions",
+        Some(json!({"action_id":action})),
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "fresh Allow still requires a passkey"
+    );
+    let step = gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
+        dir.path(),
+        &inbox,
+        INBOX_CAPSULE_ID,
+        "browser.internet.grant",
+        &fresh["request"],
+    )
+    .unwrap();
+    let (status, result) = internet_route(
+        &app,
+        &inbox,
+        "/api/apps/inbox/actions",
+        Some(json!({"action_id":action,"step_up_token":step})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+}
+
+#[tokio::test]
 async fn browser_internet_grant_identifies_the_answered_request_for_continuation() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
@@ -12210,4 +12391,235 @@ async fn browser_internet_inbox_manages_exact_grant_and_optional_app() {
         .unwrap()
         .iter()
         .any(|e| e["id"] == "browser-internet:permission"));
+}
+
+#[tokio::test]
+async fn browser_home_renewal_keeps_launch_page_and_close_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let state = browser_engine_attached_test_state(dir.path()).await;
+    let manifest_path = dir.path().join("capsules/browser/capsule.json");
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["type"] = json!("web-projection");
+    manifest["runtime_abi"] = json!("elastos.runtime-projection/v1");
+    manifest["bus_contract"] = json!("elastos.runtime-projection/v1");
+    manifest["execution"] = json!("web-projection");
+    manifest["projections"] = json!(["web"]);
+    std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let home = app_token_for_authority(dir.path(), HOME_CAPSULE_ID, &authority);
+    let browser_instance = "browser:0123456789abcdef0123456789abcdef";
+    // Browser launches use a supported host explicitly; this test runs on Linux x86-64 too.
+    let launch_app = Router::new()
+        .route(
+            "/api/apps/home/launch",
+            axum::routing::post(|state, headers, input| async move {
+                home_launch(state, headers, input, "darwin-arm64").await
+            }),
+        )
+        .with_state(state.clone());
+    let app = gateway_router(state);
+    async fn launch(app: &Router, home: &str, previous: Option<&str>) -> String {
+        let mut request = test_browser_request("localhost:61180", "http://localhost:61180")
+            .method("POST")
+            .uri("/api/apps/home/launch")
+            .header("x-elastos-home-token", home)
+            .header(CONTENT_TYPE, "application/json");
+        if let Some(previous) = previous {
+            request = request.header("x-elastos-browser-renew-token", previous);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                request
+                    .body(Body::from(json!({"target":"browser"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 32768)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        body["route"]
+            .as_str()
+            .unwrap()
+            .split("#home_token=")
+            .nth(1)
+            .unwrap()
+            .to_string()
+    }
+    let owner_token = launch(&launch_app, &home, None).await;
+    let opened = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/browser/open")
+                .header("x-elastos-home-token", &owner_token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "url": "glidefinance.io",
+                        "reason": "Browser refresh recovery",
+                        "browser_instance": browser_instance,
+                        "viewport": {"width": 900, "height": 520},
+                        "display_mode": "webrtc_remote_display",
+                        "guarantee_level": "mechanism_microvm"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let opened_status = opened.status();
+    let opened_body = axum::body::to_bytes(opened.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        opened_status,
+        StatusCode::OK,
+        "Browser open failed: {}",
+        String::from_utf8_lossy(&opened_body)
+    );
+    let opened: serde_json::Value = serde_json::from_slice(&opened_body).unwrap();
+    let page_id = opened["engine_page"]["page_id"].as_str().unwrap();
+    let cleanup_id = browser_cleanup_id(&opened);
+
+    let refreshed_token = launch(&launch_app, &home, Some(&owner_token)).await;
+    assert_ne!(
+        owner_token, refreshed_token,
+        "the credential changes even within the same second"
+    );
+    let launch_id = |token: &str| {
+        runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, token)
+            .verified_context()
+            .launch_id()
+            .to_string()
+    };
+    assert_eq!(
+        launch_id(&owner_token),
+        launch_id(&refreshed_token),
+        "renewal preserves the page, Internet-use and cleanup owner"
+    );
+    for (method, suffix, body) in [
+        ("GET", "status", None),
+        ("POST", "heartbeat", Some(json!({}))),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .method(method)
+                    .uri(format!("/api/apps/browser/pages/{page_id}/{suffix}"))
+                    .header("x-elastos-home-token", &refreshed_token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(body.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "renewed {suffix}");
+    }
+    let foreign_token = launch(&launch_app, &home, None).await;
+    let foreign = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/browser/summary?browser_instance=browser%3Afedcba9876543210fedcba9876543210")
+                .header("x-elastos-home-token", foreign_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), StatusCode::OK);
+    let foreign: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(foreign.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(foreign["sessions"]["recoverable_page"].is_null());
+
+    let summary = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri(format!(
+                    "/api/apps/browser/summary?browser_instance={browser_instance}"
+                ))
+                .header("x-elastos-home-token", refreshed_token.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.status(), StatusCode::OK);
+    let summary: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(summary.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary["sessions"]["recoverable_page"]["state"], "active");
+    assert_eq!(summary["sessions"]["recoverable_page"]["page_id"], page_id);
+    assert_eq!(
+        summary["sessions"]["recoverable_page"]["cleanup"]["id"],
+        cleanup_id
+    );
+
+    let wrong_instance_close = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri(format!("/api/apps/browser/pages/{page_id}/close"))
+                .header("x-elastos-home-token", refreshed_token.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(browser_close_body_with_instance(
+                    cleanup_id,
+                    Some("browser:fedcba9876543210fedcba9876543210"),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_instance_close.status(), StatusCode::NOT_FOUND);
+    assert_eq!(browser_page_session_count(dir.path()).await, 1);
+
+    let close = app
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri(format!("/api/apps/browser/pages/{page_id}/close"))
+                .header("x-elastos-home-token", refreshed_token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(browser_close_body_with_instance(
+                    cleanup_id,
+                    Some(browser_instance),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(close.status(), StatusCode::OK);
+    let close: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(close.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(close["browser_instance"], browser_instance);
+    assert_eq!(browser_page_session_count(dir.path()).await, 0);
+    assert_eq!(browser_engine_cleanup_obligation_count(dir.path()).await, 0);
+    assert_eq!(browser_stream_cleanup_obligation_count(dir.path()).await, 0);
 }

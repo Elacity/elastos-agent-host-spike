@@ -27,10 +27,11 @@ members = [
     "capsules/shell",
     "capsules/localhost-provider",
 ]
+exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "2.0.1"
+version = "2.0.2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/elastos/elastos-runtime"
@@ -38,11 +39,24 @@ rust-version = "1.95"
 
 [profile.dev]
 opt-level = 0
-debug = "line-tables-only"    # Enough for backtraces, ~60% less artifact size
+# Matches [profile.test] below so a nested `cargo rustc` (dev) reuses the artifacts `cargo test`
+# built; the linked-start fixtures assert that reuse. See the [profile.test] note for why it is off.
+debug = false
 
 [profile.dev.package."*"]
 opt-level = 1                 # Optimize deps (compiled once, run many times)
 
 [profile.test]
 opt-level = 0
-debug = "line-tables-only"
+# No test debuginfo: the elastos-server lib-test compile otherwise peaks at the 16 GB CI runner limit
+# (measured 6 Dec 2026: lint unsupported-OS step 14.9 -> 14.3 GB anon, cap hits 882 -> 0; workspace
+# --no-run 17.7 -> 14.5 GB). Assert locations come from file!/line!, not debuginfo; no CI job reads it.
+debug = false
+
+[patch.crates-io]
+# Address-discovery connections use no QUIC datagrams.
+# See vendor/iroh-relay/ELASTOS-PATCH.md.
+iroh-relay = { path = "vendor/iroh-relay" }
+
+# Preserve gossip discovery behind Runtime's received-address pin filter.
+iroh-gossip = { path = "vendor/iroh-gossip" }

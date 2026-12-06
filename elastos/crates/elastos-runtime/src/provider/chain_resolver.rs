@@ -5,7 +5,8 @@
 //! symlink is followed, which is what macOS's `/etc/resolv.conf` is. When the
 //! identity changed, the running helper is killed and `spawn_path_allow` starts
 //! another with the same component key, authority, binary, and data directory.
-//! The config is the last Init the helper accepted. The new helper is kept
+//! The new helper starts from the first Init the live helper accepted and
+//! replays the later ones it kept (`InitLog`). The new helper is kept
 //! beside the bridge the caller already holds. The fence is that same start.
 //! One observed identity restarts at most once. The dispatch that saw the
 //! change before sending uses the replacement. An in-flight call ends with
@@ -23,6 +24,101 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub(super) const CHAIN_RESOLVER_CHANGED: &str = "chain_resolver_changed";
 pub(super) const CHAIN_IS_OFF: &str = "chain is off";
+
+/// Raw follow-up Inits a restart replays after the saved config, in order.
+/// One more than this and the next restart fails closed: chain is off.
+const MAX_REPLAYED_INITS: usize = 8;
+
+/// The saved config with the refresh `raw` folded in, when one Init gives a
+/// fresh helper exactly what the live helper holds after the saved Init and
+/// then `raw`. Only a refresh whose `extra` names nothing but the Runtime
+/// issuer and a protected-content network folds: chain-provider's Init sets
+/// a protected network beside the networks it keeps, and replaces the issuer,
+/// clearing it when the Init names none. `None` for everything else (a flat
+/// Init, `networks`, `operator_settings`, any other key) and for a result a
+/// fresh helper refuses (full `networks` beside a protected network, or a
+/// protected network without an issuer); the caller replays `raw` instead.
+fn refreshed_extra(
+    stored: &serde_json::Value,
+    raw: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    const ISSUER: &str = "protected_content_runtime_issuer";
+    const PROTECTED: &str = "protected_content_network";
+    let named = raw.get("extra")?.as_object()?;
+    if raw.get("networks").is_some() || named.keys().any(|key| key != ISSUER && key != PROTECTED) {
+        return None;
+    }
+    let mut held = match stored {
+        serde_json::Value::Object(held) => held.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if let Some(network) = named.get(PROTECTED) {
+        held.insert(PROTECTED.to_string(), network.clone());
+    }
+    match named.get(ISSUER) {
+        Some(issuer) => {
+            held.insert(ISSUER.to_string(), issuer.clone());
+        }
+        None => {
+            held.remove(ISSUER);
+        }
+    }
+    let present = |key: &str| held.get(key).is_some_and(|value| !value.is_null());
+    if present(PROTECTED) && (present("networks") || !present(ISSUER)) {
+        return None;
+    }
+    Some(serde_json::Value::Object(held))
+}
+
+/// Every Init the live helper accepted, in order: the spawn Init first, then
+/// each later Init (typed or raw) that does not fold into it. A restart
+/// starts the helper with `first` and replays `rest`.
+struct InitLog {
+    first: ProviderConfig,
+    rest: Vec<serde_json::Value>,
+    /// More than `MAX_REPLAYED_INITS` kept: the next restart fails closed.
+    overflowed: bool,
+}
+
+impl InitLog {
+    /// One accepted Init joins the log. It folds into `first` only while
+    /// nothing is kept after it and `refreshed_extra` proves one Init holds
+    /// the result; otherwise it is kept, in order, up to the bound.
+    fn push(&mut self, raw: &serde_json::Value) {
+        if self.rest.is_empty() {
+            if let Some(extra) = refreshed_extra(&self.first.extra, raw) {
+                self.first.extra = extra;
+                return;
+            }
+        }
+        if self.rest.len() >= MAX_REPLAYED_INITS {
+            self.overflowed = true;
+            tracing::warn!("chain Init not kept for replay: the next restart leaves chain off");
+        } else {
+            self.rest.push(raw.clone());
+        }
+    }
+}
+
+/// Sends each kept Init to a restarted helper, in order, each bounded like
+/// the start Init. A refused, failed or late one ends the restart: the caller
+/// shuts the helper down.
+async fn replay_inits(
+    bridge: &ProviderBridge,
+    inits: &[serde_json::Value],
+) -> Result<(), BridgeError> {
+    for config in inits {
+        let request = serde_json::json!({"op": "init", "config": replay_config(config)});
+        let answer =
+            tokio::time::timeout(super::bridge::INIT_TIMEOUT, bridge.send_raw_line(request))
+                .await
+                .map_err(|_| BridgeError::Timeout)??;
+        if answer["status"] != "ok" {
+            return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResolverIdentity {
@@ -50,13 +146,91 @@ pub(super) fn resolv_conf_path() -> PathBuf {
     resolv_override().unwrap_or_else(|| PathBuf::from("/etc/resolv.conf"))
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 static RESOLV_SWAP_AFTER_OPEN: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 static RACE_RESTART: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
+static RACE_BEFORE_RECORD: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+static REFUSED_REPLAY: AtomicBool = AtomicBool::new(false);
+
+/// The next replayed Init is one every helper refuses at admission.
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+pub(super) fn arm_refused_replay() {
+    REFUSED_REPLAY.store(true, Ordering::SeqCst);
+}
+
+#[cfg(not(test))]
+fn replay_config(config: &serde_json::Value) -> serde_json::Value {
+    config.clone()
+}
+
+/// Test seam: an armed replay sends an Init every helper refuses instead.
+#[cfg(test)]
+fn replay_config(config: &serde_json::Value) -> serde_json::Value {
+    if REFUSED_REPLAY.swap(false, Ordering::SeqCst) {
+        serde_json::json!({"extra": {"node_supervisor": "operator"}})
+    } else {
+        config.clone()
+    }
+}
+
+/// The next Init the helper accepts meets a restart before it is recorded.
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+pub(super) fn arm_race_before_record() {
+    RACE_BEFORE_RECORD.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(super) fn take_race_before_record() -> bool {
+    RACE_BEFORE_RECORD.swap(false, Ordering::SeqCst)
+}
+
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 pub(super) fn arm_race_restart() {
     RACE_RESTART.store(true, Ordering::SeqCst);
 }
@@ -66,12 +240,32 @@ pub(super) fn take_race_restart() -> bool {
     RACE_RESTART.swap(false, Ordering::SeqCst)
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 pub(super) fn arm_resolv_swap_after_open() {
     RESOLV_SWAP_AFTER_OPEN.store(true, Ordering::SeqCst);
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 pub(super) fn swap_resolv_after_open(path: &Path) {
     let next = path.with_extension("next");
     if next.is_file() && RESOLV_SWAP_AFTER_OPEN.swap(false, Ordering::SeqCst) {
@@ -106,8 +300,9 @@ struct Inputs {
     authority: ProviderAuthority,
     binary: CheckedExecutable,
     data_dir: PathBuf,
-    /// Last Init the helper accepted. A restart sends this config.
-    config: std::sync::Mutex<ProviderConfig>,
+    /// Every Init the live helper accepted (`InitLog`). A restart sends its
+    /// first entry and replays the rest.
+    config: std::sync::Mutex<InitLog>,
     resolv: PathBuf,
 }
 
@@ -116,6 +311,9 @@ pub(super) struct ChainResolver {
     held: std::sync::Mutex<ResolverIdentity>,
     replacement: std::sync::Mutex<Option<Arc<ProviderBridge>>>,
     restart: AsyncMutex<()>,
+    /// Held by the bridge from an Init's dispatch to its record, so Inits
+    /// are recorded in the order the helper took them.
+    init_order: AsyncMutex<()>,
     off: AtomicBool,
     generation: AtomicU64,
     restarts: AtomicU64,
@@ -138,39 +336,104 @@ impl ChainResolver {
                 authority: authority.clone(),
                 binary: binary.duplicate(),
                 data_dir: data_dir.to_path_buf(),
-                config: std::sync::Mutex::new(config.clone()),
+                config: std::sync::Mutex::new(InitLog {
+                    first: config.clone(),
+                    rest: Vec::new(),
+                    overflowed: false,
+                }),
                 resolv,
             },
             held: std::sync::Mutex::new(held),
             replacement: std::sync::Mutex::new(None),
             restart: AsyncMutex::new(()),
+            init_order: AsyncMutex::new(()),
             off: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             restarts: AtomicU64::new(0),
         })
     }
 
-    fn accepted(&self) -> std::sync::MutexGuard<'_, ProviderConfig> {
+    fn log(&self) -> std::sync::MutexGuard<'_, InitLog> {
         let guard = self.inputs.config.lock();
         guard.unwrap_or_else(|err| err.into_inner())
     }
 
-    /// The bridge calls this when an Init returns Ok. A refused Init is not
-    /// recorded, so a restart keeps the previous accepted config.
-    pub(super) fn record_accepted(&self, config: ProviderConfig) {
-        *self.accepted() = config;
+    pub(super) fn init_order(&self) -> &AsyncMutex<()> {
+        &self.init_order
+    }
+
+    /// The one record of an Init the helper accepted, typed or raw, with its
+    /// `config` as sent. A refused Init is never recorded. It is taken under
+    /// the restart lock: when a restart ran after the dispatch sampled
+    /// `observed`, the helper that accepted this Init is gone and the
+    /// replacement does not hold it, so the caller is told
+    /// `chain_resolver_changed` rather than ok. The base config's
+    /// `operator_settings` is derived again from this process's environment
+    /// at every start, restarts included, as before.
+    pub(super) async fn record_accepted(
+        &self,
+        observed: u64,
+        raw: &serde_json::Value,
+    ) -> Result<(), BridgeError> {
+        let _lock = self.restart.lock().await;
+        if self.off.load(Ordering::Acquire) {
+            return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
+        }
+        if self.generation() != observed {
+            return Err(BridgeError::Refused(CHAIN_RESOLVER_CHANGED.to_string()));
+        }
+        self.log().push(raw);
+        Ok(())
+    }
+
+    /// The first Init's `extra`, the kept Inits, and whether the log
+    /// overflowed: what the next restart sends.
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    pub(super) fn restart_plan(&self) -> (serde_json::Value, Vec<serde_json::Value>, bool) {
+        let log = self.log();
+        (log.first.extra.clone(), log.rest.clone(), log.overflowed)
     }
 
     pub(super) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     pub(super) fn restarts(&self) -> u64 {
         self.restarts.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     fn bump_generation_for_test(&self) {
         self.generation.fetch_add(1, Ordering::Release);
     }
@@ -216,23 +479,56 @@ impl ChainResolver {
         } else {
             host.abandon_child_for_restart().await;
         }
-        let config = self.accepted().clone();
+        // One snapshot of the log, taken under the restart lock that every
+        // record also takes. An overflowed log cannot be replayed: fail closed.
+        let (config, replay) = {
+            let log = self.log();
+            (
+                log.first.clone(),
+                (!log.overflowed).then(|| log.rest.clone()),
+            )
+        };
         // A replacement does not attach another resolver. The host bridge is
         // the one the caller holds, and this start is the same fence.
         let attach_resolver = false;
-        let spawned = ProviderBridge::spawn_path_allow_with(
-            &self.inputs.component_key,
-            &self.inputs.authority,
-            &self.inputs.binary,
-            &self.inputs.data_dir,
-            config,
-            attach_resolver,
-        )
-        .await;
+        let spawned = match &replay {
+            Some(_) => {
+                ProviderBridge::spawn_path_allow_with(
+                    &self.inputs.component_key,
+                    &self.inputs.authority,
+                    &self.inputs.binary,
+                    &self.inputs.data_dir,
+                    config,
+                    attach_resolver,
+                )
+                .await
+            }
+            None => Err(BridgeError::Refused(CHAIN_IS_OFF.to_string())),
+        };
+        // The follow-ups go to the new helper in the order the live helper
+        // took them. A refused one stops this helper: chain is off rather than
+        // running on authority the live helper had dropped.
+        let spawned = match (spawned, replay) {
+            (Ok(confined), Some(inits)) if !inits.is_empty() => {
+                match replay_inits(confined.bridge(), &inits).await {
+                    Ok(()) => Ok(confined),
+                    Err(error) => {
+                        let _ = Box::pin(confined.bridge().shutdown()).await;
+                        Err(error)
+                    }
+                }
+            }
+            (spawned, _) => spawned,
+        };
         self.restarts.fetch_add(1, Ordering::Release);
         let off = spawned.is_err();
-        #[rustfmt::skip]
-        let now = identity_from(spawned.as_ref().ok().and_then(|c| c.bridge().resolv_opened.get().copied()), &self.inputs.resolv);
+        let now = identity_from(
+            spawned
+                .as_ref()
+                .ok()
+                .and_then(|c| c.bridge().resolv_opened.get().copied()),
+            &self.inputs.resolv,
+        );
         let replacement = spawned.ok().map(|confined| Arc::clone(confined.bridge()));
         *self
             .replacement
@@ -280,7 +576,17 @@ impl ChainResolver {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 fn set_resolv_override(path: Option<PathBuf>) {
     *RESOLV_OVERRIDE
         .lock()
@@ -352,6 +658,127 @@ mod tests {
         };
         assert_ne!(first, second, "rename replaces the inode");
         assert_eq!(read_identity(&link), read_identity(&path));
+    }
+
+    /// A refresh folds into the saved config only when one Init gives a fresh
+    /// helper what the live helper holds; anything else is replayed.
+    #[test]
+    fn a_chain_refresh_folds_only_when_one_init_can_hold_it() {
+        use super::refreshed_extra;
+        use serde_json::json;
+        let network = json!({"id": "net"});
+        let protected = json!({
+            "protected_content_runtime_issuer": "0xaa",
+            "protected_content_network": network,
+            "kept": 1,
+        });
+        // Issuer only: the network stays, the issuer is the new one.
+        let issuer_only = json!({"extra": {"protected_content_runtime_issuer": "0xbb"}});
+        assert_eq!(
+            refreshed_extra(&protected, &issuer_only),
+            Some(json!({
+                "protected_content_runtime_issuer": "0xbb",
+                "protected_content_network": network,
+                "kept": 1,
+            }))
+        );
+        // Without a protected network, an Init naming no issuer folds as a
+        // cleared issuer.
+        assert_eq!(
+            refreshed_extra(
+                &json!({"protected_content_runtime_issuer": "0xaa"}),
+                &json!({"extra": {}})
+            ),
+            Some(json!({}))
+        );
+        // A cleared issuer beside a protected network: no single fresh Init
+        // holds that, so it is replayed.
+        assert_eq!(refreshed_extra(&protected, &json!({"extra": {}})), None);
+        // A flat Init, `networks`, `operator_settings` or another key are
+        // replayed as sent.
+        assert_eq!(
+            refreshed_extra(&protected, &json!({"base_path": "/x"})),
+            None
+        );
+        for named in [
+            json!({"networks": [network]}),
+            json!({"operator_settings": {"a": 1}}),
+            json!({"node_supervisor": null}),
+        ] {
+            assert_eq!(refreshed_extra(&json!({}), &json!({"extra": named})), None);
+        }
+        // Saved full networks beside a refreshed protected network are
+        // ambiguous to a fresh helper.
+        let adds_protected = json!({"extra": {
+            "protected_content_runtime_issuer": "0xaa",
+            "protected_content_network": network,
+        }});
+        assert_eq!(
+            refreshed_extra(&json!({"networks": [network]}), &adds_protected),
+            None
+        );
+        // chain-provider also reads a top-level `networks` beside `extra`.
+        assert_eq!(
+            refreshed_extra(&json!({}), &json!({"extra": {}, "networks": [network]})),
+            None
+        );
+    }
+
+    /// One log keeps every Init that does not fold, in the order the helper
+    /// took it, whichever kind comes first; past the bound it is marked
+    /// overflowed and keeps no more.
+    #[test]
+    fn the_init_log_keeps_order_and_its_bound() {
+        use super::{InitLog, ProviderConfig, MAX_REPLAYED_INITS};
+        use serde_json::json;
+        let log = |extra| InitLog {
+            first: ProviderConfig {
+                extra,
+                ..ProviderConfig::default()
+            },
+            rest: Vec::new(),
+            overflowed: false,
+        };
+        let raw_kept = json!({"extra": {"operator_settings": {}}});
+        let typed_issuer = serde_json::to_value(ProviderConfig {
+            extra: json!({"protected_content_runtime_issuer": "0xbb"}),
+            ..ProviderConfig::default()
+        })
+        .unwrap();
+        // A raw Init that is kept, then a typed Init that alone would fold:
+        // the typed one is kept after it.
+        let mut first = log(json!({}));
+        first.push(&raw_kept);
+        first.push(&typed_issuer);
+        assert_eq!(first.rest, vec![raw_kept.clone(), typed_issuer.clone()]);
+        assert_eq!(first.first.extra, json!({}));
+        // The reverse: the typed issuer folds, the raw one is kept.
+        let mut second = log(json!({}));
+        second.push(&typed_issuer);
+        second.push(&raw_kept);
+        assert_eq!(
+            second.first.extra,
+            json!({"protected_content_runtime_issuer": "0xbb"})
+        );
+        assert_eq!(second.rest, vec![raw_kept.clone()]);
+        // A typed Init that cannot fold is kept before a raw one.
+        let typed_kept = serde_json::to_value(ProviderConfig {
+            extra: json!({"operator_settings": {}}),
+            ..ProviderConfig::default()
+        })
+        .unwrap();
+        let raw_issuer = json!({"extra": {"protected_content_runtime_issuer": "0xcc"}});
+        let mut third = log(json!({}));
+        third.push(&typed_kept);
+        third.push(&raw_issuer);
+        assert_eq!(third.rest, vec![typed_kept, raw_issuer]);
+        // The bound.
+        let mut full = log(json!({}));
+        for _ in 0..=MAX_REPLAYED_INITS {
+            full.push(&raw_kept);
+        }
+        assert_eq!(full.rest.len(), MAX_REPLAYED_INITS);
+        assert!(full.overflowed);
     }
 
     #[cfg(all(
@@ -1045,6 +1472,217 @@ mod tests {
             assert_eq!(started.bridge.chain_resolver_restarts(), 1);
             let after = networks(&started.bridge).await.unwrap();
             assert_eq!(esc_name(&after), "Protected ESC", "{after}");
+            started.bridge.shutdown().await.unwrap();
+        }
+
+        /// A raw chain Init as the Runtime's refresh sends it.
+        fn raw_init(extra: serde_json::Value) -> serde_json::Value {
+            serde_json::json!({"op": "init", "config": ProviderConfig {
+                extra,
+                ..ProviderConfig::default()
+            }})
+        }
+
+        fn other_issuer_hex() -> String {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[0x43; 32]);
+            format!("0x{}", hex::encode(key.verifying_key().to_bytes()))
+        }
+
+        /// The chain-refresh row: a raw Init with an issuer and a protected
+        /// network, then a raw refresh with a new issuer only, then a
+        /// resolver change. The restart Init holds the network and the new
+        /// issuer, not the old one, and the restarted helper shows the
+        /// protected network, which a fresh helper accepts only beside an
+        /// issuer. (The issuer the helper trusts is visible only to a signed
+        /// release operation, which this generic crate cannot make; the
+        /// restart Init is the observable.)
+        #[tokio::test]
+        async fn a_chain_refresh_survives_a_resolver_restart() {
+            let _lock = tests_lock().lock().await;
+            let started = start(Some(b"nameserver 127.0.0.1\n")).await;
+            let first = started
+                .bridge
+                .send_raw(&serde_json::json!({"op": "init", "config": protected_config()}))
+                .await
+                .unwrap();
+            assert_eq!(first["status"], "ok", "{first}");
+            let issuer = other_issuer_hex();
+            let refresh = raw_init(serde_json::json!({"protected_content_runtime_issuer": issuer}));
+            let refreshed = started.bridge.send_raw(&refresh).await.unwrap();
+            assert_eq!(refreshed["status"], "ok", "{refreshed}");
+            let (extra, follow, overflowed) = started.bridge.chain_restart_plan().unwrap();
+            assert_eq!(extra["protected_content_runtime_issuer"], issuer.as_str());
+            assert_ne!(
+                extra["protected_content_runtime_issuer"],
+                issuer_hex().as_str()
+            );
+            assert_eq!(
+                extra["protected_content_network"]["display_name"],
+                "Protected ESC"
+            );
+            assert!(follow.is_empty() && !overflowed, "{follow:?}");
+            let armed = networks(&started.bridge).await.unwrap();
+            assert_eq!(esc_name(&armed), "Protected ESC", "{armed}");
+            replace_by_rename(&started.resolv, b"nameserver 127.0.0.3\n");
+            let after = networks(&started.bridge).await.unwrap();
+            assert_eq!(after["status"], "ok", "{after}");
+            assert_eq!(esc_name(&after), "Protected ESC", "{after}");
+            assert_eq!(started.bridge.chain_resolver_restarts(), 1);
+            started.bridge.shutdown().await.unwrap();
+        }
+
+        /// A raw Init that names no issuer clears the live helper's issuer
+        /// while its protected network stays. No single fresh Init holds that,
+        /// so the restart replays the clearing Init after the saved one: the
+        /// cleared issuer is not trusted again, and the restarted helper
+        /// accepts that sequence and still shows the protected network.
+        #[tokio::test]
+        async fn a_cleared_issuer_is_not_trusted_after_a_restart() {
+            let _lock = tests_lock().lock().await;
+            let started = start(Some(b"nameserver 127.0.0.1\n")).await;
+            let first = started
+                .bridge
+                .send_raw(&serde_json::json!({"op": "init", "config": protected_config()}))
+                .await
+                .unwrap();
+            assert_eq!(first["status"], "ok", "{first}");
+            let clear = raw_init(serde_json::json!({}));
+            let cleared = started.bridge.send_raw(&clear).await.unwrap();
+            assert_eq!(cleared["status"], "ok", "{cleared}");
+            let (extra, follow, overflowed) = started.bridge.chain_restart_plan().unwrap();
+            assert_eq!(
+                extra["protected_content_runtime_issuer"],
+                issuer_hex().as_str()
+            );
+            assert_eq!(
+                follow,
+                vec![clear["config"].clone()],
+                "the clearing Init is replayed"
+            );
+            assert!(follow[0]["extra"]
+                .get("protected_content_runtime_issuer")
+                .is_none());
+            assert!(!overflowed);
+            replace_by_rename(&started.resolv, b"nameserver 127.0.0.4\n");
+            let after = networks(&started.bridge).await.unwrap();
+            assert_eq!(after["status"], "ok", "{after}");
+            assert_eq!(esc_name(&after), "Protected ESC", "{after}");
+            assert_eq!(started.bridge.chain_resolver_restarts(), 1);
+            started.bridge.shutdown().await.unwrap();
+        }
+
+        /// Past the replay bound the next restart fails closed: chain is off,
+        /// never a helper missing an Init the live one took.
+        #[tokio::test]
+        async fn a_follow_up_list_past_its_bound_leaves_chain_off() {
+            let _lock = tests_lock().lock().await;
+            let started = start(Some(b"nameserver 127.0.0.1\n")).await;
+            let first = started
+                .bridge
+                .send_raw(&serde_json::json!({"op": "init", "config": protected_config()}))
+                .await
+                .unwrap();
+            assert_eq!(first["status"], "ok", "{first}");
+            let clear = raw_init(serde_json::json!({}));
+            for _ in 0..=super::super::MAX_REPLAYED_INITS {
+                let answer = started.bridge.send_raw(&clear).await.unwrap();
+                assert_eq!(answer["status"], "ok", "{answer}");
+            }
+            let (_, follow, overflowed) = started.bridge.chain_restart_plan().unwrap();
+            assert_eq!(follow.len(), super::super::MAX_REPLAYED_INITS);
+            assert!(overflowed);
+            replace_by_rename(&started.resolv, b"nameserver 127.0.0.6\n");
+            let off = networks(&started.bridge).await.unwrap_err();
+            assert_eq!(off.to_string(), CHAIN_IS_OFF);
+            assert_eq!(started.bridge.chain_resolver_restarts(), 1);
+            started.bridge.shutdown().await.unwrap();
+        }
+
+        /// A kept Init that is the only source of the protected network:
+        /// `operator_settings` stops it folding, so the restart shows the
+        /// protected network only if the replay ran.
+        fn kept_protected_init() -> serde_json::Value {
+            let mut extra = second_init_settings();
+            extra["operator_settings"] = serde_json::json!({});
+            raw_init(extra)
+        }
+
+        /// The replay runs: the restarted helper starts from the spawn Init
+        /// and ends in the live state only by replaying the kept Init.
+        #[tokio::test]
+        async fn a_kept_init_is_replayed_after_a_restart() {
+            let _lock = tests_lock().lock().await;
+            let started = start(Some(b"nameserver 127.0.0.1\n")).await;
+            let kept = kept_protected_init();
+            let answer = started.bridge.send_raw(&kept).await.unwrap();
+            assert_eq!(answer["status"], "ok", "{answer}");
+            let (extra, rest, overflowed) = started.bridge.chain_restart_plan().unwrap();
+            assert!(extra.get("protected_content_network").is_none(), "{extra}");
+            assert_eq!(rest, vec![kept["config"].clone()]);
+            assert!(!overflowed);
+            replace_by_rename(&started.resolv, b"nameserver 127.0.0.7\n");
+            let after = networks(&started.bridge).await.unwrap();
+            assert_eq!(after["status"], "ok", "{after}");
+            assert_eq!(esc_name(&after), "Protected ESC", "{after}");
+            assert_eq!(started.bridge.chain_resolver_restarts(), 1);
+            started.bridge.shutdown().await.unwrap();
+        }
+
+        /// A replayed Init the new helper refuses stops it: chain is off.
+        #[tokio::test]
+        async fn a_refused_replay_leaves_chain_off() {
+            let _lock = tests_lock().lock().await;
+            let started = start(Some(b"nameserver 127.0.0.1\n")).await;
+            let answer = started
+                .bridge
+                .send_raw(&kept_protected_init())
+                .await
+                .unwrap();
+            assert_eq!(answer["status"], "ok", "{answer}");
+            super::super::arm_refused_replay();
+            replace_by_rename(&started.resolv, b"nameserver 127.0.0.8\n");
+            let off = networks(&started.bridge).await.unwrap_err();
+            assert_eq!(off.to_string(), CHAIN_IS_OFF);
+            assert_eq!(started.bridge.chain_resolver_restarts(), 1);
+            let still = networks(&started.bridge).await.unwrap_err();
+            assert_eq!(still.to_string(), CHAIN_IS_OFF);
+            started.bridge.shutdown().await.unwrap();
+        }
+
+        /// A restart between the helper accepting an issuer rotation and its
+        /// record: the replacement never held the rotation, so the caller is
+        /// told `chain_resolver_changed`, not ok, and the log keeps the issuer
+        /// the replacement holds. Sent again, the rotation is recorded.
+        #[tokio::test]
+        async fn a_restart_before_the_record_is_not_reported_ok() {
+            let _lock = tests_lock().lock().await;
+            let started = start(Some(b"nameserver 127.0.0.1\n")).await;
+            let first = started
+                .bridge
+                .send_raw(&serde_json::json!({"op": "init", "config": protected_config()}))
+                .await
+                .unwrap();
+            assert_eq!(first["status"], "ok", "{first}");
+            let rotate = raw_init(
+                serde_json::json!({"protected_content_runtime_issuer": other_issuer_hex()}),
+            );
+            super::super::arm_race_before_record();
+            let raced = started.bridge.send_raw(&rotate).await.unwrap_err();
+            assert_eq!(raced.to_string(), CHAIN_RESOLVER_CHANGED);
+            assert_eq!(started.bridge.chain_resolver_restarts(), 1);
+            let (extra, rest, _) = started.bridge.chain_restart_plan().unwrap();
+            assert_eq!(
+                extra["protected_content_runtime_issuer"],
+                issuer_hex().as_str()
+            );
+            assert!(rest.is_empty(), "{rest:?}");
+            let again = started.bridge.send_raw(&rotate).await.unwrap();
+            assert_eq!(again["status"], "ok", "{again}");
+            let (extra, _, _) = started.bridge.chain_restart_plan().unwrap();
+            assert_eq!(
+                extra["protected_content_runtime_issuer"],
+                other_issuer_hex().as_str()
+            );
             started.bridge.shutdown().await.unwrap();
         }
 
