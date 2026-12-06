@@ -1813,10 +1813,17 @@ pub(crate) async fn open_runtime_custody_viewer(
         match record.lifecycle_status {
             // A pool viewer is reused only while its delivery secret lives in
             // this process (Plan B T4.4); otherwise it settles below and the
-            // open starts fresh.
+            // open starts fresh. A pinned open (the gateway always pins) reuses
+            // only a session bound to that same player bundle, so an upgraded
+            // or unpinned record settles. An open with no pin claim changes no
+            // binding: it gets the live session back, and every segment read
+            // still verifies the record's own pin.
             RuntimeCustodyViewerLifecycleStatus::Active
                 if record.matches_runtime_session_binding(&runtime_session_binding)
-                    && record.play_binding.player_pin == input.player_pin
+                    && input
+                        .player_pin
+                        .as_ref()
+                        .is_none_or(|pin| record.play_binding.player_pin.as_ref() == Some(pin))
                     && !record.is_expired(viewer_now)
                     && runtime_custody_pool_record_has_secret(&record, viewer_now) =>
             {
@@ -2028,6 +2035,9 @@ pub(crate) async fn open_runtime_custody_viewer(
         };
         match resolved {
             Ok(resolved) => {
+                // Boxed: the pool open is a large future, kept off the stack
+                // frames of every caller above this one.
+                use futures_util::FutureExt as _;
                 return open_runtime_custody_pool_viewer(RuntimeCustodyPoolOpenInput {
                     player_pin: input.player_pin.clone(),
                     data_dir,
@@ -2048,6 +2058,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                     own_node_keys,
                     resumed: resumed_pending_release,
                 })
+                .boxed()
                 .await;
             }
             Err(error) if !local_holder => {
@@ -3463,6 +3474,8 @@ pub(crate) async fn read_runtime_custody_viewer(
     // session's end answers `pool_session_renewal_required` (C3). A pending
     // one settles below like any other.
     if record.is_pool() && record.lifecycle_status == RuntimeCustodyViewerLifecycleStatus::Active {
+        // Boxed like the pool open: a large future kept off callers' frames.
+        use futures_util::FutureExt as _;
         return read_runtime_custody_pool_part(RuntimeCustodyPoolReadInput {
             purchase: &purchase,
             asset: &asset,
@@ -3477,6 +3490,7 @@ pub(crate) async fn read_runtime_custody_viewer(
             selector: content_selector,
             now,
         })
+        .boxed()
         .await;
     }
     let session = match record.lifecycle_status {
@@ -3503,12 +3517,15 @@ pub(crate) async fn read_runtime_custody_viewer(
         }
     };
     let decrypt = RuntimeDecryptRegistryAdapter::new(registry.clone());
+    let before_next = record.next_media_part_index;
+    let mut first_segment_index = None;
     let response = match content_selector {
         RuntimeCustodyViewerReadSelector::Media {
             media_identity,
             segment_index,
         } => {
             record.require_media_part_index(segment_index)?;
+            first_segment_index = segment_index.filter(|_| before_next <= 1);
             if segment_index.is_some() {
                 verify_runtime_viewer_play_pin(data_dir, &record).await?;
             }
@@ -3544,6 +3561,9 @@ pub(crate) async fn read_runtime_custody_viewer(
         } => {
             // Mapped and checked before any fetch or provider call, like v1.
             let (rendition_index, segment) = record.require_media_dash_part(head, segment_index)?;
+            let init_count = u32::try_from(head.renditions().len())
+                .map_err(|_| anyhow::anyhow!("Runtime custody viewer media part is invalid"))?;
+            first_segment_index = segment.filter(|_| before_next <= init_count);
             if segment.is_some() {
                 verify_runtime_viewer_play_pin(data_dir, &record).await?;
             }
@@ -3650,7 +3670,7 @@ pub(crate) async fn read_runtime_custody_viewer(
             &record,
             &purchase,
             &asset,
-            segment_index == Some(0),
+            first_segment_index,
         )
         .await?;
         record.mark_media_part_read(crate::auth::now_ts())?;
@@ -3717,12 +3737,15 @@ async fn read_runtime_custody_pool_part(
         selector,
         now,
     } = input;
+    let before_next = record.next_media_part_index;
+    let mut first_segment_index = None;
     let (part, object) = match selector {
         RuntimeCustodyViewerReadSelector::Media {
             media_identity,
             segment_index,
         } => {
             record.require_media_part_index(segment_index)?;
+            first_segment_index = segment_index.filter(|_| before_next <= 1);
             let part = match segment_index {
                 None => ViewerPartIndexV1::MediaV1Init,
                 Some(segment_index) => {
@@ -3741,6 +3764,9 @@ async fn read_runtime_custody_pool_part(
             segment_index,
         } => {
             let (rendition, segment) = record.require_media_dash_part(head, segment_index)?;
+            let init_count = u32::try_from(head.renditions().len())
+                .map_err(|_| anyhow::anyhow!("Runtime custody viewer media part is invalid"))?;
+            first_segment_index = segment.filter(|_| before_next <= init_count);
             let part = match segment {
                 None => ViewerPartIndexV1::DashInit { rendition },
                 Some(index) => ViewerPartIndexV1::DashSegment { rendition, index },
@@ -3820,11 +3846,7 @@ async fn read_runtime_custody_pool_part(
             &record,
             purchase,
             asset,
-            matches!(
-                part,
-                ViewerPartIndexV1::MediaV1Segment(0)
-                    | ViewerPartIndexV1::DashSegment { index: 0, .. }
-            ),
+            first_segment_index,
         )
         .await?;
         record.mark_media_part_read(crate::auth::now_ts())?;
@@ -4233,14 +4255,15 @@ async fn prepare_runtime_viewer_play_receipt(
     record: &RuntimeCustodyViewerRecord,
     purchase: &RuntimeCustodyPurchaseRecord,
     asset: &DecodedRuntimePortableAsset,
-    first_segment: bool,
+    first_segment_index: Option<u32>,
 ) -> anyhow::Result<()> {
-    if first_segment {
+    if let Some(first_segment_index) = first_segment_index {
         persist_runtime_play_receipt(
             data_dir.to_path_buf(),
             record.clone(),
             purchase.clone(),
             asset.clone(),
+            first_segment_index,
         )
         .await
         .map_err(|error| {
@@ -4276,6 +4299,7 @@ async fn persist_runtime_play_receipt(
     record: RuntimeCustodyViewerRecord,
     purchase: RuntimeCustodyPurchaseRecord,
     asset: DecodedRuntimePortableAsset,
+    first_segment_index: u32,
 ) -> anyhow::Result<()> {
     // Receipt locking, signing, scans and durable writes run off the async worker.
     tokio::task::spawn_blocking(move || {
@@ -4284,6 +4308,7 @@ async fn persist_runtime_play_receipt(
             &record,
             &purchase,
             &asset,
+            first_segment_index,
             crate::auth::now_ts(),
         )
     })
@@ -4303,6 +4328,7 @@ pub(super) fn persist_runtime_play_receipt_at(
     record: &RuntimeCustodyViewerRecord,
     purchase: &RuntimeCustodyPurchaseRecord,
     asset: &DecodedRuntimePortableAsset,
+    first_segment_index: u32,
     now: u64,
 ) -> anyhow::Result<()> {
     use crate::protected_content_play_receipt::{
@@ -4345,7 +4371,7 @@ pub(super) fn persist_runtime_play_receipt_at(
         window_end: record.expires_at,
         nonce: String::new(),
         play_counter: 1,
-        first_segment_index: 0,
+        first_segment_index: u64::from(first_segment_index),
     };
     with_runtime_play_receipt_storage(&root, &path, |existing| {
         if let Some(bytes) = existing {

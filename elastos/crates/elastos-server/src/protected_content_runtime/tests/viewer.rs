@@ -4967,6 +4967,16 @@ pub(crate) fn prepare_play_receipt_for_test(
     mint_id: Digest32,
     now: u64,
 ) -> anyhow::Result<()> {
+    prepare_play_receipt_for_segment_for_test(data_dir, principal, mint_id, 0, now)
+}
+
+fn prepare_play_receipt_for_segment_for_test(
+    data_dir: &Path,
+    principal: &str,
+    mint_id: Digest32,
+    first_segment_index: u32,
+    now: u64,
+) -> anyhow::Result<()> {
     let record =
         super::super::load_runtime_custody_viewer_record(data_dir, principal, mint_id)?.unwrap();
     let purchase =
@@ -4979,7 +4989,14 @@ pub(crate) fn prepare_play_receipt_for_test(
         mint_id,
         &purchase,
     )?;
-    super::super::persist_runtime_play_receipt_at(data_dir, &record, &purchase, &asset, now)
+    super::super::persist_runtime_play_receipt_at(
+        data_dir,
+        &record,
+        &purchase,
+        &asset,
+        first_segment_index,
+        now,
+    )
 }
 
 #[cfg(unix)]
@@ -6022,4 +6039,436 @@ async fn protected_content_play_receipt_pool_viewer_commits_before_segment_zero(
             crate::protected_content_pool_open::PoolDeliveryKeys::global().take(&handle);
         }
     }
+}
+
+#[cfg(unix)]
+async fn first_read_segment_one_requires_durable_play_receipt(
+    pool: bool,
+    dash: bool,
+    renewed: bool,
+) {
+    for fault in ["none", "storage"] {
+        let (harness, components) = if dash {
+            let harness = runtime_custody_media_dash_availability_harness(
+                media_dash_components(&[DASH_VIDEO, DASH_AUDIO], &[2, 2]),
+                ContentAvailabilityTestConfig::accepted_now(),
+            )
+            .await;
+            (harness.base, Some(harness.components))
+        } else {
+            (
+                runtime_custody_prebuy_availability_harness(
+                    0x61,
+                    ContentAvailabilityTestConfig::accepted_now(),
+                )
+                .await,
+                None,
+            )
+        };
+        let data_dir = &harness.data_dir;
+        let principal = "person:local:pool-play-receipt";
+        let (proof, _) = install_profile_authority_keeping_device_key(data_dir, principal);
+        let mint = runtime_mint_journal(data_dir)
+            .load(harness.mint_id)
+            .unwrap();
+        let purchase = persist_runtime_custody_purchase_for_mint(
+            data_dir,
+            &mint,
+            principal,
+            &load_profile_did_for_test(data_dir, principal),
+            crate::auth::now_ts(),
+        );
+        let handle = opaque_handle(
+            0x70 + 8 * u8::from(pool)
+                + 4 * u8::from(dash)
+                + 2 * u8::from(renewed)
+                + u8::from(fault == "storage"),
+        );
+        persist_runtime_custody_active_viewer_for_purchase(
+            data_dir,
+            &mint,
+            &purchase,
+            &proof,
+            "runtime-session:pool-play",
+            "grant:pool-play",
+            handle,
+            crate::auth::now_ts() + 3600,
+        );
+        install_play_receipt_player_for_test(data_dir);
+        let pin = super::super::runtime_viewer_player_pin(data_dir, TEST_VIEWER_EXECUTABLE_ACTOR)
+            .await
+            .unwrap();
+        let mut record =
+            super::super::load_runtime_custody_viewer_record(data_dir, principal, harness.mint_id)
+                .unwrap()
+                .unwrap();
+        record.play_binding.player_pin = Some(pin);
+        record.play_binding.play_receipt_issuer =
+            Some(elastos_identity::load_existing_did(data_dir).unwrap().1);
+        let registry = Arc::new(ProviderRegistry::new());
+        if pool {
+            let (entry, sessions, carrier) =
+                crate::protected_content_pool_open::play_receipt_pool_fixture(
+                    handle,
+                    record.expires_at,
+                )
+                .await;
+            record.pool = Some(sessions);
+            crate::protected_content_pool_open::PoolDeliveryKeys::global().insert(handle, entry);
+            registry.set_carrier_invoker(carrier).await;
+        } else {
+            registry
+                .register_sub_provider("content", harness.content_provider.clone())
+                .await
+                .unwrap();
+            let mut responses = Vec::new();
+            for rendition in 0..if dash && fault == "none" { 2 } else { 1 } {
+                let selector = if let Some(components) = &components {
+                    let leaves = dash_all_leaves(components);
+                    ViewerMediaPartSelectorV1::segment_v2(
+                        rendition as u8,
+                        1,
+                        components.protected_segments[rendition][1].clone(),
+                        dash_proof(&leaves[rendition], 1),
+                    )
+                    .unwrap()
+                } else {
+                    let encrypted = crate::content::fetch_bytes_via_provider(
+                        harness.registry.as_ref(),
+                        &purchase.cid,
+                        Some(&super::super::protected_content_segment_path(1)),
+                    )
+                    .await
+                    .unwrap();
+                    ViewerMediaPartSelectorV1::segment(1, encrypted).unwrap()
+                };
+                responses.push(Ok(ok_provider_response(
+                    serde_json::to_value(
+                        DecryptProviderResponseV1::new_viewer_media_part(
+                            RuntimeReleaseAuditIdV1::new(record.audit_request_id().unwrap())
+                                .unwrap(),
+                            handle,
+                            selector,
+                            vec![0x10, 0x11, 0x12],
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                )));
+            }
+            if fault == "storage" {
+                responses.push(Ok(ok_provider_response(
+                    serde_json::to_value(
+                        DecryptProviderResponseV1::new_closed_viewer_session(
+                            RuntimeReleaseAuditIdV1::new(record.audit_request_id().unwrap())
+                                .unwrap(),
+                            handle,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                )));
+            }
+            registry
+                .register_runtime_provider_target(
+                    PROTECTED_CONTENT_DECRYPT_PROVIDER_ID,
+                    SequencedProvider::new("decrypt", responses),
+                )
+                .await
+                .unwrap();
+        }
+        super::super::persist_runtime_custody_viewer_record(
+            data_dir,
+            principal,
+            harness.mint_id,
+            &record,
+        )
+        .unwrap();
+        if renewed {
+            assert!(pool);
+            // The old session releases segment zero and has its own receipt.
+            for _ in 0..if dash { 2 } else { 1 } {
+                super::super::read_runtime_custody_viewer(
+                    data_dir,
+                    registry.clone(),
+                    principal,
+                    &hex::encode(harness.mint_id.as_bytes()),
+                    &hex::encode(handle),
+                    TEST_VIEWER_EXECUTABLE_ACTOR,
+                    Some(TEST_VIEWER_LAUNCH_ID),
+                    Some(&proof),
+                    Some("runtime-session:pool-play"),
+                    Some("grant:pool-play"),
+                    Some(0),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            crate::protected_content_pool_open::PoolDeliveryKeys::global().take(&handle);
+            let error = super::super::read_runtime_custody_viewer(
+                data_dir,
+                registry.clone(),
+                principal,
+                &hex::encode(harness.mint_id.as_bytes()),
+                &hex::encode(handle),
+                TEST_VIEWER_EXECUTABLE_ACTOR,
+                Some(TEST_VIEWER_LAUNCH_ID),
+                Some(&proof),
+                Some("runtime-session:pool-play"),
+                Some("grant:pool-play"),
+                Some(1),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                super::super::RuntimeCustodyPoolSessionRenewalRequired::is(&error),
+                "{error:#}"
+            );
+            let closed = super::super::load_runtime_custody_viewer_record(
+                data_dir,
+                principal,
+                harness.mint_id,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                closed.lifecycle_status
+                    == super::super::RuntimeCustodyViewerLifecycleStatus::AlreadyAbsent
+            );
+            // Reopen fixture: a new rights audit and pool session, starting at the same requested segment.
+            persist_runtime_custody_active_viewer_for_purchase(
+                data_dir,
+                &mint,
+                &purchase,
+                &proof,
+                "runtime-session:pool-play",
+                "grant:pool-play",
+                handle,
+                crate::auth::now_ts() + 3600,
+            );
+            let mut reopened = super::super::load_runtime_custody_viewer_record(
+                data_dir,
+                principal,
+                harness.mint_id,
+            )
+            .unwrap()
+            .unwrap();
+            reopened.audit_request_id = hex::encode(digest(0x92).as_bytes());
+            reopened.play_binding = record.play_binding.clone();
+            let (entry, sessions, carrier) =
+                crate::protected_content_pool_open::play_receipt_pool_fixture(
+                    handle,
+                    reopened.expires_at,
+                )
+                .await;
+            reopened.pool = Some(sessions);
+            crate::protected_content_pool_open::PoolDeliveryKeys::global().insert(handle, entry);
+            registry.set_carrier_invoker(carrier).await;
+            super::super::persist_runtime_custody_viewer_record(
+                data_dir,
+                principal,
+                harness.mint_id,
+                &reopened,
+            )
+            .unwrap();
+            record = reopened;
+        }
+        let mint_hex = hex::encode(harness.mint_id.as_bytes());
+        let handle_hex = hex::encode(handle);
+        let read = |segment| {
+            super::super::read_runtime_custody_viewer(
+                data_dir,
+                registry.clone(),
+                principal,
+                &mint_hex,
+                &handle_hex,
+                TEST_VIEWER_EXECUTABLE_ACTOR,
+                Some(TEST_VIEWER_LAUNCH_ID),
+                Some(&proof),
+                Some("runtime-session:pool-play"),
+                Some("grant:pool-play"),
+                segment,
+                None,
+            )
+        };
+        let receipts = data_dir.join("protected-content/play-receipts");
+        let previous = if renewed {
+            let path = fs::read_dir(&receipts)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let bytes = fs::read(&path).unwrap();
+            let signed: crate::protected_content_play_receipt::SignedPlayReceipt =
+                serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(signed.payload.first_segment_index, 0);
+            Some((path, bytes))
+        } else {
+            assert!(!receipts.exists());
+            None
+        };
+        let expected_count = 1 + usize::from(renewed);
+        if fault == "storage" {
+            super::super::ensure_owner_only_runtime_storage_parent(&receipts).unwrap();
+            fs::set_permissions(&receipts, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let segment = read(Some(1)).await;
+        if fault == "none" {
+            assert_eq!(segment.unwrap()["encoding"], "base64");
+            let paths = fs::read_dir(&receipts)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            assert_eq!(paths.len(), expected_count);
+            let path = paths
+                .iter()
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .contains(&record.audit_request_id)
+                })
+                .unwrap();
+            let before = fs::read(path).unwrap();
+            let signed: crate::protected_content_play_receipt::SignedPlayReceipt =
+                serde_json::from_slice(&before).unwrap();
+            crate::protected_content_play_receipt::verify(
+                &before,
+                record.play_binding.play_receipt_issuer.as_ref().unwrap(),
+                &signed.payload,
+            )
+            .unwrap();
+            assert_eq!(signed.payload.first_segment_index, 1);
+            assert_eq!(signed.payload.audit_request_id, record.audit_request_id);
+            if dash {
+                assert_eq!(read(Some(1)).await.unwrap()["encoding"], "base64");
+            }
+            assert_eq!(fs::read(path).unwrap(), before);
+            assert_eq!(fs::read_dir(&receipts).unwrap().count(), expected_count);
+        } else {
+            assert_eq!(segment.unwrap_err().to_string(), "play_receipt_unavailable");
+            assert_eq!(
+                fs::read_dir(&receipts).unwrap().count(),
+                usize::from(renewed)
+            );
+            if fault == "storage" {
+                let closed = super::super::load_runtime_custody_viewer_record(
+                    data_dir,
+                    principal,
+                    harness.mint_id,
+                )
+                .unwrap()
+                .unwrap();
+                assert!(
+                    closed.lifecycle_status
+                        == super::super::RuntimeCustodyViewerLifecycleStatus::Closed
+                );
+                let path = super::super::runtime_viewer_path(data_dir, principal, harness.mint_id);
+                assert!(
+                    !super::super::runtime_viewer_play_binding_path(&path, &closed)
+                        .unwrap()
+                        .exists()
+                );
+                fs::set_permissions(&receipts, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        if let Some((path, bytes)) = previous {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+        crate::protected_content_pool_open::PoolDeliveryKeys::global().take(&handle);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_segment_requires_durable_play_receipt_local_media_v1_starts_at_one() {
+    first_read_segment_one_requires_durable_play_receipt(false, false, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_segment_requires_durable_play_receipt_local_dash_v2_starts_at_one() {
+    first_read_segment_one_requires_durable_play_receipt(false, true, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_segment_requires_durable_play_receipt_pool_media_v1_starts_at_one() {
+    first_read_segment_one_requires_durable_play_receipt(true, false, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_segment_requires_durable_play_receipt_pool_dash_v2_starts_at_one() {
+    first_read_segment_one_requires_durable_play_receipt(true, true, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_segment_requires_durable_play_receipt_midstream_crash_recovery_binds_index() {
+    for retry_index in [1, 2] {
+        let viewer = dash_viewer(
+            media_dash_components(&[DASH_VIDEO, DASH_AUDIO], &[3, 3]),
+            "receipt-midstream-recovery",
+        )
+        .await;
+        viewer.stage_leaves();
+        let record = viewer.record();
+        let record_path = super::super::runtime_viewer_path(
+            viewer.data_dir(),
+            &viewer.principal_id,
+            viewer.mint_id(),
+        );
+        let before_record = fs::read(&record_path).unwrap();
+        // Simulate a crash after receipt commit and before the cursor commit.
+        prepare_play_receipt_for_segment_for_test(
+            viewer.data_dir(),
+            &viewer.principal_id,
+            viewer.mint_id(),
+            1,
+            record.created_at,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&record_path).unwrap(), before_record);
+        let root = viewer.data_dir().join("protected-content/play-receipts");
+        let path = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let before = fs::read(&path).unwrap();
+        let signed: crate::protected_content_play_receipt::SignedPlayReceipt =
+            serde_json::from_slice(&before).unwrap();
+        assert_eq!(signed.payload.first_segment_index, 1);
+        let reads = viewer.expected_reads();
+        let start = 2 + retry_index as usize * 2;
+        let decrypt = viewer.register_decrypt(&reads[start..]).await;
+        let result = viewer.read(Some(retry_index), None).await;
+        if retry_index == 1 {
+            let clear = result.unwrap();
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(clear["data"].as_str().unwrap())
+                    .unwrap(),
+                reads[start].1
+            );
+            // The other rendition and the next segment share that exact receipt.
+            for segment in [1, 2, 2] {
+                viewer.read(Some(segment), None).await.unwrap();
+                assert_eq!(fs::read(&path).unwrap(), before);
+                assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+            }
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "play_receipt_conflict");
+        }
+        assert_eq!(decrypt.requests().await[0]["op"], "read_viewer_media_part");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_segment_requires_durable_play_receipt_renewed_pool_starts_at_one() {
+    first_read_segment_one_requires_durable_play_receipt(true, false, true).await;
+    first_read_segment_one_requires_durable_play_receipt(true, true, true).await;
 }

@@ -1175,7 +1175,7 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
                 Ok(context) => context,
                 Err(err) => return provider_error_from("library_error", &err),
             };
-            library_publish_in_context(
+            Box::pin(library_publish_in_context(
                 &data_dir,
                 registry,
                 &context,
@@ -1183,7 +1183,7 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
                 if_revision.as_deref(),
                 protection.map(|protection| *protection),
                 gateway_authority,
-            )
+            ))
             .await
         }
         ObjectProviderRequest::PublishProgress { principal_id, uri } => {
@@ -1224,13 +1224,16 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
         | ObjectProviderRequest::CloseViewer { .. }) => {
-            handle_runtime_custody_library_request(
+            // Boxed: the runtime custody operations are large futures, and
+            // inlining them here would copy each one through every caller's
+            // stack frame on the way down.
+            Box::pin(handle_runtime_custody_library_request(
                 data_dir,
                 registry,
                 request,
                 gateway_authority,
                 route,
-            )
+            ))
             .await
         }
         request => handle_library_request_serialized(data_dir, request).await,
@@ -2179,11 +2182,13 @@ async fn handle_runtime_custody_library_request(
             principal_id,
             listing_uri,
         } => {
-            crate::protected_content_runtime::import_runtime_custody_listing(
-                &data_dir,
-                registry,
-                &principal_id,
-                &listing_uri,
+            Box::pin(
+                crate::protected_content_runtime::import_runtime_custody_listing(
+                    &data_dir,
+                    registry,
+                    &principal_id,
+                    &listing_uri,
+                ),
             )
             .await
         }
@@ -2208,14 +2213,16 @@ async fn handle_runtime_custody_library_request(
                     crate::protected_content_runtime::RUNTIME_CUSTODY_DOWNLOAD_DENIED_MESSAGE
                 ),
             };
-            crate::api::gateway::runtime_custody_download_owned_copy_via_gateway(
-                state,
-                authority,
-                registry,
-                crate::protected_content_runtime::RuntimeCustodyDownloadInput {
-                    principal_id,
-                    copy,
-                },
+            Box::pin(
+                crate::api::gateway::runtime_custody_download_owned_copy_via_gateway(
+                    state,
+                    authority,
+                    registry,
+                    crate::protected_content_runtime::RuntimeCustodyDownloadInput {
+                        principal_id,
+                        copy,
+                    },
+                ),
             )
             .await
         }
@@ -2228,7 +2235,7 @@ async fn handle_runtime_custody_library_request(
                     crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE
                 );
             };
-            crate::api::gateway::runtime_custody_buy_via_gateway(
+            Box::pin(crate::api::gateway::runtime_custody_buy_via_gateway(
                 state,
                 authority,
                 registry,
@@ -2236,7 +2243,7 @@ async fn handle_runtime_custody_library_request(
                     principal_id,
                     mint_id,
                 },
-            )
+            ))
             .await
         }
         ObjectProviderRequest::BuyOffer {
@@ -2251,7 +2258,7 @@ async fn handle_runtime_custody_library_request(
                     crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE
                 );
             };
-            crate::api::gateway::runtime_custody_buy_offer_via_gateway(
+            Box::pin(crate::api::gateway::runtime_custody_buy_offer_via_gateway(
                 state,
                 authority,
                 registry,
@@ -2262,7 +2269,7 @@ async fn handle_runtime_custody_library_request(
                     seller,
                     agreed,
                 },
-            )
+            ))
             .await
         }
         ObjectProviderRequest::OpenViewer {
@@ -2281,19 +2288,21 @@ async fn handle_runtime_custody_library_request(
                 authority.verified_context().actor(),
             )
             .await?;
-            crate::protected_content_runtime::open_runtime_custody_viewer(
-                &data_dir,
-                registry,
-                crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
-                    player_pin: Some(player_pin),
-                    principal_id,
-                    mint_id,
-                    executable_actor: executable_actor.unwrap_or_default(),
-                    launch_id,
-                    proof_binding_id,
-                    session_id,
-                    grant_id,
-                },
+            Box::pin(
+                crate::protected_content_runtime::open_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
+                        player_pin: Some(player_pin),
+                        principal_id,
+                        mint_id,
+                        executable_actor: executable_actor.unwrap_or_default(),
+                        launch_id,
+                        proof_binding_id,
+                        session_id,
+                        grant_id,
+                    },
+                ),
             )
             .await
         }
@@ -2309,19 +2318,21 @@ async fn handle_runtime_custody_library_request(
             segment_index,
             chunk_index,
         } => {
-            crate::protected_content_runtime::read_runtime_custody_viewer(
-                &data_dir,
-                registry,
-                &principal_id,
-                &mint_id,
-                &viewer_session_handle,
-                executable_actor.as_deref().unwrap_or_default(),
-                launch_id.as_deref(),
-                proof_binding_id.as_deref(),
-                session_id.as_deref(),
-                grant_id.as_deref(),
-                segment_index,
-                chunk_index,
+            Box::pin(
+                crate::protected_content_runtime::read_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    &principal_id,
+                    &mint_id,
+                    &viewer_session_handle,
+                    executable_actor.as_deref().unwrap_or_default(),
+                    launch_id.as_deref(),
+                    proof_binding_id.as_deref(),
+                    session_id.as_deref(),
+                    grant_id.as_deref(),
+                    segment_index,
+                    chunk_index,
+                ),
             )
             .await
         }
@@ -2335,17 +2346,19 @@ async fn handle_runtime_custody_library_request(
             session_id,
             grant_id,
         } => {
-            crate::protected_content_runtime::close_runtime_custody_viewer(
-                &data_dir,
-                registry,
-                &principal_id,
-                &mint_id,
-                &viewer_session_handle,
-                executable_actor.as_deref().unwrap_or_default(),
-                launch_id.as_deref(),
-                proof_binding_id.as_deref(),
-                session_id.as_deref(),
-                grant_id.as_deref(),
+            Box::pin(
+                crate::protected_content_runtime::close_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    &principal_id,
+                    &mint_id,
+                    &viewer_session_handle,
+                    executable_actor.as_deref().unwrap_or_default(),
+                    launch_id.as_deref(),
+                    proof_binding_id.as_deref(),
+                    session_id.as_deref(),
+                    grant_id.as_deref(),
+                ),
             )
             .await
         }

@@ -815,8 +815,16 @@ the verified values. The session binding is derived over that verified actor,
 so a binding minted for one viewer can never match the other, and a viewer
 launched for one kind of content cannot open the other kind.
 
-Runtime stores one signed play receipt before it releases segment 0. The receipt
-binds the installed player bundle, viewer, release, and Runtime device issuer.
+For every viewer actor, including `elacity-reader`, `open_viewer` requires
+Runtime Wallet authority from the verified launch and an installed capsule
+whose bundle Runtime pins for that session.
+
+Runtime stores one durable signed play receipt before it releases the session's
+first media segment, at any segment index. The receipt records that index as
+`first_segment_index`. This rule also applies when a new session resumes
+mid-stream. If Runtime cannot store or verify the receipt, it returns an error
+with zero clear segment bytes. The receipt binds the installed player bundle,
+viewer, release, and Runtime device issuer.
 Runtime reuses the receipt stored on disk by `(issuer_did, audit_request_id)`
 across retries of the same live release. A Runtime or decrypt restart settles
 open sessions and requires a new open. Runtime keeps receipt files through

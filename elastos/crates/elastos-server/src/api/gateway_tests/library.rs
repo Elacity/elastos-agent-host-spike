@@ -13332,6 +13332,13 @@ async fn first_segment_requires_durable_play_receipt() {
         }
         return;
     }
+    // The journey is one long future. `#[tokio::test]` pins its body on the
+    // test thread's stack, so the journey runs boxed on the heap instead.
+    Box::pin(first_segment_requires_durable_play_receipt_journey()).await;
+}
+
+#[cfg(unix)]
+async fn first_segment_requires_durable_play_receipt_journey() {
     use crate::protected_content_play_receipt::{verify, SignedPlayReceipt};
     use std::os::unix::fs::PermissionsExt;
     let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
@@ -14099,7 +14106,15 @@ async fn first_segment_requires_durable_play_receipt() {
     let player_dir = dir.path().join("capsules/elacity-player");
     let moved_player = dir.path().join("saved-player");
     std::fs::rename(&player_dir, &moved_player).unwrap();
-    let read_request = json!({"mint_id": mint_id_hex, "viewer_session_handle": imported_handle, "segment_index": 0});
+    let substituted_identity = json!({
+        "principal_id": "person:substituted", "proof_binding_id": "proof:substituted",
+        "session_id": "runtime-session:substituted", "grant_id": "grant:substituted",
+    });
+    let mut read_request = json!({"mint_id": mint_id_hex, "viewer_session_handle": imported_handle, "segment_index": 0});
+    read_request
+        .as_object_mut()
+        .unwrap()
+        .extend(substituted_identity.as_object().unwrap().clone());
     let (_, missing_player) = post_library(
         app.clone(),
         &imported_player_token,
@@ -14174,6 +14189,34 @@ async fn first_segment_requires_durable_play_receipt() {
     .await;
     assert_eq!(imported_close["status"], "ok", "{imported_close}");
     assert!(!dir.path().join("protected-content/runtime-mint").exists());
+    let (_, imported_full_open) = post_library(
+        app.clone(),
+        &imported_player_token,
+        "open_viewer",
+        json!({"mint_id": mint_id_hex}),
+    )
+    .await;
+    assert_eq!(imported_full_open["status"], "ok", "{imported_full_open}");
+    let imported_full_handle = imported_full_open["data"]["viewer_session_handle"]
+        .as_str()
+        .unwrap();
+    assert_runtime_custody_dash_media_reads(
+        &app,
+        &imported_player_token,
+        &mint_id_hex,
+        imported_full_handle,
+        substituted_identity,
+    )
+    .await;
+    assert_eq!(receipt_files().len(), 3);
+    let (_, imported_full_close) = post_library(
+        app.clone(),
+        &imported_player_token,
+        "close_viewer",
+        json!({"mint_id": mint_id_hex, "viewer_session_handle": imported_full_handle}),
+    )
+    .await;
+    assert_eq!(imported_full_close["status"], "ok", "{imported_full_close}");
 }
 
 /// Route 17 cells R3.17 and R4.17: two persons P and Q, each with a completed
