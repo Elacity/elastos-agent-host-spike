@@ -44,19 +44,24 @@ __attribute__((noreturn)) void probe(long *stack) {
     if (argc < 3 || raw(FSTAT, 0, (long)metadata, 0, 0) < 0) finish(91);
     int stay = argc == 6 && argv[5][0] == 's';
     int last = stay ? argc - 1 : argc;
-    int extra = 0;
-    for (int fd = 3; fd < 65536; ++fd) if (raw(FSTAT, fd, (long)metadata, 0, 0) == 0) ++extra;
-    text(argv[1]); text(","); text(argv[2]); text(" fds="); number(extra);
-    for (int i = 3; i < last; ++i) {
-        long fd = raw(OPENAT, -100, (long)argv[i], 0, 0); char data[16];
-        long size = fd < 0 ? fd : raw(READ, fd, (long)data, 15, 0);
-        if (fd >= 0) raw(CLOSE, fd, 0, 0, 0);
-        text(i == 3 ? " inside:" : " outside:");
-        if (size > 0) { for (long j = 0; j < size; ++j) message[length++] = data[j]; }
-        else text("denied");
-        text(":"); number(size < 0 ? -size : 0);
+    if (stay) {
+        text("READY\n");
+        if (raw(WRITE, 1, (long)message, length, 0) != length) finish(92);
+    } else {
+        int extra = 0;
+        for (int fd = 3; fd < 65536; ++fd) if (raw(FSTAT, fd, (long)metadata, 0, 0) == 0) ++extra;
+        text(argv[1]); text(","); text(argv[2]); text(" fds="); number(extra);
+        for (int i = 3; i < last; ++i) {
+            long fd = raw(OPENAT, -100, (long)argv[i], 0, 0); char data[16];
+            long size = fd < 0 ? fd : raw(READ, fd, (long)data, 15, 0);
+            if (fd >= 0) raw(CLOSE, fd, 0, 0, 0);
+            text(i == 3 ? " inside:" : " outside:");
+            if (size > 0) { for (long j = 0; j < size; ++j) message[length++] = data[j]; }
+            else text("denied");
+            text(":"); number(size < 0 ? -size : 0);
+        }
+        text("\n"); if (raw(WRITE, 1, (long)message, length, 0) != length) finish(92);
     }
-    text("\n"); if (raw(WRITE, 1, (long)message, length, 0) != length) finish(92);
     char byte; long got;
     while ((got = raw(READ, 0, (long)&byte, 1, 0)) > 0) {
         if (raw(WRITE, 1, (long)&byte, 1, 0) != 1) finish(92);
