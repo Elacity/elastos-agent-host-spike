@@ -20,19 +20,21 @@ async function setup(t,engine,mutation){
  r.state=name=>r.frame.locator(`main[data-state="${name}"]`).waitFor({timeout:20000});
  r.click=name=>r.frame.getByRole('button',{name,exact:true}).click();
  r.refresh=()=>r.frame.evaluate(()=>window.dispatchEvent(new Event('focus')));
- r.link=async()=>{await r.state('internet-ready');await r.click('Connect wallet');await r.state('qr-shown');await r.click('Copy link');await r.frame.getByText('Link copied.',{exact:true}).waitFor();await peer.pair(await page.evaluate(()=>window.copied));await r.state('linked');};
+ r.settled=()=>r.frame.waitForFunction(()=>{const l=window.__walletFixtureLifetime;return Boolean(l)&&l.fetches===0&&l.bodies===0;},undefined,{timeout:20000});
+ r.refreshAfter=async(path,match=()=>true)=>{const read=page.waitForResponse(async res=>res.url().endsWith(path)&&res.ok()&&await match(res));await r.refresh();await (await read).finished();await r.settled();};
+ r.link=async()=>{await r.state('internet-ready');await r.click('Connect wallet');await r.state('qr-shown');await r.click('Copy link');await r.frame.getByText('Link copied.',{exact:true}).waitFor();await peer.pair(await page.evaluate(()=>window.copied));await r.state('linked');await r.settled();};
  r.request=(id,extra={})=>fixture.state.approvals.push({request_id:id,status:'pending',address:peer.address,chain_namespace:'eip155:8453',intent:'browser_personal_sign',proof_type:'siwe',connector_id:'wallet-walletconnect',capsule_id:'browser',requesting_origin:'https://example.test',reason:'Fix 1 '+id,expires_at:Math.floor(Date.now()/1000)+900,...extra});
- r.choose=async id=>{const read=page.waitForResponse(response=>response.url().endsWith('/wallet/approvals'));await r.refresh();await (await read).finished();await r.click('View requests');await r.frame.locator(`[data-focus-key="select-request:${id}"]`).click();};
+ r.choose=async id=>{await r.refreshAfter('/wallet/approvals',async res=>(await res.json()).approval_requests?.some(row=>row.request_id===id));await r.click('View requests');await r.frame.locator(`[data-focus-key="select-request:${id}"]`).click();};
  await r.reopen();return r;
 }
 for(const engine of ['chromium','webkit']){
  test(`F1 blocked-first and phone-declined transaction keep connection controls reachable in ${engine}`,windowTestOptions(engine,90000),async t=>{
   const r=await setup(t,engine);await r.link();
-  r.request('typed',{intent:'browser_typed_data_sign'});await r.refresh();await r.state('linked');await r.choose('typed');await r.state('request-unsendable');
+  r.request('typed',{intent:'browser_typed_data_sign'});await r.refreshAfter('/wallet/approvals',async res=>(await res.json()).approval_requests?.some(row=>row.request_id==='typed'));await r.state('linked');await r.choose('typed');await r.state('request-unsendable');
   await r.click('Back to connection');await r.state('linked');assert.equal(await r.frame.getByRole('button',{name:'Back to connection',exact:true}).count(),0);
   assert.equal(await r.frame.getByRole('button',{name:'Manage in Inbox',exact:true}).count(),0);await r.click('Add address');await r.state('add-account');
   await r.click('Back to connection');await r.state('linked');assert.equal(await r.frame.getByRole('button',{name:'Disconnect',exact:true}).isVisible(),true);
-  r.request('transaction',{intent:'transaction_intent'});await r.choose('transaction');await r.state('request-multiple');assert.equal(await r.frame.locator('main').getAttribute('data-request-id'),'transaction');assert.match(await r.frame.locator('main').innerText(),/Send transaction/);r.peer.choose({request:'reject'});await r.frame.getByRole('button',{name:/^Continue in /}).click();await r.state('transaction-declined');
+  r.request('transaction',{intent:'transaction_intent'});await r.choose('transaction');await r.state('request-multiple');assert.equal(await r.frame.locator('main').getAttribute('data-request-id'),'transaction');assert.match(await r.frame.locator('main').innerText(),/Send transaction/);r.peer.choose({request:'reject'});await r.frame.getByRole('button',{name:/^Continue in /}).click();await r.state('transaction-declined');await r.settled();
   const declined=r.fixture.state.approvals.find(row=>row.request_id==='transaction');
   assert.equal(declined.status,'rejected');assert.equal(declined.wallet_outcome,'declined');
   await r.click('Back to connection');await r.state('linked');
@@ -53,7 +55,7 @@ for(const engine of ['chromium','webkit']){
  });
  test(`connected account and saved unfinished connection name the real wallet in ${engine}`,windowTestOptions(engine,60000),async t=>{
   const r=await setup(t,engine);await r.state('internet-ready');assert.equal(await r.frame.locator('main > header.connection-heading').count(),0,'first screen has no visible heading');await r.link();assert.equal(await r.frame.locator('main > header.connection-heading').count(),0,'linked screen has no visible heading');assert.equal(await r.frame.locator('h1.connection-sr-only').innerText(),'WalletConnect');assert.match(await r.frame.locator('.connection-account').innerText(),/Scripted wallet/);
-  const extra='0x'+'56'.repeat(20);r.fixture.state.accounts.push({address:extra,chain_namespace:'eip155:1',connector_id:'wallet-walletconnect',proof_type:'siwe'});await r.refresh();await r.state('linked');await r.frame.locator('.connection-account code').waitFor();assert.equal(await r.frame.locator('.connection-account code').count(),1,'the connection names only its own account');assert.doesNotMatch(await r.frame.locator('.connection-account').innerText(),/Ethereum/);assert.equal(r.fixture.state.accounts.length,2,'Home retains its other connected account');
+  const extra='0x'+'56'.repeat(20);r.fixture.state.accounts.push({address:extra,chain_namespace:'eip155:1',connector_id:'wallet-walletconnect',proof_type:'siwe'});await r.refreshAfter('/wallet/accounts',async res=>(await res.json()).accounts?.some(a=>a.address===extra));await r.state('linked');await r.frame.locator('.connection-account code').waitFor();assert.equal(await r.frame.locator('.connection-account code').count(),1,`the connection names only its own account (state=${await r.frame.locator('main').getAttribute('data-state')})`);assert.doesNotMatch(await r.frame.locator('.connection-account').innerText(),/Ethereum/);assert.equal(r.fixture.state.accounts.length,2,'Home retains its other connected account');
   r.fixture.state.accounts=[];await r.reopen();await r.state('saved-unlinked');assert.match(await r.frame.locator('main').innerText(),/Scripted wallet/);assert.equal(await r.frame.locator('.connection-qr').count(),0);
  });
  test(`account change during a signature keeps the consumed request and outside-prompt notice in ${engine}`,windowTestOptions(engine,60000),async t=>{
