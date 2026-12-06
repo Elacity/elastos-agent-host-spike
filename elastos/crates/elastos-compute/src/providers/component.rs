@@ -464,6 +464,125 @@ struct StoredFrame {
     frame: crate::providers::bus2_ui::Frame,
 }
 
+/// Home's authority and frame projection. Books are shared with hostcalls.
+/// Lock order: copy a book under `books`, release it, then book → frames.
+#[derive(Default)]
+pub struct HostState {
+    books: Mutex<HashMap<CapsuleId, Arc<Mutex<crate::providers::bus2_ui::GrantBook>>>>,
+    frames: Arc<Mutex<HashMap<String, StoredFrame>>>,
+}
+
+impl HostState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn book(&self, id: &CapsuleId) -> Option<Arc<Mutex<crate::providers::bus2_ui::GrantBook>>> {
+        self.books.lock().expect("books").get(id).cloned()
+    }
+
+    fn register_guest(
+        &self,
+        id: CapsuleId,
+        book: Arc<Mutex<crate::providers::bus2_ui::GrantBook>>,
+    ) {
+        self.books.lock().expect("books").insert(id, book);
+    }
+
+    fn close_guest(&self, id: &CapsuleId) {
+        let book = self.books.lock().expect("books").remove(id);
+        if let Some(book) = book {
+            book.lock().expect("grant book").clear();
+        }
+        self.frames.lock().expect("frames").remove(&id.0);
+    }
+
+    pub fn guest_holds_grant(&self, id: &CapsuleId, grant: &str) -> bool {
+        self.book(id)
+            .is_some_and(|book| book.lock().expect("grant book").holds_unexpired(grant))
+    }
+
+    pub fn revoke_grant(&self, id: &CapsuleId, grant: &str) {
+        let book = self.book(id);
+        let _held = book.as_ref().map(|book| {
+            let mut held = book.lock().expect("grant book");
+            held.revoke(grant);
+            held
+        });
+        blank_named(&self.frames, &id.0, grant);
+    }
+
+    pub fn revoke_all(&self) {
+        let books: Vec<_> = self
+            .books
+            .lock()
+            .expect("books")
+            .iter()
+            .map(|(id, book)| (id.clone(), book.clone()))
+            .collect();
+        for (id, book) in books {
+            let mut book = book.lock().expect("grant book");
+            book.revoke_all_held();
+            self.frames.lock().expect("frames").remove(&id.0);
+        }
+    }
+
+    pub async fn read_v2_frame(
+        &self,
+        caller: Option<&str>,
+        id: &str,
+    ) -> Option<crate::providers::bus2_ui::Frame> {
+        let book = self.book(&CapsuleId::new(id))?;
+        // Book, then frames: the same order as stop, forget, and the exit task.
+        let book = book.lock().expect("grant book");
+        if book.closed {
+            return None;
+        }
+        let stored = {
+            let frames = self.frames.lock().expect("frames");
+            let stored = frames.get(id)?;
+            if stored.principal.as_deref() != caller {
+                return None;
+            }
+            stored.frame.clone()
+        };
+        // Authorised at present. Spending the last use on that present
+        // leaves the picture. Revoke, eviction, and expiry leave its named
+        // empty place. The other blocks stay.
+        let mut frame = stored;
+        for (grant, _) in crate::providers::bus2_ui::image_grants(&frame) {
+            if book.blocks_presented_image(&grant) {
+                crate::providers::bus2_ui::blank_grant(&mut frame, &grant);
+            }
+        }
+        Some(frame)
+    }
+
+    /// The grant behind the picture of `resource` that `app` shows `caller`
+    /// now: the grant id written on that picture, checked in that app's own
+    /// live book. A stopped app has no book. Another app's book is not used.
+    /// This returns the grant id only. It reads no bytes.
+    pub async fn presented_picture_grant(
+        &self,
+        caller: Option<&str>,
+        app: &str,
+        resource: &str,
+    ) -> Option<String> {
+        let book = self.book(&CapsuleId::new(app))?;
+        // Book, then frames: the same order as revoke and stop.
+        let book = book.lock().expect("grant book");
+        let frames = self.frames.lock().expect("frames");
+        let stored = frames.get(app)?;
+        if stored.principal.as_deref() != caller {
+            return None;
+        }
+        let grant =
+            crate::providers::bus2_ui::presented_image_grant(&stored.frame.nodes, resource)?;
+        book.backs_picture(grant, resource)
+            .then(|| grant.to_string())
+    }
+}
+
 /// Component compute provider.
 ///
 /// This runner exposes no WASI, environment, filesystem preopen, FIFO, raw
@@ -479,7 +598,7 @@ pub struct ComponentProvider {
     #[cfg(test)]
     revoke_gate: Mutex<Option<Arc<TestGate>>>,
     bridge_principals: Arc<RwLock<HashMap<CapsuleId, Option<String>>>>,
-    frames: Arc<Mutex<HashMap<String, StoredFrame>>>,
+    host_state: Arc<HostState>,
     /// Test only: a frame read waits this long instead of the route deadline.
     #[cfg(test)]
     frame_read_bound: Mutex<Option<Duration>>,
@@ -516,6 +635,10 @@ impl TestingOpenRead {
 
 impl ComponentProvider {
     pub fn new() -> Self {
+        Self::with_host_state(Arc::new(HostState::new()))
+    }
+
+    pub fn with_host_state(host_state: Arc<HostState>) -> Self {
         Self {
             instances: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(test)]
@@ -525,7 +648,7 @@ impl ComponentProvider {
             #[cfg(test)]
             revoke_gate: Mutex::new(None),
             bridge_principals: Arc::new(RwLock::new(HashMap::new())),
-            frames: Arc::new(Mutex::new(HashMap::new())),
+            host_state,
             #[cfg(test)]
             frame_read_bound: Mutex::new(None),
             read_budget: super::bus2_stream::ReadBudget::new(),
@@ -580,51 +703,34 @@ impl ComponentProvider {
         }
     }
 
-    /// True when a live guest for `id` still holds `grant` unexpired in its
-    /// GrantBook. A spent once grant still counts while the book holds it.
-    pub async fn guest_holds_grant(&self, id: &CapsuleId, grant: &str) -> bool {
-        let book = {
-            let instances = self.instances.read().await;
-            instances.get(id).map(|instance| instance.grants.clone())
-        };
-        let Some(book) = book else {
-            return false;
-        };
-        let held = book.lock().expect("grant book").holds_unexpired(grant);
-        held
+    /// Records completed read bytes in an isolated host-state fixture.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub async fn testing_note_read(&self, id: &CapsuleId, grant: &str, bytes: &[u8]) {
+        if let Some(instance) = self.instances.read().await.get(id) {
+            instance
+                .grants
+                .lock()
+                .expect("grant book")
+                .note_bytes(grant, bytes);
+        }
     }
 
-    /// Revokes every grant on every live v2 guest and drops that guest's frame.
-    /// Lock order is the book, then the frames. A grant recorded before this
-    /// sweep, including one recorded while the sweep waited, is included.
+    pub fn host_state(&self) -> Arc<HostState> {
+        self.host_state.clone()
+    }
+
+    pub async fn guest_holds_grant(&self, id: &CapsuleId, grant: &str) -> bool {
+        self.host_state.guest_holds_grant(id, grant)
+    }
+
     pub async fn deliver_revoke_all(&self) {
         #[cfg(test)]
         if let Some(gate) = self.revoke_gate.lock().expect("revoke gate").clone() {
             gate.wait();
         }
-        let guests: Vec<(String, Arc<Mutex<crate::providers::bus2_ui::GrantBook>>)> = {
-            let instances = self.instances.read().await;
-            instances
-                .iter()
-                .filter(|(_, instance)| {
-                    instance.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT)
-                })
-                .map(|(id, instance)| (id.0.clone(), instance.grants.clone()))
-                .collect()
-        };
-        for (id, book) in guests {
-            let mut book = book.lock().expect("grant book");
-            book.revoke_all_held();
-            self.frames.lock().expect("frames").remove(&id);
-        }
+        self.host_state.revoke_all();
     }
 
-    /// The frame for `id` when `caller` presented it and the guest's book
-    /// still allows it. The wait is [`V2_FRAME_ROUTE_DEADLINE`], the frame
-    /// route's own deadline. On that deadline the answer is empty, never the
-    /// stored frame. A closed book answers nothing, text included. A frame
-    /// stored with no guest is not returned: the route calls this, and only
-    /// a live guest has a book to check.
     pub async fn read_v2_frame(
         &self,
         caller: Option<&str>,
@@ -643,66 +749,23 @@ impl ComponentProvider {
                 V2_FRAME_ROUTE_DEADLINE
             }
         };
-        let book = tokio::time::timeout(bound, self.instances.read())
-            .await
-            .ok()
-            .and_then(|instances| {
-                instances
-                    .get(&elastos_common::CapsuleId::new(id))
-                    .map(|instance| instance.grants.clone())
-            })?;
-        // Book, then frames: the same order as stop, forget, and the exit task.
-        let book = book.lock().expect("grant book");
-        if book.closed {
-            return None;
-        }
-        let stored = {
-            let frames = self.frames.lock().expect("frames");
-            let stored = frames.get(id)?;
-            if stored.principal.as_deref() != caller {
-                return None;
-            }
-            stored.frame.clone()
-        };
-        // Authorised at present. Spending the last use on that present
-        // leaves the picture. Revoke, eviction, and expiry leave its named
-        // empty place. The other blocks stay.
-        let mut frame = stored;
-        for (grant, _) in crate::providers::bus2_ui::image_grants(&frame) {
-            if book.blocks_presented_image(&grant) {
-                crate::providers::bus2_ui::blank_grant(&mut frame, &grant);
-            }
-        }
-        Some(frame)
+        drop(
+            tokio::time::timeout(bound, self.instances.read())
+                .await
+                .ok()?,
+        );
+        self.host_state.read_v2_frame(caller, id).await
     }
 
-    /// The grant behind the picture of `resource` that `app` shows `caller`
-    /// now: the grant id written on that picture, checked in that app's own
-    /// live book. A stopped app has no book. Another app's book is not used.
-    /// This returns the grant id only. It reads no bytes.
     pub async fn presented_picture_grant(
         &self,
         caller: Option<&str>,
         app: &str,
         resource: &str,
     ) -> Option<String> {
-        let book = {
-            let instances = self.instances.read().await;
-            instances
-                .get(&elastos_common::CapsuleId::new(app))
-                .map(|instance| instance.grants.clone())
-        }?;
-        // Book, then frames: the same order as revoke and stop.
-        let book = book.lock().expect("grant book");
-        let frames = self.frames.lock().expect("frames");
-        let stored = frames.get(app)?;
-        if stored.principal.as_deref() != caller {
-            return None;
-        }
-        let grant =
-            crate::providers::bus2_ui::presented_image_grant(&stored.frame.nodes, resource)?;
-        book.backs_picture(grant, resource)
-            .then(|| grant.to_string())
+        self.host_state
+            .presented_picture_grant(caller, app, resource)
+            .await
     }
 
     /// Stores one frame so a same-process test can read it back through a
@@ -715,7 +778,7 @@ impl ComponentProvider {
         principal: Option<&str>,
         nodes: Vec<crate::providers::bus2_ui::Block>,
     ) {
-        self.frames.lock().expect("frames").insert(
+        self.host_state.frames.lock().expect("frames").insert(
             id.to_string(),
             StoredFrame {
                 principal: principal.map(str::to_string),
@@ -750,24 +813,20 @@ impl ComponentProvider {
     /// then tells the guest. The book changes here, not when the guest polls.
     /// Lock order is the book, then the frames. The other blocks stay.
     pub async fn deliver_grant_revoked(&self, id: &CapsuleId, grant: &str) -> Result<()> {
-        let found = {
-            let instances = self.instances.read().await;
-            instances
-                .get(id)
-                .map(|instance| (instance.grants.clone(), instance.events.clone()))
-        };
-        let Some((book, sender)) = found else {
-            // A stored frame can outlive the guest. Blank the picture even
-            // when the book is already gone. There is no book to lock.
-            blank_named(&self.frames, &id.0, grant);
-            tracing::warn!(capsule_id = %id, "grant revoke delivery had no guest");
-            return Err(ElastosError::CapsuleNotFound(id.0.clone()));
-        };
-        {
-            let mut book = book.lock().expect("grant book");
-            book.revoke(grant);
-            blank_named(&self.frames, &id.0, grant);
-        }
+        self.host_state.revoke_grant(id, grant);
+        self.notify_grant_revoked(id, grant).await
+    }
+
+    /// Best-effort event delivery after Home has changed its projection.
+    pub async fn notify_grant_revoked(&self, id: &CapsuleId, grant: &str) -> Result<()> {
+        let sender = self
+            .instances
+            .read()
+            .await
+            .get(id)
+            .ok_or_else(|| ElastosError::CapsuleNotFound(id.0.clone()))?
+            .events
+            .clone();
         let Some(sender) = sender else {
             tracing::warn!(capsule_id = %id, "grant revoke delivery had no event stream");
             return Ok(());
@@ -872,13 +931,12 @@ impl ComponentProvider {
             let mut instances = self.instances.write().await;
             let Some(instance) = instances.get_mut(capsule_id) else {
                 drop(instances);
-                self.frames.lock().expect("frames").remove(&capsule_id.0);
+                self.host_state.close_guest(capsule_id);
                 self.clear_bridge_principal(capsule_id).await;
                 return;
             };
             raise_flag(&instance.stop_requested, &instance.wake);
-            instance.grants.lock().expect("grant book").clear();
-            self.frames.lock().expect("frames").remove(&capsule_id.0);
+            self.host_state.close_guest(capsule_id);
             drop(instance.events.take());
             let join = begin_v2_join(instance);
             if join.is_none() {
@@ -888,7 +946,7 @@ impl ComponentProvider {
         };
         self.clear_bridge_principal(capsule_id).await;
         let Some(join) = join else {
-            self.frames.lock().expect("frames").remove(&capsule_id.0);
+            self.host_state.close_guest(capsule_id);
             return;
         };
         let id = capsule_id.clone();
@@ -901,7 +959,7 @@ impl ComponentProvider {
             .unwrap_or(V2_HOST_DEADLINE);
         if wait_v2_join(join, bound).await {
             self.instances.write().await.remove(&id);
-            self.frames.lock().expect("frames").remove(&id.0);
+            self.host_state.close_guest(&id);
         } else {
             tracing::error!(capsule_id = %id, "forget left a guest thread running");
         }
@@ -1117,7 +1175,12 @@ impl ComponentProvider {
             })??;
         let id = CapsuleId::new(format!("component-{}", uuid::Uuid::new_v4()));
 
-        self.instances.write().await.insert(
+        let mut instances = self.instances.write().await;
+        let grants = Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default()));
+        if manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT) {
+            self.host_state.register_guest(id.clone(), grants.clone());
+        }
+        instances.insert(
             id.clone(),
             ComponentActivation {
                 launch: LaunchContext {
@@ -1168,7 +1231,7 @@ impl ComponentProvider {
                 test_wall_clock: false,
                 #[cfg(test)]
                 host_deadline_tail_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                grants: Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default())),
+                grants,
             },
         );
 
@@ -1198,7 +1261,7 @@ impl ComponentProvider {
         let instances = self.instances.clone();
         #[cfg(test)]
         let endings = self.endings.clone();
-        let frames = self.frames.clone();
+        let frames = self.host_state.frames.clone();
         let mut entries = self.instances.write().await;
         let running = entries.values().filter(|item| v2_slot(item)).count();
         if running >= V2_RESIDENT_CAP {
@@ -1356,7 +1419,7 @@ impl ComponentProvider {
                 if let Some(instance) = self.instances.write().await.remove(&handle.id) {
                     instance.grants.lock().expect("grant book").clear();
                 }
-                self.frames.lock().expect("frames").remove(&handle.id.0);
+                self.host_state.close_guest(&handle.id);
                 return Err(ElastosError::Compute(format!("v2 guest thread: {err}")));
             }
         };
@@ -1391,6 +1454,7 @@ impl ComponentProvider {
                 let _ = tokio::task::spawn_blocking(move || join_for_wait.wait_finished()).await;
                 drop(join);
                 self.instances.write().await.remove(&handle.id);
+                self.host_state.close_guest(&handle.id);
                 return Err(ElastosError::Compute(
                     "v2 guest thread ended before it started".into(),
                 ));
@@ -1431,7 +1495,7 @@ impl ComponentProvider {
         }
 
         let id_for_end = handle.id.clone();
-        let frames_for_end = self.frames.clone();
+        let host_state_for_end = self.host_state.clone();
         tokio::spawn(async move {
             let (ending, limited) = done_rx
                 .await
@@ -1458,8 +1522,7 @@ impl ComponentProvider {
                     {
                         // The book and the frame go before the join wait, so a
                         // read during that wait does not answer the old frame.
-                        instance.grants.lock().expect("grant book").clear();
-                        frames_for_end.lock().expect("frames").remove(&id_for_end.0);
+                        host_state_for_end.close_guest(&id_for_end);
                         (begin_v2_join(instance), true)
                     }
                     _ => (None, false),
@@ -1526,9 +1589,8 @@ impl ComponentProvider {
                 }
             }
         }
-        let mut frames = self.frames.lock().expect("frames");
         for id in removed {
-            frames.remove(&id.0);
+            self.host_state.close_guest(&id);
         }
     }
 
@@ -2563,7 +2625,7 @@ impl ComputeProvider for ComponentProvider {
         let mut instances = self.instances.write().await;
         let Some(instance) = instances.get_mut(&handle.id) else {
             drop(instances);
-            self.frames.lock().expect("frames").remove(&handle.id.0);
+            self.host_state.close_guest(&handle.id);
             return Ok(());
         };
         let id = handle.id.clone();
@@ -2577,13 +2639,14 @@ impl ComputeProvider for ComponentProvider {
         if !v2 {
             instances.remove(&id);
             drop(instances);
-            self.frames.lock().expect("frames").remove(&id.0);
+            self.host_state.close_guest(&id);
             return Ok(());
         }
         raise_flag(&instance.stop_requested, &instance.wake);
         // The surface closes: each picture it showed is revoked, then closed.
         if let Some(sender) = instance.events.as_ref() {
             let shown = self
+                .host_state
                 .frames
                 .lock()
                 .expect("frames")
@@ -2595,8 +2658,7 @@ impl ComputeProvider for ComponentProvider {
             }
             let _ = sender.send(v2::elastos::bus::types::Event::Closed);
         }
-        instance.grants.lock().expect("grant book").clear();
-        self.frames.lock().expect("frames").remove(&id.0);
+        self.host_state.close_guest(&id);
         drop(instance.events.take());
         let bound = instance.join_bound;
         let join = begin_v2_join(instance);
@@ -2605,12 +2667,12 @@ impl ComputeProvider for ComponentProvider {
         }
         drop(instances);
         let Some(join) = join else {
-            self.frames.lock().expect("frames").remove(&id.0);
+            self.host_state.close_guest(&id);
             return Ok(());
         };
         if wait_v2_join(join, bound).await {
             self.instances.write().await.remove(&id);
-            self.frames.lock().expect("frames").remove(&id.0);
+            self.host_state.close_guest(&id);
             Ok(())
         } else {
             tracing::error!(capsule_id = %id, "stop left a guest thread running");
@@ -4962,6 +5024,7 @@ mod tests {
         }
         assert!(
             provider
+                .host_state
                 .frames
                 .lock()
                 .expect("frames")
@@ -4998,6 +5061,7 @@ mod tests {
         );
         assert!(
             provider
+                .host_state
                 .frames
                 .lock()
                 .expect("frames")
@@ -5016,6 +5080,7 @@ mod tests {
         );
         assert!(
             provider
+                .host_state
                 .frames
                 .lock()
                 .expect("frames")
@@ -5081,7 +5146,7 @@ mod tests {
             .clone();
         book.lock().unwrap().hold("g1", "file", "read");
         book.lock().unwrap().hold("g2", "file", "read");
-        provider.frames.lock().unwrap().insert(
+        provider.host_state.frames.lock().unwrap().insert(
             handle.id.0.clone(),
             StoredFrame {
                 principal: None,
@@ -5104,6 +5169,7 @@ mod tests {
         assert!(book.lock().unwrap().blocks_read("g1"));
         assert!(book.lock().unwrap().blocks_read("g2"));
         let stored = provider
+            .host_state
             .frames
             .lock()
             .unwrap()
@@ -6185,7 +6251,7 @@ mod tests {
             .note_bytes(grant, b"\x89PNG\r\n\x1a\n");
         let mut state = ComponentState::new(Some(use_spent_host()), id.into(), None);
         state.grants = grants;
-        state.frames = provider.frames.clone();
+        state.frames = provider.host_state.frames.clone();
         let doc = format!(r#"{{"frame":[{{"image":{{"grant":"{grant}"}}}},{{"text":"kept"}}]}}"#);
         state
             .present_document(typed_doc(&doc))
@@ -6344,6 +6410,7 @@ mod tests {
             "a blocked book check answers empty, not the stored frame: {answer:?}"
         );
         assert!(provider
+            .host_state
             .frames
             .lock()
             .expect("frames")
@@ -6445,6 +6512,7 @@ mod tests {
             .await
             .is_none());
         assert!(provider
+            .host_state
             .frames
             .lock()
             .expect("frames")
@@ -6615,7 +6683,7 @@ mod tests {
         book.lock()
             .unwrap()
             .hold("g1", "localhost://Users/self/Documents/note.bin", "read");
-        provider.frames.lock().expect("frames").insert(
+        provider.host_state.frames.lock().expect("frames").insert(
             handle.id.0.clone(),
             StoredFrame {
                 principal: None,
@@ -6648,7 +6716,7 @@ mod tests {
         book.lock()
             .unwrap()
             .hold("g1", "localhost://Users/self/Documents/note.bin", "read");
-        provider.frames.lock().expect("frames").insert(
+        provider.host_state.frames.lock().expect("frames").insert(
             forgotten.id.0.clone(),
             StoredFrame {
                 principal: Some("person:local:a".into()),
@@ -6666,7 +6734,7 @@ mod tests {
 
         let handle = load_v2_fixture(&provider, bytes).await;
         provider.start(&handle).await.unwrap();
-        provider.frames.lock().expect("frames").insert(
+        provider.host_state.frames.lock().expect("frames").insert(
             handle.id.0.clone(),
             StoredFrame {
                 principal: None,
@@ -6688,7 +6756,7 @@ mod tests {
                 .nodes,
             vec![Block::text("stay")]
         );
-        provider.frames.lock().expect("frames").insert(
+        provider.host_state.frames.lock().expect("frames").insert(
             handle.id.0.clone(),
             StoredFrame {
                 principal: None,
@@ -7044,7 +7112,7 @@ mod tests {
             rx.try_recv(),
             Ok(v2::elastos::bus::types::Event::Closed)
         ));
-        assert!(provider.frames.lock().unwrap().is_empty());
+        assert!(provider.host_state.frames.lock().unwrap().is_empty());
     }
 
     /// The bridge answers one window. `calls` records each `length`.
@@ -9576,6 +9644,7 @@ mod tests {
         assert!(!book.hold("late", "localhost://Users/self/Documents/note.bin", "read"));
         drop(book);
         assert!(provider
+            .host_state
             .frames
             .lock()
             .expect("frames")
@@ -9981,6 +10050,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let gone = provider
+                    .host_state
                     .frames
                     .lock()
                     .expect("frames")
@@ -10571,6 +10641,7 @@ mod tests {
             .expect("the fuel end finishes");
         assert!(ending.contains(ENDING_EXECUTION_BOUND), "{ending}");
         assert!(provider
+            .host_state
             .frames
             .lock()
             .expect("frames")
@@ -10668,6 +10739,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let gone = provider
+                    .host_state
                     .frames
                     .lock()
                     .expect("frames")

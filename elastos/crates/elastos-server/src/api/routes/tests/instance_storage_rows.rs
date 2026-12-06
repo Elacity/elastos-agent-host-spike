@@ -263,6 +263,7 @@ async fn replay(
         model_token_ceiling: None,
         model_budget: None,
         stop: None,
+        host_state: None,
         v2_guests: None,
         plan_book: None,
     };
@@ -751,6 +752,7 @@ async fn retained_plan_dispatch_after(end: InstanceEnd) {
         model_token_ceiling: None,
         model_budget: None,
         stop: None,
+        host_state: None,
         v2_guests: None,
         plan_book: None,
     };

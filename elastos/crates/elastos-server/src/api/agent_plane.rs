@@ -894,6 +894,7 @@ pub(crate) fn router(config: ServerConfig) -> anyhow::Result<Router> {
             Box::new(elastos_runtime::capability::evaluator::ShellPassthroughVerifier),
             config.capability_manager.audit_log().clone(),
         )),
+        host_state: Some(runtime.host_state()),
         v2_guests: runtime.component_guests(),
     };
     let mut capsules = Router::new()

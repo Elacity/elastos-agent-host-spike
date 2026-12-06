@@ -30,25 +30,31 @@ pub struct CapabilityState {
     /// The same store `capability_manager` holds: revocations, use counts, epoch.
     pub capability_store: Arc<CapabilityStore>,
     pub policy_evaluator: Arc<PolicyEvaluator>,
-    /// The runtime's v2 guests. The owner's revoke tells the one that holds the grant.
+    /// Home's shared grant and frame projection.
+    pub host_state: Option<Arc<elastos_compute::providers::HostState>>,
+    /// Guest handle used only for best-effort revoke notification.
     pub v2_guests: Option<Arc<elastos_compute::providers::ComponentProvider>>,
 }
 
-/// Tells the running v2 guest `session_id` that `token` is revoked.
-/// The guest holds the token's base64 text. A runtime with no guests does nothing.
+/// Revokes Home state before telling the guest that `token` is revoked.
+/// Home owns the revoke even when worker event delivery is unavailable.
 pub(crate) async fn tell_v2_grant_revoked(
+    host_state: Option<&elastos_compute::providers::HostState>,
     guests: Option<&elastos_compute::providers::ComponentProvider>,
     session_id: &str,
     token: &elastos_runtime::capability::CapabilityToken,
 ) {
-    let Some(guests) = guests else {
-        return;
-    };
     let Ok(encoded) = token.to_base64() else {
         return;
     };
     let id = elastos_common::CapsuleId::new(session_id);
-    if let Err(error) = guests.deliver_grant_revoked(&id, &encoded).await {
+    if let Some(host_state) = host_state {
+        host_state.revoke_grant(&id, &encoded);
+    }
+    let Some(guests) = guests else {
+        return;
+    };
+    if let Err(error) = guests.notify_grant_revoked(&id, &encoded).await {
         tracing::warn!(%error, session_id, "grant revoke delivery");
     }
 }
@@ -173,7 +179,7 @@ pub async fn request_capability(
     let request = create_request_retiring(
         &state.pending_store,
         &state.capability_manager,
-        state.v2_guests.as_deref(),
+        state.host_state.as_deref(),
         session.id.clone(),
         resource,
         action,
@@ -522,7 +528,7 @@ fn capability_output(
 /// so a spent once grant that still backs an image or open stream stays live
 /// to the person until nothing a live guest holds still uses it.
 async fn guest_still_holds(
-    guests: Option<&elastos_compute::providers::ComponentProvider>,
+    guests: Option<&elastos_compute::providers::HostState>,
     session_id: &str,
     token: &elastos_runtime::capability::CapabilityToken,
 ) -> bool {
@@ -532,9 +538,7 @@ async fn guest_still_holds(
     let Ok(encoded) = token.to_base64() else {
         return false;
     };
-    guests
-        .guest_holds_grant(&elastos_common::CapsuleId::new(session_id), &encoded)
-        .await
+    guests.guest_holds_grant(&elastos_common::CapsuleId::new(session_id), &encoded)
 }
 
 /// A granted record whose token could still validate for this record's
@@ -546,7 +550,7 @@ async fn guest_still_holds(
 /// nothing new.
 async fn is_live(
     manager: &CapabilityManager,
-    guests: Option<&elastos_compute::providers::ComponentProvider>,
+    guests: Option<&elastos_compute::providers::HostState>,
     r: &PendingCapabilityRequest,
 ) -> bool {
     match r.granted_token() {
@@ -571,7 +575,7 @@ async fn is_live(
 pub async fn create_request_retiring(
     store: &PendingRequestStore,
     manager: &CapabilityManager,
-    guests: Option<&elastos_compute::providers::ComponentProvider>,
+    guests: Option<&elastos_compute::providers::HostState>,
     session_id: SessionId,
     resource: ResourceId,
     action: Action,
@@ -609,7 +613,7 @@ fn plan_submit_reuses_its_card(resource: &ResourceId) -> bool {
 async fn retire_dead_grants(
     store: &PendingRequestStore,
     manager: &CapabilityManager,
-    guests: Option<&elastos_compute::providers::ComponentProvider>,
+    guests: Option<&elastos_compute::providers::HostState>,
 ) {
     let held = store.list_requests().await;
     if held.len() < MAX_PENDING_REQUESTS {
@@ -633,7 +637,7 @@ async fn retire_dead_grants(
 /// Every session's live grants, sorted by session then request id.
 async fn live_capabilities(state: &CapabilityState) -> ListCapabilitiesOutput {
     let mut live = Vec::new();
-    let guests = state.v2_guests.as_deref();
+    let guests = state.host_state.as_deref();
     for r in state.pending_store.list_requests().await {
         if is_live(&state.capability_manager, guests, &r).await {
             live.push(r);
@@ -804,6 +808,7 @@ pub async fn revoke_capability(
         elastos_runtime::capability::RequestStatus::Granted { token, .. } => {
             // The guest hears the revoke before a failed save is the answer.
             tell_v2_grant_revoked(
+                state.host_state.as_deref(),
                 state.v2_guests.as_deref(),
                 request.session_id.as_str(),
                 token,
@@ -877,6 +882,7 @@ pub async fn revoke_all_capabilities(
             continue;
         };
         tell_v2_grant_revoked(
+            state.host_state.as_deref(),
             state.v2_guests.as_deref(),
             request.session_id.as_str(),
             token,
@@ -885,8 +891,8 @@ pub async fn revoke_all_capabilities(
     }
     // The snapshot above misses a grant recorded after it was taken. The sweep
     // revokes every grant a live v2 guest holds now, including that one.
-    if let Some(guests) = state.v2_guests.as_deref() {
-        guests.deliver_revoke_all().await;
+    if let Some(host_state) = state.host_state.as_deref() {
+        host_state.revoke_all();
     }
 
     Json(RevokeAllOutput {
@@ -1273,6 +1279,7 @@ mod tests {
                 Box::new(elastos_runtime::capability::evaluator::ShellPassthroughVerifier),
                 audit_log,
             )),
+            host_state: None,
             v2_guests: None,
         }
     }
@@ -1876,6 +1883,7 @@ mod tests {
                 Box::new(elastos_runtime::capability::evaluator::ShellPassthroughVerifier),
                 audit_log,
             )),
+            host_state: None,
             v2_guests: None,
         };
         (state, key)
@@ -2591,6 +2599,7 @@ mod tests {
                 Box::new(elastos_runtime::capability::evaluator::ShellPassthroughVerifier),
                 audit,
             )),
+            host_state: Some(guests.host_state()),
             v2_guests: Some(guests.clone()),
         };
         let resource = ResourceId::new("localhost://Public/note.txt");
@@ -2683,7 +2692,7 @@ mod tests {
     async fn push_past_retirement_via_supervisor(
         state: &CapabilityState,
         keep: &str,
-        guests: Option<&elastos_compute::providers::ComponentProvider>,
+        guests: Option<&elastos_compute::providers::HostState>,
     ) {
         fill_pending_to_capacity(state, keep).await;
         age_past_capacity_retention(&state.pending_store).await;
@@ -2701,6 +2710,95 @@ mod tests {
             pending.is_pending(),
             "supervisor bridge admits a new request"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p213_host_state_is_shared() {
+        use elastos_compute::ComputeProvider;
+        let (mut state, guests, handle, id, encoded, token) = spent_once_held_by_guest().await;
+        let mut open = guests
+            .testing_open_read(&handle.id, &encoded, b"picture")
+            .await
+            .unwrap();
+        guests
+            .testing_note_read(&handle.id, &encoded, b"\x89PNG\r\n\x1a\n")
+            .await;
+        guests.testing_store_v2_frame(
+            handle.id.as_str(),
+            Some("owner"),
+            vec![elastos_compute::providers::bus2_ui::Block::image(
+                encoded.clone(),
+                "localhost://Public/note.txt",
+            )],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+        let mut supervisor = crate::supervisor::Supervisor::new(
+            dir.path().to_path_buf(),
+            crate::setup::ComponentsManifest {
+                extra: Default::default(),
+                model_catalog: None,
+                collaboration_network: None,
+                external: Default::default(),
+                capsules: Default::default(),
+                profiles: Default::default(),
+            },
+        );
+        supervisor.set_capability_manager(state.capability_manager.clone());
+        supervisor.set_pending_store(state.pending_store.clone());
+        supervisor.set_host_state(Some(guests.host_state()));
+        let bridge = supervisor
+            .microvm_bridge_context(registry, "shared", None, &handle.manifest)
+            .unwrap();
+        let (_, ids) = live_view(&state).await;
+        assert!(ids.contains(&id));
+        assert!(guest_still_holds(bridge.host_state.as_deref(), handle.id.as_str(), &token).await);
+        assert!(guests
+            .presented_picture_grant(
+                Some("owner"),
+                handle.id.as_str(),
+                "localhost://Public/note.txt"
+            )
+            .await
+            .is_some());
+        assert_eq!(open.pull(1).unwrap(), b"p");
+        state.v2_guests = None; // Suppress worker notification; Home still owns revocation.
+        let _ = revoke_capability(
+            State(state.clone()),
+            Extension(Session::new_shell("shell".into())),
+            Path(id.clone()),
+        )
+        .await
+        .unwrap();
+        let (_, ids) = live_view(&state).await;
+        assert!(!ids.contains(&id));
+        assert!(
+            !guest_still_holds(bridge.host_state.as_deref(), handle.id.as_str(), &token).await,
+            "Home effect/retirement view must see revoke without worker delivery"
+        );
+        assert!(open.pull(1).is_none());
+        assert!(matches!(open.trailer(), Some(Err(_))));
+        let answer = crate::component::v2_frame_answer(
+            guests.host_state().as_ref(),
+            "owner",
+            handle.id.as_str(),
+        )
+        .await
+        .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["nodes"][0]["empty"], true);
+        assert!(guests
+            .presented_picture_grant(
+                Some("owner"),
+                handle.id.as_str(),
+                "localhost://Public/note.txt"
+            )
+            .await
+            .is_none());
+        ComputeProvider::stop(guests.as_ref(), &handle)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -2823,7 +2921,7 @@ mod tests {
         supervisor.set_provider_registry(registry.clone());
         supervisor.set_capability_manager(state.capability_manager.clone());
         supervisor.set_pending_store(state.pending_store.clone());
-        supervisor.set_v2_guests(Some(guests.clone()));
+        supervisor.set_host_state(Some(guests.host_state()));
         let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/components/bus-v1/capsule.json");
         let manifest: elastos_common::CapsuleManifest =
@@ -2833,7 +2931,7 @@ mod tests {
             .expect("supervisor bridge context");
         let (_, ids) = live_view(&state).await;
         assert!(ids.contains(&id), "all_sessions_live lists the spent grant");
-        push_past_retirement_via_supervisor(&state, &id, bridge.v2_guests.as_deref()).await;
+        push_past_retirement_via_supervisor(&state, &id, bridge.host_state.as_deref()).await;
         assert!(
             state.pending_store.get_request(&id).await.is_some(),
             "supervisor retirement leaves a grant a guest still holds"
@@ -2900,6 +2998,7 @@ mod tests {
                 Box::new(elastos_runtime::capability::evaluator::ShellPassthroughVerifier),
                 audit,
             )),
+            host_state: Some(guests.host_state()),
             v2_guests: Some(guests.clone()),
         };
         let session = elastos_runtime::session::SessionId::from_string(handle.id.as_str());
