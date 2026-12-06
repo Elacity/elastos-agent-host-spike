@@ -4,10 +4,12 @@ import test from 'node:test';
 
 const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
 const job = workflow.split('  test-elastos:\n')[1].split('\n  test-capsules:')[0];
-// Two named steps of this fork select on purpose, beside the shared workspace build:
-// the prototype-agents feature suite and the B4-R rows run by exact name. Every other
+// Three named steps of this fork select on purpose, beside the shared workspace build:
+// the elastos-server lib-test pre-build (memory: it builds alone, then is reused), the
+// prototype-agents feature suite and the B4-R rows run by exact name. Every other
 // Cargo test in the job reuses the workspace build.
-const separateSelections = ['cargo test with prototype-agents', 'B4-R named localhost decision tests'];
+const PREBUILD = 'build the elastos-server lib-test alone';
+const separateSelections = [PREBUILD, 'cargo test with prototype-agents', 'B4-R named localhost decision tests'];
 const STEP = '\n      - ';
 const separateStep = step => separateSelections.some(name => step.startsWith(`name: ${name}\n`));
 const withoutSeparate = source => source.split(STEP).filter(step => !separateStep(step)).join(STEP);
@@ -36,12 +38,17 @@ test('capsule browser CI and recipe reuse the workspace test build', () => {
     'the recipe also shares one visible relaunch budget');
 });
 
-test('only the two named separate selections leave the shared build', () => {
+test('only the three named separate selections leave the shared build', () => {
   for (const name of separateSelections) {
     const steps = job.split(STEP).filter(step => step.startsWith(`name: ${name}\n`));
     assert.equal(steps.length, 1, `${name} is one step`);
     assert.match(steps[0], /cargo test --locked -p elastos-server --lib /, `${name} runs its own selection`);
   }
+  const prebuild = job.split(STEP).filter(step => step.startsWith(`name: ${PREBUILD}\n`))[0];
+  assert.match(prebuild, /\n        run: cargo test --locked -p elastos-server --lib --no-run(?:\n|$)/,
+    'the pre-build only compiles the lib-test, with no extra features, and runs nothing');
+  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf('run: cargo test --workspace --no-fail-fast'),
+    'the pre-build runs before the workspace step');
   assert.throws(() => assertWorkspaceSelection(job), /reuse the workspace feature graph/);
   const renamed = job.replace('name: cargo test with prototype-agents\n', 'name: another feature suite\n');
   assert.notEqual(renamed, job);
