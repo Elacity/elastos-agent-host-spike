@@ -4764,11 +4764,11 @@ fn main() {
         ))
         .await;
         let settling = result.as_ref().ok().and_then(|bridge| bridge.clone());
+        _heavy.keep_until_released(temp);
         _heavy.on_release(async move {
             if let Some(bridge) = settling {
-                let _ = bridge.shutdown().await;
+                bridge.shutdown().await.expect("test provider cleanup");
             }
-            drop(temp);
         });
         let error = result.err().unwrap();
         assert!(
@@ -5370,11 +5370,11 @@ fn main() {
         ))
         .await;
         let settling = result.as_ref().ok().and_then(|bridge| bridge.clone());
+        _heavy.keep_until_released(temp);
         _heavy.on_release(async move {
             if let Some(bridge) = settling {
-                let _ = bridge.shutdown().await;
+                bridge.shutdown().await.expect("test provider cleanup");
             }
-            drop(temp);
         });
         let error = result.err().unwrap();
         assert!(
@@ -14989,6 +14989,20 @@ fn main() {
     }
 
     #[cfg(unix)]
+    fn combine_provider_host_shutdown(
+        settled: anyhow::Result<()>,
+        stopped: anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        match (settled, stopped) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(settled), Err(stopped)) => anyhow::bail!(
+                "registry cleanup failed: {settled:#}; host shutdown failed: {stopped:#}"
+            ),
+        }
+    }
+
+    #[cfg(unix)]
     struct TestProviderHost {
         host: Option<crate::provider_host::ProviderHost>,
         permit: crate::test_support::HeavyTestPermit,
@@ -15048,20 +15062,42 @@ fn main() {
         }
 
         async fn shutdown(mut self) -> anyhow::Result<()> {
+            use std::sync::atomic::{AtomicBool, Ordering};
             // Keep ownership on unwind until the complete shutdown future runs.
             let host = self.host.take().unwrap();
             let (done, completed) = tokio::sync::oneshot::channel();
+            // A successful send can still leave an unread error in a cancelled
+            // receiver. Only the waiter can acknowledge receipt of the result.
+            let received = Arc::new(AtomicBool::new(false));
+            let received_by_waiter = received.clone();
             // Spawn on the persistent runtime, so cancellation of this waiter
             // still leaves the full host shutdown covered by admission.
             let task = crate::test_support::spawn_on_provider_runtime(async move {
                 let settled = settle_provider_host_registry(host.registry()).await;
                 let stopped = host.shutdown().await;
-                let _ = done.send(settled.and(stopped));
+                match combine_provider_host_shutdown(settled, stopped) {
+                    Ok(()) => {
+                        let _ = done.send(Ok(()));
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        let _ = done.send(Err(error));
+                        Err(message)
+                    }
+                }
             });
             self.permit.on_release(async move {
-                task.await.unwrap();
+                let outcome = task.await.unwrap();
+                if !received_by_waiter.load(Ordering::Acquire) {
+                    if let Err(message) = outcome {
+                        panic!("cancelled TestProviderHost::shutdown failed: {message}");
+                    }
+                }
             });
-            completed.await?
+            let result = completed.await?;
+            received.store(true, Ordering::Release);
+            result
         }
     }
 
@@ -15080,8 +15116,7 @@ fn main() {
                 self.permit.on_release(async move {
                     let settled = settle_provider_host_registry(host.registry()).await;
                     let stopped = host.shutdown().await;
-                    settled.unwrap();
-                    stopped.unwrap();
+                    combine_provider_host_shutdown(settled, stopped).unwrap();
                 });
             }
         }
@@ -15226,6 +15261,151 @@ fn main() {
             drop(permit);
             assert!(tokio::time::timeout(std::time::Duration::from_secs(10), completed).await.unwrap().unwrap(),
                 "provider must shut down cleanly, be reaped, and retract its receipt before release");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn combine_provider_host_shutdown_keeps_both_errors() {
+        assert!(combine_provider_host_shutdown(Ok(()), Ok(())).is_ok());
+        for (settled, stopped, expected) in [
+            (
+                Err(anyhow::anyhow!("registry refusal")),
+                Ok(()),
+                "registry refusal",
+            ),
+            (Ok(()), Err(anyhow::anyhow!("host refusal")), "host refusal"),
+        ] {
+            assert_eq!(
+                combine_provider_host_shutdown(settled, stopped)
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+        let error = combine_provider_host_shutdown(
+            Err(anyhow::anyhow!("registry refusal")),
+            Err(anyhow::anyhow!("host refusal")),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("registry refusal") && message.contains("host refusal"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_provider_host_shutdown_error_fails_next_admission() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct ShutdownReady(AtomicBool);
+        impl std::task::Wake for ShutdownReady {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _global = crate::test_support::enter_heavy_test().await;
+        let gate = Arc::new(crate::test_support::HeavyTestGate::isolated(1));
+        // Also prove that a caller which receives the error owns that failure.
+        for (cancel, cancel_after_send) in [(true, false), (true, true), (false, true)] {
+            let permit = gate.enter().await;
+            let temp = Arc::new(TempDir::new().unwrap());
+            let evidence = TempDir::new().unwrap();
+            let pid_file = evidence.path().join("pid");
+            let started = evidence.path().join("started");
+            let release = evidence.path().join("release");
+            let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
+            owner_only_test_dir(&data_dir);
+            let binary = write_mock_ipfs_provider(temp.path());
+            let script = fs::read_to_string(&binary).unwrap()
+                .replacen("#!/bin/sh\n", &format!("#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\n", pid_file.display()), 1)
+                .replace("printf '{\"status\":\"ok\"}\\n'; exit 0", &format!(
+                    "touch '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; printf '{{\"status\":\"error\",\"code\":\"shutdown_failed\",\"message\":\"planted shutdown refusal\"}}\\n'; exit 0",
+                    started.display(), release.display()));
+            assert!(script.contains("planted shutdown refusal"));
+            crate::test_support::write_from_child(&binary, script, 0o700);
+            let binary =
+                install_signed_providers(&data_dir, &[("ipfs-provider", &binary)]).remove(0);
+            let plan = crate::provider_host::ProviderHostPlan::resolve(
+                data_dir.clone(),
+                binary.to_str().unwrap(),
+                &[],
+                Some("127.0.0.1:0"),
+            )
+            .unwrap();
+            let host = TestProviderHost::compose(&permit, &temp, &plan)
+                .await
+                .unwrap();
+            let pid = read_pid(&pid_file);
+            let receipt = host.receipt_path().to_path_buf();
+            let endpoint = host.carrier_endpoint();
+            let ready = Arc::new(ShutdownReady(AtomicBool::new(false)));
+            let waker = std::task::Waker::from(ready.clone());
+            let mut shutdown = Box::pin(host.shutdown());
+            {
+                let mut context = std::task::Context::from_waker(&waker);
+                assert!(std::future::Future::poll(shutdown.as_mut(), &mut context).is_pending());
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            if cancel_after_send {
+                fs::write(&release, b"finish shutdown").unwrap();
+                // The only pending await in shutdown is its completion receiver.
+                // Its wake proves the send happened before we drop the waiter.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !ready.0.load(Ordering::Acquire)
+                        || receipt.exists()
+                        || !endpoint.is_closed()
+                    {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_pid_absent(pid);
+            }
+            if cancel {
+                drop(shutdown);
+                fs::write(&release, b"finish shutdown").unwrap();
+            } else {
+                let error = shutdown.await.unwrap_err();
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("shutdown_failed")
+                        && message.contains("planted shutdown refusal"),
+                    "{message}"
+                );
+            }
+            drop(temp);
+            drop(permit);
+            let g = gate.clone();
+            let admission = tokio::spawn(async move { g.enter().await }).await;
+            if cancel {
+                let panic = admission
+                    .err()
+                    .expect("cancelled cleanup must fail admission")
+                    .into_panic();
+                let message = panic.downcast_ref::<String>().unwrap();
+                assert!(
+                    message.contains("shutdown_failed")
+                        && message.contains("planted shutdown refusal"),
+                    "{message}"
+                );
+                assert_eq!(gate.take_cleanup_failures().len(), 1);
+            } else {
+                drop(admission.unwrap());
+                assert!(gate.take_cleanup_failures().is_empty());
+            }
+            assert_pid_absent(pid);
+            assert!(!receipt.exists());
+            assert!(endpoint.is_closed());
+            drop(gate.enter().await);
         }
     }
 

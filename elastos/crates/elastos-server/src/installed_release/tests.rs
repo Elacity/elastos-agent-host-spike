@@ -202,9 +202,9 @@ async fn signed_checked_provider_starts() {
     .unwrap();
     let bridge = std::sync::Arc::new(bridge);
     let settling = bridge.clone();
+    heavy.keep_until_released(fixture);
     heavy.on_release(async move {
-        let _ = settling.shutdown().await;
-        drop(fixture);
+        settling.shutdown().await.expect("test provider cleanup");
     });
     bridge.shutdown().await.unwrap();
 }
