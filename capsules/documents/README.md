@@ -10,6 +10,6 @@ Chat Room and Assistant attachment opens show a Home refusal message with the
 Library recovery step. Shared `elastos://` text opens in Library with its CID
 and file name. Save a text file in Library, then open that file in Documents.
 
-Build with `scripts/build-component-capsule.sh capsules/documents`.
+Build with `elastos build-capsule capsules/documents`.
 The component reuses the docs-viewer Bus v2 reader and docs-model parser.
 The old `/apps/documents/` path returns `web_projection_removed: documents`.

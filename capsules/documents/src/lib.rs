@@ -1,6 +1,6 @@
 //! Documents component. Derived from examples/docs-viewer/bus2/guests/docs.
 //! Runtime sends one authorized localhost URI; presses repaint the retained blocks.
-wit_bindgen::generate!({ path: "../../elastos/wit-bus-v2", world: "product-capsule-v2" });
+wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
 
 use docs_model::text;
 use docs_model::{Block, Kind, ModelError, Span, Style};

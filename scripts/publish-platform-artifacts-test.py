@@ -295,6 +295,68 @@ touch "$TEST_FALSE_SUCCESS"
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((root / "false-success").exists())
 
+    def test_component_build_dispatch_and_runtime_requirement(self):
+        source = PUBLISHER.read_text()
+        names = ("capsule_manifest_field", "stage_wasm_capsule")
+        functions = "\n".join(name + "() {" + source.split(name + "() {", 1)[1].split(
+            "\n}\n", 1)[0] + "\n}\n" for name in names)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            capsule = root / "capsule"
+            capsule.mkdir()
+            runtime = root / "runtime"
+            runtime.write_text('#!/bin/bash\n[[ "$1" == build-capsule && "$2" == "$TEST_SOURCE" ]] || exit 91\nprintf component > "$2/test.component.wasm"\necho "digest  component-path"\n')
+            runtime.chmod(0o700)
+            failing = root / "failing"
+            failing.write_text("#!/bin/bash\nexit 37\n")
+            failing.chmod(0o700)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            legacy = scripts / "build-component-capsule.sh"
+            legacy.write_text('#!/bin/bash\nprintf legacy > "$1/test.component.wasm"\n')
+            legacy.chmod(0o700)
+            shell = functions + '''
+die() { echo "$*" >&2; exit 1; }
+info() { :; }
+ensure_rust_target_installed() { :; }
+resolve_capsule_dir() { echo "$TEST_SOURCE"; }
+copy_release_source_file() { cp "$1" "$2"; }
+mkdir -p "$TEST_DEST"
+output=$(stage_wasm_capsule example "$TEST_SOURCE" "$TEST_DEST") || exit $?
+[[ -z "$output" ]] || exit 92
+'''
+            base_env = {k: v for k, v in os.environ.items() if k not in ("RUNTIME", "ELASTOS")}
+            for contract, builder, expected in [
+                ("elastos:bus@2.0.0", "RUNTIME", 0),
+                ("elastos:bus@2.0.0", "ELASTOS", 0),
+                ("elastos:bus@2.0.0", None, 1),
+                ("elastos:bus@2.0.0", "missing", 1),
+                ("elastos:bus@2.0.0", "failing", 37),
+                ("elastos:bus@v1", None, 0),
+                ("unknown", "RUNTIME", 1),
+                ("", "RUNTIME", 1),
+            ]:
+                with self.subTest(contract=contract, builder=builder):
+                    (capsule / "capsule.json").write_text(json.dumps({
+                        "type": "wasm", "execution": "component",
+                        "runtime_abi": "elastos.component/v1",
+                        "entrypoint": "test.component.wasm", "bus_contract": contract,
+                    }))
+                    entry = capsule / "test.component.wasm"
+                    entry.unlink(missing_ok=True)
+                    env = {**base_env, "TEST_SOURCE": str(capsule), "TEST_DEST": str(root / "dest")}
+                    if builder:
+                        env["RUNTIME" if builder in ("missing", "failing") else builder] = str(
+                            root / "absent" if builder == "missing" else failing if builder == "failing" else runtime)
+                    result = subprocess.run(["bash", "-euc", shell], cwd=root, env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    if expected == 0:
+                        self.assertEqual(entry.read_text(), "legacy" if contract.endswith("v1") else "component")
+                        self.assertEqual(result.stdout, "")
+                    else:
+                        self.assertFalse(entry.exists())
+
     def test_capsule_archive_is_portable_and_reproducible(self):
         source = PUBLISHER.read_text()
         function = "create_capsule_tar() {" + source.split(

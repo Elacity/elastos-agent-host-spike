@@ -758,7 +758,13 @@ build_component_capsule() {
     local src="$1"
 
     ensure_rust_target_installed "wasm32-unknown-unknown"
-    CARGO_BIN="$CARGO_BIN" "${ROOT}/scripts/build-component-capsule.sh" "$src"
+    local bus_contract
+    bus_contract=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("bus_contract", ""))' "$src/capsule.json")
+    case "$bus_contract" in
+        elastos:bus@2.0.0) "$(source_home_runtime_bin)" build-capsule "$src" ;;
+        elastos:bus@v1) CARGO_BIN="$CARGO_BIN" "${ROOT}/scripts/build-component-capsule.sh" "$src" ;;
+        *) echo "Unsupported bus_contract: ${bus_contract:-unset}" >&2; return 1 ;;
+    esac
 }
 
 is_runtime_projection_capsule() {

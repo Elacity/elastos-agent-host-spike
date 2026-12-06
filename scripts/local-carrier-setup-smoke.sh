@@ -170,7 +170,7 @@ MEDIA_TOOLS_ARCHIVE=$(
 )
 export MEDIA_TOOLS_ARCHIVE
 rustup target add wasm32-unknown-unknown
-"${REPO_ROOT}/scripts/build-component-capsule.sh" "${REPO_ROOT}/capsules/documents"
+"${ELASTOS_BIN}" build-capsule "${REPO_ROOT}/capsules/documents"
 test ! -e "${REPO_ROOT}/capsules/documents/browser/index.html"
 
 for capsule in \

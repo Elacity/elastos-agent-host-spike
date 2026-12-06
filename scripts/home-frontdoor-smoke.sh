@@ -170,7 +170,7 @@ MEDIA_TOOLS_ARCHIVE=$(
 export MEDIA_TOOLS_ARCHIVE
 
 rustup target add wasm32-unknown-unknown
-"${ROOT}/scripts/build-component-capsule.sh" "${ROOT}/capsules/documents"
+"${CARGO_TARGET_DIR:-$ROOT/elastos/target}/debug/elastos" build-capsule "${ROOT}/capsules/documents"
 test ! -e "${ROOT}/capsules/documents/browser/index.html"
 
 echo "[home-frontdoor] verify first-party runtime projection entrypoints"

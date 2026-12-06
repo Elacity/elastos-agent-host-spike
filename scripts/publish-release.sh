@@ -684,7 +684,17 @@ stage_wasm_capsule() {
     if [[ "$runtime_abi" == "elastos.component/v1" ]]; then
         ensure_rust_target_installed "wasm32-unknown-unknown" || return
         info "  Building ${capsule_name} Component..." >&2
-        scripts/build-component-capsule.sh "$capsule_dir" >&2 || return
+        local bus_contract builder
+        bus_contract=$(capsule_manifest_field "$capsule_name" "bus_contract")
+        case "$bus_contract" in
+            elastos:bus@2.0.0)
+                builder="${RUNTIME:-${ELASTOS:-}}"
+                [[ -n "$builder" && -x "$builder" ]] || die "Bus v2 build requires an executable RUNTIME or ELASTOS"
+                "$builder" build-capsule "$capsule_dir" >&2 || return
+                ;;
+            elastos:bus@v1) scripts/build-component-capsule.sh "$capsule_dir" >&2 || return ;;
+            *) die "${capsule_name} uses unsupported bus_contract '${bus_contract:-unset}'" ;;
+        esac
     elif [[ "$runtime_abi" == "elastos.runtime-projection/v1" ]]; then
         info "  Using ${capsule_name} Runtime projection from source..." >&2
     else

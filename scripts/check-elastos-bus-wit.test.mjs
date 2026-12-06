@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkBusWit, extractTable } from "./check-elastos-bus-wit.mjs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { checkBusV2CapsuleWits, checkBusWit, extractTable } from "./check-elastos-bus-wit.mjs";
 
 // The eight-interface authority table the v2 WIT world and both Rust
 // allowlists (componentize tool and runtime admission) must carry.
@@ -96,5 +100,39 @@ for (const tableName of ["ALLOWED_BUS_V2_INTERFACES", "ALLOWED_BUS_V2_IMPORTS"])
     const source = valid.replace("= &[", '= &[ // "comment is not an entry",\n')
       .replace(/,\n\];/, " // final entry\n];");
     assert.deepEqual(extractTable(source, tableName), v2AuthorityTable);
+  });
+}
+
+
+for (const fault of ["none", "one byte", "missing", "symlink", "hash", "parent binding", "zero capsules", "second capsule"]) {
+  test(`product Bus v2 WIT gate: ${fault}`, () => {
+    const root = mkdtempSync(resolve(tmpdir(), "bus-v2-wit-"));
+    try {
+      const wit = Buffer.from("Bus v2 fixture\n");
+      mkdirSync(resolve(root, "elastos/wit-bus-v2"), { recursive: true });
+      mkdirSync(resolve(root, "elastos/capsules"), { recursive: true });
+      mkdirSync(resolve(root, "capsules/renamed/wit"), { recursive: true });
+      mkdirSync(resolve(root, "capsules/renamed/src"));
+      const runtimeWit = resolve(root, "elastos/wit-bus-v2/elastos-bus-v2.wit");
+      writeFileSync(runtimeWit, wit);
+      const local = resolve(root, "capsules/renamed/wit/elastos-bus-v2.wit");
+      if (fault === "symlink") symlinkSync(runtimeWit, local);
+      else if (fault !== "missing") writeFileSync(local, fault === "one byte" ? Buffer.from("Bus v2 fixture!") : wit);
+      writeFileSync(resolve(root, "capsules/renamed/capsule.json"), JSON.stringify({
+        bus_contract: fault === "zero capsules" ? "elastos:bus@v1" : "elastos:bus@2.0.0",
+        wit_world_sha256: fault === "hash" ? "bad" : createHash("sha256").update(wit).digest("hex"),
+      }));
+      writeFileSync(resolve(root, "capsules/renamed/src/lib.rs"),
+        `wit_bindgen::generate!({ path: "${fault === "parent binding" ? "../../elastos/wit-bus-v2" : "wit"}", world: "product-capsule-v2" });`);
+      if (fault === "second capsule") {
+        mkdirSync(resolve(root, "elastos/capsules/another"));
+        writeFileSync(resolve(root, "elastos/capsules/another/capsule.json"),
+          JSON.stringify({ bus_contract: "elastos:bus@2.0.0" }));
+      }
+      if (fault === "none") checkBusV2CapsuleWits(root);
+      else assert.throws(() => checkBusV2CapsuleWits(root));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 }

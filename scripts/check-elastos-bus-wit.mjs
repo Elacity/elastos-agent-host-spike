@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -71,7 +71,43 @@ export const extractTable = (source, tableName) => {
   return entries.sort();
 };
 
+// Product capsules carry the same contract as the Runtime and third-party builder.
+export function checkBusV2CapsuleWits(root = repoRoot) {
+  const wit = readFileSync(resolve(root, "elastos/wit-bus-v2/elastos-bus-v2.wit"));
+  const sha256 = createHash("sha256").update(wit).digest("hex");
+  let count = 0;
+  const scan = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const capsule = resolve(dir, entry.name);
+      const manifestPath = resolve(capsule, "capsule.json");
+      let manifest;
+      try {
+        manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        scan(capsule);
+        continue;
+      }
+      if (manifest.bus_contract !== "elastos:bus@2.0.0") continue;
+      count += 1;
+      const localWit = resolve(capsule, "wit/elastos-bus-v2.wit");
+      assert.ok(lstatSync(localWit).isFile(), `${localWit} must be a regular file`);
+      assert.ok(readFileSync(localWit).equals(wit),
+        `every Bus v2 capsule carries a byte-identical WIT: ${capsule}`);
+      assert.equal(manifest.wit_world_sha256, sha256, `${capsule} must bind the runtime WIT`);
+      const source = readFileSync(resolve(capsule, "src/lib.rs"), "utf8");
+      assert.match(source, /wit_bindgen::generate!\(\{\s*path:\s*"wit",\s*world:\s*"product-capsule-v2"\s*\}\)/,
+        `${capsule} must bind its local wit directory`);
+      assert.ok(!source.includes("wit-bus-v2"), `${capsule} must use its local WIT`);
+    }
+  };
+  for (const dir of ["capsules", "elastos/capsules"]) scan(resolve(root, dir));
+  assert.ok(count > 0, "at least one product Bus v2 capsule must exist");
+}
+
 export function checkBusWit() {
+  checkBusV2CapsuleWits();
   // The isolated proof host supplies test credentials. Product launch admission
   // supplies actor identity and authority bounds, so its WIT omits that extension.
   const proofWit = readFileSync(resolve(repoRoot, "examples/bus2-proof/wit/bus2.wit"), "utf8")
@@ -279,7 +315,7 @@ export function checkBusWit() {
     assert.ok(!forbidden.test(v2Wit), `v2 WIT must not expose ${forbidden}`);
   }
 
-  console.log(`PASS ElastOS Bus WIT sha256=${witSha256}`);
+  console.log(`PASS ElastOS Bus WIT sha256=${witSha256}; every Bus v2 capsule carries a byte-identical WIT`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
