@@ -1082,19 +1082,34 @@ fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()>
         Ok(((), false))
     })
 }
-#[rustfmt::skip]
-fn verify_saved_approval(data: &Path, expected: &InstallRequest, grant: &Grant) -> anyhow::Result<()> {
-        let verify = || -> anyhow::Result<()> {
-            let event = grant.signed_approval.as_ref().context("missing approval")?;
-            let (_, did) = elastos_identity::load_existing_did(data)?;
-            anyhow::ensure!(event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA && event.signer_did.as_deref() == Some(&did)
-                && event.event_type == "provider.install.approved" && event.result == "approved"
-                && event.challenge_id.as_deref() == Some(&expected.bundle_cid) && event.reason == serde_json::to_string(expected)?, "approval binding");
-            let signature = event.signature.as_deref().context("missing signature")?;
-            let mut unsigned = event.clone(); unsigned.signature = None;
-            crate::crypto::verify_domain_separated_signature(&did, "elastos.audit.event.v1", &serde_json::to_vec(&unsigned)?, signature)
-        };
-        verify().context("provider_install_approval_invalid")?;
+fn verify_saved_approval(
+    data: &Path,
+    expected: &InstallRequest,
+    grant: &Grant,
+) -> anyhow::Result<()> {
+    let verify = || -> anyhow::Result<()> {
+        let event = grant.signed_approval.as_ref().context("missing approval")?;
+        let (_, did) = elastos_identity::load_existing_did(data)?;
+        anyhow::ensure!(
+            event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA
+                && event.signer_did.as_deref() == Some(&did)
+                && event.event_type == "provider.install.approved"
+                && event.result == "approved"
+                && event.challenge_id.as_deref() == Some(&expected.bundle_cid)
+                && event.reason == serde_json::to_string(expected)?,
+            "approval binding"
+        );
+        let signature = event.signature.as_deref().context("missing signature")?;
+        let mut unsigned = event.clone();
+        unsigned.signature = None;
+        crate::crypto::verify_domain_separated_signature(
+            &did,
+            "elastos.audit.event.v1",
+            &serde_json::to_vec(&unsigned)?,
+            signature,
+        )
+    };
+    verify().context("provider_install_approval_invalid")?;
     Ok(())
 }
 #[rustfmt::skip]
@@ -1542,61 +1557,120 @@ fn approved_start_candidates(store: &Store, updates_only: bool) -> Vec<String> {
 pub async fn start_all_approved_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path) {
     reconcile_providers(runtime, registry, data_dir, false, None).await;
 }
-#[rustfmt::skip]
-async fn reconcile_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path, updates_only: bool, stop: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
+async fn reconcile_providers(
+    runtime: &Runtime,
+    registry: &Arc<ProviderRegistry>,
+    data_dir: &Path,
+    updates_only: bool,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> bool {
     if stop.is_some_and(|stop| *stop.borrow()) {
         return true;
     }
     if !crate::host_lock::process_holds_host_lock(data_dir) {
         if approved_providers_present(data_dir) {
-            tracing::warn!("Approved provider start refused: this process does not hold the host lock");
+            tracing::warn!(
+                "Approved provider start refused: this process does not hold the host lock"
+            );
         }
         return false;
     }
     let mut healthy = true;
-    match with_store(data_dir, false, |store| Ok((approved_start_candidates(store, updates_only), false))) {
-        Ok(candidates) => for cid in candidates {
-            if stop.is_some_and(|stop| *stop.borrow()) { break; }
-            let old = match with_store(data_dir, false, |s| Ok((s.replacements.get(&cid).cloned(), false))) { Ok(old) => old, Err(error) => { healthy = false; tracing::warn!(%error, "Provider update store refused"); continue; } };
-            let started = runtime.running_bundle_providers.lock().await.values().any(|entry| entry.cid == cid);
-            if !started {
-                if let Err(error) = start_approved_provider_bundle(runtime, registry, data_dir, &cid).await {
-                    healthy = false;
-                    tracing::warn!(%cid, %error, "Approved provider start refused");
-                    // A concurrent start may have won after the initial snapshot.
-                    // Hold its launch lock through rollback so its grant stays live.
-                    let running = runtime.running_bundle_providers.lock().await;
-                    if running.values().any(|entry| entry.cid == cid) { continue; }
-                    // A refused successor is terminal. Retain the original grant
-                    // unchanged and release the slot for a later fixed bundle.
-                    if let Some(old) = &old {
-                        match with_store(data_dir, false, |s| {
-                            s.grants.remove(&cid); s.replacements.remove(&cid); s.update_cards.remove(&cid); Ok(((), true))
-                        }) {
-                            Err(error) => tracing::warn!(%error, "Provider update rollback could not be saved"),
-                            Ok(()) => {
-                                drop(running);
-                                let running = runtime.running_bundle_providers.lock().await.values().any(|entry| &entry.cid == old);
-                                // On Home restart the predecessor may still need its first start.
-                                if !running {
-                                    if let Err(error) = start_approved_provider_bundle(runtime, registry, data_dir, old).await {
-                                        tracing::warn!(%error, "Previous provider restart refused");
+    match with_store(data_dir, false, |store| {
+        Ok((approved_start_candidates(store, updates_only), false))
+    }) {
+        Ok(candidates) => {
+            for cid in candidates {
+                if stop.is_some_and(|stop| *stop.borrow()) {
+                    break;
+                }
+                let old = match with_store(data_dir, false, |s| {
+                    Ok((s.replacements.get(&cid).cloned(), false))
+                }) {
+                    Ok(old) => old,
+                    Err(error) => {
+                        healthy = false;
+                        tracing::warn!(%error, "Provider update store refused");
+                        continue;
+                    }
+                };
+                let started = runtime
+                    .running_bundle_providers
+                    .lock()
+                    .await
+                    .values()
+                    .any(|entry| entry.cid == cid);
+                if !started {
+                    if let Err(error) =
+                        start_approved_provider_bundle(runtime, registry, data_dir, &cid).await
+                    {
+                        healthy = false;
+                        tracing::warn!(%cid, %error, "Approved provider start refused");
+                        // A concurrent start may have won after the initial snapshot.
+                        // Hold its launch lock through rollback so its grant stays live.
+                        let running = runtime.running_bundle_providers.lock().await;
+                        if running.values().any(|entry| entry.cid == cid) {
+                            continue;
+                        }
+                        // A refused successor is terminal. Retain the original grant
+                        // unchanged and release the slot for a later fixed bundle.
+                        if let Some(old) = &old {
+                            match with_store(data_dir, false, |s| {
+                                s.grants.remove(&cid);
+                                s.replacements.remove(&cid);
+                                s.update_cards.remove(&cid);
+                                Ok(((), true))
+                            }) {
+                                Err(error) => {
+                                    tracing::warn!(%error, "Provider update rollback could not be saved")
+                                }
+                                Ok(()) => {
+                                    drop(running);
+                                    let running = runtime
+                                        .running_bundle_providers
+                                        .lock()
+                                        .await
+                                        .values()
+                                        .any(|entry| &entry.cid == old);
+                                    // On Home restart the predecessor may still need its first start.
+                                    if !running {
+                                        if let Err(error) = start_approved_provider_bundle(
+                                            runtime, registry, data_dir, old,
+                                        )
+                                        .await
+                                        {
+                                            tracing::warn!(%error, "Previous provider restart refused");
+                                        }
                                     }
                                 }
                             }
                         }
+                        continue;
                     }
-                    continue;
+                }
+                if let Some(old) = old {
+                    if let Err(error) = stop_approved_provider_bundle(runtime, registry, &old).await
+                    {
+                        healthy = false;
+                        tracing::warn!(%error, "Provider update stop refused");
+                        continue;
+                    }
+                    if let Err(error) = with_store(data_dir, false, |s| {
+                        s.grants.remove(&old);
+                        s.replacements.remove(&cid);
+                        s.update_cards.remove(&cid);
+                        Ok(((), true))
+                    }) {
+                        healthy = false;
+                        tracing::warn!(%error, "Provider update record could not be settled");
+                    }
                 }
             }
-            if let Some(old) = old {
-                if let Err(error) = stop_approved_provider_bundle(runtime, registry, &old).await { healthy = false; tracing::warn!(%error, "Provider update stop refused"); continue; }
-                if let Err(error) = with_store(data_dir, false, |s| {
-                    s.grants.remove(&old); s.replacements.remove(&cid); s.update_cards.remove(&cid); Ok(((), true))
-                }) { healthy = false; tracing::warn!(%error, "Provider update record could not be settled"); }
-            }
-        },
-        Err(error) => { healthy = false; tracing::warn!(%error, "Approved provider store refused"); }
+        }
+        Err(error) => {
+            healthy = false;
+            tracing::warn!(%error, "Approved provider store refused");
+        }
     }
     healthy
 }

@@ -577,6 +577,27 @@ impl ObjectStore<'_> {
         ))
     }
 
+    /// Launch admission refuses only labels that the viewer can never open.
+    /// Plaintext stays eligible for migration; unreadable and unchecked labels
+    /// defer full content and authenticity checks to the viewer's open path.
+    pub(crate) fn validate_viewer_header(&self) -> anyhow::Result<()> {
+        self.guard_read()?;
+        let (mut file, len) = auth::open_principal_root_object_file(self.path)?;
+        let mut no_whole_reads = 0;
+        let probe = auth::classify_principal_root_object_file(
+            &mut file,
+            len,
+            &self.expected,
+            &mut no_whole_reads,
+        )?;
+        if let PrincipalRootObjectFileClass::Damaged(damage) = probe.class {
+            if auth::principal_root_object_label_never_opens(&damage) {
+                return Err(self.damaged(damage));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn content_bound(&self) -> anyhow::Result<u64> {
         self.guard_read()?;
         let path = self.path;
@@ -603,14 +624,13 @@ impl ObjectStore<'_> {
         let too_large = || {
             anyhow!(
                 "{}: {} is not encrypted and is larger \
-             than 16 MiB, so Home will not encrypt it in place. Move it out of {}, then upload \
-             it again in Library.",
+             than 16 MiB, so Home will not encrypt it in place. Move it out of your Home's \
+             data folder, then upload it again in Library.",
                 auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED,
                 auth::principal_root_home_relative_path(
                     self.expected.localhost_root,
                     self.expected.object_uri
                 ),
-                auth::principal_root_disk_folder(self.data_dir, self.expected.object_uri),
             )
         };
         let (file, len) = auth::open_principal_root_object_file(path)?;

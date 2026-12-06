@@ -103,6 +103,39 @@ impl Prepared {
             .map(|rule| (rule.0, rule.1.as_path()))
     }
 
+    /// Refuse stale storage names before launch creates a process. The held
+    /// descriptors still supply the rules installed in the child.
+    pub(super) fn confirm_storage_roots(&self) -> Result<(), String> {
+        use std::os::unix::ffi::OsStrExt;
+        for (index, rule) in self.plan.rules.iter().enumerate() {
+            let identity = if rule.0 == "STORAGE_ROOT" {
+                Some((self.plan.storage_dev, self.plan.storage_ino))
+            } else {
+                self.plan
+                    .root_dev
+                    .get(index)
+                    .zip(self.plan.root_ino.get(index))
+                    .map(|(&dev, &ino)| (dev, ino))
+            };
+            let Some((dev, ino)) = identity else { continue };
+            let path = CString::new(rule.1.as_os_str().as_bytes())
+                .map_err(|_| format!("provider start is refused: {} path contains NUL", rule.0))?;
+            super::super::root_pin::open_pinned_directory(
+                &path,
+                super::super::root_pin::DIRECTORY_OPEN_FLAGS,
+                dev,
+                ino,
+            )
+            .map_err(|errno| {
+                format!(
+                    "provider start is refused: {} storage root changed before fork: errno {errno}",
+                    rule.0
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn drop_held_for_test(&mut self, index: usize) {
         if let Some(fd) = self.plan.held.get_mut(index).and_then(Option::take) {

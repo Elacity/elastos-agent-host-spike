@@ -13,8 +13,9 @@ use elastos_auth::{
 };
 use elastos_protected_content_contracts::{
     AtomicReplayClaimer, CanonicalContract as ProtectedContentCanonicalContract, ReplayClaimError,
-    ReplayClaimKeyV1, RightsRequestV1, RightsVerificationContextV1, WalletAddress,
-    WalletSignedRightsRequestV1, RIGHTS_CLOCK_SKEW_SECS,
+    ReplayClaimKeyV1, RightsRequestAnyV1, RightsRequestV1, RightsRequestV2,
+    RightsVerificationContextV1, WalletAddress, WalletSignedRightsRequestAnyV1,
+    WalletSignedRightsRequestV1, WalletSignedRightsRequestV2, RIGHTS_CLOCK_SKEW_SECS,
 };
 use elastos_wallet_contract::{
     ManagedRecoveryKeyEntryV1, ManagedRecoverySetV1, ProtectedContentRightsSignatureResultV1,
@@ -61,8 +62,6 @@ const MAX_EFFECTFUL_LIFECYCLE_HISTORY: usize = 512;
 const MANAGED_EVM_PROOF_TYPE: &str = "managed_evm";
 const MANAGED_BTC_P2WPKH_PROOF_TYPE: &str = "managed_btc_p2wpkh";
 const WALLET_KEY_FILE: &str = "wallet-key.hex";
-const BITCOIN_MAINNET_BIP122: &str = "000000000019d6689c085ae165831e93";
-
 /// Refusal reason when `Init` carries no storage root.
 const STORAGE_PATH_NOT_SET: &str = "wallet-provider: storage path is not set";
 /// Refusal reason when the storage root is empty or blank.
@@ -211,6 +210,9 @@ impl WalletProvider {
                 address,
                 proof_type,
                 label,
+
+                provider_id,
+                wallet_peer_name,
             } => self.link_account(LinkAccountInput {
                 principal_id: principal_id.to_string(),
                 proof_binding_id: proof_binding_id.clone(),
@@ -219,6 +221,8 @@ impl WalletProvider {
                 proof_type: proof_type.clone(),
                 connector_id: Some(actor.to_string()),
                 label: label.clone(),
+                provider_id: provider_id.clone(),
+                wallet_peer_name: wallet_peer_name.clone(),
             }),
             WalletProviderOperationV2::RevokeAccount { account_id } => {
                 self.revoke_account(principal_id, account_id)
@@ -327,7 +331,7 @@ impl WalletProvider {
                 self.attach_validated_chain_outcome(&request.authority, outcome)
             }
             WalletProviderOperationV2::ListApprovals { include_resolved } => {
-                self.approval_requests(principal_id, *include_resolved)
+                self.approval_requests(principal_id, session_id, *include_resolved)
             }
             WalletProviderOperationV2::RejectApproval { request_id, reason } => {
                 self.reject_approval(principal_id, session_id, actor, request_id, reason)
@@ -912,7 +916,11 @@ impl WalletProvider {
             .active_account(&input.principal_id, &input.account_id)
             .cloned()
             .ok_or_else(|| Response::error("not_found", "active linked account not found"))?;
-        if !chain_namespaces_compatible(&account.chain_namespace, &input.chain_namespace) {
+        if !account_serves_chain_namespace(
+            &account.chain_namespace,
+            &account.proof_type,
+            &input.chain_namespace,
+        ) {
             return Err(Response::error(
                 "invalid_request",
                 "wallet account does not match requested chain_namespace",
@@ -1373,6 +1381,9 @@ mod uf_managed_key_refusal_tests {
                 proof_type: MANAGED_EVM_PROOF_TYPE.to_string(),
                 connector_id: None,
                 label: None,
+                provider_id: None,
+                wallet_display_name: None,
+                wallet_mark: None,
                 linked_at: 1,
                 revoked_at: None,
             };

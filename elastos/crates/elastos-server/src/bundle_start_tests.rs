@@ -59,13 +59,13 @@ const ENTRYPOINT: &str = "app.component.wasm";
 /// only when its manifest has asks, and without asks must not.
 struct Home {
     runtime: Arc<Runtime>,
-    dir: tempfile::TempDir,
+    dir: Arc<tempfile::TempDir>,
     calls: Arc<Mutex<Vec<Call>>>,
 }
 
 impl Home {
     async fn trusting(keys: &[&SigningKey]) -> Home {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = Arc::new(tempfile::tempdir().unwrap());
         let storage = Arc::new(
             LocalFSProvider::new(dir.path().join("storage"))
                 .await
@@ -5826,8 +5826,19 @@ mod approved_provider_start {
     use elastos_bundle_identity::checked_bundle_within as walk;
     use elastos_runtime::provider::{ProviderError, ResourceAction, ResourceResponse};
 
-    // Serialize confined provider starts so parallel tests do not starve the init timeout.
-    static PROVIDER_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    fn register_bundle_cleanup(
+        heavy: &crate::test_support::HeavyTestPermit,
+        home: &Home,
+        registry: &Arc<ProviderRegistry>,
+    ) {
+        let runtime = home.runtime.clone();
+        let registry = registry.clone();
+        let dir = home.dir.clone();
+        heavy.on_release(async move {
+            install::shutdown_approved_providers(&runtime, &registry).await;
+            drop(dir);
+        });
+    }
 
     // A freestanding Linux probe uses exactly the DID floor; libc startup
     // cannot add unapproved TLS, thread or rseq calls before the first Init.
@@ -6231,7 +6242,6 @@ int main(void) {
 
     #[tokio::test]
     async fn provider_update_same_asks_transfers_signed_grant_without_card() {
-        let _turn = PROVIDER_START.lock().await;
         let (home, old) = fixture(false).await;
         approve(&home, &old).await;
         let new = update(&home, &old, "example", false).await;
@@ -6372,7 +6382,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_pending_restart_keeps_old_serving_through_owner_decision() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         for approved in [false, true] {
             let (home, old) = fixture(true).await;
             approve(&home, &old).await;
@@ -6383,9 +6393,15 @@ int main(void) {
             )
             .unwrap();
             let registry = Arc::new(ProviderRegistry::new());
-            start(&home.runtime, &registry, &home.data(), &old)
-                .await
-                .unwrap();
+            register_bundle_cleanup(&heavy, &home, &registry);
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &old,
+            ))
+            .await
+            .unwrap();
             let new = update(&home, &old, "updated", true).await;
             install::shutdown_approved_providers(&home.runtime, &registry).await;
             assert!(registry.schemes().await.is_empty());
@@ -6396,13 +6412,27 @@ int main(void) {
                 .await
                 .is_empty());
             let registry = Arc::new(ProviderRegistry::new());
-            install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+            register_bundle_cleanup(&heavy, &home, &registry);
+            crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+                &home.runtime,
+                &registry,
+                &home.data(),
+            ))
+            .await;
             let pid = probe(&registry).await;
             assert!(!registry.has_provider("updated").await);
-            assert!(start(&home.runtime, &registry, &home.data(), &new)
-                .await
-                .is_err());
-            let worker = install::watch_updates(&home.runtime, &registry, &home.data());
+            assert!(crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &new
+            ))
+            .await
+            .is_err());
+            let worker = crate::test_support::on_provider_runtime(async {
+                install::watch_updates(&home.runtime, &registry, &home.data())
+            })
+            .await;
             tokio::time::sleep(std::time::Duration::from_millis(550)).await;
             assert_eq!(probe(&registry).await, pid);
             crate::api::gateway::decide_bundle_for_start_test(&home.data(), &new, approved).await;
@@ -6432,23 +6462,39 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_delta_keeps_old_serving_until_owner_approval() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, old) = fixture(true).await;
         approve(&home, &old).await;
         let _host =
             crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update").unwrap();
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &old)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &old,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         let new = update(&home, &old, "updated", true).await;
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         assert_eq!(probe(&registry).await, pid);
         assert!(!registry.has_provider("updated").await);
-        assert!(start(&home.runtime, &registry, &home.data(), &new)
-            .await
-            .is_err());
+        assert!(crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &new
+        ))
+        .await
+        .is_err());
         let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
         assert_eq!(card["title"], "Update updated");
         assert!(
@@ -6460,7 +6506,12 @@ int main(void) {
         );
         assert!(!card["body"].as_str().unwrap().contains("bound-executable"));
         approve(&home, &new).await;
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         assert!(!registry.has_provider("example").await);
         assert!(registry
             .route(
@@ -6483,15 +6534,21 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_refused_successor_keeps_old_claims_serving() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, old) = fixture(true).await;
         approve(&home, &old).await;
         let _host =
             crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update").unwrap();
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &old)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &old,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         let new = update_manifest(&home, &old, "updated", true, |manifest| {
             // A partial storage template is refused by the same start gate as
@@ -6503,14 +6560,24 @@ int main(void) {
         })
         .await;
         approve(&home, &new).await;
-        let error = start(&home.runtime, &registry, &home.data(), &new)
-            .await
-            .unwrap_err();
+        let error = crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &new,
+        ))
+        .await
+        .unwrap_err();
         assert!(
             format!("{error:#}").contains("rule text differs"),
             "{error:#}"
         );
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         assert_eq!(probe(&registry).await, pid);
         assert!(!registry.has_provider("updated").await);
         stop(&home.runtime, &registry, &old).await.unwrap();
@@ -6519,13 +6586,19 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_refusal_keeps_old_bytes_and_process() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, old) = fixture(true).await;
         approve(&home, &old).await;
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &old)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &old,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         let path = home
             .data()
@@ -6547,19 +6620,30 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_same_asks_swaps_without_card() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, old) = fixture(true).await;
         approve(&home, &old).await;
         let _host =
             crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update").unwrap();
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &old)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &old,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         let new = update(&home, &old, "example", false).await;
         assert!(install::pending(&home.data()).unwrap().is_empty());
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         assert_ne!(probe(&registry).await, pid);
         stop(&home.runtime, &registry, &new).await.unwrap();
     }
@@ -6656,7 +6740,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_worker_same_scheme_refusal_preserves_process_and_grant() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         for same_asks in [true, false] {
             let (home, old) = fixture(true).await;
             approve(&home, &old).await;
@@ -6668,12 +6752,21 @@ int main(void) {
                 crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update")
                     .unwrap();
             let registry = Arc::new(ProviderRegistry::new());
-            start(&home.runtime, &registry, &home.data(), &old)
-                .await
-                .unwrap();
+            register_bundle_cleanup(&heavy, &home, &registry);
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &old,
+            ))
+            .await
+            .unwrap();
             let pid = probe(&registry).await;
             let runtime = Arc::clone(&home.runtime);
-            let worker = install::watch_updates(&runtime, &registry, &home.data());
+            let worker = crate::test_support::on_provider_runtime(async {
+                install::watch_updates(&runtime, &registry, &home.data())
+            })
+            .await;
             let new = update_manifest(&home, &old, "example", !same_asks, |m| {
                 if same_asks {
                     m["authority"]["rights"] = serde_json::json!([]);
@@ -6712,7 +6805,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_worker_approval_and_same_asks_switch_then_drop() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         for same_asks in [true, false] {
             let (home, old) = fixture(true).await;
             approve(&home, &old).await;
@@ -6720,16 +6813,25 @@ int main(void) {
                 crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update")
                     .unwrap();
             let registry = Arc::new(ProviderRegistry::new());
+            register_bundle_cleanup(&heavy, &home, &registry);
             let runtime = Arc::clone(&home.runtime);
-            let worker = install::watch_updates(&runtime, &registry, &home.data());
+            let worker = crate::test_support::on_provider_runtime(async {
+                install::watch_updates(&runtime, &registry, &home.data())
+            })
+            .await;
             tokio::time::sleep(std::time::Duration::from_millis(550)).await;
             assert!(
                 !registry.has_provider("example").await,
                 "update worker started an ordinary grant"
             );
-            start(&home.runtime, &registry, &home.data(), &old)
-                .await
-                .unwrap();
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &old,
+            ))
+            .await
+            .unwrap();
             let pid = probe(&registry).await;
             let new = update(&home, &old, "example", !same_asks).await;
             if !same_asks {
@@ -6974,14 +7076,20 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_and_revoke_find_hosts_through_an_alternate_home_path() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         for revoke in [false, true] {
             let (home, cid) = fixture(true).await;
             approve(&home, &cid).await;
             let registry = Arc::new(ProviderRegistry::new());
-            start(&home.runtime, &registry, &home.data(), &cid)
-                .await
-                .unwrap();
+            register_bundle_cleanup(&heavy, &home, &registry);
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &cid,
+            ))
+            .await
+            .unwrap();
             let pid = probe(&registry).await;
             let alias = home.dir.path().join("home-alias");
             std::os::unix::fs::symlink(home.data(), &alias).unwrap();
@@ -7006,15 +7114,21 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_and_revoke_remove_slots_after_hung_or_nonzero_shutdown() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         for shutdown in ["hang", "nonzero"] {
             for revoke in [false, true] {
                 let (home, cid) = fixture_with_shutdown(true, shutdown).await;
                 approve(&home, &cid).await;
                 let registry = Arc::new(ProviderRegistry::new());
-                start(&home.runtime, &registry, &home.data(), &cid)
-                    .await
-                    .unwrap();
+                register_bundle_cleanup(&heavy, &home, &registry);
+                crate::test_support::on_provider_runtime(start(
+                    &home.runtime,
+                    &registry,
+                    &home.data(),
+                    &cid,
+                ))
+                .await
+                .unwrap();
                 let pid = probe(&registry).await;
                 if revoke {
                     crate::api::gateway::provider_lifecycle_for_start_test(
@@ -7039,25 +7153,30 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_withdraws_claim_deletes_grant_and_stops_process() {
-        let _turn = PROVIDER_START.lock().await;
         uninstall_case(false).await;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_recovers_a_damaged_installed_manifest() {
-        let _turn = PROVIDER_START.lock().await;
         uninstall_case(true).await;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn uninstall_case(damage: bool) {
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = fixture(true).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &cid)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         if damage {
             fs::remove_file(bundle_slot(&home.data(), &cid.parse().unwrap()).join("capsule.json"))
@@ -7073,9 +7192,14 @@ int main(void) {
         let parsed = cid.parse().unwrap();
         assert!(!bundle_slot(&home.data(), &parsed).exists());
         assert!(!bundle_signature_path(&home.data(), &parsed).exists());
-        assert!(start(&home.runtime, &registry, &home.data(), &cid)
-            .await
-            .is_err());
+        assert!(crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid
+        ))
+        .await
+        .is_err());
     }
 
     #[tokio::test]
@@ -7264,7 +7388,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn revocation_stops_every_matching_provider_and_preserves_another_publisher() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = fixture(true).await;
         let a = key(144);
         let b = key(145);
@@ -7279,13 +7403,19 @@ int main(void) {
             cids.push(home.stage(&source, publisher).await);
         }
         let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
         for cid in &cids {
             approve(&home, cid).await;
         }
         for cid in &cids[..3] {
-            start(&home.runtime, &registry, &home.data(), cid)
-                .await
-                .unwrap();
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                cid,
+            ))
+            .await
+            .unwrap();
         }
         let saved = install::with_store(&home.data(), false, |store| {
             Ok((serde_json::to_value(&store.grants[&cids[0]])?, false))
@@ -7305,9 +7435,14 @@ int main(void) {
             removed_route(&registry, scheme).await;
             no_grant(&home, &cids[index]);
             // The same Runtime still holds its old verifier: saved revocation wins.
-            assert!(start(&home.runtime, &registry, &home.data(), &cids[index])
-                .await
-                .is_err());
+            assert!(crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &cids[index]
+            ))
+            .await
+            .is_err());
         }
         assert!(unsafe { libc::kill(first, 0) } != 0 && unsafe { libc::kill(second, 0) } != 0);
         install::with_store(&home.data(), false, |store| {
@@ -7326,9 +7461,14 @@ int main(void) {
             .await
             .unwrap();
         assert!(
-            start(&home.runtime, &registry, &home.data(), &cids[0])
-                .await
-                .is_err(),
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &cids[0]
+            ))
+            .await
+            .is_err(),
             "recreated grant bypassed publisher revocation"
         );
         assert_eq!(probe_on(&registry, "other").await, other);
@@ -7348,14 +7488,15 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_start_routes_confined_and_withdraws_on_stop_crash_and_restart() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = fixture(true).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
         let data = home.data();
         let (first, second) = tokio::join!(
-            start(&home.runtime, &registry, &data, &cid),
-            start(&home.runtime, &registry, &data, &cid)
+            crate::test_support::on_provider_runtime(start(&home.runtime, &registry, &data, &cid)),
+            crate::test_support::on_provider_runtime(start(&home.runtime, &registry, &data, &cid))
         );
         assert_eq!(
             usize::from(first.is_ok()) + usize::from(second.is_ok()),
@@ -7391,9 +7532,14 @@ int main(void) {
         let source = home.bundle("foreign", &foreign.to_string(), &bytes);
         let other_cid = home.stage(&source, &key(144)).await;
         approve(&home, &other_cid).await;
-        let error = start(&home.runtime, &registry, &home.data(), &other_cid)
-            .await
-            .unwrap_err();
+        let error = crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &other_cid,
+        ))
+        .await
+        .unwrap_err();
         assert!(error
             .to_string()
             .contains("provider_scheme_already_running"));
@@ -7427,15 +7573,25 @@ int main(void) {
         );
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
         assert!(!registry.has_provider("example").await);
-        start(&home.runtime, &registry, &home.data(), &cid)
-            .await
-            .unwrap();
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         wait_withdrawn(&registry).await;
-        start(&home.runtime, &registry, &home.data(), &cid)
-            .await
-            .unwrap();
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
         stop(&home.runtime, &registry, &cid).await.unwrap();
     }
 
@@ -7489,30 +7645,52 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn start_all_approved_providers_follows_the_grant() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = fixture(true).await;
         let _host = crate::host_lock::acquire_host_process_lock(&home.data(), "serve", "fixture")
             .expect("host lock");
         let registry = Arc::new(ProviderRegistry::new());
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         assert!(!registry.has_provider("example").await);
         approve(&home, &cid).await;
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         probe(&registry).await;
         stop(&home.runtime, &registry, &cid).await.unwrap();
         trust(&home, &[]).await;
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         assert!(!registry.has_provider("example").await);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn approved_providers_stay_stopped_when_the_host_lock_is_not_held() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = fixture(true).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         let started = registry.has_provider("example").await;
         let root_exists = home.data().join(format!("provider-{cid}")).exists();
         if started {
@@ -7743,12 +7921,17 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_run_observes_exit_and_releases_the_host_lock() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = bundled_probe("exit-after-init", EXIT_AFTER_INIT, 171).await;
+        register_bundle_cleanup(&heavy, &home, &Arc::new(ProviderRegistry::new()));
         approve(&home, &cid).await;
         let started = tokio::time::timeout(
             Duration::from_secs(15),
-            install::begin_stored_bundle(&home.data(), &cid, &home.runtime),
+            crate::test_support::on_provider_runtime(install::begin_stored_bundle(
+                &home.data(),
+                &cid,
+                &home.runtime,
+            )),
         )
         .await
         .expect("provider start returns after init")
@@ -7921,13 +8104,19 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn concurrent_stop_withdraws_only_after_the_child_exits() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = bundled_probe("second-stop", SECOND_STOP_STAYS_ALIVE, 172).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &cid)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         let withdrawn_while_alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&withdrawn_while_alive);

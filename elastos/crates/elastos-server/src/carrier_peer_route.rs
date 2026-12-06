@@ -46,7 +46,17 @@ pub(super) trait CarrierPeerRoute: Send + Sync {
     type Recv: tokio::io::AsyncRead + Unpin + Send;
     fn client_key(client: &Self::Client) -> [u8; 32];
     async fn open(client: &Self::Client) -> Result<(Self::Send, Self::Recv)>;
-    fn finish(send: &mut Self::Send) -> Result<()>;
+    async fn finish(send: &mut Self::Send) -> Result<()>;
+
+    /// The part of a remembered address this node may dial: a backend with a
+    /// dial restriction, such as a relay pin, removes what it would refuse.
+    fn dialable_addr(&self, addr: Self::Addr) -> Self::Addr;
+    /// Why a peer-DID dial found no route, for the caller's refusal.
+    async fn no_route_reason(&self, endpoint: &Self::Endpoint) -> &'static str;
+    /// Whether the client's selected path goes through a relay, when known.
+    fn selected_path_is_relay(client: &Self::Client) -> Option<bool>;
+    /// The peer a client reaches, for diagnostics.
+    fn client_peer(client: &Self::Client) -> String;
 }
 
 /// Policy belongs to this wrapper; backend implementations supply transport only.
@@ -299,6 +309,12 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                 "Carrier provider invocation peer_did does not match connect_ticket".into(),
             ));
         }
+        // Keep only what this node may dial, so a ticket naming a foreign
+        // relay cannot make a pinned dial refuse.
+        let endpoints: Vec<B::Addr> = endpoints
+            .into_iter()
+            .map(|addr| self.dialable_addr(addr))
+            .collect();
         let lookup = self.book().ok_or_else(|| {
             ProviderError::Unavailable(
                 "Carrier peer routing is not available on this Runtime".into(),
@@ -379,10 +395,12 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
             // from the address lookup before resolving the plain key.
             self.forget_peer_ticket(public_key, &endpoints).await;
         }
-        let client = self
+        let client = match self
             .connected_client(peer_endpoint, B::Addr::from(public_key), timeout_secs)
             .await
-            .map_err(|err| {
+        {
+            Ok(client) => client,
+            Err(err) => {
                 // Keep the cause. A message that will not send is
                 // hard enough to diagnose without the Runtime
                 // throwing away the reason on its way out.
@@ -391,17 +409,20 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                     error = %err,
                     "Carrier peer connect failed"
                 );
-                if bounded {
+                // The reason names a relay whose system DNS failed;
+                // otherwise it is the plain no-route answer. A bounded
+                // Content read keeps its retryable typed I/O error.
+                let reason = self.no_route_reason(peer_endpoint).await;
+                return Err(if bounded {
                     ProviderError::Io(std::io::Error::new(
                         std::io::ErrorKind::ConnectionAborted,
-                        "no verified Carrier route to the requested peer",
+                        reason,
                     ))
                 } else {
-                    ProviderError::Unavailable(
-                        "no verified Carrier route to the requested peer".to_string(),
-                    )
-                }
-            })?;
+                    ProviderError::Unavailable(reason.to_string())
+                });
+            }
+        };
         // A bounded Content read carries no effect, so a silent peer
         // gets the same budget as the connect, as on ticket routes.
         let invoke = peer_wire::exchange::<B>(&client, invocation, request);
