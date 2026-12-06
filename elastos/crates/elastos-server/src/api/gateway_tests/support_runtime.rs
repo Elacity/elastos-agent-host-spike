@@ -191,6 +191,7 @@ fn seed_test_browser_capsules(data_dir: &std::path::Path) {
     .unwrap();
 
     for (name, role, description) in [
+        ("elacity-player", "app", "Test Player capsule"),
         ("home-gui", "shell", "Test Home GUI capsule"),
         ("home-cli", "shell", "Test Home CLI capsule"),
         ("assistant", "app", "Test Assistant capsule"),

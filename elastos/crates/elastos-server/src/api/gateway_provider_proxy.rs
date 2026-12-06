@@ -2019,8 +2019,9 @@ pub(super) async fn gateway_provider_proxy(
         && (library_operation_needs_runtime_coordinator(&op)
             || library_request_targets_webspace(&request))
     {
+        let launch_op = matches!(op.as_str(), "buy" | "open_viewer");
         let wallet_authority =
-            if (op == "publish" && request.get("protection").is_some()) || op == "buy" {
+            if (op == "publish" && request.get("protection").is_some()) || launch_op {
                 match runtime_wallet_authority(&state.data_dir, &required) {
                     Ok(authority) => Some(authority),
                     Err(err) => return gateway_provider_error_response(&scheme, err),
