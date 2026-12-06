@@ -984,6 +984,9 @@ fn carrier_contract_connect_ticket_construction_inventory() {
     let mut files = Vec::new();
     walk_rust(crates, &mut files);
     let needle = ["ProviderCarrierRoute::", "Connect", "Ticket", " {"].concat();
+    // Upstream 2.0.2 added a constructor for the same route; a call to it is
+    // a construction too.
+    let constructor = ["ProviderCarrierRoute::", "connect", "_ticket("].concat();
     let mut found = Vec::new();
     for file in files {
         let source = std::fs::read_to_string(&file)
@@ -1001,15 +1004,16 @@ fn carrier_contract_connect_ticket_construction_inventory() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        for (offset, _) in source.match_indices(&needle) {
+        let literals = source.match_indices(&needle).filter(|(offset, _)| {
             let rest = &source[offset + needle.len()..];
             let Some(close) = rest.find('}') else {
                 panic!("unclosed route in {relative}");
             };
             let suffix = rest[close + 1..].trim_start();
-            if suffix.starts_with("=>") || suffix.starts_with('|') {
-                continue;
-            }
+            !(suffix.starts_with("=>") || suffix.starts_with('|'))
+        });
+        let calls = source.match_indices(&constructor);
+        for (offset, _) in literals.chain(calls) {
             let before = &source[..offset];
             let function = before
                 .lines()
@@ -1122,7 +1126,7 @@ fn carrier_contract_iroh_path_uses_shared_seams() {
         "B::open(client).await.context(CarrierTransportFailure)?",
         "send.write_all(&bytes).await.context(CarrierTransportFailure)?",
         "B::finish(&mut send).await.context(CarrierTransportFailure)?",
-        "read_provider_reply(recv, reply_bound).await",
+        "read_provider_reply(recv, reply_bound, reply_wait, timed_out).await?",
     ] {
         assert!(
             compact(&wire).contains(&compact(required)),

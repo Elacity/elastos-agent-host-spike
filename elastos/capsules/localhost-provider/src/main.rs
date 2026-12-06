@@ -2,7 +2,7 @@
 //!
 //! This provider capsule gives controlled access to localhost resources.
 //! Storage operations require capability tokens and are scoped to allowed paths.
-//! When an encryption key is provided, files are encrypted at rest with AES-256-GCM.
+//! When an encryption key is provided, files are encrypted at rest with AES-256-GCM, except `Public` and `MyWebSite`.
 
 use elastos_guest::prelude::*;
 use localhost_provider::{
@@ -17,9 +17,8 @@ use elastos_common::localhost::{
     is_plaintext_root, parse_localhost_path, parse_localhost_uri, v2_read_offers,
 };
 
-/// Per-person (`Users`) and per-agent (`UsersAI`) areas. A request that reaches
-/// one of these roots must name it; a symlink from another root must not widen
-/// access into it.
+/// Per-person (`Users`) and per-agent (`UsersAI`) areas.
+/// A request reaches these roots only by naming them.
 const PROTECTED_AREA_ROOTS: &[&str] = &["Users", "UsersAI"];
 
 /// Provider protocol version
@@ -252,10 +251,7 @@ impl LocalProvider {
     ///
     /// The resolved location is used only for the access check below. Every
     /// operation acts on the path as requested, so deleting a link removes the
-    /// link, not its target. Known limits, both of which need write access
-    /// inside the data folder itself: a check-then-use race on a replaced
-    /// component, and hard links that alias a protected file. They are out of
-    /// scope here.
+    /// link, not its target.
     fn resolve_path(&self, path: &str) -> io::Result<PathBuf> {
         // Normalize the path
         let normalized = if let Some((root, rest)) = parse_localhost_uri(path) {
@@ -327,17 +323,13 @@ impl LocalProvider {
                 _ => None,
             });
 
-        // A link from an allowed root into `Users` or `UsersAI` must not pass:
-        // the request has to name the protected area itself.
+        // Requests into `Users` or `UsersAI` must name the area.
         if let Some(root) = resolved_root {
             if PROTECTED_AREA_ROOTS.iter().any(|area| root == *area) && requested_root != Some(root)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!(
-                        "Path resolves into protected root {:?} without naming it",
-                        root
-                    ),
+                    "Path is not inside the requested root",
                 ));
             }
         }
@@ -361,9 +353,19 @@ impl LocalProvider {
             }
         }
 
-        // The check is complete; hand back the requested path so every
-        // operation keeps its v2.0.1 semantics (deleting a link removes the
-        // link itself, not the resolved target).
+        // Return the checked request path. Link deletion operates on the
+        // link itself and preserves its target.
+        Ok(full_path)
+    }
+
+    fn resolve_mutation_path(&self, path: &str) -> io::Result<PathBuf> {
+        let full_path = self.resolve_path(path)?;
+        if full_path == self.base_path {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Cannot modify provider base folder",
+            ));
+        }
         Ok(full_path)
     }
 
@@ -526,7 +528,7 @@ impl LocalProvider {
         }
 
         self.validate_token(token, "write", path)?;
-        let full_path = self.resolve_path(path)?;
+        let full_path = self.resolve_mutation_path(path)?;
 
         // Ensure parent directory exists
         if let Some(parent) = full_path.parent() {
@@ -621,7 +623,7 @@ impl LocalProvider {
         }
 
         self.validate_token(token, "delete", path)?;
-        let full_path = self.resolve_path(path)?;
+        let full_path = self.resolve_mutation_path(path)?;
 
         if full_path.is_dir() {
             if recursive {
@@ -677,7 +679,7 @@ impl LocalProvider {
         }
 
         self.validate_token(token, "write", path)?;
-        let full_path = self.resolve_path(path)?;
+        let full_path = self.resolve_mutation_path(path)?;
 
         if parents {
             fs::create_dir_all(&full_path)?;
@@ -1361,12 +1363,12 @@ mod tests {
         fs::create_dir_all(dir.path().join("Users/self/Documents")).unwrap();
         fs::write(
             dir.path().join("UsersAI/agent-root/Documents/a.md"),
-            b"agent secret",
+            b"agent bytes",
         )
         .unwrap();
         fs::write(
             dir.path().join("Users/self/Documents/a.md"),
-            b"person secret",
+            b"person bytes",
         )
         .unwrap();
         fs::write(dir.path().join("Public/note.txt"), b"public note").unwrap();
@@ -1381,9 +1383,35 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn base_folder_mutations_are_refused() {
+        for path in ["", "/", "///"] {
+            for operation in ["delete", "write", "mkdir"] {
+                let dir = tempfile::tempdir().unwrap();
+                let provider = protected_area_provider(&dir);
+                let marker = dir.path().join("Public/note.txt");
+                let result = match operation {
+                    "delete" => provider.delete(path, "fixture", true),
+                    "write" => provider
+                        .write_file(path, "fixture", b"test", false)
+                        .map(|_| ()),
+                    "mkdir" => provider.mkdir(path, "fixture", true),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    io::ErrorKind::PermissionDenied,
+                    "{operation} {path:?}"
+                );
+                assert!(dir.path().is_dir(), "{operation} {path:?}");
+                assert_eq!(fs::read(marker).unwrap(), b"public note");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
-    fn storage_through_public_symlink_into_protected_roots_is_refused() {
+    fn protected_roots_are_reached_only_by_name() {
         let dir = tempfile::tempdir().unwrap();
         let provider = protected_area_provider(&dir);
         std::os::unix::fs::symlink(
@@ -1401,12 +1429,12 @@ mod tests {
             (
                 "Public/agent-link/a.md",
                 "UsersAI/agent-root/Documents/a.md",
-                &b"agent secret"[..],
+                &b"agent bytes"[..],
             ),
             (
                 "Public/person-link/a.md",
                 "Users/self/Documents/a.md",
-                &b"person secret"[..],
+                &b"person bytes"[..],
             ),
         ] {
             let read = provider
@@ -1443,7 +1471,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn new_file_through_public_symlink_into_protected_root_is_refused() {
+    fn new_files_in_protected_roots_need_the_root_name() {
         let dir = tempfile::tempdir().unwrap();
         let provider = protected_area_provider(&dir);
         std::os::unix::fs::symlink(
@@ -1523,7 +1551,7 @@ mod tests {
                     None
                 )
                 .unwrap(),
-            b"agent secret"
+            b"agent bytes"
         );
         provider
             .write_file(

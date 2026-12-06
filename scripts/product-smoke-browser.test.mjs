@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import test from "node:test";
@@ -184,6 +184,46 @@ test("a cache with only the installed full Chromium is the product smoke browser
   const full = installedExecutable("chromium");
   const chosen = chooseFromInstallDir(browserInstallDir(full), full);
   assert.deepEqual(chosen.options, { executablePath: chosen.expected });
+});
+
+// Restored from b9a8af265 (#1906's branch dropped it before merging): the
+// headless shell is not the product smoke browser. The cache here holds only
+// a chromium_headless_shell-* directory, placed at the exact path Playwright's
+// registry gives the shell, so the row does not depend on which browsers the
+// host installed; when a real shell is installed, its own directory is tried too.
+test("a cache with only the headless shell is not the product smoke browser", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "behaviour-shell-only-"));
+  try {
+    const shell = registryExecutable("shell", scratch);
+    const full = registryExecutable("chromium", scratch);
+    assert.match(relative(scratch, shell), /^chromium_headless_shell-\d+[\\/]/);
+    mkdirSync(dirname(shell), { recursive: true });
+    writeFileSync(shell, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    assert.deepEqual(readdirSync(scratch), [basename(browserInstallDir(shell))]);
+    assert.equal(existsSync(full), false, full);
+    const helper = pathToFileURL(fileURLToPath(new URL("./product-smoke-browser.mjs", import.meta.url))).href;
+    const env = { ...process.env, PLAYWRIGHT_BROWSERS_PATH: scratch };
+    delete env.BRAVE_BIN;
+    const result = spawnSync(process.execPath, [
+      "--input-type=module",
+      "-e",
+      `import { productSmokeLaunchOptions } from ${JSON.stringify(helper)};
+       process.stdout.write(JSON.stringify(productSmokeLaunchOptions()));`,
+    ], { env, encoding: "utf8", timeout: 15_000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), {});
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+  let installedShell = null;
+  try {
+    installedShell = installedExecutable("shell");
+  } catch {
+    // No real headless shell on this host: the placed cache above is the row.
+  }
+  if (installedShell) {
+    assert.deepEqual(chooseFromInstallDir(browserInstallDir(installedShell), installedShell).options, {});
+  }
 });
 
 test("an assertion failure is never classified as a Chromium crash", () => {
