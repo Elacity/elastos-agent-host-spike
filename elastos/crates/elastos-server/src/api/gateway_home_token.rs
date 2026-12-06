@@ -676,6 +676,19 @@ pub(in crate::api) fn issue_home_launch_token_with_context(
     )
 }
 
+/// The one re-signing path for a person this gateway already verified, sent
+/// on loopback to a managed Runtime it started: the frame shell attach and the
+/// agent plane's owner context. The audience is always Home, because every
+/// signed-in grant names home (a person's grant is ["home", "system"]); the
+/// page the person used (Home, Inbox) does not change it. The token goes only
+/// to that Runtime, never back to a page.
+pub(in crate::api) fn issue_runtime_owner_launch_token(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<String> {
+    issue_home_launch_token_with_context(data_dir, HOME_CAPSULE_ID, context)
+}
+
 pub(in crate::api) fn issue_home_projection_launch_token_with_context(
     data_dir: &std::path::Path,
     selected_resource: &str,

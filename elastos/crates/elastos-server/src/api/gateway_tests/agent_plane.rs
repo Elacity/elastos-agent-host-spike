@@ -762,7 +762,7 @@ async fn agent_runtime_refuses_every_non_agent_start() {
     let token = plane.token().await;
     let client = reqwest::Client::new();
     assert!(!home.data.join("agent-capability-audit.jsonl").exists());
-    let owner_token = inbox_token(&home.data, &home.owner, &home.proof);
+    let owner_token = plane_owner_token(&home.data, &home.owner, &home.proof);
     let post = |path: &str, body: Value| {
         let client = client.clone();
         let url = format!("{}{path}", plane.url);
@@ -985,7 +985,7 @@ async fn a_restart_shows_no_orphan_ask() {
         .header("authorization", format!("Bearer {token}"))
         .header(
             "x-elastos-home-token",
-            inbox_token(&home.data, &home.owner, &home.proof),
+            plane_owner_token(&home.data, &home.owner, &home.proof),
         )
         .send()
         .await
@@ -1006,7 +1006,7 @@ async fn a_restart_shows_no_orphan_ask() {
         .header("authorization", format!("Bearer {token}"))
         .header(
             "x-elastos-home-token",
-            inbox_token(&home.data, &home.owner, &home.proof),
+            plane_owner_token(&home.data, &home.owner, &home.proof),
         )
         .send()
         .await
@@ -1714,7 +1714,7 @@ async fn a_grant_with_no_live_session_is_refused_on_the_plane() {
         .header("authorization", format!("Bearer {token}"))
         .header(
             "x-elastos-home-token",
-            inbox_token(&home.data, &home.owner, &home.proof),
+            plane_owner_token(&home.data, &home.owner, &home.proof),
         )
         .json(&json!({"request_id": request.id.as_str(), "duration": "session"}))
         .send()
@@ -1778,7 +1778,9 @@ async fn a_used_storage_grant_is_refused_after_stop_on_the_plane() {
     plane.shutdown().await;
 }
 
-fn inbox_token(data: &Path, principal: &str, proof: &str) -> String {
+/// A person's verified context from a sign-in grant as every real sign-in
+/// stores it: apps home and system, never inbox.
+fn person_context(data: &Path, principal: &str, proof: &str) -> HomeLaunchTokenContext {
     let now = crate::auth::now_ts();
     let grant = elastos_runtime::auth::AuthSessionGrantV1 {
         schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
@@ -1788,10 +1790,34 @@ fn inbox_token(data: &Path, principal: &str, proof: &str) -> String {
         proof_binding_id: proof.to_string(),
         issued_at: now,
         expires_at: now + 12 * 60 * 60,
-        apps: vec!["inbox".to_string()],
+        apps: vec![HOME_CAPSULE_ID.to_string(), "system".to_string()],
     };
     crate::auth::store_session_grant(data, grant.clone()).unwrap();
-    super::super::gateway_home_token::issue_home_launch_token_for_auth_grant(data, "inbox", &grant)
+    let home = super::super::gateway_home_token::issue_home_launch_token_for_auth_grant(
+        data,
+        HOME_CAPSULE_ID,
+        &grant,
+    )
+    .unwrap();
+    super::super::require_carried_home_launch_token(data, &home, &[HOME_CAPSULE_ID])
+        .unwrap()
+        .context
+}
+
+/// Inbox as Home opens it: a projection signed for the person's Home grant.
+fn inbox_token(data: &Path, principal: &str, proof: &str) -> String {
+    super::super::issue_home_projection_launch_token_with_context(
+        data,
+        "inbox",
+        "inbox",
+        &person_context(data, principal, proof),
+    )
+    .unwrap()
+}
+
+/// The owner context the gateway sends the agent plane for this person.
+fn plane_owner_token(data: &Path, principal: &str, proof: &str) -> String {
+    super::super::issue_runtime_owner_launch_token(data, &person_context(data, principal, proof))
         .unwrap()
 }
 
@@ -1876,9 +1902,9 @@ async fn the_owner_answer_is_refused_at_the_inbox_route() {
         crate::auth::RuntimePrincipalRole::Guest,
         "l1-guest",
     );
-    let other_token = super::app_token_for_authority(&home.data, "inbox", &other);
-    let admin_token = super::app_token_for_authority(&home.data, "inbox", &admin);
-    let guest_token = super::app_token_for_authority(&home.data, "inbox", &guest);
+    let other_token = inbox_token(&home.data, &other.principal_id, &other.proof_binding_id);
+    let admin_token = inbox_token(&home.data, &admin.principal_id, &admin.proof_binding_id);
+    let guest_token = inbox_token(&home.data, &guest.principal_id, &guest.proof_binding_id);
     let state = super::test_state(&home.data);
     let action = format!("capability-deny-request:agent:{}", live.id.as_str());
     for (who, token, principal) in [
@@ -3268,7 +3294,7 @@ async fn demotion_stops_the_running_agent_and_closes_its_plans() {
     assert!(stop_body.contains("admin passkey required"), "{stop_body}");
     let (other_seen, other_summary) = home_http(
         &gateway.addr,
-        &super::app_token_for_authority(&home.data, "inbox", &other),
+        &inbox_token(&home.data, &other.principal_id, &other.proof_binding_id),
         reqwest::Method::GET,
         "/api/apps/inbox/summary",
     )
@@ -6159,7 +6185,7 @@ async fn the_plane_refuses_a_grant_when_the_owner_is_not_an_admin() {
         .header("authorization", format!("Bearer {shell}"))
         .header(
             "x-elastos-home-token",
-            inbox_token(&home.data, &owner.principal_id, &owner.proof_binding_id),
+            plane_owner_token(&home.data, &owner.principal_id, &owner.proof_binding_id),
         )
         .json(&json!({"request_id": request_id, "duration": "session"}))
         .send()
@@ -7096,7 +7122,7 @@ async fn route_gates_red_plane_checks_signed_owner() {
         crate::auth::RuntimePrincipalRole::Admin,
         "ownergate-other",
     );
-    let other_token = super::app_token_for_authority(&home.data, "inbox", &other);
+    let other_token = plane_owner_token(&home.data, &other.principal_id, &other.proof_binding_id);
     let shell = shell_token(&gateway.agent_url, &gateway.secret).await;
     let client = reqwest::Client::new();
     let pending: Value = client
@@ -7223,7 +7249,7 @@ async fn route_gates_red_memory_pending_hides_another_owners_ask() {
         crate::auth::RuntimePrincipalRole::Admin,
         "memory-other",
     );
-    let token = super::app_token_for_authority(&home.data, "inbox", &other);
+    let token = plane_owner_token(&home.data, &other.principal_id, &other.proof_binding_id);
     let response = app
         .oneshot(
             axum::http::Request::builder()
@@ -7253,7 +7279,7 @@ async fn route_gates_red_memory_grant_refuses_another_owner() {
         crate::auth::RuntimePrincipalRole::Admin,
         "memory-other-grant",
     );
-    let token = super::app_token_for_authority(&home.data, "inbox", &other);
+    let token = plane_owner_token(&home.data, &other.principal_id, &other.proof_binding_id);
     let response = app
         .oneshot(
             axum::http::Request::builder()
@@ -7307,6 +7333,47 @@ async fn agent_ask_step_up_is_exact_and_single_use() {
     );
 }
 
+/// Every real sign-in grants home and system, never inbox, and Home opens
+/// Inbox as a projection. That person's Inbox lists the agent's ask, approves
+/// one with a passkey step-up, and denies another. The owner context sent to
+/// the agent plane is a Home token, so it verifies for this grant.
+#[tokio::test]
+async fn a_home_and_system_sign_in_lists_approves_and_denies_agent_asks_in_inbox() {
+    let home = Home::open();
+    let agent = home.create_agent("Notes", "bafkreihomesystem");
+    let gateway = Gateway::start(&home.data).await;
+    register_live(&home, "capsule:home-system", &agent).await;
+    let approved = plant_pending(&home, "capsule:home-system", &agent).await;
+    let denied = plant_pending(&home, "capsule:home-system", &agent).await;
+    let token = inbox_token(&home.data, &home.owner, &home.proof);
+    let launch =
+        super::super::require_carried_home_launch_token(&home.data, &token, &["inbox"]).unwrap();
+    let grant = crate::auth::load_active_session_grant(
+        &home.data,
+        launch.context.session_id(),
+        crate::auth::now_ts(),
+    )
+    .expect("the sign-in grant");
+    assert_eq!(grant.apps, vec!["home".to_string(), "system".to_string()]);
+    let (status, summary) = home_http(
+        &gateway.addr,
+        &token,
+        reqwest::Method::GET,
+        "/api/apps/inbox/summary",
+    )
+    .await;
+    assert_eq!(status, 200, "{summary}");
+    assert!(summary.contains(&approved), "{summary}");
+    assert!(summary.contains(&denied), "{summary}");
+    let (status, body) = http_approve(&home.data, &gateway.addr, &token, &approved).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(usable_grant(&home.data, &approved).await);
+    let (status, body) = http_deny(&gateway.addr, &token, &denied).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!usable_grant(&home.data, &denied).await);
+    gateway.shutdown().await;
+}
+
 #[tokio::test]
 async fn memory_owner_routes_require_signed_context_and_admit_the_owner() {
     use tower::ServiceExt;
@@ -7337,7 +7404,7 @@ async fn memory_owner_routes_require_signed_context_and_admit_the_owner() {
             assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
         }
     }
-    let token = inbox_token(&home.data, &home.owner, &home.proof);
+    let token = plane_owner_token(&home.data, &home.owner, &home.proof);
     let response = app
         .clone()
         .oneshot(

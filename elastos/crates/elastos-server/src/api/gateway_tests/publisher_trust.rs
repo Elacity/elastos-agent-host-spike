@@ -16,13 +16,10 @@ async fn post_from(
     body: Value,
     origin: &'static str,
 ) -> (StatusCode, Value) {
-    static PEER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    let address = std::net::Ipv4Addr::from(
-        0x7f00_0000 + PEER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-    );
     let mut request = test_browser_request("localhost:61180", origin)
         .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-            address, 1234,
+            std::net::Ipv4Addr::LOCALHOST,
+            1234,
         ))))
         .method("POST")
         .uri(format!("{BASE}/{action}"));
@@ -275,8 +272,10 @@ async fn publisher_trust_request_capacity_cancel_and_admin_waiting() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(waiting["requests"][0]["request_id"], first["request_id"]);
     for _ in 1..8 {
+        super::super::gateway_frontdoor::forget_local_request_quota_for_test(dir.path());
         register(&app).await;
     }
+    super::super::gateway_frontdoor::forget_local_request_quota_for_test(dir.path());
     assert_eq!(
         post(
             &app,
@@ -676,12 +675,14 @@ async fn publisher_trust_expired_requests_release_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
     for _ in 0..8 {
+        super::super::gateway_frontdoor::forget_local_request_quota_for_test(dir.path());
         let row = register(&app).await;
         super::super::gateway_home_publisher_trust::expire_for_test(
             dir.path(),
             row["request_id"].as_str().unwrap(),
         );
     }
+    super::super::gateway_frontdoor::forget_local_request_quota_for_test(dir.path());
     register(&app).await;
 }
 
@@ -768,7 +769,7 @@ async fn request_requires_a_loopback_peer() {
     }
 }
 #[tokio::test]
-async fn request_limits_each_loopback_peer_and_accepts_mapped_ipv4() {
+async fn request_limits_each_home_across_loopback_peers_and_accepts_mapped_ipv4() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
     let did = crate::crypto::encode_did_key(
@@ -804,5 +805,20 @@ async fn request_limits_each_loopback_peer_and_accepts_mapped_ipv4() {
             assert!(response.headers().contains_key("retry-after"));
         }
     }
-    register(&app).await;
+    // Another loopback address shares the Home's quota: no fresh slots.
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("{BASE}/request"))
+        .header(HOST, "localhost:61180")
+        .header(CONTENT_TYPE, "application/json")
+        .extension(axum::extract::ConnectInfo(
+            "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(Body::from(
+            serde_json::to_vec(&json!({"requester_secret":SECRET,"did":did,"app_name":"test"}))
+                .unwrap(),
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
 }

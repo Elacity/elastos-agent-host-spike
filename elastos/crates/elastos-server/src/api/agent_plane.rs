@@ -838,7 +838,7 @@ fn carried_owner_launch(
         crate::api::gateway::require_carried_home_launch_token(
             dir,
             &token,
-            &[crate::api::gateway::HOME_CAPSULE_ID, "inbox"],
+            &[crate::api::gateway::HOME_CAPSULE_ID],
         )
     })();
     verified.map_err(|_| {

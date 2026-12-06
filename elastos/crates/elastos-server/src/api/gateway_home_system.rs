@@ -497,7 +497,6 @@ pub(super) async fn home_summary(
         append_inbox_requests(
             &state,
             context,
-            HOME_CAPSULE_ID,
             wallet_approvals.approval_requests,
             &mut notifications,
         )
@@ -1895,11 +1894,10 @@ async fn managed_frame_nodes(
         return Vec::new();
     };
     let principal = context.principal_id();
+    // A cache miss and the stale-shell retry below sign the same Home context.
+    let sign_launch = || issue_runtime_owner_launch_token(data_dir, context);
     let Some((client, shell)) =
-        frame_shell(&coords.api_url, &coords.attach_secret, context, || {
-            issue_home_launch_token_with_context(data_dir, HOME_CAPSULE_ID, context)
-        })
-        .await
+        frame_shell(&coords.api_url, &coords.attach_secret, context, sign_launch).await
     else {
         return Vec::new();
     };
@@ -1909,10 +1907,7 @@ async fn managed_frame_nodes(
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
             let Some((client, shell)) =
-                frame_shell(&coords.api_url, &coords.attach_secret, context, || {
-                    issue_home_launch_token_with_context(data_dir, HOME_CAPSULE_ID, context)
-                })
-                .await
+                frame_shell(&coords.api_url, &coords.attach_secret, context, sign_launch).await
             else {
                 return Vec::new();
             };
@@ -6528,7 +6523,6 @@ async fn home_realtime_snapshot(
     append_inbox_requests(
         state,
         context,
-        HOME_CAPSULE_ID,
         wallet_approvals.approval_requests,
         &mut notifications,
     )

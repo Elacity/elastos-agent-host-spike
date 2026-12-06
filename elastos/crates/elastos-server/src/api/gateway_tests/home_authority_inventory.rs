@@ -259,7 +259,7 @@ fn rows() -> Vec<AuthorityRow> {
         row("elastos-server/src/api/handlers/attach.rs", "attach", "require_carried_home_launch_token", 1,
             "home-own:signed Home context selects the frame principal; body principal is ignored"),
         row("elastos-server/src/api/agent_plane.rs", "carried_owner_launch", "require_carried_home_launch_token", 1,
-            "home-own:signed Home or Inbox context identifies the owner for pending and grant"),
+            "home-own:signed Home context identifies the owner for pending and grant"),
         row(
             "elastos-server/src/api/gateway_home_publisher_trust.rs",
             "approve_request",

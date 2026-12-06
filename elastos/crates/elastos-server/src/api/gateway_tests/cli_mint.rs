@@ -146,15 +146,12 @@ async fn post_json(
 }
 
 fn terminal_request() -> axum::http::request::Builder {
-    static PEER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    let address = std::net::Ipv4Addr::from(
-        0x7f00_0000 + PEER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-    );
     Request::builder()
         .method("POST")
         .uri("/api/home/cli-mint/request")
         .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-            address, 1234,
+            std::net::Ipv4Addr::LOCALHOST,
+            1234,
         ))))
         .header(HOST, "localhost:61180")
 }
@@ -636,9 +633,11 @@ async fn request_refuses_past_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path());
     for index in 0..32 {
+        super::super::gateway_frontdoor::forget_local_request_quota_for_test(dir.path());
         let (status, body) = register(&app, SECRET).await;
         assert_eq!(status, StatusCode::OK, "{index} {body}");
     }
+    super::super::gateway_frontdoor::forget_local_request_quota_for_test(dir.path());
     let (status, body) = register(&app, SECRET).await;
     assert!(status == StatusCode::TOO_MANY_REQUESTS && body.contains("capacity"));
 }
@@ -2185,7 +2184,7 @@ async fn request_requires_a_loopback_peer() {
     }
 }
 #[tokio::test]
-async fn request_limits_each_loopback_peer_and_accepts_mapped_ipv4() {
+async fn request_limits_each_home_across_loopback_peers_and_accepts_mapped_ipv4() {
     let _mint = mint_test_guard().await;
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path());
@@ -2215,10 +2214,65 @@ async fn request_limits_each_loopback_peer_and_accepts_mapped_ipv4() {
             assert!(response.headers().contains_key("retry-after"));
         }
     }
+    // Another loopback address shares the Home's quota: no fresh slots.
     let (status, body) = post_json(
         &app,
         terminal_request(),
         json!({"schema": REQUEST_SCHEMA,"requester_secret":SECRET}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+/// A reverse proxy on 127.0.0.1 gives a loopback socket peer. Its forwarded
+/// header, or a public Host, still refuses the request through the router.
+#[tokio::test]
+async fn request_refuses_a_proxied_or_public_host_request() {
+    let _mint = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "gateway_allowed_hosts = [\"home.example\"]\n",
+    )
+    .unwrap();
+    let app = app(dir.path());
+    let peer = || {
+        axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            1234,
+        )))
+    };
+    for (host, header) in [
+        ("localhost:61180", Some(("x-forwarded-for", "203.0.113.10"))),
+        ("localhost:61180", Some(("forwarded", "for=203.0.113.10"))),
+        ("localhost:61180", Some(("x-real-ip", "203.0.113.10"))),
+        (
+            "localhost:61180",
+            Some(("x-forwarded-host", "home.example")),
+        ),
+        ("localhost:61180", Some(("x-forwarded-proto", "https"))),
+        ("home.example", None),
+    ] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/api/home/cli-mint/request")
+            .extension(peer())
+            .header(HOST, host);
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        let (status, body) = post_json(
+            &app,
+            request,
+            json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{host} {header:?}: {body}");
+    }
+    let (status, body) = post_json(
+        &app,
+        terminal_request(),
+        json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");

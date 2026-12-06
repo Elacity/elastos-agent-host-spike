@@ -232,6 +232,7 @@ pub(super) async fn home_cli_mint_request(
     if let Err(response) = gateway_frontdoor::admit_local_request(
         &state.data_dir,
         peer.map(|peer| peer.0),
+        &headers,
         "/api/home/cli-mint/request",
         admitted.as_ref().map(|mark| &mark.0),
     ) {

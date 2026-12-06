@@ -46,14 +46,14 @@ gateway.rs	POST	/api/auth/wallet/cancel	gateway_wallet_signin::cancel	gateway_ad
 gateway.rs	POST	/api/auth/passkey-step-up/begin	passkey_step_up_begin	gateway_admission	Front door validates host, origin and route authority; handler retains current policy. Handler gateway_passkey_step_up.rs::passkey_step_up_begin uses its current layer and local checks.
 gateway.rs	POST	/api/auth/passkey-step-up/complete	passkey_step_up_complete	gateway_admission	Front door validates host, origin and route authority; handler retains current policy. Handler gateway_passkey_step_up.rs::passkey_step_up_complete uses its current layer and local checks.
 gateway.rs	POST	/api/auth/passkey-step-up/cancel	passkey_step_up_cancel	gateway_admission	Front door validates host, origin and route authority; handler retains current policy. Handler gateway_passkey_step_up.rs::passkey_step_up_cancel uses its current layer and local checks.
-gateway.rs	POST	/api/home/publisher-trust/request	gateway_home_publisher_trust::request	admit_local_request	Canonical loopback socket peer and separate bounded per-peer quota, before the body and in the handler. Handler gateway_home_publisher_trust.rs::request uses its current layer and local checks.
+gateway.rs	POST	/api/home/publisher-trust/request	gateway_home_publisher_trust::request	admit_local_request	Loopback socket peer, loopback Host and no proxy header; one bounded quota per Home and route, before the body and in the handler. Handler gateway_home_publisher_trust.rs::request calls admit_local_request.
 gateway.rs	POST	/api/home/publisher-trust/waiting	gateway_home_publisher_trust::waiting	gateway_admission	Front door validates host, origin and route authority; handler retains current policy. Handler gateway_home_publisher_trust.rs::waiting uses its current layer and local checks.
 gateway.rs	POST	/api/home/publisher-trust/claim	gateway_home_publisher_trust::claim	gateway_admission	Front door validates host, origin and route authority; handler retains current policy. Handler gateway_home_publisher_trust.rs::claim uses its current layer and local checks.
 gateway.rs	POST	/api/home/publisher-trust/approve	gateway_home_publisher_trust::approve	gateway_admission	Front door validates host, origin and route authority; handler retains current policy. Handler gateway_home_publisher_trust.rs::approve uses its current layer and local checks.
 gateway.rs	POST	/api/home/provider-bundles/uninstall	gateway_home_publisher_trust::uninstall	gateway_admission	Front door validates host, origin and route authority; handler retains current policy. Handler gateway_home_publisher_trust.rs::uninstall uses its current layer and local checks.
 gateway.rs	POST	/api/home/publisher-trust/revoke	gateway_home_publisher_trust::revoke	gateway_admission	Front door validates host, origin and route authority; handler retains current policy. Handler gateway_home_publisher_trust.rs::revoke uses its current layer and local checks.
 gateway.rs	POST	/api/home/publisher-trust/cancel	gateway_home_publisher_trust::cancel	gateway_admission	Front door validates host, origin and route authority; handler retains current policy. Handler gateway_home_publisher_trust.rs::cancel uses its current layer and local checks.
-gateway.rs	POST	/api/home/cli-mint/request	home_cli_mint_request	admit_local_request	Canonical loopback socket peer and separate bounded per-peer quota, before the body and in the handler. Handler gateway_home_cli_mint.rs::home_cli_mint_request uses its current layer and local checks.
+gateway.rs	POST	/api/home/cli-mint/request	home_cli_mint_request	admit_local_request	Loopback socket peer, loopback Host and no proxy header; one bounded quota per Home and route, before the body and in the handler. Handler gateway_home_cli_mint.rs::home_cli_mint_request calls admit_local_request.
 gateway.rs	POST	/api/home/cli-mint/begin	home_cli_mint_begin	gateway_admission	Front door validates host, origin and route authority; handler retains current policy. Handler gateway_home_cli_mint.rs::home_cli_mint_begin uses its current layer and local checks.
 gateway.rs	POST	/api/home/cli-mint/approve	home_cli_mint_approve	gateway_admission	Front door validates host, origin and route authority; handler retains current policy. Handler gateway_home_cli_mint.rs::home_cli_mint_approve uses its current layer and local checks.
 gateway.rs	POST	/api/home/cli-mint/claim	home_cli_mint_claim	gateway_admission	Front door validates host, origin and route authority; handler retains current policy. Handler gateway_home_cli_mint.rs::home_cli_mint_claim uses its current layer and local checks.
@@ -319,11 +319,11 @@ server.rs	POST	/api/capability/revoke-all	handlers::revoke_all_capabilities	shel
 server.rs	GET	/api/audit	handlers::get_audit_log	shell_only_middleware	Session auth and shell-only management; retains current scope.
 server.rs	GET	/api/audit/types	handlers::get_audit_event_types	shell_only_middleware	Session auth and shell-only management; retains current scope.
 server.rs	GET	/api/health	routes::health	public	Local liveness only.
-server.rs	POST	/api/auth/attach	handlers::attach::attach	attach	Attach secret; signed launch context alone selects a frame principal.
+server.rs	POST	/api/auth/attach	handlers::attach::attach	attach	Attach secret; signed launch context alone selects a frame principal. Handler handlers/attach.rs::attach calls require_carried_home_launch_token.
 server.rs	GET	/api/session	handlers::session_info	auth_middleware	Runtime session auth; handler retains current capability checks.
-server.rs	POST	/api/capability/request	handlers::request_capability	shell_only_middleware	Session auth and shell-only management; retains current scope.
-server.rs	GET	/api/capability/request/:id	handlers::request_status	shell_only_middleware	Session auth and shell-only management; retains current scope.
-server.rs	GET	/api/capability/list	handlers::list_capabilities	shell_only_middleware	Session auth and shell-only management; retains current scope.
+server.rs	POST	/api/capability/request	handlers::request_capability	auth_middleware	Runtime session auth and the general rate limit; no shell check. Handler retains current capability checks.
+server.rs	GET	/api/capability/request/:id	handlers::request_status	auth_middleware	Runtime session auth and the general rate limit; no shell check. Handler retains current capability checks.
+server.rs	GET	/api/capability/list	handlers::list_capabilities	auth_middleware	Runtime session auth and the general rate limit; no shell check. Handler retains current capability checks.
 server.rs	POST	/api/orchestrator/session	handlers::orchestrator::create_session	shell_only_middleware	Session authentication plus the shell-only layer.
 server.rs	POST	/api/supervisor/ensure-external	handlers::supervisor_api::ensure_external	shell_only_middleware	Session authentication plus the shell-only layer.
 server.rs	POST	/api/supervisor/ensure-capsule	handlers::supervisor_api::ensure_capsule	shell_only_middleware	Session authentication plus the shell-only layer.
@@ -340,7 +340,7 @@ server.rs	DELETE	/api/namespace/delete	handlers::delete_path	auth_middleware	Run
 server.rs	GET	/api/namespace/status	handlers::namespace_status	auth_middleware	Runtime session auth; handler retains current capability checks.
 server.rs	GET	/api/namespace/cache	handlers::cache_status	auth_middleware	Runtime session auth; handler retains current capability checks.
 server.rs	POST	/api/namespace/prefetch	handlers::prefetch_content	auth_middleware	Runtime session auth; handler retains current capability checks.
-server.rs	POST	/api/provider/:scheme/:op	handlers::provider::provider_proxy	auth_middleware	Runtime session auth; handler retains current capability checks. Handler gateway_provider_proxy.rs::gateway_provider_proxy uses its current layer and local checks.
+server.rs	POST	/api/provider/:scheme/:op	handlers::provider::provider_proxy	auth_middleware	Runtime session auth; handler retains current capability checks. Handler handlers/provider.rs::provider_proxy uses its current layer and local checks.
 server.rs	GET	/api/identity/status	handlers::identity::identity_status	auth_middleware	Runtime session auth; handler retains current capability checks.
 server.rs	POST	/api/identity/register/begin	handlers::identity::register_begin	auth_middleware	Runtime session auth; handler retains current capability checks.
 server.rs	POST	/api/identity/register/complete	handlers::identity::register_complete	auth_middleware	Runtime session auth; handler retains current capability checks.
@@ -361,15 +361,15 @@ agent_plane.rs	GET	/api/capsules	crate::api::routes::list_capsules	shell_only_mi
 agent_plane.rs	POST	/api/capsules	crate::api::routes::launch_capsule	shell_only_middleware	Session auth plus shell layer; pending/grant also verify signed owner context.
 agent_plane.rs	POST	/api/capsules/stop-agent	stop_and_settle	shell_only_middleware	Session auth plus shell layer; pending/grant also verify signed owner context.
 agent_plane.rs	GET	/api/audit	crate::api::handlers::get_audit_log	attach_shell_only	Session auth plus shell layer; pending/grant also verify signed owner context.
-agent_plane.rs	GET	/api/capability/pending	list_owner_pending	attach_shell_only	Session auth plus shell layer; pending/grant also verify signed owner context.
-agent_plane.rs	POST	/api/capability/grant	grant_if_asker_is_live	attach_shell_only	Session auth plus shell layer; pending/grant also verify signed owner context.
+agent_plane.rs	GET	/api/capability/pending	list_owner_pending	attach_shell_only	Session auth plus shell layer; the handler verifies the gateway-signed owner context and lists only that owner's asks. Handler agent_plane.rs::list_owner_pending calls carried_owner_launch.
+agent_plane.rs	POST	/api/capability/grant	grant_if_asker_is_live	attach_shell_only	Session auth plus shell layer; the handler verifies the gateway-signed owner context and refuses another owner's ask. Handler agent_plane.rs::grant_if_asker_is_live calls carried_owner_launch.
 agent_plane.rs	DELETE	/api/capability/:id	crate::api::handlers::revoke_capability	attach_shell_only	Session auth plus shell layer; pending/grant also verify signed owner context.
 agent_plane.rs	POST	/api/capability/:id	capability_post_is_absent	attach_shell_only	Session auth plus shell layer; pending/grant also verify signed owner context.
 agent_plane.rs	POST	/api/capability/deny	crate::api::handlers::deny_request	attach_shell_only	Session auth plus shell layer; pending/grant also verify signed owner context.
 agent_plane.rs	GET	/api/health	crate::api::routes::health	public	Local liveness only.
-agent_plane.rs	POST	/api/auth/attach	crate::api::handlers::attach::attach	attach	Attach secret; signed launch context alone selects a frame principal.
+agent_plane.rs	POST	/api/auth/attach	crate::api::handlers::attach::attach	attach	Attach secret; signed launch context alone selects a frame principal. Handler handlers/attach.rs::attach calls require_carried_home_launch_token.
 agent_plane.rs	GET	/api/test/plane-route-panic	planted_route_panic	public	Test-only panic probe; absent from product builds.
-gateway_local_control.rs	POST	/api/auth/attach	handlers::attach::attach	attach	Attach secret; signed launch context alone selects a frame principal.
+gateway_local_control.rs	POST	/api/auth/attach	handlers::attach::attach	attach	Attach secret; signed launch context alone selects a frame principal. Handler handlers/attach.rs::attach calls require_carried_home_launch_token.
 gateway_local_control.rs	POST	/api/provider/peer/get_ticket	peer_get_ticket	shell_only_middleware	Session auth and shell-only management; retains current scope.
 gateway_local_control.rs	GET	/api/health	routes::health	public	Local liveness only.
 routes.rs	GET	/api/community/status	closure	shell_only_middleware	community_status_router merges session auth and shell checks into server and local control.
@@ -484,8 +484,8 @@ server.rs	HEAD	/api/audit	handlers::get_audit_log	shell_only_middleware	Axum imp
 server.rs	HEAD	/api/audit/types	handlers::get_audit_event_types	shell_only_middleware	Axum implicit HEAD for GET. Session auth and shell-only management; retains current scope.
 server.rs	HEAD	/api/health	routes::health	public	Axum implicit HEAD for GET. Local liveness only.
 server.rs	HEAD	/api/session	handlers::session_info	auth_middleware	Axum implicit HEAD for GET. Runtime session auth; handler retains current capability checks.
-server.rs	HEAD	/api/capability/request/:id	handlers::request_status	shell_only_middleware	Axum implicit HEAD for GET. Session auth and shell-only management; retains current scope.
-server.rs	HEAD	/api/capability/list	handlers::list_capabilities	shell_only_middleware	Axum implicit HEAD for GET. Session auth and shell-only management; retains current scope.
+server.rs	HEAD	/api/capability/request/:id	handlers::request_status	auth_middleware	Axum implicit HEAD for GET. Runtime session auth and the general rate limit; no shell check. Handler retains current capability checks.
+server.rs	HEAD	/api/capability/list	handlers::list_capabilities	auth_middleware	Axum implicit HEAD for GET. Runtime session auth and the general rate limit; no shell check. Handler retains current capability checks.
 server.rs	HEAD	/api/namespace/list	handlers::list_path	auth_middleware	Axum implicit HEAD for GET. Runtime session auth; handler retains current capability checks.
 server.rs	HEAD	/api/namespace/resolve	handlers::resolve_path	auth_middleware	Axum implicit HEAD for GET. Runtime session auth; handler retains current capability checks.
 server.rs	HEAD	/api/namespace/read	handlers::read_content	auth_middleware	Axum implicit HEAD for GET. Runtime session auth; handler retains current capability checks.

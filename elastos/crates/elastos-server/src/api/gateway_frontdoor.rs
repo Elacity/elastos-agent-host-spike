@@ -133,31 +133,24 @@ pub(super) fn cli_mint_request_origin_allowed(headers: &HeaderMap) -> bool {
 
 /// A middleware-issued admission is carried to the handler, so the same
 /// request consumes its quota once. Only this module can construct the mark.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct LocalRequestAdmission {
     home: PathBuf,
-    peer: std::net::IpAddr,
     bucket: usize,
 }
 
+/// One quota per Home and route. Every loopback address is the same machine,
+/// so a local process that binds 127.0.0.x cannot take a fresh quota or crowd
+/// out 127.0.0.1.
 #[derive(Default)]
 struct LocalRequestLimiter {
-    peers: std::collections::BTreeMap<
-        (PathBuf, std::net::IpAddr),
-        [std::collections::VecDeque<std::time::Instant>; 2],
-    >,
+    homes: std::collections::BTreeMap<PathBuf, [std::collections::VecDeque<std::time::Instant>; 2]>,
 }
 
 impl LocalRequestLimiter {
-    fn admit(
-        &mut self,
-        home: PathBuf,
-        peer: std::net::IpAddr,
-        bucket: usize,
-        now: std::time::Instant,
-    ) -> Result<(), u64> {
+    fn admit(&mut self, home: PathBuf, bucket: usize, now: std::time::Instant) -> Result<(), u64> {
         const WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
-        self.peers.retain(|_, windows| {
+        self.homes.retain(|_, windows| {
             for starts in windows.iter_mut() {
                 while starts
                     .front()
@@ -168,11 +161,10 @@ impl LocalRequestLimiter {
             }
             windows.iter().any(|starts| !starts.is_empty())
         });
-        let key = (home, peer);
-        if !self.peers.contains_key(&key) && self.peers.len() >= 256 {
+        if !self.homes.contains_key(&home) && self.homes.len() >= 256 {
             return Err(300);
         }
-        let starts = &mut self.peers.entry(key).or_default()[bucket];
+        let starts = &mut self.homes.entry(home).or_default()[bucket];
         if starts.len() >= 4 {
             let wait = WINDOW.saturating_sub(now.saturating_duration_since(starts[0]));
             return Err(wait.as_secs() + u64::from(wait.subsec_nanos() != 0));
@@ -182,54 +174,99 @@ impl LocalRequestLimiter {
     }
 }
 
-/// Socket identity owns local request registration. Forwarded headers have
-/// no role. The table and each peer's independent request pools are bounded.
+fn local_request_limiter() -> &'static Mutex<LocalRequestLimiter> {
+    static LIMITER: std::sync::OnceLock<Mutex<LocalRequestLimiter>> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(|| Mutex::new(LocalRequestLimiter::default()))
+}
+
+/// Capacity tests register more requests than one quota window allows. They
+/// clear this Home's quota between registrations; the gates still run.
+#[cfg(test)]
+pub(super) fn forget_local_request_quota_for_test(data_dir: &FsPath) {
+    let home = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    local_request_limiter()
+        .lock()
+        .expect("local request limiter")
+        .homes
+        .remove(&home);
+}
+
+/// Headers a reverse proxy adds. A local request carries none of them: a
+/// proxy on 127.0.0.1 would otherwise make a remote client look local.
+const PROXY_HEADERS: [&str; 5] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-real-ip",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+];
+
+/// The one Host header names this machine: localhost or a loopback address.
+fn loopback_host_header(headers: &HeaderMap) -> bool {
+    single_header(headers, HOST.as_str())
+        .and_then(|value| value.parse::<axum::http::uri::Authority>().ok())
+        .is_some_and(|authority| {
+            let host = authority.host();
+            let bare = host
+                .strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'))
+                .unwrap_or(host);
+            bare.eq_ignore_ascii_case("localhost")
+                || bare
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.to_canonical().is_loopback())
+        })
+}
+
+fn local_request_refused(reason: &'static str) -> Box<Response> {
+    Box::new((StatusCode::FORBIDDEN, reason).into_response())
+}
+
+/// Socket identity owns local request registration. The peer must be
+/// loopback, the Host must name loopback, and no proxy header may be present.
+/// The table and each Home's two request pools are bounded.
 pub(super) fn admit_local_request(
     data_dir: &FsPath,
     peer: Option<std::net::SocketAddr>,
+    headers: &HeaderMap,
     path: &str,
     carried: Option<&LocalRequestAdmission>,
 ) -> Result<LocalRequestAdmission, Box<Response>> {
-    let peer = peer
-        .map(|peer| peer.ip().to_canonical())
-        .filter(|ip| ip.is_loopback())
-        .ok_or_else(|| {
-            Box::new(
-                (
-                    StatusCode::FORBIDDEN,
-                    "local request requires a loopback peer",
-                )
-                    .into_response(),
-            )
-        })?;
+    if !peer.is_some_and(|peer| peer.ip().to_canonical().is_loopback()) {
+        return Err(local_request_refused(
+            "local request requires a loopback peer",
+        ));
+    }
+    if PROXY_HEADERS.iter().any(|name| headers.contains_key(*name)) {
+        return Err(local_request_refused(
+            "local request must not come through a proxy",
+        ));
+    }
+    if !loopback_host_header(headers) {
+        return Err(local_request_refused(
+            "local request requires a loopback host",
+        ));
+    }
     let bucket = match path {
         "/api/home/cli-mint/request" => 0,
         "/api/home/publisher-trust/request" => 1,
-        _ => {
-            return Err(Box::new(
-                (StatusCode::FORBIDDEN, "unknown local request").into_response(),
-            ))
-        }
+        _ => return Err(local_request_refused("unknown local request")),
     };
     let home = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    if carried.is_some_and(|mark| mark.home == home && mark.peer == peer && mark.bucket == bucket) {
-        return Ok(LocalRequestAdmission { home, peer, bucket });
+    if carried.is_some_and(|mark| mark.home == home && mark.bucket == bucket) {
+        return Ok(LocalRequestAdmission { home, bucket });
     }
-    static LIMITER: std::sync::OnceLock<Mutex<LocalRequestLimiter>> = std::sync::OnceLock::new();
-    let mut limiter = LIMITER
-        .get_or_init(|| Mutex::new(LocalRequestLimiter::default()))
-        .lock()
-        .map_err(|_| {
-            Box::new(
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "local request admission is unavailable",
-                )
-                    .into_response(),
+    let mut limiter = local_request_limiter().lock().map_err(|_| {
+        Box::new(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "local request admission is unavailable",
             )
-        })?;
+                .into_response(),
+        )
+    })?;
     limiter
-        .admit(home.clone(), peer, bucket, std::time::Instant::now())
+        .admit(home.clone(), bucket, std::time::Instant::now())
         .map_err(|seconds| {
             Box::new(
                 (
@@ -240,7 +277,7 @@ pub(super) fn admit_local_request(
                     .into_response(),
             )
         })?;
-    Ok(LocalRequestAdmission { home, peer, bucket })
+    Ok(LocalRequestAdmission { home, bucket })
 }
 
 fn cli_mint_request(path: &str, method: &Method, headers: &HeaderMap) -> bool {
@@ -507,7 +544,7 @@ pub(super) async fn gateway_admission(
             .extensions()
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
             .map(|peer| peer.0);
-        let admitted = match admit_local_request(&state.data_dir, peer, path, None) {
+        let admitted = match admit_local_request(&state.data_dir, peer, headers, path, None) {
             Ok(admitted) => admitted,
             Err(response) => return *response,
         };
@@ -545,42 +582,113 @@ mod local_request_tests {
     fn local_request_pools_are_bounded_separate_and_expire() {
         let mut limiter = LocalRequestLimiter::default();
         let now = Instant::now();
-        let peer = "127.0.0.1".parse().unwrap();
         for bucket in 0..2 {
             for _ in 0..4 {
-                assert!(limiter
-                    .admit(PathBuf::from("home-a"), peer, bucket, now)
-                    .is_ok());
+                assert!(limiter.admit(PathBuf::from("home-a"), bucket, now).is_ok());
             }
             assert_eq!(
-                limiter.admit(PathBuf::from("home-a"), peer, bucket, now),
+                limiter.admit(PathBuf::from("home-a"), bucket, now),
                 Err(300)
             );
         }
-        assert!(limiter.admit(PathBuf::from("home-b"), peer, 0, now).is_ok());
-        for address in 2..=255u32 {
+        for home in 1..256 {
             assert!(limiter
-                .admit(
-                    PathBuf::from("home-a"),
-                    std::net::Ipv4Addr::from(0x7f00_0000 + address).into(),
-                    0,
-                    now
-                )
+                .admit(PathBuf::from(format!("home-{home}")), 0, now)
                 .is_ok());
         }
-        assert_eq!(limiter.peers.len(), 256);
-        assert_eq!(
-            limiter.admit(PathBuf::from("home-c"), peer, 0, now),
-            Err(300)
-        );
+        assert_eq!(limiter.homes.len(), 256);
+        assert_eq!(limiter.admit(PathBuf::from("home-x"), 0, now), Err(300));
         assert!(limiter
-            .admit(
-                PathBuf::from("home-c"),
-                peer,
-                0,
-                now + Duration::from_secs(300)
-            )
+            .admit(PathBuf::from("home-x"), 0, now + Duration::from_secs(300))
             .is_ok());
-        assert_eq!(limiter.peers.len(), 1);
+        assert_eq!(limiter.homes.len(), 1);
+    }
+
+    fn local_headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    /// Every loopback address draws on one quota per Home and route, so
+    /// rotating 127.0.0.x neither adds requests nor locks out 127.0.0.1 for
+    /// the other route.
+    #[test]
+    fn loopback_addresses_share_one_quota_per_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let headers = local_headers(&[("host", "127.0.0.1:61180")]);
+        let path = "/api/home/publisher-trust/request";
+        for address in 1..=4u32 {
+            let peer =
+                std::net::SocketAddr::from((std::net::Ipv4Addr::from(0x7f00_0000 + address), 1234));
+            assert!(admit_local_request(dir.path(), Some(peer), &headers, path, None).is_ok());
+        }
+        for peer in ["127.0.0.9:1234", "127.0.0.1:1234", "[::1]:1234"] {
+            let refused = admit_local_request(
+                dir.path(),
+                Some(peer.parse().unwrap()),
+                &headers,
+                path,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS, "{peer}");
+        }
+        assert!(admit_local_request(
+            dir.path(),
+            Some("127.0.0.1:1234".parse().unwrap()),
+            &headers,
+            "/api/home/cli-mint/request",
+            None
+        )
+        .is_ok());
+    }
+
+    /// A reverse proxy on 127.0.0.1 makes the socket peer loopback. Its
+    /// headers or a public Host still refuse the request, before any quota.
+    #[test]
+    fn a_proxied_or_public_host_request_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = Some("127.0.0.1:1234".parse().unwrap());
+        let path = "/api/home/cli-mint/request";
+        for header in PROXY_HEADERS {
+            for value in ["127.0.0.1", "203.0.113.10", "for=127.0.0.1", "http"] {
+                let headers = local_headers(&[("host", "127.0.0.1:61180"), (header, value)]);
+                let refused =
+                    admit_local_request(dir.path(), peer, &headers, path, None).unwrap_err();
+                assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{header}: {value}");
+            }
+        }
+        for host in [
+            None,
+            Some("home.example"),
+            Some("home.example:443"),
+            Some("203.0.113.10:61180"),
+            Some("localhost.example"),
+        ] {
+            let headers = match host {
+                Some(host) => local_headers(&[("host", host)]),
+                None => HeaderMap::new(),
+            };
+            let refused = admit_local_request(dir.path(), peer, &headers, path, None).unwrap_err();
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{host:?}");
+        }
+        let mut twice = local_headers(&[("host", "127.0.0.1:61180")]);
+        twice.append(HOST, "localhost:61180".parse().unwrap());
+        let refused = admit_local_request(dir.path(), peer, &twice, path, None).unwrap_err();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        // Four admissions: the refusals above took no quota.
+        for host in ["localhost:61180", "LOCALHOST", "[::1]:61180", "127.9.9.9:1"] {
+            let headers = local_headers(&[("host", host)]);
+            assert!(
+                admit_local_request(dir.path(), peer, &headers, path, None).is_ok(),
+                "{host}"
+            );
+        }
     }
 }

@@ -13056,8 +13056,20 @@ fn after() {
         );
         assert_eq!(
             production_counts_ignoring_cfg_test("issue_home_launch_token_with_context("),
-            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 1)]),
+            // The device mint, and the managed-Runtime owner token below. Both
+            // live in gateway_home_token.rs and both sign only a Home token.
+            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 2)]),
             "context issuer callers"
+        );
+        assert_eq!(
+            production_counts_ignoring_cfg_test("issue_runtime_owner_launch_token("),
+            expected_counts(&[
+                // The frame shell attach: one signer for a cache miss and its retry.
+                ("elastos-server/src/api/gateway_home_system.rs", 1),
+                // The agent plane's owner context: the pending list and an answer.
+                ("elastos-server/src/api/gateway_inbox.rs", 2),
+            ]),
+            "managed-Runtime owner token callers"
         );
         assert_eq!(
             production_counts_ignoring_cfg_test("issue_home_projection_launch_token_with_context("),

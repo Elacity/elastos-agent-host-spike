@@ -149,6 +149,7 @@ pub(super) async fn request(
     if let Err(response) = gateway_frontdoor::admit_local_request(
         &state.data_dir,
         peer.map(|peer| peer.0),
+        &headers,
         "/api/home/publisher-trust/request",
         admitted.as_ref().map(|mark| &mark.0),
     ) {

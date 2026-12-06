@@ -35,7 +35,6 @@ pub(super) async fn inbox_summary(
     append_inbox_requests(
         &state,
         &context,
-        INBOX_CAPSULE_ID,
         wallet_approvals.approval_requests,
         &mut notifications,
     )
@@ -75,7 +74,6 @@ pub(super) async fn inbox_summary(
 pub(super) async fn append_inbox_requests(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
-    actor: &str,
     wallet_approvals: Vec<SystemWalletApprovalSummary>,
     notifications: &mut HomeNotificationsSummary,
 ) {
@@ -147,7 +145,7 @@ pub(super) async fn append_inbox_requests(
         wallet_approvals,
         crate::public_metadata_consent::public_metadata_offered(&state.data_dir),
     );
-    let (home_asks, agent_asks) = live_pending(&state.data_dir, context, actor).await;
+    let (home_asks, agent_asks) = live_pending(&state.data_dir, context).await;
     // Runtime capability requests are the admin's to answer.
     if ensure_admin_context(&state.data_dir, context).is_ok() {
         if let Some(card) = gateway_update_notice::notification(&state.data_dir, context).await {
@@ -202,14 +200,7 @@ pub(crate) async fn inbox_request_entries_for_test(
         kind,
     );
     let mut notifications = HomeNotificationsSummary::default();
-    append_inbox_requests(
-        &state,
-        &context,
-        INBOX_CAPSULE_ID,
-        Vec::new(),
-        &mut notifications,
-    )
-    .await;
+    append_inbox_requests(&state, &context, Vec::new(), &mut notifications).await;
     notifications
         .entries
         .into_iter()
@@ -449,7 +440,6 @@ async fn read_pending(
 async fn live_pending(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
-    actor: &str,
 ) -> (
     Vec<RuntimeCapabilityPendingRequest>,
     Vec<RuntimeCapabilityPendingRequest>,
@@ -469,12 +459,10 @@ async fn live_pending(
         None => None,
     });
     let agent = rows_from(match agent_coords {
-        Some(coords) => Some(
-            match issue_home_launch_token_with_context(data_dir, actor, context) {
-                Ok(token) => read_pending(&coords, Some(&token)).await,
-                Err(error) => Err(error),
-            },
-        ),
+        Some(coords) => Some(match issue_runtime_owner_launch_token(data_dir, context) {
+            Ok(token) => read_pending(&coords, Some(&token)).await,
+            Err(error) => Err(error),
+        }),
         None => None,
     });
     (home, agent)
@@ -1408,8 +1396,7 @@ async fn answer_agent_ask(
     approve: bool,
 ) -> anyhow::Result<String> {
     let caller = launch.context.principal_id();
-    let owner_token =
-        issue_home_launch_token_with_context(data_dir, INBOX_CAPSULE_ID, &launch.context)?;
+    let owner_token = issue_runtime_owner_launch_token(data_dir, &launch.context)?;
     let coords = crate::api::agent_plane::live_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("agent runtime is not running"))?;
