@@ -265,23 +265,43 @@ async fn shutdown_with_limits(
                 record.coords_path.starts_with(&owner.data_dir),
                 "managed runtime coordinates are outside their owner data root"
             );
-            validate_record_birth(&record)
-                .context("validate managed runtime birth before capture")?;
+            if matches!(
+                inspect_record_birth(&record)
+                    .context("validate managed runtime birth before capture")?,
+                RecordBirth::PidReused
+            ) {
+                retire_verified_record(
+                    &owner.data_dir,
+                    &path,
+                    &record,
+                    StaleReason::PidReused,
+                    || {
+                        Ok(classify_stale_record(
+                            &record,
+                            &process_ownership::process_identity,
+                            &process_ownership::observe_exit,
+                            &process_ownership::group_descendants,
+                        )? == Some(StaleReason::PidReused))
+                    },
+                )?;
+                return Ok(None);
+            }
             let anchored = direct_child_anchor(&record)
                 .context("capture managed runtime direct child and group")?;
             if anchored {
                 checked_signal(&record, libc::SIGTERM)
                     .context("send managed runtime group TERM")?;
             }
-            Ok(Pending {
+            Ok(Some(Pending {
                 path,
                 record,
                 anchored,
                 killed: false,
-            })
+            }))
         })();
         match result {
-            Ok(record) => pending.push(record),
+            Ok(Some(record)) => pending.push(record),
+            Ok(None) => {}
             Err(error) => failures.push(format!("{error:#}")),
         }
     }
@@ -293,12 +313,12 @@ async fn shutdown_with_limits(
                 continue;
             }
             match settle_record(&mut entry, tokio::time::Instant::now() >= kill_deadline) {
-                Ok(true) => {
-                    if let Err(error) = retire_record(&owner.data_dir, entry) {
+                Ok(Some(reason)) => {
+                    if let Err(error) = retire_record(&owner.data_dir, entry, reason) {
                         failures.push(format!("{error:#}"));
                     }
                 }
-                Ok(false) => retained.push(entry),
+                Ok(None) => retained.push(entry),
                 Err(error) => failures.push(format!("{error:#}")),
             }
         }
@@ -363,19 +383,42 @@ fn read_record(path: &Path) -> anyhow::Result<Record> {
             == Some(format!("{}.json", record.pid).as_str())
             && !record.process_start.is_empty()
             && record.process_start.len() <= 256
-            && record.coords_path.is_absolute(),
+            && record.coords_path.is_absolute()
+            && !record
+                .coords_path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir)),
         "managed runtime ownership record is incomplete"
     );
     Ok(record)
 }
 
-fn validate_record_birth(record: &Record) -> anyhow::Result<()> {
+enum RecordBirth {
+    MatchesOrAbsent,
+    PidReused,
+}
+
+fn inspect_record_birth(record: &Record) -> anyhow::Result<RecordBirth> {
     if let Some(current) = process_ownership::process_identity(record.pid)? {
-        // Legacy lstart records remain readable. Their whole-second birth has
-        // insufficient precision for a live signal claim, so recovery keeps them.
-        anyhow::ensure!(current == record.process_start,
-            "managed runtime {} birth differs or is a live legacy record; preserving ownership record", record.pid);
+        if current != record.process_start {
+            if same_kernel_birth_format(&current, &record.process_start) {
+                return Ok(RecordBirth::PidReused);
+            }
+            // Legacy lstart records remain readable. Their whole-second birth has
+            // insufficient precision for a live signal claim, so recovery keeps them.
+            anyhow::bail!(
+                "managed runtime {} birth differs or is a live legacy record; preserving ownership record", record.pid);
+        }
     }
+    Ok(RecordBirth::MatchesOrAbsent)
+}
+
+fn validate_record_birth(record: &Record) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        matches!(inspect_record_birth(record)?, RecordBirth::MatchesOrAbsent),
+        "managed runtime {} birth differs or is a live legacy record; preserving ownership record",
+        record.pid
+    );
     Ok(())
 }
 
@@ -465,7 +508,7 @@ fn observe_anchored_exit(
     Ok(AnchoredExit::Observed(None))
 }
 
-fn settle_record(entry: &mut Pending, force: bool) -> anyhow::Result<bool> {
+fn settle_record(entry: &mut Pending, force: bool) -> anyhow::Result<Option<StaleReason>> {
     settle_record_with_observer(entry, force, |record| {
         observe_anchored_exit(
             || {
@@ -484,11 +527,11 @@ fn settle_record_with_observer(
     entry: &mut Pending,
     force: bool,
     observe: impl FnOnce(&Record) -> anyhow::Result<AnchoredExit>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<StaleReason>> {
     if entry.anchored {
         let exited = match observe(&entry.record)? {
             AnchoredExit::Observed(exited) => exited,
-            AnchoredExit::AwaitingExit(_) => return Ok(false),
+            AnchoredExit::AwaitingExit(_) => return Ok(None),
         };
         if force && !entry.killed {
             checked_signal(&entry.record, libc::SIGKILL)
@@ -512,15 +555,24 @@ fn settle_record_with_observer(
                     .context("reap managed runtime during settlement");
             }
             if result == 0 {
-                return Ok(false);
+                return Ok(None);
             }
             entry.anchored = false;
         } else {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    process_ownership::generation_gone(entry.record.pid, &entry.record.process_start)
-        .context("confirm managed runtime generation disappearance after settlement")
+    let reason = classify_stale_record(
+        &entry.record,
+        &process_ownership::process_identity,
+        &process_ownership::observe_exit,
+        &process_ownership::group_descendants,
+    )?;
+    if reason.is_none() {
+        validate_record_birth(&entry.record)
+            .context("validate unanchored managed runtime birth during settlement")?;
+    }
+    Ok(reason)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -608,17 +660,15 @@ fn retire_verified_record(
     Ok(())
 }
 
-fn retire_record(data_dir: &Path, entry: Pending) -> anyhow::Result<()> {
-    retire_verified_record(
-        data_dir,
-        &entry.path,
-        &entry.record,
-        StaleReason::ProcessGone,
-        || {
-            process_ownership::generation_gone(entry.record.pid, &entry.record.process_start)
-                .context("confirm managed runtime generation disappearance during retirement")
-        },
-    )
+fn retire_record(data_dir: &Path, entry: Pending, reason: StaleReason) -> anyhow::Result<()> {
+    retire_verified_record(data_dir, &entry.path, &entry.record, reason, || {
+        Ok(classify_stale_record(
+            &entry.record,
+            &process_ownership::process_identity,
+            &process_ownership::observe_exit,
+            &process_ownership::group_descendants,
+        )? == Some(reason))
+    })
 }
 
 pub(crate) fn refuse_unreconciled_groups(data_dir: &Path) -> anyhow::Result<()> {
@@ -896,22 +946,40 @@ mod tests {
 
     #[test]
     fn restart_preserves_hidden_zombie_or_reaped_leaders_with_helpers() {
-        for zombie in [true, false] {
+        let mut results = Vec::new();
+        for state in ["zombie", "reserved", "reaped-with-helpers"] {
             let temp = tempfile::tempdir().unwrap();
             let path = sweep_fixture(temp.path());
-            assert!(refuse_unreconciled_groups_with_probe(
+            let bytes = std::fs::read(&path).unwrap();
+            let result = refuse_unreconciled_groups_with_probe(
                 temp.path(),
                 |_| Ok(None),
-                |_| if zombie {
-                    Ok(Some(std::process::ExitStatus::from_raw(0)))
-                } else {
-                    no_child(42)
+                |_| match state {
+                    "zombie" => Ok(Some(std::process::ExitStatus::from_raw(0))),
+                    "reserved" => Ok(None),
+                    _ => no_child(42),
                 },
-                |_| Ok(vec![43]),
-            )
-            .is_err());
-            assert!(path.exists());
+                |_| {
+                    Ok(if state == "reaped-with-helpers" {
+                        vec![43]
+                    } else {
+                        Vec::new()
+                    })
+                },
+            );
+            results.push((
+                state,
+                result.is_err() && std::fs::read(&path).is_ok_and(|current| current == bytes),
+            ));
         }
+        assert_eq!(
+            results,
+            vec![
+                ("zombie", true),
+                ("reserved", true),
+                ("reaped-with-helpers", true)
+            ]
+        );
     }
 
     #[test]
@@ -953,6 +1021,7 @@ mod tests {
             "root-symlink",
             "corrupt",
             "outside-root",
+            "parent-dir",
             "directory",
         ] {
             let temp = tempfile::tempdir().unwrap();
@@ -980,6 +1049,11 @@ mod tests {
                     record.coords_path = temp.path().parent().unwrap().join("outside.json");
                     std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
                 }
+                "parent-dir" => {
+                    let mut record = read_record(&path).unwrap();
+                    record.coords_path = temp.path().join("..").join("outside.json");
+                    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+                }
                 "directory" => {
                     std::fs::remove_file(&path).unwrap();
                     std::fs::create_dir(&path).unwrap();
@@ -1002,6 +1076,21 @@ mod tests {
 
     #[test]
     fn restart_sweeps_dead_process_record_and_empty_generation() {
+        // Sibling tests reach the same retirement callsite on threads without a
+        // subscriber. With one registered dispatcher, tracing-core lets such a
+        // thread cache that callsite as never-enabled for every thread. A second
+        // registered dispatcher keeps the decision per thread, before the sweep.
+        let _second_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let captured = CapturedLog(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let writer = captured.clone();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
         let temp = tempfile::tempdir().unwrap();
         let (_published, owner) = fixture_owner(temp.path(), "gateway-fixture");
         let child = Command::new("sleep")
@@ -1018,16 +1107,28 @@ mod tests {
         child.child.kill().unwrap();
         child.child.wait().unwrap();
         child.ready();
-        let captured = CapturedLog(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || refuse_unreconciled_groups(temp.path()))
+        tracing::dispatcher::with_default(&capture, || {
+            tracing::callsite::rebuild_interest_cache();
+            // Model a sibling test retiring a record on a subscriber-less thread.
+            let sibling = tempfile::tempdir().unwrap();
+            sweep_fixture(sibling.path());
+            std::thread::spawn(move || {
+                refuse_unreconciled_groups_with_probe(
+                    sibling.path(),
+                    |_| Ok(None),
+                    no_child,
+                    |_| Ok(Vec::new()),
+                )
+            })
+            .join()
+            .unwrap()
             .unwrap();
+            refuse_unreconciled_groups(temp.path())
+        })
+        .unwrap();
+        assert!(!path.exists());
+        assert!(!coords.exists());
+        assert!(!owner.directory().exists());
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert!(
             log.contains("retired dead gateway-owned runtime record"),
@@ -1035,9 +1136,7 @@ mod tests {
         );
         assert!(log.contains("reason=ProcessGone"), "{log}");
         assert!(log.contains(&format!("pid={}", child.child.id())), "{log}");
-        assert!(!path.exists());
-        assert!(!coords.exists());
-        assert!(!owner.directory().exists());
+        assert!(!log.contains("pid=42 "), "{log}");
     }
 
     #[test]
@@ -1247,7 +1346,7 @@ mod tests {
             killed: false,
         };
         for force in [false, true, true] {
-            assert!(!settle_record_with_observer(&mut entry, force, |_| {
+            assert!(settle_record_with_observer(&mut entry, force, |_| {
                 observe_anchored_exit(
                     || Ok(None),
                     || {
@@ -1256,7 +1355,8 @@ mod tests {
                     },
                 )
             })
-            .unwrap());
+            .unwrap()
+            .is_none());
             assert!(entry.anchored);
             assert!(!entry.killed);
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -1311,12 +1411,98 @@ mod tests {
             assert!(shutdown(Some(owner)).await.is_err());
             assert!(path.exists());
         }
-        assert!(settle_record(&mut entry, true).unwrap());
+        assert_eq!(
+            settle_record(&mut entry, true).unwrap(),
+            Some(StaleReason::ProcessGone)
+        );
         assert!(!entry.anchored);
-        retire_record(temp.path(), entry).unwrap();
+        retire_record(temp.path(), entry, StaleReason::ProcessGone).unwrap();
         child.ready();
         assert!(!path.exists());
         assert!(unrelated.child.try_wait().unwrap().is_none());
+    }
+
+    #[test]
+    fn unanchored_settlement_retires_reused_pid_without_signal_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_published, owner) = fixture_owner(temp.path(), "gateway-fixture");
+        let child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let coords = temp.path().join("child-coords.json");
+        let mut child = StartingChild::new(child, Some(&owner), &coords).unwrap();
+        let path = child.record.clone().unwrap();
+        let mut record = read_record(&path).unwrap();
+        let (prefix, ticks) = record.process_start.rsplit_once(':').unwrap();
+        record.process_start = format!("{prefix}:{}", ticks.parse::<u64>().unwrap() + 1);
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let bytes = write_child_coords(temp.path(), &coords, child.child.id());
+        assert!(validate_record_birth(&record).is_err());
+        assert!(checked_signal(&record, libc::SIGTERM).is_err());
+        let mut entry = Pending {
+            path: path.clone(),
+            record,
+            anchored: false,
+            killed: false,
+        };
+        assert_eq!(
+            settle_record_with_observer(&mut entry, true, |_| panic!(
+                "unanchored settlement has no child authority"
+            ))
+            .unwrap(),
+            Some(StaleReason::PidReused)
+        );
+        retire_record(temp.path(), entry, StaleReason::PidReused).unwrap();
+        assert!(!path.exists());
+        assert!(child.child.try_wait().unwrap().is_none());
+        assert_eq!(std::fs::read(&coords).unwrap(), bytes);
+        child.child.kill().unwrap();
+        child.child.wait().unwrap();
+        child.ready();
+    }
+
+    #[tokio::test]
+    async fn shutdown_retires_reused_pid_in_own_generation_without_signalling_or_removing_coords() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_published, owner) = fixture_owner(temp.path(), "gateway-fixture");
+        let unrelated = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let coords = temp.path().join("unrelated-coords.json");
+        let mut unrelated = StartingChild::new(unrelated, Some(&owner), &coords).unwrap();
+        let path = unrelated.record.clone().unwrap();
+        let mut record = read_record(&path).unwrap();
+        let (prefix, ticks) = record.process_start.rsplit_once(':').unwrap();
+        record.process_start = format!("{prefix}:{}", ticks.parse::<u64>().unwrap() + 1);
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let bytes = write_child_coords(temp.path(), &coords, unrelated.child.id());
+        let valid = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut valid =
+            StartingChild::new(valid, Some(&owner), &temp.path().join("valid-coords.json"))
+                .unwrap();
+        let valid_pid = valid.child.id();
+        let valid_birth = process_start(valid_pid).unwrap();
+        let valid_path = valid.record.clone().unwrap();
+        shutdown(Some(owner.clone())).await.unwrap();
+        assert!(!path.exists());
+        assert!(!valid_path.exists());
+        assert!(!owner.directory().exists());
+        assert!(process_ownership::generation_gone(valid_pid, &valid_birth).unwrap());
+        valid.ready();
+        assert!(unrelated.child.try_wait().unwrap().is_none());
+        assert_eq!(std::fs::read(&coords).unwrap(), bytes);
+        refuse_unreconciled_groups(temp.path()).unwrap();
+        unrelated.child.kill().unwrap();
+        unrelated.child.wait().unwrap();
+        unrelated.ready();
     }
 
     #[tokio::test]
