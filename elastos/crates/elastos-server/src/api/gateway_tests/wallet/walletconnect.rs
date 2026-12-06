@@ -2205,14 +2205,19 @@ async fn walletconnect_one_grant_turn_off_closes_real_signin_relay() {
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
 }
 
+/// Turn Off releases inner before it waits for the session files lock.
+/// Another thread holds that lock until a sibling task takes inner, so the
+/// sibling can only succeed while Turn Off is still waiting for the files.
+/// A bounded watchdog frees the lock if the sibling never signals.
 #[tokio::test(flavor = "current_thread")]
 async fn walletconnect_turn_off_releases_inner_before_its_file_lock_wait() {
     let f = Fixture::routes_only().await;
     f.allow().await;
     let (_, granted) = f.route(&f.inbox, INTERNET, None).await;
     let held = gateway_walletconnect::hold_session_files_lock_for_test(f.data.path());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let holder = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
         drop(held);
     });
     let sibling = async {
@@ -2220,24 +2225,34 @@ async fn walletconnect_turn_off_releases_inner_before_its_file_lock_wait() {
             .data
             .path()
             .join("ElastOS/SystemServices/WalletConnect/internet.json");
-        loop {
-            let consent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            if consent["cleanup_pending"] == true {
-                break;
+        // Turn Off persists cleanup_pending while it owns inner.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let consent: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                if consent["cleanup_pending"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::timeout(
-            Duration::from_millis(100),
+        })
+        .await
+        .expect("Turn Off persisted cleanup_pending");
+        // Shorter than the three-second file lock wait, so a Turn Off that
+        // kept inner still completes after the release below.
+        let took_inner = tokio::time::timeout(
+            Duration::from_secs(2),
             gateway_walletconnect::hold_storage_lock_for_test(&f.state),
         )
         .await
-        .is_ok()
+        .is_ok();
+        let _ = release_tx.send(());
+        took_inner
     };
-    let ((), progressed) = tokio::join!(f.answer(&granted, true), sibling);
+    let ((), took_inner) = tokio::join!(f.answer(&granted, true), sibling);
     holder.join().unwrap();
     assert!(
-        progressed,
+        took_inner,
         "Turn Off held inner while waiting for session files"
     );
 }

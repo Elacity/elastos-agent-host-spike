@@ -1253,7 +1253,7 @@ fn bump_storage_revision(data: &FsPath, name: &std::ffi::OsStr) -> anyhow::Resul
 
 // Route tests hold the session files lock, as another process could, to show
 // that a storage request waits for it off the executor.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn hold_session_files_lock_for_test(data: &FsPath) -> crate::host_lock::FileLock {
     session_files_lock(data).unwrap()
 }
@@ -1266,7 +1266,7 @@ pub(super) async fn relay_owner_live_for_test(state: &GatewayState, headers: &He
 
 // Keep the production lock private. Route tests hold it to exercise the
 // revision recheck deterministically, without an OS-thread timing race.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) async fn hold_storage_lock_for_test(state: &GatewayState) -> impl Sized + '_ {
     state.walletconnect.inner.lock().await
 }

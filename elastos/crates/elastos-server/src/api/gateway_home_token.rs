@@ -4804,38 +4804,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn device_grant_file_work_leaves_the_executor_running() {
-        let home = tempfile::tempdir().unwrap();
-        let principal = device_principal(home.path());
-        let dir = home.path().to_path_buf();
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
-        // A bounded watchdog also releases the hook if the async task stalls.
-        let watchdog = std::thread::spawn(move || {
-            paused_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
-            entered_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(std::time::Duration::from_millis(500));
-        });
-        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
-        let work = tokio::task::spawn_blocking(move || {
-            DEVICE_GRANT_PAUSE_GATE.with(|gate| *gate.borrow_mut() = Some((paused_tx, finish_rx)));
-            load_or_create_device_launch_grant(&dir, &principal, now_ts())
-        });
-        entered_rx.await.unwrap();
-        // The grant create holds its Home lock until this task progresses.
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(!work.is_finished());
-        drop(finish_tx);
-        drop(release_tx);
-        work.await.unwrap().unwrap();
-        watchdog.join().unwrap();
-    }
-
-    #[cfg(unix)]
     #[test]
     fn concurrent_device_grant_callers_share_one_grant() {
         let dir = tempfile::tempdir().unwrap();

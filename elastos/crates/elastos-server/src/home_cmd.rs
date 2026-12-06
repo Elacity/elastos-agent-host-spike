@@ -3490,6 +3490,39 @@ pub(crate) mod tests {
         );
     }
 
+    /// The CLI creates its device grant on a blocking thread. Another thread
+    /// holds the grant's file lock until a sibling task on this one-thread
+    /// runtime runs. The sibling first runs when this task yields, so a create
+    /// that waited on the worker would keep it out until the watchdog, which
+    /// is shorter than the five-second grant lock wait, let the lock go.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn device_grant_file_work_leaves_the_executor_running() {
+        let _env = HOME_CMD_ENV_LOCK.lock().await;
+        let home = tempfile::tempdir().unwrap();
+        let parent = home.path().join("ElastOS/System");
+        std::fs::create_dir_all(&parent).unwrap();
+        let lock = std::fs::File::create(parent.join("device-launch-grant.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let sibling_ran = ran_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            drop(lock);
+            sibling_ran
+        });
+        let sibling = tokio::spawn(async move {
+            let _ = ran_tx.send(());
+        });
+        let token = issue_capsule_launch_token(home.path(), HOME_CLI_CAPSULE_NAME).await;
+        let sibling_ran = holder.join().unwrap();
+        sibling.await.unwrap();
+        token.expect("the device grant still issues a launch token");
+        assert!(
+            sibling_ran,
+            "the device grant lock wait kept the sibling task from running"
+        );
+    }
+
     /// Route 19 fence: `home_cmd.rs:1575-1592 create_session` builds the
     /// session root itself from a fresh id
     /// (`format!("{}/{}", HOME_SESSION_ROOT, id)`), and the function takes no
