@@ -630,6 +630,22 @@ async fn start_model_provider(
     Ok(())
 }
 
+async fn settle_model_startup(
+    bridge: &provider::ProviderBridge,
+    registry: &provider::ProviderRegistry,
+    startup: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let result = startup.await;
+    if result.is_err() {
+        let _ = bridge.shutdown().await;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        registry.clear_local_model_ownership().await;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = registry;
+    }
+    result
+}
+
 async fn request_media_provider_status(
     bridge: &provider::ProviderBridge,
     status_timeout: Duration,
@@ -1367,22 +1383,6 @@ async fn start_did_provider_for_server(
         return Err(err);
     }
     Ok(())
-}
-
-async fn settle_model_startup(
-    bridge: &provider::ProviderBridge,
-    registry: &provider::ProviderRegistry,
-    startup: impl std::future::Future<Output = anyhow::Result<()>>,
-) -> anyhow::Result<()> {
-    let result = startup.await;
-    if result.is_err() {
-        let _ = bridge.shutdown().await;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        registry.clear_local_model_ownership().await;
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let _ = registry;
-    }
-    result
 }
 
 async fn setup_server_infrastructure_impl(
