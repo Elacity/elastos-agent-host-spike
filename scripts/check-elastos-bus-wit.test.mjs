@@ -104,33 +104,51 @@ for (const tableName of ["ALLOWED_BUS_V2_INTERFACES", "ALLOWED_BUS_V2_IMPORTS"])
 }
 
 
-for (const fault of ["none", "one byte", "missing", "symlink", "hash", "parent binding", "zero capsules", "second capsule"]) {
+for (const fault of ["none", "trailing comma", "symlink dir", "fixture drift", "fixture only", "one byte", "missing", "symlink", "hash", "parent binding", "zero capsules", "second capsule"]) {
   test(`product Bus v2 WIT gate: ${fault}`, () => {
     const root = mkdtempSync(resolve(tmpdir(), "bus-v2-wit-"));
     try {
       const wit = Buffer.from("Bus v2 fixture\n");
       mkdirSync(resolve(root, "elastos/wit-bus-v2"), { recursive: true });
       mkdirSync(resolve(root, "elastos/capsules"), { recursive: true });
+      mkdirSync(resolve(root, "elastos/tests/fixtures/components"), { recursive: true });
       mkdirSync(resolve(root, "capsules/renamed/wit"), { recursive: true });
       mkdirSync(resolve(root, "capsules/renamed/src"));
       const runtimeWit = resolve(root, "elastos/wit-bus-v2/elastos-bus-v2.wit");
       writeFileSync(runtimeWit, wit);
       const local = resolve(root, "capsules/renamed/wit/elastos-bus-v2.wit");
-      if (fault === "symlink") symlinkSync(runtimeWit, local);
+      if (fault === "symlink dir") {
+        rmSync(resolve(root, "capsules/renamed/wit"), { recursive: true });
+        symlinkSync(resolve(root, "elastos/wit-bus-v2"), resolve(root, "capsules/renamed/wit"));
+      } else if (fault === "symlink") symlinkSync(runtimeWit, local);
       else if (fault !== "missing") writeFileSync(local, fault === "one byte" ? Buffer.from("Bus v2 fixture!") : wit);
       writeFileSync(resolve(root, "capsules/renamed/capsule.json"), JSON.stringify({
-        bus_contract: fault === "zero capsules" ? "elastos:bus@v1" : "elastos:bus@2.0.0",
+        bus_contract: ["zero capsules", "fixture only"].includes(fault) ? "elastos:bus@v1" : "elastos:bus@2.0.0",
         wit_world_sha256: fault === "hash" ? "bad" : createHash("sha256").update(wit).digest("hex"),
       }));
       writeFileSync(resolve(root, "capsules/renamed/src/lib.rs"),
-        `wit_bindgen::generate!({ path: "${fault === "parent binding" ? "../../elastos/wit-bus-v2" : "wit"}", world: "product-capsule-v2" });`);
+        `wit_bindgen::generate!({ path: "${fault === "parent binding" ? "../../elastos/wit-bus-v2" : "wit"}", world: "product-capsule-v2"${fault === "trailing comma" ? ",\n" : ""} });`);
+      if (["fixture drift", "fixture only"].includes(fault)) {
+        const fixture = resolve(root, "elastos/tests/fixtures/components/bus-v2");
+        mkdirSync(resolve(fixture, "wit"), { recursive: true });
+        writeFileSync(resolve(fixture, "capsule.json"), JSON.stringify({ bus_contract: "elastos:bus@2.0.0", wit_world_sha256: createHash("sha256").update(wit).digest("hex") }));
+        mkdirSync(resolve(fixture, "src"));
+        writeFileSync(resolve(fixture, "src/lib.rs"), 'wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2", });');
+        writeFileSync(resolve(fixture, "wit/elastos-bus-v2.wit"), fault === "fixture drift" ? "drift" : wit);
+      }
       if (fault === "second capsule") {
         mkdirSync(resolve(root, "elastos/capsules/another"));
         writeFileSync(resolve(root, "elastos/capsules/another/capsule.json"),
           JSON.stringify({ bus_contract: "elastos:bus@2.0.0" }));
       }
-      if (fault === "none") checkBusV2CapsuleWits(root);
-      else assert.throws(() => checkBusV2CapsuleWits(root));
+      if (["none", "trailing comma"].includes(fault)) checkBusV2CapsuleWits(root);
+      else if (fault === "symlink dir") {
+        assert.throws(() => checkBusV2CapsuleWits(root), /wit must be a directory/);
+      } else if (fault === "fixture only") {
+        assert.throws(() => checkBusV2CapsuleWits(root), /at least one product Bus v2 capsule/);
+      } else if (fault === "fixture drift") {
+        assert.throws(() => checkBusV2CapsuleWits(root), /byte-identical WIT.*fixtures\/components\/bus-v2/);
+      } else assert.throws(() => checkBusV2CapsuleWits(root));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

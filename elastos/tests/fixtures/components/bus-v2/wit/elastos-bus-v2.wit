@@ -1,0 +1,77 @@
+// Bus v2 world. elastos-compute providers/component.rs binds this file
+// (world product-capsule-v2). elastos-common manifest.rs pins these bytes
+// with elastos_bus_v2_wit_sha256. A guest that names this world carries
+// that digest in wit_world_sha256.
+//
+// A surface shows a typed document and reports declared button actions.
+// It tells the guest when it opens, closes, or a grant is revoked.
+// It does not send text.
+
+package elastos:bus@2.0.0;
+
+interface types {
+  type resource-uri = string;
+  type grant-id = string;
+  type request-id = string;
+  variant bus-error { denied(string), not-found(string), invalid(string), unavailable(string), timeout(string), conflict(string), internal(string) }
+  record grant { id: grant-id, %resource: resource-uri, actions: list<string>, expires-at-ms: option<u64> }
+  record invoke-request { %resource: resource-uri, operation: string, grant: option<grant-id>, params: list<u8> }
+  record invoke-status { status: string, audit: option<request-id> }
+  variant event {
+    stop-requested,
+    user-input(list<u8>),
+    message(list<u8>),
+    grant-revoked(grant-id),
+    opened,
+    closed,
+    pressed(string),
+  }
+}
+interface capabilities {
+  use types.{grant, bus-error};
+  request: async func(%resource: string, actions: list<string>, reason: string) -> result<grant, bus-error>;
+}
+interface providers {
+  use types.{invoke-request, invoke-status, bus-error};
+  invoke: async func(request: invoke-request, body: option<stream<u8>>)
+    -> result<tuple<invoke-status, stream<u8>, future<result<_, bus-error>>>, bus-error>;
+}
+interface clock { now-ms: func() -> u64; sleep-until-ms: async func(deadline: u64); }
+interface random { fill: func(len: u32) -> list<u8>; }
+interface ui {
+  use types.{bus-error, grant-id};
+  variant span { plain(string), strong(string), emphasis(string), code(string) }
+  record image { grant: grant-id, alt: string }
+  record button { action: string, label: list<span>, grant: option<grant-id> }
+  // A block inside a list. Its lists hold spans only, so depth stops at 2.
+  variant nested {
+    heading(tuple<u8, list<span>>),
+    paragraph(list<span>),
+    code-block(string),
+    quote(list<list<span>>),
+    %list(tuple<bool, list<list<span>>>),
+    rule,
+    image(image),
+    button(button),
+  }
+  variant item { spans(list<span>), blocks(list<nested>) }
+  variant block {
+    heading(tuple<u8, list<span>>),
+    paragraph(list<span>),
+    code-block(string),
+    quote(list<list<span>>),
+    %list(tuple<bool, list<item>>),
+    rule,
+    image(image),
+    button(button),
+  }
+  present: async func(document: list<block>) -> result<_, bus-error>;
+}
+interface runtime { record runtime-info { abi: string, runtime-version: string, capsule-cid: option<string> } info: func() -> runtime-info; }
+interface identity { record identity-context { principal: option<string>, capsule: string, session: string, device: option<string> } context: func() -> identity-context; }
+interface lifecycle { use types.{event, bus-error}; run: async func(events: stream<event>) -> result<_, bus-error>; }
+world product-capsule-v2 {
+  import runtime; import identity; import capabilities; import providers;
+  import clock; import random; import ui;
+  export lifecycle;
+}

@@ -689,7 +689,7 @@ stage_wasm_capsule() {
         case "$bus_contract" in
             elastos:bus@2.0.0)
                 builder="${RUNTIME:-${ELASTOS:-}}"
-                [[ -n "$builder" && -x "$builder" ]] || die "Bus v2 build requires an executable RUNTIME or ELASTOS"
+                [[ -n "$builder" && -f "$builder" && -x "$builder" ]] || die "Bus v2 build requires an executable RUNTIME or ELASTOS"
                 "$builder" build-capsule "$capsule_dir" >&2 || return
                 ;;
             elastos:bus@v1) scripts/build-component-capsule.sh "$capsule_dir" >&2 || return ;;

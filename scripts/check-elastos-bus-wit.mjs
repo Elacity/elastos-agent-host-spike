@@ -75,8 +75,8 @@ export const extractTable = (source, tableName) => {
 export function checkBusV2CapsuleWits(root = repoRoot) {
   const wit = readFileSync(resolve(root, "elastos/wit-bus-v2/elastos-bus-v2.wit"));
   const sha256 = createHash("sha256").update(wit).digest("hex");
-  let count = 0;
-  const scan = (dir) => {
+  let productCount = 0;
+  const scan = (dir, product) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const capsule = resolve(dir, entry.name);
@@ -86,24 +86,26 @@ export function checkBusV2CapsuleWits(root = repoRoot) {
         manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
-        scan(capsule);
+        scan(capsule, product);
         continue;
       }
       if (manifest.bus_contract !== "elastos:bus@2.0.0") continue;
-      count += 1;
+      if (product) productCount += 1;
       const localWit = resolve(capsule, "wit/elastos-bus-v2.wit");
+      assert.ok(lstatSync(resolve(capsule, "wit")).isDirectory(), `${capsule}/wit must be a directory`);
       assert.ok(lstatSync(localWit).isFile(), `${localWit} must be a regular file`);
       assert.ok(readFileSync(localWit).equals(wit),
         `every Bus v2 capsule carries a byte-identical WIT: ${capsule}`);
       assert.equal(manifest.wit_world_sha256, sha256, `${capsule} must bind the runtime WIT`);
       const source = readFileSync(resolve(capsule, "src/lib.rs"), "utf8");
-      assert.match(source, /wit_bindgen::generate!\(\{\s*path:\s*"wit",\s*world:\s*"product-capsule-v2"\s*\}\)/,
+      assert.match(source, /wit_bindgen::generate!\(\{\s*path:\s*"wit",\s*world:\s*"product-capsule-v2",?\s*\}\)/,
         `${capsule} must bind its local wit directory`);
       assert.ok(!source.includes("wit-bus-v2"), `${capsule} must use its local WIT`);
     }
   };
-  for (const dir of ["capsules", "elastos/capsules"]) scan(resolve(root, dir));
-  assert.ok(count > 0, "at least one product Bus v2 capsule must exist");
+  for (const dir of ["capsules", "elastos/capsules"]) scan(resolve(root, dir), true);
+  scan(resolve(root, "elastos/tests/fixtures/components"), false);
+  assert.ok(productCount > 0, "at least one product Bus v2 capsule must exist");
 }
 
 export function checkBusWit() {

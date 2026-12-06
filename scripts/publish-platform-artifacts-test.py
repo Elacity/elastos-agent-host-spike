@@ -331,6 +331,8 @@ output=$(stage_wasm_capsule example "$TEST_SOURCE" "$TEST_DEST") || exit $?
                 ("elastos:bus@2.0.0", "ELASTOS", 0),
                 ("elastos:bus@2.0.0", None, 1),
                 ("elastos:bus@2.0.0", "missing", 1),
+                ("elastos:bus@2.0.0", "directory", 1),
+                ("elastos:bus@2.0.0", "nonexecutable", 1),
                 ("elastos:bus@2.0.0", "failing", 37),
                 ("elastos:bus@v1", None, 0),
                 ("unknown", "RUNTIME", 1),
@@ -345,9 +347,15 @@ output=$(stage_wasm_capsule example "$TEST_SOURCE" "$TEST_DEST") || exit $?
                     entry = capsule / "test.component.wasm"
                     entry.unlink(missing_ok=True)
                     env = {**base_env, "TEST_SOURCE": str(capsule), "TEST_DEST": str(root / "dest")}
+                    if builder == "nonexecutable":
+                        inert = root / "inert-runtime"
+                        inert.write_text("exit 99\n")
+                        inert.chmod(0o600)
                     if builder:
-                        env["RUNTIME" if builder in ("missing", "failing") else builder] = str(
-                            root / "absent" if builder == "missing" else failing if builder == "failing" else runtime)
+                        path = {"missing": root / "absent", "directory": root,
+                                "nonexecutable": root / "inert-runtime", "failing": failing}.get(builder, runtime)
+                        variable = builder if builder in ("RUNTIME", "ELASTOS") else "RUNTIME"
+                        env[variable] = str(path)
                     result = subprocess.run(["bash", "-euc", shell], cwd=root, env=env,
                                             capture_output=True, text=True)
                     self.assertEqual(result.returncode, expected, result.stderr)
@@ -356,6 +364,8 @@ output=$(stage_wasm_capsule example "$TEST_SOURCE" "$TEST_DEST") || exit $?
                         self.assertEqual(result.stdout, "")
                     else:
                         self.assertFalse(entry.exists())
+                        if builder in ("missing", "directory", "nonexecutable") or builder is None:
+                            self.assertIn("Bus v2 build requires an executable RUNTIME or ELASTOS", result.stderr)
 
     def test_capsule_archive_is_portable_and_reproducible(self):
         source = PUBLISHER.read_text()

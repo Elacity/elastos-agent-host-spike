@@ -23,7 +23,7 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     // A missing file is a contract mismatch. Permission errors and other I/O
     // failures stay visible; masking them would hide a file the build could
     // not read.
-    match read_wit(&dir.join(WIT_FILE)) {
+    match read_capsule_wit(&dir) {
         Ok(bytes) if bytes.as_slice() == BUS_V2_WIT => {}
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
         Ok(_) | Err(_) => {
@@ -36,6 +36,7 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     if target_dir.starts_with(&dir) {
         anyhow::bail!("the build directory must stay outside the capsule");
     }
+    let (rustflags, paths) = remap_rustflags()?;
     let built = cargo(&dir)
         .args([
             "build",
@@ -47,7 +48,7 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
             "--manifest-path",
         ])
         .arg(dir.join("Cargo.toml"))
-        .env("CARGO_ENCODED_RUSTFLAGS", remap_rustflags()?)
+        .env("CARGO_ENCODED_RUSTFLAGS", rustflags)
         .env("CARGO_TARGET_DIR", &target_dir)
         .env("CARGO_INCREMENTAL", "0")
         .env("SOURCE_DATE_EPOCH", "0")
@@ -62,6 +63,7 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let core = std::fs::read(&core_path)
         .map_err(|_| anyhow::anyhow!("missing built core module {}", core_path.display()))?;
     let component = encode::componentize_core(&core, Some(ELASTOS_BUS_V2_CONTRACT))?;
+    check_no_host_paths(&component, &dir, &paths)?;
     let out = write_component(&dir, &entry, &component)?;
     println!(
         "{}  {}",
@@ -71,20 +73,60 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads at most one byte past the embedded Bus v2 WIT.
-///
-/// The open matches `capsule_manifest_file::read`: stat the path without
-/// following a link, then open with `O_NONBLOCK | O_NOFOLLOW`, then require a
-/// regular file. A FIFO must not block the build, and a symlink must not
-/// supply the contract bytes.
-fn read_wit(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-
-    let path_metadata = std::fs::symlink_metadata(path)?;
-    if !path_metadata.file_type().is_file() {
+/// Require a real capsule-local directory and pin it while opening the WIT.
+fn read_capsule_wit(dir: &Path) -> std::io::Result<Vec<u8>> {
+    let wit_dir = dir.join("wit");
+    if !std::fs::symlink_metadata(&wit_dir)?.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "wit is not a directory",
+        ));
+    }
+    // Keep the regular-file gate before opening the final entry.
+    if !std::fs::symlink_metadata(dir.join(WIT_FILE))?
+        .file_type()
+        .is_file()
+    {
         return Err(wit_not_file());
     }
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::OpenOptionsExt;
+        let directory = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&wit_dir)?;
+        // SAFETY: the directory descriptor stays open and the filename is a
+        // NUL-terminated constant. openat returns an owned descriptor.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                c"elastos-bus-v2.wit".as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(if err.raw_os_error() == Some(libc::ELOOP) {
+                wit_not_file()
+            } else {
+                err
+            });
+        }
+        // SAFETY: fd is a newly opened descriptor; this File owns it once.
+        read_wit_file(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+    #[cfg(not(unix))]
+    read_wit(&dir.join(WIT_FILE))
+}
 
+/// Read a bare WIT file for non-Unix builds and the bounded-read test.
+#[cfg(any(not(unix), test))]
+fn read_wit(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(wit_not_file());
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -92,12 +134,15 @@ fn read_wit(path: &Path) -> std::io::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
+    read_wit_file(options.open(path)?)
+}
+
+/// Reads at most one byte past the embedded contract; FIFOs cannot block.
+fn read_wit_file(file: std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    if !file.metadata()?.is_file() {
         return Err(wit_not_file());
     }
-
     let mut bytes = Vec::new();
     file.take((BUS_V2_WIT.len() + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -423,26 +468,68 @@ fn cargo(dir: &Path) -> Command {
 
 /// The four `--remap-path-prefix` flags from `scripts/build-component-capsule.sh`,
 /// joined the way Cargo reads `CARGO_ENCODED_RUSTFLAGS`.
-fn remap_rustflags() -> anyhow::Result<String> {
+fn remap_rustflags() -> anyhow::Result<(String, RemapPaths)> {
     remap_rustflags_with(home_folder)
 }
 
 fn remap_rustflags_with(
     resolve_home: impl FnOnce() -> anyhow::Result<String>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, RemapPaths)> {
     let home = resolve_home()?;
     let cargo_home = env_text("CARGO_HOME").unwrap_or_else(|| {
         let mut path = PathBuf::from(&home);
         path.push(".cargo");
         path.into_os_string().into_string().unwrap_or_default()
     });
+    let paths = RemapPaths {
+        home,
+        cargo_home,
+        source_root: source_root()?,
+        sysroot: rustc_sysroot()?,
+    };
     let flags = [
-        remap_prefix(&home, "/home/builder")?,
-        remap_prefix(&cargo_home, "/cargo")?,
-        remap_prefix(&source_root()?, "/src/elastos-runtime")?,
-        remap_prefix(&rustc_sysroot()?, "/rust")?,
+        remap_prefix(&paths.home, "/home/builder")?,
+        remap_prefix(&paths.cargo_home, "/cargo")?,
+        remap_prefix(&paths.source_root, "/src/elastos-runtime")?,
+        remap_prefix(&paths.sysroot, "/rust")?,
     ];
-    Ok(flags.join("\u{1f}"))
+    Ok((flags.join("\u{1f}"), paths))
+}
+
+#[derive(Debug)]
+struct RemapPaths {
+    home: String,
+    cargo_home: String,
+    source_root: String,
+    sysroot: String,
+}
+
+/// All callers share this final byte check before the output is written.
+fn check_no_host_paths(component: &[u8], dir: &Path, paths: &RemapPaths) -> anyhow::Result<()> {
+    let capsule = dir.canonicalize()?;
+    let capsule = capsule
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("capsule path is not UTF-8"))?;
+    for (label, prefix, destination) in [
+        (
+            "source root",
+            paths.source_root.as_str(),
+            "/src/elastos-runtime",
+        ),
+        ("home", paths.home.as_str(), "/home/builder"),
+        ("cargo home", paths.cargo_home.as_str(), "/cargo"),
+        ("sysroot", paths.sysroot.as_str(), "/rust"),
+        ("capsule directory", capsule, ""),
+    ] {
+        if !prefix.is_empty()
+            && prefix != "/"
+            && prefix != destination
+            && memchr::memmem::find(component, prefix.as_bytes()).is_some()
+        {
+            anyhow::bail!("component contains an unremapped host path: {label}");
+        }
+    }
+    Ok(())
 }
 
 fn env_text(key: &str) -> Option<String> {
@@ -642,6 +729,53 @@ mod tests {
             },
             &["elastos-bus-v2.wit", "not a regular file"],
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn build_capsule_refuses_a_symlinked_wit_directory() {
+        refuses(
+            |project| {
+                let wit = project.join("wit");
+                let real = project.join("real-wit");
+                std::fs::rename(&wit, &real).unwrap();
+                std::os::unix::fs::symlink(&real, &wit).unwrap();
+            },
+            &["wit", "not a directory"],
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn build_capsule_refuses_host_paths_before_writing() {
+        for path in [super::source_root().unwrap(), super::home_folder().unwrap()] {
+            let mut core = bus_v2_core();
+            let mut payload = vec![4];
+            payload.extend_from_slice(b"leak");
+            payload.extend_from_slice(path.as_bytes());
+            core.push(0);
+            let mut len = payload.len();
+            loop {
+                let byte = (len & 0x7f) as u8;
+                len >>= 7;
+                core.push(byte | if len > 0 { 0x80 } else { 0 });
+                if len == 0 {
+                    break;
+                }
+            }
+            core.extend_from_slice(&payload);
+            let encoded = super::encode::componentize_core(
+                &core,
+                Some(elastos_common::ELASTOS_BUS_V2_CONTRACT),
+            )
+            .unwrap();
+            assert!(memchr::memmem::find(&encoded, path.as_bytes()).is_some());
+            with_fake_cargo(&core, |project| {
+                let err = run(project.to_path_buf()).unwrap_err().to_string();
+                assert!(err.contains("unremapped host path"), "{err}");
+                assert!(!project.join("hello.component.wasm").exists());
+            });
+        }
     }
 
     #[test]
@@ -1121,7 +1255,7 @@ fail("unexpected cargo command " + command)
         let home = super::home_folder().expect("home folder");
         assert!(!home.is_empty());
         assert_eq!(Path::new(&home), expected);
-        let flags = super::remap_rustflags().expect("account home remap");
+        let (flags, _) = super::remap_rustflags().expect("account home remap");
         assert_eq!(
             flags.split('\u{1f}').next().unwrap(),
             format!("--remap-path-prefix={home}=/home/builder")

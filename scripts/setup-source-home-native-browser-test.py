@@ -61,7 +61,10 @@ RUNTIME = r'''import hashlib, json, os, pathlib, sys
 args = sys.argv[1:]
 data = pathlib.Path(os.environ['XDG_DATA_HOME']) / 'elastos'
 event = {'phase': 'runtime', 'args': args}
-if args[:3] == ['setup', '--with', 'media-provider']:
+if args[:1] == ['build-capsule']:
+    capsule = pathlib.Path(args[1])
+    (capsule / 'documents.component.wasm').write_bytes(b'bus2-component')
+elif args[:3] == ['setup', '--with', 'media-provider']:
     assert '--prerequisites-only' in args
     assert '--media-tools-dir' in args
 elif args == ['setup', '--profile', 'source-home', '--without', 'media-provider']:
@@ -155,6 +158,7 @@ class NativeSourceHomeTest(unittest.TestCase):
         write(self.repo / 'model-catalog.json', '{"catalog":"fixture"}\n')
         write(self.runtime, '#!' + sys.executable + '\n' + RUNTIME, 0o700)
         write(self.commands / 'cargo', '#!' + sys.executable + '\n' + CARGO, 0o700)
+        write(self.commands / 'rustup', '#!/bin/sh\n[ "$*" = "target list --installed" ] || exit 99\necho wasm32-unknown-unknown\n', 0o700)
         write(self.commands / 'rustc', '#!/bin/sh\necho rustc 1.95.0\n', 0o700)
         write(self.commands / 'uname', '#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo "${FIXTURE_ARCH:-aarch64}";; *) exit 99;; esac\n', 0o700)
         write(self.commands / 'df', '#!/bin/sh\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted\nfixture 100000000 1 90000000 1%% /\n"\n', 0o700)
@@ -175,6 +179,35 @@ class NativeSourceHomeTest(unittest.TestCase):
                         FIXTURE_OUTSIDE=str(self.root / 'outside'), FIXTURE_PLATFORM=PLATFORM,
                         FIXTURE_ARCH='x86_64' if PLATFORM == 'linux-amd64' else 'aarch64',
                         PYTHONDONTWRITEBYTECODE='1')
+
+    def test_documents_component_dispatch_installs_and_stamps(self):
+        for contract, expected in [('elastos:bus@2.0.0', 0), ('elastos:bus@v1', 0), ('unknown', 1)]:
+            with self.subTest(contract=contract):
+                capsule = self.repo / 'capsules/documents'
+                write(capsule / 'capsule.json', json.dumps({
+                    'name': 'documents', 'type': 'wasm', 'execution': 'component',
+                    'runtime_abi': 'elastos.component/v1', 'bus_contract': contract,
+                    'entrypoint': 'documents.component.wasm'}))
+                legacy = '#!/bin/sh\nexit 98\n'
+                if contract == 'elastos:bus@v1':
+                    legacy = '#!/bin/sh\nprintf legacy > "$1/documents.component.wasm"\n'
+                write(self.repo / 'scripts/build-component-capsule.sh', legacy, 0o700)
+                (capsule / 'documents.component.wasm').unlink(missing_ok=True)
+                self.events.unlink(missing_ok=True)
+                result = self.run_setup()
+                if expected:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('Unsupported bus_contract: unknown', result.stderr)
+                    continue
+                self.assert_ok(result)
+                payload = b'bus2-component' if contract.endswith('2.0.0') else b'legacy'
+                installed = self.data / 'capsules/documents/documents.component.wasm'
+                self.assertEqual(installed.read_bytes(), payload)
+                manifest = json.loads((self.data / 'components.json').read_text())
+                self.assertEqual(manifest['capsules']['documents']['entrypoint_sha256'],
+                                 'sha256:' + hashlib.sha256(payload).hexdigest())
+                calls = [e['args'] for e in self.recorded_events() if e['phase'] == 'runtime' and e['args'][0] == 'build-capsule']
+                self.assertEqual(calls, [['build-capsule', str(capsule)]] if contract.endswith('2.0.0') else [])
 
     def save_manifest(self):
         write(self.repo / 'components.json', json.dumps(self.manifest))

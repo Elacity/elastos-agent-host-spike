@@ -1,5 +1,5 @@
 wit_bindgen::generate!({
-    path: "../../../../wit-bus-v2",
+    path: "wit",
     world: "product-capsule-v2",
 });
 
