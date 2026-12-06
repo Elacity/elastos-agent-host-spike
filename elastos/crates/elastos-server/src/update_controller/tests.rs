@@ -6917,7 +6917,7 @@ impl LinkedStartFixture {
             b"linked start Home",
             0o600,
         );
-        fixture.publish_installed_release_with_components(br#"{"schema":"elastos.components/v1","capsules":{},"profiles":{},"external":{"home":{"install_path":"capsules/home","platforms":{}}}}"#);
+        fixture.publish_installed_release_listing(br#"{"schema":"elastos.components/v1","capsules":{},"profiles":{},"external":{"home":{"install_path":"capsules/home","platforms":{}}}}"#, json!({ "capsule_records": [] }));
         let alias = fixture.data.join("linked-bin");
         symlink(&fixture.data, &alias).unwrap();
         let alias = alias.join("installed-runtime");

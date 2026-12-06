@@ -4052,15 +4052,6 @@ mod tests {
         }))
         .unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-        let record = crate::capsule_record::signed_record(
-            &key,
-            serde_json::json!({
-                "schema":"elastos.capsule.record/v1", "name":"fixture", "platform":"*",
-                "capsule_version":null, "sha256":payload_sha, "size":payload.len(),
-                "cid":payload_cid, "release_path":"fixture.tar.gz",
-                "signer_did":crate::crypto::encode_signing_key_did(&key)
-            }),
-        );
         let executable = b"#!/bin/sh\nprintf 'elastos 0.7.1\\n'\n";
         let descriptor = |bytes: &[u8]| {
             serde_json::json!({
@@ -4070,7 +4061,7 @@ mod tests {
         let release = binding_envelope(
             serde_json::json!({
                 "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
-                "capsule_records":[record],
+                "capsule_records":crate::capsule_record::records_matching_components(&components, &key),
                 "platforms":{(detect_release_platform()):{
                     "binary":descriptor(executable), "components":descriptor(&components)
                 }}
