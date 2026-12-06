@@ -1888,22 +1888,23 @@ impl ProviderBridge {
     ) -> Result<Confined, BridgeError> {
         let admission = super::os_entry::admit_path_allow(component_key, authority)
             .map_err(BridgeError::Refused)?;
+        // A symlinked data directory is the real directory it names. The fence
+        // and the helper both use that directory, so a read matches the grant.
+        let data_dir = &std::fs::canonicalize(data_dir).map_err(BridgeError::Io)?;
+        config.base_path = data_dir.to_string_lossy().into_owned();
+        if component_key == "chain-provider" {
+            // A refused chain directory is refused before any executable work.
+            Self::ensure_chain_provider_root(data_dir)?;
+            // Closed list from this process. The helper applies it in Init.
+            // The values are not logged.
+            insert_chain_operator_settings(&mut config);
+        }
         let prepared = match prepared {
             Some(prepared) => prepared,
             None => super::os_entry::prepare_executable(binary_path)
                 .await
                 .map_err(BridgeError::Refused)?,
         };
-        // A symlinked data directory is the real directory it names. The fence
-        // and the helper both use that directory, so a read matches the grant.
-        let data_dir = &std::fs::canonicalize(data_dir).map_err(BridgeError::Io)?;
-        config.base_path = data_dir.to_string_lossy().into_owned();
-        if component_key == "chain-provider" {
-            Self::ensure_chain_provider_root(data_dir)?;
-            // Closed list from this process. The helper applies it in Init.
-            // The values are not logged.
-            insert_chain_operator_settings(&mut config);
-        }
         let stdio = Self::protocol_pipes()?;
         let launched =
             super::os_entry::start_path_allow(admission, binary_path, prepared, data_dir, stdio)
