@@ -17,7 +17,7 @@ use elastos_compute::providers::{
     component_bridge_leg, BridgeHostcall, BridgeHostcallAsync, ComponentBridgeLeg,
     ComponentProvider, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
 };
-use elastos_compute::{CapsuleHandle, ComputeProvider};
+use elastos_compute::{CapsuleHandle, ComputeProvider, ResidentLifecycle};
 use elastos_storage::StorageProvider;
 
 use elastos_runtime::capsule::check_entrypoint_file;
@@ -5446,6 +5446,7 @@ impl Runtime {
             component
                 .set_activation_order(&handle.id, Arc::clone(&held.stop.order))
                 .await;
+            let component: &dyn ResidentLifecycle = component.as_ref();
             let outcome = match component.start_resident(&handle).await {
                 Ok(mut activation) => {
                     // Only the compute worker's `started` moves the entry from

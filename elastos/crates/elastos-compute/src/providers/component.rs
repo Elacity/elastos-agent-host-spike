@@ -31,7 +31,7 @@ use elastos_guest::{
 };
 
 use crate::providers::bus2_ui::{Block, Frame};
-use crate::{CapsuleHandle, CapsuleInfo, ComputeProvider};
+use crate::{CapsuleHandle, CapsuleInfo, ComputeProvider, ResidentLifecycle};
 
 type HostAnswer = std::result::Result<String, String>;
 use super::{BridgeHostcall, BridgeHostcallAsync, BridgeLegGuard, ComponentBridgeLeg};
@@ -339,7 +339,7 @@ impl std::fmt::Display for ActivationOutcome {
     }
 }
 
-/// A started, still-running v1 activation. The guest runs on a blocking
+/// A started resident activation. The guest runs on a blocking
 /// thread; dropping this handle does not end it.
 pub struct ResidentActivation {
     pub handle: CapsuleHandle,
@@ -347,6 +347,14 @@ pub struct ResidentActivation {
 }
 
 impl ResidentActivation {
+    /// Bind a provider's outcome channel to its loaded activation.
+    pub fn new(
+        handle: CapsuleHandle,
+        outcome: tokio::sync::watch::Receiver<Option<ActivationOutcome>>,
+    ) -> Self {
+        Self { handle, outcome }
+    }
+
     /// Waits for the worker to publish this activation's outcome.
     pub async fn ended(&mut self) -> ActivationOutcome {
         loop {
@@ -1483,10 +1491,7 @@ impl ComponentProvider {
                 return Err(ElastosError::Compute(message.into()));
             }
         }
-        Ok(ResidentActivation {
-            handle: handle.clone(),
-            outcome: outcome_rx,
-        })
+        Ok(ResidentActivation::new(handle.clone(), outcome_rx))
     }
 
     /// Drops entries whose worker has joined after a stop window timed out.
@@ -1524,119 +1529,6 @@ impl ComponentProvider {
         let mut frames = self.frames.lock().expect("frames");
         for id in removed {
             frames.remove(&id.0);
-        }
-    }
-
-    /// Starts a loaded activation and returns once the guest is ready. A v1
-    /// guest runs on a blocking thread. A v2 guest runs on its own thread, so
-    /// a request worker is not the one inside the guest. Dropping the handle
-    /// does not end the guest. The worker publishes the outcome and removes
-    /// the activation entry when the run ends.
-    pub async fn start_resident(&self, handle: &CapsuleHandle) -> Result<ResidentActivation> {
-        self.reap_joined_residents().await;
-        let is_v2 = self
-            .instances
-            .read()
-            .await
-            .get(&handle.id)
-            .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?
-            .manifest
-            .bus_contract
-            .as_deref()
-            == Some(ELASTOS_BUS_V2_CONTRACT);
-        if is_v2 {
-            return self.start_v2_resident(handle).await;
-        }
-        let hostcall = self.bus_hostcall.read().unwrap().clone();
-        let principal_id = self
-            .bridge_principals
-            .read()
-            .await
-            .get(&handle.id)
-            .cloned()
-            .flatten();
-        let (engine, component, sealed, stop_requested, fuel, run_deadline, exit_order) = {
-            let mut instances = self.instances.write().await;
-            let instance = instances
-                .get_mut(&handle.id)
-                .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?;
-            if instance.status != CapsuleStatus::Loading {
-                return Err(ElastosError::Compute(format!(
-                    "component {} is already running",
-                    handle.id.0
-                )));
-            }
-            instance.status = CapsuleStatus::Running;
-            (
-                instance.engine.clone(),
-                instance.component.clone(),
-                instance.sealed,
-                instance.stop_requested.clone(),
-                instance.fuel,
-                instance.run_deadline,
-                instance.exit_order.clone(),
-            )
-        };
-
-        let reads = self.read_budget.clone();
-        let state = ComponentState {
-            sealed,
-            fuel,
-            run_deadline,
-            stop_requested,
-            reads,
-            ..ComponentState::new(hostcall, handle.id.0.clone(), principal_id)
-        };
-
-        let (started, started_rx) = tokio::sync::oneshot::channel();
-        let (outcome_tx, outcome_rx) = tokio::sync::watch::channel(None);
-        let id = handle.id.clone();
-        let instances = self.instances.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            // Keep the entry until the run ends, then take it away before the
-            // outcome is visible, so an observer of the outcome never sees a
-            // running entry.
-            let entry = ActivationEntryGuard { instances, id };
-            let outcome =
-                match Self::instantiate_component(&engine, &component, state, Some(started)) {
-                    Ok(()) => ActivationOutcome::Returned,
-                    Err(outcome) => outcome,
-                };
-            if let Some(order) = exit_order {
-                order.observe_outcome(Some(&outcome));
-            }
-            drop(entry);
-            let _ = outcome_tx.send(Some(outcome));
-        });
-
-        match started_rx.await {
-            Ok(()) => Ok(ResidentActivation {
-                handle: handle.clone(),
-                outcome: outcome_rx,
-            }),
-            Err(_) => {
-                // The worker ended before entering `run`: an instantiation
-                // error, an early trap, or a panic.
-                let joined = task.await;
-                let outcome = outcome_rx.borrow().clone();
-                match joined {
-                    Err(err) => Err(ElastosError::Compute(format!(
-                        "Component task join error: {err}"
-                    ))),
-                    Ok(()) => match outcome {
-                        Some(
-                            ActivationOutcome::Trapped(message)
-                            | ActivationOutcome::Limited(message),
-                        ) => Err(ElastosError::Compute(message)),
-                        Some(ActivationOutcome::Stopped) => {
-                            Err(ElastosError::Compute(STOPPED_BEFORE_RUN.into()))
-                        }
-                        _ => Err(ElastosError::Compute(
-                            "component run ended before the guest started".into(),
-                        )),
-                    },
-                }
-            }
         }
     }
 
@@ -2509,6 +2401,123 @@ impl Drop for ComponentProvider {
 impl Default for ComponentProvider {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[async_trait]
+impl ResidentLifecycle for ComponentProvider {
+    /// Starts a loaded activation and returns once the guest is ready. A v1
+    /// guest runs on a blocking thread. A v2 guest runs on its own thread, so
+    /// a request worker is not the one inside the guest. Dropping the handle
+    /// does not end the guest. The worker publishes the outcome and removes
+    /// the activation entry when the run ends.
+    async fn start_resident(&self, handle: &CapsuleHandle) -> Result<ResidentActivation> {
+        self.reap_joined_residents().await;
+        let is_v2 = self
+            .instances
+            .read()
+            .await
+            .get(&handle.id)
+            .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?
+            .manifest
+            .bus_contract
+            .as_deref()
+            == Some(ELASTOS_BUS_V2_CONTRACT);
+        if is_v2 {
+            return self.start_v2_resident(handle).await;
+        }
+        let hostcall = self.bus_hostcall.read().unwrap().clone();
+        let principal_id = self
+            .bridge_principals
+            .read()
+            .await
+            .get(&handle.id)
+            .cloned()
+            .flatten();
+        let (engine, component, sealed, stop_requested, fuel, run_deadline, exit_order) = {
+            let mut instances = self.instances.write().await;
+            let instance = instances
+                .get_mut(&handle.id)
+                .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?;
+            if instance.status != CapsuleStatus::Loading {
+                return Err(ElastosError::Compute(format!(
+                    "component {} is already running",
+                    handle.id.0
+                )));
+            }
+            instance.status = CapsuleStatus::Running;
+            (
+                instance.engine.clone(),
+                instance.component.clone(),
+                instance.sealed,
+                instance.stop_requested.clone(),
+                instance.fuel,
+                instance.run_deadline,
+                instance.exit_order.clone(),
+            )
+        };
+
+        let reads = self.read_budget.clone();
+        let state = ComponentState {
+            sealed,
+            fuel,
+            run_deadline,
+            stop_requested,
+            reads,
+            ..ComponentState::new(hostcall, handle.id.0.clone(), principal_id)
+        };
+
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let (outcome_tx, outcome_rx) = tokio::sync::watch::channel(None);
+        let id = handle.id.clone();
+        let instances = self.instances.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            // Keep the entry until the run ends, then take it away before the
+            // outcome is visible, so an observer of the outcome never sees a
+            // running entry.
+            let entry = ActivationEntryGuard { instances, id };
+            let outcome =
+                match Self::instantiate_component(&engine, &component, state, Some(started)) {
+                    Ok(()) => ActivationOutcome::Returned,
+                    Err(outcome) => outcome,
+                };
+            if let Some(order) = exit_order {
+                order.observe_outcome(Some(&outcome));
+            }
+            drop(entry);
+            let _ = outcome_tx.send(Some(outcome));
+        });
+
+        match started_rx.await {
+            Ok(()) => Ok(ResidentActivation::new(handle.clone(), outcome_rx)),
+            Err(_) => {
+                // The worker ended before entering `run`: an instantiation
+                // error, an early trap, or a panic.
+                let joined = task.await;
+                let outcome = outcome_rx.borrow().clone();
+                match joined {
+                    Err(err) => Err(ElastosError::Compute(format!(
+                        "Component task join error: {err}"
+                    ))),
+                    Ok(()) => match outcome {
+                        Some(
+                            ActivationOutcome::Trapped(message)
+                            | ActivationOutcome::Limited(message),
+                        ) => Err(ElastosError::Compute(message)),
+                        Some(ActivationOutcome::Stopped) => {
+                            Err(ElastosError::Compute(STOPPED_BEFORE_RUN.into()))
+                        }
+                        _ => Err(ElastosError::Compute(
+                            "component run ended before the guest started".into(),
+                        )),
+                    },
+                }
+            }
+        }
+    }
+
+    async fn stop_resident(&self, handle: &CapsuleHandle) -> Result<()> {
+        <Self as ComputeProvider>::stop(self, handle).await
     }
 }
 
@@ -4537,6 +4546,56 @@ mod tests {
         })
         .await
         .expect("closing the events stream must record stopped");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p213_resident_interface_preserves_end() {
+        async fn end(
+            facade: &dyn ResidentLifecycle,
+            handle: &CapsuleHandle,
+            stop: bool,
+        ) -> ActivationOutcome {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut activation = facade.start_resident(handle).await.unwrap();
+                if stop {
+                    facade.stop_resident(handle).await.unwrap();
+                }
+                activation.ended().await
+            })
+            .await
+            .expect("resident lifecycle must settle")
+        }
+
+        let provider = ComponentProvider::new();
+        let run = "local.get $stream global.set $events\n      call $new global.set $set\n      call $next";
+        let returned = load_v2_fixture(
+            &provider,
+            v2_variant(&[(
+                run,
+                "i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done i32.const 0",
+            )]),
+        )
+        .await;
+        assert_eq!(
+            end(&provider, &returned, false).await,
+            ActivationOutcome::Returned
+        );
+
+        drop(provider);
+        let provider = ComponentProvider::new();
+        let trapped = load_v2_fixture(&provider, v2_variant(&[(run, "unreachable")])).await;
+        assert!(matches!(
+            end(&provider, &trapped, false).await,
+            ActivationOutcome::Trapped(message) if !message.is_empty()
+        ));
+
+        drop(provider);
+        let provider = ComponentProvider::new();
+        let stopped = load_v2_fixture(&provider, v2_variant(&[])).await;
+        assert_eq!(
+            end(&provider, &stopped, true).await,
+            ActivationOutcome::Stopped
+        );
     }
 
     fn v2_variant(changes: &[(&str, &str)]) -> Vec<u8> {

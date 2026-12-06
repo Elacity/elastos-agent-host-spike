@@ -511,7 +511,7 @@ mod tests {
     #[ignore = "builds a component; run explicitly in CI lab-standin with cached crates and wasm32-unknown-unknown"]
     async fn bus2_generated_guest_builds_admits_and_presents() {
         use elastos_compute::providers::{bus2_ui::Block, ActivationOutcome, ComponentProvider};
-        use elastos_compute::ComputeProvider;
+        use elastos_compute::{ComputeProvider, ResidentLifecycle};
         use std::time::Duration;
 
         let temp = tempfile::tempdir().unwrap();
