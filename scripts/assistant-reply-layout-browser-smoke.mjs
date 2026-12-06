@@ -605,26 +605,11 @@ try {
     for (let i = 0; i < 80; i += 1) await pushChunk();
     await atEnd().catch(async () => assert.fail(`Find: the room follows before the jump: ${JSON.stringify(await scrollState())}`));
   });
+  // Where the drag starts and ends, measured once the gutter is set below.
+  let thumbDrag = null;
   seen.scrollbarMovedPx = await readerMovesUp("an overlay scrollbar drag", async (pushChunk) => {
-    const box = await room.locator("#agent-harness-stream").boundingBox();
-    assert.ok(box && box.width > 40 && box.height > 200, `the transcript can show a scrollbar: ${JSON.stringify(box)}`);
-    // The native overlay thumb is inset from the outer edge of the scrollport.
-    const x = Math.round(box.x + box.width - 6);
-    // Start inside the thumb. Linux Chromium's bottom 8 px are outside
-    // its draggable area, even when the scrollbar uses no layout gutter.
-    const startY = Math.round(box.y + box.height - 20);
-    const endY = Math.round(box.y + Math.max(24, box.height * 0.12));
-    await frame.evaluate(() => {
-      const scroller = document.querySelector("#agent-harness-stream");
-      window.__nativeDrag = { startTop: scroller.scrollTop, moved: false };
-      scroller.addEventListener("scroll", function moved() {
-        if (scroller.scrollTop < window.__nativeDrag.startTop - 300) {
-          window.__nativeDrag.moved = true;
-          scroller.removeEventListener("scroll", moved);
-        }
-      });
-    });
-    await page.mouse.move(x, startY);
+    const { x, endY } = thumbDrag;
+    // The pointer has rested on the thumb since the overlay was revealed.
     await page.mouse.down();
     let inDragWait;
     try {
@@ -679,6 +664,31 @@ try {
       return scroller.classList.contains("is-follow-bottom")
         && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 8;
     }, null, { timeout: 5000 });
+    assert.ok(box && box.width > 40 && box.height > 200, `the transcript can show a scrollbar: ${JSON.stringify(box)}`);
+    thumbDrag = {
+      // The native overlay thumb is inset from the outer edge of the scrollport.
+      x: Math.round(box.x + box.width - 6),
+      // Start inside the thumb. Linux Chromium's bottom 8 px are outside
+      // its draggable area, even when the scrollbar uses no layout gutter.
+      startY: Math.round(box.y + box.height - 20),
+      endY: Math.round(box.y + Math.max(24, box.height * 0.12)),
+    };
+    await frame.evaluate(() => {
+      const scroller = document.querySelector("#agent-harness-stream");
+      window.__nativeDrag = { startTop: scroller.scrollTop, moved: false };
+      scroller.addEventListener("scroll", function moved() {
+        if (scroller.scrollTop < window.__nativeDrag.startTop - 300) {
+          window.__nativeDrag.moved = true;
+          scroller.removeEventListener("scroll", moved);
+        }
+      });
+    });
+    // Chromium fades a revealed overlay thumb shortly after the last scroll
+    // unless the pointer is over it, and a faded thumb can ignore the press.
+    // On a loaded runner the round trips before the press outlasted that
+    // fade. Rest the pointer on the thumb now, before them. A hover is neither
+    // a pointerdown nor a scroll, so sampling still starts with the drag.
+    await page.mouse.move(thumbDrag.x, thumbDrag.startY);
   }, { sampleOnInput: true });
   await frame.evaluate(() => {
     const scroller = document.querySelector("#agent-harness-stream");
