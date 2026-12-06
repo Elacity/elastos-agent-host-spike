@@ -19,10 +19,9 @@
 //! global default.
 //!
 //! Residual `ring` path: `iroh-mdns-address-lookup` (via `iroh` default
-//! features) and `distributed-topic-tracker` still enable `iroh/tls-ring` in
-//! the resolved feature graph, so the DNS-over-HTTPS resolver path (hickory via
-//! `iroh-dns/tls-ring`, pulled in by `iroh-mdns-address-lookup`) still uses
-//! `ring` without ML-KEM, while [`process_provider`] on `Endpoint::builder`
+//! features) and `iroh-relay`'s server feature still enable `iroh/tls-ring` in
+//! the resolved feature graph, so the DNS-over-HTTPS resolver path
+//! (`n0-dns-resolver` via `iroh-dns/tls-ring`) still uses `ring` without ML-KEM, while [`process_provider`] on `Endpoint::builder`
 //! overrides QUIC and `iroh-relay` TLS. Follow-up: switch when `iroh` exposes a
 //! `ring`-free DNS feature. Until then, `elastos/Cargo.lock` is checked by test
 //! so only the allowlisted packages may depend on `ring`.
@@ -1231,11 +1230,6 @@ fn bad_wrapped_with_later_provider() {
         // on ring today. Any new crate (or duplicate crate version) pulling in
         // ring fails this test until reviewed or switched to aws-lc-rs.
         const ALLOWED_RING_DEPENDENTS: &[&str] = &[
-            // DNS-over-HTTPS / DNS crypto in hickory, enabled via
-            // iroh-dns/tls-ring (pulled in by iroh-mdns-address-lookup and
-            // distributed-topic-tracker); switch when iroh exposes a ring-free
-            // DNS feature.
-            "hickory-proto",
             // QUIC protocol crate under iroh; iroh/tls-ring enables rustls-ring
             // alongside rustls-aws-lc-rs while product Endpoint::builder calls
             // pass process_provider() explicitly.
@@ -1245,6 +1239,12 @@ fn bad_wrapped_with_later_provider() {
             "quinn-proto",
             // Local X.509 CA and leaf certificate generation in elastos-tls and
             // test fixtures (certificate signing, not a TLS handshake provider).
+            // rcgen 0.13.
+            "rcgen",
+            // rcgen 0.14 under the v2.0.2 Carrier relay server (iroh-relay's
+            // server feature and tokio-rustls-acme): certificate generation,
+            // not a TLS handshake provider. The relay's own ServerConfig takes
+            // process_provider() explicitly.
             "rcgen",
             // Workspace TLS crate; ring feature is unified by reqwest 0.12, ureq
             // (shell), and iroh/tls-ring while elastos-server installs and
@@ -1253,11 +1253,19 @@ fn bad_wrapped_with_later_provider() {
             // Certificate verification under rustls; ring feature is unified by
             // the same crates alongside aws-lc-rs.
             "rustls-webpki",
+            // ACME certificate support compiled in by iroh-relay's server
+            // feature (v2.0.2 Carrier relay). The relay terminates TLS with a
+            // configured certificate and process_provider(), not ACME.
+            "tokio-rustls-acme",
             // Transitive dependency of iroh-relay; iroh/tls-ring enables ring
             // alongside aws-lc-rs while relay client TLS uses the endpoint's
             // explicit CryptoProvider.
             "tokio-websockets",
-            // X.509 certificate parser pulled in by rcgen in elastos-tls.
+            // X.509 certificate parser pulled in by rcgen 0.13 in elastos-tls
+            // (x509-parser 0.16).
+            "x509-parser",
+            // x509-parser 0.18, used directly by elastos-server (v2.0.2) and by
+            // rcgen 0.14 / tokio-rustls-acme under the relay server.
             "x509-parser",
         ];
 

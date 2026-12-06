@@ -624,14 +624,13 @@ impl ObjectStore<'_> {
         let too_large = || {
             anyhow!(
                 "{}: {} is not encrypted and is larger \
-             than 16 MiB, so Home will not encrypt it in place. Move it out of {}, then upload \
-             it again in Library.",
+             than 16 MiB, so Home will not encrypt it in place. Move it out of your Home's \
+             data folder, then upload it again in Library.",
                 auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED,
                 auth::principal_root_home_relative_path(
                     self.expected.localhost_root,
                     self.expected.object_uri
                 ),
-                auth::principal_root_disk_folder(self.data_dir, self.expected.object_uri),
             )
         };
         let (file, len) = auth::open_principal_root_object_file(path)?;

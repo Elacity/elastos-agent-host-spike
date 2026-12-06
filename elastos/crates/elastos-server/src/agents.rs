@@ -1832,6 +1832,7 @@ fn create_in_any_build(
             proof_binding: binding,
             display_name: request.display_name.clone(),
             initial_profile_display_name: None,
+            passkey_added_from: None,
             role: RuntimePrincipalRole::Guest,
             localhost_root: root,
             kind: PrincipalKind::Agent,
@@ -2501,15 +2502,35 @@ pub(crate) fn set_owner_demoted_hook(hook: fn(&Path, &str)) {
         .unwrap_or_else(|err| err.into_inner()) = Some(hook);
 }
 
-/// Demote one admin passkey, then stop that owner's agents when this call
-/// is not the HTTP route. The route holds `OwnerDemotedHold` and stops them
-/// itself, so this notification stays quiet there.
+/// Demote one admin passkey with no approval step, then stop that owner's
+/// agents. Tests only: in the built server the one demote is the HTTP route,
+/// through `demote_passkey_and_stop_owner_approved` below.
+#[cfg(test)]
 pub(crate) fn demote_passkey_and_stop_owner(
     data_dir: &Path,
     proof_binding_id: &str,
     updated_at: u64,
 ) -> anyhow::Result<crate::auth::PrincipalRecord> {
     let demoted = crate::auth::demote_passkey_to_guest(data_dir, proof_binding_id, updated_at)?;
+    notify_owner_demoted(data_dir, &demoted.principal_id);
+    Ok(demoted)
+}
+
+/// The same demote with the caller's approval checked inside the one auth
+/// write (a wallet session's fresh passkey, for one). The HTTP route uses
+/// this; the approval runs before the role changes.
+pub(crate) fn demote_passkey_and_stop_owner_approved(
+    data_dir: &Path,
+    proof_binding_id: &str,
+    updated_at: u64,
+    approve: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<crate::auth::PrincipalRecord> {
+    let demoted = crate::auth::demote_passkey_to_guest_approved(
+        data_dir,
+        proof_binding_id,
+        updated_at,
+        approve,
+    )?;
     notify_owner_demoted(data_dir, &demoted.principal_id);
     Ok(demoted)
 }

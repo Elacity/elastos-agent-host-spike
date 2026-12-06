@@ -69,25 +69,10 @@ pub struct DocumentsDocumentView {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct DocumentsCreateRequest {
-    #[serde(default)]
-    pub title: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 pub struct DocumentsSaveRequest {
     pub title: String,
     pub body: String,
     pub if_revision: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct DocumentsSaveAsRequest {
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub file_name: Option<String>,
-    pub body: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2959,6 +2944,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ELASTOS_LIVE_IPFS_PROVIDER_BIN and ELASTOS_LIVE_IPFS_DATA_DIR"]
     async fn documents_live_ipfs_publish_provider_route_smoke() {
+        let heavy = crate::test_support::enter_heavy_test().await;
         let Ok(ipfs_provider_bin) = std::env::var("ELASTOS_LIVE_IPFS_PROVIDER_BIN") else {
             eprintln!(
                 "skipping live Documents publish smoke: ELASTOS_LIVE_IPFS_PROVIDER_BIN unset"
@@ -2982,7 +2968,7 @@ mod tests {
             ipfs_data_dir.display()
         );
 
-        let dir = test_home();
+        let dir = Arc::new(test_home());
         install_test_documents_viewer(dir.path());
         let registry = Arc::new(ProviderRegistry::new());
         let ipfs_config = elastos_runtime::provider::BridgeProviderConfig {
@@ -2990,13 +2976,21 @@ mod tests {
             ..Default::default()
         };
         let bridge = Arc::new(
-            elastos_runtime::provider::ProviderBridge::spawn(
-                &crate::test_support::fixture_executable(&ipfs_provider_bin),
-                ipfs_config,
+            crate::test_support::on_provider_runtime(
+                elastos_runtime::provider::ProviderBridge::spawn(
+                    &crate::test_support::fixture_executable(&ipfs_provider_bin),
+                    ipfs_config,
+                ),
             )
             .await
             .expect("spawn live ipfs-provider"),
         );
+        let settling = bridge.clone();
+        let dir_hold = dir.clone();
+        heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+            drop(dir_hold);
+        });
         let ipfs_provider: Arc<dyn Provider> = Arc::new(
             elastos_runtime::provider::CapsuleProvider::with_scheme(Arc::clone(&bridge), "ipfs"),
         );
