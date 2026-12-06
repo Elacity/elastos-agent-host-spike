@@ -337,12 +337,37 @@ mod tests {
     #[tokio::test]
     async fn start_refuses_relative_crosvm_before_host_setup() {
         let root = tempfile::tempdir().unwrap();
-        let manifest: CapsuleManifest = serde_json::from_value(serde_json::json!({
-            "schema": elastos_common::SCHEMA_V1,
-            "name": "relative-crosvm-test", "version": "0.1.0",
-            "role": "app", "type": "microvm", "entrypoint": "rootfs.ext4"
-        }))
-        .unwrap();
+        let manifest = CapsuleManifest {
+            schema: elastos_common::SCHEMA_V1.into(),
+            version: "0.1.0".into(),
+            name: "relative-crosvm-test".into(),
+            description: None,
+            author: None,
+            role: elastos_common::CapsuleRole::App,
+            capsule_type: elastos_common::CapsuleType::MicroVM,
+            runtime_abi: None,
+            bus_contract: None,
+            wit_world_sha256: None,
+            execution: None,
+            projections: Vec::new(),
+            window_policy: None,
+            model_content: None,
+            entrypoint: "rootfs.ext4".into(),
+            requires: Vec::new(),
+            provides: None,
+            authority: None,
+            agent: None,
+            asks: Vec::new(),
+            capabilities: Vec::new(),
+            interfaces: Vec::new(),
+            resources: Default::default(),
+            permissions: Default::default(),
+            microvm: None,
+            providers: None,
+            icon: None,
+            viewer: None,
+            signature: None,
+        };
         let config = VmConfig::from_manifest(&manifest, root.path(), &root.path().join("kernel"));
         let socket = root.path().join("sockets/vm.sock");
         let mut vm = RunningVm::new(config, manifest, socket.clone());

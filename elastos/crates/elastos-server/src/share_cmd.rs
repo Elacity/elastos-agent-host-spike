@@ -308,7 +308,8 @@ mod tests {
     async fn open_defaults_storage_to_home() {
         // As `main` does, so a planted default reaches the assertion, not a
         // missing-provider panic in the serve path.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        elastos_server::tls_provider::install_process_provider()
+            .expect("aws-lc-rs crypto provider");
         let _guard = HOME_CMD_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
