@@ -932,16 +932,17 @@ async fn unsupported_os_worker_path_allow_refuses_before_spawn() {
         "reason":"unsupported OS worker refusal", "capabilities":[], "audit_events":[], "rights":[]
     }))
     .unwrap();
-    let error = ProviderBridge::spawn_path_allow(
+    let result = ProviderBridge::spawn_path_allow(
         "elastos-component-worker",
         &authority,
         &CheckedExecutable::for_test(&binary),
         temp.path(),
         ProviderConfig::default(),
     )
-    .await
-    .err()
-    .expect("unsupported OS refuses worker launch");
+    .await;
+    let Err(error) = result else {
+        panic!("unsupported OS refuses worker launch");
+    };
     assert!(matches!(error, BridgeError::Refused(reason)
         if reason == "provider start is refused: this operating system has no confinement, so the provider binary does not start"));
 }

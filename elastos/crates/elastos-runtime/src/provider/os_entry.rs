@@ -323,20 +323,25 @@ fn start_path_allow_os(
         let env = std::ffi::CString::new(format!("ELASTOS_DATA_DIR={data}")).map_err(|_| {
             "provider start is refused: the data directory path contains NUL".to_string()
         })?;
-        if matches!(provider, RuntimeProviderId::Worker) {
-            worker_launcher().ready()?;
-        }
+        let ticket = if matches!(provider, RuntimeProviderId::Worker) {
+            Some(worker_launcher().ready()?)
+        } else {
+            None
+        };
         let (stderr, stderr_write) = worker_stderr(provider)?;
-        let (pid, verified) = if matches!(provider, RuntimeProviderId::Worker) {
+        let (pid, verified) = if let Some(ticket) = ticket {
             let (pid, verified) = worker_launcher()
-                .launch(LinuxWorkerLaunch {
-                    prepared,
-                    executable: executable.duplicate(),
-                    verified,
-                    stdin: stdio.stdin,
-                    stdout: stdio.stdout,
-                    stderr_write,
-                })?
+                .launch_with(
+                    ticket,
+                    LinuxWorkerLaunch {
+                        prepared,
+                        executable: executable.duplicate(),
+                        verified,
+                        stdin: stdio.stdin,
+                        stdout: stdio.stdout,
+                        stderr_write,
+                    },
+                )?
                 .map_err(launch_error)?;
             (pid.release(), verified)
         } else {
@@ -877,9 +882,80 @@ fn dispatch(
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
+type LaunchMessage<Req, Resp> = (
+    Req,
+    std::time::Instant,
+    std::sync::mpsc::SyncSender<Result<Resp, String>>,
+);
+
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+struct LiveLauncher<Req, Resp> {
+    generation: u64,
+    sender: std::sync::mpsc::SyncSender<LaunchMessage<Req, Resp>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+struct LaunchTicket<Req, Resp> {
+    generation: u64,
+    sender: std::sync::mpsc::SyncSender<LaunchMessage<Req, Resp>>,
+    spawned: bool,
+}
+
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+type LauncherThreadFactory =
+    dyn FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>> + Send;
+
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+struct LauncherState<Req, Resp> {
+    live: Option<LiveLauncher<Req, Resp>>,
+    generation: u64,
+    create_thread: Box<LauncherThreadFactory>,
+    consecutive_failures: u32,
+    backoff_until: Option<std::time::Instant>,
+}
+
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 struct WorkerLauncher<Req, Resp> {
-    sender: Result<std::sync::mpsc::SyncSender<(Req, std::sync::mpsc::SyncSender<Resp>)>, String>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    state: std::sync::Mutex<LauncherState<Req, Resp>>,
+    run: std::sync::Arc<dyn Fn(Req) -> Resp + Send + Sync>,
+    launch_timeout: std::time::Duration,
+    backoff_base: std::time::Duration,
 }
 
 #[cfg(any(
@@ -892,58 +968,153 @@ struct WorkerLauncher<Req, Resp> {
 ))]
 impl<Req: Send + 'static, Resp: Send + 'static> WorkerLauncher<Req, Resp> {
     fn start_with(
-        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
-        mut run: impl FnMut(Req) -> Resp + Send + 'static,
+        create_thread: impl FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>
+            + Send
+            + 'static,
+        run: impl Fn(Req) -> Resp + Send + Sync + 'static,
     ) -> Self {
-        let (sender, receiver) =
-            std::sync::mpsc::sync_channel::<(Req, std::sync::mpsc::SyncSender<Resp>)>(32);
-        match spawn(Box::new(move || {
-            while let Ok((request, reply)) = receiver.recv() {
-                let response = run(request);
+        Self {
+            state: std::sync::Mutex::new(LauncherState {
+                live: None,
+                generation: 0,
+                create_thread: Box::new(create_thread),
+                consecutive_failures: 0,
+                backoff_until: None,
+            }),
+            run: std::sync::Arc::new(run),
+            launch_timeout: std::time::Duration::from_secs(10),
+            backoff_base: std::time::Duration::from_millis(50),
+        }
+    }
+
+    fn ready(&self) -> Result<LaunchTicket<Req, Resp>, String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = &state.live {
+            if !live.thread.is_finished() {
+                return Ok(LaunchTicket {
+                    generation: live.generation,
+                    sender: live.sender.clone(),
+                    spawned: false,
+                });
+            }
+        }
+        let dead = state.live.take();
+        if state
+            .backoff_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return Err(
+                "worker start is refused: worker launcher failed to start; retry after backoff"
+                    .into(),
+            );
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<LaunchMessage<Req, Resp>>(32);
+        let run = self.run.clone();
+        let created = (state.create_thread)(Box::new(move || {
+            while let Ok((request, deadline, reply)) = receiver.recv() {
+                if std::time::Instant::now() >= deadline {
+                    continue;
+                }
+                let response =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(request)))
+                        .map_err(|_| {
+                            "worker start is refused: worker launcher panicked".to_string()
+                        });
                 // An undelivered response drops its owned child guard here.
                 let _ = reply.send(response);
             }
-        })) {
-            Ok(thread) => Self {
-                sender: Ok(sender),
-                thread: Some(thread),
-            },
-            Err(error) => Self {
-                sender: Err(format!(
+        }));
+        let result = match created {
+            Ok(thread) => {
+                state.consecutive_failures = 0;
+                state.backoff_until = None;
+                state.generation += 1;
+                let generation = state.generation;
+                state.live = Some(LiveLauncher {
+                    generation,
+                    sender: sender.clone(),
+                    thread,
+                });
+                Ok(LaunchTicket {
+                    generation,
+                    sender,
+                    spawned: true,
+                })
+            }
+            Err(error) => {
+                state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                if state.consecutive_failures >= 2 {
+                    let delay = self
+                        .backoff_base
+                        .saturating_mul(1 << (state.consecutive_failures - 2).min(10))
+                        .min(std::time::Duration::from_secs(1));
+                    state.backoff_until = Some(std::time::Instant::now() + delay);
+                }
+                Err(format!(
                     "worker start is refused: worker launcher thread failed to start: {error}"
-                )),
-                thread: None,
-            },
-        }
+                ))
+            }
+        };
+        drop(state);
+        drop(dead);
+        result
     }
 
-    fn ready(&self) -> Result<(), String> {
-        self.sender.as_ref().map_err(Clone::clone)?;
-        if self
-            .thread
-            .as_ref()
-            .is_some_and(|thread| thread.is_finished())
-        {
-            return Err("worker start is refused: worker launcher thread has stopped".into());
-        }
-        Ok(())
-    }
-
+    #[cfg(test)]
     fn launch(&self, request: Req) -> Result<Resp, String> {
-        self.ready()?;
+        self.launch_with(self.ready()?, request)
+    }
+
+    fn launch_with(
+        &self,
+        mut ticket: LaunchTicket<Req, Resp>,
+        request: Req,
+    ) -> Result<Resp, String> {
         let (reply, receiver) = std::sync::mpsc::sync_channel(1);
-        self.sender
-            .as_ref()
-            .map_err(Clone::clone)?
-            .send((request, reply))
-            .map_err(|_| {
-                "worker start is refused: worker launcher channel has closed".to_string()
-            })?;
+        let deadline = std::time::Instant::now() + self.launch_timeout;
+        let mut message = (request, deadline, reply);
+        loop {
+            match ticket.sender.try_send(message) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    return Err("worker start is refused: worker launcher queue is full".into())
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(returned)) => {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state
+                        .live
+                        .as_ref()
+                        .is_some_and(|live| live.generation == ticket.generation)
+                    {
+                        state.live.take();
+                    }
+                    drop(state);
+                    if ticket.spawned {
+                        return Err(
+                            "worker start is refused: worker launcher channel has closed".into(),
+                        );
+                    }
+                    ticket = self.ready()?;
+                    // This start has now used its one creation attempt, even if another caller created it.
+                    ticket.spawned = true;
+                    message = returned;
+                }
+            }
+        }
         receiver
-            .recv()
-            .map_err(|_| "worker start is refused: worker launcher reply has closed".into())
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .map_err(|error| format!("worker start is refused: worker launcher reply {error}"))?
     }
 }
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg(test)]
+static PANIC_WORKER_LAUNCH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(all(
     not(elastos_unsupported_os_check),
@@ -1028,6 +1199,27 @@ type LinuxWorkerReply = Result<
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[cfg(test)]
+fn check_worker_launch_test_hook() {
+    assert!(
+        !PANIC_WORKER_LAUNCH.swap(false, std::sync::atomic::Ordering::SeqCst),
+        "injected worker launcher panic"
+    );
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg(not(test))]
+fn check_worker_launch_test_hook() {}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn worker_launcher() -> &'static WorkerLauncher<LinuxWorkerLaunch, LinuxWorkerReply> {
     static LAUNCHER: std::sync::OnceLock<WorkerLauncher<LinuxWorkerLaunch, LinuxWorkerReply>> =
         std::sync::OnceLock::new();
@@ -1040,6 +1232,7 @@ fn worker_launcher() -> &'static WorkerLauncher<LinuxWorkerLaunch, LinuxWorkerRe
             },
             |request: LinuxWorkerLaunch| {
                 let result = failure_record::with_launch_fd(request.verified.fd(), || {
+                    check_worker_launch_test_hook();
                     failure_record::start_prepared(
                         &request.prepared,
                         &request.executable,
@@ -1084,39 +1277,100 @@ fn close_step(held: &[i32], extra: [i32; 2], cursor: i32) -> (Option<u32>, Optio
 mod tests {
     use super::*;
 
+    fn create_test_launcher(
+        run: Box<dyn FnOnce() + Send>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name("worker-launcher-test".into())
+            .spawn(run)
+    }
+
     #[test]
-    fn failed_launcher_refuses_later_starts() {
-        let launcher: WorkerLauncher<(), ()> = WorkerLauncher::start_with(
-            |_| Err(std::io::Error::other("injected spawn failure")),
-            |(): ()| panic!("failed launcher ran a request"),
+    fn failed_launcher_recovers_on_next_start_off_caller_thread() {
+        let mut attempts = 0;
+        let launcher = WorkerLauncher::start_with(
+            move |run| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(std::io::Error::other("injected spawn failure"))
+                } else {
+                    create_test_launcher(run)
+                }
+            },
+            |()| std::thread::current().id(),
         );
-        for _ in 0..2 {
-            assert!(launcher.launch(()).unwrap_err().contains("failed to start"));
+        assert!(launcher.launch(()).unwrap_err().contains("failed to start"));
+        assert_ne!(launcher.launch(()).unwrap(), std::thread::current().id());
+    }
+
+    #[test]
+    fn dead_launcher_recovers_on_next_start() {
+        let mut attempts = 0;
+        let launcher = WorkerLauncher::start_with(
+            move |run| {
+                attempts += 1;
+                if attempts == 1 {
+                    create_test_launcher(Box::new(|| ()))
+                } else {
+                    create_test_launcher(run)
+                }
+            },
+            |()| std::thread::current().id(),
+        );
+        let ticket = launcher.ready().unwrap();
+        while !launcher
+            .state
+            .lock()
+            .unwrap()
+            .live
+            .as_ref()
+            .unwrap()
+            .thread
+            .is_finished()
+        {
+            std::thread::yield_now();
         }
+        assert!(launcher.launch_with(ticket, ()).is_err());
+        assert_ne!(launcher.launch(()).unwrap(), std::thread::current().id());
     }
 
     #[test]
-    fn panicked_launcher_refuses_inflight_and_later_starts() {
-        let caller = std::thread::current().id();
-        let (ran, observed) = std::sync::mpsc::sync_channel(1);
-        let launcher: WorkerLauncher<(), ()> = WorkerLauncher::start_with(
-            |run| {
-                std::thread::Builder::new()
-                    .name("worker-launcher".into())
-                    .spawn(run)
+    fn repeated_launcher_failures_back_off() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = attempts.clone();
+        let mut launcher: WorkerLauncher<(), ()> = WorkerLauncher::start_with(
+            move |_| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(std::io::Error::other("injected"))
             },
-            move |(): ()| {
-                ran.send(std::thread::current().id()).unwrap();
-                panic!("injected launcher panic");
-            },
+            |()| (),
         );
+        launcher.backoff_base = std::time::Duration::from_millis(20);
+        for _ in 0..3 {
+            assert!(launcher.launch(()).is_err());
+        }
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        std::thread::sleep(std::time::Duration::from_millis(30));
         assert!(launcher.launch(()).is_err());
-        assert_ne!(observed.recv().unwrap(), caller);
-        assert!(launcher.launch(()).is_err());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     #[test]
-    fn abandoned_launcher_reply_drops_its_owner() {
+    fn panicked_launcher_keeps_same_thread_for_later_starts() {
+        let (ran, observed) = std::sync::mpsc::sync_channel(2);
+        let launcher = WorkerLauncher::start_with(create_test_launcher, move |panic: bool| {
+            ran.send(std::thread::current().id()).unwrap();
+            assert!(!panic, "injected launcher panic");
+        });
+        assert!(launcher.launch(true).unwrap_err().contains("panicked"));
+        launcher.launch(false).unwrap();
+        let first = observed.recv().unwrap();
+        assert_ne!(first, std::thread::current().id());
+        assert_eq!(first, observed.recv().unwrap());
+    }
+
+    #[test]
+    fn slow_launcher_times_out_and_drops_abandoned_owner() {
         struct Owner(std::sync::mpsc::SyncSender<()>);
         impl Drop for Owner {
             fn drop(&mut self) {
@@ -1124,25 +1378,62 @@ mod tests {
             }
         }
         let (settled, observed) = std::sync::mpsc::sync_channel(1);
-        let launcher = WorkerLauncher::start_with(
-            |run| {
-                std::thread::Builder::new()
-                    .name("worker-launcher".into())
-                    .spawn(run)
-            },
-            |owner: Owner| owner,
-        );
-        let (reply, receiver) = std::sync::mpsc::sync_channel(1);
-        drop(receiver);
-        assert!(launcher
-            .sender
-            .as_ref()
-            .unwrap()
-            .send((Owner(settled), reply))
-            .is_ok());
+        let (release, wait) = std::sync::mpsc::sync_channel(1);
+        let wait = std::sync::Mutex::new(wait);
+        let mut launcher = WorkerLauncher::start_with(create_test_launcher, move |owner: Owner| {
+            wait.lock().unwrap().recv().unwrap();
+            owner
+        });
+        launcher.launch_timeout = std::time::Duration::from_millis(20);
+        let start = std::time::Instant::now();
+        assert!(launcher.launch(Owner(settled)).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        release.send(()).unwrap();
         observed
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();
+    }
+
+    #[test]
+    fn full_launcher_queue_refuses_and_expired_requests_do_not_run() {
+        let (entered, entering) = std::sync::mpsc::sync_channel(1);
+        let (release, wait) = std::sync::mpsc::sync_channel(1);
+        let wait = std::sync::Mutex::new(wait);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let launcher = WorkerLauncher::start_with(create_test_launcher, move |()| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            entered.send(()).unwrap();
+            wait.lock().unwrap().recv().unwrap();
+        });
+        let ticket = launcher.ready().unwrap();
+        let (reply, _receiver) = std::sync::mpsc::sync_channel(1);
+        ticket
+            .sender
+            .try_send((
+                (),
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                reply,
+            ))
+            .unwrap();
+        entering
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        for _ in 0..32 {
+            let (reply, _receiver) = std::sync::mpsc::sync_channel(1);
+            ticket
+                .sender
+                .try_send(((), std::time::Instant::now(), reply))
+                .unwrap();
+        }
+        let start = std::time::Instant::now();
+        assert!(launcher.launch(()).unwrap_err().contains("queue is full"));
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        release.send(()).unwrap();
+        drop(ticket);
+        let thread = launcher.state.lock().unwrap().live.take().unwrap().thread;
+        thread.join().unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[cfg(all(
