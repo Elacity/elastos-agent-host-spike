@@ -1183,6 +1183,14 @@ mod tests {
                 vec![edit("edit", "Text", &"x".repeat(MAX_ENTRY_BYTES))],
                 format!("size cap {MAX_DOCUMENT_BYTES}"),
             ),
+            (
+                vec![edit(
+                    "edit",
+                    "",
+                    &"x".repeat(MAX_DOCUMENT_BYTES - "edit".len() + 1),
+                )],
+                format!("size cap {MAX_DOCUMENT_BYTES}"),
+            ),
         ] {
             assert!(
                 matches!(present_blocks(nodes.clone(), &GrantBook::default(), 0), Err(PresentError::Invalid(text)) if text == why),

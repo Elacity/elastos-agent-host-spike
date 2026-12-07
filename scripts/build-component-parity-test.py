@@ -18,12 +18,13 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 # Accepted staged identity: one workspace root makes local Cargo SourceIds
 # checkout-relative. The former package-root build hashed external path deps.
-ACCEPTED_DOCUMENTS_SHA256 = "c65d302eac4a954510fe5e7000c8b162ce7f8d582a0cfdc2a3e09426a81ee80c"
-ACCEPTED_DOCUMENTS_BYTES = 131098
+ACCEPTED_DOCUMENTS_SHA256 = "47c368c4ab6c7fe65aa1f3bdf48a25e037469cb124f7032ac913eb3425c92c62"
+ACCEPTED_DOCUMENTS_BYTES = 131821
 ACCEPTED_DOCUMENTS_REASON = (
-    "Workspace staging makes local Cargo SourceIds checkout-relative instead of "
-    "hashing external path dependencies; the capsule binds its staged local "
-    "wit/elastos-bus-v2.wit instead of the parent Runtime WIT directory."
+    "Bus v2 adds the typed entry record and Documents presents editable text "
+    "through that entry; refreshed on the pinned macOS compiler and host. "
+    "Workspace staging keeps local Cargo SourceIds checkout-relative and "
+    "binds the capsule's staged wit/elastos-bus-v2.wit."
 )
 BASELINE_RUSTC = "rustc 1.95.0 (59807616e 2026-04-14)"
 BASELINE_HOST = "host: aarch64-apple-darwin"

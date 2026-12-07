@@ -514,24 +514,53 @@ mod tests {
     #[test]
     fn entry_refuses_a_second_entry_controls_and_document_overflow() {
         let state = HostState::default();
-        for blocks in [
-            vec![
-                entry(String::new()),
-                Block::Entry(Entry {
-                    action: "other".into(),
+        for (blocks, why) in [
+            (
+                vec![
+                    entry(String::new()),
+                    Block::Entry(Entry {
+                        action: "other".into(),
+                        label: String::new(),
+                        value: String::new(),
+                    }),
+                ],
+                "a document has at most 1 entry".to_string(),
+            ),
+            (
+                vec![entry("bad\0".into())],
+                elastos_frame_rules::CONTROL.into(),
+            ),
+            (
+                vec![entry("x".repeat(elastos_frame_rules::MAX_ENTRY_BYTES + 1))],
+                "the entry is too large".into(),
+            ),
+            (
+                vec![entry("x".repeat(elastos_frame_rules::MAX_ENTRY_BYTES))],
+                format!("size cap {MAX_DOCUMENT_BYTES}"),
+            ),
+            (
+                vec![Block::Entry(Entry {
+                    action: "edit".into(),
                     label: String::new(),
-                    value: String::new(),
-                }),
-            ],
-            vec![entry("bad\0".into())],
-            vec![entry("x".repeat(elastos_frame_rules::MAX_ENTRY_BYTES + 1))],
-            vec![entry("x".repeat(elastos_frame_rules::MAX_ENTRY_BYTES))],
+                    value: "x".repeat(MAX_DOCUMENT_BYTES - "edit".len() + 1),
+                })],
+                format!("size cap {MAX_DOCUMENT_BYTES}"),
+            ),
         ] {
-            assert!(matches!(
-                check_document(&state, &blocks),
-                Err(BusError::Invalid(_))
-            ));
+            assert!(
+                matches!(check_document(&state, &blocks), Err(BusError::Invalid(text)) if text == why),
+                "{why}"
+            );
         }
+        assert!(check_document(
+            &state,
+            &[Block::Entry(Entry {
+                action: "edit".into(),
+                label: String::new(),
+                value: "x".repeat(MAX_DOCUMENT_BYTES - "edit".len()),
+            })]
+        )
+        .is_ok());
         assert!(check_document(
             &state,
             &[entry("x".repeat(MAX_DOCUMENT_BYTES - "editText".len()))]
