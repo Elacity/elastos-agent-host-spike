@@ -1547,8 +1547,10 @@ impl ProviderRegistry {
     pub async fn refresh_local_model_configuration(
         &self,
         config: &super::BridgeProviderConfig,
+        retiring: bool,
     ) -> Result<super::BridgeProviderConfig, ModelRefreshError> {
-        self.refresh_model_configuration(config, None).await
+        self.refresh_model_configuration(config, None, retiring)
+            .await
     }
 
     /// Settle recovery on the private startup bridge before registration.
@@ -1558,7 +1560,7 @@ impl ProviderRegistry {
         config: &super::BridgeProviderConfig,
     ) -> Result<super::BridgeProviderConfig, ModelRefreshError> {
         let provider = super::CapsuleProvider::with_scheme(bridge.clone(), "model");
-        self.refresh_model_configuration(config, Some(Arc::new(provider)))
+        self.refresh_model_configuration(config, Some(Arc::new(provider)), false)
             .await
     }
 
@@ -1566,6 +1568,7 @@ impl ProviderRegistry {
         &self,
         config: &super::BridgeProviderConfig,
         startup: Option<Arc<dyn Provider>>,
+        retiring: bool,
     ) -> Result<super::BridgeProviderConfig, ModelRefreshError> {
         let unavailable = || {
             ModelRefreshError::BeforeProviderAccept(ProviderError::Provider(
@@ -1573,12 +1576,11 @@ impl ProviderRegistry {
             ))
         };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let refresh = self.local_model_refresh.clone().lock_owned().await;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let config = {
+        let (refresh, config) = {
+            let refresh = self.local_model_refresh.clone().lock_owned().await;
             let mut config = config.clone();
             self.apply_local_model_sockets(&mut config).await?;
-            config
+            (refresh, config)
         };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let (config, pending) = {
@@ -1587,7 +1589,7 @@ impl ProviderRegistry {
             let pending = match owner {
                 Some(owner) => {
                     let slots = owner
-                        .prepare_refresh(&mut config)
+                        .prepare_refresh(&mut config, retiring)
                         .await
                         .map_err(ProviderError::Provider)?;
                     Some((owner, slots))
@@ -1597,7 +1599,7 @@ impl ProviderRegistry {
             (config, pending)
         };
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let config = config.clone();
+        let (config, _) = (config.clone(), retiring);
         // Retain registration ownership through dispatch; unregister cannot
         // replace this slot while its configuration request is in flight.
         // Serialize public dispatch until the accepted Init and owner/socket
@@ -3080,7 +3082,7 @@ mod tests {
             .await
             .unwrap();
         assert!(registry
-            .refresh_local_model_configuration(&config)
+            .refresh_local_model_configuration(&config, false)
             .await
             .is_err());
         let pool = registry.local_model_sockets.read().await;
@@ -3091,7 +3093,7 @@ mod tests {
             "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":2
         }}));
         registry
-            .refresh_local_model_configuration(&config)
+            .refresh_local_model_configuration(&config, false)
             .await
             .unwrap();
         let pool = registry.local_model_sockets.read().await;
@@ -3103,7 +3105,7 @@ mod tests {
             .unwrap()
             .retain(|offer| offer["id"] == "local-a" || offer["id"] == "hosted");
         registry
-            .refresh_local_model_configuration(&config)
+            .refresh_local_model_configuration(&config, false)
             .await
             .unwrap();
         let pool = registry.local_model_sockets.read().await;
@@ -3590,7 +3592,7 @@ mod tests {
                 update.extra["offers"].as_array_mut().unwrap().push(second);
             }
             let accepted = registry
-                .refresh_local_model_configuration(&update)
+                .refresh_local_model_configuration(&update, false)
                 .await
                 .unwrap();
             let expected = if saving { 2 } else { 1 };
@@ -3629,6 +3631,106 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
+    async fn r45_retiring_refresh_prunes_last_local_offer_instead_of_refusing() {
+        use super::super::engine_owner::tests::{authority, slot_alias, Fixture};
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let registry = ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                vec!["slot-b".into()],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner.clone());
+        let provider = Arc::new(PrivateIpfsMock::default());
+        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}));
+        registry
+            .register_sub_provider("model", provider.clone())
+            .await
+            .unwrap();
+        let mut config = fixture.config.clone();
+        config.extra["offers"][0]["adapter"]["model"]["sha256"] =
+            serde_json::json!(format!("sha256:{}", "g".repeat(64)));
+        let accepted = registry
+            .refresh_local_model_configuration(&config, true)
+            .await
+            .unwrap();
+        assert_eq!(accepted.extra["offers"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            accepted.extra["runtime_local_sockets"],
+            serde_json::json!({})
+        );
+        assert_eq!(
+            accepted.extra["runtime_local_aliases"],
+            serde_json::json!({})
+        );
+        assert!(accepted.extra["runtime_admitted_offers"]
+            .as_array()
+            .is_none_or(|offers| offers.is_empty()));
+        assert_eq!(
+            accepted.extra["runtime_pruned_offers"],
+            serde_json::json!(["a"])
+        );
+        assert!(slot_alias(&owner, "slot-a").await.is_none());
+        {
+            let pool = registry.local_model_sockets.read().await;
+            let pool = pool.as_ref().unwrap();
+            assert!(pool.assigned.is_empty());
+            assert_eq!(
+                pool.vacant,
+                vec!["slot-a".to_string(), "slot-b".to_string()]
+            );
+        }
+        assert_eq!(provider.requests.lock().await.len(), 1);
+        registry.unregister_sub_provider("model").await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r45_refused_retiring_refresh_leaves_slots_and_pool_untouched() {
+        use super::super::engine_owner::tests::{authority, Fixture};
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let registry = ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                vec!["slot-b".into()],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner.clone());
+        let provider = Arc::new(PrivateIpfsMock::default());
+        *provider.response.lock().await = Some(serde_json::json!({"status":"error",
+            "code":"E_REFUSED", "message":"model activation refused"}));
+        registry
+            .register_sub_provider("model", provider.clone())
+            .await
+            .unwrap();
+        let mut config = fixture.config.clone();
+        config.extra["offers"][0]["adapter"]["model"]["sha256"] =
+            serde_json::json!(format!("sha256:{}", "g".repeat(64)));
+        let error = registry
+            .refresh_local_model_configuration(&config, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ModelRefreshError::BeforeProviderAccept(_)));
+        assert!(owner.assigned("slot-a").await.is_ok());
+        {
+            let pool = registry.local_model_sockets.read().await;
+            let pool = pool.as_ref().unwrap();
+            assert_eq!(
+                pool.assigned,
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())])
+            );
+            assert_eq!(pool.vacant, vec!["slot-b".to_string()]);
+        }
+        registry.unregister_sub_provider("model").await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
     async fn r27_refresh_returns_reconcile_failure_after_pool_commit() {
         use super::super::engine_owner::tests::failed_reconcile_owner;
         let registry = ProviderRegistry::new();
@@ -3652,7 +3754,7 @@ mod tests {
             ..Default::default()
         };
         let error = registry
-            .refresh_local_model_configuration(&config)
+            .refresh_local_model_configuration(&config, false)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("reaper lost"), "{error}");
@@ -3697,7 +3799,7 @@ mod tests {
         config.extra["runtime_admitted_offers"] =
             serde_json::json!([{"offer_id":"a"},{"offer_id":"bad"}]);
         let accepted = registry
-            .refresh_local_model_configuration(&config)
+            .refresh_local_model_configuration(&config, false)
             .await
             .unwrap();
         assert_eq!(accepted.extra["offers"].as_array().unwrap().len(), 1);
@@ -3750,8 +3852,9 @@ mod tests {
             config.extra["runtime_engine_receipts"]["b"] =
                 config.extra["runtime_engine_receipts"]["a"].clone();
             let copy = registry.clone();
-            let refresh =
-                tokio::spawn(async move { copy.refresh_local_model_configuration(&config).await });
+            let refresh = tokio::spawn(async move {
+                copy.refresh_local_model_configuration(&config, false).await
+            });
             provider.entered.notified().await;
             if cancel_caller {
                 refresh.abort();
@@ -3798,7 +3901,7 @@ mod tests {
             let mut empty = fixture.config.clone();
             empty.extra["offers"] = serde_json::json!([]);
             registry
-                .refresh_model_configuration(&empty, Some(provider.clone()))
+                .refresh_model_configuration(&empty, Some(provider.clone()), false)
                 .await
                 .unwrap();
             assert!(slot_alias(&owner, "slot-a").await.is_none());
@@ -3835,7 +3938,9 @@ mod tests {
         config.extra["offers"] = serde_json::json!([]);
         let copy = registry.clone();
         let refresh =
-            tokio::spawn(async move { copy.refresh_local_model_configuration(&config).await });
+            tokio::spawn(
+                async move { copy.refresh_local_model_configuration(&config, false).await },
+            );
         provider.entered.notified().await;
         let pool = registry.local_model_sockets.read().await;
         tokio::time::advance(
@@ -3892,7 +3997,9 @@ mod tests {
         let copy = registry.clone();
         let config = removed.clone();
         let refresh =
-            tokio::spawn(async move { copy.refresh_local_model_configuration(&config).await });
+            tokio::spawn(
+                async move { copy.refresh_local_model_configuration(&config, false).await },
+            );
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             provider.entered.notified(),
@@ -3917,7 +4024,7 @@ mod tests {
             serde_json::json!({"status":"ok", "data":{"provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}),
         );
         registry
-            .refresh_local_model_configuration(&removed)
+            .refresh_local_model_configuration(&removed, false)
             .await
             .unwrap();
         assert!(slot_alias(&owner, "slot-a").await.is_none());
@@ -3963,7 +4070,7 @@ mod tests {
         assert!(carrier.requests.lock().await.is_empty());
         for _ in 0..2 {
             registry
-                .refresh_local_model_configuration(&config)
+                .refresh_local_model_configuration(&config, false)
                 .await
                 .unwrap();
         }
@@ -3979,7 +4086,7 @@ mod tests {
             Some(serde_json::json!({"status":"error", "message":"private failure"}));
         assert_eq!(
             registry
-                .refresh_local_model_configuration(&config)
+                .refresh_local_model_configuration(&config, false)
                 .await
                 .unwrap_err()
                 .to_string(),
@@ -4001,7 +4108,10 @@ mod tests {
             .await
             .unwrap();
         let err = registry
-            .refresh_local_model_configuration(&super::super::BridgeProviderConfig::default())
+            .refresh_local_model_configuration(
+                &super::super::BridgeProviderConfig::default(),
+                false,
+            )
             .await
             .unwrap_err()
             .to_string();
@@ -4032,8 +4142,11 @@ mod tests {
             .unwrap();
         let copy = registry.clone();
         let pending = tokio::spawn(async move {
-            copy.refresh_local_model_configuration(&super::super::BridgeProviderConfig::default())
-                .await
+            copy.refresh_local_model_configuration(
+                &super::super::BridgeProviderConfig::default(),
+                false,
+            )
+            .await
         });
         model.entered.notified().await;
         for after_timeout in [false, true] {
@@ -4068,7 +4181,10 @@ mod tests {
         let executing = registry.clone();
         let pending = tokio::spawn(async move {
             executing
-                .refresh_local_model_configuration(&super::super::BridgeProviderConfig::default())
+                .refresh_local_model_configuration(
+                    &super::super::BridgeProviderConfig::default(),
+                    false,
+                )
                 .await
         });
         provider.entered.notified().await;

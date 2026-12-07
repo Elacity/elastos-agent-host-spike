@@ -1708,7 +1708,9 @@ async fn activate_admitted_model_cached(
         !stopping.load(Ordering::Acquire),
         "model activation stopped"
     );
-    let config = registry.refresh_local_model_configuration(&config).await?;
+    let config = registry
+        .refresh_local_model_configuration(&config, false)
+        .await?;
     super::super::model_provider_config::publish_model_offer_projection(
         data_dir,
         config.extra["offers"]
@@ -2140,7 +2142,10 @@ async fn start_owner_reclaim(
     config.extra["owner_reclaim"] = serde_json::json!(true);
     revalidate()?;
     super::super::model_provider_config::verify_model_engine_receipts(data_dir, &mut config)?;
-    match registry.refresh_local_model_configuration(&config).await {
+    match registry
+        .refresh_local_model_configuration(&config, false)
+        .await
+    {
         Ok(config) => {
             super::super::model_provider_config::publish_model_offer_projection(
                 data_dir,
@@ -2296,7 +2301,9 @@ async fn prepare_capacity(
                 data_dir,
                 &mut config,
             )?;
-            let config = registry.refresh_local_model_configuration(&config).await?;
+            let config = registry
+                .refresh_local_model_configuration(&config, false)
+                .await?;
             super::super::model_provider_config::publish_model_offer_projection(
                 data_dir,
                 config.extra["offers"]
@@ -8228,7 +8235,7 @@ done
                     .unwrap()
                     .worker_lock()
                     .is_err());
-                let init = registry.refresh_local_model_configuration(&config);
+                let init = registry.refresh_local_model_configuration(&config, false);
                 let during_init = async {
                     let entered = tokio::time::timeout(
                         std::time::Duration::from_secs(5),

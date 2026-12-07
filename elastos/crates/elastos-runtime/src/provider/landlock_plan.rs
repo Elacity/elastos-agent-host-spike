@@ -1029,9 +1029,15 @@ pub(super) fn build_engine(
         let fd = if rule.name == "ENGINE_COPY" {
             hold_regular_nofollow(&rule.path)
         } else {
+            // O_PATH (0x200000) exists only on Linux; on macOS that value is
+            // O_SYMLINK, so the hold there opens read-only.
+            #[cfg(target_os = "linux")]
+            let access = libc::O_PATH;
+            #[cfg(not(target_os = "linux"))]
+            let access = libc::O_RDONLY;
             hold_if(
                 &rule.path,
-                0x200000 | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                access | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 directory,
             )
         }

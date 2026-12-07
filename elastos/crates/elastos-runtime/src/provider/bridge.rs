@@ -6076,7 +6076,7 @@ int main(void) {
         second["id"] = serde_json::json!("hosted-b");
         update.extra["offers"].as_array_mut().unwrap().push(second);
         let saved = registry
-            .refresh_local_model_configuration(&update)
+            .refresh_local_model_configuration(&update, false)
             .await
             .unwrap();
         r33_assert_hosted_only(&saved, 2);
@@ -6094,7 +6094,7 @@ int main(void) {
         assert!(owner.assigned(&sockets["a"]).await.is_err());
         update.extra["offers"].as_array_mut().unwrap().pop();
         let removed = registry
-            .refresh_local_model_configuration(&update)
+            .refresh_local_model_configuration(&update, false)
             .await
             .unwrap();
         r33_assert_hosted_only(&removed, 1);

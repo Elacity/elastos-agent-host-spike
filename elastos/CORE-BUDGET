@@ -202,8 +202,12 @@
 # Round 42 measured 7 Dec 2026 with python3 scripts/core-size.py --report:
 # 16,304 -> 16,312 code lines (+8). The engine owner carries cold-health
 # expiry through stop completion and returns the typed timeout to its waiters.
-16372
+16379
 # +60: B3-R slice 3 round 43 merges one-shot Runtime prune IDs in engine_owner
 # and distinguishes provider refusal from post-accept refresh failure in registry.
 # Measured 16312 -> 16372 with nice -n 10 python3 scripts/core-size.py --report
 # --base HEAD, 7 Dec 2026.
+# +7: B3-R slice 3 round 45: the engine hold opens with O_PATH only on Linux
+# (cfg-gated; macOS opens read-only, since 0x200000 is O_SYMLINK there) and the
+# last-hosted-offer disconnect beside drifted local offers. Measured 16372 ->
+# 16379 with nice -n 10 python3 scripts/core-size.py --report --base HEAD, 7 Dec 2026.

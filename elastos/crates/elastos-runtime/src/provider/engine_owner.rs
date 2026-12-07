@@ -257,7 +257,7 @@ impl EngineOwner {
         }
     }
     pub(super) async fn refresh(&self, config: &mut ProviderConfig) -> Result<(), String> {
-        let slots = self.prepare_refresh(config).await?;
+        let slots = self.prepare_refresh(config, false).await?;
         self.commit_refresh(slots).await
     }
     pub(super) async fn commit_refresh(
@@ -282,6 +282,7 @@ impl EngineOwner {
     pub(super) async fn prepare_refresh(
         &self,
         config: &mut ProviderConfig,
+        retiring: bool,
     ) -> Result<BTreeMap<String, Arc<Offer>>, String> {
         let base = PathBuf::from(&config.base_path);
         let offers = config.extra["offers"]
@@ -340,7 +341,7 @@ impl EngineOwner {
                 Err(reason) => admission_error = Some(reason),
             }
         }
-        if local_count > 0 && slots.is_empty() && offers.len() == local_count {
+        if !retiring && local_count > 0 && slots.is_empty() && offers.len() == local_count {
             return Err(admission_error.unwrap_or_else(|| "engine admission refused".into()));
         }
         let mut pruned: std::collections::BTreeSet<String> = config

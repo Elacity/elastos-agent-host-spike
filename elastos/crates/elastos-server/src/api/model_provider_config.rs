@@ -1823,7 +1823,7 @@ async fn refresh_registered_model_provider(
             }
         })?;
     let config = registry
-        .refresh_local_model_configuration(&config)
+        .refresh_local_model_configuration(&config, retiring)
         .await
         .map_err(|error| match error {
             provider::ModelRefreshError::BeforeProviderAccept(_) => {

@@ -1304,7 +1304,7 @@ async fn r9_bundle_licenses_are_verified_without_library_authority() {
     )
     .unwrap();
     assert!(owner
-        .prepare_refresh(&mut fixture.config.clone())
+        .prepare_refresh(&mut fixture.config.clone(), false)
         .await
         .err()
         .unwrap()
@@ -1318,17 +1318,17 @@ async fn r9_refresh_stages_retirement_and_preserves_unchanged_alias() {
     let owner = fixture.owner(authority()).await;
     let old = owner.assigned("slot-a").await.unwrap();
     let mut unchanged = fixture.config.clone();
-    let pending = owner.prepare_refresh(&mut unchanged).await.unwrap();
+    let pending = owner.prepare_refresh(&mut unchanged, false).await.unwrap();
     assert_eq!(pending["slot-a"].alias, old.alias);
     let mut removed = fixture.config.clone();
     removed.extra["offers"] = serde_json::json!([]);
-    let pending_removed = owner.prepare_refresh(&mut removed).await.unwrap();
+    let pending_removed = owner.prepare_refresh(&mut removed, false).await.unwrap();
     owner.release(Some("slot-a")).await.unwrap();
     assert_eq!(owner.assigned("slot-a").await.unwrap().alias, old.alias);
     drop(pending_removed); // Rejected Init keeps the exact active assignment.
     owner.commit_refresh(pending).await.unwrap();
     assert_eq!(owner.assigned("slot-a").await.unwrap().alias, old.alias);
-    let pending_removed = owner.prepare_refresh(&mut removed).await.unwrap();
+    let pending_removed = owner.prepare_refresh(&mut removed, false).await.unwrap();
     owner.commit_refresh(pending_removed).await.unwrap();
     assert!(owner.release(Some("slot-a")).await.is_err());
 }
@@ -1969,7 +1969,7 @@ async fn r24_changed_alias_stops_previous_runtime_generation() {
     let (socket, generation) = owner.ensure("slot-a").await.unwrap();
     let mut config = fixture.config.clone();
     config.extra["offers"][0]["adapter"]["settings"]["parallel"] = serde_json::json!(2);
-    let slots = owner.prepare_refresh(&mut config).await.unwrap();
+    let slots = owner.prepare_refresh(&mut config, false).await.unwrap();
     owner.commit_refresh(slots).await.unwrap();
     absent(generation, &socket, Duration::from_secs(5)).await;
 }
@@ -2000,7 +2000,7 @@ async fn r24_drifted_offer_does_not_reject_healthy_offer() {
         config.extra["runtime_engine_receipts"][&id].clone();
     config.extra["runtime_admitted_offers"] =
         serde_json::json!([{ "offer_id": id }, { "offer_id": "bad" }]);
-    let slots = owner.prepare_refresh(&mut config).await.unwrap();
+    let slots = owner.prepare_refresh(&mut config, false).await.unwrap();
     assert_eq!(
         config.extra["runtime_admitted_offers"],
         serde_json::json!([{ "offer_id": id }])
@@ -2192,7 +2192,7 @@ async fn r24_offer_admission_yields_the_tokio_worker_while_hashing() {
         observer.store(true, std::sync::atomic::Ordering::Release);
     });
     let mut config = fixture.config.clone();
-    owner.prepare_refresh(&mut config).await.unwrap();
+    owner.prepare_refresh(&mut config, false).await.unwrap();
     assert!(
         progressed.load(std::sync::atomic::Ordering::Acquire),
         "admission hashing held the Tokio worker"
@@ -2366,7 +2366,7 @@ async fn r33_local_only_drift_still_refuses_and_structural_errors_stay_fatal() {
     let mut config = fixture.config.clone();
     config.extra["offers"][0]["adapter"]["engine"]["sha256"] =
         serde_json::json!(format!("sha256:{}", "0".repeat(64)));
-    assert!(owner.prepare_refresh(&mut config).await.is_err());
+    assert!(owner.prepare_refresh(&mut config, false).await.is_err());
     for field in ["id", "socket", "receipt"] {
         let mut config = fixture.config.clone();
         config.extra["offers"]
@@ -2387,7 +2387,10 @@ async fn r33_local_only_drift_still_refuses_and_structural_errors_stay_fatal() {
                 config.extra["runtime_engine_receipts"] = serde_json::json!({});
             }
         }
-        assert!(owner.prepare_refresh(&mut config).await.is_err(), "{field}");
+        assert!(
+            owner.prepare_refresh(&mut config, false).await.is_err(),
+            "{field}"
+        );
     }
     owner.release(None).await.unwrap();
 }
@@ -2405,12 +2408,12 @@ async fn r33_hosted_refresh_prunes_single_drifted_local_offer() {
         .push(serde_json::json!({"id":"hosted", "adapter":{"kind":"open_ai_compatible_text"}}));
     config.extra["runtime_admitted_offers"] = serde_json::json!([{"offer_id":"a"}]);
     config.extra["runtime_pruned_offers"] = serde_json::json!(["earlier"]);
-    let slots = owner.prepare_refresh(&mut config).await.unwrap();
+    let slots = owner.prepare_refresh(&mut config, false).await.unwrap();
     assert_eq!(
         config.extra["runtime_pruned_offers"],
         serde_json::json!(["a", "earlier"])
     );
-    owner.prepare_refresh(&mut config).await.unwrap();
+    owner.prepare_refresh(&mut config, false).await.unwrap();
     assert_eq!(
         config.extra["runtime_pruned_offers"],
         serde_json::json!(["a", "earlier"])
@@ -2426,6 +2429,83 @@ async fn r33_hosted_refresh_prunes_single_drifted_local_offer() {
     );
     owner.commit_refresh(slots).await.unwrap();
     assert!(owner.assigned("slot-a").await.is_err());
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r45_retiring_refresh_prunes_corrupted_bundle_library_instead_of_refusing() {
+    let fixture = Fixture::with_bundle(true, true);
+    let owner = fixture.owner(authority()).await;
+    let offer = owner.assigned("slot-a").await.unwrap();
+    fs::write(&offer.libraries[0].1.path, b"corrupted after admission").unwrap();
+    owner.commit_refresh(BTreeMap::new()).await.unwrap();
+    let mut config = fixture.config.clone();
+    let slots = owner.prepare_refresh(&mut config, true).await.unwrap();
+    assert!(slots.is_empty());
+    assert_eq!(config.extra["offers"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        config.extra["runtime_pruned_offers"],
+        serde_json::json!(["a"])
+    );
+    assert_eq!(config.extra["runtime_local_sockets"], serde_json::json!({}));
+    assert_eq!(config.extra["runtime_local_aliases"], serde_json::json!({}));
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r45_retiring_refresh_prunes_invalid_weight_binding_instead_of_refusing() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let mut config = fixture.config.clone();
+    config.extra["offers"][0]["adapter"]["model"]["sha256"] =
+        serde_json::json!(format!("sha256:{}", "g".repeat(64)));
+    let slots = owner.prepare_refresh(&mut config, true).await.unwrap();
+    assert!(slots.is_empty());
+    assert_eq!(config.extra["offers"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        config.extra["runtime_pruned_offers"],
+        serde_json::json!(["a"])
+    );
+    assert_eq!(config.extra["runtime_local_sockets"], serde_json::json!({}));
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r45_non_retiring_refresh_still_refuses_local_only_drift() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let mut config = fixture.config.clone();
+    config.extra["offers"][0]["adapter"]["model"]["sha256"] =
+        serde_json::json!(format!("sha256:{}", "g".repeat(64)));
+    assert!(owner.prepare_refresh(&mut config, false).await.is_err());
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r45_retiring_refresh_keeps_structural_errors_fatal() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    for field in ["id", "socket", "receipt"] {
+        let mut config = fixture.config.clone();
+        match field {
+            "id" => {
+                config.extra["offers"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("id");
+            }
+            "socket" => {
+                config.extra["runtime_local_sockets"] = serde_json::json!({});
+            }
+            _ => {
+                config.extra["runtime_engine_receipts"] = serde_json::json!({});
+            }
+        }
+        assert!(
+            owner.prepare_refresh(&mut config, true).await.is_err(),
+            "{field}"
+        );
+    }
     owner.release(None).await.unwrap();
 }
 
