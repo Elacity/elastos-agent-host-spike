@@ -186,7 +186,7 @@ default_elastos_data_dir() {
     (
         # Resolve the caller's Home before consulting the installer's path policy.
         local resolved_home
-        resolved_home="$(python3 - "${PUBLISH_CALLER_DIR:-$PWD}" <<'PYHOME'
+        resolved_home="$(python3 -c '
 import os, pathlib, pwd, sys
 home = os.environ.get("HOME")
 if not home:
@@ -204,8 +204,7 @@ path = pathlib.Path(home)
 if not path.is_absolute():
     path = pathlib.Path(sys.argv[1]) / path
 print(path.resolve())
-PYHOME
-        )"
+' "${PUBLISH_CALLER_DIR:-$PWD}")"
         source scripts/install.sh
         installer_data_dir "$resolved_home" "${XDG_DATA_HOME:-}"
     )

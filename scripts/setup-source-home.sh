@@ -1537,7 +1537,7 @@ prepare_source_home_setup() (
         exit "$cleanup_status"
     }
     trap cleanup_source_home_setup EXIT
-    setup_stage_identity="$(python3 - "$setup_stage" <<'PY_STAGE'
+    setup_stage_identity="$(python3 -c '
 import os
 import stat
 import sys
@@ -1546,8 +1546,7 @@ info = os.stat(sys.argv[1], follow_symlinks=False)
 if not stat.S_ISDIR(info.st_mode):
     raise SystemExit("Source-home setup stage requires its owned directory.")
 print(f"{info.st_dev}:{info.st_ino}")
-PY_STAGE
-    )"
+' "$setup_stage")"
     install -m 600 "${DATA_DIR}/components.json" "${setup_stage}/components.json"
     install -m 600 "${ROOT}/model-catalog.json" "${setup_stage}/model-catalog.json"
     ELASTOS_COMPONENTS_MANIFEST="${setup_stage}/components.json" \

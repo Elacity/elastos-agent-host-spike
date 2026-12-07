@@ -95,9 +95,10 @@ export function checkBusV2CapsuleWits(root = repoRoot) {
   const sha256 = createHash("sha256").update(wit).digest("hex");
   let productCount = 0;
   const localWits = [];
+  const skipDirs = new Set(["target", "target-build", "target-capsules", "node_modules", ".git"]);
   const scan = (dir, product) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || skipDirs.has(entry.name)) continue;
       const capsule = resolve(dir, entry.name);
       const manifestPath = resolve(capsule, "capsule.json");
       let manifest;

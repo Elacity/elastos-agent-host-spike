@@ -154,18 +154,12 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     if target_dir.starts_with(&dir) {
         anyhow::bail!("the build directory must stay outside the capsule");
     }
-    let (rustflags, paths) = remap_rustflags()?;
-    let (mut rustflags, mut paths) = remap_local_roots(rustflags, paths, &local_roots)?;
-    paths.path_dep_roots.push(path_text(&target_dir)?);
     let workspace = workspace.canonicalize()?;
     let source = target_dir.join("source");
-    if local_roots.iter().any(|root| !root.starts_with(&workspace)) {
-        anyhow::ensure!(
-            rustflags.split('\u{1f}').count() == 4,
-            "staging requires one bounded checkout remap"
-        );
-    }
     let build_dir = prepare::stage(&dir, &workspace, &local_roots, &source)?;
+    let (rustflags, paths) = remap_rustflags_at(&build_dir)?;
+    let (mut rustflags, mut paths) = remap_local_roots(rustflags, paths, &local_roots)?;
+    paths.path_dep_roots.push(path_text(&target_dir)?);
     if build_dir != dir {
         let mut flags: Vec<_> = rustflags.split('\u{1f}').map(str::to_owned).collect();
         anyhow::ensure!(
@@ -667,13 +661,27 @@ fn cargo(dir: &Path) -> anyhow::Result<Command> {
         .env_remove("CARGO_BUILD_RUSTFLAGS")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER");
+    command.env_remove("RUSTC").env_remove("CARGO_BUILD_RUSTC");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("CARGO_PROFILE_") {
+            command.env_remove(key);
+        }
+    }
+    if let Some(pin) = prepare::find_toolchain_file(dir)? {
+        command.env("RUSTUP_TOOLCHAIN", pin.channel);
+    }
     Ok(command)
 }
 
 /// The four `--remap-path-prefix` flags from `scripts/build-component-capsule.sh`,
 /// joined the way Cargo reads `CARGO_ENCODED_RUSTFLAGS`.
+#[cfg(test)]
 fn remap_rustflags() -> anyhow::Result<(String, RemapPaths)> {
-    remap_rustflags_with(home_folder)
+    remap_rustflags_at(&std::env::current_dir()?)
+}
+
+fn remap_rustflags_at(dir: &Path) -> anyhow::Result<(String, RemapPaths)> {
+    remap_rustflags_with(home_folder, dir)
 }
 
 const REMAP_HOME: &str = "/home/builder";
@@ -690,6 +698,7 @@ const REMAP_DESTINATIONS: [&str; 5] = [
 
 fn remap_rustflags_with(
     resolve_home: impl FnOnce() -> anyhow::Result<String>,
+    dir: &Path,
 ) -> anyhow::Result<(String, RemapPaths)> {
     let home = resolve_home()?;
     let cargo_home = cargo_home_for(&home)?;
@@ -697,7 +706,7 @@ fn remap_rustflags_with(
         home,
         cargo_home,
         source_root: source_root()?,
-        sysroot: rustc_sysroot()?,
+        sysroot: rustc_sysroot(dir)?,
         checkout_root: None,
         path_dep_roots: Vec::new(),
     };
@@ -1022,18 +1031,53 @@ fn lexical_normal(path: &Path) -> PathBuf {
 }
 
 /// The compiler sysroot at capsule-build time.
-fn rustc_sysroot() -> anyhow::Result<String> {
-    let output = std::process::Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .env("RUSTUP_AUTO_INSTALL", "0")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| anyhow::anyhow!("rustc --print sysroot failed to start: {err}"))?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        let detail = detail.trim();
-        anyhow::bail!("rustc --print sysroot failed: {detail}");
+fn rustc_sysroot(dir: &Path) -> anyhow::Result<String> {
+    let home = home_folder()?;
+    let pinned = prepare::find_toolchain_file(dir)?;
+    let run = |args: &[&str]| -> anyhow::Result<std::process::Output> {
+        let mut command = std::process::Command::new("rustc");
+        command
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", &home)
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .env_remove("RUSTC")
+            .env_remove("CARGO_BUILD_RUSTC")
+            .stdin(Stdio::null());
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("CARGO_PROFILE_") {
+                command.env_remove(key);
+            }
+        }
+        if let Some(pin) = &pinned {
+            command.env("RUSTUP_TOOLCHAIN", &pin.channel);
+        }
+        let output = command.output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output)
+    };
+    let version = run(&["--version", "--verbose"])?;
+    if let Some(pin) = &pinned {
+        let version = String::from_utf8(version.stdout)?;
+        let release = version
+            .lines()
+            .find_map(|line| line.strip_prefix("release: "))
+            .unwrap_or("");
+        let host = version
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .unwrap_or("");
+        anyhow::ensure!(
+            release == pin.channel || format!("{release}-{host}") == pin.channel,
+            "expected rustc {}, actual release {release}",
+            pin.channel
+        );
     }
+    let output = run(&["--print", "sysroot"])?;
     let sysroot = String::from_utf8(output.stdout)
         .map_err(|_| anyhow::anyhow!("rustc sysroot is not utf-8"))?;
     let sysroot = sysroot.trim();
@@ -1187,23 +1231,18 @@ mod tests {
     #[test]
     fn relative_cargo_home_stays_at_the_caller() {
         let _guard = build_lock();
+        let caller = std::env::current_dir().unwrap();
+        let canonical = caller.canonicalize().unwrap();
         let home =
             super::cargo_home_for_with("/home/build", Some("relative-cache".into())).unwrap();
-        assert_eq!(
-            Path::new(&home),
-            std::env::current_dir().unwrap().join("relative-cache")
-        );
-        let caller = std::env::current_dir().unwrap();
+        assert_eq!(Path::new(&home), canonical.join("relative-cache"));
         let relative = Path::new("..")
             .join(caller.file_name().unwrap())
             .join("relative-cache");
         let home =
             super::cargo_home_for_with("/home/build", Some(relative.to_str().unwrap().into()))
                 .unwrap();
-        assert_eq!(
-            Path::new(&home),
-            caller.canonicalize().unwrap().join("relative-cache")
-        );
+        assert_eq!(Path::new(&home), canonical.join("relative-cache"));
     }
 
     #[test]
@@ -1485,7 +1524,98 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn staged_compiler_uses_pin_directory_and_clean_environment() {
+        const CHILD: &str = "AP5_PINNED_COMPILER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "build_cmd::tests::staged_compiler_uses_pin_directory_and_clean_environment",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join("staged");
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(
+            staged.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel='1.95.0'\n",
+        )
+        .unwrap();
+        let shim = temp.path().join("rustc");
+        std::fs::write(
+            &shim,
+            r#"#!/usr/bin/env python3
+import os, pathlib, sys
+assert pathlib.Path.cwd() == pathlib.Path(os.environ['EXPECTED_STAGE']).resolve()
+assert os.environ['RUSTUP_TOOLCHAIN'] == '1.95.0'
+assert os.environ['HOME'] == os.environ['EXPECTED_HOME']
+assert 'RUSTC' not in os.environ and 'CARGO_BUILD_RUSTC' not in os.environ
+assert os.environ['RUSTUP_AUTO_INSTALL'] == '0'
+if sys.argv[1] == '--version':
+    print('release: ' + os.environ['FAKE_RELEASE'])
+    print('host: aarch64-apple-darwin')
+else:
+    print('/actual/compiler/sysroot')
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            temp.path().display(),
+            std::env::var("PATH").unwrap()
+        );
+        let _path = RestoreEnv::set("PATH", path);
+        let _stage = RestoreEnv::set("EXPECTED_STAGE", &staged);
+        let _home = RestoreEnv::set("EXPECTED_HOME", super::home_folder().unwrap());
+        let _pin = RestoreEnv::set("RUSTUP_TOOLCHAIN", "wrong-toolchain");
+        let _rustc = RestoreEnv::set("RUSTC", "wrong-rustc");
+        let _build_rustc = RestoreEnv::set("CARGO_BUILD_RUSTC", "wrong-rustc");
+        let _profile = RestoreEnv::set("CARGO_PROFILE_RELEASE_LTO", "false");
+        let command = super::cargo(&staged).unwrap();
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "CARGO_PROFILE_RELEASE_LTO" && value.is_none()));
+        let _release = RestoreEnv::set("FAKE_RELEASE", "1.97.1");
+        let error = super::rustc_sysroot(&staged).unwrap_err().to_string();
+        assert!(
+            error.contains("expected rustc 1.95.0, actual release 1.97.1"),
+            "{error}"
+        );
+        let _release = RestoreEnv::set("FAKE_RELEASE", "1.95.0");
+        assert_eq!(
+            super::rustc_sysroot(&staged).unwrap(),
+            "/actual/compiler/sysroot"
+        );
+    }
+
+    #[test]
     fn cargo_clears_ambient_compiler_controls() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("rust-toolchain.toml"),
+            "[toolchain]\nchannel='1.95.0'\n",
+        )
+        .unwrap();
+        let pinned = super::cargo(root.path()).unwrap();
+        assert!(pinned
+            .get_envs()
+            .any(|(name, value)| name == "RUSTUP_TOOLCHAIN"
+                && value == Some(std::ffi::OsStr::new("1.95.0"))));
+
         let command = super::cargo(Path::new(".")).unwrap();
         assert!(command.get_envs().any(|(name, value)| name == "HOME"
             && value.is_some_and(|value| Path::new(value).is_absolute())));
@@ -1494,6 +1624,8 @@ mod tests {
             "CARGO_BUILD_RUSTFLAGS",
             "RUSTC_WRAPPER",
             "RUSTC_WORKSPACE_WRAPPER",
+            "RUSTC",
+            "CARGO_BUILD_RUSTC",
         ] {
             assert!(
                 command
@@ -2189,9 +2321,10 @@ fail("unexpected cargo command " + command)
 
     #[test]
     fn remap_rustflags_refuses_by_name_when_home_and_account_home_are_missing() {
-        let err = super::remap_rustflags_with(|| super::home_folder_with(None, || None))
-            .unwrap_err()
-            .to_string();
+        let err =
+            super::remap_rustflags_with(|| super::home_folder_with(None, || None), Path::new("."))
+                .unwrap_err()
+                .to_string();
         assert_eq!(
             err,
             "HOME is unset; refusing to build a capsule that could embed a home path"
@@ -2594,6 +2727,32 @@ fail("unexpected cargo command " + command)
                         std::fs::write(project.join("Cargo.lock"), "version = 4\n").unwrap();
                         let _dep = RestoreEnv::set("ELASTOS_TEST_PATH_DEP", &dep);
                         let _stage = RestoreEnv::set("ELASTOS_TEST_STAGE", "1");
+                        std::fs::write(
+                            project.join("rust-toolchain.toml"),
+                            "[toolchain]\nchannel='1.95.0'\n",
+                        )
+                        .unwrap();
+                        let bin = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                            .next()
+                            .unwrap();
+                        let rustc = bin.join("rustc");
+                        std::fs::write(&rustc, r#"#!/usr/bin/env python3
+import os, pathlib, sys
+cwd = pathlib.Path.cwd()
+assert cwd.parent.name == 'source', 'rustc ran outside staged tree: ' + str(cwd)
+assert (cwd / 'rust-toolchain.toml').is_file()
+assert os.environ['RUSTUP_TOOLCHAIN'] == '1.95.0'
+assert 'RUSTC' not in os.environ and 'CARGO_BUILD_RUSTC' not in os.environ
+assert not any(key.startswith('CARGO_PROFILE_') for key in os.environ)
+print('release: 1.95.0\nhost: aarch64-apple-darwin' if sys.argv[1] == '--version' else '/actual/compiler/sysroot')
+"#).unwrap();
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755))
+                            .unwrap();
+                        let _pin = RestoreEnv::set("RUSTUP_TOOLCHAIN", "wrong");
+                        let _rustc = RestoreEnv::set("RUSTC", "wrong");
+                        let _build_rustc = RestoreEnv::set("CARGO_BUILD_RUSTC", "wrong");
+                        let _profile = RestoreEnv::set("CARGO_PROFILE_RELEASE_LTO", "false");
                         let _leak = leak.then(|| RestoreEnv::set("ELASTOS_TEST_LEAK_STAGE", "1"));
                         let result = run(project.to_path_buf());
                         if leak {
