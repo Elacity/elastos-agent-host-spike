@@ -31,7 +31,9 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::{Request, StatusCode};
 use elastos_bundle_identity::Budget;
 use elastos_runtime::capability::pending::{GrantDuration, PendingRequestStore};
-use elastos_runtime::capability::{Action, CapabilityManager, CapabilityStore, TokenConstraints};
+use elastos_runtime::capability::{
+    Action, CapabilityManager, CapabilityStore, ResourceId, TokenConstraints,
+};
 use elastos_runtime::primitives::audit::AuditLog;
 use elastos_runtime::primitives::metrics::MetricsManager;
 use elastos_runtime::provider::ProviderRegistry;
@@ -1495,7 +1497,6 @@ async fn a_runtime_without_a_component_provider_cannot_start_a_bundle() {
 /// refused A's probe by name. A lookup that fell back to another entry, or
 /// read the id from the request instead of the host call, would let one of
 /// them through.
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_capsule_the_bridge_holds_no_ceiling_for_gets_the_empty_one() {
     use elastos_common::AuthorityBound;
@@ -1564,6 +1565,129 @@ async fn a_capsule_the_bridge_holds_no_ceiling_for_gets_the_empty_one() {
     assert!(refused_by_ceiling(&unknown), "{unknown}");
     let held = call("capsule-a").await;
     assert_ne!(held["code"], "manifest_capability_denied", "{held}");
+    assert!(
+        bridge.pending.list_requests().await.is_empty(),
+        "no call here asks the shell"
+    );
+}
+
+/// The bridge looks a launch's content up by the calling capsule's own id,
+/// as it looks its ceiling up: a capsule reads only the content its own
+/// launch began with, and an id the table holds no content for gets nothing,
+/// never another capsule's content. Every call here carries the ceiling and
+/// a valid token for the launch-content pattern, so a refusal comes from the
+/// launch lookup itself and not from the ceiling or the token: a lookup that
+/// fell back to any entry would hand capsule A's file to B and to an unknown
+/// id while A's entry is the only one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capsule_reads_only_its_own_launch_content() {
+    use crate::resource_bridge::{LaunchContent, LAUNCH_CONTENT_PATTERN};
+    use elastos_common::AuthorityBound;
+    use std::collections::BTreeMap;
+
+    let publisher = key(56);
+    let bridge = RealBridge::trusting(&[&publisher]).await;
+    let ceilings = bridge.runtime.manifest_ceilings_for_test();
+    let ceiling = vec![AuthorityBound {
+        resource: LAUNCH_CONTENT_PATTERN.to_string(),
+        actions: None,
+    }];
+    {
+        let mut rows = ceilings.write().unwrap();
+        for capsule in ["capsule-a", "capsule-b", "capsule-unknown"] {
+            rows.insert(capsule.to_string(), ceiling.clone());
+        }
+    }
+    let contents = bridge.runtime.launch_contents_for_test();
+    let content = |name: &str, bytes: &[u8]| {
+        Arc::new(LaunchContent::new(BTreeMap::from([(name.to_string(), bytes.to_vec())])).unwrap())
+    };
+    contents.write().unwrap().insert(
+        "capsule-a".to_string(),
+        content("secret.txt", b"only-for-a"),
+    );
+
+    let read = |capsule: &'static str, name: &'static str| {
+        let runtime = bridge.runtime.clone();
+        let token = bridge
+            .capabilities
+            .grant(
+                capsule,
+                ResourceId::new(LAUNCH_CONTENT_PATTERN),
+                Action::Read,
+                TokenConstraints::default(),
+                None,
+            )
+            .to_base64()
+            .unwrap();
+        let line = serde_json::json!({
+            "id": 7,
+            "request": {
+                "type": "resource_invoke",
+                "uri": format!("elastos://launch/content/{name}"),
+                "operation": "read",
+                "token": token,
+            }
+        })
+        .to_string();
+        async move {
+            let raw = tokio::task::spawn_blocking(move || {
+                runtime.call_component_hostcall_for_test(&line, capsule, Some(PERSON))
+            })
+            .await
+            .expect("hostcall task")
+            .expect("the bridge answers");
+            let answer: serde_json::Value = serde_json::from_str(&raw).expect(&raw);
+            answer["response"].clone()
+        }
+    };
+    let refused_by_launch = |response: &serde_json::Value| {
+        response["type"] == "error"
+            && response["code"] == "not_found"
+            && response["message"] == "no content launch binds this name for this capsule"
+    };
+
+    let held = read("capsule-a", "secret.txt").await;
+    assert_eq!(held["type"], "resource_result", "{held}");
+    assert_eq!(
+        held["result"]["data"]["content"],
+        serde_json::json!(b"only-for-a".to_vec()),
+        "{held}"
+    );
+    let foreign = read("capsule-b", "secret.txt").await;
+    assert!(
+        refused_by_launch(&foreign),
+        "B holds no launch content, not A's: {foreign}"
+    );
+    let unknown = read("capsule-unknown", "secret.txt").await;
+    assert!(
+        refused_by_launch(&unknown),
+        "an id with no entry gets nothing, not A's content: {unknown}"
+    );
+
+    contents
+        .write()
+        .unwrap()
+        .insert("capsule-b".to_string(), content("other.txt", b"only-for-b"));
+    let own = read("capsule-b", "other.txt").await;
+    assert_eq!(
+        own["result"]["data"]["content"],
+        serde_json::json!(b"only-for-b".to_vec()),
+        "{own}"
+    );
+    let foreign = read("capsule-b", "secret.txt").await;
+    assert!(
+        refused_by_launch(&foreign),
+        "B is held to its own content, not A's: {foreign}"
+    );
+    let held = read("capsule-a", "secret.txt").await;
+    assert_eq!(
+        held["result"]["data"]["content"],
+        serde_json::json!(b"only-for-a".to_vec()),
+        "{held}"
+    );
+    let unknown = read("capsule-unknown", "secret.txt").await;
+    assert!(refused_by_launch(&unknown), "{unknown}");
     assert!(
         bridge.pending.list_requests().await.is_empty(),
         "no call here asks the shell"

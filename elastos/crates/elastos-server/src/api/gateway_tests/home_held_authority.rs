@@ -2031,11 +2031,26 @@ fn record_context_literals(
     label: &str,
 ) {
     let name = label.trim_end_matches([' ', '{']);
+    record_struct_literals(found, file, code, bodies, name, label);
+    record_context_self_literals(found, file, code, bodies, label);
+}
+
+/// Every `ident { ... }` value of one name, its own or an alias a `use`
+/// renamed it to. A struct or impl declaration, and a function whose return
+/// type is that name, are not constructions.
+fn record_struct_literals(
+    found: &mut BTreeMap<(String, String, String), usize>,
+    file: &str,
+    code: &str,
+    bodies: &[FnBody],
+    ident: &str,
+    label: &str,
+) {
     let bytes = code.as_bytes();
     let mut from = 0;
-    while let Some(rel) = code[from..].find(name) {
+    while let Some(rel) = code[from..].find(ident) {
         let at = from + rel;
-        let after = at + name.len();
+        let after = at + ident.len();
         from = after;
         if bytes
             .get(after)
@@ -2055,7 +2070,6 @@ fn record_context_literals(
         }
         add_site(found, file, bodies, at, label);
     }
-    record_context_self_literals(found, file, code, bodies, label);
 }
 
 /// `Self { ... }` inside `impl HomeLaunchTokenContext` is that same construction.
@@ -2177,6 +2191,10 @@ fn sites_in(
     // uses count under the original label, as a use by the full name does.
     for (name, alias) in use_renames(&code) {
         for (label, needle) in renamed_needles(&name, &alias, needles, &family_needle) {
+            if let Some(ident) = needle.strip_suffix(" {") {
+                record_struct_literals(&mut found, file, &code, &bodies, ident, &label);
+                continue;
+            }
             for (at, _) in code.match_indices(needle.as_str()) {
                 if counts_as_site(&code, at) {
                     add_site(&mut found, file, &bodies, at, &label);
@@ -2229,7 +2247,7 @@ fn renamed_needles(
         let Some(rest) = needle.strip_prefix(name) else {
             continue;
         };
-        if rest.starts_with('(') || rest.starts_with("::") || rest.starts_with(' ') {
+        if rest.starts_with('(') || rest.starts_with("::") || rest == " {" {
             renamed.push((label.clone(), format!("{alias}{rest}")));
         }
     }
@@ -3103,4 +3121,27 @@ fn scanner_counts_self_construction_inside_home_launch_context_impl() {
     assert_eq!(found.get(&key).copied(), Some(1), "{found:?}");
     assert!(found.keys().all(|key| key.1 != "make"), "{found:?}");
     assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[test]
+fn scanner_counts_an_aliased_context_literal_without_a_space() {
+    let literal = context_literal_label();
+    let context = ["HomeLaunch", "TokenContext"].concat();
+    let source = format!(
+        "use crate::api::gateway::{context} as Ctx;\n\
+         fn tight() {{\n    let _ = Ctx{{ session_id: id }};\n}}\n\
+         fn spaced() {{\n    let _ = Ctx {{ session_id: id }};\n}}\n\
+         fn broken() {{\n    let _ = Ctx\n        {{ session_id: id }};\n}}\n\
+         fn returned() -> {context} {{\n    Ctx {{ session_id: id }}\n}}\n\
+         struct {context} {{ session_id: String }}\n\
+         fn controls() {{\n    let _ = CtxOther {{}};\n    let _ = MyCtx {{}};\n}}\n"
+    );
+    let found = sites_in("elastos-server/src/fixture.rs", &source, &needles());
+    let file = "elastos-server/src/fixture.rs";
+    let hit = |function: &str| (file.to_string(), function.to_string(), literal.to_string());
+    for function in ["tight", "spaced", "broken", "returned"] {
+        assert_eq!(found.get(&hit(function)).copied(), Some(1), "{found:?}");
+    }
+    assert!(found.keys().all(|key| key.1 != "controls"), "{found:?}");
+    assert_eq!(found.len(), 4, "{found:?}");
 }

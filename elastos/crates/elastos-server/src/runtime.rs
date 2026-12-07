@@ -3052,7 +3052,7 @@ impl Runtime {
 
     /// The component hostcall this Runtime installed. The plan book in that
     /// closure is the one a launched guest dispatches against.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn call_component_hostcall_for_test(
         &self,
         line: &str,
@@ -4966,6 +4966,15 @@ impl Runtime {
         &self,
     ) -> Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>> {
         Arc::clone(&self.bridge_manifest_capabilities)
+    }
+
+    /// Test only: the launch contents the installed bridge reads, keyed by
+    /// the capsule id each was launched for, so a test can plant one.
+    #[cfg(test)]
+    pub(crate) fn launch_contents_for_test(
+        &self,
+    ) -> Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>> {
+        Arc::clone(&self.launch_contents)
     }
 
     /// Test only: the tables the installed bridge host call reads for a call
