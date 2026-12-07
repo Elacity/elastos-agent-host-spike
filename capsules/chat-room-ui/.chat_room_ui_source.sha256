@@ -1,7 +1,7 @@
 {
   "schema": "elastos.chat-room-ui-artifacts/v1",
-  "source_fingerprint_sha256": "1e8f9f49bd0b23b3d23581ca5f46d9d7e7795a9a35d8b20ce38bf74f234e9527",
-  "compiler_wasm_sha256": "6694766b1ef8b6497a24a221c0ce5b4f364aa4e6ae181f3e07a512f72f018a1d",
-  "browser_wasm_sha256": "92f9d9e23c80bfe04eb29837ad814aa762dd818c706feeecefbe8ea9f59adea0",
-  "bindings_sha256": "0c01e5754bcda082b4116be5b9214a209a08e0802661c8a9bb964b47a4446c5a"
+  "source_fingerprint_sha256": "ac4293ad39ff412bc23a34e5d7c1d32130be6c2444b88859bfc99bcc0b3314a9",
+  "compiler_wasm_sha256": "74703af066522bac91f32f266b0aa086e0dac1af4718045ad89a2194ccf99e80",
+  "browser_wasm_sha256": "eec26f6fcb9fafdfb48bf944338ea1185681344dfd9c45520735b8380d2d3f8b",
+  "bindings_sha256": "11ebf5e0df31c9507f24f28620648fd6d09cb0cccc3228b6c8520e995feedd1b"
 }
