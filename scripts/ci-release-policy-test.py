@@ -70,7 +70,16 @@ def jobs(source):
 
 
 JOBS = jobs(SOURCE)
-TEST_ELASTOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/\')) && fromJSON(\'["self-hosted","linux","arm64","elastos-mq"]\') || \'ubuntu-24.04\''
+# The Studio runner's job-started hook (ops/studio-runner/README.md; the live host copy must match it).
+STUDIO_HOOK = WORKFLOW.parents[2] / "ops/studio-runner/mq-only.sh"
+STUDIO_QUEUE_PREFIX = "refs/heads/gh-readonly-queue/spike/agent-host/pr-"
+# Merge-group refs that are not this fork's spike/agent-host queue: another base, a base that
+# shares the prefix, a base nested under spike/agent-host/, and the branch itself.
+STUDIO_REFUSED_QUEUE_REFS = ("refs/heads/gh-readonly-queue/main/pr-1-abc",
+                             "refs/heads/gh-readonly-queue/spike/agent-host-other/pr-1-abc",
+                             "refs/heads/gh-readonly-queue/spike/agent-host/other/pr-1-abc",
+                             "refs/heads/spike/agent-host")
+TEST_ELASTOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) && fromJSON(\'["self-hosted","linux","arm64","elastos-mq"]\') || \'ubuntu-24.04\''
 CACHE_RE = re.compile(
     r"uses: (?:Swatinem/rust-cache|actions/cache(?:/restore|/save)?)@"
     r"|uses: \./\.github/actions/rust-compile-cache\b"
@@ -2301,15 +2310,18 @@ class ReleasePolicyTests(unittest.TestCase):
         def pick(event, repo, ref):
             return evaluate(runs_on, event_context(event, ref, **{"github.repository": repo}))
 
+        self.assertIn("startsWith(github.ref, '" + STUDIO_QUEUE_PREFIX + "')", runs_on)
         self.assertEqual(pick("merge_group", fork, queue), studio)
-        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+        for event in ("pull_request", "pull_request_target", "push", "schedule", "workflow_dispatch", "workflow_run"):
             for ref in (queue, "refs/heads/spike/agent-host", "refs/pull/1/merge"):
                 self.assertEqual(pick(event, fork, ref), "ubuntu-24.04", (event, ref))
         self.assertEqual(pick("merge_group", upstream, queue), "ubuntu-24.04")
-        for ref in ("refs/heads/gh-readonly-queue/main/pr-1-abc",
-                    "refs/heads/gh-readonly-queue/spike/agent-host-other/pr-1-abc",
-                    "refs/heads/spike/agent-host"):
+        for ref in STUDIO_REFUSED_QUEUE_REFS:
             self.assertEqual(pick("merge_group", fork, ref), "ubuntu-24.04", ref)
+        # The workflow's triggers are exactly these; a new one needs this test changed on purpose.
+        triggers = SOURCE.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"(?m)^  ([\w-]+):", triggers),
+                         ["workflow_dispatch", "push", "schedule", "pull_request", "merge_group"])
         # No other job in any workflow may ask for a self-hosted runner.
         for path in WORKFLOWS:
             for job, text in jobs(path.read_text()).items():
@@ -2317,6 +2329,32 @@ class ReleasePolicyTests(unittest.TestCase):
                     continue
                 self.assertNotIn("elastos-mq", text, (path.name, job))
                 self.assertNotIn("self-hosted", text, (path.name, job))
+
+    def test_studio_hook_accepts_only_the_fork_merge_queue(self):
+        """Run the committed job-started hook: it admits only this fork's spike/agent-host queue ref."""
+        fork, queue = "Elacity/elastos-agent-host-spike", STUDIO_QUEUE_PREFIX + "1-abc"
+
+        def hook(event, repo, ref):
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                   "GITHUB_EVENT_NAME": event, "GITHUB_REPOSITORY": repo, "GITHUB_REF": ref}
+            return subprocess.run(["bash", str(STUDIO_HOOK)], env=env, capture_output=True, text=True, timeout=30)
+
+        accepted = hook("merge_group", fork, queue)
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        self.assertEqual(accepted.stdout, "")
+        refused = [(event, fork, ref)
+                   for event in ("pull_request", "pull_request_target", "push", "schedule",
+                                 "workflow_dispatch", "workflow_run", "")
+                   for ref in (queue, "refs/heads/spike/agent-host", "refs/pull/1/merge")]
+        refused += [("merge_group", repo, queue)
+                    for repo in ("elastos/elastos-runtime", "Elacity/elastos-agent-host-spike-other",
+                                 "other/Elacity/elastos-agent-host-spike", "")]
+        refused += [("merge_group", fork, ref) for ref in STUDIO_REFUSED_QUEUE_REFS + ("", "x" + queue)]
+        for event, repo, ref in refused:
+            with self.subTest(event=event, repo=repo, ref=ref):
+                result = hook(event, repo, ref)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("::error::This runner takes only spike/agent-host merge-queue jobs", result.stdout)
 
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {

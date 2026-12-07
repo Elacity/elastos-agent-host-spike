@@ -720,11 +720,12 @@ jobs:
     # route to private address ranges. The 16 GB hosted runner kept losing this job while one rustc
     # peaked near 14.5 GB. The runner refuses any job that is not such a merge-queue run (its
     # job-started hook checks event, ref and repository), and outside pull requests need a
-    # maintainer's approval before any of their CI runs. Every other event stays on hosted
+    # maintainer's approval before any of their CI runs. ops/studio-runner/ holds the hook, the
+    # per-job loop and the VM recipe; the live host copies must match them. Every other event stays on hosted
     # ubuntu-24.04 (x86-64): ordinary and batch pull requests, and post-merge pushes (a burst of
     # merges runs only the newest), so x86-64 test-elastos runs on each pull request's own head;
     # in the queue, lint, musl-check-linux and source-home-linux stay x86-64.
-    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/')) && fromJSON('["self-hosted","linux","arm64","elastos-mq"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","linux","arm64","elastos-mq"]') || 'ubuntu-24.04' }}
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
     timeout-minutes: 90  # main runs take 45-55 min; 60 cancelled good runs (29 Nov)
     needs: fork-gate

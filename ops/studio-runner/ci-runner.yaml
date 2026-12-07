@@ -1,0 +1,42 @@
+# Merge-queue runner VM (Sash's yes, 7 Dec 2026). No host folders shared; no lab access.
+vmType: vz
+arch: aarch64
+cpus: 24
+memory: 128GiB
+disk: 400GiB
+images:
+- location: "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img"
+  arch: "aarch64"
+  digest: "sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
+mounts: []
+# Browser tests need /dev/kvm (GitHub's Linux runners have it); M5 Ultra supports nested virtualization.
+nestedVirtualization: true
+containerd:
+  system: false
+  user: false
+portForwards:
+- guestIPMustBeZero: true
+  ignore: true
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y build-essential pkg-config libssl-dev clang lld cmake jq git curl unzip zip xz-utils python3 python3-pip ca-certificates iptables-persistent libdbus-1-dev libudev-dev protobuf-compiler
+    # Fence: the VM may reach the internet, never the lab (home LAN, tailnet, other private ranges); Lima's own gateway/DNS stays open.
+    iptables -C OUTPUT -d 192.168.5.0/24 -j ACCEPT 2>/dev/null || iptables -A OUTPUT -d 192.168.5.0/24 -j ACCEPT
+    for n in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 100.64.0.0/10 169.254.0.0/16; do iptables -C OUTPUT -d $n -j REJECT 2>/dev/null || iptables -A OUTPUT -d $n -j REJECT; done
+    netfilter-persistent save
+    # Our sandbox tests (and GitHub's ubuntu-24.04 runners) need unprivileged user namespaces.
+    echo kernel.apparmor_restrict_unprivileged_userns=0 > /etc/sysctl.d/60-elastos-ci-userns.conf
+    sysctl -p /etc/sysctl.d/60-elastos-ci-userns.conf
+    id runner || useradd -m -s /bin/bash runner
+    usermod -aG kvm runner
+    # GitHub's runners allow 65536 open files; the suite runs out at Ubuntu's 1024.
+    printf 'runner soft nofile 65536\nrunner hard nofile 65536\n' > /etc/security/limits.d/60-elastos-ci.conf
+    echo "runner ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/runner
+    # GitHub's runners use umask 022; Ubuntu's 002 makes checkouts group-writable, which our provider sandbox rightly refuses.
+    sed -i 's/^UMASK.*/UMASK\t\t022/' /etc/login.defs
+    echo 'umask 022' >> /home/runner/.profile
