@@ -68,8 +68,8 @@
     },
     {
       "count": 1,
-      "file": "elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs",
-      "function": "gateway_provider_proxy",
+      "file": "elastos/crates/elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
+      "function": "gateway_provider_proxy_inner",
       "label": "BROWSER_CAPSULE_ID"
     }
   ],
@@ -306,6 +306,102 @@
     },
     {
       "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_consent.rs",
+      "function": "offer_for_contact",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_consent.rs",
+      "function": "read_offer",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_consent.rs",
+      "function": "served_card",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_consent_protocol.rs",
+      "function": "validate",
+      "label": ".provides"
+    },
+    {
+      "count": 2,
+      "file": "elastos/crates/elastos-server/src/custody_node_card.rs",
+      "function": "local_node_card_answer",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_node_card.rs",
+      "function": "node_card_from_answer",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_node_card.rs",
+      "function": "parse_node_card",
+      "label": ".provides"
+    },
+    {
+      "count": 2,
+      "file": "elastos/crates/elastos-server/src/custody_owner_requests.rs",
+      "function": "find_nodes",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_pool_setup.rs",
+      "function": "card_view",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_pool_setup.rs",
+      "function": "install",
+      "label": ".provides"
+    },
+    {
+      "count": 2,
+      "file": "elastos/crates/elastos-server/src/custody_pool_setup.rs",
+      "function": "read_pool",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_pool_setup.rs",
+      "function": "register_record",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_pool_setup.rs",
+      "function": "resolve_slots",
+      "label": ".provides"
+    },
+    {
+      "count": 2,
+      "file": "elastos/crates/elastos-server/src/custody_pool_setup.rs",
+      "function": "rule_results",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_pool_setup.rs",
+      "function": "served_pool_items",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_pool_setup.rs",
+      "function": "serving_view",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
       "file": "elastos/crates/elastos-server/src/inspect_provider/dispatch.rs",
       "function": "provided_scheme",
       "label": ".provides"
@@ -320,6 +416,30 @@
       "count": 1,
       "file": "elastos/crates/elastos-server/src/inspect_provider/sources.rs",
       "function": "read_entry",
+      "label": ".provides"
+    },
+    {
+      "count": 2,
+      "file": "elastos/crates/elastos-server/src/node_cmd.rs",
+      "function": "print_peer_summary",
+      "label": ".provides"
+    },
+    {
+      "count": 2,
+      "file": "elastos/crates/elastos-server/src/operator_control.rs",
+      "function": "hosts_content_storage",
+      "label": ".provides"
+    },
+    {
+      "count": 2,
+      "file": "elastos/crates/elastos-server/src/operator_control.rs",
+      "function": "load_operator_control",
+      "label": ".provides"
+    },
+    {
+      "count": 5,
+      "file": "elastos/crates/elastos-server/src/operator_control.rs",
+      "function": "upsert_peer",
       "label": ".provides"
     },
     {
@@ -344,6 +464,12 @@
   "registration": [
     {
       "count": 1,
+      "file": "elastos/crates/elastos-server/src/collaboration_custody_messages.rs",
+      "function": "new",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
       "file": "elastos/crates/elastos-server/src/collaboration_direct_messages.rs",
       "function": "new",
       "label": "register_sub_provider"
@@ -361,9 +487,21 @@
       "label": "register_sub_provider"
     },
     {
+      "count": 2,
+      "file": "elastos/crates/elastos-server/src/collaboration_startup.rs",
+      "function": "start_collaboration_runtime_service",
+      "label": "register_runtime_provider_target"
+    },
+    {
       "count": 1,
       "file": "elastos/crates/elastos-server/src/collaboration_transport.rs",
       "function": "with_home_delivery",
+      "label": "register_runtime_provider_target"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_pool_service.rs",
+      "function": "register_custody_pool_service",
       "label": "register_runtime_provider_target"
     },
     {
@@ -380,19 +518,19 @@
     },
     {
       "count": 1,
-      "file": "elastos/crates/elastos-server/src/protected_content_runtime.rs",
-      "function": "register_inactive_custody_runtime_provider_target",
+      "file": "elastos/crates/elastos-server/src/protected_content_runtime/custody.rs",
+      "function": "register_custody_runtime_provider_target",
       "label": "register_runtime_provider_target"
     },
     {
       "count": 1,
-      "file": "elastos/crates/elastos-server/src/protected_content_runtime.rs",
+      "file": "elastos/crates/elastos-server/src/protected_content_runtime/custody.rs",
       "function": "register_protect_provider",
       "label": "register_runtime_provider_target"
     },
     {
       "count": 1,
-      "file": "elastos/crates/elastos-server/src/protected_content_runtime.rs",
+      "file": "elastos/crates/elastos-server/src/protected_content_runtime/custody.rs",
       "function": "register_protected_content_decrypt_provider",
       "label": "register_runtime_provider_target"
     },
@@ -416,8 +554,20 @@
     },
     {
       "count": 1,
+      "file": "elastos/crates/elastos-server/src/public_ipfs_store.rs",
+      "function": "start",
+      "label": "register_runtime_provider_target"
+    },
+    {
+      "count": 1,
       "file": "elastos/crates/elastos-server/src/resource_bridge.rs",
       "function": "model_bus",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/server_infra.rs",
+      "function": "ensure_started_against",
       "label": "register_sub_provider"
     },
     {
@@ -469,7 +619,7 @@
       "label": "register_sub_provider"
     },
     {
-      "count": 12,
+      "count": 8,
       "file": "elastos/crates/elastos-server/src/server_infra.rs",
       "function": "setup_server_infrastructure_impl",
       "label": "register_sub_provider"

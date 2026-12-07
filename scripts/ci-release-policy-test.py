@@ -2,6 +2,7 @@
 """Check CI release/cache decisions without builds, Docker, or publication."""
 import base64
 import errno
+from datetime import date
 import os
 import hashlib
 import importlib.util
@@ -409,10 +410,31 @@ RULE = "scripts/ci-installed-app-paths.py"
 TEST_TARGET = re.compile(r"""(?:cargo|CARGO_BIN\}?)["',]*\s+["']?(?:test|clippy|bench)\b|--(?:tests|all-targets|benches|examples)\b""")
 
 
+# A script named with one of these modes runs only that mode's block, which ends in `exit 0`:
+# `test-behaviour.sh inputs` installs the pinned Browser inputs and never reaches the suite.
+SCRIPT_MODES = {("scripts/test-behaviour.sh", "inputs"): 'if [ "${1:-}" = inputs ]; then\n'}
+
+
+def script_mode_text(script, line, text):
+    """The part of a reached script's text that a line runs: the lines above the mode test plus
+    that mode's block when the line names the script with that mode and the block ends in
+    `exit 0`, else the whole text."""
+    for (path, mode), opening in SCRIPT_MODES.items():
+        named = rf"(?:^|[\s/\"']){re.escape(os.path.basename(path))}[\"']?\s+{mode}(?:[\s;&|)]|$)"
+        if path == script and re.search(named, line) and opening in text:
+            # Lines above the mode test run on every call, so they stay in the part read.
+            prefix, rest = text.split(opening, 1)
+            block = rest.split("\nfi\n", 1)[0]
+            if block.rstrip().endswith("\n  exit 0"):
+                return mode, prefix + block
+    return None, text
+
+
 def installed_app_lines(source, texts=None):
     """(file, line) for each line outside a comment that the installed-app jobs run or reach:
     their steps, then every tracked script under scripts/ that such a line names by repository
-    path or, from its own folder, by file name. texts replaces the text of a script."""
+    path or, from its own folder, by file name. texts replaces the text of a script. A script
+    named with a mode in SCRIPT_MODES is read as that mode's block; named any other way, whole."""
     scripts = {name for name in TRACKED if name.startswith("scripts/") and name.endswith((".sh", ".py", ".mjs", ".js"))}
     queue = [("", step) for job in sorted(INSTALLED_APP_JOBS) for step in steps(job, jobs(source))]
     reached, lines = set(), []
@@ -425,9 +447,14 @@ def installed_app_lines(source, texts=None):
             for token in re.findall(r"[\w./-]+", line):
                 parts = token.strip("/").split("/")
                 for tail in ("/".join(parts[start:]) for start in range(len(parts))):
-                    for script in {tail, os.path.dirname(name) + "/" + tail} & scripts - reached:
-                        reached.add(script)
-                        queue.append((script, (texts or {}).get(script) or (REPO / script).read_text(errors="replace")))
+                    for script in {tail, os.path.dirname(name) + "/" + tail} & scripts:
+                        if (script, None) in reached:
+                            continue
+                        mode, part = script_mode_text(
+                            script, line, (texts or {}).get(script) or (REPO / script).read_text(errors="replace"))
+                        if (script, mode) not in reached:
+                            reached.add((script, mode))
+                            queue.append((script, part))
     return lines
 
 
@@ -756,6 +783,19 @@ def validate_jetson_package_lifecycle(source):
                 raise AssertionError(f"Jetson verification lacks its package on {event} {runner}")
 
 
+def validate_audit_review_dates(source, today):
+    for raw in re.findall(r"\bre-review by\s+(\S+)", source, re.I):
+        deadline = raw.rstrip(".;,")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", deadline):
+            raise AssertionError(f"invalid audit re-review date: {raw}")
+        try:
+            due = date.fromisoformat(deadline)
+        except ValueError as error:
+            raise AssertionError(f"invalid audit re-review date: {raw}") from error
+        if due < today:
+            raise AssertionError(f"audit exception re-review by {deadline} has passed ({today})")
+
+
 def validate_dependency_audit(source):
     """Every tracked lockfile meets the current RustSec database on every event."""
     workflow_jobs = jobs(source)
@@ -795,11 +835,21 @@ def validate_dependency_audit(source):
             '#!/bin/sh\nprintf \'%s|%s\\n\' "$(pwd -P)" "$*" >> "$AUDIT_LOG"\n'
             'case " $* " in *" ../$AUDIT_FAIL "*) exit 1 ;; esac\n')
         (tools / "cargo-audit").chmod(0o755)
-        for failing in (None, *locks):
+        (tools / "python3").write_text(
+            '#!/bin/sh\n'
+            '[ "$#" = 4 ] && [ "$1" = ../scripts/check-carrier-vendor.py ] && '
+            '[ "$2" = --audit ] && [ "$3" = --db ] || exit 97\n'
+            'printf \'%s|%s\\n\' "$(pwd -P)" "$*" >> "$VENDOR_AUDIT_LOG"\n'
+            '[ "$AUDIT_FAIL" != vendored ]\n')
+        (tools / "python3").chmod(0o755)
+        for failing in (None, *locks, "vendored"):
             log = Path(directory) / "audit.log"
             log.write_text("")
+            vendor_log = Path(directory) / "vendor-audit.log"
+            vendor_log.write_text("")
             env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
-                   "RUNNER_TEMP": directory, "AUDIT_LOG": str(log), "AUDIT_FAIL": failing or "none"}
+                   "RUNNER_TEMP": directory, "AUDIT_LOG": str(log),
+                   "VENDOR_AUDIT_LOG": str(vendor_log), "AUDIT_FAIL": failing or "none"}
             result = subprocess.run(["/bin/bash", "-c", script], cwd=root / "elastos", env=env,
                                     capture_output=True, text=True, timeout=30)
             calls = [line.split("|", 1) for line in log.read_text().splitlines()]
@@ -809,6 +859,9 @@ def validate_dependency_audit(source):
                 raise AssertionError("cargo-audit runs where elastos/.cargo/audit.toml applies")
             if any("--no-fetch" in args for _, args in calls):
                 raise AssertionError("cargo-audit retains online yanked checks for every lockfile")
+            if vendor_log.read_text().splitlines() != [
+                    f"{(root / 'elastos').resolve()}|../scripts/check-carrier-vendor.py --audit --db {directory}/advisory-db"]:
+                raise AssertionError("cargo-audit checks vendored forks under the same exception policy")
             if (result.returncode != 0) != (failing is not None):
                 raise AssertionError(f"cargo-audit result ignores {failing or 'a clean run'}")
         # A lockfile listing that prints part of the list and then fails must fail the job.
@@ -908,6 +961,57 @@ def validate_release_builds_are_hermetic(source):
 
 
 class ReleasePolicyTests(unittest.TestCase):
+    def test_seed_build_and_receipt_share_the_explicit_release_pair(self):
+        release = (WORKFLOW.parent / "release-package.yml").read_text()
+        seed_steps = steps("seed", jobs(release))
+        build, = [step for step in seed_steps if step.startswith("name: build Runtime N and the IPFS provider")]
+        shell = textwrap.dedent(build.split("        run: |\n", 1)[1])
+        seal, = [step for step in seed_steps if step.startswith("name: check and seal the seed package")]
+        receipt_code = textwrap.dedent(seal.split("<<'PYTHON'\n", 1)[1].split("          PYTHON", 1)[0])
+        for paired in (False, True):
+            with self.subTest(paired=paired), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                seed, tools, package = root / "seed", root / "tools", root / "package"
+                for path in (seed, tools, package):
+                    path.mkdir()
+                (seed / "scripts").mkdir()
+                source_files = ["scripts/" + name for name in ("release-platform-input.py", "components-release-integrity-check.py", "release-platforms.json", "release-signer.py", "browser-host-release.py")]
+                for name in source_files:
+                    (seed / name).write_bytes((WORKFLOW.parents[2] / name).read_bytes())
+                common = seed / "elastos/crates/elastos-common/src/lib.rs"
+                common.parent.mkdir(parents=True)
+                common.write_bytes((WORKFLOW.parents[2] / "elastos/crates/elastos-common/src/lib.rs").read_bytes())
+                (seed / "carrier-relay-spki-sha256.txt").write_text("ab" * 32 + "\n")
+                git_env = fixture_git.fixture_git_env(root)
+                subprocess.run(["git", "init", "-q", str(seed)], check=True, env=git_env)
+                subprocess.run(["git", "-C", str(seed), "add", *source_files, "carrier-relay-spki-sha256.txt", "elastos/crates/elastos-common/src/lib.rs"], check=True, env=git_env)
+                subprocess.run(["git", "-C", str(seed), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True, env=git_env)
+                (tools / "cargo").write_text(
+                    '#!/bin/sh\nprintf \'%s|%s\\n\' "${ELASTOS_RELEASE_RELAY_URL-unset}" '
+                    '"${ELASTOS_RELEASE_RELAY_SPKI_SHA256-unset}" >> "$PAIR_LOG"\n')
+                (tools / "cargo").chmod(0o755)
+                # The release shell runs git in SEED_SOURCE_ROOT; an inherited GIT_* would redirect it.
+                environment = {**git_env, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+                               "SEED_SOURCE_ROOT": str(seed), "PAIR_LOG": str(root / "pair.log"),
+                               "PYTHONDONTWRITEBYTECODE": "1",
+                               "ELASTOS_RELEASE_RELAY_URL": "https://unapproved.fixture/",
+                               "ELASTOS_RELEASE_RELAY_SPKI_SHA256": "cd" * 32}
+                for name in ("RELEASE_CARRIER_RELAY_URL", "RELEASE_CARRIER_RELAY_CERT_SHA256"):
+                    environment.pop(name, None)
+                if paired:
+                    environment.update(RELEASE_CARRIER_RELAY_URL="https://meeting.fixture:4433/")
+                result = subprocess.run(["/bin/bash", "-c", shell], env=environment, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                pair = "https://meeting.fixture:4433/|unset" if paired else "unset|unset"
+                self.assertEqual((root / "pair.log").read_text().splitlines(), [pair, pair])
+                for name in ("elastos", "ipfs-provider", "source.tar.gz"):
+                    (package / name).write_bytes(b"checksum fixture only")
+                result = subprocess.run([sys.executable, "-", str(package), "a" * 40, "b" * 40, "2.0.2"],
+                                        input=receipt_code, env=environment, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = {"origin": "https://meeting.fixture:4433/", "spki_sha256": ["ab" * 32]} if paired else None
+                self.assertEqual(json.loads((package / "seed-input.json").read_text())["carrier_relay"], expected)
+
     def test_musl_gate_covers_both_native_linux_release_sets(self):
         root = WORKFLOW.parents[2]
         for job, target in (("musl-check-linux", "x86_64-unknown-linux-musl"),
@@ -961,6 +1065,44 @@ class ReleasePolicyTests(unittest.TestCase):
                         self.assertEqual(len(builds), len(expected) + 1)
                         for command in builds[1:]:
                             self.assertEqual(command[2], [mode, "--locked", "--release", "--target", target])
+
+    def test_musl_check_linux_compiles_inside_the_test_elastos_memory_cap(self):
+        # Run 47819202349 lost the 16 GB hosted runner in this job's elastos-server lib-test
+        # compile, the rustc test-elastos caps. Its fence is test-elastos's, step for step,
+        # less the move of a compile cache daemon this job does not run.
+        def named(job, name):
+            found = [step for step in steps(job) if step.startswith(f"name: {name}\n")]
+            self.assertEqual(len(found), 1, (job, name))
+            # Comments between steps belong to neither step.
+            return re.sub(r"(?m)^      #[^\n]*\n", "", found[0]).rstrip("\n") + "\n"
+
+        cap = "cap Rust compile memory below the runner's"
+        report = "report Rust compile memory after every compile"
+        remove = "remove the lib-test swap"
+        join = ('          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee '
+                '"$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi\n')
+        daemon = re.compile(r"(?ms)^          # The sccache daemon .*?^          fi\n")
+        elastos_cap = named("test-elastos", cap)
+        self.assertEqual(len(daemon.findall(elastos_cap)), 1)
+        self.assertEqual(named("musl-check-linux", cap), daemon.sub("", elastos_cap))
+        for name in (report, remove):
+            self.assertEqual(named("musl-check-linux", name), named("test-elastos", name), name)
+        self.assertEqual(named("musl-check-linux", "check native musl release crates"),
+                         "name: check native musl release crates\n        timeout-minutes: 30\n        run: |\n"
+                         + join + "          bash scripts/check-release-musl.sh x86_64-unknown-linux-musl\n")
+        self.assertEqual(named("musl-check-linux", "start musl helpers under the fence"),
+                         "name: start musl helpers under the fence\n"
+                         "        # 40, not 30: the arm64 twin takes 24 minutes uncapped, and swapping slows the\n"
+                         "        # capped lib-test compile.\n"
+                         "        timeout-minutes: 40\n        run: |\n"
+                         + join + "          bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl\n")
+        # The cap goes on after the toolchain install and before the first compile; the job
+        # ends with the report and then the swap removal.
+        order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("musl-check-linux")
+                 if step.startswith("name: ")]
+        self.assertEqual(order[order.index("install the musl toolchain"):],
+                         ["install the musl toolchain", cap, "check native musl release crates",
+                          "start musl helpers under the fence", report, remove])
 
     def test_source_home_missing_linux_engine_bundle_refuses_before_tools_or_writes(self):
         for arch, platform, variable in (("x86_64", "linux-amd64", "ELASTOS_LLAMA_AMD64_BUNDLE"),
@@ -1195,7 +1337,8 @@ class ReleasePolicyTests(unittest.TestCase):
         for job in UNIT_CACHE_JOBS:
             setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
             self.assertEqual(field(setup, "if"), "env.CI_USE_CACHE == 'true'")
-            self.assertLess(JOBS[job].index(setup), JOBS[job].index("run: cargo")
+            # The first Cargo command, on a run: line or inside a run block.
+            self.assertLess(JOBS[job].index(setup), re.search(r"(?m)^ +(?:run: )?cargo ", JOBS[job]).start()
                             if job != "test-capsules" else JOBS[job].index("name: lint and test"))
             self.assertIn("run: sccache --show-stats", JOBS[job])
         uncached = SOURCE.split("\njobs:\n", 1)[0] + "\n".join(
@@ -1231,6 +1374,18 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("45f1447fbe231e3037bde351ef70677dd212216c8d62ae7ca409fecc4d6acc89", setup_source)
         self.assertLess(setup_source.index('"${checksum[@]}" -c'), setup_source.index("tar -xzf"))
         self.assertLess(setup_source.index("tar -xzf"), setup_source.index('echo "RUSTC_WRAPPER=sccache"'))
+
+    def test_walletconnect_project_is_scoped_to_capsule_build_jobs(self):
+        source = (WORKFLOW.parent / "release-package.yml").read_text()
+        release_jobs = jobs(source)
+        for job, block in release_jobs.items():
+            if job in {"mac", "linux"}:
+                self.assertEqual(block.count("secrets.REOWN_PROJECT_ID"), 1)
+            else:
+                self.assertNotIn("secrets.REOWN_PROJECT_ID", block, job)
+        seal = next(step for job in release_jobs for step in steps(job, release_jobs)
+                    if step.startswith("name: hash native payloads and seal original-input receipts"))
+        self.assertRegex(seal, r"\n        env:\n(?:          [^\n]+\n)+        run:")
 
     def test_release_builds_are_hermetic_with_fresh_outputs(self):
         source = (WORKFLOW.parent / "release-package.yml").read_text()
@@ -1778,6 +1933,10 @@ class ReleasePolicyTests(unittest.TestCase):
         # A filter error fails the required job; the decision step has the default success guard.
         self.assertNotIn("continue-on-error", filter_step)
         self.assertNotIn("if:", decision)
+        self.assertIn(
+            "elastos/crates/elastos-server/src/identity_cmd.rs",
+            custody_filter(SOURCE),
+        )
 
     def test_path_filters_cover_every_input_their_jobs_call(self):
         validate_filter_inputs(WORKFLOW, SOURCE, "custody-harness-smoke", custody_filter(SOURCE))
@@ -1865,6 +2024,21 @@ class ReleasePolicyTests(unittest.TestCase):
                                   "cargo build --manifest-path elastos/Cargo.toml --workspace", 1)
         with self.assertRaisesRegex(AssertionError, "require --locked"):
             validate_jetson_package_lifecycle(unlocked)
+
+    def test_audit_exception_review_dates_are_current(self):
+        policy = (WORKFLOW.parents[2] / "elastos/.cargo/audit.toml").read_text()
+        validate_audit_review_dates(policy, date.today())
+
+    def test_audit_review_dates_check_every_deadline_and_allow_the_due_day(self):
+        today = date(2026, 11, 23)
+        validate_audit_review_dates("# re-review by 2026-11-23 at the latest.", today)
+        validate_audit_review_dates("# Re-review by 2026-12-23.", today)
+        with self.assertRaisesRegex(AssertionError, "2026-11-22 has passed"):
+            validate_audit_review_dates(
+                "# re-review by 2026-12-23\n# re-review by 2026-11-22", today)
+        for invalid in ("2026-02-30", "2026-11", "20261123"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(AssertionError, "invalid audit"):
+                validate_audit_review_dates(f"# re-review by {invalid}", today)
 
     def test_every_tracked_lockfile_is_audited_on_every_event(self):
         validate_dependency_audit(SOURCE)
@@ -2642,6 +2816,16 @@ class ReleasePolicyTests(unittest.TestCase):
             return notes_named(lines, rule), {(name, line) for name, line in lines if TEST_TARGET.search(line)}
 
         self.assertEqual(seen(), (messages, test_targets))
+        # `test-behaviour.sh inputs` reaches only the inputs block; the bare call reaches the suite.
+        journeys = "scripts/ci-installed-journeys.sh"
+        whole = (REPO / journeys).read_text().replace("scripts/test-behaviour.sh inputs", "scripts/test-behaviour.sh")
+        self.assertIn(("scripts/home-fixture-contracts-smoke.mjs", "docs"), seen(texts={journeys: whole})[0])
+        # Lines above the mode test run on every call, so a plant there is still seen.
+        behaviour = "scripts/test-behaviour.sh"
+        opening = SCRIPT_MODES[(behaviour, "inputs")]
+        for planted, found in (("cat docs/INSTALL.md", 0), ("cargo test --locked", 1)):
+            text = (REPO / behaviour).read_text().replace(opening, planted + "\n" + opening, 1)
+            self.assertIn((behaviour, "docs/INSTALL.md" if found == 0 else planted), seen(texts={behaviour: text})[found])
         reached = {name for name, _ in installed_app_lines(SOURCE)}
         self.assertLessEqual({"ci.yml", "scripts/setup-source-home.sh", "scripts/update-hop-compare.py", "scripts/check-release-musl.sh",
                               "scripts/ci-installed-journeys.py", "scripts/install-source-home-runtime.py"}, reached)

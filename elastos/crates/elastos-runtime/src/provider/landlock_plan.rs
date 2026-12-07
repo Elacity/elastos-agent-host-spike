@@ -857,9 +857,36 @@ fn query_abi() -> io::Result<u32> {
         Ok(abi as u32)
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 pub(super) fn kernel_abi() -> Result<u32, String> {
     query_abi().map_err(|_| NO_LANDLOCK.to_string())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static KERNEL_ABI_FOR_TEST: std::cell::RefCell<Option<Result<u32, String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn kernel_abi() -> Result<u32, String> {
+    KERNEL_ABI_FOR_TEST
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| query_abi().map_err(|_| NO_LANDLOCK.to_string()))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn with_kernel_abi_for_test<T>(
+    reported: Result<u32, String>,
+    body: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Result<u32, String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KERNEL_ABI_FOR_TEST.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(KERNEL_ABI_FOR_TEST.with(|slot| slot.replace(Some(reported))));
+    body()
 }
 
 #[cfg(all(test, not(target_os = "linux")))]

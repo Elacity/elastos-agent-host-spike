@@ -330,15 +330,16 @@ mod tests {
             }
             let controllen = if fd >= 0 { space } else { space + space };
             self.iovec.iov_len = payload;
-            self.hdr = libc::msghdr {
-                msg_name: std::ptr::null_mut(),
-                msg_namelen: 0,
-                msg_iov: &mut self.iovec,
-                msg_iovlen: 1,
-                msg_control: self.control.as_mut_ptr() as _,
-                msg_controllen: controllen as _,
-                msg_flags: 0,
-            };
+            // SAFETY: all-zero is a valid `libc::msghdr`, including musl's private padding fields.
+            let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+            hdr.msg_name = std::ptr::null_mut();
+            hdr.msg_namelen = 0;
+            hdr.msg_iov = &mut self.iovec;
+            hdr.msg_iovlen = 1;
+            hdr.msg_control = self.control.as_mut_ptr() as _;
+            hdr.msg_controllen = controllen as _;
+            hdr.msg_flags = 0;
+            self.hdr = hdr;
         }
 
         /// `true` when the received control space holds exactly one
@@ -350,12 +351,16 @@ mod tests {
                 // kernel wrote a header here: a previous call may have left
                 // bytes in this buffer.
                 let cmsg = libc::CMSG_FIRSTHDR(&self.hdr);
-                self.hdr.msg_controllen >= std::mem::size_of::<libc::cmsghdr>()
-                    && !cmsg.is_null()
-                    && (*cmsg).cmsg_level == libc::SOL_SOCKET
+                let controllen: usize = self.hdr.msg_controllen as _;
+                if controllen < std::mem::size_of::<libc::cmsghdr>() || cmsg.is_null() {
+                    return false;
+                }
+                let cmsg_len: usize = (*cmsg).cmsg_len as _;
+                let expected_len: usize =
+                    libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as _) as _;
+                (*cmsg).cmsg_level == libc::SOL_SOCKET
                     && (*cmsg).cmsg_type == libc::SCM_RIGHTS
-                    && (*cmsg).cmsg_len
-                        == libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as _) as usize
+                    && cmsg_len == expected_len
             }
         }
 

@@ -54,6 +54,12 @@ impl RunningVm {
             return Err(ElastosError::Compute("VM already started".into()));
         }
 
+        if !crosvm_bin.is_absolute() {
+            return Err(ElastosError::Compute(
+                "crosvm binary requires an absolute path".into(),
+            ));
+        }
+
         // Require KVM — no fallback
         if !std::path::Path::new("/dev/kvm").exists() {
             return Err(ElastosError::Compute(
@@ -185,11 +191,11 @@ impl RunningVm {
     /// Stop the VM gracefully (via `crosvm stop` or SIGTERM)
     pub async fn stop(&mut self) -> Result<()> {
         // Try `crosvm stop` via control socket first
-        let crosvm = self
+        if let Some(crosvm) = self
             .crosvm_bin
             .as_deref()
-            .unwrap_or_else(|| std::path::Path::new("crosvm"));
-        if self.socket_path.exists() {
+            .filter(|_| self.socket_path.exists())
+        {
             let output = tokio::process::Command::new(crosvm)
                 .arg("stop")
                 .arg(&self.socket_path)
@@ -320,6 +326,59 @@ impl Drop for RunningVm {
         }
         if let Some(ref network) = self.config.network {
             let _ = network.teardown();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn start_refuses_relative_crosvm_before_host_setup() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = CapsuleManifest {
+            schema: elastos_common::SCHEMA_V1.into(),
+            version: "0.1.0".into(),
+            name: "relative-crosvm-test".into(),
+            description: None,
+            author: None,
+            role: elastos_common::CapsuleRole::App,
+            capsule_type: elastos_common::CapsuleType::MicroVM,
+            runtime_abi: None,
+            bus_contract: None,
+            wit_world_sha256: None,
+            execution: None,
+            projections: Vec::new(),
+            window_policy: None,
+            model_content: None,
+            entrypoint: "rootfs.ext4".into(),
+            requires: Vec::new(),
+            provides: None,
+            authority: None,
+            agent: None,
+            asks: Vec::new(),
+            capabilities: Vec::new(),
+            interfaces: Vec::new(),
+            resources: Default::default(),
+            permissions: Default::default(),
+            microvm: None,
+            providers: None,
+            icon: None,
+            viewer: None,
+            signature: None,
+        };
+        let config = VmConfig::from_manifest(&manifest, root.path(), &root.path().join("kernel"));
+        let socket = root.path().join("sockets/vm.sock");
+        let mut vm = RunningVm::new(config, manifest, socket.clone());
+        for path in ["crosvm", "bin/crosvm", "./crosvm", ""] {
+            let error = vm.start(std::path::Path::new(path)).await.unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("crosvm binary requires an absolute path"));
+            assert!(vm.process.is_none());
+            assert!(vm.crosvm_bin.is_none());
+            assert!(!socket.parent().unwrap().exists());
         }
     }
 }
