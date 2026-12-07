@@ -116,7 +116,7 @@ pub(crate) const CANNOT_READ: &str = "agent file cannot be read";
 pub(crate) const DOES_NOT_PARSE: &str = "agent file does not parse";
 pub(crate) const CANNOT_WRITE: &str = "agent file cannot be written";
 pub(crate) const SIGN_IN_CANNOT_READ: &str = "sign-in file cannot be read";
-const LOCK_NOT_FREE: &str = "agent file lock is not free";
+pub(crate) const LOCK_NOT_FREE: &str = "agent file lock is not free";
 #[cfg(unix)]
 pub(crate) const HEAL_LOCK_WAIT: Duration = Duration::from_millis(200);
 /// Charge, spend, and standing checks wait this long for the agent file lock.
@@ -665,6 +665,30 @@ impl Drop for WriteLock {
     }
 }
 
+thread_local! {
+    static SERIALIZED_BUDGET_RECORD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The caller owns the budget's Home mutex while this thread-bound guard lives.
+/// Its record take waits for short-lived probes instead of using their fallback.
+pub(crate) struct SerializedBudgetRecord {
+    previous: bool,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+pub(crate) fn serialize_budget_record() -> SerializedBudgetRecord {
+    SerializedBudgetRecord {
+        previous: SERIALIZED_BUDGET_RECORD.with(|flag| flag.replace(true)),
+        _thread: std::marker::PhantomData,
+    }
+}
+
+impl Drop for SerializedBudgetRecord {
+    fn drop(&mut self) {
+        SERIALIZED_BUDGET_RECORD.with(|flag| flag.set(self.previous));
+    }
+}
+
 fn charge_lock_already_waited() -> bool {
     CHARGE_LOCK_WAITED.with(Cell::get)
 }
@@ -735,8 +759,9 @@ fn lock_the_agents_file(path: &Path, wait: Option<Duration>) -> anyhow::Result<F
     use std::os::unix::fs::MetadataExt;
     use std::time::Instant;
     let deadline = wait.map(|wait| Instant::now() + wait);
-    for _ in 0..AGENT_LOCK_IDENTITY_TRIES {
-        if deadline.is_some_and(|end| Instant::now() >= end) {
+    for attempt in 0..AGENT_LOCK_IDENTITY_TRIES {
+        // A zero wait still makes one immediate, identity-checked attempt.
+        if attempt != 0 && deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(Named(LOCK_NOT_FREE).into());
         }
         let file = open_agent_lock_file(path)?;
@@ -812,9 +837,13 @@ fn acquire_agent_lock_for(
         crate::auth_state_files::ensure_regular_auth_parent(data_dir, parent)?;
     }
     // The 2s wait ran outside the mutex. Retry briefly so another caller can leave the lock.
-    let wait = match (charge_lock_already_waited(), wait) {
-        (true, Some(_)) => Some(Duration::from_millis(500)),
-        (_, kept) => kept,
+    let wait = if SERIALIZED_BUDGET_RECORD.with(Cell::get) {
+        None
+    } else {
+        match (charge_lock_already_waited(), wait) {
+            (true, Some(_)) => Some(Duration::from_millis(500)),
+            (_, kept) => kept,
+        }
     };
     let file = lock_the_agents_file(&path, wait)?;
     let temporary_lock = if absent && !create_when_absent {
@@ -1159,11 +1188,23 @@ fn agent_of<'a>(
 /// This does not take the process mutex, so the wait cannot pin the file lock
 /// while another caller holds that mutex. The budget mutex is still free.
 pub(crate) fn wait_agent_file_lock(data_dir: &Path) -> Result<ChargeLockWaited, &'static str> {
+    probe_agent_file_lock(data_dir, CHARGE_LOCK_WAIT)
+}
+
+pub(crate) fn try_agent_file_lock(data_dir: &Path) -> Result<ChargeLockWaited, &'static str> {
+    probe_agent_file_lock(data_dir, Duration::ZERO)
+}
+
+fn probe_agent_file_lock(
+    data_dir: &Path,
+    wait: Duration,
+) -> Result<ChargeLockWaited, &'static str> {
     if !build_allows_for_home(data_dir) {
         return Ok(ChargeLockWaited::idle());
     }
     #[cfg(not(unix))]
     {
+        let _ = wait;
         return Err(WINDOWS_AGENT_FILE);
     }
     #[cfg(unix)]
@@ -1174,8 +1215,7 @@ pub(crate) fn wait_agent_file_lock(data_dir: &Path) -> Result<ChargeLockWaited, 
             crate::auth_state_files::ensure_regular_auth_parent(data_dir, parent)
                 .map_err(|err| reason_of(&err))?;
         }
-        let lock =
-            lock_the_agents_file(&path, Some(CHARGE_LOCK_WAIT)).map_err(|err| reason_of(&err))?;
+        let lock = lock_the_agents_file(&path, Some(wait)).map_err(|err| reason_of(&err))?;
         release_probe_lock(&records, &path, lock);
         Ok(ChargeLockWaited::arm())
     }
@@ -1407,6 +1447,8 @@ fn write(
         return Ok(());
     }
     if operation == Operation::Charge {
+        #[cfg(all(test, unix))]
+        crate::model_budget::pause_charge_write_for_test();
         let bytes = serde_json::to_vec_pretty(after)?;
         let digest = hex::encode(Sha256::digest(&bytes));
         let total = after

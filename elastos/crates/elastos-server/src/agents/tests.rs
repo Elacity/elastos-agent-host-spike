@@ -181,7 +181,7 @@ pub(crate) fn note_agent_lock_wait(elapsed: std::time::Duration) {
     LOCK_WAIT.with(|slot| slot.set(Some(elapsed)));
 }
 
-fn take_agent_lock_wait() -> Option<std::time::Duration> {
+pub(crate) fn take_agent_lock_wait() -> Option<std::time::Duration> {
     LOCK_WAIT.with(|slot| slot.take())
 }
 

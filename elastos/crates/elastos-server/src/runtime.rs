@@ -2520,9 +2520,10 @@ impl Runtime {
         self.set_plant_dir_for_test(&data_dir);
         let budget = self.model_budget.clone();
         let budget_home = data_dir.clone();
-        tokio::task::spawn_blocking(move || budget.bind_home(budget_home))
-            .await
-            .expect("model budget Home binding worker failed");
+        if let Err(err) = tokio::task::spawn_blocking(move || budget.bind_home(budget_home)).await {
+            tracing::error!(%err, "model budget Home binding worker failed");
+            self.model_budget.mark_bind_failed();
+        }
         // A detached activation's end settles through this pair, so it is held
         // from here rather than read again at the end.
         *self
@@ -6316,6 +6317,51 @@ pub(crate) mod tests {
             )
             .await;
         assert_eq!(runtime.model_budget.bound_home_for_test(), Some(data_dir));
+    }
+
+    #[tokio::test]
+    async fn registry_budget_bind_worker_panic_refuses_model_work() {
+        use crate::model_budget::{AgentKey, Refusal, RunKey, HOME_BIND_FAILED};
+        let (runtime, home) = test_runtime().await;
+        let agent = AgentKey::for_test("agent:bind-panic");
+        runtime.model_budget.open(&agent, 100).unwrap();
+        runtime.model_budget.arm_bind_home_panic_for_test();
+        let audit = Arc::new(AuditLog::new());
+        let capabilities = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit.clone(),
+            Arc::new(MetricsManager::new()),
+        ));
+        let pending =
+            Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit));
+        runtime
+            .set_provider_registry(
+                Arc::new(ProviderRegistry::new()),
+                capabilities,
+                pending,
+                home.path().join("home"),
+            )
+            .await;
+        let run = RunKey::of(
+            &elastos_model_contract::RuntimeCreateBinding {
+                schema: "elastos.runtime.create/v1".into(),
+                principal_id: "agent:bind-panic".into(),
+                session_id: "instance:1".into(),
+                capsule_id: "pkg:agent-host".into(),
+                grant_id: "cap:1".into(),
+                request_id: "request:bind-panic".into(),
+                offer_id: "offer:fixture".into(),
+                operation: "runs_create".into(),
+                input_hash: "sha256:00".into(),
+            },
+            "sha256:revision",
+        );
+        let refused = Err(Refusal::Record(HOME_BIND_FAILED));
+        assert_eq!(runtime.model_budget.open(&agent, 100), refused);
+        assert_eq!(
+            runtime.model_budget.reserve(&agent, &run, 1),
+            Err(Refusal::Record(HOME_BIND_FAILED))
+        );
     }
 
     #[cfg(unix)]

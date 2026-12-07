@@ -11,10 +11,10 @@
 //! **Hold-only.** A reservation is charged once and never returns: no refund and
 //! no settle (design §5 "No refund"), so an agent that keeps running drains its
 //! ceiling and a cancel or unknown outcome keeps its hold. A bound Home stores
-//! that total on the agent record in blocks: open reads it under the agents
-//! lock, and charge writes one block under the agent lock. open replaces the
-//! ceiling, including with a smaller one, and never lowers what is held or
-//! charged. `held` can lag other Runtimes; the store refuses.
+//! that total on the agent record in blocks. Reads and charges share a per-Home
+//! record mutex before the file lock; existing accounts take their lock first.
+//! open replaces the ceiling, including with a smaller one, and never lowers
+//! what is held or charged. `held` can lag other Runtimes; the store refuses.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -231,8 +231,57 @@ type ChargeGate = (
     std::sync::Arc<std::sync::Barrier>,
 );
 
+pub(crate) const HOME_BIND_FAILED: &str = "model budget Home binding failed";
+
+#[derive(Debug, Default)]
+enum HomeBinding {
+    #[default]
+    Unbound,
+    Bound(PathBuf),
+    Failed,
+}
+
+static HOME_BUDGET_RECORD_OP: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
+
+fn home_record_lock(dir: &Path) -> std::sync::MutexGuard<'static, ()> {
+    crate::auth_state_files::home_mutex(&HOME_BUDGET_RECORD_OP, dir)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+struct HomeRecordOperation {
+    _serialized: crate::agents::SerializedBudgetRecord,
+    _probe: crate::agents::ChargeLockWaited,
+    _home: std::sync::MutexGuard<'static, ()>,
+}
+
+/// An expired probe can have waited on this process's current record write.
+/// After that Home operation finishes, one immediate recheck settles the probe.
+/// An external lock that is still held keeps its original refusal and bound.
+fn home_record_operation(
+    dir: &Path,
+    probe: Result<crate::agents::ChargeLockWaited, &'static str>,
+) -> Result<HomeRecordOperation, Refusal> {
+    if let Err(reason) = &probe {
+        if *reason != crate::agents::LOCK_NOT_FREE {
+            return Err(Refusal::Record(reason));
+        }
+    }
+    let home = home_record_lock(dir);
+    let probe = match probe {
+        Ok(probe) => probe,
+        Err(_) => crate::agents::try_agent_file_lock(dir).map_err(Refusal::Record)?,
+    };
+    Ok(HomeRecordOperation {
+        _serialized: crate::agents::serialize_budget_record(),
+        _probe: probe,
+        _home: home,
+    })
+}
+
 /// Each agent owns one account lock. The map lock only finds or inserts that
-/// account; file reads, lock waits, and writes run with the account lock alone.
+/// account. Existing accounts keep their lock across the external file-lock
+/// probe. Record operations then take the Home mutex and the file lock.
 #[derive(Debug, Default)]
 pub(crate) struct ModelBudget {
     #[cfg(test)]
@@ -240,9 +289,11 @@ pub(crate) struct ModelBudget {
     #[cfg(test)]
     pub(crate) before_open: Mutex<Option<std::sync::Arc<FileGate>>>,
     agents: Mutex<HashMap<String, Arc<Mutex<Account>>>>,
-    home: Mutex<Option<PathBuf>>,
+    home: Mutex<HomeBinding>,
     #[cfg(test)]
-    after_open_read: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    bind_home_panic: std::sync::atomic::AtomicBool,
+    #[cfg(all(test, unix))]
+    after_probe: Mutex<Option<Arc<std::sync::Barrier>>>,
     #[cfg(test)]
     pub(crate) before_charge: Mutex<Option<ChargeGate>>,
     /// Test-only: a planted check-then-add calls `after_read_gate` between its
@@ -263,12 +314,31 @@ pub(crate) struct FileGate {
 fn pause_file_step(slot: &Mutex<Option<Arc<FileGate>>>) {
     let gate = slot.lock().unwrap_or_else(PoisonError::into_inner).clone();
     if let Some(gate) = gate {
-        let _ = gate.entered.send(());
-        gate.release
+        gate.pause();
+    }
+}
+
+#[cfg(test)]
+impl FileGate {
+    fn pause(&self) {
+        let _ = self.entered.send(());
+        self.release
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("bounded file step release");
+    }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static CHARGE_WRITE_GATE: std::cell::RefCell<Option<Arc<FileGate>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn pause_charge_write_for_test() {
+    if let Some(gate) = CHARGE_WRITE_GATE.with(|slot| slot.borrow_mut().take()) {
+        gate.pause();
     }
 }
 
@@ -348,8 +418,8 @@ pub(crate) fn block_charge(memory: (u64, u64), stored: u64, run: u64, ceiling: u
     raised.ok_or((drawn, charged))
 }
 
-/// The budget mutex comes before the agent file lock. This refuses the
-/// reverse: the agent file lock is already held on this thread.
+/// Account and Home record mutexes precede the agent file lock. This refuses
+/// the reverse: the agent file lock is already held on this thread.
 fn refuse_agent_lock_first() -> Result<(), Refusal> {
     if crate::agents::agent_file_lock_held() {
         Err(Refusal::Record(crate::agents::LOCK_ORDER))
@@ -363,44 +433,58 @@ impl ModelBudget {
         Self::default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn arm_bind_home_panic_for_test(&self) {
+        self.bind_home_panic
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(crate) fn bind_home(&self, data_dir: PathBuf) {
+        #[cfg(test)]
+        assert!(
+            !self
+                .bind_home_panic
+                .swap(false, std::sync::atomic::Ordering::SeqCst),
+            "planted Home binding panic"
+        );
         #[cfg(test)]
         pause_file_step(&self.before_bind_home);
         // The managed runtime's copy of this call writes nothing.
         if !crate::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
             let _ = crate::agents::raise_spend_file_to_signed_floor(&data_dir);
         }
-        *self.home.lock().unwrap_or_else(PoisonError::into_inner) = Some(data_dir);
+        *self.home.lock().unwrap_or_else(PoisonError::into_inner) = HomeBinding::Bound(data_dir);
     }
 
-    fn home_dir(&self) -> Option<PathBuf> {
-        self.home
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    pub(crate) fn mark_bind_failed(&self) {
+        *self.home.lock().unwrap_or_else(PoisonError::into_inner) = HomeBinding::Failed;
+    }
+
+    fn home_dir(&self) -> Result<Option<PathBuf>, Refusal> {
+        match &*self.home.lock().unwrap_or_else(PoisonError::into_inner) {
+            HomeBinding::Unbound => Ok(None),
+            HomeBinding::Bound(dir) => Ok(Some(dir.clone())),
+            HomeBinding::Failed => Err(Refusal::Record(HOME_BIND_FAILED)),
+        }
     }
 
     /// Sets the ceiling. A smaller ceiling replaces that number and does not
-    /// lower what is already held or charged. The stored spend is read under
-    /// the agents lock. A failed read opens nothing.
+    /// lower what is already held or charged. An existing account keeps its
+    /// lock across the stored spend read. A failed read opens nothing.
     pub(crate) fn open(&self, agent: &AgentKey, ceiling: u64) -> Result<(), Refusal> {
         #[cfg(test)]
         pause_file_step(&self.before_open);
         refuse_agent_lock_first()?;
-        let home = self.home_dir();
-        let _waited = match home.as_deref() {
-            Some(dir) => Some(crate::agents::wait_agent_file_lock(dir).map_err(Refusal::Record)?),
-            None => None,
-        };
+        let home = self.home_dir()?;
         let load = || -> Result<Option<(String, u64)>, Refusal> {
             let loaded = match home.as_deref() {
-                Some(dir) => Some(model_spend(dir, agent.principal()).map_err(Refusal::Record)?),
+                Some(dir) => {
+                    let probe = crate::agents::wait_agent_file_lock(dir);
+                    let _record = home_record_operation(dir, probe)?;
+                    Some(model_spend(dir, agent.principal()).map_err(Refusal::Record)?)
+                }
                 None => None,
             };
-            #[cfg(test)]
-            if let Some(read) = self.after_open_read.lock().unwrap().clone() {
-                let _ = read.send(());
-            }
             Ok(loaded)
         };
         let apply = |account: &mut Account, loaded: Option<(String, u64)>| {
@@ -465,11 +549,7 @@ impl ModelBudget {
         offer_id: Option<&str>,
     ) -> Result<Hold, Refusal> {
         refuse_agent_lock_first()?;
-        let home = self.home_dir();
-        let _waited = match home.as_deref() {
-            Some(dir) => Some(crate::agents::wait_agent_file_lock(dir).map_err(Refusal::Record)?),
-            None => None,
-        };
+        let home = self.home_dir()?;
         let account = self
             .agents
             .lock()
@@ -478,6 +558,16 @@ impl ModelBudget {
             .cloned()
             .ok_or(Refusal::UnknownAgent)?;
         let mut account = account.lock().unwrap_or_else(PoisonError::into_inner);
+        // One agent's probes and writes share its account lock. Other agents
+        // can still finish their external-lock waits together.
+        let probe = home.as_deref().map(crate::agents::wait_agent_file_lock);
+        #[cfg(all(test, unix))]
+        {
+            let barrier = self.after_probe.lock().unwrap().clone();
+            if let Some(barrier) = barrier {
+                barrier.wait();
+            }
+        }
         #[cfg(test)]
         {
             let hook = self.before_charge.lock().unwrap().clone();
@@ -488,6 +578,10 @@ impl ModelBudget {
                 }
             }
         }
+        let _record = probe
+            .zip(home.as_deref())
+            .map(|(probe, dir)| home_record_operation(dir, probe))
+            .transpose()?;
         if run.principal != agent.0 {
             return Err(Refusal::RunForOtherAgent);
         }
@@ -559,7 +653,7 @@ impl ModelBudget {
 
     #[cfg(test)]
     pub(crate) fn bound_home_for_test(&self) -> Option<PathBuf> {
-        self.home_dir()
+        self.home_dir().ok().flatten()
     }
 
     #[cfg(test)]
@@ -953,8 +1047,6 @@ mod tests {
             std::thread::spawn(move || budget.reserve(&key, &run_key(&agent, "before-reopen"), 10))
         };
         entered.wait();
-        let (read_tx, read_rx) = std::sync::mpsc::channel();
-        *budget.after_open_read.lock().unwrap() = Some(read_tx);
         let (open_tx, open_rx) = std::sync::mpsc::sync_channel(1);
         let (go_tx, go_rx) = std::sync::mpsc::sync_channel(1);
         go_tx.send(()).unwrap();
@@ -970,9 +1062,6 @@ mod tests {
         open_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("reopen entered open");
-        // An eager read signals before A writes. A serialized read waits for
-        // A's account lock; the short bound then releases A and lets it finish.
-        let _ = read_rx.recv_timeout(std::time::Duration::from_millis(150));
         release.wait();
         reserve.join().unwrap().unwrap();
         reopen.join().unwrap().unwrap();
@@ -1022,8 +1111,8 @@ mod tests {
             .is_ok());
     }
 
-    /// Two agents charge together. Each spend lands. A held file lock does not
-    /// keep the budget mutex, so the second agent is not stuck behind the first.
+    /// Two agents charge together. Each spend lands. External file-lock waits
+    /// precede the account and Home mutexes, so the two waits overlap.
     #[cfg(unix)]
     #[test]
     fn two_agents_charging_at_once_both_succeed() {
@@ -1039,15 +1128,22 @@ mod tests {
         let run = |budget: Arc<ModelBudget>, key: AgentKey, agent: String, start: Arc<Barrier>| {
             std::thread::spawn(move || {
                 start.wait();
-                budget
-                    .reserve(&key, &run_key(&agent, "together"), 10)
-                    .is_ok()
+                let result = budget.reserve(&key, &run_key(&agent, "together"), 10);
+                (result, crate::agents::tests::take_agent_lock_wait())
             })
         };
         let left = run(budget.clone(), key_a.clone(), first.clone(), start.clone());
         let right = run(budget.clone(), key_b.clone(), second.clone(), start);
-        assert!(left.join().unwrap());
-        assert!(right.join().unwrap());
+        let left = left.join().unwrap();
+        let right = right.join().unwrap();
+        assert!(
+            left.0.is_ok(),
+            "first charge and last file-lock wait: {left:?}"
+        );
+        assert!(
+            right.0.is_ok(),
+            "second charge and last file-lock wait: {right:?}"
+        );
         assert!(stored_spent(dir.path(), &first) >= 10);
         assert!(stored_spent(dir.path(), &second) >= 10);
 
@@ -1084,6 +1180,110 @@ mod tests {
             "one agent's lock wait held up the other: {took:?}"
         );
         drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_record_mutex_shares_aliases_and_leaves_other_homes_free() {
+        let home = tempfile::tempdir().unwrap();
+        let aliases = tempfile::tempdir().unwrap();
+        let alias = aliases.path().join("same-home");
+        std::os::unix::fs::symlink(home.path(), &alias).unwrap();
+        let held = home_record_lock(home.path());
+        let alias_lock = crate::auth_state_files::home_mutex(&HOME_BUDGET_RECORD_OP, &alias);
+        assert!(matches!(
+            alias_lock.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        let other_lock =
+            crate::auth_state_files::home_mutex(&HOME_BUDGET_RECORD_OP, aliases.path());
+        assert!(other_lock.try_lock().is_ok());
+        drop(held);
+        assert!(alias_lock.try_lock().is_ok());
+    }
+
+    /// Both probes finish before A holds the record lock. B must wait for A's
+    /// write, even when the write lasts longer than the post-probe fallback.
+    #[cfg(unix)]
+    #[test]
+    fn two_budgets_charging_one_home_wait_for_the_gated_record_write() {
+        let (dir, owner, first) = planted_agent();
+        let second = crate::agents::tests::plant_another_dispatch(dir.path(), &owner, "gated-b");
+        let (a, key_a) = opened_on(dir.path(), &first, 100);
+        let (b, key_b) = opened_on(dir.path(), &second, 100);
+        let probes = Arc::new(Barrier::new(3));
+        *a.after_probe.lock().unwrap() = Some(probes.clone());
+        *b.after_probe.lock().unwrap() = Some(probes.clone());
+        let b_entered = Arc::new(Barrier::new(2));
+        let b_release = Arc::new(Barrier::new(2));
+        *b.before_charge.lock().unwrap() =
+            Some((second.clone(), b_entered.clone(), b_release.clone()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let gate = Arc::new(FileGate {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let left = std::thread::spawn(move || {
+            CHARGE_WRITE_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
+            a.reserve(&key_a, &run_key(&first, "gated-a"), 10)
+        });
+        let right = std::thread::spawn(move || b.reserve(&key_b, &run_key(&second, "gated-b"), 10));
+        probes.wait();
+        b_entered.wait();
+        let entered = entered_rx.recv_timeout(std::time::Duration::from_secs(5));
+        b_release.wait();
+        // A is inside WriteLock; B has passed its probe and can try the write.
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let _ = release_tx.send(());
+        let left = left.join().unwrap();
+        let right = right.join().unwrap();
+        entered.expect("A held the record lock");
+        assert_eq!(left, Ok(Hold { tokens: 10 }));
+        assert_eq!(right, Ok(Hold { tokens: 10 }));
+    }
+
+    /// A write by this Home can outlast the external-lock probe. Its queued
+    /// charge succeeds after release; a probe timeout alone cannot refuse it.
+    #[cfg(unix)]
+    #[test]
+    fn charge_rechecks_after_own_home_write_outlasts_the_probe() {
+        let (dir, owner, first) = planted_agent();
+        let second =
+            crate::agents::tests::plant_another_dispatch(dir.path(), &owner, "long-write-b");
+        let (a, key_a) = opened_on(dir.path(), &first, 100);
+        let (b, key_b) = opened_on(dir.path(), &second, 100);
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let gate = Arc::new(FileGate {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let left = std::thread::spawn(move || {
+            CHARGE_WRITE_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
+            a.reserve(&key_a, &run_key(&first, "long-write-a"), 10)
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let right = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = b.reserve(&key_b, &run_key(&second, "long-write-b"), 10);
+            let _ = done_tx.send(());
+            result
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let early = done_rx.recv_timeout(std::time::Duration::from_millis(2300));
+        let _ = release_tx.send(());
+        let left = left.join().unwrap();
+        let right = right.join().unwrap();
+        assert_eq!(left, Ok(Hold { tokens: 10 }));
+        assert_eq!(right, Ok(Hold { tokens: 10 }));
+        assert!(early.is_err(), "B finished while A held the record lock");
     }
 
     /// Two opens in two Runtimes share the lock. The stale memory does not admit.
@@ -1634,18 +1834,24 @@ mod tests {
                 let (budget, start, key) = (budget.clone(), start.clone(), key.clone());
                 std::thread::spawn(move || {
                     start.wait();
-                    budget
-                        .reserve(&key, &run_key(key.principal(), &i.to_string()), 10)
-                        .is_ok()
+                    budget.reserve(&key, &run_key(key.principal(), &i.to_string()), 10)
                 })
             })
             .collect();
-        let won = racers
+        let results: Vec<_> = racers
             .into_iter()
             .map(|racer| racer.join().unwrap())
-            .filter(|ok| *ok)
-            .count();
-        assert_eq!(won, 4, "four holds of ten fill the ceiling exactly");
+            .collect();
+        let won = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(
+            won, 4,
+            "four holds of ten fill the ceiling exactly: {results:?}"
+        );
+        for result in results {
+            if let Err(refusal) = result {
+                assert_eq!(refusal, over_cap(10, 40, 40));
+            }
+        }
         assert_eq!(stored_spent(dir.path(), &agent), 40);
         assert_eq!(
             budget.reserve(&key, &run_key(&agent, "over"), 1),
