@@ -31,7 +31,7 @@ while :; do
     j=$(gh api "repos/$R/actions/runs/$id/jobs?per_page=100&filter=all" --jq ".jobs[] | select(.runner_name == \"studio1-$N\") | .name" 2>>$LOG) \
       || { bad="audit read failed for run $id"; break; }
     [ -z "$j" ] && continue
-    case "$ev|$br" in "merge_group|gh-readonly-queue/spike/agent-host/"*) ;; *) bad="run $id ($ev on $br) job $j";; esac
+    case "$ev|$br" in "merge_group|gh-readonly-queue/spike/agent-host/pr-"*) ;; *) bad="run $id ($ev on $br) job $j";; esac
   done <<< "$runs"
   [ -n "$bad" ] && { echo "$(date '+%d %b %H:%M') ALERT CTO: SECURITY: Studio runner studio1-$N audit failed: $bad. Loop paused." >> $A; touch $M/PAUSE; }
   sleep 5
