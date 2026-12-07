@@ -1187,23 +1187,18 @@ mod tests {
     #[test]
     fn relative_cargo_home_stays_at_the_caller() {
         let _guard = build_lock();
+        let caller = std::env::current_dir().unwrap();
+        let canonical = caller.canonicalize().unwrap();
         let home =
             super::cargo_home_for_with("/home/build", Some("relative-cache".into())).unwrap();
-        assert_eq!(
-            Path::new(&home),
-            std::env::current_dir().unwrap().join("relative-cache")
-        );
-        let caller = std::env::current_dir().unwrap();
+        assert_eq!(Path::new(&home), canonical.join("relative-cache"));
         let relative = Path::new("..")
             .join(caller.file_name().unwrap())
             .join("relative-cache");
         let home =
             super::cargo_home_for_with("/home/build", Some(relative.to_str().unwrap().into()))
                 .unwrap();
-        assert_eq!(
-            Path::new(&home),
-            caller.canonicalize().unwrap().join("relative-cache")
-        );
+        assert_eq!(Path::new(&home), canonical.join("relative-cache"));
     }
 
     #[test]

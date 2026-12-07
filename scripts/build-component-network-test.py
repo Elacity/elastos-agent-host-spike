@@ -176,6 +176,85 @@ else:
                                          str(ROOT / capsule)], cwd=scratch, env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_bus_v1_relative_target_and_cargo_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp).resolve()
+            (scratch / "cache-parent").mkdir()
+            (scratch / "source-alias").symlink_to(ROOT, target_is_directory=True)
+            (scratch / "capsule-alias").symlink_to(ROOT / "lab/agent-conformance/probe", target_is_directory=True)
+            stub = scratch / "cargo"
+            stub.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+manifest = args[args.index('--manifest-path') + 1]
+if args[0] == 'metadata':
+    print(json.dumps({'packages': [{'manifest_path': manifest, 'source': None,
+          'targets': [{'crate_types': ['cdylib'], 'name': 'guest'}]}]}))
+elif args[0] == 'build':
+    caller = pathlib.Path.cwd()
+    assert os.environ['CARGO_HOME'] == str(caller / 'asm-cache')
+    assert os.environ['CARGO_TARGET_DIR'] == str(caller / 'asm')
+    assert '--remap-path-prefix=' + str(caller / 'asm-cache') + '=/cargo' in os.environ['RUSTFLAGS']
+    core = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'wasm32-unknown-unknown/release/guest.wasm'
+    core.parent.mkdir(parents=True, exist_ok=True)
+    core.write_bytes(bytes.fromhex('0061736d01000000'))
+elif args[0] == 'run':
+    core, component = args[args.index('--') + 1:]
+    leak = os.environ.get('LEAK_ROOT')
+    pathlib.Path(component).write_bytes(pathlib.Path(core).read_bytes() +
+        (os.environ[leak].encode() if leak else b''))
+''')
+            stub.chmod(0o755)
+            env = dict(os.environ, CARGO_BIN=str(stub), CARGO_TARGET_DIR="asm",
+                       CARGO_HOME="cache-parent/../asm-cache", COMPONENT_CAPSULE_OUT_DIR="out",
+                       ROOT_ALIAS=str(scratch / "source-alias"), CAPSULE_ALIAS=str(scratch / "capsule-alias"))
+            for leak in (None, "CARGO_TARGET_DIR", "CARGO_HOME", "ROOT_ALIAS", "CAPSULE_ALIAS"):
+                with self.subTest(leak=leak):
+                    if leak:
+                        env['LEAK_ROOT'] = leak
+                    result = subprocess.run(["/bin/bash", str(scratch / "source-alias/scripts/build-component-capsule.sh"),
+                        str(scratch / "capsule-alias")], cwd=scratch, env=env,
+                        capture_output=True, text=True)
+                    if leak:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("contains an unremapped host path", result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual((scratch / "out/agent-conformance-probe.component.wasm").read_bytes(),
+                                         b"\x00asm\x01\x00\x00\x00")
+
+    def test_bus_v2_verifies_local_wit_file(self):
+        import shutil
+        for fault in ("modified", "missing", "symlink", "extra", "directory-symlink", "fifo", "large"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                capsule = Path(tmp) / "documents"
+                capsule.mkdir()
+                for name in ("capsule.json", "Cargo.toml"):
+                    shutil.copy(ROOT / "capsules/documents" / name, capsule / name)
+                shutil.copytree(ROOT / "capsules/documents/wit", capsule / "wit")
+                wit = capsule / "wit/elastos-bus-v2.wit"
+                if fault == "modified":
+                    wit.write_bytes(wit.read_bytes() + b"tampered")
+                elif fault == "extra":
+                    (wit.parent / "extra").touch()
+                elif fault == "directory-symlink":
+                    wit.parent.rename(capsule / "real-wit")
+                    (capsule / "wit").symlink_to(capsule / "real-wit", target_is_directory=True)
+                else:
+                    wit.unlink()
+                    if fault == "symlink":
+                        wit.symlink_to(ROOT / "elastos/wit-bus-v2/elastos-bus-v2.wit")
+                    elif fault == "fifo":
+                        os.mkfifo(wit)
+                    elif fault == "large":
+                        with wit.open("wb") as output:
+                            output.truncate(1024 * 1024 * 1024)
+                result = subprocess.run(["/bin/bash", str(ROOT / "scripts/build-component-capsule.sh"),
+                    str(capsule)], env=dict(os.environ, CARGO_BIN="/usr/bin/false"),
+                    capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("local Bus v2 WIT", result.stderr)
+
     def test_bus_v2_caller_paths_home_and_encoded_flags(self):
         for home, relative, linked_output in ((None, True, False), ("", True, False), ("home with spaces", True, False), (None, False, False), ("", False, False), ("home with spaces", False, False), (None, True, True)):
             with self.subTest(home=home, relative=relative, linked_output=linked_output), tempfile.TemporaryDirectory() as tmp:

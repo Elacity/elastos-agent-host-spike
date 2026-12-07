@@ -5,7 +5,9 @@ read_build_meta() {
     python3 - "$MANIFEST" "$ROOT" <<'PY'
 import hashlib
 import json
+import os
 import pathlib
+import stat
 import sys
 
 manifest_path = pathlib.Path(sys.argv[1])
@@ -32,10 +34,29 @@ if pathlib.PurePosixPath(entrypoint).is_absolute() or ".." in pathlib.PurePosixP
     raise SystemExit("component entrypoint must stay within the capsule directory")
 
 wit_path = wits[contract]
-wit_hash = hashlib.sha256(wit_path.read_bytes()).hexdigest()
+wit_bytes = wit_path.read_bytes()
+wit_hash = hashlib.sha256(wit_bytes).hexdigest()
 declared = manifest.get("wit_world_sha256")
 if declared != wit_hash:
     raise SystemExit(f"manifest wit_world_sha256 {declared!r} does not match {wit_hash} for {contract}")
+
+if contract == "elastos:bus@2.0.0":
+    try:
+        directory = os.open(manifest_path.parent / "wit", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if os.listdir(directory) != ["elastos-bus-v2.wit"]:
+                raise ValueError("wit/ must contain only elastos-bus-v2.wit")
+            fd = os.open("elastos-bus-v2.wit", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+                         dir_fd=directory)
+            with os.fdopen(fd, "rb") as local_wit:
+                if not stat.S_ISREG(os.fstat(local_wit.fileno()).st_mode):
+                    raise ValueError("WIT entry must be a regular file")
+                if local_wit.read(len(wit_bytes) + 1) != wit_bytes:
+                    raise ValueError("WIT bytes differ from the Bus v2 contract")
+        finally:
+            os.close(directory)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"local Bus v2 WIT: {error}")
 
 print(f"{entrypoint}\t{contract}")
 
@@ -152,16 +173,22 @@ IFS=$'\t' read -r ENTRYPOINT BUS_CONTRACT <<< "$BUILD_META"
     echo "missing component entrypoint or bus contract" >&2; exit 1;
 }
 
-# Resolve caller-owned paths before the Bus v2 build enters its source workspace.
+# Resolve caller-owned paths for both Bus contracts before building.
 caller_path() {
-    case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$CALLER_DIR" "$1" ;; esac
+    case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "${CALLER_DIR%/}" "$1" ;; esac
 }
 BUILD_HOME="$(resolve_build_home)"
+CARGO_HOME="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' \
+    "$(caller_path "${CARGO_HOME:-$BUILD_HOME/.cargo}")")"
+export CARGO_HOME
+for variable in COMPONENT_CAPSULE_OUT_DIR CARGO_TARGET_DIR; do
+    value="${!variable:-}"
+    if [[ -n "$value" ]]; then
+        printf -v "$variable" '%s' "$(caller_path "$value")"
+    fi
+done
 if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
     export HOME="$BUILD_HOME"
-    CARGO_HOME="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' \
-        "$(caller_path "${CARGO_HOME:-$BUILD_HOME/.cargo}")")"
-    export CARGO_HOME
     for variable in CARGO_BIN RUSTC_BIN RUNTIME ELASTOS; do
         value="${!variable:-}"
         if [[ "$value" == */* ]]; then
@@ -174,12 +201,6 @@ if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
             [[ -n "$value" && -f "$value" && -x "$value" ]] || {
                 echo "$variable must name an executable builder" >&2; exit 1;
             }
-        fi
-    done
-    for variable in COMPONENT_CAPSULE_OUT_DIR CARGO_TARGET_DIR; do
-        value="${!variable:-}"
-        if [[ -n "$value" ]]; then
-            printf -v "$variable" '%s' "$(caller_path "$value")"
         fi
     done
 fi
@@ -355,15 +376,20 @@ artifact = pathlib.Path(sys.argv[1])
 data = artifact.read_bytes()
 import json
 metadata = json.loads(pathlib.Path(sys.argv[-2]).read_text())
-roots = list(sys.argv[2:-2])
-roots += [str(pathlib.Path(package["manifest_path"]).parent)
+raw_roots = list(sys.argv[2:-2])
+raw_roots += [str(pathlib.Path(package["manifest_path"]).parent)
           for package in metadata["packages"] if package["source"] is None]
-roots += [str(pathlib.Path(root).resolve()) for root in roots]
+import os
+roots = set()
+for root in raw_roots:
+    if os.path.isabs(root) and len(pathlib.Path(root).parts) > 1:
+        roots.add(os.path.normpath(root))
+    roots.add(str(pathlib.Path(root).resolve()))
 for root in roots:
     forbidden = root.encode()
     destinations = ("/home/builder", "/cargo", "/rust", "/src/elastos-runtime", "/src/deps")
     remapped = any(root == dest or root.startswith(dest + "/") for dest in destinations)
-    if root not in ("", "/") and not remapped and forbidden in data:
+    if len(pathlib.Path(root).parts) > 1 and not remapped and forbidden in data:
         raise SystemExit(f"{artifact} contains an unremapped host path")
 print(f"{hashlib.sha256(data).hexdigest()}  {sys.argv[-1]}")
 PY
