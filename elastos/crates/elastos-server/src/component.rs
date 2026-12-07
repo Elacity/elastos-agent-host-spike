@@ -142,10 +142,7 @@ pub(crate) async fn read_v2_frame_for_home(
     caller: Option<&str>,
     id: &str,
 ) -> Option<Vec<elastos_compute::providers::bus2_ui::Block>> {
-    provider
-        .read_v2_frame(caller, id)
-        .await
-        .map(|frame| frame.nodes)
+    provider.read_v2_frame(caller, id).map(|frame| frame.nodes)
 }
 
 /// A legal stored frame fits under this. A larger answer is refused.

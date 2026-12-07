@@ -527,7 +527,7 @@ impl HostState {
         }
     }
 
-    pub async fn read_v2_frame(
+    pub fn read_v2_frame(
         &self,
         caller: Option<&str>,
         id: &str,
@@ -562,7 +562,7 @@ impl HostState {
     /// now: the grant id written on that picture, checked in that app's own
     /// live book. A stopped app has no book. Another app's book is not used.
     /// This returns the grant id only. It reads no bytes.
-    pub async fn presented_picture_grant(
+    pub fn presented_picture_grant(
         &self,
         caller: Option<&str>,
         app: &str,
@@ -754,7 +754,7 @@ impl ComponentProvider {
                 .await
                 .ok()?,
         );
-        self.host_state.read_v2_frame(caller, id).await
+        self.host_state.read_v2_frame(caller, id)
     }
 
     pub async fn presented_picture_grant(
@@ -765,7 +765,6 @@ impl ComponentProvider {
     ) -> Option<String> {
         self.host_state
             .presented_picture_grant(caller, app, resource)
-            .await
     }
 
     /// Stores one frame so a same-process test can read it back through a
@@ -2439,6 +2438,7 @@ impl Drop for ComponentProvider {
             drop(instance.events.take());
             raise_flag(&instance.cancel_requested, &instance.wake);
             raise_flag(&instance.stop_requested, &instance.wake);
+            self.host_state.close_guest(id);
             let Some(join) = begin_v2_join(instance) else {
                 continue;
             };
@@ -2447,6 +2447,7 @@ impl Drop for ComponentProvider {
         drop(instances);
         for (id, join) in joins {
             if join.wait(V2_HOST_DEADLINE) {
+                self.host_state.close_guest(&id);
                 continue;
             }
             tracing::error!(capsule_id = %id, "drop left a guest thread running");
@@ -10828,6 +10829,67 @@ mod tests {
         })
         .await
         .expect("the worker is joined");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_closes_guests_in_shared_host_state() {
+        use crate::providers::bus2_ui::Block;
+
+        let provider = ComponentProvider::new();
+        let host_state = provider.host_state();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let started = load_v2_fixture(&provider, bytes.clone()).await;
+        provider.start(&started).await.expect("start");
+        v2_pending_read(&provider, &started).await;
+        let loaded = load_v2_fixture(&provider, bytes).await;
+        let resource = "localhost://Public/picture.png";
+        for handle in [&started, &loaded] {
+            provider
+                .testing_hold_grant(&handle.id, "picture", resource, "read")
+                .await;
+            provider
+                .testing_note_read(&handle.id, "picture", b"\x89PNG\r\n\x1a\n")
+                .await;
+            provider.testing_store_v2_frame(
+                handle.id.as_str(),
+                Some("owner"),
+                vec![Block::image("picture", resource)],
+            );
+            assert!(host_state.guest_holds_grant(&handle.id, "picture"));
+            assert!(host_state
+                .read_v2_frame(Some("owner"), handle.id.as_str())
+                .is_some());
+            assert_eq!(
+                host_state
+                    .presented_picture_grant(Some("owner"), handle.id.as_str(), resource)
+                    .as_deref(),
+                Some("picture")
+            );
+        }
+        let mut open = provider
+            .testing_open_read(&started.id, "picture", b"picture")
+            .await
+            .expect("open read");
+        assert_eq!(open.pull(1).unwrap(), b"p");
+        tokio::task::spawn_blocking(move || drop(provider))
+            .await
+            .expect("drop provider");
+        for handle in [&started, &loaded] {
+            assert!(!host_state.guest_holds_grant(&handle.id, "picture"));
+            assert!(host_state
+                .read_v2_frame(Some("owner"), handle.id.as_str())
+                .is_none());
+            assert!(host_state
+                .presented_picture_grant(Some("owner"), handle.id.as_str(), resource)
+                .is_none());
+        }
+        assert!(open.pull(1).is_none());
+        assert!(matches!(open.trailer(), Some(Err(_))));
+        assert!(host_state.books.lock().expect("books").is_empty());
+        assert!(host_state.frames.lock().expect("frames").is_empty());
     }
 
     #[tokio::test]

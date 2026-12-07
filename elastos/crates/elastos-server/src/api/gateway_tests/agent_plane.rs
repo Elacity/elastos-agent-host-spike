@@ -1189,7 +1189,6 @@ async fn an_approved_plan_is_found_by_dispatch_in_this_process() {
         model_budget: None,
         stop: None,
         host_state: None,
-        v2_guests: None,
         plan_book: None,
     };
     crate::resource_bridge::retain_agent_plan_dispatch_authority(
@@ -1641,7 +1640,6 @@ async fn a_stopped_plan_is_not_minted() {
         model_budget: None,
         stop: Some(flag),
         host_state: None,
-        v2_guests: None,
         plan_book: None,
     };
     crate::resource_bridge::retain_agent_plan_dispatch_authority(
