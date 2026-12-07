@@ -8,10 +8,12 @@ import unittest
 PY = Path(__file__).resolve().parents[1] / "lab/redteam/py"
 
 # Explicit class list: discovery of the whole directory also runs Rust builds
-# and live macOS probes. These classes use fixtures/mocks, Python and git only.
+# and live macOS probes. These classes use fixtures/mocks, Python, git and tar,
+# with no host-OS or checkout-history requirement. MachLookupRules needs macOS
+# realpath semantics; AgentHostFalsifierHonesty needs merged path history. Both
+# remain in full discovery on lab-gates (macos-15, fetch-depth: 0).
 SOURCE_TESTS = (
     "test_agent_host_falsifier_dynamic.AgentHostDynamicChecks",
-    "test_agent_host_falsifier_honesty.AgentHostFalsifierHonesty",
     "test_agent_host_falsifier_honesty.ProbeControls",
     "test_model_provider_falsifier_honesty.ModelProviderFalsifierHonesty",
     "test_sbx_platform.OuterSandboxClassification",
@@ -23,7 +25,6 @@ SOURCE_TESTS = (
     "test_confine_iokit.IokitRules",
     "test_confine_iokit_set.PropRules",
     "test_confine_issue.IssueRules",
-    "test_confine_mach.MachLookupRules",
     "test_confine_network.NetworkConnectClassifier",
     "test_confine_pty.PtyRules",
     "test_confine_register.RegisterRules",

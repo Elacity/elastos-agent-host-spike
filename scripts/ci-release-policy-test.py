@@ -1323,6 +1323,7 @@ class ReleasePolicyTests(unittest.TestCase):
         start = source_gate.index("redteam() {\n")
         end = source_gate.index("\n}\n", start)
         self.assertIn("  python3 -I scripts/redteam-gate.py source\n", source_gate[start:end] + "\n")
+        self.assertIn("  python3 -I scripts/redteam-gate-test.py\n", source_gate[start:end] + "\n")
         self.assertIn("test_every_plant_anchor_appears_exactly_once", source_gate[start:end])
         if runner is None:
             runner = (WORKFLOW.parents[2] / "scripts/redteam-gate.py").read_text()
@@ -1341,6 +1342,7 @@ class ReleasePolicyTests(unittest.TestCase):
             (SOURCE.replace('          test -z "$(git -C ../.. status --porcelain -- lab/redteam)"\n', '', 1), SOURCE_GATE, runner),
             (SOURCE.replace('        run: ./scripts/test-source-gate.sh redteam\n', '', 1), SOURCE_GATE, runner),
             (SOURCE, SOURCE_GATE.replace('  python3 -I scripts/redteam-gate.py source\n', '', 1), runner),
+            (SOURCE, SOURCE_GATE.replace('  python3 -I scripts/redteam-gate-test.py\n', '', 1), runner),
             (SOURCE, SOURCE_GATE, runner.replace('if result.testsRun == 0 or result.skipped:', 'if False:')),
             (SOURCE.replace('python3 -I ../../scripts/redteam-gate.py full', 'python3 ../../scripts/redteam-gate.py full', 1), SOURCE_GATE, runner),
         )

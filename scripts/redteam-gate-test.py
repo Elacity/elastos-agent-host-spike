@@ -144,6 +144,25 @@ class RedteamGateTests(unittest.TestCase):
             self.assertIn("OK (expected failures=1)", finding.stderr)
             self.assertTrue((root / "lab/redteam/CRITICAL.md").is_file())
 
+    def test_host_and_history_bound_classes_stay_in_full_discovery_only(self):
+        sys.path.insert(0, str(gate.PY))
+        self.addCleanup(sys.path.remove, str(gate.PY))
+        full = unittest.TestLoader().discover(str(gate.PY), pattern="test_*.py")
+        def classes(suite):
+            found = set()
+            for test in suite:
+                if isinstance(test, unittest.TestSuite):
+                    found.update(classes(test))
+                else:
+                    found.add(type(test).__module__ + "." + type(test).__name__)
+            return found
+        discovered = classes(full)
+        for name in ("test_confine_mach.MachLookupRules",
+                     "test_agent_host_falsifier_honesty.AgentHostFalsifierHonesty"):
+            with self.subTest(name=name):
+                self.assertNotIn(name, gate.SOURCE_TESTS)
+                self.assertIn(name, discovered)
+
     def test_source_selection_runs_without_platform_tools_or_compilers(self):
         sys.path.insert(0, str(gate.PY))
         self.addCleanup(sys.path.remove, str(gate.PY))

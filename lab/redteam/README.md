@@ -108,10 +108,14 @@ repository root. Thus a newly written finding fails CI even when the probe
 records it as an expected failure. Existing recorded expected failures remain
 part of the suite. CI currently accepts zero device-absence skips; any future
 exception needs evidence from the hosted runner and an exact reason and probe.
+This policy is strict; it does not establish the hosted image's device coverage.
+The acceptance record must include the hosted `macos-15` skip list and result
+before this gate is accepted. A skipped probe remains unverified.
 
 The source gate keeps the Wasm plant-anchor check and runs
 `python3 -I scripts/redteam-gate.py source` from the repository root. Its
-explicit `SOURCE_TESTS` list selects the compile-free classes. A test of that
+explicit `SOURCE_TESTS` list selects 24 compile-free classes that work with a
+depth-1 checkout, including a synthetic PR merge subject. A test of that
 selection runs with `sandbox-exec` absent and rejects compiler or live probe
 processes. The classes use Python, git, and tar for isolated fixtures.
 
@@ -125,12 +129,18 @@ Tool dependencies for every `py/test_*.py` module:
   `test_confine_sem`, `test_confine_shm`, `test_confine_signal`,
   `test_confine_system_socket`, `test_confine_task`, `test_confine_task_name`:
   live probe and named-right classes need macOS `sandbox-exec` and `cc`;
-  their Rules or Classifier classes run on either platform with mock probes.
+  their Rules or Classifier classes use mock probes, except `MachLookupRules`,
+  which checks macOS `/var` to `/private/var` resolution and stays in full
+  discovery only. The other selected rules run on Linux and macOS.
   The IOKit probes also need the measured host devices.
 - `test_confine_network`: the live probe needs macOS `sandbox-exec` and a
   loopback listener; `NetworkConnectClassifier` is platform independent.
-- `test_agent_host_falsifier_honesty`, `test_model_provider_falsifier_honesty`,
-  `test_sbx_platform`: platform independent, with isolated fixtures and mocks.
+- `test_agent_host_falsifier_honesty`: `ProbeControls` uses isolated fixtures
+  and mocks in the source slice. `AgentHostFalsifierHonesty` needs merged path
+  history and stays in full discovery only, where `lab-gates` fetches full
+  history (`fetch-depth: 0`).
+- `test_model_provider_falsifier_honesty`, `test_sbx_platform`: platform
+  independent, with isolated fixtures and mocks.
 - `test_agent_host_falsifier_dynamic`: the live probe compiles Rust with cargo;
   `AgentHostDynamicChecks` uses fixtures and mocks.
 - `test_grant_replay`: its probe class needs cargo and rustc.
