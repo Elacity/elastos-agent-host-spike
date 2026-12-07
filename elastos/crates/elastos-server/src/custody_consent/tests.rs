@@ -7263,3 +7263,51 @@ mod audit_j4_member_copies;
 // AUDIT-REPRO J1/J5 (red tests, no fix).
 #[cfg(feature = "product-bundle")]
 mod audit_j1_j5_custody;
+
+#[cfg(not(feature = "product-bundle"))]
+#[test]
+fn feature_off_delivery_pass_preserves_minter_copy_admissions() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = safe_ancestor_tempdir();
+    let data_dir = dir.path().join("home");
+    owner_only_dir(&data_dir);
+    update_minter_copy_admissions(&data_dir, |admissions| {
+        admissions
+            .entry("did:key:existing-minter".into())
+            .or_default()
+            .insert("sha256:existing-pool".into());
+    })
+    .unwrap();
+    let path = minter_admissions_path(&data_dir);
+    let before = std::fs::read(&path).unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let first = reconcile_minter_copy_admissions_when_due(&data_dir);
+    let retry = reconcile_minter_copy_admissions_when_due(&data_dir);
+    NodeConsentHandler::new(Arc::new(RecordingOutbox::default()), Arc::new(|| None))
+        .resuming_decisions(data_dir.clone())
+        .before_delivery_pass(1_000);
+    let (key, _) = elastos_identity::derive_did(&[0xed; 32]);
+    let settlement = settle_accepted_pool_share(
+        &data_dir,
+        &data_dir.join("pool-root"),
+        elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1::new(
+            key.verifying_key().to_bytes(),
+        )
+        .unwrap(),
+    );
+
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let after = std::fs::metadata(&path).unwrap();
+    assert_eq!(after.ino(), metadata.ino());
+    assert_eq!(after.mtime(), metadata.mtime());
+    assert_eq!(after.mtime_nsec(), metadata.mtime_nsec());
+    assert_eq!(after.mode(), metadata.mode());
+    for result in [first, retry, settlement] {
+        assert!(result.unwrap_err().to_string().contains("product-bundle"));
+    }
+    assert!(!MINTER_ADMISSIONS_RECONCILED
+        .lock()
+        .unwrap()
+        .contains_key(&data_dir));
+}

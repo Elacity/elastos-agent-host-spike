@@ -661,7 +661,7 @@ pub(crate) fn try_custody_node_descriptor_path_for(
 }
 
 // Existing fixtures keep their path API; custody operations use the fallible helper.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn custody_node_descriptor_path_for(data_dir: &Path, root_path: &str) -> PathBuf {
     try_custody_node_descriptor_path_for(data_dir, root_path)
         .expect("custody fixture requires product-bundle")

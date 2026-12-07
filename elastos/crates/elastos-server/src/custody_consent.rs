@@ -1610,6 +1610,8 @@ pub(crate) fn settle_accepted_pool_share(
     root_dir: &Path,
     minter: elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
 ) -> anyhow::Result<()> {
+    #[cfg(not(feature = "product-bundle"))]
+    crate::protected_content_runtime::custody_inactive_root_path()?;
     let Some((pool_key, _)) = copy_pool_roots(data_dir)
         .into_iter()
         .find(|(_, root_path)| {
@@ -1631,6 +1633,8 @@ pub(crate) fn settle_accepted_pool_share(
 /// longer served admits nobody. Idempotent and additive, so it never drops a
 /// settlement made while it read; the delivery pass runs it.
 pub(crate) fn reconcile_minter_copy_admissions(data_dir: &Path) -> anyhow::Result<()> {
+    #[cfg(not(feature = "product-bundle"))]
+    crate::protected_content_runtime::custody_inactive_root_path()?;
     let mut settled = MinterAdmissions::new();
     // M0R3-F4: a root whose store cannot be listed does not stop the
     // others; the pass reports it and runs again.
