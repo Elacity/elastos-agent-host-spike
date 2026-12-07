@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { withBrowserLaunchRecovery } from "./lib/browser-launch-recovery.mjs";
 import {
   CARRIER_MODE,
   FULL_MODE_NOTICE,
@@ -185,7 +186,7 @@ function loadPlaywright() {
   ].filter(Boolean);
   for (const candidate of candidates) {
     if (!fs.existsSync(candidate)) continue;
-    return createRequire(candidate)(candidate);
+    return withBrowserLaunchRecovery(createRequire(candidate)(candidate));
   }
   return null;
 }

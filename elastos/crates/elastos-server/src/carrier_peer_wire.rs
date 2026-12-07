@@ -3,13 +3,15 @@
 //! backend supplies stream primitives; this module owns the complete exchange.
 
 use super::{
-    acquire_content_reply_slots, carrier_answer_read_error, carrier_provider_invoke_message,
-    carrier_provider_invoke_result, peer_route, read_budgeted_reply, read_peer_line,
-    whole_content_reply_bound, CarrierTransportFailure, ProviderInvocation, ProviderTransfer,
+    acquire_content_reply_slots, carrier_answer_read_error, carrier_provider_invoke_line,
+    carrier_provider_invoke_result, carrier_provider_response_timeout, peer_route,
+    read_budgeted_reply, read_peer_line, whole_content_reply_bound, CarrierProviderResponseTimeout,
+    CarrierTransportFailure, ProviderInvocation, ProviderTransfer,
     CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES, CARRIER_PROVIDER_REPLY_MAX_BYTES,
     CARRIER_PROVIDER_REPLY_WAIT, CARRIER_REPLY_BUDGET, CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES,
 };
 use anyhow::{Context, Result};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt as _;
 use tokio::io::BufReader;
 
@@ -25,15 +27,52 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     } else {
         None
     };
+    // The request line is checked against the peer request limit before
+    // any stream opens.
+    let bytes = carrier_provider_invoke_line(invocation, request)?;
     let (mut send, recv) = B::open(client).await.context(CarrierTransportFailure)?;
-    let bytes = provider_invoke_line(invocation, request)?;
     send.write_all(&bytes)
         .await
         .context(CarrierTransportFailure)?;
     B::finish(&mut send)
         .await
         .context(CarrierTransportFailure)?;
-    read_provider_reply(recv, reply_bound).await
+    // Keep the path observed after this request was written. Publish it
+    // only after a valid reply so failed attempts cannot prove a journey.
+    let request_used_relay = B::selected_path_is_relay(client);
+    // A peer that accepts the stream and never answers fails its candidate
+    // instead of stalling the fan-out. Model runs keep the hosted model
+    // stream ceiling.
+    let reply_wait = if invocation.target == "model" {
+        CARRIER_PROVIDER_REPLY_WAIT
+    } else {
+        carrier_provider_response_timeout()
+    };
+    // A read that ran out of time is typed, so the fan-out can report
+    // "timed out" apart from a transport failure.
+    let timed_out = |error: anyhow::Error| {
+        tracing::debug!(
+            peer = %B::client_peer(client),
+            op = %invocation.op,
+            timeout_secs = reply_wait.as_secs(),
+            "Carrier provider response read timed out"
+        );
+        error.context(CarrierProviderResponseTimeout {
+            op: invocation.op.clone(),
+            timeout_secs: reply_wait.as_secs(),
+        })
+    };
+    let result = read_provider_reply(recv, reply_bound, reply_wait, timed_out).await?;
+    if let Some(relay) = request_used_relay {
+        tracing::debug!(
+            target: "elastos_carrier_path",
+            route = if relay { "relay" } else { "direct" },
+            operation = %invocation.op,
+            provider = %invocation.target,
+            "Carrier provider request completed"
+        );
+    }
+    Ok(result)
 }
 
 /// Whether one invocation is a whole-object content reply, which must hold the
@@ -73,30 +112,21 @@ fn provider_reply_bound(
     (whole_content, reply_bound)
 }
 
-/// The request line of one invocation; the backend writes it and finishes.
-fn provider_invoke_line(
-    invocation: &ProviderInvocation,
-    request: serde_json::Value,
-) -> Result<Vec<u8>> {
-    let msg = carrier_provider_invoke_message(invocation, request);
-    let mut bytes = serde_json::to_vec(&msg)?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
 async fn read_provider_reply<R: tokio::io::AsyncRead + Unpin>(
     recv: R,
     reply_bound: Option<u64>,
+    reply_wait: Duration,
+    timed_out: impl FnOnce(anyhow::Error) -> anyhow::Error,
 ) -> Result<serde_json::Value> {
     let mut reader = BufReader::new(recv);
     let (line, _budget) = if let Some(limit) = reply_bound {
-        let line = read_peer_line(&mut reader, limit, CARRIER_PROVIDER_REPLY_WAIT).await;
+        let line = read_peer_line(&mut reader, limit, reply_wait).await;
         (line, None)
     } else {
         match read_budgeted_reply(
             &mut reader,
             CARRIER_PROVIDER_REPLY_MAX_BYTES,
-            CARRIER_PROVIDER_REPLY_WAIT,
+            reply_wait,
             &CARRIER_REPLY_BUDGET,
         )
         .await
@@ -105,7 +135,15 @@ async fn read_provider_reply<R: tokio::io::AsyncRead + Unpin>(
             Err(err) => (Err(err), None),
         }
     };
-    let line = line.map_err(carrier_answer_read_error)?;
+    let line = line.map_err(|error| {
+        let timed_out_read = error.kind() == std::io::ErrorKind::TimedOut;
+        let error = carrier_answer_read_error(error);
+        if timed_out_read {
+            timed_out(error)
+        } else {
+            error
+        }
+    })?;
     if let Some(limit) = reply_bound {
         anyhow::ensure!(
             line.ends_with('\n'),

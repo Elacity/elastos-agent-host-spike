@@ -5,6 +5,8 @@ import copy
 import contextlib
 import base64
 import hashlib
+import http.client
+import http.server
 import importlib.util
 import io
 import json
@@ -14,7 +16,9 @@ import re
 import shlex
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
 import subprocess
 import shutil
 from types import SimpleNamespace
@@ -1416,10 +1420,11 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertEqual(observer.cli_refusal(observer.CLI_INSTALLER_CASE, {"exit": exit_code}, stdout, stderr, unchanged)["status"], "failed")
         self.assertEqual(observer.cli_refusal("wrong-signer-head", failure, "Fetching release:", "Signer DID mismatch", True)["status"], "failed")
         for code, unchanged in ((0, True), (124, True), (1, False)):
-            self.assertEqual(observer.cli_refusal("tampered-binary", {"exit": code}, "Downloading binary", "SHA-256 mismatch", unchanged)["status"], "failed")
-        self.assertEqual(observer.cli_refusal("tampered-binary", failure, "Downloading binary\nDownloading components", "SHA-256 mismatch", True)["status"], "failed")
+            self.assertEqual(observer.cli_refusal("tampered-binary", {"exit": code}, "Downloading ElastOS for", "SHA-256 mismatch", unchanged)["status"], "failed")
+        self.assertEqual(observer.cli_refusal("tampered-binary", failure, "Downloading ElastOS for\nDownloading the update file list", "SHA-256 mismatch", True)["status"], "failed")
         for case, stdout, stderr in (("wrong-platform", "Fetching release:", "No binary CID for platform aarch64-darwin"),
-                                     ("wrong-version", "Downloading binary\nDownloading components", "Installed binary version mismatch")):
+                                     ("wrong-version", "Downloading binary\nDownloading components", "Downloaded binary version mismatch"),
+                                     ("wrong-version", "Downloading ElastOS for\nDownloading the update file list", "Installed binary version mismatch")):
             self.assertEqual(observer.cli_refusal(case, failure, stdout, stderr, True)["status"], "passed")
             for changed_stdout, changed_stderr, unchanged in ((stdout, "Carrier connection failed", True), (stdout, stderr, False)):
                 self.assertEqual(observer.cli_refusal(case, failure, changed_stdout, changed_stderr, unchanged)["status"], "failed")
@@ -2040,6 +2045,26 @@ class CliFixtureTests(unittest.TestCase):
         self.assertNotIn("attach_secret", json.dumps(proof))
         self.assertNotIn("private fixture token", json.dumps(proof))
 
+    def test_initial_home_probe_binds_the_no_open_choice(self):
+        home, directory, process, status, identities, executables, response = self.initial_home_fixture()
+        path = directory / "update-controller/receipt.json"
+        receipt = observer.cli_private_json(path)
+        receipt["launch"]["args"].append(base64.b64encode(b"--no-open").decode())
+        receipt["launch_sha256"] = hashlib.sha256(json.dumps(
+            {key: receipt["launch"][key] for key in ("args", "environment", "cwd")},
+            separators=(",", ":")).encode()).hexdigest()
+        observer.write(path, receipt)
+        with patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+             patch.object(observer, "cli_process_executable", side_effect=executables.get), \
+             patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
+            # The option stays in the existing args field and is bound by the launch hash.
+            proof = observer.cli_observe_initial_home(SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock()), self.manifest,
+                                                      home, process, status, no_open=True)
+            self.assertTrue(proof["authenticated_health"])
+            with self.assertRaisesRegex(ValueError, "launch receipt differs"):
+                observer.cli_observe_initial_home(SimpleNamespace(roots={}), self.manifest,
+                                                  home, process, status)
+
     def test_initial_home_admission_requires_signed_native_support_and_preservation(self):
         self.initial_home_fixture()
         observer.cli_admit_home_support(self.root, self.manifest)
@@ -2648,6 +2673,271 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual([path.name for path in cache.iterdir()], [pin["release_sha256"]])
         self.assertEqual(reads, [release, "/ipfs/Qmbinary", "/ipfs/Qmbinary"])
 
+    def test_previous_release_fetch_falls_back_to_artifacts_on_ipfs_404_for_binary_only(self):
+        runtime = self.root / "runtime"
+        runtime.write_bytes(b"published Runtime")
+        previous, _ = self.previous_release(runtime)
+        pin = observer.cli_previous_pin()
+        release_path = "/ipfs/" + pin["release_cid"]
+        served = {
+            release_path: (previous / "release.json").read_bytes(),
+            "/ipfs/Qmcomponents": (previous / "components.json").read_bytes(),
+            "/artifacts/elastos-aarch64-darwin": runtime.read_bytes(),
+        }
+        # Re-hash the test components bytes in the signed envelope if needed; read actual file hashes from release.json.
+        release_payload = observer.cli_json(previous / "release.json")["payload"]
+        comp_path = "/ipfs/" + release_payload["platforms"]["aarch64-darwin"]["components"]["cid"]
+        bin_cid = release_payload["platforms"]["aarch64-darwin"]["binary"]["cid"]
+        bin_ipfs = "/ipfs/" + bin_cid
+        served[comp_path] = (previous / "components.json").read_bytes()
+        for desc in observer.cli_json(previous / "components.json")["external"].values():
+            sel = desc["platforms"]["darwin-arm64"]
+            served["/ipfs/" + sel["cid"]] = (previous / "support" / "bin" / sel["release_path"].split("-")[0]).read_bytes() if (previous / "support" / "bin" / sel["release_path"].split("-")[0]).exists() else b""
+        reads = []
+
+        def origin(path, limit):
+            reads.append(path)
+            if path == bin_ipfs:
+                raise urllib.error.HTTPError(path, 404, "Not Found", {}, io.BytesIO())
+            return served[path]
+
+        cache = self.root / "cache"
+        with patch.object(observer, "cli_url_bytes", side_effect=urllib.error.HTTPError("github", 404, "Not Found", {}, io.BytesIO())), \
+             patch.object(observer, "cli_origin_bytes", side_effect=origin), patch.object(observer.sys, "platform", "darwin"), \
+             patch.object(observer.platform, "machine", return_value="arm64"), \
+             patch.object(observer, "cli_previous_layout", return_value={"ok": True}):
+            out = self.root / "fetched"
+            res = observer.cli_fetch_previous_release(cache, out)
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual((out / "elastos").read_bytes(), b"published Runtime")
+        self.assertIn(bin_ipfs, reads)
+        self.assertIn("/artifacts/elastos-aarch64-darwin", reads)
+        # Wrong bytes on /artifacts fallback must still be refused by the signed SHA-256 check.
+        served["/artifacts/elastos-aarch64-darwin"] = b"tampered fallback"
+        with patch.object(observer, "cli_url_bytes", side_effect=urllib.error.HTTPError("github", 404, "Not Found", {}, io.BytesIO())), \
+             patch.object(observer, "cli_origin_bytes", side_effect=origin), patch.object(observer.sys, "platform", "darwin"), \
+             patch.object(observer.platform, "machine", return_value="arm64"):
+            with self.assertRaisesRegex(ValueError, "elastos differs from its signed hash"):
+                observer.cli_fetch_previous_release(self.root / "cache-tampered", self.root / "fetched-tampered")
+
+    def test_previous_release_fetch_uses_bounded_github_asset_after_ipfs_404(self):
+        runtime = self.root / "runtime"
+        signed = b"published Runtime"
+        runtime.write_bytes(signed)
+        previous, _ = self.previous_release(runtime)
+        pin = observer.cli_previous_pin()
+        release = observer.cli_json(previous / "release.json")["payload"]
+        binary = release["platforms"]["aarch64-darwin"]["binary"]
+        components = release["platforms"]["aarch64-darwin"]["components"]
+        github = "/releases/download/v" + release["version"] + "/elastos-aarch64-darwin"
+        fallback = "/artifacts/elastos-aarch64-darwin"
+        reads = []
+        state = {"fault": "ok"}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                reads.append(self.path)
+                fault = state["fault"]
+                status, body = 200, signed
+                headers = {}
+                if self.path == "/ipfs/" + pin["release_cid"]:
+                    body = (previous / "release.json").read_bytes()
+                elif self.path == "/ipfs/" + components["cid"]:
+                    body = (previous / "components.json").read_bytes()
+                elif self.path == "/ipfs/" + binary["cid"]:
+                    status, body = (503 if fault == "ipfs-error" else 404), b""
+                elif self.path == github:
+                    status, body = (404 if fault.startswith("github-404") else 503 if fault == "github-error" else 302), b""
+                    headers["Location"] = "/asset"
+                elif self.path == fallback:
+                    body = signed if fault == "github-404" else signed + b"stale current release"
+                elif self.path == "/asset":
+                    if fault == "hash":
+                        body = b"x" * len(signed)
+                    elif fault in ("length", "chunked"):
+                        body = signed + b"oversized"
+                    elif fault == "truncated":
+                        body = signed[:-1]
+                        headers["Content-Length"] = str(len(signed))
+                    if fault == "chunked":
+                        headers["Transfer-Encoding"] = "chunked"
+                else:
+                    status, body = 404, b""
+                self.send_response(status)
+                if "Transfer-Encoding" not in headers:
+                    headers.setdefault("Content-Length", str(len(body)))
+                headers["Connection"] = "close"
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                if headers.get("Transfer-Encoding") == "chunked":
+                    self.wfile.write(f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n")
+                else:
+                    self.wfile.write(body)
+                self.close_connection = True
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        origin = "http://127.0.0.1:" + str(server.server_port)
+        try:
+            with patch.object(observer, "CLI_PREVIOUS_ORIGIN", origin), \
+                 patch.object(observer, "CLI_PREVIOUS_ASSETS_ORIGIN", origin + "/releases/download"), \
+                 patch.object(observer, "cli_host_platform", return_value="aarch64-darwin"), \
+                 patch.object(observer, "cli_previous_layout", return_value={"ok": True}):
+                for fault in ("ok", "hash", "length", "chunked", "truncated", "github-404", "github-404-stale", "ipfs-error", "github-error"):
+                    with self.subTest(fault=fault):
+                        state["fault"] = fault
+                        reads.clear()
+                        cache, output = self.root / ("cache-" + fault), self.root / ("fetch-" + fault)
+                        if fault in ("ok", "github-404"):
+                            observer.cli_fetch_previous_release(cache, output)
+                            self.assertEqual((output / "elastos").read_bytes(), signed)
+                        else:
+                            error = urllib.error.HTTPError if fault in ("ipfs-error", "github-error") else ValueError
+                            with self.assertRaises(error) as caught:
+                                observer.cli_fetch_previous_release(cache, output)
+                            if fault in ("length", "chunked", "github-404-stale"):
+                                self.assertIn(str(len(signed)) + "-byte bound", str(caught.exception))
+                                self.assertIn("elastos-aarch64-darwin", str(caught.exception))
+                            self.assertFalse((cache / binary["sha256"]).exists())
+                            self.assertFalse(list(cache.glob("*.partial")))
+                            self.assertFalse((output / "elastos").exists())
+                        if fault.startswith("github-404"):
+                            self.assertIn(fallback, reads)
+                        else:
+                            self.assertNotIn(fallback, reads)
+                        if fault == "ipfs-error":
+                            self.assertNotIn(github, reads)
+                        else:
+                            self.assertIn(github, reads)
+                        if fault == "ok":
+                            self.assertIn("/asset", reads)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_previous_release_url_refuses_unsafe_redirects_and_protocol_failures(self):
+        for target in ("http://127.0.0.1/asset", "file:///tmp/asset", "https://user:secret@example.com/asset"):
+            error = urllib.error.HTTPError("https://example.com", 302, "redirect", {"Location": target}, io.BytesIO())
+            with self.subTest(target=target), patch.object(observer.urllib.request, "build_opener") as build:
+                build.return_value.open.side_effect = error
+                with self.assertRaises(ValueError):
+                    observer.cli_url_bytes("https://example.com/asset", 16)
+                self.assertTrue(error.closed)
+                self.assertEqual(build.return_value.open.call_count, 1)
+        with patch.object(observer.urllib.request, "build_opener") as build:
+            build.return_value.open.side_effect = lambda *args, **kwargs: (_ for _ in ()).throw(
+                urllib.error.HTTPError("https://example.com", 302, "redirect", {"Location": "/again"}, io.BytesIO()))
+            with self.assertRaisesRegex(ValueError, "redirect"):
+                observer.cli_url_bytes("https://example.com/asset", 16)
+            self.assertEqual(build.return_value.open.call_count, 6)
+        with patch.object(observer.urllib.request, "build_opener") as build:
+            build.return_value.open.side_effect = http.client.IncompleteRead(b"short", 20)
+            with self.assertRaises(ValueError):
+                observer.cli_url_bytes("https://example.com/asset", 16)
+
+    def test_previous_release_github_failures_preserve_signed_admission_and_cache(self):
+        runtime = self.root / "runtime"
+        signed = b"published Runtime"
+        runtime.write_bytes(signed)
+        previous, _ = self.previous_release(runtime)
+        pin = observer.cli_previous_pin()
+        release = observer.cli_json(previous / "release.json")["payload"]
+        artifacts = release["platforms"]["aarch64-darwin"]
+        reads = []
+
+        def origin(path, limit):
+            reads.append(path)
+            if path == "/ipfs/" + pin["release_cid"]:
+                return (previous / "release.json").read_bytes()
+            if path == "/ipfs/" + artifacts["components"]["cid"]:
+                return (previous / "components.json").read_bytes()
+            raise urllib.error.HTTPError(path, 404, "missing", {}, io.BytesIO())
+
+        original_write = Path.write_bytes
+
+        def failed_write(path, raw):
+            original_write(path, raw)
+            if path.name.endswith(".partial"):
+                raise OSError("planted write failure")
+
+        for fault in ("ok", "hash", "bound", "http-error", "write-error"):
+            cache, output = self.root / ("cache-" + fault), self.root / ("output-" + fault)
+            effect = {"ok": signed, "hash": b"x" * len(signed), "bound": ValueError("planted bound failure"),
+                      "http-error": urllib.error.HTTPError("github", 503, "unavailable", {}, io.BytesIO()),
+                      "write-error": signed}[fault]
+            with self.subTest(fault=fault), patch.object(observer, "cli_origin_bytes", side_effect=origin), \
+                 patch.object(observer, "cli_url_bytes", side_effect=effect if isinstance(effect, Exception) else None,
+                              return_value=effect) as github, \
+                 patch.object(observer, "cli_host_platform", return_value="aarch64-darwin"), \
+                 patch.object(observer, "cli_previous_layout", return_value={"ok": True}):
+                if fault == "ok":
+                    observer.cli_fetch_previous_release(cache, output)
+                    self.assertEqual((output / "elastos").read_bytes(), signed)
+                else:
+                    error = OSError if fault in ("http-error", "write-error") else ValueError
+                    # Cache metadata first, then plant a failure after a partial artifact write.
+                    if fault == "write-error":
+                        cache.mkdir()
+                        (cache / pin["release_sha256"]).write_bytes((previous / "release.json").read_bytes())
+                    with patch.object(Path, "write_bytes", failed_write if fault == "write-error" else original_write):
+                        with self.assertRaises(error):
+                            observer.cli_fetch_previous_release(cache, output)
+                    self.assertFalse((cache / artifacts["binary"]["sha256"]).exists())
+                    self.assertFalse(list(cache.glob("*.partial")))
+                github.assert_called_once_with(
+                    observer.CLI_PREVIOUS_ASSETS_ORIGIN + "/v" + release["version"] + "/elastos-aarch64-darwin",
+                    len(signed), item="elastos-aarch64-darwin")
+                self.assertFalse(any(path.startswith("/artifacts/") for path in reads))
+
+    def test_previous_release_url_checks_response_bounds_and_closes_streams(self):
+        for fault, body, headers, status, message in (
+                ("ok", b"signed", {"Content-Length": "6"}, 200, None),
+                ("unknown-length", b"signed", {}, 200, None),
+                ("length", b"signed", {"Content-Length": "7"}, 200, "asset exceeds its 6-byte bound"),
+                ("stream", b"too long", {}, 200, "asset exceeds its 6-byte bound"),
+                ("truncated", b"short", {"Content-Length": "6"}, 200, "truncated"),
+                ("invalid-length", b"signed", {"Content-Length": "-1"}, 200, "Content-Length"),
+                ("encoded", b"signed", {"Content-Encoding": "gzip"}, 200, "unencoded HTTP 200"),
+                ("status", b"signed", {}, 206, "HTTP 200")):
+            response = io.BytesIO(body)
+            response.status, response.headers = status, headers
+            with self.subTest(fault=fault), patch.object(observer.urllib.request, "build_opener") as build:
+                build.return_value.open.return_value = response
+                if message:
+                    with self.assertRaisesRegex(ValueError, message):
+                        observer.cli_url_bytes("https://example.com/asset", 6, item="asset")
+                else:
+                    self.assertEqual(observer.cli_url_bytes("https://example.com/asset", 6), body)
+                self.assertTrue(response.closed)
+
+    def test_previous_release_url_allows_https_asset_redirect_and_closes_errors(self):
+        redirect = urllib.error.HTTPError("https://github.com", 302, "redirect",
+                                         {"Location": "https://release-assets.githubusercontent.com/asset"}, io.BytesIO())
+        response = io.BytesIO(b"signed")
+        response.status, response.headers = 200, {"Content-Length": "6"}
+        with patch.object(observer.urllib.request, "build_opener") as build:
+            build.return_value.open.side_effect = [redirect, response]
+            self.assertEqual(observer.cli_url_bytes("https://github.com/asset", 6), b"signed")
+            self.assertEqual(build.return_value.open.call_args.args[0].full_url,
+                             "https://release-assets.githubusercontent.com/asset")
+        self.assertTrue(redirect.closed)
+        self.assertTrue(response.closed)
+        for code in (404, 503):
+            error = urllib.error.HTTPError("https://github.com", code, "error", {}, io.BytesIO())
+            with self.subTest(code=code), patch.object(observer.urllib.request, "build_opener") as build:
+                build.return_value.open.side_effect = error
+                with self.assertRaises(urllib.error.HTTPError):
+                    observer.cli_url_bytes("https://github.com/asset", 6)
+                self.assertTrue(error.closed)
+
     def test_check_result_requires_the_system_updates_refusals_no_new_provider_warnings_and_undo(self):
         installer_status = ("ElastOS 0.8.0-alpha.10 needs the install command once; this Home cannot apply it itself. "
                             "Your current version is unchanged. Run this once: curl -fsSL 'https://publisher.invalid/install.sh' | bash")
@@ -2779,6 +3069,7 @@ class CliFixtureTests(unittest.TestCase):
             process = SimpleNamespace(pid=4242, poll=lambda: None, wait=lambda timeout=None: order.append("home-closed") or 0)
 
             def spawn(argv, env, cwd, label, umask=-1):
+                self.assertEqual(argv[1:], ["home", "--browser", "--no-open"])
                 umasks[label] = umask
                 return process
 
@@ -3153,16 +3444,18 @@ class CliFixtureTests(unittest.TestCase):
                     elif name in observer.CLI_REFUSALS:
                         self.returncode = 1
                         if name == "tampered-binary":
-                            stdout, stderr = "Downloading binary", "SHA-256 mismatch"
+                            stdout, stderr = "Downloading ElastOS for", "SHA-256 mismatch"
                         elif name == "wrong-platform":
                             stdout, stderr = "Fetching release:", "No release available for platform:" if argv[0] == "/bin/bash" else "No binary CID for platform"
                         elif name == "wrong-version":
-                            stdout, stderr = "Downloading binary\nDownloading components", "Downloaded binary version mismatch" if argv[0] == "/bin/bash" else "Installed binary version mismatch"
+                            stdout, stderr = "Downloading ElastOS for\nDownloading the update file list", "Downloaded binary version mismatch" if argv[0] == "/bin/bash" else "Installed binary version mismatch"
                         else:
                             stdout = "Fetching release:" if name == "wrong-signer-release" else "Checking for updates"
                             stderr = "Envelope signer differs from the pinned maintainer DID" if argv[0] == "/bin/bash" else "Signer DID mismatch"
                             if argv[0] == "/bin/bash" and name == "wrong-signer-release":
                                 stdout = "Verifying release signature"
+                        if argv[0] == "/bin/bash":
+                            stdout = stdout.replace("Downloading ElastOS for", "Downloading binary").replace("Downloading the update file list", "Downloading components")
                     elif argv[0] == "/bin/bash":
                         copy_publication(self.home, name, first=True, gateway=kwargs["env"]["ELASTOS_PUBLISHER_GATEWAY"])
                         lock = self.home / observer.CLI_DATA / "host-process.lock"

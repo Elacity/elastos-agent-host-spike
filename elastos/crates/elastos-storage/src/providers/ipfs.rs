@@ -45,26 +45,6 @@ impl IpfsProvider {
         }
     }
 
-    /// Create a provider that uses a public gateway (read-only) using a
-    /// caller-supplied `reqwest::Client`.
-    ///
-    /// Callers in `elastos-server` pass `elastos_server::tls_provider::reqwest_client()`
-    /// so outbound TLS uses the ElastOS aws-lc-rs post-quantum provider.
-    /// Crates that do not depend on `elastos-server` may pass a default
-    /// `reqwest::Client` (classical TLS until PQC TLS part 2).
-    pub fn with_gateway(
-        gateway_url: impl Into<String>,
-        cache: Arc<ContentCache>,
-        client: reqwest::Client,
-    ) -> Self {
-        Self {
-            api_url: gateway_url.into(),
-            client,
-            cache,
-            gateway_mode: true,
-        }
-    }
-
     /// Check if the IPFS node is reachable
     pub async fn is_available(&self) -> bool {
         if self.gateway_mode {
