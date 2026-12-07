@@ -75,25 +75,27 @@ fn backend_client_with_socket(
     timeout_ms: u64,
     unix_socket: Option<&str>,
 ) -> std::result::Result<reqwest::Client, AdapterFault> {
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .use_preconfigured_tls(crate::outbound_tls::outbound_https_config())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(BACKEND_CONNECT_TIMEOUT_MS))
         .timeout(Duration::from_millis(timeout_ms));
-    if let Some(path) = unix_socket {
+    let builder = if let Some(path) = unix_socket {
         #[cfg(unix)]
         {
-            builder = builder.unix_socket(path);
+            builder.unix_socket(path)
         }
         #[cfg(not(unix))]
         {
             let _ = path;
             return Err(AdapterFault::transport(
                 "model backend transport was interrupted",
-                "Unix socket transport is unavailable on this platform".into(),
+                "Unix socket transport is unavailable on this platform",
             ));
         }
-    }
+    } else {
+        builder
+    };
     builder.build().map_err(|err| {
         AdapterFault::transport(
             "model backend transport was interrupted",

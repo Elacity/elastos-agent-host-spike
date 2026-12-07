@@ -200,7 +200,7 @@ impl ProviderCoordinator {
                             ProviderFault::invalid_request("invalid model provider init config")
                         })?;
                     provider.begin_retirement(&refresh);
-                    if let Some(id) = &refresh.retire_offer {
+                    for id in &refresh.retire_offers {
                         provider
                             .adapters()
                             .close_local_model_offer(id)
@@ -1389,6 +1389,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn coordinator_retirement_close_error_preserves_ownership_and_other_offers() {
+        retirement_close_error_fixture(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn r43_runtime_prune_failed_close_disables_all_and_keeps_hosted_change_pending() {
+        retirement_close_error_fixture(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn retirement_close_error_fixture(runtime_prune: bool) {
         async fn request(
             coordinator: &mut ProviderCoordinator,
             envelope: ProviderEnvelope,
@@ -1438,11 +1449,20 @@ mod tests {
             updates,
             update_tx,
         };
+        let mut second = admitted.clone();
+        second.id = "second-local".into();
         let initial = || {
-            let mut init = init_request(&root, vec![admitted.clone(), operator.clone()]);
-            init.value["config"]["extra"]["runtime_admitted_offers"] = json!([{
-                "offer_id":admitted.id,
-            }]);
+            let offers = if runtime_prune {
+                vec![admitted.clone(), operator.clone(), second.clone()]
+            } else {
+                vec![admitted.clone(), operator.clone()]
+            };
+            let mut init = init_request(&root, offers);
+            init.value["config"]["extra"]["runtime_admitted_offers"] = if runtime_prune {
+                json!([{"offer_id":admitted.id}, {"offer_id":second.id}])
+            } else {
+                json!([{"offer_id":admitted.id}])
+            };
             init
         };
         assert_eq!(request(&mut coordinator, initial()).await["status"], "ok");
@@ -1471,7 +1491,23 @@ mod tests {
         // release response; the provider must retain uncertain ownership.
         let refusal = events.with_extension("release-error");
         std::fs::write(&refusal, b"refuse fixture release").unwrap();
-        let retire = || init_request(&root, vec![operator.clone()]);
+        let mut hosted = operator.clone();
+        hosted.id = "new-hosted".into();
+        hosted.adapter = AdapterConfig::OpenAiCompatibleText {
+            api_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+            api_key: Some("fixture-key".into()),
+            model: "fixture/model".into(),
+            hosted: crate::config::test_hosted_disclosure(),
+        };
+        let retire = || {
+            if !runtime_prune {
+                return init_request(&root, vec![operator.clone()]);
+            }
+            let mut init = init_request(&root, vec![operator.clone(), hosted.clone()]);
+            init.value["config"]["extra"]["runtime_pruned_offers"] =
+                json!([admitted.id, second.id]);
+            init
+        };
         let failed = request(&mut coordinator, retire()).await;
         assert_eq!(failed["code"], "selection_unavailable");
         assert_eq!(failed["message"], "model offer is not available");

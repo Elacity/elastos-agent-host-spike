@@ -567,6 +567,17 @@ fn check_model_engine_receipts(
             dropped = drifted.len(),
             "local model offers left out: {error:#}"
         );
+        let mut pruned: std::collections::BTreeSet<String> = config
+            .extra
+            .get("runtime_pruned_offers")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        pruned.extend(drifted.iter().cloned());
+        if !pruned.is_empty() {
+            config.extra["runtime_pruned_offers"] = serde_json::json!(pruned);
+        }
         let dropped = |id: &serde_json::Value| id.as_str().is_some_and(|id| drifted.contains(id));
         if let Some(offers) = config.extra["offers"].as_array_mut() {
             offers.retain(|offer| !(is_local(offer) && dropped(&offer["id"])));
@@ -577,6 +588,13 @@ fn check_model_engine_receipts(
             .and_then(serde_json::Value::as_array_mut)
         {
             admitted.retain(|entry| !dropped(&entry["offer_id"]));
+        }
+        if let Some(sockets) = config
+            .extra
+            .get_mut("runtime_local_sockets")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            sockets.retain(|id, _| !drifted.contains(id));
         }
     }
     config.extra["runtime_engine_receipts"] = serde_json::Value::Object(pins);
@@ -1777,12 +1795,12 @@ fn persist_model_provider_operator_offers(
     write_model_provider_config_atomic(&path, &bytes)
 }
 
-/// Where a registered refresh stopped. Before Init, the provider never saw the
-/// new configuration, so the caller may put its own offer change back.
+/// Where a registered refresh stopped. A confirmed pre-accept failure lets
+/// the caller restore its own offer change while preserving later writers.
 #[derive(Debug, PartialEq, Eq)]
 enum ModelRefreshFailure {
-    BeforeInit,
-    Init,
+    BeforeProviderAccept,
+    AfterProviderAccept,
 }
 
 async fn refresh_registered_model_provider(
@@ -1799,23 +1817,30 @@ async fn refresh_registered_model_provider(
         .map_err(|_| {
             // A host without model configuration keeps its saved offers as before.
             if cfg!(unix) {
-                ModelRefreshFailure::BeforeInit
+                ModelRefreshFailure::BeforeProviderAccept
             } else {
-                ModelRefreshFailure::Init
+                ModelRefreshFailure::AfterProviderAccept
             }
         })?;
     let config = registry
         .refresh_local_model_configuration(&config)
         .await
-        .map_err(|_| ModelRefreshFailure::Init)?;
+        .map_err(|error| match error {
+            provider::ModelRefreshError::BeforeProviderAccept(_) => {
+                ModelRefreshFailure::BeforeProviderAccept
+            }
+            provider::ModelRefreshError::AfterProviderAccept(_) => {
+                ModelRefreshFailure::AfterProviderAccept
+            }
+        })?;
     #[cfg(unix)]
     publish_model_offer_projection(
         data_dir,
         config.extra["offers"]
             .as_array()
-            .ok_or(ModelRefreshFailure::Init)?,
+            .ok_or(ModelRefreshFailure::AfterProviderAccept)?,
     )
-    .map_err(|_| ModelRefreshFailure::Init)?;
+    .map_err(|_| ModelRefreshFailure::AfterProviderAccept)?;
     #[cfg(not(unix))]
     let _ = config;
     Ok(())
@@ -1895,6 +1920,7 @@ pub(crate) async fn save_hosted_offer(
                 replacement["adapter"]["expected_response_model"] = serde_json::json!(expected);
             }
         }
+        let previous_offers = current.clone();
         let mut offers = current;
         let index = offers
             .iter()
@@ -1907,21 +1933,31 @@ pub(crate) async fn save_hosted_offer(
             written: None,
             written_key: hosted_key_digest(api_key),
         };
-        write_hosted_secret(data_dir, &offer_id, api_key)?;
+        undo.written = Some(replacement.clone());
         if let Some(index) = index {
             offers[index] = replacement;
         } else {
             offers.push(replacement);
         }
-        persist_model_provider_operator_offers(data_dir, offers)?;
-        undo.written = load_model_provider_operator_offers(data_dir)?
-            .into_iter()
-            .find(|offer| is_same_hosted_instance(offer, &offer_id));
-        clear_staged_hosted_key(data_dir, &offer_id)?;
+        let persisted = write_hosted_secret(data_dir, &offer_id, api_key)
+            .and_then(|()| persist_model_provider_operator_offers(data_dir, offers));
+        if let Err(error) = persisted {
+            match &undo.secret {
+                Some(secret) => write_hosted_secret(data_dir, &offer_id, secret)?,
+                None => delete_hosted_secret(data_dir, &offer_id)?,
+            }
+            persist_model_provider_operator_offers(data_dir, previous_offers)?;
+            return Err(error);
+        }
+        if let Err(error) = clear_staged_hosted_key(data_dir, &offer_id) {
+            drop(_guard);
+            restore_hosted_offer_after_failed_save(data_dir, &offer_id, undo)?;
+            return Err(error);
+        }
         (offer_id, undo)
     };
     if let Err(failure) = refresh_registered_model_provider(data_dir, registry, false).await {
-        if failure == ModelRefreshFailure::BeforeInit {
+        if failure == ModelRefreshFailure::BeforeProviderAccept {
             if let Err(error) = restore_hosted_offer_after_failed_save(data_dir, &offer_id, undo) {
                 tracing::warn!("hosted offer was not put back after a failed save: {error:#}");
             }
@@ -1945,7 +1981,7 @@ fn hosted_key_digest(key: &str) -> [u8; 32] {
     <sha2::Sha256 as sha2::Digest>::digest(key.trim().as_bytes()).into()
 }
 
-/// The refresh stopped before Init, so live state never changed. Put this one
+/// The refresh stopped before acceptance, so live state kept its config. Put this one
 /// offer, its key and its staged key back. Other offers are read fresh and kept;
 /// an offer that a later writer changed or removed is left to that writer.
 fn restore_hosted_offer_after_failed_save(
@@ -2031,8 +2067,8 @@ pub(super) fn remove_hosted_offer_configuration(
     Ok(removed)
 }
 
-/// The key leaves disk only after the refresh could reach the provider. A
-/// refresh that stopped before Init puts the removed offer back with its key.
+/// A pre-accept failure restores this offer when another hosted offer remains.
+/// The last paid key leaves disk while refresh is pending.
 pub(super) async fn finish_hosted_offer_removal(
     data_dir: &Path,
     registry: Option<&provider::ProviderRegistry>,
@@ -2055,7 +2091,9 @@ pub(super) async fn finish_hosted_offer_removal(
             // The last paid key always leaves disk, whatever held the refresh.
             let another_hosted = offers.iter().any(is_hosted_instance_offer);
             match (&outcome, removed) {
-                (Err(ModelRefreshFailure::BeforeInit), Some(removed)) if another_hosted => {
+                (Err(ModelRefreshFailure::BeforeProviderAccept), Some(removed))
+                    if another_hosted =>
+                {
                     offers.insert(removed.index.min(offers.len()), removed.offer);
                     persist_model_provider_operator_offers(data_dir, offers)?;
                 }
@@ -2944,6 +2982,7 @@ mod projection_recovery_tests {
         entered: tokio::sync::Notify,
         resume: tokio::sync::Notify,
         offers: Mutex<Vec<serde_json::Value>>,
+        accepted_invalid_reply: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -2976,6 +3015,12 @@ mod projection_recovery_tests {
                 .clone();
             let count = offers.len();
             *self.offers.lock().unwrap() = offers;
+            if self
+                .accepted_invalid_reply
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(serde_json::json!({"status":"ok", "data":{}}));
+            }
             Ok(serde_json::json!({"status":"ok", "data":{
                 "provider":"model-provider", "protocol_version":"elastos.model-provider/v1",
                 "offers_ready":count
@@ -3422,7 +3467,17 @@ mod projection_recovery_tests {
                     {"offer_id":"local-a"}, {"offer_id":HOSTED_1}, {"offer_id":"local-b"}
                 ]
             }));
+            pruned.extra["runtime_pruned_offers"] = serde_json::json!(["earlier"]);
             verify_model_engine_receipts(home.path(), &mut pruned).unwrap();
+            assert_eq!(
+                pruned.extra["runtime_pruned_offers"],
+                serde_json::json!(["earlier", "local-a", "local-b"])
+            );
+            verify_model_engine_receipts(home.path(), &mut pruned).unwrap();
+            assert_eq!(
+                pruned.extra["runtime_pruned_offers"],
+                serde_json::json!(["earlier", "local-a", "local-b"])
+            );
             assert_eq!(
                 offer_ids(pruned.extra["offers"].as_array().unwrap()),
                 [HOSTED_1]
@@ -3799,6 +3854,148 @@ mod projection_recovery_tests {
             assert_eq!(offer_ids(&recorder.offers.lock().unwrap()), [HOSTED_1]);
             assert_eq!(projected_ids(&home), [HOSTED_1]);
         }
+    }
+
+    #[tokio::test]
+    async fn r43_config_write_failure_restores_rotated_secret() {
+        let home = tempfile::tempdir().unwrap();
+        let (registry, _) = recording_registry().await;
+        save_fixture(home.path(), &registry, HOSTED_1)
+            .await
+            .unwrap();
+        let before = fs::read(model_provider_config_path(home.path())).unwrap();
+        let oversized = "x".repeat(MODEL_PROVIDER_CONFIG_MAX_BYTES);
+        assert!(save_hosted_offer(
+            home.path(),
+            Some(&registry),
+            HostedOfferSave {
+                provider: HostedAiProvider::OpenRouter,
+                api_key: "rotated-key",
+                model: &oversized,
+                expected_response_model: None,
+                privacy: None,
+                name: "Fixture",
+                instance_id: Some(HOSTED_1),
+            }
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            fs::read(model_provider_config_path(home.path())).unwrap(),
+            before
+        );
+        assert_eq!(
+            read_hosted_secret(home.path(), HOSTED_1)
+                .unwrap()
+                .as_deref(),
+            Some("fixture-key")
+        );
+    }
+
+    #[tokio::test]
+    async fn r43_postaccept_failure_keeps_hosted_files() {
+        let home = tempfile::tempdir().unwrap();
+        let (registry, recorder) = recording_registry().await;
+        save_fixture(home.path(), &registry, HOSTED_1)
+            .await
+            .unwrap();
+        recorder
+            .accepted_invalid_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(save_fixture(home.path(), &registry, HOSTED_2)
+            .await
+            .is_err());
+        assert_eq!(
+            offer_ids(&load_model_provider_operator_offers(home.path()).unwrap()),
+            [HOSTED_1, HOSTED_2]
+        );
+        assert_eq!(
+            read_hosted_secret(home.path(), HOSTED_2)
+                .unwrap()
+                .as_deref(),
+            Some("fixture-key")
+        );
+        assert_eq!(
+            offer_ids(&recorder.offers.lock().unwrap()),
+            [HOSTED_1, HOSTED_2]
+        );
+        assert!(remove_hosted_offer(home.path(), Some(&registry), HOSTED_1)
+            .await
+            .is_err());
+        assert_eq!(
+            offer_ids(&load_model_provider_operator_offers(home.path()).unwrap()),
+            [HOSTED_2]
+        );
+        assert!(read_hosted_secret(home.path(), HOSTED_1).unwrap().is_none());
+        assert_eq!(offer_ids(&recorder.offers.lock().unwrap()), [HOSTED_2]);
+    }
+
+    #[tokio::test]
+    async fn r43_refused_init_restores_hosted_save_and_nonlast_removal() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = provider::ProviderRegistry::new();
+        registry
+            .register_sub_provider("model", Arc::new(RecordingInit::default()))
+            .await
+            .unwrap();
+        save_fixture(home.path(), &registry, HOSTED_1)
+            .await
+            .unwrap();
+        save_fixture(home.path(), &registry, HOSTED_2)
+            .await
+            .unwrap();
+        let before = load_model_provider_operator_offers(home.path()).unwrap();
+        registry.unregister_sub_provider("model").await.unwrap();
+        registry
+            .register_sub_provider("model", Arc::new(RefusedInit))
+            .await
+            .unwrap();
+        assert!(save_fixture(home.path(), &registry, HOSTED_4)
+            .await
+            .is_err());
+        assert_eq!(
+            load_model_provider_operator_offers(home.path()).unwrap(),
+            before
+        );
+        assert!(read_hosted_secret(home.path(), HOSTED_4).unwrap().is_none());
+        assert!(save_hosted_offer(
+            home.path(),
+            Some(&registry),
+            HostedOfferSave {
+                provider: HostedAiProvider::OpenRouter,
+                api_key: "rotated-key",
+                model: "changed-model",
+                expected_response_model: None,
+                privacy: None,
+                name: "Changed",
+                instance_id: Some(HOSTED_1),
+            }
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            load_model_provider_operator_offers(home.path()).unwrap(),
+            before
+        );
+        assert_eq!(
+            read_hosted_secret(home.path(), HOSTED_1)
+                .unwrap()
+                .as_deref(),
+            Some("fixture-key")
+        );
+        assert!(remove_hosted_offer(home.path(), Some(&registry), HOSTED_1)
+            .await
+            .is_err());
+        assert_eq!(
+            load_model_provider_operator_offers(home.path()).unwrap(),
+            before
+        );
+        assert_eq!(
+            read_hosted_secret(home.path(), HOSTED_1)
+                .unwrap()
+                .as_deref(),
+            Some("fixture-key")
+        );
     }
 
     #[tokio::test]

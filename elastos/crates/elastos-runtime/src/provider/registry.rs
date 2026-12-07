@@ -301,6 +301,27 @@ pub enum ProviderError {
     NotEnoughFreeSpace(elastos_common::NotEnoughFreeSpace),
 }
 
+/// The caller may restore staged files only while Init remains unaccepted.
+#[derive(Debug)]
+pub enum ModelRefreshError {
+    BeforeProviderAccept(ProviderError),
+    /// Acceptance confirmed, or transport loss makes acceptance uncertain.
+    AfterProviderAccept(ProviderError),
+}
+impl From<ProviderError> for ModelRefreshError {
+    fn from(error: ProviderError) -> Self {
+        Self::BeforeProviderAccept(error)
+    }
+}
+impl std::fmt::Display for ModelRefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeProviderAccept(error) | Self::AfterProviderAccept(error) => error.fmt(f),
+        }
+    }
+}
+impl std::error::Error for ModelRefreshError {}
+
 /// Provider-to-provider invocation transfer contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderTransfer {
@@ -1526,7 +1547,7 @@ impl ProviderRegistry {
     pub async fn refresh_local_model_configuration(
         &self,
         config: &super::BridgeProviderConfig,
-    ) -> Result<super::BridgeProviderConfig, ProviderError> {
+    ) -> Result<super::BridgeProviderConfig, ModelRefreshError> {
         self.refresh_model_configuration(config, None).await
     }
 
@@ -1535,7 +1556,7 @@ impl ProviderRegistry {
         &self,
         bridge: &Arc<super::ProviderBridge>,
         config: &super::BridgeProviderConfig,
-    ) -> Result<super::BridgeProviderConfig, ProviderError> {
+    ) -> Result<super::BridgeProviderConfig, ModelRefreshError> {
         let provider = super::CapsuleProvider::with_scheme(bridge.clone(), "model");
         self.refresh_model_configuration(config, Some(Arc::new(provider)))
             .await
@@ -1545,8 +1566,12 @@ impl ProviderRegistry {
         &self,
         config: &super::BridgeProviderConfig,
         startup: Option<Arc<dyn Provider>>,
-    ) -> Result<super::BridgeProviderConfig, ProviderError> {
-        let unavailable = || ProviderError::Provider("model activation pending".into());
+    ) -> Result<super::BridgeProviderConfig, ModelRefreshError> {
+        let unavailable = || {
+            ModelRefreshError::BeforeProviderAccept(ProviderError::Provider(
+                "model activation pending".into(),
+            ))
+        };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let refresh = self.local_model_refresh.clone().lock_owned().await;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1598,6 +1623,13 @@ impl ProviderRegistry {
         // The transport owns an uncancelled task. Keep the whole acceptance
         // transaction with it if the caller times out or disconnects.
         let transaction = tokio::spawn(async move {
+            // Transport loss can hide an applied Init. Keep staged files until
+            // reconciliation; only an explicit refusal proves non-acceptance.
+            let unavailable = || {
+                ModelRefreshError::AfterProviderAccept(ProviderError::Provider(
+                    "model activation pending".into(),
+                ))
+            };
             let _slot = slot;
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let _refresh = refresh;
@@ -1619,6 +1651,9 @@ impl ProviderRegistry {
             })?;
             let data = &response["data"];
             if response["status"] != "ok" {
+                if response["status"] != "error" {
+                    return Err(unavailable());
+                }
                 let code = response["code"].as_str().unwrap_or("");
                 let message = response["message"].as_str().unwrap_or("");
                 let reason = match message {
@@ -1634,11 +1669,13 @@ impl ProviderRegistry {
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
                     .join(": ");
-                return Err(ProviderError::Provider(if detail.is_empty() {
-                    "model activation pending".into()
-                } else {
-                    detail
-                }));
+                return Err(ModelRefreshError::BeforeProviderAccept(
+                    ProviderError::Provider(if detail.is_empty() {
+                        "model activation pending".into()
+                    } else {
+                        detail
+                    }),
+                ));
             }
             if data["provider"] != "model-provider"
                 || data["protocol_version"] != "elastos.model-provider/v1"
@@ -1670,11 +1707,17 @@ impl ProviderRegistry {
                     pool.vacant = all.difference(&used).cloned().collect();
                     pool.assigned = sockets;
                 }
-                reconcile.map_err(ProviderError::Provider)?;
+                reconcile.map_err(|error| {
+                    ModelRefreshError::AfterProviderAccept(ProviderError::Provider(error))
+                })?;
             }
             Ok(config)
         });
-        transaction.await.map_err(|_| unavailable())?
+        transaction.await.map_err(|_| {
+            ModelRefreshError::AfterProviderAccept(ProviderError::Provider(
+                "model activation pending".into(),
+            ))
+        })?
     }
 
     /// Observe offers from the exact current local model registration. Holding
@@ -3613,6 +3656,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("reaper lost"), "{error}");
+        assert!(matches!(error, ModelRefreshError::AfterProviderAccept(_)));
         let pool = registry.local_model_sockets.read().await;
         let pool = pool.as_ref().unwrap();
         assert!(pool.assigned.is_empty());

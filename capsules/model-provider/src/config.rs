@@ -101,6 +101,9 @@ pub struct ProviderInitExtra {
     pub offers: Vec<ConfiguredOffer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtime_admitted_offers: Vec<RuntimeAdmittedOffer>,
+    /// One-shot Runtime withdrawal of drifted local offers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_pruned_offers: Vec<String>,
     /// One-shot owner Remove. Runtime sets this on Init so an unresolved Stop
     /// journal does not pin the exact admission.
     #[serde(default)]
@@ -181,6 +184,20 @@ impl ProviderInitExtra {
                 || !admitted_ids.insert(&admission.offer_id)
             {
                 anyhow::bail!("invalid Runtime model admission binding");
+            }
+        }
+        if self.runtime_pruned_offers.len() > MAX_OFFER_COUNT {
+            anyhow::bail!("too many Runtime model withdrawals");
+        }
+        let mut pruned = BTreeSet::new();
+        for id in &self.runtime_pruned_offers {
+            validate_bounded_trimmed(id, "pruned offer id", MAX_OFFER_ID_BYTES)?;
+            if !pruned.insert(id)
+                || offer_ids.contains(id.as_str())
+                || admitted_ids.contains(id)
+                || self.runtime_local_sockets.contains_key(id)
+            {
+                anyhow::bail!("invalid Runtime model withdrawal binding");
             }
         }
         Ok(())
@@ -903,6 +920,7 @@ mod tests {
         fs::set_permissions(&model, fs::Permissions::from_mode(0o600)).unwrap();
         let extra = ProviderInitExtra {
             runtime_admitted_offers: Vec::new(),
+            runtime_pruned_offers: Vec::new(),
             runtime_local_aliases: BTreeMap::new(),
             owner_reclaim: false,
             runtime_local_sockets: BTreeMap::new(),
@@ -1025,6 +1043,7 @@ mod tests {
     fn adapter_config_rejects_unsafe_urls_and_secret_length() {
         let config = ProviderInitExtra {
             runtime_admitted_offers: Vec::new(),
+            runtime_pruned_offers: Vec::new(),
             runtime_local_aliases: BTreeMap::new(),
             owner_reclaim: false,
             runtime_local_sockets: BTreeMap::new(),

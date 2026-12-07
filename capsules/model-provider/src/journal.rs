@@ -2509,6 +2509,10 @@ fn validate_new_owner_only_directory(path: &Path) -> Result<(), ProviderFault> {
             })?,
         )?;
     }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
     Ok(())
 }
 

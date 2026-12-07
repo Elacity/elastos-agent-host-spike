@@ -2404,7 +2404,17 @@ async fn r33_hosted_refresh_prunes_single_drifted_local_offer() {
         .unwrap()
         .push(serde_json::json!({"id":"hosted", "adapter":{"kind":"open_ai_compatible_text"}}));
     config.extra["runtime_admitted_offers"] = serde_json::json!([{"offer_id":"a"}]);
+    config.extra["runtime_pruned_offers"] = serde_json::json!(["earlier"]);
     let slots = owner.prepare_refresh(&mut config).await.unwrap();
+    assert_eq!(
+        config.extra["runtime_pruned_offers"],
+        serde_json::json!(["a", "earlier"])
+    );
+    owner.prepare_refresh(&mut config).await.unwrap();
+    assert_eq!(
+        config.extra["runtime_pruned_offers"],
+        serde_json::json!(["a", "earlier"])
+    );
     assert!(slots.is_empty());
     assert_eq!(config.extra["offers"].as_array().unwrap().len(), 1);
     assert_eq!(config.extra["offers"][0]["id"], "hosted");

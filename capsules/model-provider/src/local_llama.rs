@@ -421,7 +421,7 @@ fn client(socket: &str) -> Result<reqwest::Client, LocalLlamaFault> {
     #[cfg(not(unix))]
     {
         let _ = (builder, socket);
-        return Err(LocalLlamaFault::Failed);
+        Err(LocalLlamaFault::Failed)
     }
     #[cfg(unix)]
     builder.build().map_err(|_| LocalLlamaFault::Failed)

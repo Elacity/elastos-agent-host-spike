@@ -29,7 +29,7 @@ pub struct ModelProviderState<A: AdapterExecutor> {
 pub(crate) struct ConfigRefresh {
     pub(crate) config: BridgeProviderConfig,
     offers: BTreeMap<String, ConfiguredOffer>,
-    pub(crate) retire_offer: Option<String>,
+    pub(crate) retire_offers: Vec<String>,
     pub(crate) activation_close_offers: Vec<String>,
     reclaim_history: bool,
 }
@@ -153,7 +153,7 @@ fn offer_has_unresolved_activity<A: AdapterExecutor>(
 }
 
 impl<A: AdapterExecutor> ModelProviderState<A> {
-    pub fn from_init(config: BridgeProviderConfig, adapters: A) -> Result<Self, ProviderFault> {
+    pub fn from_init(mut config: BridgeProviderConfig, adapters: A) -> Result<Self, ProviderFault> {
         config.validate().map_err(|err| {
             ProviderFault::internal(format!("invalid model provider init config: {err}"))
         })?;
@@ -170,6 +170,9 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
                     "unsupported provider_id: {provider_id}"
                 )));
             }
+        }
+        if let Some(value) = config.extra.as_object_mut() {
+            value.remove("runtime_pruned_offers");
         }
         let journal = RunJournal::open(
             journal_root(&config.base_path, extra.journal_dir.as_deref())
@@ -231,6 +234,7 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
         if let Some(value) = old_identity.as_object_mut() {
             let _ = value.remove("offers");
             let _ = value.remove("runtime_admitted_offers");
+            let _ = value.remove("runtime_pruned_offers");
             let _ = value.remove("owner_reclaim");
             let _ = value.remove("runtime_local_sockets");
             let _ = value.remove("runtime_local_aliases");
@@ -238,6 +242,7 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
         if let Some(value) = new_identity.as_object_mut() {
             let _ = value.remove("offers");
             let _ = value.remove("runtime_admitted_offers");
+            let _ = value.remove("runtime_pruned_offers");
             let _ = value.remove("owner_reclaim");
             let _ = value.remove("runtime_local_sockets");
             let _ = value.remove("runtime_local_aliases");
@@ -284,6 +289,7 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
             .map(|o| (o.id.clone(), o.clone()))
             .collect();
         let mut retired = Vec::new();
+        let mut pruned_retired = Vec::new();
         for old in &previous.offers {
             if let Some(proposed) = offers.get(&old.id) {
                 let key_only_replace = hosted_key_only_replace(old, proposed);
@@ -310,6 +316,13 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
                         "model retirement pending",
                     ));
                 }
+            } else if extra.runtime_pruned_offers.contains(&old.id) {
+                if !matches!(old.adapter, AdapterConfig::LocalLlamaCppText { .. }) {
+                    return Err(ProviderFault::invalid_request(
+                        "Runtime withdrawal requires local offer",
+                    ));
+                }
+                pruned_retired.push(old.id.clone());
             } else if old_admissions.contains_key(old.id.as_str()) {
                 retired.push(old.id.clone());
             } else if is_home_owned_hosted_offer(old) {
@@ -335,21 +348,22 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
             && previous
                 .offers
                 .iter()
-                .all(|old| offers.get(&old.id) == Some(old));
+                .all(|old| offers.get(&old.id) == Some(old) || pruned_retired.contains(&old.id));
         if retired.len() > 1 || (!retired.is_empty() && addition) {
             return Err(ProviderFault::invalid_request(
                 "retire one model offer per Init",
             ));
         }
-        let retire_offer = retired.pop();
+        let retire_offers: Vec<_> = retired.into_iter().chain(pruned_retired).collect();
         let mut activation_close_offers = Vec::new();
-        if let Some(id) = &retire_offer {
+        for id in &retire_offers {
             if offer_has_unresolved_activity(self, id, &extra, retained_workers)? {
                 return Err(ProviderFault::selection_unavailable(
                     "model retirement pending",
                 ));
             }
-        } else if addition {
+        }
+        if addition {
             require_retained_run_bindings(&self.journal, &offers)?;
             let local_additions_only = offers
                 .values()
@@ -382,6 +396,7 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
                 }
                 Ok(())
             })?;
+            activation_close_offers.retain(|id| !retire_offers.contains(id));
             activation_close_offers.sort();
             activation_close_offers.dedup();
             if (execution_owned && !hosted_additions_only && activation_close_offers.is_empty())
@@ -393,27 +408,24 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
                 ));
             }
         }
-        if extra.owner_reclaim {
-            if let Some(value) = config.extra.as_object_mut() {
-                let _ = value.remove("owner_reclaim");
-            }
+        if let Some(value) = config.extra.as_object_mut() {
+            value.remove("owner_reclaim");
+            value.remove("runtime_pruned_offers");
         }
         Ok(ConfigRefresh {
             config,
             offers,
-            retire_offer,
+            retire_offers,
             activation_close_offers,
             reclaim_history: extra.owner_reclaim,
         })
     }
 
     pub(crate) fn begin_retirement(&mut self, refresh: &ConfigRefresh) {
-        if let Some(offer) = refresh
-            .retire_offer
-            .as_ref()
-            .and_then(|id| self.offers.get_mut(id))
-        {
-            offer.enabled = false;
+        for id in &refresh.retire_offers {
+            if let Some(offer) = self.offers.get_mut(id) {
+                offer.enabled = false;
+            }
         }
     }
 
@@ -2685,13 +2697,188 @@ mod tests {
             .push(json!({"offer_id":new_local.id}));
         assert!(state.plan_refresh(local_only, true, &[]).is_err());
         let refresh = state.plan_refresh(proposed, true, &[]).unwrap();
-        assert!(refresh.retire_offer.is_none());
+        assert!(refresh.retire_offers.is_empty());
         state.apply_refresh(refresh);
         assert_eq!(
             state.offers["admitted"].execution_binding_hash().unwrap(),
             original_binding
         );
         assert_eq!(state.offers.len(), 4);
+    }
+
+    #[cfg(unix)]
+    fn runtime_prune_proposal(
+        count: usize,
+        admitted: bool,
+        edit: bool,
+    ) -> (ModelProviderState<FakeAdapters>, BridgeProviderConfig) {
+        let initial = retirement_state();
+        let mut config = initial.config.clone();
+        let hosted = home_owned_hosted_offer(
+            "hosted",
+            "https://openrouter.ai/api/v1/chat/completions",
+            "old-key",
+        );
+        config.extra["offers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(hosted));
+        if count == 2 {
+            let mut second = initial.offers["admitted"].clone();
+            second.id = "second".into();
+            config.extra["offers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(second));
+            config.extra["runtime_admitted_offers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"offer_id":"second"}));
+        }
+        if !admitted {
+            config.extra["runtime_admitted_offers"] = json!([]);
+        }
+        let state = ModelProviderState::from_init(config, FakeAdapters::default()).unwrap();
+        let mut proposed = state.config.clone();
+        proposed.extra["offers"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|o| o["id"] != "admitted" && o["id"] != "second");
+        proposed.extra["runtime_admitted_offers"] = json!([]);
+        proposed.extra["runtime_pruned_offers"] = if count == 2 {
+            json!(["admitted", "second"])
+        } else {
+            json!(["admitted"])
+        };
+        if edit {
+            proposed.extra["offers"][1]["adapter"]["model"] = json!("changed-model");
+        } else {
+            proposed.extra["offers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(home_owned_hosted_offer(
+                    "new-hosted",
+                    "https://api.venice.ai/api/v1/chat/completions",
+                    "new-key"
+                )));
+        }
+        (state, proposed)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r43_one_runtime_pruned_local_and_hosted_add() {
+        let (mut state, proposed) = runtime_prune_proposal(1, true, false);
+        let refresh = state
+            .plan_refresh(proposed.clone(), true, &[])
+            .expect("idle drift pruning and hosted add are atomic");
+        state.begin_retirement(&refresh);
+        assert!(!state.offers["admitted"].enabled);
+        state.apply_refresh(refresh);
+        assert!(state.offers.contains_key("new-hosted"));
+        assert!(state.config.extra.get("runtime_pruned_offers").is_none());
+        state
+            .plan_refresh(proposed, false, &[])
+            .expect("already-pruned ID is a no-op");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r43_two_runtime_pruned_locals_and_hosted_edit() {
+        let (mut state, proposed) = runtime_prune_proposal(2, true, true);
+        let refresh = state
+            .plan_refresh(proposed, true, &[])
+            .expect("two idle drifted offers and hosted edit");
+        state.begin_retirement(&refresh);
+        assert!(!state.offers["admitted"].enabled && !state.offers["second"].enabled);
+        state.apply_refresh(refresh);
+        assert_eq!(
+            state.config.extra["offers"][1]["adapter"]["model"],
+            "changed-model"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r43_operator_local_runtime_prune_requires_explicit_marker() {
+        let (state, proposed) = runtime_prune_proposal(1, false, false);
+        let mut unmarked = proposed.clone();
+        unmarked
+            .extra
+            .as_object_mut()
+            .unwrap()
+            .remove("runtime_pruned_offers");
+        assert!(state.plan_refresh(unmarked, false, &[]).is_err());
+        state
+            .plan_refresh(proposed, true, &[])
+            .expect("Runtime can prune idle operator local");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r43_runtime_prune_preserves_activity_and_addition_gates() {
+        let (state, proposed) = runtime_prune_proposal(1, true, false);
+        state
+            .plan_refresh(proposed.clone(), true, &[])
+            .expect("idle prune baseline must reach the activity gates");
+        assert!(state
+            .plan_refresh(proposed.clone(), true, &["retained-worker".into()])
+            .is_err());
+        // An unrelated running offer must still block the addition gate.
+        for id in ["admitted", "operator"] {
+            let (state, proposed) = runtime_prune_proposal(1, true, false);
+            let offer = &state.offers[id];
+            let input = json!({"prompt":"busy"});
+            let mut run = prepared_run_for_offer(
+                create_binding(&format!("request:r43-{id}"), id, &input),
+                offer,
+                now_ms(),
+            );
+            for status in [RunStatus::Running, RunStatus::SettlementUnknown] {
+                if status == RunStatus::Running {
+                    run.status = status;
+                    run.backend_state = Some(running_backend_state());
+                } else {
+                    transition_terminal(
+                        offer,
+                        &mut run,
+                        status,
+                        None,
+                        Some(RunError {
+                            class: ErrorClass::SettlementUnknown,
+                            code: "settlement_unknown".into(),
+                            message: "unknown".into(),
+                        }),
+                    )
+                    .unwrap();
+                }
+                state.journal.store_run(&run).unwrap();
+                assert!(
+                    state.plan_refresh(proposed.clone(), true, &[]).is_err(),
+                    "busy {id}"
+                );
+            }
+        }
+        let mut invalid = proposed.clone();
+        invalid.extra["offers"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|o| o["id"] != "hosted");
+        invalid.extra["runtime_pruned_offers"] = json!(["admitted", "hosted"]);
+        assert!(
+            state.plan_refresh(invalid, false, &[]).is_err(),
+            "hosted prune is refused"
+        );
+        for ids in [
+            json!(["admitted", "admitted"]),
+            json!([" admitted"]),
+            json!(["operator"]),
+            json!(vec!["x"; 65]),
+        ] {
+            let mut invalid = proposed.clone();
+            invalid.extra["runtime_pruned_offers"] = ids;
+            assert!(state.plan_refresh(invalid, false, &[]).is_err());
+        }
     }
 
     #[cfg(unix)]
@@ -2774,14 +2961,14 @@ mod tests {
         assert!(state.offers["operator"].enabled);
         assert_eq!(*state.adapters.dispatch_calls.lock().unwrap(), 0);
         let retried = state.plan_refresh(desired.clone(), true, &[]).unwrap();
-        assert_eq!(retried.retire_offer.as_deref(), Some("admitted"));
+        assert_eq!(retried.retire_offers, vec!["admitted"]);
         state.apply_refresh(retried);
         assert!(!state.offers.contains_key("admitted"));
         assert!(state
             .plan_refresh(desired, false, &[])
             .unwrap()
-            .retire_offer
-            .is_none());
+            .retire_offers
+            .is_empty());
     }
 
     #[cfg(unix)]
@@ -2883,7 +3070,7 @@ mod tests {
             "selection_unavailable"
         );
         let refresh = state.plan_refresh(desired, false, &[]).unwrap();
-        assert_eq!(refresh.retire_offer.as_deref(), Some(local.id.as_str()));
+        assert_eq!(refresh.retire_offers, vec![local.id.clone()]);
         assert!(refresh.config.extra.get("owner_reclaim").is_none());
         state.apply_refresh(refresh);
         let mut restored = state.config.clone();
@@ -2893,7 +3080,7 @@ mod tests {
         changed_binding.extra["offers"][0]["adapter"]["settings"]["threads"] = json!(2);
         assert!(state.plan_refresh(changed_binding, false, &[]).is_err());
         let restored_refresh = state.plan_refresh(restored, false, &[]).unwrap();
-        assert!(restored_refresh.retire_offer.is_none());
+        assert!(restored_refresh.retire_offers.is_empty());
         assert_eq!(*state.adapters.dispatch_calls.lock().unwrap(), 0);
     }
 
@@ -6613,7 +6800,7 @@ mod tests {
         let mut owner_init = state.config.clone();
         owner_init.extra["owner_reclaim"] = json!(true);
         let refresh = state.plan_refresh(owner_init, false, &[]).unwrap();
-        assert!(refresh.retire_offer.is_none());
+        assert!(refresh.retire_offers.is_empty());
         state.confirm_history_recovery(&refresh, true, &[]).unwrap();
         assert!(state.journal.archive_recovery_pending().unwrap());
         state

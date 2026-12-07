@@ -343,6 +343,28 @@ impl EngineOwner {
         if local_count > 0 && slots.is_empty() && offers.len() == local_count {
             return Err(admission_error.unwrap_or_else(|| "engine admission refused".into()));
         }
+        let mut pruned: std::collections::BTreeSet<String> = config
+            .extra
+            .get("runtime_pruned_offers")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| "engine admission refused: invalid withdrawals")?
+            .unwrap_or_default();
+        pruned.extend(
+            offers
+                .iter()
+                .filter(|value| {
+                    value["adapter"]["kind"] == "local_llama_cpp_text"
+                        && value["id"]
+                            .as_str()
+                            .is_some_and(|id| !aliases.contains_key(id))
+                })
+                .filter_map(|value| value["id"].as_str().map(str::to_owned)),
+        );
+        if !pruned.is_empty() {
+            config.extra["runtime_pruned_offers"] = serde_json::json!(pruned);
+        }
         if let Some(offers) = config.extra["offers"].as_array_mut() {
             offers.retain(|value| {
                 value["adapter"]["kind"] != "local_llama_cpp_text"
