@@ -1,6 +1,115 @@
 //! Isolate local Cargo source identities beneath one compilation workspace.
 use std::path::{Path, PathBuf};
 
+/// A bounded, regular toolchain file selected from the capsule's ancestors.
+pub struct ToolchainFile {
+    pub path: PathBuf,
+    pub channel: String,
+    bytes: Vec<u8>,
+}
+
+pub fn find_toolchain_file(dir: &Path) -> anyhow::Result<Option<ToolchainFile>> {
+    use std::io::Read;
+    let dir = dir.canonicalize()?;
+    for ancestor in dir.ancestors() {
+        for name in ["rust-toolchain.toml", "rust-toolchain"] {
+            let path = ancestor.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+                Ok(info) => anyhow::ensure!(info.is_file(), "toolchain must be a regular file"),
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let file = options.open(&path)?;
+            anyhow::ensure!(
+                file.metadata()?.is_file(),
+                "toolchain must be a regular file"
+            );
+            let mut bytes = Vec::new();
+            file.take(65537).read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() <= 65536, "toolchain exceeds 64 KiB");
+            let text = std::str::from_utf8(&bytes)?;
+            let channel = if name.ends_with(".toml") || text.trim_start().starts_with('[') {
+                let value: toml::Value = toml::from_str(text)?;
+                let table = value
+                    .get("toolchain")
+                    .ok_or_else(|| anyhow::anyhow!("missing toolchain"))?;
+                anyhow::ensure!(table.get("path").is_none(), "toolchain path is unsupported");
+                table
+                    .get("channel")
+                    .and_then(toml::Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("missing toolchain channel"))?
+                    .to_owned()
+            } else {
+                text.trim().to_owned()
+            };
+            let version = channel.split('-').next().unwrap_or_default();
+            let parts: Vec<_> = version.split('.').collect();
+            anyhow::ensure!(
+                parts.len() == 3
+                    && parts
+                        .iter()
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                    && !channel.chars().any(char::is_whitespace),
+                "toolchain channel must pin an exact release"
+            );
+            return Ok(Some(ToolchainFile {
+                path,
+                channel,
+                bytes,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod toolchain_tests {
+    use super::*;
+
+    #[test]
+    fn exact_pin_and_unsafe_files() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("nested/app");
+        std::fs::create_dir_all(&app).unwrap();
+        let pin = root.path().join("rust-toolchain.toml");
+        for text in [
+            "[toolchain]\nchannel='stable'",
+            "[toolchain]\nchannel=''",
+            "[toolchain]\nchannel='1.95.0'\npath='x'",
+            "broken",
+            "[toolchain]\nchannel='1.95.0 '",
+        ] {
+            std::fs::write(&pin, text).unwrap();
+            assert!(find_toolchain_file(&app).is_err(), "{text}");
+        }
+        std::fs::write(&pin, vec![b'x'; 65537]).unwrap();
+        assert!(find_toolchain_file(&app).is_err());
+        std::fs::write(&pin, "[toolchain]\nchannel='1.95.0'\n").unwrap();
+        assert_eq!(
+            find_toolchain_file(&app).unwrap().unwrap().channel,
+            "1.95.0"
+        );
+        #[cfg(unix)]
+        {
+            let alias = app.join("rust-toolchain.toml");
+            std::os::unix::fs::symlink(&pin, &alias).unwrap();
+            assert!(find_toolchain_file(&app).is_err());
+            std::fs::remove_file(&alias).unwrap();
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::CString::new(alias.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            assert!(find_toolchain_file(&app).is_err());
+        }
+    }
+}
+
 /// Canonical paths alone determine the shared ancestor. Raw aliases remain
 /// the caller's responsibility for the final host-path byte check.
 pub fn common_root(roots: &[PathBuf]) -> anyhow::Result<PathBuf> {
@@ -35,6 +144,7 @@ pub fn stage(
     roots: &[PathBuf],
     destination: &Path,
 ) -> anyhow::Result<PathBuf> {
+    let pinned = find_toolchain_file(dir)?;
     let dir = dir.canonicalize()?;
     let workspace = workspace.canonicalize()?;
     let mut canonical = roots
@@ -207,6 +317,18 @@ pub fn stage(
     )?;
     let lock = std::fs::read(staged_workspace.join("Cargo.lock"))?;
     budget.write_generated(&destination.join("Cargo.lock"), &destination, &lock)?;
+    if let Some(pin) = pinned {
+        // Put the selected pin beside the capsule, so a farther copied ancestor
+        // cannot take precedence over the original nearest pin.
+        let name = pin
+            .path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("missing toolchain name"))?;
+        let output = staged_dir.join(name);
+        if !output.exists() {
+            budget.write_generated(&output, &destination, &pin.bytes)?;
+        }
+    }
     Ok(staged_dir)
 }
 
@@ -683,6 +805,36 @@ mod tests {
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn staging_preserves_pin_from_common_and_above_common() {
+        with_fixture_home(
+            "build_cmd::prepare::tests::staging_preserves_pin_from_common_and_above_common",
+            || {
+                for above in [false, true] {
+                    let temp = tempfile::tempdir().unwrap();
+                    let checkout = temp.path().join("checkout");
+                    let app = checkout.join("app");
+                    let dep = checkout.join("dep");
+                    write_crate(&app, "app", "[workspace]", "");
+                    write_crate(&dep, "dep", "", "");
+                    std::fs::write(app.join("Cargo.lock"), "version=4\n").unwrap();
+                    let pin =
+                        if above { temp.path() } else { &checkout }.join("rust-toolchain.toml");
+                    let bytes = b"[toolchain]\nchannel='1.95.0'\n";
+                    std::fs::write(&pin, bytes).unwrap();
+                    let destination = temp.path().join("source");
+                    let staged = stage(&app, &app, &[app.clone(), dep], &destination).unwrap();
+                    let selected = find_toolchain_file(&staged).unwrap().unwrap();
+                    assert!(selected
+                        .path
+                        .starts_with(destination.canonicalize().unwrap()));
+                    assert_eq!(selected.channel, "1.95.0");
+                    assert_eq!(std::fs::read(selected.path).unwrap(), bytes);
+                }
+            },
         );
     }
 

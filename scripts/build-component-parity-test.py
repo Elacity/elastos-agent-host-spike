@@ -16,17 +16,20 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+PREVIOUS_DOCUMENTS_SHA256 = "24e37cb4796bd59af6d5fe69c87def4a298a17716b558babe86a748bef53ee4b"
+PREVIOUS_DOCUMENTS_BYTES = 129744
+ACCEPTED_DOCUMENTS_APPROVAL = "CTO ruling 8 Dec 2026"
 # Accepted staged identity: one workspace root makes local Cargo SourceIds
 # checkout-relative. The former package-root build hashed external path deps.
 ACCEPTED_DOCUMENTS_SHA256 = "c65d302eac4a954510fe5e7000c8b162ce7f8d582a0cfdc2a3e09426a81ee80c"
 ACCEPTED_DOCUMENTS_BYTES = 131098
 ACCEPTED_DOCUMENTS_REASON = (
-    "Workspace staging makes local Cargo SourceIds checkout-relative instead of "
-    "hashing external path dependencies; the capsule binds its staged local "
-    "wit/elastos-bus-v2.wit instead of the parent Runtime WIT directory."
+    "Documents now uses elastos build-capsule with a byte-identical local WIT copy "
+    "instead of the old shell builder, changing the staged Cargo workspace identity."
 )
 BASELINE_RUSTC = "rustc 1.95.0 (59807616e 2026-04-14)"
 BASELINE_HOST = "host: aarch64-apple-darwin"
+BASELINE_HOSTS = (BASELINE_HOST, "host: x86_64-unknown-linux-gnu", "host: aarch64-unknown-linux-gnu")
 
 
 def main():
@@ -40,27 +43,35 @@ def main():
         parser.error("supply both --expected-sha256 and --expected-bytes")
     if args.expected_bytes is not None and args.expected_bytes <= 0:
         parser.error("--expected-bytes must be positive")
+    compiler_env = {key: value for key, value in os.environ.items()
+                    if not key.startswith("CARGO_PROFILE_") and key not in
+                    ("RUSTUP_TOOLCHAIN", "RUSTC", "CARGO_BUILD_RUSTC")}
+    compiler_env.update(RUSTUP_AUTO_INSTALL="0", RUSTUP_TOOLCHAIN="1.95.0")
     compiler = subprocess.check_output(["rustc", "--version", "--verbose"], text=True,
-                                       env=dict(os.environ, RUSTUP_AUTO_INSTALL="0"))
+                                       env=compiler_env, cwd=ROOT)
     expected = args.expected_sha256
     expected_bytes = args.expected_bytes
     if expected is None:
-        assert compiler.splitlines()[0] == BASELINE_RUSTC and BASELINE_HOST in compiler.splitlines(), (
+        assert compiler.splitlines()[0] == BASELINE_RUSTC and any(host in compiler.splitlines() for host in BASELINE_HOSTS), (
             "this compiler needs reviewed --expected-sha256 and --expected-bytes baselines")
         expected = ACCEPTED_DOCUMENTS_SHA256
         expected_bytes = ACCEPTED_DOCUMENTS_BYTES
     if len(expected) != 64 or any(ch not in "0123456789abcdef" for ch in expected):
         parser.error("--expected-sha256 must be a lowercase SHA-256 digest")
+    assert len(PREVIOUS_DOCUMENTS_SHA256) == 64 and PREVIOUS_DOCUMENTS_BYTES > 0
+    assert len(ACCEPTED_DOCUMENTS_SHA256) == 64 and ACCEPTED_DOCUMENTS_BYTES > 0
+    assert ACCEPTED_DOCUMENTS_APPROVAL.strip(), "Documents approval is required"
     assert ACCEPTED_DOCUMENTS_REASON.strip(), "Documents acceptance reason is required"
     runtime = args.runtime.resolve(strict=True)
     files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT,
                                     env={key: value for key, value in os.environ.items()
                                          if not key.startswith("GIT_")}).decode().split("\0")
     env = dict(os.environ, CARGO_NET_OFFLINE="true", RUNTIME=str(runtime), CARGO_INCREMENTAL="0")
-    for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "COMPONENT_CAPSULE_OUT_DIR",
+    for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "COMPONENT_CAPSULE_OUT_DIR",
                 "RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
-                "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+                "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN", "RUSTC", "CARGO_BUILD_RUSTC"):
         env.pop(key, None)
+    env = {key: value for key, value in env.items() if not key.startswith("CARGO_PROFILE_")}
     hashes = {}
     with tempfile.TemporaryDirectory(prefix=".component-parity-", dir=ROOT) as home_tmp, \
             tempfile.TemporaryDirectory(prefix="component-parity-") as outside_tmp:
@@ -107,6 +118,11 @@ def main():
                 receipts.append({"name": name, "command": command, "sha256": hashes[name],
                                  "expected_sha256": expected, "expected_bytes": expected_bytes,
                                  "acceptance_reason": ACCEPTED_DOCUMENTS_REASON,
+                                 "previous_sha256": PREVIOUS_DOCUMENTS_SHA256,
+                                 "previous_bytes": PREVIOUS_DOCUMENTS_BYTES,
+                                 "accepted_sha256": ACCEPTED_DOCUMENTS_SHA256,
+                                 "accepted_bytes": ACCEPTED_DOCUMENTS_BYTES,
+                                 "approval": ACCEPTED_DOCUMENTS_APPROVAL,
                                  "rustc": compiler, "bytes": len(data)})
                 if args.evidence:
                     (args.evidence / f"documents-{name}.component.wasm").write_bytes(data)

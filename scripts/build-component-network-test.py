@@ -18,6 +18,19 @@ BUILD_SCRIPTS = (
 
 
 class NetworkPolicy(unittest.TestCase):
+    def test_installed_documents_gate_runs_parity(self):
+        source = (ROOT / "scripts/ci-installed-journeys.sh").read_text()
+        documents = source.split("    documents)", 1)[1].split("        ;;", 1)[0]
+        self.assertIn('build-component-parity-test.py --runtime "$DATA/bin/elastos"', documents)
+
+    def test_documents_identity_records_cto_ruling(self):
+        import runpy
+        pin = runpy.run_path(str(ROOT / "scripts/build-component-parity-test.py"))
+        self.assertEqual(pin["PREVIOUS_DOCUMENTS_BYTES"], 129744)
+        self.assertEqual(len(pin["PREVIOUS_DOCUMENTS_SHA256"]), 64)
+        self.assertEqual(pin["ACCEPTED_DOCUMENTS_BYTES"], 131098)
+        self.assertEqual(pin["ACCEPTED_DOCUMENTS_APPROVAL"], "CTO ruling 8 Dec 2026")
+
     def test_system_bash_parses_build_scripts(self):
         for script in BUILD_SCRIPTS:
             with self.subTest(script=script):
@@ -266,11 +279,13 @@ import json, os, pathlib, sys
 args = sys.argv[1:]
 manifest = pathlib.Path(args[args.index('--manifest-path') + 1])
 caller = pathlib.Path(os.environ['EXPECTED_CWD'])
-if any(key in os.environ for key in ('RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER')):
+if any(key in os.environ for key in ('RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'RUSTC', 'CARGO_BUILD_RUSTC', 'CARGO_PROFILE_RELEASE_LTO')):
     sys.exit('Bus v2 inherited wrappers')
 if os.environ.get('CARGO_HOME') != str(caller / 'cache'):
     sys.exit('relative CARGO_HOME changed identity')
 if args[0] == 'metadata':
+    if os.environ.get('RUSTUP_TOOLCHAIN') != '1.95.0':
+        sys.exit('ambient toolchain reached metadata')
     if '--no-deps' not in args and '--filter-platform' not in args:
         sys.exit('missing platform filter')
     print(json.dumps({'workspace_root': str(manifest.parent), 'packages': [
@@ -291,6 +306,8 @@ elif args[0] == 'build':
     core.parent.mkdir(parents=True, exist_ok=True)
     core.write_bytes(b'guest')
 elif args[0] == 'run':
+    if os.environ.get('RUSTUP_TOOLCHAIN') != 'wrong':
+        sys.exit('capsule toolchain leaked to componentize')
     if pathlib.Path.cwd() != caller:
         sys.exit('componentize changed caller cwd')
     core, component, contract = args[args.index('--') + 1:]
@@ -298,12 +315,14 @@ elif args[0] == 'run':
 ''')
                 stub.chmod(0o755)
                 rustc = scratch / "rustc"
-                rustc.write_text('#!/bin/sh\nprintf "%s\\n" "/tool chain"\n')
+                rustc.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then printf "release: 1.95.0\\nhost: aarch64-apple-darwin\\n"; else printf "%s\\n" "/tool chain"; fi\n')
                 rustc.chmod(0o755)
                 env = dict(os.environ, CARGO_BIN="./cargo", RUSTC_BIN="./rustc",
                            CARGO_HOME="cache-parent/../cache", CARGO_TARGET_DIR="target",
                            COMPONENT_CAPSULE_OUT_DIR="out", EXPECTED_CWD=str(scratch),
                            RUSTC_WRAPPER="caller-wrapper", RUSTC_WORKSPACE_WRAPPER="caller-wrapper",
+                           RUSTUP_TOOLCHAIN="wrong", RUSTC="wrong", CARGO_BUILD_RUSTC="wrong",
+                           CARGO_PROFILE_RELEASE_LTO="false",
                            CARGO_BUILD_BUILD_DIR="caller-build")
                 if not relative:
                     for key in ("CARGO_BIN", "RUSTC_BIN", "CARGO_HOME", "CARGO_TARGET_DIR", "COMPONENT_CAPSULE_OUT_DIR"):
@@ -325,6 +344,60 @@ elif args[0] == 'run':
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual((scratch / 'out/documents.component.wasm').read_bytes(), b'guest')
+
+    def test_shell_refuses_wrong_compiler_and_unsafe_pins(self):
+        import shutil
+        for fault in ("version", "symlink", "fifo", "large", "floating", "malformed"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                capsule = root / "capsule"
+                shutil.copytree(ROOT / "capsules/documents/wit", capsule / "wit")
+                shutil.copy2(ROOT / "capsules/documents/capsule.json", capsule / "capsule.json")
+                (capsule / "Cargo.toml").touch()
+                pin = root / "rust-toolchain.toml"
+                pin.write_text("[toolchain]\nchannel='1.95.0'\n")
+                if fault == "symlink":
+                    pin.rename(root / "real-pin")
+                    pin.symlink_to(root / "real-pin")
+                elif fault == "fifo":
+                    pin.unlink()
+                    os.mkfifo(pin)
+                elif fault == "large":
+                    pin.write_bytes(b"x" * 65537)
+                elif fault == "floating":
+                    pin.write_text("[toolchain]\nchannel='stable'\n")
+                elif fault == "malformed":
+                    pin.write_text("[toolchain]\nchannel='1.95.0'\nbroken\n")
+                cargo = root / "cargo"
+                cargo.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+assert os.environ['RUSTUP_TOOLCHAIN'] == '1.95.0'
+assert not any(k.startswith('CARGO_PROFILE_') for k in os.environ)
+assert 'RUSTC' not in os.environ and 'CARGO_BUILD_RUSTC' not in os.environ
+assert sys.argv[1] == 'metadata', 'wrong compiler reached build'
+m = pathlib.Path(sys.argv[sys.argv.index('--manifest-path')+1])
+print(json.dumps({'workspace_root': str(m.parent), 'packages': [{'id':'app','source':None,'manifest_path':str(m),'targets':[{'crate_types':['cdylib'],'name':'guest'}]}], 'resolve':{'root':'app','nodes':[{'id':'app','dependencies':[]}]}}))
+''')
+                cargo.chmod(0o755)
+                rustc = root / "rustc"
+                rustc.write_text('''#!/usr/bin/env python3
+import os, pathlib
+assert pathlib.Path.cwd() == pathlib.Path(os.environ['EXPECTED_CAPSULE'])
+assert os.environ['RUSTUP_TOOLCHAIN'] == '1.95.0'
+assert 'RUSTC' not in os.environ and 'CARGO_BUILD_RUSTC' not in os.environ
+print('release: 1.97.1\\nhost: aarch64-apple-darwin')
+''')
+                rustc.chmod(0o755)
+                env = dict(os.environ, CARGO_BIN=str(cargo), RUSTC_BIN=str(rustc),
+                           RUSTUP_TOOLCHAIN="wrong", RUSTC="wrong", CARGO_BUILD_RUSTC="wrong",
+                           CARGO_PROFILE_RELEASE_LTO="false", EXPECTED_CAPSULE=str(capsule))
+                result = subprocess.run(["/bin/bash", str(ROOT / "scripts/build-component-capsule.sh"), str(capsule)],
+                                        env=env, cwd=root, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                if fault == "version":
+                    self.assertIn("expected rustc 1.95.0, actual release 1.97.1", result.stderr)
+                else:
+                    self.assertIn("toolchain", result.stderr)
 
     def test_explicit_invalid_bus_v2_builder_is_refused(self):
         for variable in ("RUNTIME", "ELASTOS"):
@@ -458,7 +531,8 @@ else:
                     return subprocess.CompletedProcess(command, 0, b"", b"")
                 controls = ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "COMPONENT_CAPSULE_OUT_DIR",
                             "RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
-                            "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")
+                            "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTC", "CARGO_BUILD_RUSTC",
+                            "RUSTUP_TOOLCHAIN", "CARGO_PROFILE_RELEASE_LTO", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
                 with patch.object(parity, "ROOT", source), patch.object(sys, "argv", ["parity", "--runtime", str(runtime)]), \
                         patch.object(parity, "ACCEPTED_DOCUMENTS_SHA256", hashlib.sha256(b"accepted").hexdigest()), \
                         patch.object(parity, "ACCEPTED_DOCUMENTS_BYTES", 8), \

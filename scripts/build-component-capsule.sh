@@ -210,7 +210,10 @@ CALLER_RUSTFLAGS="${RUSTFLAGS:-}"
 # Reproducible builds own compiler controls and intermediates.
 unset RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
 if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
-    unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+    unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTC CARGO_BUILD_RUSTC
+    for profile_key in $(env | sed -n 's/^\(CARGO_PROFILE_[A-Za-z0-9_]*\)=.*/\1/p'); do
+        unset "$profile_key"
+    done
 fi
 export RUSTUP_AUTO_INSTALL=0
 BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/elastos-component-build.XXXXXX")"
@@ -229,7 +232,79 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$CARGO_BIN" metadata \
+# Capsule commands own their pin; componentize keeps its own workspace pin.
+PINNED_CHANNEL=""
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    python3 - "$CAPSULE_DIR" "$BUILD_ROOT/pinned-channel" <<'PYPIN'
+import os, pathlib, re, stat, sys
+start = pathlib.Path(sys.argv[1])
+for ancestor in (start, *start.parents):
+    for name in ("rust-toolchain.toml", "rust-toolchain"):
+        path = ancestor / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit("toolchain must be a regular file")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise SystemExit("toolchain must be a regular file")
+            data = source.read(65537)
+        if len(data) > 65536:
+            raise SystemExit("toolchain exceeds 64 KiB")
+        text = data.decode()
+        if name.endswith(".toml") or text.lstrip().startswith("["):
+            try:
+                import tomllib
+            except ImportError:
+                # Python 3.9 hosts accept the toolchain schema's simple literals.
+                # Each line must be a table, an exact string, or a string array.
+                fields = {}
+                table = False
+                for line in text.splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line == "[toolchain]" and not table:
+                        table = True
+                        continue
+                    match = re.fullmatch(r"([a-z-]+)\s*=\s*(.+?)(?:\s+#.*)?", line)
+                    if not table or not match or match[1] in fields:
+                        raise SystemExit("invalid toolchain file")
+                    key, value = match.groups()
+                    literal = r"""(?:"[^"\\]*"|'[^']*')"""
+                    if not (re.fullmatch(literal, value) or re.fullmatch(r"\[\s*(?:" + literal + r"(?:\s*,\s*" + literal + r")*\s*,?)?\s*\]", value)):
+                        raise SystemExit("unsupported toolchain value")
+                    fields[key] = value
+                if "path" in fields or not re.fullmatch(literal, fields.get("channel", "")):
+                    raise SystemExit("missing toolchain channel or path override")
+                channel = fields["channel"][1:-1]
+            else:
+                fields = tomllib.loads(text)["toolchain"]
+                if "path" in fields:
+                    raise SystemExit("toolchain path is unsupported")
+                channel = fields.get("channel", "")
+        else:
+            channel = text.strip()
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9_-]+)?", channel):
+            raise SystemExit("toolchain channel must pin an exact release")
+        pathlib.Path(sys.argv[2]).write_text(channel)
+        sys.exit(0)
+pathlib.Path(sys.argv[2]).write_text("")
+PYPIN
+    PINNED_CHANNEL="$(cat "$BUILD_ROOT/pinned-channel")"
+fi
+capsule_cargo() {
+    if [[ -n "$PINNED_CHANNEL" ]]; then
+        RUSTUP_TOOLCHAIN="$PINNED_CHANNEL" "$CARGO_BIN" "$@"
+    else
+        "$CARGO_BIN" "$@"
+    fi
+}
+
+capsule_cargo metadata \
     --no-deps \
     --format-version 1 \
     --manifest-path "$CARGO_MANIFEST" > "$BUILD_ROOT/metadata.json"
@@ -257,7 +332,7 @@ print(targets[0]["name"].replace("-", "_"))
 TARGET="wasm32-unknown-unknown"
 STAGED_CAPSULE_DIR="$CAPSULE_DIR"
 if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
-    "$CARGO_BIN" metadata --locked --filter-platform "$TARGET" --format-version 1 \
+    capsule_cargo metadata --locked --filter-platform "$TARGET" --format-version 1 \
         --manifest-path "$CARGO_MANIFEST" > "$BUILD_ROOT/metadata.json"
     # In-workspace fixtures build before CI fetches Runtime dependencies.
     NEEDS_STAGING="$(inspect_v2_metadata)"
@@ -281,7 +356,26 @@ if [[ "$STAGED_CAPSULE_DIR" != "$CAPSULE_DIR" ]]; then
     BUILD_SOURCE_ROOT="$BUILD_ROOT/source"
 fi
 
-RUST_SYSROOT="$("$RUSTC_BIN" --print sysroot)"
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    (cd "$STAGED_CAPSULE_DIR"
+        if [[ -n "$PINNED_CHANNEL" ]]; then
+            export RUSTUP_TOOLCHAIN="$PINNED_CHANNEL"
+        fi
+        "$RUSTC_BIN" --version --verbose > "$BUILD_ROOT/compiler"
+        python3 - "$PINNED_CHANNEL" "$BUILD_ROOT/compiler" <<'PYVERSION'
+import pathlib, sys
+fields = dict(line.split(": ", 1) for line in pathlib.Path(sys.argv[2]).read_text().splitlines() if ": " in line)
+release = fields.get("release", "")
+host = fields.get("host", "")
+if sys.argv[1] and sys.argv[1] not in (release, release + "-" + host):
+    raise SystemExit("expected rustc " + sys.argv[1] + ", actual release " + release)
+PYVERSION
+        "$RUSTC_BIN" --print sysroot > "$BUILD_ROOT/sysroot"
+    )
+    RUST_SYSROOT="$(cat "$BUILD_ROOT/sysroot")"
+else
+    RUST_SYSROOT="$("$RUSTC_BIN" --print sysroot)"
+fi
 if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
     python3 - "$BUILD_SOURCE_ROOT" "$BUILD_HOME" "$CARGO_HOME" "$RUST_SYSROOT" <<'PYREMAP'
 import pathlib, sys, tempfile
@@ -318,10 +412,10 @@ if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
     ENCODED_FLAGS+="--remap-path-prefix=$BUILD_SOURCE_ROOT=/src/elastos-runtime"$'\x1f'
     ENCODED_FLAGS+="--remap-path-prefix=$RUST_SYSROOT=/rust"
     (cd "$STAGED_CAPSULE_DIR" &&
-        CARGO_ENCODED_RUSTFLAGS="$ENCODED_FLAGS" CARGO_TARGET_DIR="$CAPSULE_TARGET_DIR" "$CARGO_BIN" build \
+        CARGO_ENCODED_RUSTFLAGS="$ENCODED_FLAGS" CARGO_TARGET_DIR="$CAPSULE_TARGET_DIR" capsule_cargo build \
             --locked --manifest-path "$STAGED_CAPSULE_DIR/Cargo.toml" --lib --target "$TARGET" --release)
 else
-RUSTFLAGS="$GUEST_RUSTFLAGS" CARGO_TARGET_DIR="$CAPSULE_TARGET_DIR" "$CARGO_BIN" build \
+RUSTFLAGS="$GUEST_RUSTFLAGS" CARGO_TARGET_DIR="$CAPSULE_TARGET_DIR" capsule_cargo build \
     --locked \
     --manifest-path "$STAGED_CAPSULE_DIR/Cargo.toml" \
     --lib \

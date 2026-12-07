@@ -62,6 +62,7 @@ with (home / "documents-runtime.private.log").open("wb") as log:
         (evidence / "cleanup.json").write_text(json.dumps(cleanup) + "\n")
         assert cleanup["status"] == "passed", "Documents test process cleanup"
 PYDOCS
+        python3 scripts/build-component-parity-test.py --runtime "$DATA/bin/elastos" --evidence "$EVIDENCE/documents/parity"
         ;;
     model-repair)
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/model-repair" --model-repair
