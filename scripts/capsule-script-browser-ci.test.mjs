@@ -54,17 +54,35 @@ test('only the three named separate selections leave the shared build', () => {
   const swap = job.split(STEP).filter(step => step.startsWith(`name: ${SWAP}\n`));
   assert.equal(swap.length, 1, 'one swap step');
   // Commands only: drop shell comments, whole-line or trailing.
-  const live = swap[0].split('\n').map(line => line.replace(/(^|\s)#.*$/, '')).join('\n');
-  for (const command of ['sudo fallocate -l 8G /ci-swapfile', 'sudo mkswap /ci-swapfile', 'sudo swapon /ci-swapfile', 'sudo rm -f /ci-swapfile']) {
+  const commands = step => step.split('\n').map(line => line.replace(/(^|\s)#.*$/, '')).join('\n');
+  const live = commands(swap[0]);
+  for (const command of [
+    'sudo rm -rf /usr/share/dotnet',
+    'if test -e /ci-swapfile || test -L /ci-swapfile; then',
+    'sudo fallocate -l 8G /ci-swapfile',
+    'sudo chmod 600 /ci-swapfile',
+    'sudo mkswap /ci-swapfile',
+    'sudo swapon /ci-swapfile',
+    'echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"',
+    'sudo swapoff /ci-swapfile',
+    'sudo rm -f /ci-swapfile',
+  ]) {
     assert.ok(live.includes(command), `the swap step runs ${command}`);
   }
-  const removal = job.split(STEP).filter(step => step.startsWith('name: remove the lib-test swap\n'));
+  const REMOVE = 'remove the lib-test swap';
+  const removal = job.split(STEP).filter(step => step.startsWith(`name: ${REMOVE}\n`));
   assert.equal(removal.length, 1, 'one step removes the swap file');
-  assert.ok(removal[0].includes('sudo swapoff /ci-swapfile') && removal[0].includes('sudo rm -f /ci-swapfile'),
+  const removalLive = commands(removal[0]);
+  assert.ok(removalLive.includes("if: always() && env.CI_LIBTEST_SWAP == '1'"),
+    'the removal step always runs, and only for swap this job made');
+  assert.ok(removalLive.includes('sudo swapoff /ci-swapfile') && removalLive.includes('sudo rm -f /ci-swapfile'),
     'the removal step turns swap off and deletes the file');
-  assert.ok(job.indexOf('name: remove the lib-test swap\n') > job.indexOf('run: cargo test --workspace --no-fail-fast'),
-    'swap is removed only after the Cargo test steps');
-  assert.doesNotMatch(swap[0], /cargo /, 'the swap step builds nothing');
+  const at = name => job.indexOf(`name: ${name}\n`);
+  for (const before of ['cargo test', 'cargo test with prototype-agents', 'list workspace tests']) {
+    assert.ok(at(before) >= 0 && at(REMOVE) > at(before), `swap is removed after ${before}`);
+  }
+  assert.ok(at(REMOVE) < at('install content boundary browser fixture'),
+    'swap is removed before the browser fixture steps');
   assert.ok(job.indexOf(`name: ${SWAP}\n`) < job.indexOf(`name: ${PREBUILD}\n`),
     'swap is on before the first lib-test compile');
   assert.throws(() => assertWorkspaceSelection(job), /reuse the workspace feature graph/);

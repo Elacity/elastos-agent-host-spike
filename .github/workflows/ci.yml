@@ -759,11 +759,16 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           free -m
           swapon --show
-          if test ! -e /ci-swapfile && sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+          if test -e /ci-swapfile || test -L /ci-swapfile; then
+            # Not ours: leave it alone, and the removal step below will too.
+            echo "::warning::/ci-swapfile already exists; the lib-test compile runs without new swap"
+          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
               && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
+            echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
             swapon --show
             free -m
           else
+            # Only this step's own half-made file reaches here.
             sudo swapoff /ci-swapfile 2>/dev/null || true
             sudo rm -f /ci-swapfile
             echo "::warning::could not add swap; the lib-test compile runs without it"
@@ -832,7 +837,7 @@ jobs:
         with:
           node-version: '26'
       - name: remove the lib-test swap
-        if: always()
+        if: always() && env.CI_LIBTEST_SWAP == '1'
         run: |
           if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
           sudo rm -f /ci-swapfile
