@@ -68,7 +68,13 @@ plant('broker-client-gate', B+'r40_wrong_provider_client_is_refused_before_reque
 plant('broker-engine-gate', B+'r40_wrong_engine_generation_is_refused_before_request_bytes', [edit(P+'local_model_broker.rs',
     '    if !matches_generation(&engine, generation) {', '    if false {')])
 plant('old-launcher', R+'s3_j_owned_generation_stop_and_restart', [edit(P+'child.rs',
-    '    let payload_generation = (started.owner.pid, started.owner.birth);',
+    '''    let payload_generation = {
+        let (pid, birth) = started
+            .owner
+            .child
+            .ok_or("child start refused: payload generation unavailable")?;
+        (pid.get() as u32, birth)
+    };''',
     '    let payload_generation = (started.launched.pid as u32, super::local_model_broker::process_birth(started.launched.pid as u32).unwrap());')], hosts=('darwin',))
 plant('stop', R+'s3_j_owned_generation_stop_and_restart', [edit(P+'engine_owner.rs', '        self.child.request_stop();', '        // plant: stop hook disabled')])
 plant('reap', R+'s3_j_owned_generation_stop_and_restart', [edit(P+'engine_owner.rs',

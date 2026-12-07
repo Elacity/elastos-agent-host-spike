@@ -18,7 +18,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-#[cfg(any(test, not(elastos_unsupported_os_check)))]
 use std::{ffi::CString, os::unix::ffi::OsStrExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -464,7 +463,6 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
     }
     Ok(ends)
 }
-#[cfg(any(test, not(elastos_unsupported_os_check)))]
 fn engine_args(offer: &Offer, socket: &std::path::Path) -> Result<Vec<CString>, String> {
     offer
         .settings
@@ -485,7 +483,7 @@ fn launch(
 ) -> Result<Running, StartRefusal> {
     let admitted = rights::admit_engine(authority)?;
     let _engine = offer.engine.held_cancellable(cancelled)?;
-    let _weight = offer.weight.held_cancellable(cancelled)?;
+    let mut weight = offer.weight.held_cancellable(cancelled)?;
     let _receipt = offer.receipt.held_cancellable(cancelled)?;
     let mut staged = engine_plan::StagedLibraries {
         files: Vec::new(),
@@ -511,8 +509,8 @@ fn launch(
         };
         staged.entries.push((name.clone(), index));
     }
-    elastos_common::local_engine::admit(
-        &offer.weight.path,
+    elastos_common::local_engine::admit_file(
+        &mut weight,
         offer.settings.context_size,
         offer.settings.parallel,
         read_memory,
@@ -547,7 +545,6 @@ fn launch(
         admitted,
         executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)?
             .with_home_data_dir(&offer.base),
-        #[cfg(any(test, not(elastos_unsupported_os_check)))]
         args: engine_args(&offer, &socket)?,
         stdio: os_entry::ChildStdio {
             stdin,

@@ -30,7 +30,14 @@ pub(super) const BASELINE: &str = concat!(
 pub(super) const ENGINE_MODEL: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rseq connect getpid getsockopt readlink recvfrom rt_sigprocmask sendto";
 
 /// The engine accepts Runtime connections and has no outbound socket authority.
-#[cfg(any(all(target_os = "linux", not(elastos_unsupported_os_check)), test))]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(elastos_unsupported_os_check)
+    ),
+    test
+))]
 pub(super) const ENGINE_ONLY: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rseq getpid readlink rt_sigprocmask shutdown";
 
 /// Names the provider declares, before an unlisted name is dropped.

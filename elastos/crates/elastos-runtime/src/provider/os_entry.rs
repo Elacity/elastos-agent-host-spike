@@ -163,7 +163,6 @@ pub(super) fn start_generic_child(
         ))
     ))]
     {
-        #[cfg(any(test, not(elastos_unsupported_os_check)))]
         let _ = &spec.args;
         if let Some((_, _, staged)) = spec.engine {
             let _ = (&staged.files, &staged.entries);
@@ -757,7 +756,6 @@ fn dispatch(
 
 // The end is absent when `cursor` itself is kept, so the range never covers it.
 #[cfg(any(test, target_os = "linux"))]
-#[cfg(any(test, not(elastos_unsupported_os_check)))]
 #[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
 fn close_step(held: &[i32], extra: [i32; 2], cursor: i32) -> (Option<u32>, Option<i32>) {
     let mut next = None;

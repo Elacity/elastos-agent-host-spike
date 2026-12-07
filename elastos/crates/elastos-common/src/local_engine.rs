@@ -61,7 +61,7 @@ impl std::fmt::Display for StartRefusal {
 }
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MIB: u64 = 1024 * 1024;
@@ -111,8 +111,29 @@ pub fn admit(
     read_host: HostMemoryReader,
 ) -> Result<(), LocalLlamaFault> {
     let host = read_host()?;
-    let file = std::fs::File::open(model).map_err(|_| LocalLlamaFault::Failed)?;
+    let mut file = std::fs::File::open(model).map_err(|_| LocalLlamaFault::Failed)?;
+    admit_opened(host, &mut file, context, parallel)
+}
+
+/// Admit the held model inode, retaining the caller's ownership through launch.
+pub fn admit_file(
+    file: &mut std::fs::File,
+    context: u32,
+    parallel: u32,
+    read_host: HostMemoryReader,
+) -> Result<(), LocalLlamaFault> {
+    admit_opened(read_host()?, file, context, parallel)
+}
+
+fn admit_opened(
+    host: HostMemory,
+    file: &mut std::fs::File,
+    context: u32,
+    parallel: u32,
+) -> Result<(), LocalLlamaFault> {
     let weights = file.metadata().map_err(|_| LocalLlamaFault::Failed)?.len();
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| LocalLlamaFault::Failed)?;
     let plan = memory_plan(file, weights, context, parallel, host.total)?;
     // A plan too large to add up never fits.
     let required = plan.required().unwrap_or(u64::MAX);
@@ -537,6 +558,41 @@ mod tests {
             ),
             Err(LocalLlamaFault::MemoryObservationUnavailable)
         );
+    }
+
+    #[test]
+    fn admit_file_rewinds_and_retains_unlinked_model() {
+        fn room() -> Result<HostMemory, LocalLlamaFault> {
+            Ok(HostMemory {
+                total: 16 * GIB,
+                available: 16 * GIB,
+                pressure: MemoryPressure::NotReported,
+            })
+        }
+        fn unavailable() -> Result<HostMemory, LocalLlamaFault> {
+            Err(LocalLlamaFault::MemoryObservationUnavailable)
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let model = temporary.path().join("weights.gguf");
+        let bytes = fake_gguf(28, 1536, 12, 2, 8960, 1000);
+        std::fs::write(&model, &bytes).unwrap();
+        let mut file = std::fs::File::open(&model).unwrap();
+        let mut read = Vec::new();
+        file.read_to_end(&mut read).unwrap();
+        assert_eq!(read, bytes);
+        std::fs::remove_file(&model).unwrap();
+        std::fs::write(&model, b"invalid replacement").unwrap();
+        assert_eq!(
+            admit_file(&mut file, 4096, 1, unavailable),
+            Err(LocalLlamaFault::MemoryObservationUnavailable)
+        );
+        assert_eq!(file.stream_position().unwrap(), bytes.len() as u64);
+        assert_eq!(admit_file(&mut file, 4096, 1, room), Ok(()));
+        file.rewind().unwrap();
+        read.clear();
+        file.read_to_end(&mut read).unwrap();
+        assert_eq!(read, bytes);
+        assert_eq!(admit(&model, 4096, 1, room), Err(LocalLlamaFault::Failed));
     }
 
     #[test]

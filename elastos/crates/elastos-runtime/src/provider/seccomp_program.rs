@@ -111,7 +111,14 @@ pub(super) fn program(
 }
 
 /// The engine keeps its frozen measured names independently of provider policy.
-#[cfg(any(all(target_os = "linux", not(elastos_unsupported_os_check)), test))]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(elastos_unsupported_os_check)
+    ),
+    test
+))]
 pub(super) fn engine_program(admitted: &AdmittedRights, arch: AuditArch) -> Vec<Instruction> {
     let audit = match arch {
         AuditArch::X86_64 => 0xc000_003e,
@@ -189,7 +196,14 @@ pub(super) fn engine_program(admitted: &AdmittedRights, arch: AuditArch) -> Vec<
     code
 }
 
-#[cfg(any(all(target_os = "linux", not(elastos_unsupported_os_check)), test))]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(elastos_unsupported_os_check)
+    ),
+    test
+))]
 fn null_peer_rule(nr: u32) -> Vec<Instruction> {
     let mut code = vec![jump(0x15, nr, 0, 13)];
     for offset in [48, 52, 56, 60] {

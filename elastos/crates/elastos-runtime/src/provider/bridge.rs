@@ -1814,7 +1814,6 @@ impl ProviderBridge {
             provider: super::rights_table::RuntimeProviderId::Model,
             admitted,
             executable: binary.duplicate(),
-            #[cfg(any(test, not(elastos_unsupported_os_check)))]
             args: Vec::new(),
             stdio: Self::protocol_pipes()?,
         })

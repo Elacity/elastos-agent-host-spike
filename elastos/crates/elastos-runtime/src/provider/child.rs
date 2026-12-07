@@ -21,19 +21,6 @@ pub struct ChildSpec<'a> {
     pub(super) provider: RuntimeProviderId,
     pub(super) admitted: AdmittedRights,
     pub(super) executable: CheckedExecutable,
-    #[cfg(any(
-        test,
-        all(
-            not(elastos_unsupported_os_check),
-            any(
-                target_os = "macos",
-                all(
-                    target_os = "linux",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                )
-            )
-        )
-    ))]
     pub(super) args: Vec<std::ffi::CString>,
     pub(super) stdio: ChildStdio,
 }
