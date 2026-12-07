@@ -23,6 +23,7 @@ const expiredHandoffMessage = "This request expired. Your wallet may still have 
 // cannot be reached at all. Both hold one listing of this Home's own.
 const marketRetryToken = "marketplace-market-retry-token";
 const marketDownToken = "marketplace-market-down-token";
+const cardMenuRepaintToken = "marketplace-card-menu-repaint-token";
 const marketCardRetryToken = "marketplace-card-retry-token";
 const mediaCreatorMint = "a".repeat(64);
 const mediaPurchasedMint = "b".repeat(64);
@@ -879,6 +880,34 @@ function startServer() {
       accessRetry: { reads: 0, automaticReply: createBarrier(), manualReply: createBarrier() },
       importReply: createBarrier(),
     },
+    [cardMenuRepaintToken]: {
+      catalogFailuresRemaining: 0,
+      mediaListings: [{
+        ...mediaListing({
+          mintId: mediaPaperMint,
+          displayName: "A Paper.pdf",
+          accessState: "creator",
+          quantity: "0x2",
+          price: "0x2",
+          codecs: "",
+        }),
+        metadata_cid: mediaBareMetadataCid,
+        content_kind: "object",
+        mime_type: "application/pdf",
+      }, {
+        ...mediaListing({
+          mintId: mediaPurchasedMint,
+          displayName: "Purchased Film",
+          accessState: "purchased",
+          quantity: "0x3",
+          price: "0x6",
+        }),
+        metadata_cid: mediaBareMetadataCid,
+        mime_type: "video/mp4",
+      }],
+      catalogItems: [firstLoadMarketItem],
+      cardAccessReply: createBarrier(),
+    },
     [marketFinalityToken]: {
       catalogFailuresRemaining: 0,
       mediaListings: [],
@@ -913,7 +942,21 @@ function startServer() {
       ],
     },
   };
+  // Every 500 the fixture answers, whatever path sends it, so the run can
+  // name exactly which requests failed on purpose.
+  const served500 = [];
   const server = createServer(async (request, response) => {
+    const writeHead = response.writeHead.bind(response);
+    response.writeHead = (status, ...rest) => {
+      if (status === 500) {
+        served500.push({
+          path: new URL(request.url, "http://localhost").pathname,
+          method: request.method,
+          token: String(request.headers["x-elastos-home-token"] || ""),
+        });
+      }
+      return writeHead(status, ...rest);
+    };
     try {
       const url = new URL(request.url, "http://localhost");
       if (request.method === "OPTIONS") {
@@ -1153,6 +1196,9 @@ function startServer() {
         }
         if (start.item?.ledger === firstLoadMarketItem.ledger
             && start.item?.token_id === firstLoadMarketItem.tokenId) {
+          if (state[token]?.cardAccessReply) {
+            await state[token].cardAccessReply.promise;
+          }
           const retry = state[token]?.accessRetry;
           if (retry) {
             retry.reads += 1;
@@ -1657,7 +1703,7 @@ function startServer() {
       response.end(error.stack || String(error));
     }
   });
-  return { notFoundPaths, requestLog, server, state };
+  return { notFoundPaths, requestLog, served500, server, state };
 }
 
 async function waitForMarketplaceFrame(page) {
@@ -2385,12 +2431,143 @@ async function runCardAccessRetryScenario(browser, port, state, requestLog) {
   }
 }
 
+async function runCardMenuRepaintScenario(browser, port, state, requestLog) {
+  const scenario = state[cardMenuRepaintToken];
+  // A fresh shelf for each race: a background answer arrives after focus,
+  // or after the menu opens. The response barrier controls the actual read.
+  let downloads = 0;
+  for (const closeWith of ["escape", "toggle", "outside", "card-control", "share", "download", "invalid-download", "focus"]) {
+    const openBeforeReply = closeWith !== "focus";
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    scenario.cardAccessReply = createBarrier();
+    const readsBefore = requestLog.filter((entry) => entry.token === cardMenuRepaintToken
+      && entry.path === "/api/apps/marketplace/listing").length;
+    try {
+      await page.clock.install();
+      await page.goto(`http://127.0.0.1:${port}/fixture-token/${cardMenuRepaintToken}`);
+      const frame = await waitForMarketplaceFrame(page);
+      await frame.locator('.store-row[data-app="people"]').first().waitFor();
+      await frame.locator('[data-destination="media"]').click();
+      const sibling = frame.locator(`[data-id="${firstLoadMarketItemId}"]`);
+      await sibling.getByRole("button", { name: "Checking…", exact: true }).waitFor();
+      await waitForRequestCount(requestLog, cardMenuRepaintToken, "/api/apps/marketplace/listing", readsBefore + 1);
+      const paper = frame.locator(`.card[data-mint="${mediaPaperMint}"]`);
+      const toggle = paper.locator('[data-action="card-menu"]');
+      if (openBeforeReply) {
+        await toggle.press("Enter");
+      } else {
+        await toggle.focus();
+      }
+      const heldCard = await paper.elementHandle();
+      const answered = page.waitForResponse((response) =>
+        response.url().endsWith("/api/apps/marketplace/listing")
+          && response.request().headers()["x-elastos-home-token"] === cardMenuRepaintToken
+          && response.request().postDataJSON()?.start?.item?.token_id === firstLoadMarketItem.tokenId);
+      scenario.cardAccessReply.release();
+      await (await answered).finished();
+      // Advance the held product clock through the access watch's queued paint.
+      await page.clock.runFor(100);
+      if (openBeforeReply) {
+        assert(await heldCard.evaluate((node) => node.isConnected),
+          "A background access repaint keeps the card whose menu is open");
+        assert(await paper.locator('[data-action="download-copy"]').isVisible()
+          && await toggle.getAttribute("aria-expanded") === "true"
+          && await toggle.evaluate((node) => document.activeElement === node),
+        "A background repaint preserves the open menu and its focused control");
+        if (closeWith === "escape") {
+          // Escape also returns focus from an action inside the menu.
+          await paper.locator('[data-action="download-copy"]').focus();
+          await page.keyboard.press("Escape");
+        } else if (closeWith === "toggle") {
+          await toggle.press("Enter");
+        } else if (closeWith === "outside") {
+          await frame.locator("#store-title").click();
+        } else if (closeWith === "card-control") {
+          const control = frame.locator(`.card[data-mint="${mediaPurchasedMint}"] .card-actions [data-action="open-media"]`);
+          const openCountBefore = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target").length;
+          await control.evaluate((button) => {
+            // Blink keeps the event path even if a capture-phase microtask
+            // detaches this button. Its action alone cannot prove it stayed live.
+            button.addEventListener("click", () => {
+              window.__cardControlConnected = button.isConnected;
+            }, { once: true });
+          });
+          await control.click();
+          assert(await frame.locator("body").evaluate(() => window.__cardControlConnected === true),
+            "Clicking another card's control handles the click on a connected button");
+          const opens = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target");
+          const opened = opens.at(-1);
+          assert(opens.length === openCountBefore + 1
+            && opened?.target === "elacity-player"
+            && opened.homeToken === cardMenuRepaintToken
+            && JSON.stringify(opened.query) === JSON.stringify({ mint_id: mediaPurchasedMint }),
+          "The other card opens its purchased video through Home exactly once", opens);
+        } else if (closeWith === "share") {
+          await paper.locator('[data-action="share-listing"]').click();
+          await frame.locator("#share-listing-uri").waitFor();
+        } else if (closeWith === "invalid-download") {
+          const downloadsBefore = requestLog.filter((entry) => entry.token === cardMenuRepaintToken
+            && entry.path === "/api/provider/object/download_owned_copy").length;
+          const download = paper.locator('[data-action="download-copy"]');
+          await download.evaluate((button) => { button.dataset.mint = "invalid-mint"; });
+          await download.click();
+          await sibling.getByRole("button", { name: "Buy", exact: true }).waitFor();
+          assert(requestLog.filter((entry) => entry.token === cardMenuRepaintToken
+            && entry.path === "/api/provider/object/download_owned_copy").length === downloadsBefore,
+          "An invalid download flushes the pending repaint without requesting a copy");
+        } else {
+          await paper.locator('[data-action="download-copy"]').click();
+          downloads += 1;
+          await waitForRequestCount(requestLog, cardMenuRepaintToken, "/api/provider/object/download_owned_copy", downloads);
+          await waitForToastText(frame, "Saved to your Library");
+        }
+        await sibling.getByRole("button", { name: "Buy", exact: true }).waitFor();
+        assert(!(await paper.locator('[data-action="download-copy"]').isVisible())
+          && await toggle.getAttribute("aria-expanded") === "false",
+        "Every menu close applies the deferred access answer", closeWith);
+        if (closeWith === "escape" || closeWith === "toggle") {
+          assert(await toggle.evaluate((node) => document.activeElement === node),
+            "Closing the menu by keyboard keeps focus on its control", closeWith);
+        }
+        if (closeWith === "share") {
+          assert(await frame.locator("#share-listing-uri").evaluate((node) => document.activeElement === node),
+            "Sharing keeps focus in the open sheet across the shelf repaint");
+          await page.keyboard.press("Escape");
+        }
+      } else {
+        await sibling.getByRole("button", { name: "Buy", exact: true }).waitFor();
+        assert(!(await heldCard.evaluate((node) => node.isConnected))
+          && await toggle.evaluate((node) => document.activeElement === node),
+        "A closed menu permits repaint and restores focus to the exact card action");
+        // Send the key to the actual focused element, without refocusing the
+        // locator: this is the gap inside native keyboard activation.
+        await page.keyboard.press("Enter");
+        await paper.locator('[data-action="download-copy"]').waitFor({ state: "visible" });
+        await toggle.press("Escape");
+      }
+      await heldCard.dispose();
+      await toggle.press("Enter");
+      await paper.locator('[data-action="download-copy"]').click();
+      downloads += 1;
+      await waitForRequestCount(requestLog, cardMenuRepaintToken, "/api/provider/object/download_owned_copy", downloads);
+      await waitForToastText(frame, "Saved to your Library");
+      assert(await toggle.getAttribute("aria-expanded") === "false",
+        "Downloading a copy closes the menu and lets the download repaint finish");
+    } finally {
+      scenario.cardAccessReply.release();
+      await page.close();
+    }
+  }
+}
+
 async function run() {
-  const { notFoundPaths, requestLog, server, state } = startServer();
+  const { notFoundPaths, requestLog, served500, server, state } = startServer();
   const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const pageErrors = [];
   const consoleErrors = [];
+  // The resource each console 500 names (its location), in the same order.
+  const console500Sources = [];
   const nonOkResponses = [];
   const requestFailures = [];
   try {
@@ -2403,6 +2580,7 @@ async function run() {
     const port = address.port;
     await runFinalityScenario(browser, port, state, requestLog, notFoundPaths);
     await runCardAccessRetryScenario(browser, port, state, requestLog);
+    await runCardMenuRepaintScenario(browser, port, state, requestLog);
 
     page.on("pageerror", (error) => {
       pageErrors.push(error?.stack || String(error));
@@ -2410,6 +2588,7 @@ async function run() {
     page.on("console", (message) => {
       if (message.type() === "error") {
         consoleErrors.push(message.text());
+        if (message.text().includes("status of 500 ")) console500Sources.push(message.location()?.url || "");
       }
     });
     page.on("response", async (response) => {
@@ -3864,7 +4043,7 @@ async function run() {
     // that spends nothing. Download copy names the item (never a mint this
     // Home may not hold), Runtime reruns adoption and fetches the copy, and
     // the page reloads what it shows.
-    const marketDownloads = () => requestLog.filter((entry) => entry.path === "/api/provider/object/download_owned_copy");
+    const marketDownloads = () => requestLog.filter((entry) => entry.token === normalToken && entry.path === "/api/provider/object/download_owned_copy");
     const mediaReads = () => requestLog.filter((entry) => entry.token === normalToken && entry.path === "/api/provider/object/list_runtime_custody").length;
     const catalogReads = () => requestLog.filter((entry) => entry.token === normalToken && entry.path === "/api/apps/marketplace/items").length;
     // The Explore film this page already read a listing for is now held,
@@ -4167,13 +4346,13 @@ async function run() {
     // A copy someone owns can be built again, whether it never arrived or was
     // deleted. The control belongs to copies they hold and to nothing else.
     const downloadsBefore = requestLog.filter(
-      (entry) => entry.path === "/api/provider/object/download_owned_copy",
+      (entry) => entry.token === normalToken && entry.path === "/api/provider/object/download_owned_copy",
     ).length;
     await ensureCard(mediaPurchasedMint);
     await frame.locator(`.store-row-media[data-mint="${mediaPurchasedMint}"] [data-action="download-copy"]`).click();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/download_owned_copy", downloadsBefore + 1);
     const downloadRequest = requestLog.filter(
-      (entry) => entry.path === "/api/provider/object/download_owned_copy",
+      (entry) => entry.token === normalToken && entry.path === "/api/provider/object/download_owned_copy",
     ).at(-1);
     assert(
       downloadRequest?.method === "POST"
@@ -4458,10 +4637,31 @@ async function run() {
     const unexpectedConsoleErrors = consoleErrors.filter(
       (entry) => entry !== expectedConsoleError && entry !== expectedMetadataMiss && !expectedListingRefusals.includes(entry),
     );
+    // The fixture answers exactly two 500s in the whole run, the two
+    // deliberate failures, and the browser receives exactly those two (the
+    // network check above). Chromium's console can report one failed load
+    // twice: seen once in about 60 loaded runs, the media failure was
+    // answered once by the fixture, seen as one response by Playwright, and
+    // still logged twice, the second line arriving as the next page's frames
+    // attached. So the console is held to the same two requests by the
+    // resource each 500 line names, not by its line count.
+    const deliberate500Urls = [
+      `http://127.0.0.1:${port}/api/capsules/catalog`,
+      `http://127.0.0.1:${port}/api/provider/object/list_runtime_custody`,
+    ];
     assert(
-      consoleErrors.filter((entry) => entry === expectedConsoleError).length === 2,
+      served500.length === 2
+        && served500.some((entry) => entry.path === "/api/capsules/catalog" && entry.method === "GET" && entry.token === errorToken)
+        && served500.some((entry) => entry.path === "/api/provider/object/list_runtime_custody" && entry.method === "POST" && entry.token === mediaErrorToken),
+      "The fixture must answer 500 only to the deliberate catalog and media failures, once each",
+      served500,
+    );
+    assert(
+      consoleErrors.filter((entry) => entry === expectedConsoleError).length === console500Sources.length
+        && console500Sources.every((source) => deliberate500Urls.includes(source))
+        && deliberate500Urls.every((source) => console500Sources.includes(source)),
       "Marketplace layout smoke must see only the deliberate catalog and media fixture console errors",
-      consoleErrors,
+      { consoleErrors, console500Sources },
     );
     assert(unexpectedConsoleErrors.length === 0, "Marketplace layout smoke saw console errors", unexpectedConsoleErrors);
     // A person can leave the shelf while its documents are still arriving, and
