@@ -10,6 +10,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import stat
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,42 +20,105 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 PREVIOUS_DOCUMENTS_SHA256 = "24e37cb4796bd59af6d5fe69c87def4a298a17716b558babe86a748bef53ee4b"
 PREVIOUS_DOCUMENTS_BYTES = 129744
-ACCEPTED_DOCUMENTS_APPROVAL = "CTO ruling 8 Dec 2026"
+ACCEPTED_DOCUMENTS_APPROVAL = "CTO ruling 8 Dec 2026 (corrected: pinned 1.95.0 output, not the 1.97.1 build)"
 # Accepted staged identity: one workspace root makes local Cargo SourceIds
 # checkout-relative. The former package-root build hashed external path deps.
-ACCEPTED_DOCUMENTS_SHA256 = "c65d302eac4a954510fe5e7000c8b162ce7f8d582a0cfdc2a3e09426a81ee80c"
-ACCEPTED_DOCUMENTS_BYTES = 131098
+ACCEPTED_DOCUMENTS_SHA256 = "b478f58990152b6812d210ae8104a97aa71a9dcbbb6259c9caa6dd5c6159083c"
+ACCEPTED_DOCUMENTS_BYTES = 129363
 ACCEPTED_DOCUMENTS_REASON = (
-    "Documents now uses elastos build-capsule with a byte-identical local WIT copy "
-    "instead of the old shell builder, changing the staged Cargo workspace identity."
+    "The staged build changes Cargo source identities by placing local dependencies "
+    "under one workspace root; Documents is built with the pinned 1.95.0 toolchain."
 )
 BASELINE_RUSTC = "rustc 1.95.0 (59807616e 2026-04-14)"
 BASELINE_HOST = "host: aarch64-apple-darwin"
 BASELINE_HOSTS = (BASELINE_HOST, "host: x86_64-unknown-linux-gnu", "host: aarch64-unknown-linux-gnu")
 
 
+def read_pinned_toolchain(root):
+    path = root / "rust-toolchain.toml"
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise SystemExit("toolchain must be a regular file")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise SystemExit("toolchain must be a regular file")
+            data = source.read(65537)
+        if len(data) > 65536:
+            raise SystemExit("toolchain exceeds 64 KiB")
+        text = data.decode()
+    except (OSError, UnicodeDecodeError):
+        raise SystemExit("cannot read valid toolchain file")
+    try:
+        import tomllib
+    except ImportError:
+        # Python 3.9: accept only the pin schema's simple literal forms.
+        fields = {}
+        table = False
+        literal = r"""(?:"[^"\\]*"|'[^']*')"""
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line == "[toolchain]" and not table:
+                table = True
+                continue
+            match = re.fullmatch(r"([a-z-]+)\s*=\s*(.+?)(?:\s+#.*)?", line)
+            if not table or not match or match[1] in fields:
+                raise SystemExit("invalid toolchain file")
+            key, value = match.groups()
+            if not (re.fullmatch(literal, value) or re.fullmatch(r"\[\s*(?:" + literal + r"(?:\s*,\s*" + literal + r")*\s*,?)?\s*\]", value)):
+                raise SystemExit("invalid toolchain value")
+            fields[key] = value
+        if "path" in fields or not re.fullmatch(literal, fields.get("channel", "")):
+            raise SystemExit("invalid toolchain channel or path override")
+        channel = fields["channel"][1:-1]
+    else:
+        try:
+            fields = tomllib.loads(text).get("toolchain")
+        except tomllib.TOMLDecodeError:
+            raise SystemExit("invalid toolchain file")
+        if not isinstance(fields, dict) or not isinstance(fields.get("channel"), str):
+            raise SystemExit("invalid toolchain file")
+        if "path" in fields:
+            raise SystemExit("toolchain path is unsupported")
+        channel = fields["channel"]
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9_-]+)?", channel):
+        raise SystemExit("toolchain channel must pin an exact release")
+    return channel
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", type=Path, default=ROOT / "elastos/target/debug/elastos")
     parser.add_argument("--evidence", type=Path)
-    parser.add_argument("--expected-sha256", help="Reviewed Documents identity for another compiler/host")
-    parser.add_argument("--expected-bytes", type=int, help="Reviewed Documents byte length for another compiler/host")
+    parser.add_argument("--expected-sha256", help="Reviewed Documents identity for another pinned compiler build/host")
+    parser.add_argument("--expected-bytes", type=int, help="Reviewed Documents byte length for another pinned compiler build/host")
     args = parser.parse_args()
     if (args.expected_sha256 is None) != (args.expected_bytes is None):
         parser.error("supply both --expected-sha256 and --expected-bytes")
     if args.expected_bytes is not None and args.expected_bytes <= 0:
         parser.error("--expected-bytes must be positive")
-    compiler_env = {key: value for key, value in os.environ.items()
-                    if not key.startswith("CARGO_PROFILE_") and key not in
-                    ("RUSTUP_TOOLCHAIN", "RUSTC", "CARGO_BUILD_RUSTC")}
-    compiler_env.update(RUSTUP_AUTO_INSTALL="0", RUSTUP_TOOLCHAIN="1.95.0")
-    compiler = subprocess.check_output(["rustc", "--version", "--verbose"], text=True,
-                                       env=compiler_env, cwd=ROOT)
+    pinned = read_pinned_toolchain(ROOT)
+    compiler_command = os.environ.get("RUSTC") or os.environ.get("CARGO_BUILD_RUSTC") or "rustc"
+    try:
+        compiler = subprocess.check_output([compiler_command, "--version", "--verbose"],
+            text=True, stderr=subprocess.PIPE,
+            env=dict(os.environ, RUSTUP_AUTO_INSTALL="0"), cwd=ROOT)
+    except (OSError, subprocess.CalledProcessError, UnicodeDecodeError) as error:
+        detail = getattr(error, "stderr", "") or str(error)
+        raise SystemExit(f"toolchain refusal: pinned rustc {pinned}; active compiler probe failed: {detail}")
+    release = next((line.removeprefix("release: ") for line in compiler.splitlines()
+                    if line.startswith("release: ")), "unknown")
+    host = next((line.removeprefix("host: ") for line in compiler.splitlines()
+                 if line.startswith("host: ")), "unknown")
+    if pinned not in (release, f"{release}-{host}"):
+        raise SystemExit(f"toolchain refusal: pinned rustc {pinned}, active release {release} ({host})")
     expected = args.expected_sha256
     expected_bytes = args.expected_bytes
     if expected is None:
-        assert compiler.splitlines()[0] == BASELINE_RUSTC and any(host in compiler.splitlines() for host in BASELINE_HOSTS), (
-            "this compiler needs reviewed --expected-sha256 and --expected-bytes baselines")
+        if compiler.splitlines()[0] != BASELINE_RUSTC or not any(host in compiler.splitlines() for host in BASELINE_HOSTS):
+            raise SystemExit("this compiler needs reviewed --expected-sha256 and --expected-bytes baselines")
         expected = ACCEPTED_DOCUMENTS_SHA256
         expected_bytes = ACCEPTED_DOCUMENTS_BYTES
     if len(expected) != 64 or any(ch not in "0123456789abcdef" for ch in expected):

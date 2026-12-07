@@ -254,7 +254,10 @@ for ancestor in (start, *start.parents):
             data = source.read(65537)
         if len(data) > 65536:
             raise SystemExit("toolchain exceeds 64 KiB")
-        text = data.decode()
+        try:
+            text = data.decode()
+        except UnicodeDecodeError:
+            raise SystemExit("invalid toolchain file")
         if name.endswith(".toml") or text.lstrip().startswith("["):
             try:
                 import tomllib
@@ -263,6 +266,7 @@ for ancestor in (start, *start.parents):
                 # Each line must be a table, an exact string, or a string array.
                 fields = {}
                 table = False
+                literal = r"""(?:"[^"\\]*"|'[^']*')"""
                 for line in text.splitlines():
                     line = line.strip()
                     if not line or line.startswith("#"):
@@ -274,7 +278,6 @@ for ancestor in (start, *start.parents):
                     if not table or not match or match[1] in fields:
                         raise SystemExit("invalid toolchain file")
                     key, value = match.groups()
-                    literal = r"""(?:"[^"\\]*"|'[^']*')"""
                     if not (re.fullmatch(literal, value) or re.fullmatch(r"\[\s*(?:" + literal + r"(?:\s*,\s*" + literal + r")*\s*,?)?\s*\]", value)):
                         raise SystemExit("unsupported toolchain value")
                     fields[key] = value
@@ -282,7 +285,12 @@ for ancestor in (start, *start.parents):
                     raise SystemExit("missing toolchain channel or path override")
                 channel = fields["channel"][1:-1]
             else:
-                fields = tomllib.loads(text)["toolchain"]
+                try:
+                    fields = tomllib.loads(text).get("toolchain")
+                except tomllib.TOMLDecodeError:
+                    raise SystemExit("invalid toolchain file")
+                if not isinstance(fields, dict) or not isinstance(fields.get("channel"), str):
+                    raise SystemExit("invalid toolchain file")
                 if "path" in fields:
                     raise SystemExit("toolchain path is unsupported")
                 channel = fields.get("channel", "")

@@ -105,7 +105,7 @@ for (const tableName of ["ALLOWED_BUS_V2_INTERFACES", "ALLOWED_BUS_V2_IMPORTS"])
 }
 
 
-for (const fault of ["none", "trailing comma", "missing attributes", "text attribute", "elastos capsule", "hostile git", "global attributes", "extra wit", "extra wit dir", "symlink dir", "fixture drift", "fixture only", "one byte", "missing", "symlink", "hash", "parent binding", "zero capsules", "second capsule"]) {
+for (const fault of ["ignored dirs", "none", "trailing comma", "missing attributes", "text attribute", "elastos capsule", "hostile git", "global attributes", "extra wit", "extra wit dir", "symlink dir", "fixture drift", "fixture only", "one byte", "missing", "symlink", "hash", "parent binding", "zero capsules", "second capsule"]) {
   test(`product Bus v2 WIT gate: ${fault}`, () => {
     const root = mkdtempSync(resolve(tmpdir(), "bus-v2-wit-"));
     try {
@@ -145,6 +145,15 @@ for (const fault of ["none", "trailing comma", "missing attributes", "text attri
         writeFileSync(resolve(fixture, "src/lib.rs"), 'wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2", });');
         writeFileSync(resolve(fixture, "wit/elastos-bus-v2.wit"), fault === "fixture drift" ? "drift" : wit);
       }
+      if (fault === "ignored dirs") {
+        for (const base of ["capsules", "elastos/capsules", "elastos/tests/fixtures/components"]) {
+          for (const name of ["target", "target-build", "target-capsules", "node_modules", ".git"]) {
+            const nested = resolve(root, base, name, "nested");
+            mkdirSync(nested, { recursive: true });
+            writeFileSync(resolve(nested, "capsule.json"), "invalid JSON: scan must skip this directory");
+          }
+        }
+      }
       if (fault === "second capsule") {
         mkdirSync(resolve(root, "elastos/capsules/another"));
         writeFileSync(resolve(root, "elastos/capsules/another/capsule.json"),
@@ -168,7 +177,7 @@ for (const fault of ["none", "trailing comma", "missing attributes", "text attri
           for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
           Object.assign(process.env, saved);
         }
-      } else if (["none", "trailing comma", "elastos capsule"].includes(fault)) checkBusV2CapsuleWits(root);
+      } else if (["ignored dirs", "none", "trailing comma", "elastos capsule"].includes(fault)) checkBusV2CapsuleWits(root);
       else if (["missing attributes", "text attribute"].includes(fault)) assert.throws(() => checkBusV2CapsuleWits(root), /must have -text/);
       else if (["extra wit", "extra wit dir"].includes(fault)) {
         assert.throws(() => checkBusV2CapsuleWits(root), /must contain only elastos-bus-v2\.wit/);

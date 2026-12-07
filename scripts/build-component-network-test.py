@@ -27,9 +27,12 @@ class NetworkPolicy(unittest.TestCase):
         import runpy
         pin = runpy.run_path(str(ROOT / "scripts/build-component-parity-test.py"))
         self.assertEqual(pin["PREVIOUS_DOCUMENTS_BYTES"], 129744)
-        self.assertEqual(len(pin["PREVIOUS_DOCUMENTS_SHA256"]), 64)
-        self.assertEqual(pin["ACCEPTED_DOCUMENTS_BYTES"], 131098)
-        self.assertEqual(pin["ACCEPTED_DOCUMENTS_APPROVAL"], "CTO ruling 8 Dec 2026")
+        self.assertEqual(pin["PREVIOUS_DOCUMENTS_SHA256"], "24e37cb4796bd59af6d5fe69c87def4a298a17716b558babe86a748bef53ee4b")
+        self.assertEqual(pin["ACCEPTED_DOCUMENTS_SHA256"], "b478f58990152b6812d210ae8104a97aa71a9dcbbb6259c9caa6dd5c6159083c")
+        self.assertIn("1.95.0", pin["ACCEPTED_DOCUMENTS_REASON"])
+        self.assertIn("Cargo source identities", pin["ACCEPTED_DOCUMENTS_REASON"])
+        self.assertEqual(pin["ACCEPTED_DOCUMENTS_BYTES"], 129363)
+        self.assertEqual(pin["ACCEPTED_DOCUMENTS_APPROVAL"], "CTO ruling 8 Dec 2026 (corrected: pinned 1.95.0 output, not the 1.97.1 build)")
 
     def test_system_bash_parses_build_scripts(self):
         for script in BUILD_SCRIPTS:
@@ -347,7 +350,7 @@ elif args[0] == 'run':
 
     def test_shell_refuses_wrong_compiler_and_unsafe_pins(self):
         import shutil
-        for fault in ("version", "symlink", "fifo", "large", "floating", "malformed"):
+        for fault in ("version", "symlink", "fifo", "large", "floating", "empty", "malformed", "utf8", "missing-table", "non-table", "non-string-channel", "path-override"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 capsule = root / "capsule"
@@ -366,8 +369,20 @@ elif args[0] == 'run':
                     pin.write_bytes(b"x" * 65537)
                 elif fault == "floating":
                     pin.write_text("[toolchain]\nchannel='stable'\n")
+                elif fault == "empty":
+                    pin.write_text("")
                 elif fault == "malformed":
                     pin.write_text("[toolchain]\nchannel='1.95.0'\nbroken\n")
+                elif fault == "utf8":
+                    pin.write_bytes(b"\xff")
+                elif fault == "missing-table":
+                    pin.write_text("channel='1.95.0'\n")
+                elif fault == "non-table":
+                    pin.write_text("toolchain='1.95.0'\n")
+                elif fault == "non-string-channel":
+                    pin.write_text("[toolchain]\nchannel=1950\n")
+                elif fault == "path-override":
+                    pin.write_text("[toolchain]\nchannel='1.95.0'\npath='/tmp/toolchain'\n")
                 cargo = root / "cargo"
                 cargo.write_text('''#!/usr/bin/env python3
 import json, os, pathlib, sys
@@ -394,6 +409,7 @@ print('release: 1.97.1\\nhost: aarch64-apple-darwin')
                 result = subprocess.run(["/bin/bash", str(ROOT / "scripts/build-component-capsule.sh"), str(capsule)],
                                         env=env, cwd=root, capture_output=True, text=True, timeout=10)
                 self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Traceback", result.stderr)
                 if fault == "version":
                     self.assertIn("expected rustc 1.95.0, actual release 1.97.1", result.stderr)
                 else:
@@ -454,6 +470,76 @@ else:
                     str(ROOT / "lab/agent-conformance/probe")], env=env, capture_output=True, text=True)
                 self.assertIn("home remap resolved", result.stderr)
 
+    def test_parity_reads_only_bounded_exact_toolchain_pins(self):
+        import runpy
+        read = runpy.run_path(str(ROOT / "scripts/build-component-parity-test.py"))["read_pinned_toolchain"]
+        for fault in ("valid", "symlink", "fifo", "large", "utf8", "malformed", "missing-table", "non-table", "non-string-channel", "floating", "path"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pin = root / "rust-toolchain.toml"
+                pin.write_text("[toolchain]\nchannel='1.95.0'\ncomponents=['rustfmt', 'clippy']\n")
+                if fault == "symlink":
+                    pin.rename(root / "real"); pin.symlink_to(root / "real")
+                elif fault == "fifo":
+                    pin.unlink(); os.mkfifo(pin)
+                elif fault == "large": pin.write_bytes(b"x" * 65537)
+                elif fault == "utf8": pin.write_bytes(b"\xff")
+                elif fault == "malformed": pin.write_text("[toolchain]\nchannel='1.95.0'\nbroken\n")
+                elif fault == "missing-table": pin.write_text("channel='1.95.0'\n")
+                elif fault == "non-table": pin.write_text("toolchain='1.95.0'\n")
+                elif fault == "non-string-channel": pin.write_text("[toolchain]\nchannel=1950\n")
+                elif fault == "floating": pin.write_text("[toolchain]\nchannel='stable'\n")
+                elif fault == "path": pin.write_text("[toolchain]\nchannel='1.95.0'\npath='/tmp/compiler'\n")
+                if fault == "valid": self.assertEqual(read(root), "1.95.0")
+                else:
+                    with self.assertRaisesRegex(SystemExit, "toolchain"):
+                        read(root)
+
+    def test_parity_refuses_unpinned_active_compiler_before_build(self):
+        import importlib.util
+        import sys
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location("parity", ROOT / "scripts/build-component-parity-test.py")
+        parity = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(parity)
+        for fault in ("version", "missing-pin", "bad-rustc", "failed-probe", "cargo-rustc", "rustup", "path"):
+            for override in (False, True):
+                with self.subTest(fault=fault, override=override), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    if fault != "missing-pin":
+                        (root / "rust-toolchain.toml").write_text("[toolchain]\nchannel='1.95.0'\n")
+                    argv = ["parity"]
+                    if override:
+                        argv += ["--expected-sha256", "a" * 64, "--expected-bytes", "1"]
+                    controls = {"PATH": os.environ["PATH"]}
+                    if fault == "rustup":
+                        controls["RUSTUP_TOOLCHAIN"] = "1.97.1"
+                    if fault == "version":
+                        controls["RUSTC"] = "/alternate-rustc"
+                    if fault == "path":
+                        controls["PATH"] = "/alternate-bin"
+                    if fault == "bad-rustc":
+                        controls["RUSTC"] = "/absent-rustc"
+                    if fault == "cargo-rustc":
+                        controls["CARGO_BUILD_RUSTC"] = "/alternate-rustc"
+                    def output(command, **kwargs):
+                        self.assertEqual(command, [controls.get("RUSTC") or controls.get("CARGO_BUILD_RUSTC") or "rustc", "--version", "--verbose"])
+                        self.assertEqual(kwargs["env"].get("RUSTUP_TOOLCHAIN"), controls.get("RUSTUP_TOOLCHAIN"))
+                        self.assertEqual(kwargs["env"]["PATH"], controls["PATH"])
+                        self.assertEqual(kwargs["env"]["RUSTUP_AUTO_INSTALL"], "0")
+                        if fault == "bad-rustc":
+                            raise FileNotFoundError("absent compiler")
+                        if fault == "failed-probe":
+                            raise subprocess.CalledProcessError(1, command, stderr="toolchain 1.97.1 unavailable")
+                        return "rustc 1.97.1 (test)\nrelease: 1.97.1\nhost: aarch64-apple-darwin\n"
+                    with patch.object(parity, "ROOT", root), patch.object(sys, "argv", argv), \
+                            patch.dict(os.environ, controls, clear=True), \
+                            patch.object(parity.subprocess, "check_output", side_effect=output), \
+                            patch.object(parity.subprocess, "run") as build:
+                        with self.assertRaisesRegex(SystemExit, "toolchain|pinned.*1.95.0"):
+                            parity.main()
+                        build.assert_not_called()
+
     def test_parity_refuses_six_identical_unexpected_components(self):
         import importlib.util
         from unittest.mock import patch
@@ -465,6 +551,7 @@ else:
             base = Path(tmp)
             source = base / "source"
             (source / "scripts").mkdir(parents=True)
+            (source / "rust-toolchain.toml").write_text("[toolchain]\nchannel='1.95.0'\n")
             (source / "capsules/documents").mkdir(parents=True)
             (source / "capsules/documents/capsule.json").write_text("{}")
             writer = "import pathlib,sys\np=pathlib.Path(sys.argv[-1])/'documents.component.wasm'\np.write_bytes(b'unexpected identical component')\n"
@@ -478,7 +565,7 @@ else:
                     return b"scripts/build-component-capsule.sh\0capsules/documents/capsule.json\0"
                 self.assertEqual(command, ["rustc", "--version", "--verbose"])
                 self.assertEqual(kwargs.get("env", {}).get("RUSTUP_AUTO_INSTALL"), "0")
-                return "rustc 1.95.0 (59807616e 2026-04-14)\nhost: aarch64-apple-darwin\n"
+                return "rustc 1.95.0 (59807616e 2026-04-14)\nrelease: 1.95.0\nhost: aarch64-apple-darwin\n"
             with patch.object(parity, "ROOT", source), patch.object(sys, "argv",
                     ["parity", "--runtime", str(runtime)]), patch.object(
                     parity.subprocess, "check_output", side_effect=output):
@@ -488,7 +575,7 @@ else:
                 import hashlib
                 digest = hashlib.sha256(b"unexpected identical component").hexdigest()
                 with patch.object(sys, "argv", ["parity", "--runtime", str(runtime),
-                        "--expected-sha256", digest, "--expected-bytes", "131098"]):
+                        "--expected-sha256", digest, "--expected-bytes", "129363"]):
                     with self.assertRaisesRegex(AssertionError, "unexpected Documents size"):
                         parity.main()
 
@@ -505,6 +592,7 @@ else:
                 base = Path(tmp)
                 source = base / "source"
                 (source / "capsules/documents").mkdir(parents=True)
+                (source / "rust-toolchain.toml").write_text("[toolchain]\nchannel='1.95.0'\n")
                 component = source / "capsules/documents/documents.component.wasm"
                 component.write_bytes(b"accepted")
                 runtime = base / "runtime"
@@ -514,7 +602,7 @@ else:
                     if command[0] == "git":
                         self.assertFalse(any(key.startswith("GIT_") for key in kwargs['env']))
                         return b"capsules/documents/documents.component.wasm\0"
-                    return parity.BASELINE_RUSTC + "\n" + parity.BASELINE_HOST + "\n"
+                    return parity.BASELINE_RUSTC + "\nrelease: 1.95.0\n" + parity.BASELINE_HOST + "\n"
                 def build(command, **kwargs):
                     index = len(calls)
                     calls.append(command)
