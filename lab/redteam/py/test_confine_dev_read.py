@@ -1007,7 +1007,7 @@ class DevReadProbe(unittest.TestCase):
 
 
 class DevReadNamedRight(unittest.TestCase):
-    """The model's accepted device-read right, checked against the live files.
+    """The live model profile's device-read denial, checked against the live files.
 
     It compiles the helper and launches it under the live profiles on its
     own, so the injected-suite checks of ``DevReadProbe`` do not run it. It
@@ -1037,55 +1037,46 @@ class DevReadNamedRight(unittest.TestCase):
         return run_sandboxed(self.binary, self.root, self.parent, profile)
 
     def test_model_allows_only_named_rights(self):
-        """A model device-read allow must be the accepted named right, nothing wider.
+        """The live model profile denies both device reads; no right accepts one.
 
-        A deny is stricter and passes. Any further ``/dev`` read line, or a
-        probe line other than the measured one, fails the gate here, although
-        ``observe`` records it as an ordinary finding. Wallet and did still
-        deny both opens.
+        The accepted named rights are empty: a regression that re-adds a
+        ``/dev`` read line to the live profile fails here, although
+        ``observe`` records it as an ordinary finding. Wallet and did deny
+        both opens too.
         """
         model = sbx.REPO_ROOT / "capsules/model-provider/confine.sb"
         result = self._launch(model)
+        self.assertEqual(result.stdout, DENY_STDOUT)
+        self.assertEqual(classify(result), "deny")
         for name in ("wallet", "did"):
             path = next(item["path"] for item in PROFILES if item["name"] == name)
             denied = self._launch(path)
             self.assertEqual(denied.stdout, DENY_STDOUT, name)
             self.assertEqual(classify(denied), "deny", name)
-        if classify(result) == "deny":
-            return
-        right = named_rights.accepted(IDS["model"], model, result)
-        self.assertIsNotNone(right, f"model device read beyond its named right: {result.stdout!r}")
-        self.assertEqual(right.finding, IDS["model"])
+        self.assertNotIn(IDS["model"], named_rights.RIGHTS)
 
     def test_falsifier_model_beyond_named_right_is_caught(self):
-        """A further device read on a model copy fails the named-right check.
+        """Planted device reads open a model copy but are no accepted right.
 
-        A ``/dev/zero`` read, a ``/dev`` subpath read, a bare ``file-read*``,
-        a named line twice, and a named line dropped each fail ``require``.
-        A copy launched for real is never accepted as the live profile.
+        The retired ``/dev/urandom`` read and ``/dev/null`` read-and-write
+        lines on a temp copy really open both nodes, and ``accepted`` refuses
+        the copy: it is never the live profile, and the live path carries no
+        right for the finding either.
         """
         model = sbx.REPO_ROOT / "capsules/model-provider/confine.sb"
-        right = named_rights.RIGHTS[IDS["model"]]
+        self.assertNotIn(IDS["model"], named_rights.RIGHTS)
         text = model.read_text(encoding="utf-8")
-        self.assertIs(named_rights.require(right, text, BOTH_STDOUT), right)
-        with self.assertRaises(named_rights.NamedRightExceeded):
-            named_rights.require(right, text, URANDOM_STDOUT)
         directory = os.path.realpath(tempfile.mkdtemp(prefix="ccrt-dev-named-"))
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
-        for label, planted in (
-            ("zero", text + '(allow file-read* (literal "/dev/zero"))\n'),
-            ("subpath", text + '(allow file-read-data (subpath "/dev"))\n'),
-            ("bare", text + "(allow file-read*)\n"),
-            ("twice", text + right.forms[0] + "\n"),
-            ("dropped", text.replace(right.forms[0] + "\n", "", 1)),
-        ):
-            with self.subTest(plant=label):
-                with self.assertRaises(named_rights.NamedRightExceeded):
-                    named_rights.require(right, planted, BOTH_STDOUT)
-        copy = write_copy(directory, "model-copy", text)
-        launched = self._launch(copy)
+        planted = write_copy(
+            directory,
+            "model-device-plant",
+            text + named_rights.URANDOM_READ + "\n" + named_rights.NULL_READ_WRITE_DATA + "\n",
+        )
+        launched = self._launch(planted)
         self.assertEqual(launched.stdout, BOTH_STDOUT)
-        self.assertIsNone(named_rights.accepted(IDS["model"], copy, launched))
+        self.assertIsNone(named_rights.accepted(IDS["model"], planted, launched))
+        self.assertIsNone(named_rights.accepted(IDS["model"], model, self._launch(model)))
 
 
 class DevReadRules(unittest.TestCase):

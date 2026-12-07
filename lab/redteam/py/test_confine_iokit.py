@@ -1027,7 +1027,7 @@ class IokitProbe(unittest.TestCase):
 
 
 class IokitNamedRight(unittest.TestCase):
-    """The model's accepted GPU right, checked against the live files.
+    """The live model profile's IOKit denial, checked against the live files.
 
     It compiles the helper and launches it under the live profiles on its
     own, so the injected-suite checks of ``IokitProbe`` do not run it. It
@@ -1058,67 +1058,41 @@ class IokitNamedRight(unittest.TestCase):
         return run_sandboxed(self.binary, self.root, self.parent, profile)
 
     def test_model_allows_only_named_rights(self):
-        """A model IOKit allow must be the accepted GPU right, nothing wider.
+        """The live model profile denies every IOKit client; no right accepts one.
 
-        A deny is stricter and passes. Any opened client other than
-        IOSurfaceRoot, or any further ``iokit-open`` form, fails the gate here,
-        although ``observe`` records it as an ordinary finding. Wallet and did
-        still deny every client.
+        The accepted named rights are empty: a regression that re-adds the GPU
+        allow to the live profile fails here, although ``observe`` records it
+        as an ordinary finding. Wallet and did deny every client too.
         """
         model = sbx.REPO_ROOT / "capsules/model-provider/confine.sb"
         result = self._launch(model)
+        self.assertEqual(result.stdout, DENY_STDOUT)
+        self.assertEqual(classify(result), "deny")
         for name in ("wallet", "did"):
             path = next(item["path"] for item in PROFILES if item["name"] == name)
             denied = self._launch(path)
             self.assertEqual(denied.stdout, DENY_STDOUT, name)
             self.assertEqual(classify(denied), "deny", name)
-        if classify(result) == "deny":
-            return
-        right = named_rights.accepted(IDS["model"], model, result)
-        self.assertIsNotNone(right, f"model IOKit allow beyond its named right: {result.stdout!r}")
-        self.assertEqual(right.finding, IDS["model"])
-        self.assertEqual(opened_names(result.stdout), ("surface",))
+        self.assertNotIn(IDS["model"], named_rights.RIGHTS)
 
     def test_falsifier_model_beyond_named_right_is_caught(self):
-        """A further IOKit grant on a model copy fails the named-right check.
+        """A planted GPU grant opens a model copy but is no accepted right.
 
-        Appending ``(allow iokit-open)`` opens every client on a real launch
-        and is refused. A second IOSurface client class in the named line, a
-        separate ``iokit-open-user-client`` line, and the named line dropped
-        each fail ``require``. A copy is never accepted as the live profile.
+        The retired ``AGXDeviceUserClient``/``IOSurfaceRootUserClient`` line
+        on a temp copy really opens the surface client, and ``accepted``
+        refuses it: a copy is never the live profile, and the live path
+        carries no right for the finding either.
         """
         model = sbx.REPO_ROOT / "capsules/model-provider/confine.sb"
-        right = named_rights.RIGHTS[IDS["model"]]
+        self.assertNotIn(IDS["model"], named_rights.RIGHTS)
         text = model.read_text(encoding="utf-8")
-        measured = (
-            "smc match=1 kr=-536870174 surface match=1 kr=0 "
-            "display match=1 kr=-536870174 report match=1 kr=-536870174\n"
-        )
-        self.assertIs(named_rights.require(right, text, measured), right)
         directory = os.path.realpath(tempfile.mkdtemp(prefix="ccrt-iokit-named-"))
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
-        second_class = text.replace(
-            right.forms[0],
-            right.forms[0][:-1] + ' (iokit-user-client-class "IOSurfaceSendRight"))',
-        )
-        self.assertNotEqual(second_class, text)
-        for label, planted in (
-            ("second-client-class", second_class),
-            ("separate-line", text + '(allow iokit-open-user-client (iokit-user-client-class "AppleSMCClient"))\n'),
-            ("open-all", text + ALLOW_IOKIT),
-            ("dropped", named_rights.strip_named_forms(right, text)),
-        ):
-            with self.subTest(plant=label):
-                with self.assertRaises(named_rights.NamedRightExceeded):
-                    named_rights.require(right, planted, measured)
-        planted = write_copy(directory, "model-open-all", text + ALLOW_IOKIT)
+        planted = write_copy(directory, "model-gpu-plant", text + named_rights.GPU_CLIENTS + "\n")
         widened = self._launch(planted)
-        self.assertEqual(widened.stdout, ALLOW_STDOUT)
-        with self.assertRaises(named_rights.NamedRightExceeded):
-            named_rights.require(right, text, widened.stdout)
+        self.assertEqual(opened_names(widened.stdout), ("surface",))
         self.assertIsNone(named_rights.accepted(IDS["model"], planted, widened))
-        copy = write_copy(directory, "model-copy", text)
-        self.assertIsNone(named_rights.accepted(IDS["model"], copy, self._launch(copy)))
+        self.assertIsNone(named_rights.accepted(IDS["model"], model, self._launch(model)))
 
 
 class IokitRules(unittest.TestCase):

@@ -893,8 +893,8 @@ fn rows() -> Vec<HeldRow> {
         "elastos-server/src/api/model_provider_config.rs",
         "save_hosted_offer",
         "write_hosted_secret",
-        1,
-        mark("home-own", "hosted key custody", "model provider", "Home stores the key for a hosted offer"),
+        2,
+        mark("home-own", "hosted key custody", "model provider", "Home stores the key for a hosted offer, and on a failed config persist puts the earlier key back before restoring the prior offers"),
     ),
     row(
         "elastos-server/src/api/model_provider_config.rs",

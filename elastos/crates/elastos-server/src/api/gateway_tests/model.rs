@@ -3016,13 +3016,35 @@ async fn hosted_configuration_rejection_is_reported_after_save_and_remove() {
     .await
     .unwrap_err();
     assert_eq!(error.to_string(), "model activation pending");
-    assert_eq!(
-        crate::api::ai_provider_status(dir.path())
+    // A refused activation rolls the unaccepted offer and its key back, so no
+    // private provider detail survives the refused save.
+    assert!(crate::api::ai_provider_status(dir.path())
+        .unwrap()
+        .connections
+        .is_empty());
+    assert!(
+        crate::api::model_provider_config::read_hosted_secret(dir.path(), id)
             .unwrap()
-            .connections[0]
-            .id,
-        id
+            .is_none()
     );
+    // Seed the offer without a registered provider so the removal below faces
+    // a refused refresh, not an already-empty config.
+    let saved = crate::api::model_provider_config::save_hosted_offer(
+        dir.path(),
+        None,
+        crate::api::model_provider_config::HostedOfferSave {
+            provider: crate::api::model_provider_config::HostedAiProvider::OpenRouter,
+            api_key: "fixture-key",
+            model: "fixture/model",
+            expected_response_model: None,
+            privacy: None,
+            name: "Fixture",
+            instance_id: Some(id),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.connections[0].id, id);
     let error = crate::api::remove_hosted_offer(dir.path(), state.provider_registry.as_deref(), id)
         .await
         .unwrap_err();
@@ -3031,6 +3053,11 @@ async fn hosted_configuration_rejection_is_reported_after_save_and_remove() {
         .unwrap()
         .connections
         .is_empty());
+    assert!(
+        crate::api::model_provider_config::read_hosted_secret(dir.path(), id)
+            .unwrap()
+            .is_none()
+    );
     let calls = provider.requests.lock().await;
     assert_eq!(calls.iter().filter(|call| call["op"] == "init").count(), 2);
 }
