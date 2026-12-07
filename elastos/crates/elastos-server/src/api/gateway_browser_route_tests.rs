@@ -1347,7 +1347,7 @@ async fn test_browser_compatibility_denial_precedes_every_launch_effect() {
         let authority = passkey_authority(dir.path());
         let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
         let state = net_exit_test_state(dir.path()).await;
-        install_browser_home_fixture(dir.path());
+        install_linux_arm64_browser_setup(dir.path());
         let mut inventory = valid.clone();
         *inventory.pointer_mut(pointer).unwrap() = value;
         let calls = Arc::new(TokioMutex::new(Vec::new()));

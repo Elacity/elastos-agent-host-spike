@@ -1303,6 +1303,7 @@ fn available_space(path: &Path) -> anyhow::Result<u64> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::test_support::wait_for_later_ctime;
     use sha2::Digest;
 
     fn sha(bytes: &[u8]) -> String {
@@ -2101,6 +2102,7 @@ JSON
             for path in &paths {
                 // Even identical bytes rewritten after admission change the
                 // file identity; receipt and sibling mutations also revoke it.
+                wait_for_later_ctime(std::slice::from_ref(path));
                 fs::write(path, fs::read(path).unwrap()).unwrap();
                 assert!(verified_seed_identity(&rootfs, platform).is_err());
                 verify_installed(data, &info, platform).unwrap();
@@ -3004,30 +3006,10 @@ JSON
             fs::write(path.join(name), bytes).unwrap();
         }
         let paths = FILES.map(|name| path.join(name));
+        // The image identity detects a same-size, mtime-restored rewrite by
+        // ctime; each test mutation must land in a later ctime tick.
         wait_for_later_ctime(&paths);
         paths
-    }
-
-    /// Linux stamps ctime from a coarse clock tick (about 1-4 ms), and the
-    /// image identity detects a same-size, mtime-restored rewrite by ctime. A
-    /// real later write lands in a later tick; make each fixture mutation do so.
-    fn wait_for_later_ctime(files: &[PathBuf]) {
-        use std::io::Write as _;
-        use std::os::unix::fs::MetadataExt;
-        let stamp = |m: fs::Metadata| (m.ctime(), m.ctime_nsec());
-        let newest = files
-            .iter()
-            .map(|file| stamp(fs::symlink_metadata(file).unwrap()))
-            .max()
-            .unwrap();
-        let mut probe = tempfile::tempfile().unwrap();
-        loop {
-            probe.write_all(b"x").unwrap();
-            if stamp(probe.metadata().unwrap()) > newest {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
     }
 
     #[test]

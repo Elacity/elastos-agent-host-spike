@@ -9755,6 +9755,8 @@ fn main() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("Users/note.bin");
         let original = plant_device_envelope(&path, &device_key, b"same-length");
+        // A same-length rewrite in place is seen by its later ctime tick.
+        crate::test_support::wait_for_later_ctime(std::slice::from_ref(&path));
         let flipped_len = original.len();
         set_localhost_migration_before_replace(Some(Box::new(move |path| {
             let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
