@@ -833,7 +833,11 @@ fn env_text(key: &str) -> Option<String> {
 }
 
 fn cargo_home_for(home: &str) -> String {
-    env_text("CARGO_HOME").unwrap_or_else(|| {
+    cargo_home_for_with(home, env_text("CARGO_HOME"))
+}
+
+fn cargo_home_for_with(home: &str, cargo_home: Option<String>) -> String {
+    cargo_home.unwrap_or_else(|| {
         Path::new(home)
             .join(".cargo")
             .to_string_lossy()
@@ -1937,6 +1941,7 @@ fail("unexpected cargo command " + command)
             .args([test_name, "--exact", "--nocapture"])
             .env(child_key, "1")
             .env("HOME", &home)
+            .env("CARGO_HOME", root.path().join("cargo-home"))
             .env("ELASTOS_TEST_REMAP_HOME", &home)
             .env("CARGO_NET_OFFLINE", "true")
             .output()
@@ -2264,33 +2269,43 @@ fail("unexpected cargo command " + command)
     #[test]
     #[cfg(unix)]
     fn build_capsule_uses_staged_cwd_and_four_remaps() {
-        for leak in [false, true] {
-            with_fake_cargo(&bus_v2_core(), |project| {
-                let dep = project.parent().unwrap().join("dep");
-                std::fs::create_dir(&dep).unwrap();
-                std::fs::write(
-                    dep.join("Cargo.toml"),
-                    "[package]\nname='dep'\nversion='0.1.0'\n",
-                )
-                .unwrap();
-                std::fs::write(project.join("Cargo.lock"), "version = 4\n").unwrap();
-                let _dep = RestoreEnv::set("ELASTOS_TEST_PATH_DEP", &dep);
-                let _stage = RestoreEnv::set("ELASTOS_TEST_STAGE", "1");
-                let _leak = leak.then(|| RestoreEnv::set("ELASTOS_TEST_LEAK_STAGE", "1"));
-                let result = run(project.to_path_buf());
-                if leak {
-                    let error = result.unwrap_err().to_string();
-                    assert!(
-                        error.contains("unremapped host path: path dependency root"),
-                        "{error}"
-                    );
-                    assert!(!project.join("hello.component.wasm").exists());
-                } else {
-                    result.unwrap();
-                    assert!(project.join("hello.component.wasm").is_file());
+        with_set_home(
+            "ELASTOS_BUILD_CAPSULE_STAGED_CHILD",
+            "build_cmd::tests::build_capsule_uses_staged_cwd_and_four_remaps",
+            || {
+                assert!(
+                    std::env::var_os("ELASTOS_BUILD_CAPSULE_STAGED_CHILD").is_some(),
+                    "staged build test must run in its isolated child"
+                );
+                for leak in [false, true] {
+                    with_fake_cargo(&bus_v2_core(), |project| {
+                        let dep = project.parent().unwrap().join("dep");
+                        std::fs::create_dir(&dep).unwrap();
+                        std::fs::write(
+                            dep.join("Cargo.toml"),
+                            "[package]\nname='dep'\nversion='0.1.0'\n",
+                        )
+                        .unwrap();
+                        std::fs::write(project.join("Cargo.lock"), "version = 4\n").unwrap();
+                        let _dep = RestoreEnv::set("ELASTOS_TEST_PATH_DEP", &dep);
+                        let _stage = RestoreEnv::set("ELASTOS_TEST_STAGE", "1");
+                        let _leak = leak.then(|| RestoreEnv::set("ELASTOS_TEST_LEAK_STAGE", "1"));
+                        let result = run(project.to_path_buf());
+                        if leak {
+                            let error = result.unwrap_err().to_string();
+                            assert!(
+                                error.contains("unremapped host path: path dependency root"),
+                                "{error}"
+                            );
+                            assert!(!project.join("hello.component.wasm").exists());
+                        } else {
+                            result.unwrap();
+                            assert!(project.join("hello.component.wasm").is_file());
+                        }
+                    });
                 }
-            });
-        }
+            },
+        );
     }
 
     fn assert_staging_protects_account_home() {
@@ -2373,13 +2388,27 @@ fail("unexpected cargo command " + command)
 
     #[test]
     fn protected_roots_include_ancestors_and_canonical_aliases() {
-        let home = PathBuf::from(super::home_folder().unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let external = base.join("external-cargo");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&external).unwrap();
+        let default = super::cargo_home_for_with(home.to_str().unwrap(), None);
+        let cargo_home = super::cargo_home_for_with(
+            home.to_str().unwrap(),
+            Some(external.to_str().unwrap().to_owned()),
+        );
+        assert_eq!(Path::new(&default), home.join(".cargo"));
+        assert_eq!(Path::new(&cargo_home), external);
+        assert!(super::is_protected_ancestor(
+            &external,
+            Path::new(&cargo_home)
+        ));
+        assert!(!super::is_protected_ancestor(&home, Path::new(&cargo_home)));
         assert!(super::is_protected_ancestor(&home, &home));
         assert!(super::is_protected_ancestor(home.parent().unwrap(), &home));
-        assert!(super::is_protected_ancestor(
-            &home,
-            &PathBuf::from(super::cargo_home_for(home.to_str().unwrap()))
-        ));
+        assert!(super::is_protected_ancestor(&home, &home.join(".cargo")));
         assert!(!super::is_protected_ancestor(
             &home.join("selected-crate"),
             &home

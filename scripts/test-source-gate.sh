@@ -101,6 +101,7 @@ bus_wit() {
 }
 
 release() {
+  python3 scripts/build-component-network-test.py
   node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-two-home.test.mjs
   python3 scripts/ci-release-policy-test.py
   python3 scripts/ci-installed-app-paths-test.py

@@ -63,6 +63,8 @@ PY
 ENTRYPOINT="${BUILD_META%%$'\t'*}"
 BUS_CONTRACT="${BUILD_META#*$'\t'}"
 
+# Bus v1 callers select guest features through RUSTFLAGS. Bus v2 owns its flags.
+CALLER_RUSTFLAGS="${RUSTFLAGS:-}"
 # Reproducible builds own compiler controls and intermediates.
 unset RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
 unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
@@ -71,11 +73,11 @@ BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/elastos-component-build.XXXXXX")"
 BUILD_ROOT="$(cd "$BUILD_ROOT" && pwd -P)"
 trap 'rm -rf "$BUILD_ROOT"' EXIT
 
-TARGET_NAME="$($CARGO_BIN metadata \
+"$CARGO_BIN" metadata \
     --no-deps \
     --format-version 1 \
-    --manifest-path "$CARGO_MANIFEST" \
-    | python3 -c '
+    --manifest-path "$CARGO_MANIFEST" > "$BUILD_ROOT/metadata.json"
+TARGET_NAME="$(python3 -c '
 import json
 import pathlib
 import sys
@@ -94,13 +96,15 @@ targets = [
 if len(targets) != 1:
     raise SystemExit("component crate must expose exactly one cdylib target")
 print(targets[0]["name"].replace("-", "_"))
-' "$CARGO_MANIFEST")"
+' "$CARGO_MANIFEST" < "$BUILD_ROOT/metadata.json")"
 
 TARGET="wasm32-unknown-unknown"
-"$CARGO_BIN" metadata --locked --format-version 1 \
-    --manifest-path "$CARGO_MANIFEST" > "$BUILD_ROOT/metadata.json"
-# In-workspace fixtures build before CI fetches Runtime dependencies.
-NEEDS_STAGING="$(python3 - "$BUILD_ROOT/metadata.json" "$CAPSULE_DIR" <<'PYMETA'
+STAGED_CAPSULE_DIR="$CAPSULE_DIR"
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    "$CARGO_BIN" metadata --locked --filter-platform "$TARGET" --format-version 1 \
+        --manifest-path "$CARGO_MANIFEST" > "$BUILD_ROOT/metadata.json"
+    # In-workspace fixtures build before CI fetches Runtime dependencies.
+    NEEDS_STAGING="$(python3 - "$BUILD_ROOT/metadata.json" "$CAPSULE_DIR" <<'PYMETA'
 import json
 import pathlib
 import sys
@@ -165,17 +169,17 @@ for root in roots:
         needs_staging = True
 print("yes" if needs_staging else "no")
 PYMETA
-)"
-STAGED_CAPSULE_DIR="$CAPSULE_DIR"
-if [[ "$NEEDS_STAGING" == "yes" ]]; then
-    BUILDER="${RUNTIME:-${ELASTOS:-}}"
-    if [[ -f "$BUILDER" && -x "$BUILDER" ]]; then
-        STAGED_CAPSULE_DIR="$("$BUILDER" __prepare-capsule-build \
-            "$CAPSULE_DIR" "$BUILD_ROOT/metadata.json" "$BUILD_ROOT/source")"
-    else
-        STAGED_CAPSULE_DIR="$("$CARGO_BIN" run --quiet --locked \
-            --manifest-path "$ROOT/elastos/Cargo.toml" -p elastos-server --bin elastos -- \
-            __prepare-capsule-build "$CAPSULE_DIR" "$BUILD_ROOT/metadata.json" "$BUILD_ROOT/source")"
+    )"
+    if [[ "$NEEDS_STAGING" == "yes" ]]; then
+        BUILDER="${RUNTIME:-${ELASTOS:-}}"
+        if [[ -f "$BUILDER" && -x "$BUILDER" ]]; then
+            STAGED_CAPSULE_DIR="$("$BUILDER" __prepare-capsule-build \
+                "$CAPSULE_DIR" "$BUILD_ROOT/metadata.json" "$BUILD_ROOT/source")"
+        else
+            STAGED_CAPSULE_DIR="$("$CARGO_BIN" run --quiet --locked \
+                --manifest-path "$ROOT/elastos/Cargo.toml" -p elastos-server --bin elastos -- \
+                __prepare-capsule-build "$CAPSULE_DIR" "$BUILD_ROOT/metadata.json" "$BUILD_ROOT/source")"
+        fi
     fi
 fi
 BUILD_SOURCE_ROOT="$ROOT"
@@ -191,12 +195,18 @@ REMAP_FLAGS+=" --remap-path-prefix=$RUST_SYSROOT=/rust"
 
 export CARGO_INCREMENTAL=0
 export SOURCE_DATE_EPOCH=0
-export RUSTFLAGS="$REMAP_FLAGS"
-
-export CARGO_BUILD_BUILD_DIR="$BUILD_ROOT/build"
+GUEST_RUSTFLAGS="$REMAP_FLAGS"
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    export CARGO_BUILD_BUILD_DIR="$BUILD_ROOT/build"
+else
+    GUEST_RUSTFLAGS="${CALLER_RUSTFLAGS:+$CALLER_RUSTFLAGS }$REMAP_FLAGS"
+    export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$BUILD_ROOT/build}"
+fi
 CAPSULE_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/capsule}"
-cd "$STAGED_CAPSULE_DIR"
-CARGO_TARGET_DIR="$CAPSULE_TARGET_DIR" "$CARGO_BIN" build \
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    cd "$STAGED_CAPSULE_DIR"
+fi
+RUSTFLAGS="$GUEST_RUSTFLAGS" CARGO_TARGET_DIR="$CAPSULE_TARGET_DIR" "$CARGO_BIN" build \
     --locked \
     --manifest-path "$STAGED_CAPSULE_DIR/Cargo.toml" \
     --lib \

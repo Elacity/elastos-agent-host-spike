@@ -90,6 +90,7 @@ pub fn stage(
     let table = manifest
         .as_table_mut()
         .ok_or_else(|| anyhow::anyhow!("Cargo manifest is not a table"))?;
+    let has_package = table.contains_key("package");
     let mut root = toml::Table::new();
     let mut config = table
         .remove("workspace")
@@ -188,11 +189,16 @@ pub fn stage(
             root.insert(key.into(), value);
         }
     }
-    budget.write_generated(
-        &manifest_path,
-        &destination,
-        toml::to_string(&manifest)?.as_bytes(),
-    )?;
+    if has_package {
+        budget.write_generated(
+            &manifest_path,
+            &destination,
+            toml::to_string(&manifest)?.as_bytes(),
+        )?;
+    } else {
+        anyhow::ensure!(table.is_empty(), "unexpected virtual workspace tables");
+        std::fs::remove_file(&manifest_path)?;
+    }
     budget.write_generated(
         &destination.join("Cargo.toml"),
         &destination,
@@ -538,8 +544,9 @@ fn copy_dependency_workspaces(
     destination: &Path,
     budget: &mut CopyBudget,
 ) -> anyhow::Result<()> {
+    let mut visited = std::collections::BTreeSet::new();
     for package in roots.iter().filter(|p| !p.starts_with(workspace)) {
-        let mut ancestor = package.parent();
+        let mut ancestor = Some(package.as_path());
         while let Some(path) = ancestor.filter(|p| p.starts_with(common) && *p != common) {
             let manifest_path = path.join("Cargo.toml");
             if manifest_path.is_file() {
@@ -550,6 +557,9 @@ fn copy_dependency_workspaces(
                     .get_mut("workspace")
                     .and_then(toml::Value::as_table_mut)
                 {
+                    if !visited.insert(path.to_path_buf()) {
+                        break;
+                    }
                     config.remove("default-members");
                     config.remove("exclude");
                     config.insert(
@@ -557,7 +567,7 @@ fn copy_dependency_workspaces(
                         toml::Value::Array(
                             roots
                                 .iter()
-                                .filter(|root| root.starts_with(path))
+                                .filter(|root| root.starts_with(path) && root.as_path() != path)
                                 .map(|root| {
                                     Ok(toml::Value::String(
                                         root.strip_prefix(path)?.to_string_lossy().into_owned(),
@@ -567,12 +577,20 @@ fn copy_dependency_workspaces(
                         ),
                     );
                     let config = config.clone();
-                    let mut pruned = toml::Table::new();
-                    pruned.insert("workspace".into(), toml::Value::Table(config));
+                    if manifest.get("package").is_some() && roots.iter().any(|root| root == path) {
+                        let table = manifest.as_table_mut().unwrap();
+                        for key in ["profile", "patch", "replace"] {
+                            table.remove(key);
+                        }
+                    } else {
+                        let mut pruned = toml::Table::new();
+                        pruned.insert("workspace".into(), toml::Value::Table(config));
+                        manifest = toml::Value::Table(pruned);
+                    }
                     budget.write_generated(
                         &staged,
                         destination,
-                        toml::to_string(&pruned)?.as_bytes(),
+                        toml::to_string(&manifest)?.as_bytes(),
                     )?;
                     break;
                 }
@@ -586,6 +604,207 @@ fn copy_dependency_workspaces(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_fixture_home(test_name: &str, body: impl FnOnce()) {
+        const CHILD: &str = "ELASTOS_STAGING_FIXTURE_CHILD";
+        if std::env::var(CHILD).ok().as_deref() == Some(test_name) {
+            body();
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test_name, "--exact", "--nocapture"])
+            .env(CHILD, test_name)
+            .env("HOME", home)
+            .env("CARGO_HOME", temp.path().join("external-cargo"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "child selected no test: {stdout}"
+        );
+    }
+
+    fn write_crate(path: &Path, name: &str, extra: &str, source: &str) {
+        std::fs::create_dir_all(path.join("src")).unwrap();
+        std::fs::write(
+            path.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{extra}\n"),
+        )
+        .unwrap();
+        std::fs::write(path.join("src/lib.rs"), source).unwrap();
+    }
+
+    fn fixture_cargo(dir: &Path, command: &str) -> std::process::Output {
+        std::process::Command::new(env!("CARGO"))
+            .current_dir(dir)
+            .args([command, "--offline", "--manifest-path"])
+            .arg(dir.join("Cargo.toml"))
+            .args(if command == "build" {
+                &["--locked"][..]
+            } else {
+                &[][..]
+            })
+            .env("CARGO_TARGET_DIR", dir.join("target"))
+            .env("CARGO_BUILD_BUILD_DIR", dir.join("target/build"))
+            .env("CARGO_HOME", dir.join("cargo-home"))
+            .env("HOME", dir.join("home"))
+            .env("RUSTC", Path::new(env!("CARGO")).with_file_name("rustc"))
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTFLAGS")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .unwrap()
+    }
+
+    fn assert_cargo_ok(output: std::process::Output) {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn virtual_workspace_external_dependency_builds_offline_locked() {
+        with_fixture_home(
+            "build_cmd::prepare::tests::virtual_workspace_external_dependency_builds_offline_locked",
+            || {
+                let temp = tempfile::tempdir().unwrap();
+                let checkout = temp.path().join("checkout");
+                let workspace = checkout.join("ws");
+                let app = workspace.join("app");
+                let dep = checkout.join("dep");
+                write_crate(
+                    &app,
+                    "app",
+                    "[dependencies]\ndep={path='../../dep'}",
+                    "pub fn value() -> u8 { dep::value() }",
+                );
+                write_crate(&dep, "dep", "", "pub fn value() -> u8 { 7 }");
+                std::fs::write(
+                    workspace.join("Cargo.toml"),
+                    "[workspace]\nmembers=['app']\nresolver='2'\n",
+                )
+                .unwrap();
+                assert_cargo_ok(fixture_cargo(&app, "generate-lockfile"));
+                let destination = temp.path().join("source");
+                let staged = stage(&app, &workspace, &[app.clone(), dep], &destination).unwrap();
+                assert_cargo_ok(fixture_cargo(&staged, "build"));
+                assert!(!destination.join("ws/Cargo.toml").exists());
+            },
+        );
+    }
+
+    #[test]
+    fn virtual_workspace_refuses_unexpected_top_level_tables() {
+        with_fixture_home(
+            "build_cmd::prepare::tests::virtual_workspace_refuses_unexpected_top_level_tables",
+            || {
+                let temp = tempfile::tempdir().unwrap();
+                let workspace = temp.path().join("checkout/ws");
+                let app = workspace.join("app");
+                let dep = temp.path().join("checkout/dep");
+                write_crate(&app, "app", "", "");
+                write_crate(&dep, "dep", "", "");
+                std::fs::write(
+                    workspace.join("Cargo.toml"),
+                    "[workspace]\nmembers=['app']\n[unexpected]\nflag=true\n",
+                )
+                .unwrap();
+                std::fs::write(workspace.join("Cargo.lock"), "version=4\n").unwrap();
+                let error = stage(
+                    &app,
+                    &workspace,
+                    &[app.clone(), dep],
+                    &temp.path().join("source"),
+                )
+                .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("unexpected virtual workspace tables"),
+                    "{error}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn dependency_workspace_preserves_root_package_and_selected_members() {
+        with_fixture_home(
+            "build_cmd::prepare::tests::dependency_workspace_preserves_root_package_and_selected_members",
+            || {
+                // Exercise a root reached on its own and together with its member.
+                for selected_member in [false, true] {
+                    let temp = tempfile::tempdir().unwrap();
+                    let checkout = temp.path().join("checkout");
+                    let app = checkout.join("app");
+                    let dep = checkout.join("deps/ws");
+                    let member = dep.join("sub");
+                    write_crate(&member, "sub", "", "pub fn value() -> u8 { 3 }");
+                    write_crate(&dep.join("unused"), "unused", "", "");
+                    write_crate(&dep, "dep", "[workspace]\nmembers=['sub','unused']\n[features]\nextra=[]\n[dependencies]\nsub={path='sub'}", "pub fn value() -> u8 { sub::value() }");
+                    let extra = if selected_member {
+                        "\nsub={path='../deps/ws/sub'}"
+                    } else {
+                        ""
+                    };
+                    write_crate(
+                        &app,
+                        "app",
+                        &format!("[workspace]\n[dependencies]\ndep={{path='../deps/ws'}}{extra}"),
+                        "pub fn value() -> u8 { dep::value() }",
+                    );
+                    assert_cargo_ok(fixture_cargo(&app, "generate-lockfile"));
+                    let destination = temp.path().join("source");
+                    // sub is reachable through dep even when app does not select it directly.
+                    let staged = stage(
+                        &app,
+                        &app,
+                        &[app.clone(), dep.clone(), member.clone()],
+                        &destination,
+                    )
+                    .unwrap();
+                    assert_cargo_ok(fixture_cargo(&staged, "build"));
+                    let manifest: toml::Value = toml::from_str(
+                        &std::fs::read_to_string(destination.join("deps/ws/Cargo.toml")).unwrap(),
+                    )
+                    .unwrap();
+                    assert!(manifest.get("package").is_some());
+                    assert!(manifest.get("dependencies").is_some());
+                    assert!(manifest.get("features").is_some());
+                    assert_eq!(
+                        manifest["workspace"]["members"].as_array().unwrap(),
+                        &vec![toml::Value::String("sub".into())]
+                    );
+                    // An independent root without reachable members still needs pruning.
+                    std::fs::write(dep.join("src/lib.rs"), "pub fn value() -> u8 { 3 }").unwrap();
+                    let text = std::fs::read_to_string(dep.join("Cargo.toml"))
+                        .unwrap()
+                        .replace("[dependencies]\nsub={path='sub'}", "");
+                    std::fs::write(dep.join("Cargo.toml"), text).unwrap();
+                    if !selected_member {
+                        assert_cargo_ok(fixture_cargo(&app, "generate-lockfile"));
+                        let only_root = temp.path().join("only-root");
+                        let staged = stage(&app, &app, &[app.clone(), dep], &only_root).unwrap();
+                        let manifest: toml::Value = toml::from_str(
+                            &std::fs::read_to_string(only_root.join("deps/ws/Cargo.toml")).unwrap(),
+                        ).unwrap();
+                        assert!(manifest["workspace"]["members"].as_array().unwrap().is_empty());
+                        assert_cargo_ok(fixture_cargo(&staged, "build"));
+                    }
+                }
+            },
+        );
+    }
 
     #[test]
     fn copy_budget_refuses_files_bytes_depth_and_extra_read_byte() {
