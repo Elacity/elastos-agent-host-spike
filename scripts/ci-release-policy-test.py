@@ -2399,17 +2399,69 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("  script: |\n" + fence, recipe)
         self.assertTrue(recipe.endswith(fence), "the fence must be the last provision step")
         self.assertIn("<<'SHIM'\n" + indent((here / "sudo-shim.sh").read_text()) + "    SHIM\n", recipe)
-        forwards = recipe[recipe.index("portForwards:"):recipe.index("provision:")]
-        for guest_ip in ('"0.0.0.0"', '"127.0.0.1"'):
-            self.assertIn(f"- guestIP: {guest_ip}\n  guestPortRange: [1, 65535]\n  proto: any\n  ignore: true\n",
-                          forwards)
-        self.assertEqual(forwards.count("ignore: true"), forwards.count("- guestIP"))
+        # Exactly these rules, nothing before or after them: no VM port reaches the Studio, no host folder is shared.
+        forwards = recipe[recipe.index("\nportForwards:\n") + 1:recipe.index("\nprovision:\n") + 1]
+        rule = '- guestIP: "{}"\n  guestPortRange: [1, 65535]\n  proto: any\n  ignore: true\n'
+        self.assertEqual(forwards, "portForwards:\n" + rule.format("0.0.0.0") + rule.format("127.0.0.1"))
+        self.assertEqual(re.findall(r"(?m)^mounts:.*$", recipe), ["mounts: []"])
         loop = (here / "slot-loop.sh").read_text()
         for name, path in (("HOOK_SHA", STUDIO_HOOK), ("SHIM_SHA", here / "sudo-shim.sh")):
             with self.subTest(pin=name):
                 self.assertIn(f"\n{name}={hashlib.sha256(path.read_bytes()).hexdigest()}\n", loop)
         self.assertIn('< "$M/lockcheck.sh"', loop)
-        self.assertTrue((here / "lockcheck.sh").is_file())
+        self.assertIn('want="$HOOK_SHA $SHIM_SHA $FENCE_SHA hooks=1/1 left=0 denied=1 groups=kvm,runner"', loop)
+        self.assertIn('[ "$found" = 0 ] && bad=', loop)
+
+    def test_studio_lockcheck_reports_each_lock(self):
+        """Run the committed lockcheck.sh against a fake clone: a good clone gives the pinned line, and each broken
+        lock changes it."""
+        lockcheck = STUDIO_HOOK.parent / "lockcheck.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root, bin_dir = Path(tmp) / "root", Path(tmp) / "bin"
+            slot = root / "home/runner/slot1"
+            slot.mkdir(parents=True)
+            (root / "usr/local/bin").mkdir(parents=True)
+            bin_dir.mkdir()
+            (root / "home/runner/mq-only.sh").write_bytes(STUDIO_HOOK.read_bytes())
+            (root / "usr/local/bin/sudo").write_text("shim\n")
+
+            def tool(name, body):
+                (bin_dir / name).write_text("#!/bin/bash\n" + body + "\n")
+                (bin_dir / name).chmod(0o755)
+
+            tool("iptables", 'echo "-P OUTPUT ACCEPT"')
+            tool("ip6tables", 'echo "-P OUTPUT ACCEPT"')
+            tool("id", 'echo "${ID_GROUPS:-runner kvm}"')
+            tool("fake-sudo", 'echo "${SUDO_SAYS:-User runner is not allowed to run sudo on vm.}"')
+
+            def check(env_extra=None, env_file="ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh\n"):
+                (slot / ".env").write_text(env_file)
+                env = {"PATH": f"{bin_dir}:" + os.environ.get("PATH", "/usr/bin:/bin"), "LOCKCHECK_ROOT": str(root),
+                       "LOCKCHECK_SUDO": str(bin_dir / "fake-sudo"), **(env_extra or {})}
+                done = subprocess.run(["bash", str(lockcheck)], env=env, capture_output=True, text=True, timeout=30)
+                return done.returncode, done.stdout.split()[3:] if done.returncode == 0 else done.stderr
+
+            good = ["hooks=1/1", "left=0", "denied=1", "groups=kvm,runner"]
+            self.assertEqual(check(), (0, good))
+            cases = {
+                "second hook line": ({}, "ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh\n"
+                                         "ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/x\n", "hooks=2/1"),
+                "other hook": ({}, "ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/x\n", "hooks=1/0"),
+                "sudo rule": ({"SUDO_SAYS": "User runner may run the following commands on vm:"}, None, "denied=0"),
+                "sudo error": ({"SUDO_SAYS": "sudo: unable to read sudoers"}, None, "denied=0"),
+                "extra group": ({"ID_GROUPS": "runner kvm sudo"}, None, "groups=kvm,runner,sudo"),
+            }
+            for name, (extra, env_file, expect) in cases.items():
+                with self.subTest(case=name):
+                    rc, out = check(extra, env_file) if env_file else check(extra)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn(expect, out)
+                    self.assertNotEqual(out, good)
+            (slot / ".credentials").write_text("x")
+            self.assertIn("left=1", check()[1])
+            (slot / ".credentials").unlink()
+            (root / "usr/local/bin/sudo").unlink()
+            self.assertNotEqual(check()[0], 0, "a missing shim must stop the check, not print a line")
 
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {

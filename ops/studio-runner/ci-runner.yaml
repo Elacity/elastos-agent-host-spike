@@ -34,10 +34,7 @@ provision:
     if [ ! -f $M ]; then
       export DEBIAN_FRONTEND=noninteractive
       apt-get update
-      apt-get install -y build-essential pkg-config libssl-dev clang lld cmake jq git curl unzip zip xz-utils python3 python3-pip ca-certificates iptables-persistent libdbus-1-dev libudev-dev protobuf-compiler nodejs npm
-      # Playwright's browser dependencies, at the version ci.yml pins, so jobs never need root to install them.
-      d=$(mktemp -d); npm install --prefix $d --no-save --package-lock=false playwright@1.60.0
-      $d/node_modules/.bin/playwright install-deps chromium webkit; rm -rf $d /root/.npm
+      apt-get install -y build-essential pkg-config libssl-dev clang lld cmake jq git curl unzip zip xz-utils python3 python3-pip ca-certificates iptables-persistent libdbus-1-dev libudev-dev protobuf-compiler
       # Our sandbox tests (and GitHub's ubuntu-24.04 runners) need unprivileged user namespaces.
       echo kernel.apparmor_restrict_unprivileged_userns=0 > /etc/sysctl.d/60-elastos-ci-userns.conf
       id runner || useradd -m -s /bin/bash runner
@@ -48,6 +45,13 @@ provision:
       sed -i 's/^UMASK.*/UMASK\t\t022/' /etc/login.defs
       echo 'umask 022' >> /home/runner/.profile
       touch $M
+    fi
+    # Playwright's browser dependencies, at the version ci.yml pins, so jobs never need root to install them. This
+    # uses the runner's own Node 20, so it runs on the first boot after the runner is installed (README: template build).
+    P=/var/lib/elastos-ci-playwright-deps; N=/home/runner/slot1/externals/node20/bin
+    if [ ! -f $P ] && [ -x $N/node ]; then
+      d=$(mktemp -d); PATH=$N:$PATH npm install --prefix $d --no-save --package-lock=false playwright@1.60.0
+      PATH=$N:$PATH $d/node_modules/.bin/playwright install-deps chromium webkit; rm -rf $d /root/.npm; touch $P
     fi
     sysctl -p /etc/sysctl.d/60-elastos-ci-userns.conf
     # Every boot: jobs get no root, so they cannot lift the fence or touch the hook. No sudo rule for the runner;
@@ -61,9 +65,10 @@ provision:
     # `playwright install --with-deps`, which runs `sudo -- sh -c "apt-get ... install ... <packages>"`.
     # Those packages are preinstalled in the template, so this succeeds only when every package
     # it names is already installed, and runs nothing. Anything else is refused.
-    # Root gains nothing from sudo, so a root caller (Lima's own boot steps) gets the real one. Jobs run as the
-    # runner user and cannot reach this branch.
-    [ "$(id -u)" = 0 ] && exec /usr/bin/sudo "$@"
+    # Root gains nothing from sudo, so a root caller (Lima's own boot steps) gets the real one. EUID is bash's own
+    # read-only value. A job that makes itself "root" in a user namespace (unshare -Ur) reaches the real sudo only
+    # inside that namespace, where it grants nothing on the VM.
+    [ "$EUID" = 0 ] && exec /usr/bin/sudo "$@"
     cmd="${*: -1}"
     if [ "$1" = "--" ] && [ "$2" = "sh" ] && [ "$3" = "-c" ] && [ $# -eq 4 ] && [[ "$cmd" == *"apt-get"*" install "* ]]; then
       pkgs=$(printf '%s\n' "$cmd" | sed -n 's/.*apt-get[^&]* install \(.*\)$/\1/p' | tr ' ' '\n' | grep -v '^-' | grep -v '^$')

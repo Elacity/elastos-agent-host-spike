@@ -62,18 +62,22 @@ A job reaches the Studio only if all of these let it through.
    `sudo-shim.sh`, which runs nothing for a non-root caller (a root caller,
    such as Lima's own boot steps, gets the real `sudo`, which gives root
    nothing new). No VM port is forwarded to the Studio (`portForwards`
-   ignores every guest address, port and protocol). Before each job `slot-loop.sh` checks the
+   ignores every guest address, port and protocol; checked on a live clone on
+   7 Dec 2026 with TCP and UDP listeners on IPv4 and IPv6, any address and
+   loopback: none appeared on the Studio). Before each job `slot-loop.sh` checks the
    fresh clone against pinned SHA-256 values: the hook file, the shim, the live
    fence rules (`iptables` and `ip6tables`), the hook line in the runner's
-   `.env` (exactly one hook line), no leftover runner registration, no sudo
-   rule for the runner (`sudo -l`, which covers `/etc/sudoers` and every
-   group), and the runner in exactly the groups `kvm` and `runner`. On any mismatch it deletes the clone, alerts and pauses.
+   `.env` (exactly one hook line), no leftover runner registration, `sudo -l`
+   saying the runner may not use sudo at all (it covers `/etc/sudoers` and
+   every group), and the runner in exactly the groups `kvm` and `runner`.
+   `lockcheck.sh` stops on any failing command, so a partial answer never
+   matches. On any mismatch it deletes the clone, alerts and pauses.
 4. **The post-job audit pauses the loop on any non-queue job.** After each job,
    `slot-loop.sh` reads every workflow run created in the last 25 hours and
    updated since the clone started (all pages; a job can come from a run
    queued earlier, and re-runs keep their creation time) and asks GitHub which
-   job the one-job runner took. If the runner finished normally and no job is
-   found for it, that counts as unproved too. If it was not a
+   job the one-job runner took. If no job is found for the runner at all (an
+   older re-run, or a runner the job killed), that counts as unproved too. If it was not a
    `merge_group` run on a `gh-readonly-queue/spike/agent-host/` branch, or if
    GitHub cannot be read, the loop writes an alert and pauses itself (the
    `PAUSE` file) until a person looks.
@@ -103,11 +107,22 @@ runs without root in a throwaway VM that cannot reach the lab. What is left is
 a kernel or hypervisor escape from inside the VM, the same class of risk as any
 VM-based CI.
 
-The runner itself (GitHub's `actions-runner` for linux-arm64, unpacked in
-`/home/runner/slot1`) is installed in the template by hand, with
-`ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh` in its `.env`. The
-pre-job lock check in `slot-loop.sh` verifies both, so a stale or altered
-template is caught before any job.
+### Building the template
+
+1. `limactl create --name ci-runner ci-runner.yaml` and start it. The first
+   boot installs the packages, the shim and the fence.
+2. Install the runner by hand: GitHub's `actions-runner` for linux-arm64,
+   unpacked in `/home/runner/slot1` and owned by `runner`, with
+   `ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh` in its `.env`,
+   and `mq-only.sh` copied to `/home/runner/mq-only.sh`. Do not register it;
+   `slot-loop.sh` gives each clone its own one-job registration.
+3. Restart the VM. This boot installs Playwright's browser packages with the
+   runner's own Node 20, at the version `ci.yml` pins.
+4. Stop it. It is now the template the slots clone from.
+
+The pre-job lock check in `slot-loop.sh` verifies the hook, the shim, the
+fence and the runner's settings on every clone, so a stale or altered template
+is caught before any job.
 
 ### Known limits
 
