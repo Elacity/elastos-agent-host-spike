@@ -743,6 +743,25 @@ jobs:
           save-if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') }}
       - name: build provider process binaries for tests
         run: bash scripts/prepare-providers.sh
+      # The elastos-server lib-test compile below, and again in the prototype-agents
+      # step, is one rustc whose peak RSS is 14.5 GB (VmHWM), on a runner with
+      # 16 GB for everything. It still killed the runner after #2016
+      # (runs 47696457163, 47706560918). Add swap so the cold part of that peak
+      # spills instead. Measured 7 Dec 2026 on lima1, 4-CPU cgroup, this compile at
+      # baa54dbeb: 16 GB, no swap: 245-256 s; 13 GB, no swap: OOM-killed; 13 GB +
+      # swap: 262 s, 1.2 GB swapped; 12 GB + swap: 257 s, 2.6 GB swapped. --jobs 2
+      # and codegen-units 64-256 lowered the peak by only 0.2-0.8 GB.
+      - name: add swap for the elastos-server lib-test compile
+        run: |
+          free -m
+          swapon --show
+          if sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+              && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
+            swapon --show
+            free -m
+          else
+            echo "::warning::could not add swap; the lib-test compile runs without it"
+          fi
       # Build the elastos-server lib-test alone first: its single rustc peaks near
       # 14 GB, and overlapping it with the workspace links pushed the 16 GB runner
       # past its limit ("hosted runner lost communication"). Measured on a 16 GB,
