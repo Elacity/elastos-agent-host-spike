@@ -743,6 +743,56 @@ jobs:
           save-if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') }}
       - name: build provider process binaries for tests
         run: bash scripts/prepare-providers.sh
+      # The elastos-server lib-test compile below, and again in the prototype-agents
+      # step, is one rustc whose peak RSS is 14.5 GB (VmHWM), on a runner with 16 GB
+      # for everything. Swap alone (run 47742317828) still lost the runner: pressure on
+      # the whole machine starves the runner agent. So the three compile steps below and
+      # the sccache daemon run in one cgroup capped at 12 GB with swap allowed: reclaim
+      # and swapping hit only the compile, and the agent keeps its memory. Lab (lima1,
+      # 4-CPU cgroup, baa54dbeb): 12 GB + swap passes in 257 s with 2.6 GB swapped, vs
+      # 245-256 s uncapped; 13 GB without swap is OOM-killed, so no cap without swap.
+      # zswap keeps swapped pages compressed in RAM first, so less disk I/O. The hosted
+      # probes (runs 47761193346, 47762287542) moved only the daemon: the cgroup's
+      # memory.peak was 2.0 GB after the lib-test build, so that rustc ran outside it.
+      - name: cap Rust compile memory below the runner's
+        # Only the 16 GB hosted runner needs it.
+        if: runner.environment == 'github-hosted'
+        run: |
+          # Make room on / first (the same folders the free-runner-disk steps remove),
+          # so the swap file does not take disk the later steps need.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          if test -e /ci-swapfile || test -L /ci-swapfile; then
+            # Not ours: leave it alone, and the removal step below will too.
+            echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
+            exit 0
+          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+              && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
+            echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
+          else
+            # Only this step's own half-made file reaches here.
+            sudo swapoff /ci-swapfile 2>/dev/null || true
+            sudo rm -f /ci-swapfile
+            echo "::warning::could not add swap; the Rust compiles run uncapped (a 12 GB cap without swap OOM-kills the lib-test rustc)"
+            exit 0
+          fi
+          echo Y | sudo tee /sys/module/zswap/parameters/enabled >/dev/null \
+            || echo "::warning::could not enable zswap; swapped pages go straight to disk"
+          cg=/sys/fs/cgroup/ci-rust-compile
+          sudo mkdir "$cg"
+          echo 12G | sudo tee "$cg/memory.max" >/dev/null
+          echo max | sudo tee "$cg/memory.swap.max" >/dev/null
+          echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"
+          # The sccache daemon (RUSTC_WRAPPER) runs rustc for the crates it caches. Crates
+          # it cannot cache (test, bin and proc-macro crates, this lib-test among them) run
+          # under the Cargo process instead, so each compile step below joins the cgroup too.
+          daemons=$(pgrep -x sccache || true)
+          for pid in $daemons; do echo "$pid" | sudo tee "$cg/cgroup.procs" >/dev/null; done
+          if [ -z "$daemons" ]; then
+            echo "::warning::no sccache daemon to move into $cg; any daemon a capped compile step starts is capped with it"
+          fi
+          swapon --show
+          free -m
+          df -h /
       # Build the elastos-server lib-test alone first: its single rustc peaks near
       # 14 GB, and overlapping it with the workspace links pushed the 16 GB runner
       # past its limit ("hosted runner lost communication"). Measured on a 16 GB,
@@ -754,14 +804,26 @@ jobs:
           ELASTOS_TEST_PROTECT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-protect-provider/target/release/protected-content-protect-provider
           ELASTOS_TEST_DECRYPT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
-        run: cargo test --locked -p elastos-server --lib --no-run
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          cargo test --locked -p elastos-server --lib --no-run
+      - name: report Rust compile memory after the lib-test build
+        if: always() && env.CI_COMPILE_CGROUP != ''
+        run: |
+          cg="$CI_COMPILE_CGROUP"
+          for f in memory.peak memory.swap.peak; do echo "$f $(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
+          cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
+          grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
+          free -m
       - name: cargo test
         working-directory: elastos
         env:
           ELASTOS_TEST_PROTECT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-protect-provider/target/release/protected-content-protect-provider
           ELASTOS_TEST_DECRYPT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
-        run: cargo test --workspace --no-fail-fast
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          cargo test --workspace --no-fail-fast
         # Network-sensitive tests are #[ignore] and won't run.
         # Run them explicitly with: cargo test --workspace -- --ignored
       # The workspace run above uses default features, so no test behind
@@ -774,7 +836,9 @@ jobs:
           ELASTOS_TEST_PROTECT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-protect-provider/target/release/protected-content-protect-provider
           ELASTOS_TEST_DECRYPT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
-        run: cargo test --locked -p elastos-server --lib --features prototype-agents
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          cargo test --locked -p elastos-server --lib --features prototype-agents
       - name: Agent Host real guest and joined planner rows
         env:
           RUST_TEST_THREADS: '2'
@@ -805,6 +869,20 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: report Rust compile memory after every compile
+        if: always() && env.CI_COMPILE_CGROUP != ''
+        run: |
+          cg="$CI_COMPILE_CGROUP"
+          for f in memory.peak memory.swap.peak; do echo "$f $(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
+          cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
+          grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
+          free -m
+      - name: remove the lib-test swap
+        if: always() && env.CI_LIBTEST_SWAP == '1'
+        run: |
+          if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
+          sudo rm -f /ci-swapfile
+          df -h /
       - name: install content boundary browser fixture
         timeout-minutes: 20
         env:
@@ -2376,12 +2454,68 @@ jobs:
         # mirrors; a bare apt-get here fails the merge queue on one mirror error.
         timeout-minutes: 10
         run: bash scripts/ci-apt-prerequisites.sh
+      # The helper fence step builds the elastos-server lib-test (`cargo test --lib`), the
+      # rustc that peaks at 14.5 GB in test-elastos. Run 47819202349 lost this 16 GB hosted
+      # runner in that step ("The hosted runner lost communication"). So both Cargo steps
+      # run in test-elastos's cgroup: 12 GB with swap allowed, zswap on. This job runs no
+      # compile cache daemon, so the cap step moves none; each Cargo step joins the cgroup.
+      - name: cap Rust compile memory below the runner's
+        # Only the 16 GB hosted runner needs it.
+        if: runner.environment == 'github-hosted'
+        run: |
+          # Make room on / first (the same folders the free-runner-disk steps remove),
+          # so the swap file does not take disk the later steps need.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          if test -e /ci-swapfile || test -L /ci-swapfile; then
+            # Not ours: leave it alone, and the removal step below will too.
+            echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
+            exit 0
+          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+              && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
+            echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
+          else
+            # Only this step's own half-made file reaches here.
+            sudo swapoff /ci-swapfile 2>/dev/null || true
+            sudo rm -f /ci-swapfile
+            echo "::warning::could not add swap; the Rust compiles run uncapped (a 12 GB cap without swap OOM-kills the lib-test rustc)"
+            exit 0
+          fi
+          echo Y | sudo tee /sys/module/zswap/parameters/enabled >/dev/null \
+            || echo "::warning::could not enable zswap; swapped pages go straight to disk"
+          cg=/sys/fs/cgroup/ci-rust-compile
+          sudo mkdir "$cg"
+          echo 12G | sudo tee "$cg/memory.max" >/dev/null
+          echo max | sudo tee "$cg/memory.swap.max" >/dev/null
+          echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"
+          swapon --show
+          free -m
+          df -h /
       - name: check native musl release crates
         timeout-minutes: 30
-        run: bash scripts/check-release-musl.sh x86_64-unknown-linux-musl
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          bash scripts/check-release-musl.sh x86_64-unknown-linux-musl
       - name: start musl helpers under the fence
-        timeout-minutes: 30
-        run: bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl
+        # 40, not 30: the arm64 twin takes 24 minutes uncapped, and swapping slows the
+        # capped lib-test compile.
+        timeout-minutes: 40
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl
+      - name: report Rust compile memory after every compile
+        if: always() && env.CI_COMPILE_CGROUP != ''
+        run: |
+          cg="$CI_COMPILE_CGROUP"
+          for f in memory.peak memory.swap.peak; do echo "$f $(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
+          cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
+          grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
+          free -m
+      - name: remove the lib-test swap
+        if: always() && env.CI_LIBTEST_SWAP == '1'
+        run: |
+          if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
+          sudo rm -f /ci-swapfile
+          df -h /
 
   musl-check-linux-arm64:
     name: musl-check-linux-arm64

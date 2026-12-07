@@ -63,7 +63,7 @@ fn managed_runtime_trust_root() -> &'static str {
 }
 
 fn columns() -> Vec<TrustColumn> {
-    vec![
+    let mut listed = vec![
         TrustColumn {
             file: "elastos-server/src/provider_install.rs",
             function: "start_approved_provider_bundle",
@@ -1224,7 +1224,84 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["install_", "release("].concat(),
             os_path: "",
         },
-    ]
+    ];
+    for command in source::vm_host_tools::COMMANDS {
+        let fixed = !command.os_path.is_empty();
+        listed.push(TrustColumn {
+            file: command.file,
+            function: command.function,
+            call: command.label,
+            class: if fixed { "os-tool" } else { "other" },
+            trust_root: if fixed { "fixed-os-tool" } else { "none" },
+            verified_when: if fixed {
+                "fixed-absolute-path"
+            } else {
+                "never"
+            },
+            evidence: format!(
+                "{}; {}; {}",
+                command.expression,
+                command.os_path,
+                if fixed {
+                    "fixed OS-tool: absolute path, no search"
+                } else {
+                    "checked digest owed by P2-8 slice 4"
+                }
+            ),
+            os_path: command.os_path,
+        });
+    }
+    listed.push(TrustColumn {
+        file: "elastos-crosvm/src/provider.rs",
+        function: "start",
+        call: "vm.start",
+        class: "n/a",
+        trust_root: "none",
+        verified_when: "never",
+        evidence: ".start(; checked digest owed by P2-8 slice 4".into(),
+        os_path: "",
+    });
+    listed.push(TrustColumn {
+        file: "elastos-crosvm/src/vm.rs",
+        function: "start",
+        call: "spawn()",
+        class: "other",
+        trust_root: "none",
+        verified_when: "never",
+        evidence: ".spawn(); checked digest owed by P2-8 slice 4".into(),
+        os_path: "",
+    });
+    listed.push(TrustColumn {
+        file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
+        function: "spawn_gated",
+        call: "spawn()",
+        class: "other",
+        trust_root: "none",
+        verified_when: "never",
+        evidence: ".spawn(); checked digest owed by P2-8 slice 4".into(),
+        os_path: "",
+    });
+    listed.push(TrustColumn {
+        file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
+        function: "run",
+        call: "start_provider.start",
+        class: "n/a",
+        trust_root: "none",
+        verified_when: "never",
+        evidence: ".start(; checked digest owed by P2-8 slice 4".into(),
+        os_path: "",
+    });
+    listed.push(TrustColumn {
+        file: "elastos-vz/src/provider.rs",
+        function: "start",
+        call: "vm.start",
+        class: "n/a",
+        trust_root: "none",
+        verified_when: "never",
+        evidence: ".start(; checked digest owed by P2-8 slice 4".into(),
+        os_path: "",
+    });
+    listed
 }
 
 /// The caller-side check a row relies on. The row's function spawns a program
@@ -1935,11 +2012,15 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Sync total: 106 base + 1 sync row + 3 main watcher rows = 110.
     // `elastos build-capsule` adds one unchecked PATH row invoking cargo and
     // one invoking rustc for the sysroot used in path remapping.
-    // Merge total: 110 sync rows + 2 build-capsule rows = 112.
-    assert_eq!(columns.len(), 112);
-    assert_eq!(classes.get("n/a"), Some(&61));
-    assert_eq!(classes.get("os-tool"), Some(&2));
-    assert_eq!(classes.get("other"), Some(&36));
+    // The VM census adds 21 rows: five fixed OS tools and sixteen unchecked
+    // helpers (three n/a and thirteen other), adding thirteen to the gate queue.
+    // Merge total: 110 sync rows + 2 build-capsule rows + 21 VM rows = 133.
+    assert_eq!(columns.len(), 133);
+    assert_eq!(roots.get("fixed-os-tool"), Some(&5));
+    assert_eq!(times.get("fixed-absolute-path"), Some(&5));
+    assert_eq!(classes.get("n/a"), Some(&64));
+    assert_eq!(classes.get("os-tool"), Some(&7));
+    assert_eq!(classes.get("other"), Some(&49));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
@@ -1951,12 +2032,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&44));
+        assert_eq!(roots.get("none"), Some(&60));
         assert_eq!(roots.get("release-signature"), Some(&41));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&49));
+        assert_eq!(roots.get("none"), Some(&65));
         assert_eq!(roots.get("release-signature"), Some(&36));
     }
     assert_eq!(
@@ -1975,8 +2056,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&44));
-    assert_eq!(to_gate, 24);
+    assert_eq!(times.get("never"), Some(&60));
+    assert_eq!(to_gate, 37);
 }
 
 #[test]
@@ -2165,5 +2246,34 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
             at(door) < at(&exec),
             "{file}::{function} execs before the release door"
         );
+    }
+}
+
+#[test]
+fn vm_host_digest_debt_stays_with_slice_four() {
+    let columns = columns();
+    for command in source::vm_host_tools::COMMANDS {
+        let column = columns
+            .iter()
+            .find(|column| {
+                (column.file, column.function, column.call)
+                    == (command.file, command.function, command.label)
+            })
+            .unwrap();
+        if command.os_path.is_empty() {
+            assert_eq!(
+                (column.class, column.trust_root, column.verified_when),
+                ("other", "none", "never")
+            );
+            assert!(column
+                .evidence
+                .contains("checked digest owed by P2-8 slice 4"));
+        } else {
+            assert_eq!(
+                (column.class, column.trust_root, column.verified_when),
+                ("os-tool", "fixed-os-tool", "fixed-absolute-path")
+            );
+            assert_eq!(column.os_path, command.os_path);
+        }
     }
 }
