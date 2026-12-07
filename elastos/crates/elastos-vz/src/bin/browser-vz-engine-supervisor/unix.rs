@@ -2086,6 +2086,13 @@ fn turn_peer_policy(relay_host: &str) -> Result<String, String> {
     ))
 }
 
+fn require_absolute_turn_program(program: &Path) -> Result<(), String> {
+    if !program.is_absolute() {
+        return Err("ELASTOS_BROWSER_VM_TURN_PROGRAM must be an absolute executable path".into());
+    }
+    Ok(())
+}
+
 impl LaunchTurn {
     fn start(
         paths: &LaunchPaths,
@@ -2093,6 +2100,7 @@ impl LaunchTurn {
     ) -> Result<Self, LaunchTurnStartError> {
         let program = env_path("ELASTOS_BROWSER_VM_TURN_PROGRAM")
             .ok_or_else(|| "ELASTOS_BROWSER_VM_TURN_PROGRAM is required".to_string())?;
+        require_absolute_turn_program(&program)?;
         let metadata = fs::metadata(&program)
             .map_err(|err| format!("Browser VZ TURN program is unavailable: {err}"))?;
         if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
@@ -2479,6 +2487,7 @@ fn preflight_vz_launch(
     }
     let turn_program = env_path("ELASTOS_BROWSER_VM_TURN_PROGRAM")
         .ok_or_else(|| "ELASTOS_BROWSER_VM_TURN_PROGRAM is required".to_string())?;
+    require_absolute_turn_program(&turn_program)?;
     let turn_metadata = fs::metadata(&turn_program)
         .map_err(|err| format!("Browser VZ TURN program preflight failed: {err}"))?;
     if !turn_metadata.is_file() || turn_metadata.permissions().mode() & 0o111 == 0 {
@@ -3332,7 +3341,7 @@ fn prepare_launch_rootfs_overlay(paths: &LaunchPaths) -> Result<PreparedLaunchRo
         overlay: true,
     };
     recheck_verified_rootfs(paths)?;
-    linux::create_rootfs_overlay(&linux::crosvm_binary(), &paths.rootfs_path, &prepared.path)
+    linux::create_rootfs_overlay(&linux::crosvm_binary()?, &paths.rootfs_path, &prepared.path)
         .map_err(|error| format!("failed to prepare the Browser VM rootfs overlay: {error}"))?;
     Ok(prepared)
 }
@@ -3376,28 +3385,23 @@ const GUEST_SELKIES_START: &str = "/opt/elastos/bin/browser-vm-selkies-start";
 
 #[cfg(any(not(target_os = "linux"), test))]
 fn find_debugfs_bin() -> Result<PathBuf, String> {
-    if let Ok(explicit) = std::env::var("ELASTOS_DEBUGFS_BIN") {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Ok(path);
-        }
-        return Err(format!(
-            "ELASTOS_DEBUGFS_BIN is not a file: {}",
-            path.display()
-        ));
+    let explicit = std::env::var("ELASTOS_DEBUGFS_BIN").map_err(|_| {
+        "Close Home, run elastos setup to save ELASTOS_DEBUGFS_BIN as one absolute debugfs executable path, then start Home again".to_string()
+    })?;
+    debugfs_bin_at(Path::new(&explicit))
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn debugfs_bin_at(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("ELASTOS_DEBUGFS_BIN requires one absolute debugfs executable path".into());
     }
-    for candidate in [
-        "/opt/homebrew/opt/e2fsprogs/sbin/debugfs",
-        "/usr/local/opt/e2fsprogs/sbin/debugfs",
-        "/usr/sbin/debugfs",
-        "/sbin/debugfs",
-    ] {
-        let path = PathBuf::from(candidate);
-        if path.is_file() {
-            return Ok(path);
-        }
+    let metadata =
+        fs::metadata(path).map_err(|err| format!("ELASTOS_DEBUGFS_BIN is unavailable: {err}"))?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err("ELASTOS_DEBUGFS_BIN requires an executable regular file".into());
     }
-    Err("debugfs is required to overlay the guest Browser control service".to_string())
+    Ok(path.to_path_buf())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -5389,7 +5393,7 @@ fn shutdown_signal_sender_comm(sender_pid: u32) -> String {
     if sender_pid == 0 {
         return "unknown".to_string();
     }
-    let output = process::Command::new("ps")
+    let output = process::Command::new("/bin/ps")
         .args(["-p", &sender_pid.to_string(), "-o", "comm="])
         .stdin(process::Stdio::null())
         .stdout(process::Stdio::piped())
@@ -8006,6 +8010,124 @@ mod tests {
     }
 
     #[test]
+    fn turn_program_requires_absolute_path() {
+        // Isolate cwd, environment and private stdin from the parallel test runner.
+        const CHILD: &str = "ELASTOS_TEST_TURN_ABSOLUTE_PATH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let program = root.path().join("turnserver");
+            fs::write(&program, "#!/bin/sh\nexit 17\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            let request = root.path().join("request");
+            fs::write(&request, b"{}").unwrap();
+            fs::set_permissions(&request, fs::Permissions::from_mode(0o600)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::turn_program_requires_absolute_path",
+                    "--nocapture",
+                ])
+                .current_dir(root.path())
+                .env_clear()
+                .env(CHILD, "1")
+                .env("PATH", root.path())
+                .stdin(File::open(request).unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let root = std::env::current_dir().unwrap();
+        fs::write(root.join("kernel"), b"fixture").unwrap();
+        fs::write(root.join("rootfs"), b"fixture").unwrap();
+        let paths = LaunchPaths {
+            verified_rootfs: None,
+            kernel_path: root.join("kernel"),
+            rootfs_path: root.join("rootfs"),
+            initramfs_path: None,
+            state_dir: root.join("state"),
+            rootfs_cache_dir: root.join("cache"),
+            session_dir: root.join("session"),
+            socket_dir: root.join("socket"),
+            control_socket_path: root.join("socket/control.sock"),
+            runtime_stream_path: root.join("runtime.sock"),
+            control_port: DEFAULT_CONTROL_PORT,
+            memory_mib: 2048,
+            vcpu_count: 2,
+        };
+        let transport = transport_fixture('a');
+        let expected = "ELASTOS_BROWSER_VM_TURN_PROGRAM must be an absolute executable path";
+        for value in ["turnserver", "./turnserver", "../turnserver"] {
+            std::env::set_var("ELASTOS_BROWSER_VM_TURN_PROGRAM", value);
+            assert_eq!(
+                require_absolute_turn_program(Path::new(value)).unwrap_err(),
+                expected
+            );
+            let error = match LaunchTurn::start(&paths, &transport) {
+                Ok(_) => panic!("relative TURN program started: {value}"),
+                Err(error) => error,
+            };
+            assert_eq!(error.message, expected, "LaunchTurn::start: {value}");
+            assert!(error.child_absent);
+            assert_eq!(
+                preflight_vz_launch(&paths, &transport, true).unwrap_err(),
+                expected,
+                "preflight_vz_launch: {value}"
+            );
+        }
+        assert!(require_absolute_turn_program(Path::new("/host/turnserver")).is_ok());
+        assert!(!paths.session_dir.exists());
+        assert!(!paths.socket_dir.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn crosvm_program_requires_absolute_path() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _restore = EnvVarRestore::capture("ELASTOS_BROWSER_VM_CROSVM_BIN");
+        std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", "crosvm");
+        assert!(linux::crosvm_binary().unwrap_err().contains("absolute"));
+        std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", "/host/crosvm");
+        assert_eq!(linux::crosvm_binary().unwrap(), Path::new("/host/crosvm"));
+    }
+
+    #[test]
+    fn debugfs_requires_one_absolute_executable_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
+        std::env::remove_var("ELASTOS_DEBUGFS_BIN");
+        assert!(find_debugfs_bin()
+            .unwrap_err()
+            .contains("Close Home, run elastos setup to save ELASTOS_DEBUGFS_BIN"));
+        std::env::set_var("ELASTOS_DEBUGFS_BIN", "debugfs");
+        assert!(find_debugfs_bin().unwrap_err().contains("absolute"));
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(debugfs_bin_at(Path::new("debugfs"))
+            .unwrap_err()
+            .contains("absolute"));
+        assert!(debugfs_bin_at(&tmp.path().join("absent"))
+            .unwrap_err()
+            .contains("unavailable"));
+        assert!(debugfs_bin_at(tmp.path())
+            .unwrap_err()
+            .contains("regular file"));
+        let path = tmp.path().join("debugfs");
+        fs::write(&path, b"fixture").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(debugfs_bin_at(&path).unwrap_err().contains("executable"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(debugfs_bin_at(&path).unwrap(), path);
+        std::env::set_var("ELASTOS_DEBUGFS_BIN", &path);
+        assert_eq!(find_debugfs_bin().unwrap(), path);
+    }
+
+    #[test]
     fn overlay_guest_control_fails_closed_without_debugfs() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
@@ -8023,7 +8145,7 @@ mod tests {
         std::env::set_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", &source);
         let error = overlay_guest_selkies_control_service(&rootfs).unwrap_err();
         assert!(
-            error.contains("ELASTOS_DEBUGFS_BIN is not a file"),
+            error.contains("ELASTOS_DEBUGFS_BIN is unavailable"),
             "{error}"
         );
     }
