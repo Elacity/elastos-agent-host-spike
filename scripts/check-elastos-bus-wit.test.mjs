@@ -104,7 +104,7 @@ for (const tableName of ["ALLOWED_BUS_V2_INTERFACES", "ALLOWED_BUS_V2_IMPORTS"])
 }
 
 
-for (const fault of ["none", "trailing comma", "symlink dir", "fixture drift", "fixture only", "one byte", "missing", "symlink", "hash", "parent binding", "zero capsules", "second capsule"]) {
+for (const fault of ["none", "trailing comma", "extra wit", "extra wit dir", "symlink dir", "fixture drift", "fixture only", "one byte", "missing", "symlink", "hash", "parent binding", "zero capsules", "second capsule"]) {
   test(`product Bus v2 WIT gate: ${fault}`, () => {
     const root = mkdtempSync(resolve(tmpdir(), "bus-v2-wit-"));
     try {
@@ -122,6 +122,8 @@ for (const fault of ["none", "trailing comma", "symlink dir", "fixture drift", "
         symlinkSync(resolve(root, "elastos/wit-bus-v2"), resolve(root, "capsules/renamed/wit"));
       } else if (fault === "symlink") symlinkSync(runtimeWit, local);
       else if (fault !== "missing") writeFileSync(local, fault === "one byte" ? Buffer.from("Bus v2 fixture!") : wit);
+      if (fault === "extra wit") writeFileSync(resolve(root, "capsules/renamed/wit/extra.wit"), "extra");
+      if (fault === "extra wit dir") mkdirSync(resolve(root, "capsules/renamed/wit/deps"));
       writeFileSync(resolve(root, "capsules/renamed/capsule.json"), JSON.stringify({
         bus_contract: ["zero capsules", "fixture only"].includes(fault) ? "elastos:bus@v1" : "elastos:bus@2.0.0",
         wit_world_sha256: fault === "hash" ? "bad" : createHash("sha256").update(wit).digest("hex"),
@@ -142,7 +144,9 @@ for (const fault of ["none", "trailing comma", "symlink dir", "fixture drift", "
           JSON.stringify({ bus_contract: "elastos:bus@2.0.0" }));
       }
       if (["none", "trailing comma"].includes(fault)) checkBusV2CapsuleWits(root);
-      else if (fault === "symlink dir") {
+      else if (["extra wit", "extra wit dir"].includes(fault)) {
+        assert.throws(() => checkBusV2CapsuleWits(root), /must contain only elastos-bus-v2\.wit/);
+      } else if (fault === "symlink dir") {
         assert.throws(() => checkBusV2CapsuleWits(root), /wit must be a directory/);
       } else if (fault === "fixture only") {
         assert.throws(() => checkBusV2CapsuleWits(root), /at least one product Bus v2 capsule/);

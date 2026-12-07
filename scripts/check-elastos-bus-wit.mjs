@@ -91,9 +91,12 @@ export function checkBusV2CapsuleWits(root = repoRoot) {
       }
       if (manifest.bus_contract !== "elastos:bus@2.0.0") continue;
       if (product) productCount += 1;
-      const localWit = resolve(capsule, "wit/elastos-bus-v2.wit");
-      assert.ok(lstatSync(resolve(capsule, "wit")).isDirectory(), `${capsule}/wit must be a directory`);
+      const witDir = resolve(capsule, "wit");
+      const localWit = resolve(witDir, "elastos-bus-v2.wit");
+      assert.ok(lstatSync(witDir).isDirectory(), `${capsule}/wit must be a directory`);
       assert.ok(lstatSync(localWit).isFile(), `${localWit} must be a regular file`);
+      assert.deepEqual(readdirSync(witDir).sort(), ["elastos-bus-v2.wit"],
+        `${witDir} must contain only elastos-bus-v2.wit`);
       assert.ok(readFileSync(localWit).equals(wit),
         `every Bus v2 capsule carries a byte-identical WIT: ${capsule}`);
       assert.equal(manifest.wit_world_sha256, sha256, `${capsule} must bind the runtime WIT`);

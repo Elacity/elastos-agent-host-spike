@@ -472,6 +472,12 @@ fn remap_rustflags() -> anyhow::Result<(String, RemapPaths)> {
     remap_rustflags_with(home_folder)
 }
 
+const REMAP_HOME: &str = "/home/builder";
+const REMAP_CARGO: &str = "/cargo";
+const REMAP_SOURCE_ROOT: &str = "/src/elastos-runtime";
+const REMAP_SYSROOT: &str = "/rust";
+const REMAP_DESTINATIONS: [&str; 4] = [REMAP_HOME, REMAP_CARGO, REMAP_SOURCE_ROOT, REMAP_SYSROOT];
+
 fn remap_rustflags_with(
     resolve_home: impl FnOnce() -> anyhow::Result<String>,
 ) -> anyhow::Result<(String, RemapPaths)> {
@@ -488,10 +494,10 @@ fn remap_rustflags_with(
         sysroot: rustc_sysroot()?,
     };
     let flags = [
-        remap_prefix(&paths.home, "/home/builder")?,
-        remap_prefix(&paths.cargo_home, "/cargo")?,
-        remap_prefix(&paths.source_root, "/src/elastos-runtime")?,
-        remap_prefix(&paths.sysroot, "/rust")?,
+        remap_prefix(&paths.home, REMAP_HOME)?,
+        remap_prefix(&paths.cargo_home, REMAP_CARGO)?,
+        remap_prefix(&paths.source_root, REMAP_SOURCE_ROOT)?,
+        remap_prefix(&paths.sysroot, REMAP_SYSROOT)?,
     ];
     Ok((flags.join("\u{1f}"), paths))
 }
@@ -510,16 +516,34 @@ fn check_no_host_paths(component: &[u8], dir: &Path, paths: &RemapPaths) -> anyh
     let capsule = capsule
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("capsule path is not UTF-8"))?;
+    check_no_host_paths_for_capsule(component, capsule, paths)
+}
+
+fn under_remap_destination(path: &str) -> bool {
+    REMAP_DESTINATIONS.iter().any(|dest| {
+        path == *dest
+            || path
+                .strip_prefix(dest)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn check_no_host_paths_for_capsule(
+    component: &[u8],
+    capsule: &str,
+    paths: &RemapPaths,
+) -> anyhow::Result<()> {
+    let capsule_prefix = if under_remap_destination(capsule) {
+        ""
+    } else {
+        capsule
+    };
     for (label, prefix, destination) in [
-        (
-            "source root",
-            paths.source_root.as_str(),
-            "/src/elastos-runtime",
-        ),
-        ("home", paths.home.as_str(), "/home/builder"),
-        ("cargo home", paths.cargo_home.as_str(), "/cargo"),
-        ("sysroot", paths.sysroot.as_str(), "/rust"),
-        ("capsule directory", capsule, ""),
+        ("source root", paths.source_root.as_str(), REMAP_SOURCE_ROOT),
+        ("home", paths.home.as_str(), REMAP_HOME),
+        ("cargo home", paths.cargo_home.as_str(), REMAP_CARGO),
+        ("sysroot", paths.sysroot.as_str(), REMAP_SYSROOT),
+        ("capsule directory", capsule_prefix, ""),
     ] {
         if !prefix.is_empty()
             && prefix != "/"
@@ -746,36 +770,88 @@ mod tests {
     }
 
     #[test]
+    fn host_path_check_accepts_only_remap_destination_boundaries() {
+        let paths = super::RemapPaths {
+            home: "/host/home".into(),
+            cargo_home: "/host/cargo".into(),
+            source_root: "/host/source".into(),
+            sysroot: "/host/rust".into(),
+        };
+        for destination in ["/home/builder", "/src/elastos-runtime", "/cargo", "/rust"] {
+            for capsule in [destination.to_string(), format!("{destination}/app")] {
+                super::check_no_host_paths_for_capsule(capsule.as_bytes(), &capsule, &paths)
+                    .unwrap();
+            }
+        }
+        for capsule in [
+            "/home/builder2/app",
+            "/src/elastos-runtime-2/app",
+            "/cargo-cache/app",
+            "/rustup/app",
+        ] {
+            let err = super::check_no_host_paths_for_capsule(capsule.as_bytes(), capsule, &paths)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("capsule directory"), "{err}");
+        }
+        for (label, host) in [
+            ("home", &paths.home),
+            ("cargo home", &paths.cargo_home),
+            ("source root", &paths.source_root),
+            ("sysroot", &paths.sysroot),
+        ] {
+            let err = super::check_no_host_paths_for_capsule(
+                host.as_bytes(),
+                "/home/builder/app",
+                &paths,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(label), "{err}");
+        }
+    }
+
+    #[test]
     #[cfg(unix)]
     fn build_capsule_refuses_host_paths_before_writing() {
-        for path in [super::source_root().unwrap(), super::home_folder().unwrap()] {
-            let mut core = bus_v2_core();
-            let mut payload = vec![4];
-            payload.extend_from_slice(b"leak");
-            payload.extend_from_slice(path.as_bytes());
-            core.push(0);
-            let mut len = payload.len();
-            loop {
-                let byte = (len & 0x7f) as u8;
-                len >>= 7;
-                core.push(byte | if len > 0 { 0x80 } else { 0 });
-                if len == 0 {
-                    break;
+        with_set_home(
+            "ELASTOS_BUILD_CAPSULE_HOST_PATHS_CHILD",
+            "build_cmd::tests::build_capsule_refuses_host_paths_before_writing",
+            || {
+                for (label, path) in [
+                    ("source root", super::source_root().unwrap()),
+                    ("home", super::home_folder().unwrap()),
+                ] {
+                    let mut core = bus_v2_core();
+                    let mut payload = vec![4];
+                    payload.extend_from_slice(b"leak");
+                    payload.extend_from_slice(path.as_bytes());
+                    core.push(0);
+                    let mut len = payload.len();
+                    loop {
+                        let byte = (len & 0x7f) as u8;
+                        len >>= 7;
+                        core.push(byte | if len > 0 { 0x80 } else { 0 });
+                        if len == 0 {
+                            break;
+                        }
+                    }
+                    core.extend_from_slice(&payload);
+                    let encoded = super::encode::componentize_core(
+                        &core,
+                        Some(elastos_common::ELASTOS_BUS_V2_CONTRACT),
+                    )
+                    .unwrap();
+                    assert!(memchr::memmem::find(&encoded, path.as_bytes()).is_some());
+                    with_fake_cargo(&core, |project| {
+                        let err = run(project.to_path_buf()).unwrap_err().to_string();
+                        assert!(err.contains("unremapped host path"), "{err}");
+                        assert!(err.contains(label), "{err}");
+                        assert!(!project.join("hello.component.wasm").exists());
+                    });
                 }
-            }
-            core.extend_from_slice(&payload);
-            let encoded = super::encode::componentize_core(
-                &core,
-                Some(elastos_common::ELASTOS_BUS_V2_CONTRACT),
-            )
-            .unwrap();
-            assert!(memchr::memmem::find(&encoded, path.as_bytes()).is_some());
-            with_fake_cargo(&core, |project| {
-                let err = run(project.to_path_buf()).unwrap_err().to_string();
-                assert!(err.contains("unremapped host path"), "{err}");
-                assert!(!project.join("hello.component.wasm").exists());
-            });
-        }
+            },
+        );
     }
 
     #[test]
@@ -1356,6 +1432,10 @@ fail("unexpected cargo command " + command)
         assert!(
             output.status.success(),
             "HOME {home} was the remap folder\n{stdout}{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child selected no test: {stdout}"
         );
     }
 
