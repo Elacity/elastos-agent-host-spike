@@ -100,24 +100,35 @@ tests still run and the skip count stays visible in the suite result.
 
 ## CI execution
 
-`lab-gates` on `macos-15` runs the same full discovery through
-`python3 -I ../../scripts/redteam-gate.py full` from this directory. The wrapper
-prints verbose unittest results and requires a positive test count, success,
-and zero skips. The step also requires a clean `lab/redteam` tree from the
-repository root. Thus a newly written finding fails CI even when the probe
-records it as an expected failure. Existing recorded expected failures remain
-part of the suite. CI currently accepts zero device-absence skips; any future
-exception needs evidence from the hosted runner and an exact reason and probe.
-This policy is strict; it does not establish the hosted image's device coverage.
-The acceptance record must include the hosted `macos-15` skip list and result
-before this gate is accepted. A skipped probe remains unverified.
+`lab-gates` on `macos-15` runs the hosted discovery through
+`python3 -I ../../scripts/redteam-gate.py hosted` from this directory. It
+excludes exactly these hardware-bound classes, and prints each exclusion:
+
+- `test_confine_iokit.IokitProbe`: live IOKit opens need physical host devices.
+- `test_confine_iokit.IokitNamedRight`: the named-right control needs those devices.
+- `test_confine_iokit_set.PropProbe`: live property writes need physical host devices.
+
+The physical lab lane runs these classes with `redteam-gate.py full`, which
+keeps full discovery. Hosted discovery keeps `IokitRules` and `PropRules`.
+A missing or renamed excluded class fails the hosted gate, so the exclusion
+list stays tied to discovery. Exclusion reports establish the hosted scope;
+a skipped test in either mode fails the gate and remains unverified.
+
+Both modes print verbose unittest results and require a positive test count,
+success, and zero skips. The hosted step also requires a clean `lab/redteam`
+tree from the repository root. A Git error fails with a message. A dirty tree
+fails with its paths printed, including each untracked finding. Thus a new
+finding fails CI even when its probe records an expected failure. Existing
+recorded expected failures remain part of the suite.
 
 The source gate keeps the Wasm plant-anchor check and runs
 `python3 -I scripts/redteam-gate.py source` from the repository root. Its
 explicit `SOURCE_TESTS` list selects 24 compile-free classes that work with a
-depth-1 checkout, including a synthetic PR merge subject. A test of that
-selection runs with `sandbox-exec` absent and rejects compiler or live probe
-processes. The classes use Python, git, and tar for isolated fixtures.
+depth-1 checkout, including a synthetic PR merge subject. Source mode itself
+hides `sandbox-exec` and guards subprocess calls: only git, tar, and absent-tool
+fixtures under `/nonexistent/` are allowed. It rejects shell execution and
+compiler or live probe processes. The classes run once; runner tests use small
+planted cases to check the guard and result policy.
 
 Tool dependencies for every `py/test_*.py` module:
 
@@ -130,14 +141,14 @@ Tool dependencies for every `py/test_*.py` module:
   `test_confine_system_socket`, `test_confine_task`, `test_confine_task_name`:
   live probe and named-right classes need macOS `sandbox-exec` and `cc`;
   their Rules or Classifier classes use mock probes, except `MachLookupRules`,
-  which checks macOS `/var` to `/private/var` resolution and stays in full
-  discovery only. The other selected rules run on Linux and macOS.
+  which checks macOS `/var` to `/private/var` resolution and stays in hosted
+  and full discovery. The other selected rules run on Linux and macOS.
   The IOKit probes also need the measured host devices.
 - `test_confine_network`: the live probe needs macOS `sandbox-exec` and a
   loopback listener; `NetworkConnectClassifier` is platform independent.
 - `test_agent_host_falsifier_honesty`: `ProbeControls` uses isolated fixtures
   and mocks in the source slice. `AgentHostFalsifierHonesty` needs merged path
-  history and stays in full discovery only, where `lab-gates` fetches full
+  history and stays in hosted and full discovery. `lab-gates` fetches full
   history (`fetch-depth: 0`).
 - `test_model_provider_falsifier_honesty`, `test_sbx_platform`: platform
   independent, with isolated fixtures and mocks.
@@ -150,7 +161,7 @@ Tool dependencies for every `py/test_*.py` module:
 - `test_wasm_verify_swap`: the live swap probe compiles Rust;
   `WasmVerifySwapFalsifiers` tests Python rules with mocked or absent tools.
 
-The full job retains its existing Rust probes. The added source checks and
+The hosted job retains its existing Rust probes. The added source checks and
 strict result checks compile no Rust and install no packages.
 
 ## Wallet `confine.sb` probe

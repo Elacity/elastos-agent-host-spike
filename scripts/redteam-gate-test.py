@@ -69,7 +69,7 @@ class RedteamGateTests(unittest.TestCase):
         # unittest discovery/results and git's clean-tree check remain real.
         repo = Path(__file__).resolve().parents[1]
         workflow = (repo / ".github/workflows/ci.yml").read_text()
-        step = workflow.split("      - name: full red-team suite\n", 1)[1].split("\n\n", 1)[0]
+        step = workflow.split("      - name: hosted red-team suite\n", 1)[1].split("\n\n", 1)[0]
         command = textwrap.dedent(step.split("        run: |\n", 1)[1])
         spec = importlib.util.spec_from_file_location("fixture_git", repo / "scripts/fixture-git-env.py")
         fixture_git = importlib.util.module_from_spec(spec)
@@ -104,6 +104,13 @@ class RedteamGateTests(unittest.TestCase):
                 def load_tests(loader, tests, pattern):
                     return loader.loadTestsFromName('test_model_allows_only_named_rights', fork.ForkNamedRight)
                 """))
+            for module, names in (("test_confine_iokit", ("IokitProbe", "IokitNamedRight")),
+                                  ("test_confine_iokit_set", ("PropProbe",))):
+                (root / "lab/redteam/py" / (module + ".py")).write_text(
+                    "import unittest\n" + "".join(
+                        f"class {name}(unittest.TestCase):\n"
+                        "    def test_device(self):\n"
+                        "        self.skipTest('fixture hardware absent')\n" for name in names))
             (root / ".gitignore").write_text("__pycache__/\n")
             def git(*args):
                 subprocess.run(["git", "-C", str(root), *args], env=env, check=True, capture_output=True)
@@ -112,8 +119,28 @@ class RedteamGateTests(unittest.TestCase):
             def run():
                 return subprocess.run(["bash", "-euo", "pipefail", "-c", command],
                                       cwd=root / "lab/redteam", env=env, text=True, capture_output=True)
+            original_bridge = bridge.read_text()
             baseline = run()
             self.assertEqual(baseline.returncode, 0, baseline.stderr)
+            shim = root / "broken-git"
+            shim.mkdir()
+            (shim / "git").write_text("#!/bin/sh\nexit 128\n")
+            (shim / "git").chmod(0o755)
+            original_path = env["PATH"]
+            for exit_code in (128, 127):
+                (shim / "git").write_text(f"#!/bin/sh\nexit {exit_code}\n")
+                env["PATH"] = str(shim) + os.pathsep + original_path
+                broken = run()
+                env["PATH"] = original_path
+                self.assertNotEqual(broken.returncode, 0, broken.stderr)
+                self.assertIn("git status failed", broken.stderr)
+            (root / ".git").rename(root / "saved-git")
+            try:
+                nonrepo = run()
+                self.assertNotEqual(nonrepo.returncode, 0, nonrepo.stderr)
+                self.assertIn("git status failed", nonrepo.stderr)
+            finally:
+                (root / "saved-git").rename(root / ".git")
             rights = root / "lab/redteam/support/named_rights.py"
             original = rights.read_text()
             rights.write_text(original.replace('forms=("(allow process-fork)",)', 'forms=("(allow process-fork (literal stale))",)', 1))
@@ -143,8 +170,15 @@ class RedteamGateTests(unittest.TestCase):
             self.assertNotEqual(finding.returncode, 0)
             self.assertIn("OK (expected failures=1)", finding.stderr)
             self.assertTrue((root / "lab/redteam/CRITICAL.md").is_file())
+            self.assertIn("CRITICAL.md", finding.stderr)
+            self.assertIn("dirty tree under lab/redteam", finding.stderr)
+            (root / "lab/redteam/CRITICAL.md").unlink()
+            bridge.write_text(original_bridge)
+            git("add", str(bridge.relative_to(root)))
+            git("commit", "-qm", "restore fixture")
+            self.assertEqual(run().returncode, 0)
 
-    def test_host_and_history_bound_classes_stay_in_full_discovery_only(self):
+    def test_host_and_history_bound_classes_stay_out_of_source_selection(self):
         sys.path.insert(0, str(gate.PY))
         self.addCleanup(sys.path.remove, str(gate.PY))
         full = unittest.TestLoader().discover(str(gate.PY), pattern="test_*.py")
@@ -163,25 +197,80 @@ class RedteamGateTests(unittest.TestCase):
                 self.assertNotIn(name, gate.SOURCE_TESTS)
                 self.assertIn(name, discovered)
 
-    def test_source_selection_runs_without_platform_tools_or_compilers(self):
+    def test_source_entrypoint_loads_selection_once_and_uses_guard(self):
+        selection = unittest.TestSuite()
+        with mock.patch.object(sys, "argv", ["redteam-gate.py", "source"]), \
+                mock.patch.object(unittest, "TestLoader") as loader, \
+                mock.patch.object(gate, "run_source_suite", return_value=True) as guarded:
+            self.addCleanup(sys.path.remove, str(gate.PY))
+            loader.return_value.loadTestsFromNames.return_value = selection
+            self.assertEqual(gate.main(), 0)
+            loader.return_value.loadTestsFromNames.assert_called_once_with(gate.SOURCE_TESTS)
+            loader.return_value.discover.assert_not_called()
+            guarded.assert_called_once_with(selection)
+
+    def test_source_guard_rejects_process_plants_and_hides_sandbox_exec(self):
+        for argv, options in ((["/usr/bin/cc"], {}), (["git"], {"shell": True}),
+                              (["git"], {"executable": "/usr/bin/cc"}),
+                              ("git status", {}), ([], {})):
+            class Plant(unittest.TestCase):
+                def test_body(self):
+                    subprocess.Popen(argv, **options)
+            with self.subTest(argv=argv, options=options), contextlib.redirect_stderr(io.StringIO()) as output:
+                self.assertFalse(gate.run_source_suite(unittest.defaultTestLoader.loadTestsFromTestCase(Plant)))
+                self.assertIn("source mode refuses subprocess", output.getvalue())
+        class Safe(unittest.TestCase):
+            def test_body(self):
+                self.assertFalse(os.path.isfile(Path("/usr/bin/sandbox-exec")))
+                self.assertFalse(os.path.isfile(b"/usr/bin/sandbox-exec"))
+                self.assertTrue(os.path.isfile(__file__))
+                with self.assertRaises(FileNotFoundError):
+                    subprocess.Popen(["/nonexistent/compiler"])
+                subprocess.run(["git", "--version"], check=True, capture_output=True)
+                subprocess.run(["tar", "--version"], check=True, capture_output=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(gate.run_source_suite(unittest.defaultTestLoader.loadTestsFromTestCase(Safe)))
+
+    def test_hosted_filter_checks_real_discovery_and_source_membership(self):
         sys.path.insert(0, str(gate.PY))
         self.addCleanup(sys.path.remove, str(gate.PY))
-        real_popen = subprocess.Popen
-        real_isfile = os.path.isfile
-        def checked_popen(args, *positional, **kwargs):
-            # Snapshots use git and tar. Missing-tool fixtures may attempt an
-            # absent binary, which must retain its real FileNotFoundError.
-            if not str(args[0]).startswith("/nonexistent/"):
-                self.assertIn(Path(args[0]).name, ("git", "tar"), repr(args))
-            return real_popen(args, *positional, **kwargs)
-        with mock.patch.object(os.path, "isfile", side_effect=lambda path:
-                               False if str(path) == "/usr/bin/sandbox-exec" else real_isfile(path)), \
-                mock.patch.object(subprocess, "Popen", side_effect=checked_popen), \
-                contextlib.redirect_stderr(io.StringIO()) as output, \
-                contextlib.redirect_stdout(io.StringIO()):
-            suite = unittest.TestLoader().loadTestsFromNames(gate.SOURCE_TESTS)
-            passed = gate.run_suite(suite)
-        self.assertTrue(passed, output.getvalue())
+        full = unittest.TestLoader().discover(str(gate.PY), pattern="test_*.py")
+        def classes(suite):
+            return {type(test).__module__ + "." + type(test).__name__
+                    for child in suite for test in leaves(child)}
+        def leaves(test):
+            if isinstance(test, unittest.TestSuite):
+                return [leaf for child in test for leaf in leaves(child)]
+            return [test]
+        discovered = classes(full)
+        self.assertTrue(set(gate.SOURCE_TESTS) <= discovered)
+        with contextlib.redirect_stderr(io.StringIO()) as output:
+            hosted = gate.filter_suite(full)
+        self.assertEqual(classes(hosted), discovered - gate.HARDWARE_BOUND_TESTS)
+        for name in gate.HARDWARE_BOUND_TESTS:
+            self.assertIn(name, output.getvalue())
+        for name in ("test_confine_iokit.IokitRules", "test_confine_iokit_set.PropRules"):
+            self.assertIn(name, classes(hosted))
+        with mock.patch.object(gate, "HARDWARE_BOUND_TESTS", gate.HARDWARE_BOUND_TESTS | {"stale.Missing"}):
+            with self.assertRaisesRegex(ValueError, "stale.Missing"):
+                gate.filter_suite(full)
+
+    def test_hosted_filter_keeps_import_errors_nesting_and_rejects_skips(self):
+        failure = unittest.TestLoader().loadTestsFromName("nonexistent_redteam_module")
+        with mock.patch.object(gate, "HARDWARE_BOUND_TESTS", frozenset()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            filtered = gate.filter_suite(unittest.TestSuite([failure]))
+            self.assertIsInstance(next(iter(filtered)), unittest.TestSuite)
+            self.assertEqual(filtered.countTestCases(), 1)
+            self.assertFalse(gate.run_suite(filtered))
+        class Skip(unittest.TestCase):
+            def test_body(self):
+                self.skipTest("planted hosted skip")
+        with mock.patch.object(gate, "HARDWARE_BOUND_TESTS", frozenset()), \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            self.assertFalse(gate.run_suite(gate.filter_suite(
+                unittest.defaultTestLoader.loadTestsFromTestCase(Skip))))
+            self.assertIn("planted hosted skip", output.getvalue())
 
 
 if __name__ == "__main__":
