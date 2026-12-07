@@ -1,6 +1,10 @@
 //! Process-verified seed identity carried in the Runtime launch request.
 
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +18,32 @@ pub struct FileIdentity {
 }
 
 impl FileIdentity {
+    pub fn byte_len(&self) -> u64 {
+        self.len
+    }
+
+    /// Metadata within the filesystem clock's resolution cannot prove unchanged bytes.
+    /// Future or invalid times also require a content check.
+    pub fn is_racily_fresh(&self, now: SystemTime) -> bool {
+        let Ok(elapsed) = now.duration_since(UNIX_EPOCH) else {
+            return true;
+        };
+        let now_ns = elapsed.as_nanos() as i128;
+        [self.mtime, self.ctime].into_iter().any(|(secs, nanos)| {
+            if secs < 0 || !(0..1_000_000_000).contains(&nanos) {
+                return true;
+            }
+            // Whole-second filesystems need their full tick; Linux's coarse
+            // clock needs more than its longest usual (10 ms) tick.
+            let margin = if nanos == 0 {
+                2_000_000_000
+            } else {
+                100_000_000
+            };
+            now_ns - (i128::from(secs) * 1_000_000_000 + i128::from(nanos)) < margin
+        })
+    }
+
     pub fn from_metadata(metadata: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
@@ -58,5 +88,37 @@ impl BrowserVmSeedIdentity {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn file_identity_racy_times_fail_closed() {
+        let mut identity = FileIdentity {
+            dev: 0,
+            ino: 0,
+            len: 13,
+            mode: 0,
+            mtime: (100, 1),
+            ctime: (100, 1),
+        };
+        let at = |secs, nanos| UNIX_EPOCH + Duration::new(secs, nanos);
+        assert_eq!(identity.byte_len(), 13);
+        assert!(!identity.is_racily_fresh(at(101, 1)));
+        assert!(identity.is_racily_fresh(at(100, 99_000_001)));
+        assert!(!identity.is_racily_fresh(at(100, 100_000_001)));
+        assert!(identity.is_racily_fresh(at(99, 0)));
+        assert!(identity.is_racily_fresh(UNIX_EPOCH - Duration::from_secs(1)));
+        identity.ctime = (100, 0);
+        assert!(identity.is_racily_fresh(at(101, 999_999_999)));
+        assert!(!identity.is_racily_fresh(at(102, 0)));
+        for timestamp in [(-1, 0), (100, -1), (100, 1_000_000_000)] {
+            identity.mtime = timestamp;
+            assert!(identity.is_racily_fresh(at(200, 0)));
+        }
     }
 }
