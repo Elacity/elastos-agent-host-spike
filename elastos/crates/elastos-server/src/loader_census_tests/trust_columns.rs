@@ -71,7 +71,7 @@ fn managed_runtime_trust_root() -> &'static str {
 }
 
 fn columns() -> Vec<TrustColumn> {
-    vec![
+    let mut listed = vec![
         TrustColumn {
             file: "elastos-server/src/provider_install.rs",
             function: "start_approved_provider_bundle",
@@ -1212,7 +1212,84 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["install_", "release("].concat(),
             os_path: "",
         },
-    ]
+    ];
+    for command in source::vm_host_tools::COMMANDS {
+        let fixed = !command.os_path.is_empty();
+        listed.push(TrustColumn {
+            file: command.file,
+            function: command.function,
+            call: command.label,
+            class: if fixed { "os-tool" } else { "other" },
+            trust_root: if fixed { "fixed-os-tool" } else { "none" },
+            verified_when: if fixed {
+                "fixed-absolute-path"
+            } else {
+                "never"
+            },
+            evidence: format!(
+                "{}; {}; {}",
+                command.expression,
+                command.os_path,
+                if fixed {
+                    "fixed OS-tool: absolute path, no search"
+                } else {
+                    "checked digest owed by P2-8 slice 4"
+                }
+            ),
+            os_path: command.os_path,
+        });
+    }
+    listed.push(TrustColumn {
+        file: "elastos-crosvm/src/provider.rs",
+        function: "start",
+        call: "vm.start",
+        class: "n/a",
+        trust_root: "none",
+        verified_when: "never",
+        evidence: ".start(; checked digest owed by P2-8 slice 4".into(),
+        os_path: "",
+    });
+    listed.push(TrustColumn {
+        file: "elastos-crosvm/src/vm.rs",
+        function: "start",
+        call: "spawn()",
+        class: "other",
+        trust_root: "none",
+        verified_when: "never",
+        evidence: ".spawn(); checked digest owed by P2-8 slice 4".into(),
+        os_path: "",
+    });
+    listed.push(TrustColumn {
+        file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
+        function: "spawn_gated",
+        call: "spawn()",
+        class: "other",
+        trust_root: "none",
+        verified_when: "never",
+        evidence: ".spawn(); checked digest owed by P2-8 slice 4".into(),
+        os_path: "",
+    });
+    listed.push(TrustColumn {
+        file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
+        function: "run",
+        call: "start_provider.start",
+        class: "n/a",
+        trust_root: "none",
+        verified_when: "never",
+        evidence: ".start(; checked digest owed by P2-8 slice 4".into(),
+        os_path: "",
+    });
+    listed.push(TrustColumn {
+        file: "elastos-vz/src/provider.rs",
+        function: "start",
+        call: "vm.start",
+        class: "n/a",
+        trust_root: "none",
+        verified_when: "never",
+        evidence: ".start(; checked digest owed by P2-8 slice 4".into(),
+        os_path: "",
+    });
+    listed
 }
 
 /// The caller-side check a row relies on. The row's function spawns a program
@@ -1909,16 +1986,22 @@ fn trust_column_counts_and_chokepoint_queue() {
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
     // The sync has 110 rows, including launch_public_provider, the Rust tar
     // reader replacement, the scaffold PATH probe, and three unchecked watchers.
-    // Its Unix totals are none 42, release-signature 41, at-every-start 52,
-    // never 42, and to_gate 22. The PR moves five update-runtime rows from
-    // none/never to release-signature/at-every-start: 37/46/57/37/17.
-    // Windows keeps those five roots at none, but records unsupported custody
-    // instead of never: none 47, release-signature 36, at-every-start 47,
-    // never 37, and to_gate 22. Other sync and PR classifications stay intact.
-    assert_eq!(columns.len(), 110);
-    assert_eq!(classes.get("n/a"), Some(&61));
-    assert_eq!(classes.get("os-tool"), Some(&2));
-    assert_eq!(classes.get("other"), Some(&34));
+    // The VM census adds 21 rows (110 -> 131): five fixed OS tools and sixteen
+    // unchecked helpers (three n/a and thirteen other). These add sixteen to
+    // none/never and thirteen to the gate queue.
+    // The PR moves five update-runtime rows out of never on both OSes. On Unix
+    // they also leave none and to_gate, joining release-signature/at-every-start:
+    // none 58 - 5 = 53, release-signature 41 + 5 = 46, at-every-start 52 + 5 = 57,
+    // never 58 - 5 = 53, and to_gate 35 - 5 = 30.
+    // Windows keeps those five roots at none and in to_gate, but records
+    // unsupported custody instead of never: none 63, release-signature 36,
+    // at-every-start 47, never 53, and to_gate 35.
+    assert_eq!(columns.len(), 131);
+    assert_eq!(roots.get("fixed-os-tool"), Some(&5));
+    assert_eq!(times.get("fixed-absolute-path"), Some(&5));
+    assert_eq!(classes.get("n/a"), Some(&64));
+    assert_eq!(classes.get("os-tool"), Some(&7));
+    assert_eq!(classes.get("other"), Some(&47));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
@@ -1930,12 +2013,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&37));
+        assert_eq!(roots.get("none"), Some(&53));
         assert_eq!(roots.get("release-signature"), Some(&46));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&47));
+        assert_eq!(roots.get("none"), Some(&63));
         assert_eq!(roots.get("release-signature"), Some(&36));
     }
     assert_eq!(
@@ -1955,11 +2038,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&37));
+    assert_eq!(times.get("never"), Some(&53));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 17);
+    assert_eq!(to_gate, 30);
     #[cfg(windows)]
-    assert_eq!(to_gate, 22);
+    assert_eq!(to_gate, 35);
 }
 
 #[test]
@@ -2148,5 +2231,34 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
             at(door) < at(&exec),
             "{file}::{function} execs before the release door"
         );
+    }
+}
+
+#[test]
+fn vm_host_digest_debt_stays_with_slice_four() {
+    let columns = columns();
+    for command in source::vm_host_tools::COMMANDS {
+        let column = columns
+            .iter()
+            .find(|column| {
+                (column.file, column.function, column.call)
+                    == (command.file, command.function, command.label)
+            })
+            .unwrap();
+        if command.os_path.is_empty() {
+            assert_eq!(
+                (column.class, column.trust_root, column.verified_when),
+                ("other", "none", "never")
+            );
+            assert!(column
+                .evidence
+                .contains("checked digest owed by P2-8 slice 4"));
+        } else {
+            assert_eq!(
+                (column.class, column.trust_root, column.verified_when),
+                ("os-tool", "fixed-os-tool", "fixed-absolute-path")
+            );
+            assert_eq!(column.os_path, command.os_path);
+        }
     }
 }
