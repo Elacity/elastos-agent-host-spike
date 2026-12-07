@@ -22,28 +22,98 @@ pub fn prepare_from_metadata(
     destination: &Path,
 ) -> anyhow::Result<PathBuf> {
     let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(metadata)?)?;
-    let workspace = metadata["workspace_root"]
+    let (workspace, roots) = reachable_local_roots(capsule, &metadata)?;
+    prepare::stage(capsule, &workspace, &roots, destination)
+}
+
+/// Match the shell builder's selected resolve graph, including malformed-input
+/// checks. Other workspace members do not define this capsule's source root.
+fn reachable_local_roots(
+    capsule: &Path,
+    meta: &serde_json::Value,
+) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let workspace = meta["workspace_root"]
         .as_str()
-        .filter(|path| !path.is_empty())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("missing workspace_root string"))?;
-    let packages = metadata["packages"]
+    let packages = meta["packages"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("missing packages array"))?;
-    let mut roots = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut local = BTreeMap::new();
     for package in packages {
+        let id = package["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("package needs unique id string"))?;
+        anyhow::ensure!(ids.insert(id), "package needs unique id string");
         if package["source"].is_null() {
             let manifest = package["manifest_path"]
                 .as_str()
-                .filter(|path| !path.is_empty())
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("local package needs manifest_path string"))?;
             let parent = Path::new(manifest)
                 .parent()
-                .filter(|path| !path.as_os_str().is_empty())
+                .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("."))
                 .ok_or_else(|| anyhow::anyhow!("local manifest_path needs a parent"))?;
-            roots.push(parent.to_path_buf());
+            parent.canonicalize()?;
+            local.insert(id, parent.to_path_buf());
         }
     }
-    prepare::stage(capsule, Path::new(workspace), &roots, destination)
+    let root = meta["resolve"]["root"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing resolve root string"))?;
+    anyhow::ensure!(
+        local
+            .get(root)
+            .map(|path| path.canonicalize())
+            .transpose()?
+            == Some(capsule.canonicalize()?),
+        "resolve root must identify the capsule"
+    );
+    let nodes = meta["resolve"]["nodes"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing resolve nodes array"))?;
+    let mut graph = BTreeMap::new();
+    for node in nodes {
+        let id = node["id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("resolve node needs id string"))?;
+        let deps = node["dependencies"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("resolve node needs dependencies array"))?;
+        let deps = deps
+            .iter()
+            .map(|dep| {
+                dep.as_str()
+                    .ok_or_else(|| anyhow::anyhow!("resolve dependency needs string"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            graph.insert(id, deps).is_none(),
+            "resolve node needs unique id"
+        );
+    }
+    let mut pending = vec![root];
+    let mut reached = BTreeSet::new();
+    let mut roots = Vec::new();
+    while let Some(id) = pending.pop() {
+        if !reached.insert(id) {
+            continue;
+        }
+        anyhow::ensure!(ids.contains(id), "missing reachable package");
+        let deps = graph
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("missing reachable resolve node"))?;
+        pending.extend(deps);
+        if let Some(path) = local.get(id) {
+            roots.push(path.clone());
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    Ok((PathBuf::from(workspace), roots))
 }
 
 pub fn run(dir: PathBuf) -> anyhow::Result<()> {
@@ -71,6 +141,12 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let (rustflags, paths) = remap_rustflags()?;
     let (mut rustflags, mut paths) = remap_local_roots(rustflags, paths, &local_roots)?;
     let source = target_dir.join("source");
+    if local_roots.iter().any(|root| !root.starts_with(&workspace)) {
+        anyhow::ensure!(
+            rustflags.split('\u{1f}').count() == 4,
+            "staging requires one bounded checkout remap"
+        );
+    }
     let build_dir = prepare::stage(&dir, &workspace, &local_roots, &source)?;
     if build_dir != dir {
         let mut flags: Vec<_> = rustflags.split('\u{1f}').map(str::to_owned).collect();
@@ -484,7 +560,6 @@ fn one_cdylib(dir: &Path) -> anyhow::Result<(String, Vec<PathBuf>, PathBuf)> {
         .args([
             "metadata",
             "--no-deps",
-            "--offline",
             "--format-version",
             "1",
             "--manifest-path",
@@ -535,7 +610,6 @@ fn one_cdylib(dir: &Path) -> anyhow::Result<(String, Vec<PathBuf>, PathBuf)> {
                 "--format-version",
                 "1",
                 "--locked",
-                "--offline",
                 "--manifest-path",
             ])
             .arg(&manifest)
@@ -544,19 +618,7 @@ fn one_cdylib(dir: &Path) -> anyhow::Result<(String, Vec<PathBuf>, PathBuf)> {
             return Err(cargo_failed("metadata", &output));
         }
         let full: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-        for package in full["packages"].as_array().into_iter().flatten() {
-            if package["source"].is_null() {
-                let manifest = package["manifest_path"].as_str().ok_or_else(|| {
-                    anyhow::anyhow!("local package manifest missing from metadata")
-                })?;
-                roots.push(
-                    Path::new(manifest)
-                        .parent()
-                        .ok_or_else(|| anyhow::anyhow!("local package manifest has no parent"))?
-                        .to_path_buf(),
-                );
-            }
-        }
+        roots = reachable_local_roots(dir, &full)?.1;
     }
     let raw = roots.clone();
     for root in raw {
@@ -606,11 +668,7 @@ fn remap_rustflags_with(
     resolve_home: impl FnOnce() -> anyhow::Result<String>,
 ) -> anyhow::Result<(String, RemapPaths)> {
     let home = resolve_home()?;
-    let cargo_home = env_text("CARGO_HOME").unwrap_or_else(|| {
-        let mut path = PathBuf::from(&home);
-        path.push(".cargo");
-        path.into_os_string().into_string().unwrap_or_default()
-    });
+    let cargo_home = cargo_home_for(&home);
     let paths = RemapPaths {
         home,
         cargo_home,
@@ -671,10 +729,9 @@ fn remap_local_roots(
     let safe = common
         .components()
         .any(|part| matches!(part, Component::Normal(_)))
-        && !protected.iter().any(|path| {
-            common == Path::new(path)
-                || Path::new(path).canonicalize().ok().as_ref() == Some(&common)
-        });
+        && !protected
+            .iter()
+            .any(|path| is_protected_ancestor(&common, Path::new(path)));
     if safe {
         let checkout = path_text(&common)?;
         flags.push(remap_prefix(&checkout, REMAP_SOURCE_ROOT)?);
@@ -686,10 +743,9 @@ fn remap_local_roots(
             if !root
                 .components()
                 .any(|part| matches!(part, Component::Normal(_)))
-                || protected.iter().any(|path| {
-                    root == Path::new(path)
-                        || Path::new(path).canonicalize().ok().as_ref() == Some(root)
-                })
+                || protected
+                    .iter()
+                    .any(|path| is_protected_ancestor(root, Path::new(path)))
             {
                 anyhow::bail!("local package root is too broad to remap");
             }
@@ -776,11 +832,27 @@ fn env_text(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|value| !value.is_empty())
 }
 
+fn cargo_home_for(home: &str) -> String {
+    env_text("CARGO_HOME").unwrap_or_else(|| {
+        Path::new(home)
+            .join(".cargo")
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+fn is_protected_ancestor(common: &Path, protected: &Path) -> bool {
+    protected.starts_with(common)
+        || protected
+            .canonicalize()
+            .is_ok_and(|path| path.starts_with(common))
+}
+
 /// Folder the path remap starts from.
 ///
 /// `HOME` is that folder when a caller set it. The account home is only the
 /// fallback, and it is the same fallback the build test uses.
-fn home_folder() -> anyhow::Result<String> {
+pub(super) fn home_folder() -> anyhow::Result<String> {
     let home = match std::env::var("HOME") {
         Ok(value) => Some(value).filter(|value| !value.is_empty()),
         Err(std::env::VarError::NotPresent) => None,
@@ -896,7 +968,8 @@ mod tests {
             &metadata,
             serde_json::to_vec(&serde_json::json!({
                 "workspace_root": capsule,
-                "packages": [{"source": null, "manifest_path": capsule.join("Cargo.toml")}]
+                "packages": [{"id":"app", "source": null, "manifest_path": capsule.join("Cargo.toml")}],
+                "resolve": {"root":"app", "nodes":[{"id":"app", "dependencies":[]}]}
             }))
             .unwrap(),
         )
@@ -939,7 +1012,7 @@ mod tests {
         }
     }
 
-    fn build_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn build_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -1211,43 +1284,43 @@ mod tests {
             "ELASTOS_BUILD_CAPSULE_HOST_PATHS_CHILD",
             "build_cmd::tests::build_capsule_refuses_host_paths_before_writing",
             || {
-                let dependency = tempfile::tempdir().unwrap();
-                for (label, path) in [
-                    ("source root", super::source_root().unwrap()),
-                    ("home", super::home_folder().unwrap()),
-                    (
-                        "path dependency root",
-                        dependency
-                            .path()
-                            .canonicalize()
-                            .unwrap()
-                            .to_str()
-                            .unwrap()
-                            .to_string(),
-                    ),
-                ] {
-                    let mut core = bus_v2_core();
-                    let mut payload = vec![4];
-                    payload.extend_from_slice(b"leak");
-                    payload.extend_from_slice(path.as_bytes());
-                    core.push(0);
-                    let mut len = payload.len();
-                    loop {
-                        let byte = (len & 0x7f) as u8;
-                        len >>= 7;
-                        core.push(byte | if len > 0 { 0x80 } else { 0 });
-                        if len == 0 {
-                            break;
+                for label in ["source root", "home", "path dependency root"] {
+                    with_fake_cargo(&bus_v2_core(), |project| {
+                        let dependency = project.parent().unwrap().join("dep");
+                        std::fs::create_dir(&dependency).unwrap();
+                        let path = match label {
+                            "source root" => super::source_root().unwrap(),
+                            "home" => super::home_folder().unwrap(),
+                            _ => dependency
+                                .canonicalize()
+                                .unwrap()
+                                .to_str()
+                                .unwrap()
+                                .to_owned(),
+                        };
+                        let mut core = bus_v2_core();
+                        let mut payload = vec![4];
+                        payload.extend_from_slice(b"leak");
+                        payload.extend_from_slice(path.as_bytes());
+                        core.push(0);
+                        let mut len = payload.len();
+                        loop {
+                            let byte = (len & 0x7f) as u8;
+                            len >>= 7;
+                            core.push(byte | if len > 0 { 0x80 } else { 0 });
+                            if len == 0 {
+                                break;
+                            }
                         }
-                    }
-                    core.extend_from_slice(&payload);
-                    let encoded = super::encode::componentize_core(
-                        &core,
-                        Some(elastos_common::ELASTOS_BUS_V2_CONTRACT),
-                    )
-                    .unwrap();
-                    assert!(memchr::memmem::find(&encoded, path.as_bytes()).is_some());
-                    with_fake_cargo(&core, |project| {
+                        core.extend_from_slice(&payload);
+                        let encoded = super::encode::componentize_core(
+                            &core,
+                            Some(elastos_common::ELASTOS_BUS_V2_CONTRACT),
+                        )
+                        .unwrap();
+                        assert!(memchr::memmem::find(&encoded, path.as_bytes()).is_some());
+                        std::fs::write(std::env::var_os("ELASTOS_TEST_CORE_WASM").unwrap(), &core)
+                            .unwrap();
                         let _dependency = (label == "path dependency root")
                             .then(|| RestoreEnv::set("ELASTOS_TEST_PATH_DEP", &path));
                         std::fs::write(project.join("Cargo.lock"), "version = 4\n").unwrap();
@@ -1343,7 +1416,13 @@ mod tests {
 
     #[test]
     fn build_capsule_refuses_a_failing_cargo_build() {
-        refuses(|_| {}, &["cargo build failed", "Cargo.lock"]);
+        with_home_env(
+            "build_cmd::tests::build_capsule_refuses_a_failing_cargo_build",
+            std::env::var_os("HOME").as_deref(),
+            || {
+                refuses(|_| {}, &["cargo build failed", "Cargo.lock"]);
+            },
+        );
     }
 
     #[cfg(unix)]
@@ -1523,6 +1602,10 @@ def require_build_rustflags():
         fail("repo root remap is not a normalized absolute path: %r" % (root,))
     expected_root = os.path.commonpath([str(Path.cwd().resolve())] +
         ([str(Path(os.environ["ELASTOS_TEST_PATH_DEP"]).resolve())] if "ELASTOS_TEST_PATH_DEP" in os.environ else []))
+    if os.environ.get("ELASTOS_TEST_STAGE"):
+        expected_root = str(Path(os.environ["CARGO_TARGET_DIR"]) / "source")
+        if not Path.cwd().resolve().is_relative_to(Path(expected_root)):
+            fail("build did not use staged cwd")
     if root != expected_root:
         fail("source remap %s want canonical checkout %s" % (root, expected_root))
 
@@ -1601,27 +1684,28 @@ if command == "metadata":
     expected = [
         "metadata",
         "--no-deps",
-        "--offline",
         "--format-version",
         "1",
         "--manifest-path",
         resolved_manifest,
     ]
     if "--no-deps" not in args:
-        expected = ["metadata", "--format-version", "1", "--locked", "--offline", "--manifest-path", resolved_manifest]
+        expected = ["metadata", "--format-version", "1", "--locked", "--manifest-path", resolved_manifest]
     if not args_match(args, expected):
         fail("cargo metadata args %r want %r" % (args, expected))
     name = os.environ["ELASTOS_TEST_CDYLIB"]
     json.dump(
         {
-            "workspace_root": os.path.commonpath([str(capsule), os.environ["ELASTOS_TEST_PATH_DEP"]]) if "ELASTOS_TEST_PATH_DEP" in os.environ else str(capsule),
+            "workspace_root": str(capsule) if os.environ.get("ELASTOS_TEST_STAGE") else os.path.commonpath([str(capsule), os.environ["ELASTOS_TEST_PATH_DEP"]]) if "ELASTOS_TEST_PATH_DEP" in os.environ else str(capsule),
             "packages": [
                 {
+                    "id": "app",
                     "manifest_path": resolved_manifest,
                     "targets": [{"name": name, "crate_types": ["cdylib"]}],
                 }
-            ] + ([{"source": None, "manifest_path": os.environ["ELASTOS_TEST_PATH_DEP"] + "/Cargo.toml"}]
-                 if "ELASTOS_TEST_PATH_DEP" in os.environ else [])
+            ] + ([{"id": "dep", "source": None, "manifest_path": os.environ["ELASTOS_TEST_PATH_DEP"] + "/Cargo.toml"}]
+                 if "ELASTOS_TEST_PATH_DEP" in os.environ else []),
+            "resolve": {"root":"app", "nodes":[{"id":"app", "dependencies":["dep"] if "ELASTOS_TEST_PATH_DEP" in os.environ else []}, {"id":"dep", "dependencies":[]}]}
         },
         sys.stdout,
     )
@@ -1664,7 +1748,17 @@ if command == "build":
     artifact = name.replace("-", "_") + ".wasm"
     dest = target_dir / "wasm32-unknown-unknown" / "release" / artifact
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(Path(os.environ["ELASTOS_TEST_CORE_WASM"]).read_bytes())
+    data = bytearray(Path(os.environ["ELASTOS_TEST_CORE_WASM"]).read_bytes())
+    if os.environ.get("ELASTOS_TEST_LEAK_STAGE"):
+        payload = b"\x04leak" + str(target_dir / "source").encode()
+        data.append(0)
+        size = len(payload)
+        while size >= 128:
+            data.append((size & 127) | 128)
+            size >>= 7
+        data.append(size)
+        data.extend(payload)
+    dest.write_bytes(data)
     plant_during_build(capsule)
     sys.exit(0)
 
@@ -2100,7 +2194,7 @@ fail("unexpected cargo command " + command)
     #[test]
     fn staging_preserves_layout_lock_and_dependency_workspace() {
         let scratch = tempfile::tempdir().unwrap();
-        let base = scratch.path();
+        let base = scratch.path().canonicalize().unwrap();
         let result = (|| -> anyhow::Result<()> {
             let checkout = base.join("checkout");
             let app = checkout.join("app");
@@ -2115,9 +2209,11 @@ fail("unexpected cargo command " + command)
             )?;
             std::fs::write(
                 checkout.join("deps/Cargo.toml"),
-                "[workspace]\n[workspace.package]\nversion='0.1.0'\n",
+                "[workspace]\nmembers=['dep', 'unrelated']\n[workspace.package]\nversion='0.1.0'\n[patch.crates-io]\nmissing={path='missing'}\n",
             )?;
             std::fs::write(checkout.join("shared.rs"), "shared include")?;
+            std::fs::write(app.join("lib.rs"), "#[path = \"../shared.rs\"] mod shared;")?;
+            std::fs::write(checkout.join("unrelated"), "private sibling")?;
             std::fs::create_dir(checkout.join("target-build"))?;
             std::fs::write(checkout.join("target-build/stale"), "stale")?;
             let staged = base.join("source");
@@ -2141,18 +2237,161 @@ fail("unexpected cargo command " + command)
                 std::fs::read(staged.join("Cargo.lock"))?,
                 std::fs::read(app.join("Cargo.lock"))?
             );
+            let dependency_workspace: toml::Value =
+                toml::from_str(&std::fs::read_to_string(staged.join("deps/Cargo.toml"))?)?;
             assert_eq!(
-                std::fs::read(staged.join("deps/Cargo.toml"))?,
-                std::fs::read(checkout.join("deps/Cargo.toml"))?
+                dependency_workspace["workspace"]["package"]["version"].as_str(),
+                Some("0.1.0")
             );
+            assert_eq!(
+                dependency_workspace["workspace"]["members"]
+                    .as_array()
+                    .unwrap(),
+                &vec![toml::Value::String("dep".into())]
+            );
+            assert!(dependency_workspace.get("patch").is_none());
             assert_eq!(
                 std::fs::read_to_string(staged.join("shared.rs"))?,
                 "shared include"
             );
             assert!(!staged.join("target-build").exists());
+            assert!(!staged.join("unrelated").exists());
             assert!(std::fs::read_to_string(app.join("Cargo.toml"))?.contains("[workspace]"));
             Ok(())
         })();
         result.unwrap();
+    }
+    #[test]
+    #[cfg(unix)]
+    fn build_capsule_uses_staged_cwd_and_four_remaps() {
+        for leak in [false, true] {
+            with_fake_cargo(&bus_v2_core(), |project| {
+                let dep = project.parent().unwrap().join("dep");
+                std::fs::create_dir(&dep).unwrap();
+                std::fs::write(
+                    dep.join("Cargo.toml"),
+                    "[package]\nname='dep'\nversion='0.1.0'\n",
+                )
+                .unwrap();
+                std::fs::write(project.join("Cargo.lock"), "version = 4\n").unwrap();
+                let _dep = RestoreEnv::set("ELASTOS_TEST_PATH_DEP", &dep);
+                let _stage = RestoreEnv::set("ELASTOS_TEST_STAGE", "1");
+                let _leak = leak.then(|| RestoreEnv::set("ELASTOS_TEST_LEAK_STAGE", "1"));
+                let result = run(project.to_path_buf());
+                if leak {
+                    let error = result.unwrap_err().to_string();
+                    assert!(
+                        error.contains("unremapped host path: path dependency root"),
+                        "{error}"
+                    );
+                    assert!(!project.join("hello.component.wasm").exists());
+                } else {
+                    result.unwrap();
+                    assert!(project.join("hello.component.wasm").is_file());
+                }
+            });
+        }
+    }
+
+    fn assert_staging_protects_account_home() {
+        let home = dirs::home_dir().unwrap().canonicalize().unwrap();
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        // Existing destination prevents an old implementation from copying account data.
+        for protected in [&home, home.parent().unwrap()] {
+            let error = super::prepare::stage(
+                &workspace,
+                &workspace,
+                &[protected.to_path_buf()],
+                destination.path(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("bounded source root"), "{error}");
+        }
+    }
+
+    #[test]
+    fn staging_protects_account_home_when_unset() {
+        with_home_env(
+            "build_cmd::tests::staging_protects_account_home_when_unset",
+            None,
+            assert_staging_protects_account_home,
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn staging_protects_account_home_when_empty() {
+        with_home_env(
+            "build_cmd::tests::staging_protects_account_home_when_empty",
+            Some(std::ffi::OsStr::new("")),
+            assert_staging_protects_account_home,
+        );
+    }
+    #[test]
+    fn reachable_metadata_handles_unused_members_cycles_and_malformed_edges() {
+        let temp = tempfile::tempdir().unwrap();
+        let capsule = temp.path().join("app");
+        let unused = temp.path().join("unused");
+        std::fs::create_dir(&capsule).unwrap();
+        std::fs::create_dir(&unused).unwrap();
+        let mut meta = serde_json::json!({
+            "workspace_root":capsule,
+            "packages":[{"id":"app","manifest_path":capsule.join("Cargo.toml")}, {"id":"unused","manifest_path":unused.join("Cargo.toml")}],
+            "resolve":{"root":"app","nodes":[{"id":"app","dependencies":["app"]}]}
+        });
+        let (workspace, roots) = super::reachable_local_roots(&capsule, &meta).unwrap();
+        assert_eq!(
+            roots
+                .iter()
+                .map(|path| path.canonicalize().unwrap())
+                .collect::<Vec<_>>(),
+            vec![capsule.canonicalize().unwrap()]
+        );
+        assert_eq!(
+            super::prepare::stage(&capsule, &workspace, &roots, &temp.path().join("source"))
+                .unwrap(),
+            capsule.canonicalize().unwrap()
+        );
+        for bad in [
+            serde_json::json!(["missing"]),
+            serde_json::json!([12]),
+            serde_json::json!(null),
+        ] {
+            meta["resolve"]["nodes"][0]["dependencies"] = bad;
+            assert!(super::reachable_local_roots(&capsule, &meta).is_err());
+        }
+        meta["resolve"]["nodes"] =
+            serde_json::json!([{"id":"app","dependencies":[]}, {"id":"app","dependencies":[]}]);
+        assert!(super::reachable_local_roots(&capsule, &meta).is_err());
+        meta["packages"][1]["id"] = "app".into();
+        assert!(super::reachable_local_roots(&capsule, &meta).is_err());
+    }
+
+    #[test]
+    fn protected_roots_include_ancestors_and_canonical_aliases() {
+        let home = PathBuf::from(super::home_folder().unwrap());
+        assert!(super::is_protected_ancestor(&home, &home));
+        assert!(super::is_protected_ancestor(home.parent().unwrap(), &home));
+        assert!(super::is_protected_ancestor(
+            &home,
+            &PathBuf::from(super::cargo_home_for(home.to_str().unwrap()))
+        ));
+        assert!(!super::is_protected_ancestor(
+            &home.join("selected-crate"),
+            &home
+        ));
+        #[cfg(unix)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&home, temp.path().join("alias")).unwrap();
+            assert!(super::is_protected_ancestor(
+                &home,
+                &temp.path().join("alias")
+            ));
+        }
     }
 }

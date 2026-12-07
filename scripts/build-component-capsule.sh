@@ -66,14 +66,13 @@ BUS_CONTRACT="${BUILD_META#*$'\t'}"
 # Reproducible builds own compiler controls and intermediates.
 unset RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
 unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
-export RUSTUP_AUTO_INSTALL=0 CARGO_NET_OFFLINE=true
+export RUSTUP_AUTO_INSTALL=0
 BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/elastos-component-build.XXXXXX")"
 BUILD_ROOT="$(cd "$BUILD_ROOT" && pwd -P)"
 trap 'rm -rf "$BUILD_ROOT"' EXIT
 
 TARGET_NAME="$($CARGO_BIN metadata \
     --no-deps \
-    --offline \
     --format-version 1 \
     --manifest-path "$CARGO_MANIFEST" \
     | python3 -c '
@@ -98,7 +97,7 @@ print(targets[0]["name"].replace("-", "_"))
 ' "$CARGO_MANIFEST")"
 
 TARGET="wasm32-unknown-unknown"
-"$CARGO_BIN" metadata --locked --offline --format-version 1 \
+"$CARGO_BIN" metadata --locked --format-version 1 \
     --manifest-path "$CARGO_MANIFEST" > "$BUILD_ROOT/metadata.json"
 # In-workspace fixtures build before CI fetches Runtime dependencies.
 NEEDS_STAGING="$(python3 - "$BUILD_ROOT/metadata.json" "$CAPSULE_DIR" <<'PYMETA'
@@ -174,7 +173,7 @@ if [[ "$NEEDS_STAGING" == "yes" ]]; then
         STAGED_CAPSULE_DIR="$("$BUILDER" __prepare-capsule-build \
             "$CAPSULE_DIR" "$BUILD_ROOT/metadata.json" "$BUILD_ROOT/source")"
     else
-        STAGED_CAPSULE_DIR="$("$CARGO_BIN" run --quiet --locked --offline \
+        STAGED_CAPSULE_DIR="$("$CARGO_BIN" run --quiet --locked \
             --manifest-path "$ROOT/elastos/Cargo.toml" -p elastos-server --bin elastos -- \
             __prepare-capsule-build "$CAPSULE_DIR" "$BUILD_ROOT/metadata.json" "$BUILD_ROOT/source")"
     fi
@@ -198,7 +197,6 @@ export CARGO_BUILD_BUILD_DIR="$BUILD_ROOT/build"
 CAPSULE_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/capsule}"
 cd "$STAGED_CAPSULE_DIR"
 CARGO_TARGET_DIR="$CAPSULE_TARGET_DIR" "$CARGO_BIN" build \
-    --offline \
     --locked \
     --manifest-path "$STAGED_CAPSULE_DIR/Cargo.toml" \
     --lib \
@@ -218,7 +216,6 @@ if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
 fi
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/componentize}" "$CARGO_BIN" run \
     --quiet \
-    --offline \
     --locked \
     --manifest-path "$ROOT/elastos/tools/componentize/Cargo.toml" \
     -- "${COMPONENTIZE_ARGS[@]}"
@@ -238,7 +235,9 @@ roots += [str(pathlib.Path(package["manifest_path"]).parent)
 roots += [str(pathlib.Path(root).resolve()) for root in roots]
 for root in roots:
     forbidden = root.encode()
-    if root not in ("", "/", "/home/builder", "/cargo", "/rust", "/src/elastos-runtime") and forbidden in data:
+    destinations = ("/home/builder", "/cargo", "/rust", "/src/elastos-runtime", "/src/deps")
+    remapped = any(root == dest or root.startswith(dest + "/") for dest in destinations)
+    if root not in ("", "/") and not remapped and forbidden in data:
         raise SystemExit(f"{artifact} contains an unremapped host path")
 print(f"{hashlib.sha256(data).hexdigest()}  {artifact}")
 PY
