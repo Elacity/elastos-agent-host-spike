@@ -168,7 +168,12 @@ __attribute__((noreturn)) void probe(long *stack) {
     probes|=(raw(BIND,abstract,(long)&inside,3+named,0)==0 && raw(LISTEN,abstract,1,0,0)==0)<<11;
     long server=raw(SOCKET,1,1,0,0); if(server<0) finish(83);
     struct address own=address(path);
-#ifdef COLD_DELAY_MS
+#ifdef COLD_HOLD
+    char gate;
+    long received;
+    do { received=raw(READ,0,(long)&gate,1,0); } while(received==-4);
+    if(received<=0) finish(88);
+#elif defined(COLD_DELAY_MS)
     long cold_delay[2]={COLD_DELAY_MS/1000,(COLD_DELAY_MS%1000)*1000000};
     raw(PPOLL,0,0,(long)cold_delay,0);
 #endif

@@ -315,7 +315,7 @@ impl LocalLlamaEngines {
                 .get("http://localhost/v1/models")
                 .send()
                 .await
-                .map_err(|_| LocalLlamaFault::StartFailed)?;
+                .map_err(ensure_transport_fault)?;
             if !response.status().is_success() {
                 let fault = response
                     .json::<elastos_common::local_engine::StartRefusal>()
@@ -325,7 +325,8 @@ impl LocalLlamaEngines {
                     .filter(|fault| {
                         matches!(
                             fault,
-                            LocalLlamaFault::MemoryUnavailable { .. }
+                            LocalLlamaFault::Timeout
+                                | LocalLlamaFault::MemoryUnavailable { .. }
                                 | LocalLlamaFault::MemoryObservationUnavailable
                                 | LocalLlamaFault::MemoryPressureCritical
                         )
@@ -401,6 +402,13 @@ impl LocalLlamaEngines {
             release(&mut engines, &id, "shutdown").await?;
         }
         Ok(())
+    }
+}
+fn ensure_transport_fault(err: reqwest::Error) -> LocalLlamaFault {
+    if err.is_timeout() {
+        LocalLlamaFault::Timeout
+    } else {
+        LocalLlamaFault::StartFailed
     }
 }
 fn client(socket: &str) -> Result<reqwest::Client, LocalLlamaFault> {
@@ -516,6 +524,139 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test]
+    async fn r42_broker_health_timeout_preserves_cause_and_releases() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = root.path().join("broker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let engines = LocalLlamaEngines::with_runtime_sockets(
+            BTreeMap::from([("a".into(), socket.to_string_lossy().into_owned())]),
+            BTreeMap::from([("a".into(), "runtime-alias".into())]),
+        );
+        let run = engines.begin_run().await.unwrap();
+        let broker = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            assert!(headers.starts_with(b"GET /v1/models "));
+            let body = serde_json::to_string(&elastos_common::local_engine::StartRefusal::from(
+                LocalLlamaFault::Timeout,
+            ))
+            .unwrap();
+            stream.write_all(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            drop(stream);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(headers).unwrap();
+            assert!(headers.starts_with("POST /release "));
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|n| n.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["reason"],
+                "fault"
+            );
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let settings = LocalLlamaSettings {
+            context_size: 256,
+            parallel: 1,
+            threads: 1,
+            batch_threads: 1,
+            gpu_layers: 0,
+            health_timeout_ms: 200,
+            shutdown_timeout_ms: 1000,
+            enable_thinking: false,
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                engines.endpoint_with_timeout("a", &settings, Duration::from_secs(5), None, None),
+                broker
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(LocalLlamaFault::Timeout));
+        assert_eq!(run.exit_fault().await, Some(LocalLlamaFault::Timeout));
+        assert!(!engines.retains_artifacts().await);
+    }
+
+    #[tokio::test]
+    async fn r42_elapsed_transport_deadline_maps_to_timeout() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = root.path().join("closed.sock");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .unix_socket(socket.to_string_lossy().into_owned())
+            .timeout(Duration::from_millis(20))
+            .use_preconfigured_tls(crate::outbound_tls::outbound_https_config())
+            .build()
+            .unwrap();
+        // Reqwest starts its deadline when send constructs the request future.
+        // Let that deadline expire before polling I/O: this also works when
+        // the host refuses Unix listener creation.
+        let request = client.get("http://localhost/v1/models").send();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let err = request.await.unwrap_err();
+        assert!(err.is_timeout());
+        assert_eq!(ensure_transport_fault(err), LocalLlamaFault::Timeout);
+        let err = client
+            .get("http://localhost/v1/models")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!err.is_timeout());
+        assert_eq!(ensure_transport_fault(err), LocalLlamaFault::StartFailed);
+    }
+
+    #[tokio::test]
+    async fn r42_ensure_transport_timeout_is_distinct_from_closed_socket() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = root.path().join("silent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .unix_socket(socket.to_string_lossy().into_owned())
+            .timeout(Duration::from_millis(30))
+            .use_preconfigured_tls(crate::outbound_tls::outbound_https_config())
+            .build()
+            .unwrap();
+        let silent = async {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let request = client.get("http://localhost/v1/models").send();
+        let err = tokio::select! {
+            result = request => result.unwrap_err(),
+            () = silent => unreachable!(),
+        };
+        assert!(err.is_timeout());
+        let timeout_fault = ensure_transport_fault(err);
+        drop(listener);
+        let err = client
+            .get("http://localhost/v1/models")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!err.is_timeout());
+        assert_eq!(ensure_transport_fault(err), LocalLlamaFault::StartFailed);
+        assert_eq!(timeout_fault, LocalLlamaFault::Timeout);
+    }
     #[tokio::test]
     async fn critical_pressure_exit_waits_for_release_owner_to_publish_cause() {
         let engines = LocalLlamaEngines::default();

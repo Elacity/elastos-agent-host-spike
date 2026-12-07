@@ -45,7 +45,11 @@ impl From<&str> for StartRefusal {
 impl From<LocalLlamaFault> for StartRefusal {
     fn from(fault: LocalLlamaFault) -> Self {
         Self {
-            refusal: "engine admission refused".into(),
+            refusal: match fault {
+                LocalLlamaFault::Timeout => "engine ensure refused: health timeout",
+                _ => "engine admission refused",
+            }
+            .into(),
             fault: Some(fault),
         }
     }
@@ -461,6 +465,45 @@ mod tests {
     }
 
     const GIB: u64 = 1024 * MIB;
+
+    #[test]
+    fn r42_engine_threads_clamp_to_host_parallelism() {
+        let available = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1);
+        for (threads, batch_threads, expected) in [
+            (
+                available.saturating_add(4),
+                available.saturating_add(8),
+                available,
+            ),
+            (1, 1, 1),
+        ] {
+            let settings = Settings {
+                context_size: 256,
+                parallel: 1,
+                threads,
+                batch_threads,
+                gpu_layers: 0,
+                health_timeout_ms: 200,
+                shutdown_timeout_ms: 1000,
+                enable_thinking: false,
+            };
+            let args =
+                settings.arguments(Path::new("model.gguf"), Path::new("engine.sock"), "alias");
+            for flag in ["--threads", "--threads-batch"] {
+                let value = args.windows(2).find(|pair| pair[0] == flag).unwrap();
+                assert_eq!(value[1], std::ffi::OsString::from(expected.to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn r42_health_timeout_refusal_names_the_cause() {
+        let refusal = StartRefusal::from(LocalLlamaFault::Timeout);
+        assert_eq!(refusal.fault, Some(LocalLlamaFault::Timeout));
+        assert_eq!(refusal.refusal, "engine ensure refused: health timeout");
+    }
 
     #[test]
     fn admission_counts_a_repeated_prefix() {

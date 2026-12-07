@@ -199,4 +199,7 @@
 # 16,293 -> 16,304 code lines (+11). Shared queued-waiter refusal keeps
 # retirement, release and provider-exit replies explicit; actor stop signals
 # leave blocking reap ownership with the provider fence's background task.
-16304
+# Round 42 measured 7 Dec 2026 with python3 scripts/core-size.py --report:
+# 16,304 -> 16,312 code lines (+8). The engine owner carries cold-health
+# expiry through stop completion and returns the typed timeout to its waiters.
+16312

@@ -4,7 +4,7 @@ use super::{
     rights_table::RuntimeProviderId, CheckedExecutable,
 };
 use elastos_common::{
-    local_engine::{Offer, StartRefusal},
+    local_engine::{LocalLlamaFault, Offer, StartRefusal},
     ProviderAuthority,
 };
 use std::{
@@ -56,6 +56,7 @@ struct Running {
     ready: bool,
     closing: bool,
     retry_unhealthy: bool,
+    timed_out: bool,
     reaped: bool,
     reaper_lost: bool,
     retry_at: Option<Instant>,
@@ -554,6 +555,7 @@ fn launch(
         ready: false,
         closing: false,
         retry_unhealthy: false,
+        timed_out: false,
         reaped: false,
         reaper_lost: false,
         retry_at: None,
@@ -706,6 +708,7 @@ async fn actor(
                 }
             } => {
                 stop_active = false;
+                let timed_out = running.as_mut().is_some_and(|r| std::mem::take(&mut r.timed_out));
                 if result.is_ok() { running = None; health = None; }
                 for reply in stop_replies.drain(..) { let _ = reply.send(result.clone()); }
                 waiters.retain(|reply| !reply.is_closed());
@@ -719,9 +722,13 @@ async fn actor(
                         }
                     }
                     _ => {
-                        let stopped = if switched.is_some() { "engine ensure refused: switched generation" } else { "engine ensure refused: engine stopped" };
-                        let reason = result.clone().err().unwrap_or_else(|| stopped.into());
-                        for reply in waiters.drain(..) { let _ = reply.send(Err(reason.clone().into())); }
+                        let refusal = match &result {
+                            Err(reason) => StartRefusal::from(reason.clone()),
+                            Ok(()) if timed_out => StartRefusal::from(LocalLlamaFault::Timeout),
+                            Ok(()) if switched.is_some() => StartRefusal::from("engine ensure refused: switched generation"),
+                            Ok(()) => StartRefusal::from("engine ensure refused: engine stopped"),
+                        };
+                        for reply in waiters.drain(..) { let _ = reply.send(Err(refusal.clone())); }
                     }
                 }
                 match (switched, result) {
@@ -917,6 +924,7 @@ async fn actor(
                     if failed || abandoned || expired || pressure {
                         let retry = failed && r.retry_unhealthy && !abandoned && !r.closing && !waiters.is_empty();
                         requeue = retry.then(|| r.offer.clone());
+                        if expired && !failed && !abandoned { r.timed_out = true; }
                         r.begin_stop();
                         stop_active = true;
                     }

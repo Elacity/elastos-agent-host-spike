@@ -115,7 +115,12 @@ int main(int argc, char **argv) {
     socklen_t address_size = sizeof address;
     if (recvfrom(server, &enabled, 1, 0, (struct sockaddr *)&address, &address_size) != -1 || errno != EACCES) return 96;
 #endif
-#ifdef COLD_DELAY_MS
+#ifdef COLD_HOLD
+    char gate;
+    ssize_t received;
+    do { received = read(0, &gate, 1); } while (received < 0 && errno == EINTR);
+    if (received <= 0) return 88;
+#elif defined(COLD_DELAY_MS)
     usleep(COLD_DELAY_MS * 1000);
 #endif
     if (bind(server, (struct sockaddr *)&address, sizeof address) || listen(server, 16)) return 85;

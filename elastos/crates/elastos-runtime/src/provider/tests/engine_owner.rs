@@ -80,12 +80,15 @@ impl Fixture {
         Self::with_bundle(dynamic, false)
     }
     fn with_bundle(dynamic: bool, bundled: bool) -> Self {
-        Self::build(dynamic, bundled, 0)
+        Self::build(dynamic, bundled, 0, false)
     }
     fn with_cold_delay(ms: u64) -> Self {
-        Self::build(false, false, ms)
+        Self::build(false, false, ms, false)
     }
-    fn build(dynamic: bool, bundled: bool, cold_delay_ms: u64) -> Self {
+    fn with_cold_hold() -> Self {
+        Self::build(false, false, 0, true)
+    }
+    fn build(dynamic: bool, bundled: bool, cold_delay_ms: u64, cold_hold: bool) -> Self {
         let root = match std::env::var_os("ELASTOS_S3_OWNER_RECEIPT") {
             Some(receipt) => {
                 tempfile::tempdir_in(std::path::Path::new(&receipt).parent().unwrap()).unwrap()
@@ -163,6 +166,9 @@ impl Fixture {
             std::os::unix::fs::symlink(library_name, bundle.join(alias)).unwrap();
         }
         let mut compiler = compiler();
+        if cold_hold {
+            compiler.arg("-DCOLD_HOLD");
+        }
         if cold_delay_ms > 0 {
             compiler.arg(format!("-DCOLD_DELAY_MS={cold_delay_ms}"));
         }
@@ -303,10 +309,13 @@ async fn s3_r_missing_and_changed_engine_row_refuse_before_payload() {
     }
 }
 async fn broker_request(path: &str, request: &[u8]) -> String {
+    broker_request_with_timeout(path, request, Duration::from_secs(5)).await
+}
+async fn broker_request_with_timeout(path: &str, request: &[u8], timeout: Duration) -> String {
     let mut stream = UnixStream::connect(path).await.unwrap();
     stream.write_all(request).await.unwrap();
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+    tokio::time::timeout(timeout, stream.read_to_end(&mut response))
         .await
         .unwrap()
         .unwrap();
@@ -1157,6 +1166,7 @@ async fn stop_waits_for_payload_after_reap_and_cleanup_retry_keeps_owner() {
             ready: true,
             closing: false,
             retry_unhealthy: false,
+            timed_out: false,
             reaped: false,
             reaper_lost: false,
             retry_at: None,
@@ -1926,6 +1936,7 @@ async fn r19_stop_keeps_lost_reaper_failure_on_retry() {
         ready: true,
         closing: false,
         retry_unhealthy: false,
+        timed_out: false,
         reaped: false,
         reaper_lost: false,
         retry_at: None,
@@ -2310,6 +2321,7 @@ async fn r30_closing_checks_back_off_and_release_stays_responsive_after_reaper_l
         ready: true,
         closing: true,
         retry_unhealthy: false,
+        timed_out: false,
         reaped: false,
         reaper_lost: false,
         retry_at: None,
@@ -2687,4 +2699,52 @@ async fn r41_reconcile_refuses_retired_switch_and_deferred_but_keeps_valid_waite
         .unwrap();
     assert_ne!(restarted.1, generation.1);
     owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r42_cold_health_timeout_reaches_broker_before_run_timeout() {
+    let mut fixture = Fixture::with_cold_hold();
+    let broker_path = fixture._root.path().join("health.sock");
+    let slot = broker_path.to_str().unwrap();
+    fixture.config.extra["runtime_local_sockets"]["a"] = serde_json::json!(slot);
+    fixture.config.extra["offers"][0]["adapter"]["settings"]["health_timeout_ms"] =
+        serde_json::json!(200);
+    let owner = fixture.owner(authority()).await;
+    let pid = std::process::id();
+    let broker = local_model_broker::start(
+        slot,
+        owner.clone(),
+        Arc::new(std::sync::atomic::AtomicU32::new(pid)),
+        Arc::new(std::sync::atomic::AtomicU64::new(
+            local_model_broker::process_birth(pid).unwrap(),
+        )),
+        local_model_broker::BrokerBudget::new(),
+    )
+    .unwrap();
+    // COLD_HOLD cannot bind its health socket until stdin receives a byte.
+    // The owner keeps that pipe open and sends no bytes. The gate stays closed
+    // through this reply and reap, so startup cannot complete first. START_WAIT
+    // is only a watchdog, including macOS checked-image preparation in launch.
+    let response = broker_request_with_timeout(
+        slot,
+        b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        START_WAIT,
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    let refusal: StartRefusal =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    // The broker reply follows the owner's completed stop, before any cleanup
+    // request from this test can hide a retained generation or socket owner.
+    let stopped = owner.network_isolation().await.is_none();
+    let removed_copies = engine_dirs(&fixture).is_empty();
+    owner.release(None).await.unwrap();
+    broker.abort();
+    assert!(stopped, "broker replied while the generation was retained");
+    assert!(removed_copies);
+    assert_eq!(
+        refusal.fault,
+        Some(elastos_common::local_engine::LocalLlamaFault::Timeout),
+        "{refusal:?}"
+    );
 }
