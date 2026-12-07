@@ -753,15 +753,22 @@ jobs:
       # and codegen-units 64-256 lowered the peak by only 0.2-0.8 GB.
       - name: add swap for the elastos-server lib-test compile
         run: |
+          # Make room on / first (the same folders the free-runner-disk steps remove),
+          # so the swap file does not take disk the later steps need.
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           free -m
           swapon --show
-          if sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+          if test ! -e /ci-swapfile && sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
               && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
             swapon --show
             free -m
           else
+            sudo swapoff /ci-swapfile 2>/dev/null || true
+            sudo rm -f /ci-swapfile
             echo "::warning::could not add swap; the lib-test compile runs without it"
           fi
+          df -h /
       # Build the elastos-server lib-test alone first: its single rustc peaks near
       # 14 GB, and overlapping it with the workspace links pushed the 16 GB runner
       # past its limit ("hosted runner lost communication"). Measured on a 16 GB,
@@ -824,6 +831,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: remove the lib-test swap
+        if: always()
+        run: |
+          if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
+          sudo rm -f /ci-swapfile
+          df -h /
       - name: install content boundary browser fixture
         timeout-minutes: 20
         env:
