@@ -71,7 +71,7 @@ impl Child {
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
         #[cfg(not(all(target_os = "macos", not(elastos_unsupported_os_check))))]
-        self.process.force_kill();
+        self.process.signal_kill();
     }
 }
 

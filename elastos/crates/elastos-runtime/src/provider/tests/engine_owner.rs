@@ -2502,3 +2502,189 @@ async fn r39_wedged_stop_keeps_the_owner_serving_other_requests() {
         .unwrap();
     absent(generation.1, &generation.0, Duration::from_secs(5)).await;
 }
+
+// A wall-clock watchdog also frees a deliberately regressed synchronous wait:
+// Tokio timeouts alone cannot run when the single actor worker is blocked.
+struct WaitpidHold {
+    done: Option<std::sync::mpsc::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl WaitpidHold {
+    fn new(pid: libc::pid_t) -> Self {
+        use elastos_provider_fence::process_group::test_hooks::set_waitpid_hold_pid;
+        set_waitpid_hold_pid(pid);
+        let (done, pending) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = pending.recv_timeout(Duration::from_secs(3));
+            set_waitpid_hold_pid(0);
+        });
+        Self {
+            done: Some(done),
+            worker: Some(worker),
+        }
+    }
+}
+impl Drop for WaitpidHold {
+    fn drop(&mut self) {
+        let _ = self.done.take().unwrap().send(());
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn r41_waitpid_hold_keeps_begin_stop_and_escalation_responsive() {
+    let _serial = child::tests::REAP_HOLD_LOCK.lock().await;
+    let mut fixture = Fixture::new();
+    fixture.config.extra["offers"][0]["adapter"]["settings"]["shutdown_timeout_ms"] =
+        serde_json::json!(200);
+    let owner = fixture.owner(authority()).await;
+    let generation = owner.ensure("slot-a").await.unwrap();
+    let offer = owner.assigned("slot-a").await.unwrap();
+    let held = reaper_pid(generation.1 .0);
+    let gate = WaitpidHold::new(held);
+    #[cfg(target_os = "macos")]
+    assert_eq!(unsafe { libc::kill(held, libc::SIGSTOP) }, 0);
+    let (reply, stopped) = oneshot::channel();
+    let began = std::time::Instant::now();
+    owner
+        .requests
+        .send(Request::Release(Some(offer.id.clone()), reply))
+        .await
+        .unwrap();
+    let bound = Duration::from_millis(50);
+    for past_escalation in [false, true] {
+        if past_escalation {
+            tokio::time::sleep(Duration::from_millis(140)).await;
+        }
+        let answered = std::time::Instant::now();
+        tokio::time::timeout(bound, owner.network_isolation())
+            .await
+            .expect("Isolation blocked in stop");
+        assert!(answered.elapsed() < bound, "stop pinned the actor worker");
+        let (reply, reconciled) = oneshot::channel();
+        owner
+            .requests
+            .send(Request::Reconcile(
+                vec![(offer.id.clone(), offer.alias.clone())],
+                reply,
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(bound, reconciled)
+            .await
+            .expect("Reconcile blocked in stop")
+            .unwrap()
+            .unwrap();
+        let (reply, other) = oneshot::channel();
+        owner
+            .requests
+            .send(Request::Release(Some("other".into()), reply))
+            .await
+            .unwrap();
+        tokio::time::timeout(bound, other)
+            .await
+            .expect("other Release blocked in stop")
+            .unwrap()
+            .unwrap();
+    }
+    let error = tokio::time::timeout(Duration::from_millis(150), stopped)
+        .await
+        .expect("release missed deadline")
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("reap timeout"), "{error}");
+    assert!(began.elapsed() < Duration::from_millis(350));
+    owner.provider_exited().await;
+    let refused = tokio::time::timeout(bound, owner.ensure("slot-a"))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(refused.to_string().contains("provider exited"));
+    drop(gate);
+    absent(generation.1, &generation.0, Duration::from_secs(5)).await;
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn r41_reconcile_refuses_retired_switch_and_deferred_but_keeps_valid_waiter() {
+    let _serial = child::tests::REAP_HOLD_LOCK.lock().await;
+    let mut fixture = Fixture::new();
+    fixture.config.extra["offers"][0]["adapter"]["settings"]["shutdown_timeout_ms"] =
+        serde_json::json!(2000);
+    let mut b = fixture.config.extra["offers"][0].clone();
+    b["id"] = serde_json::json!("b");
+    fixture.config.extra["offers"]
+        .as_array_mut()
+        .unwrap()
+        .push(b);
+    fixture.config.extra["runtime_local_sockets"]["b"] = serde_json::json!("slot-b");
+    fixture.config.extra["runtime_engine_receipts"]["b"] =
+        fixture.config.extra["runtime_engine_receipts"]["a"].clone();
+    let owner = fixture.owner(authority()).await;
+    let generation = owner.ensure("slot-a").await.unwrap();
+    let first = owner.assigned("slot-a").await.unwrap();
+    let second = owner.assigned("slot-b").await.unwrap();
+    let gate = WaitpidHold::new(reaper_pid(generation.1 .0));
+    let (reply, mut switching) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(second.clone(), reply))
+        .await
+        .unwrap();
+    let (reply, mut deferred) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(second, reply))
+        .await
+        .unwrap();
+    let (reply, mut valid) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(first.clone(), reply))
+        .await
+        .unwrap();
+    let bound = Duration::from_millis(50);
+    tokio::time::timeout(bound, owner.network_isolation())
+        .await
+        .unwrap();
+    for waiter in [&mut switching, &mut deferred, &mut valid] {
+        assert!(matches!(
+            waiter.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    let (reply, reconciled) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Reconcile(
+            vec![(first.id.clone(), first.alias.clone())],
+            reply,
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(bound, reconciled)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    for waiter in [switching, deferred] {
+        let error = tokio::time::timeout(bound, waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.to_string(), "engine ensure refused: retired");
+    }
+    assert!(matches!(
+        valid.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(gate);
+    let restarted = tokio::time::timeout(START_WAIT, valid)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_ne!(restarted.1, generation.1);
+    owner.release(None).await.unwrap();
+}

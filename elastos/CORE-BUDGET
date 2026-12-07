@@ -195,4 +195,8 @@
 # typed status and refusal text, operator switch), and the engine owner polls
 # a stop from its loop instead of awaiting it. Measured 6 Dec 2026 with
 # scripts/core-size.py: 16,081 -> 16,293 (+212; CTO approved).
-16293
+# Round 41 measured 7 Dec 2026 with python3 scripts/core-size.py --check:
+# 16,293 -> 16,304 code lines (+11). Shared queued-waiter refusal keeps
+# retirement, release and provider-exit replies explicit; actor stop signals
+# leave blocking reap ownership with the provider fence's background task.
+16304

@@ -168,7 +168,7 @@ impl Running {
                     self.reaped = true;
                     self.child.process.mark_reaped();
                 }
-                _ = tokio::time::sleep_until(escalate.unwrap_or(deadline)), if escalate.is_some() => { self.child.process.force_kill(); self.escalate_at = None; }
+                _ = tokio::time::sleep_until(escalate.unwrap_or(deadline)), if escalate.is_some() => { self.child.process.signal_kill(); self.escalate_at = None; }
                 _ = tokio::time::sleep_until(deadline) => { self.stop_deadline = None; return Err("engine release refused: reap timeout".into()); }
                 _ = tokio::time::sleep(Duration::from_millis(2)) => {}
             }
@@ -636,6 +636,26 @@ async fn health_check(check: impl std::future::Future<Output = Probe>) -> Probe 
 
 const MAX_DEFERRED_ENSURES: usize = 68;
 
+fn refuse_queued(
+    deferred: &mut std::collections::VecDeque<(Arc<Offer>, EnsureReply)>,
+    switching: &mut Option<(Arc<Offer>, EnsureReply)>,
+    reason: &str,
+    drop_if: impl Fn(&Offer) -> bool,
+) {
+    let mut retained = std::collections::VecDeque::new();
+    while let Some((offer, reply)) = deferred.pop_front() {
+        if drop_if(&offer) {
+            let _ = reply.send(Err(reason.into()));
+        } else {
+            retained.push_back((offer, reply));
+        }
+    }
+    *deferred = retained;
+    if let Some((_, reply)) = switching.take_if(|(offer, _)| drop_if(offer)) {
+        let _ = reply.send(Err(reason.into()));
+    }
+}
+
 async fn actor(
     mut requests: mpsc::Receiver<Request>,
     authority: ProviderAuthority,
@@ -773,8 +793,8 @@ async fn actor(
             } => match request {
                 Some(Request::Reconcile(identities, reply)) => {
                     let valid = |offer: &Offer| identities.iter().any(|(id, alias)| *id == offer.id && *alias == offer.alias);
-                    deferred.retain(|(offer, _)| valid(offer));
-                    switching = switching.take().filter(|(offer, _)| valid(offer));
+                    refuse_queued(&mut deferred, &mut switching, "engine ensure refused: retired", |offer| !valid(offer));
+                    requeue.take_if(|offer| !valid(offer));
                     let retire_running = running.as_ref().is_some_and(|r| !valid(&r.offer));
                     let retire_launch = launching.as_ref().is_some_and(|(offer, _, _)| !valid(offer));
                     committed = Some(identities);
@@ -794,9 +814,8 @@ async fn actor(
                     revoked = true;
                     if let Some((_, _, cancelled)) = &launching { cancelled.store(true, std::sync::atomic::Ordering::Release); }
                     if let Some(r) = running.as_mut() { r.begin_stop(); stop_active = true; }
-                    if let Some((_, reply)) = switching.take() { let _ = reply.send(Err("engine ensure refused: provider exited".into())); }
+                    refuse_queued(&mut deferred, &mut switching, "engine ensure refused: provider exited", |_| true);
                     for reply in waiters.drain(..) { let _ = reply.send(Err("engine ensure refused: provider exited".into())); }
-                    for (_, reply) in deferred.drain(..) { let _ = reply.send(Err("engine ensure refused: provider exited".into())); }
                 }
                 Some(Request::Ensure(offer, reply)) => {
                     if reply.is_closed() { continue; }
@@ -851,14 +870,7 @@ async fn actor(
                     waiters.push(reply);
                 }
                 Some(Request::Release(id, reply)) => {
-                    let mut retained = std::collections::VecDeque::new();
-                    while let Some((offer, waiter)) = deferred.pop_front() {
-                        if id.as_ref().is_none_or(|id| *id == offer.id) {
-                            let _ = waiter.send(Err("engine ensure refused: released".into()));
-                        } else { retained.push_back((offer, waiter)); }
-                    }
-                    deferred = retained;
-                    if let Some((_, waiter)) = switching.take_if(|(offer, _)| id.as_ref().is_none_or(|id| *id == offer.id)) { let _ = waiter.send(Err("engine ensure refused: released".into())); }
+                    refuse_queued(&mut deferred, &mut switching, "engine ensure refused: released", |offer| id.as_ref().is_none_or(|id| *id == offer.id));
                     if let Some((offer, _, cancelled)) = &launching {
                         if id.as_ref().is_none_or(|id| *id == offer.id) {
                             cancelled.store(true, std::sync::atomic::Ordering::Release);
