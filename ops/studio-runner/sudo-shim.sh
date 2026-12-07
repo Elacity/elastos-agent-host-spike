@@ -4,6 +4,9 @@
 # `playwright install --with-deps`, which runs `sudo -- sh -c "apt-get ... install ... <packages>"`.
 # Those packages are preinstalled in the template, so this succeeds only when every package
 # it names is already installed, and runs nothing. Anything else is refused.
+# Root gains nothing from sudo, so a root caller (Lima's own boot steps) gets the real one. Jobs run as the
+# runner user and cannot reach this branch.
+[ "$(id -u)" = 0 ] && exec /usr/bin/sudo "$@"
 cmd="${*: -1}"
 if [ "$1" = "--" ] && [ "$2" = "sh" ] && [ "$3" = "-c" ] && [ $# -eq 4 ] && [[ "$cmd" == *"apt-get"*" install "* ]]; then
   pkgs=$(printf '%s\n' "$cmd" | sed -n 's/.*apt-get[^&]* install \(.*\)$/\1/p' | tr ' ' '\n' | grep -v '^-' | grep -v '^$')

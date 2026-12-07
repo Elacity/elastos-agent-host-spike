@@ -14,36 +14,71 @@ nestedVirtualization: true
 containerd:
   system: false
   user: false
+# No port of the VM is forwarded to the Studio: ignore every guest address, port and protocol.
 portForwards:
-- guestIPMustBeZero: true
+- guestIP: "0.0.0.0"
+  guestPortRange: [1, 65535]
+  proto: any
+  ignore: true
+- guestIP: "127.0.0.1"
+  guestPortRange: [1, 65535]
+  proto: any
   ignore: true
 provision:
+# Packages and settings: first boot of the template only (a marker file stops clones re-running apt).
 - mode: system
   script: |
     #!/bin/bash
     set -eux
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update
-    apt-get install -y build-essential pkg-config libssl-dev clang lld cmake jq git curl unzip zip xz-utils python3 python3-pip ca-certificates iptables-persistent libdbus-1-dev libudev-dev protobuf-compiler
-    # Our sandbox tests (and GitHub's ubuntu-24.04 runners) need unprivileged user namespaces.
-    echo kernel.apparmor_restrict_unprivileged_userns=0 > /etc/sysctl.d/60-elastos-ci-userns.conf
-    sysctl -p /etc/sysctl.d/60-elastos-ci-userns.conf
-    id runner || useradd -m -s /bin/bash runner
-    usermod -aG kvm runner
-    # GitHub's runners allow 65536 open files; the suite runs out at Ubuntu's 1024.
-    printf 'runner soft nofile 65536\nrunner hard nofile 65536\n' > /etc/security/limits.d/60-elastos-ci.conf
-    # Jobs get no root, so they cannot lift the fence below or touch the hook. The one root request a job makes is
-    # Playwright's `install --with-deps`; its packages are preinstalled here (same pinned version as ci.yml) and
-    # sudo-shim.sh, installed as /usr/local/bin/sudo, answers that request without running anything.
-    rm -f /etc/sudoers.d/runner
-    if [ ! -x /usr/local/bin/sudo ]; then
-      d=$(mktemp -d); PATH=/home/runner/slot1/externals/node20/bin:$PATH npm install --prefix $d --no-save --package-lock=false playwright@1.60.0
+    M=/var/lib/elastos-ci-provisioned
+    if [ ! -f $M ]; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y build-essential pkg-config libssl-dev clang lld cmake jq git curl unzip zip xz-utils python3 python3-pip ca-certificates iptables-persistent libdbus-1-dev libudev-dev protobuf-compiler nodejs npm
+      # Playwright's browser dependencies, at the version ci.yml pins, so jobs never need root to install them.
+      d=$(mktemp -d); npm install --prefix $d --no-save --package-lock=false playwright@1.60.0
       $d/node_modules/.bin/playwright install-deps chromium webkit; rm -rf $d /root/.npm
-      install -o root -g root -m 0755 /tmp/sudo-shim.sh /usr/local/bin/sudo   # copied in from this folder at template build
+      # Our sandbox tests (and GitHub's ubuntu-24.04 runners) need unprivileged user namespaces.
+      echo kernel.apparmor_restrict_unprivileged_userns=0 > /etc/sysctl.d/60-elastos-ci-userns.conf
+      id runner || useradd -m -s /bin/bash runner
+      usermod -aG kvm runner
+      # GitHub's runners allow 65536 open files; the suite runs out at Ubuntu's 1024.
+      printf 'runner soft nofile 65536\nrunner hard nofile 65536\n' > /etc/security/limits.d/60-elastos-ci.conf
+      # GitHub's runners use umask 022; Ubuntu's 002 makes checkouts group-writable, which our provider sandbox rightly refuses.
+      sed -i 's/^UMASK.*/UMASK\t\t022/' /etc/login.defs
+      echo 'umask 022' >> /home/runner/.profile
+      touch $M
     fi
-    # GitHub's runners use umask 022; Ubuntu's 002 makes checkouts group-writable, which our provider sandbox rightly refuses.
-    sed -i 's/^UMASK.*/UMASK\t\t022/' /etc/login.defs
-    echo 'umask 022' >> /home/runner/.profile
+    sysctl -p /etc/sysctl.d/60-elastos-ci-userns.conf
+    # Every boot: jobs get no root, so they cannot lift the fence or touch the hook. No sudo rule for the runner;
+    # /usr/local/bin/sudo is sudo-shim.sh (the copy below must match it), which answers Playwright's
+    # `install --with-deps` request only when every package is already installed, and runs nothing.
+    rm -f /etc/sudoers.d/runner
+    cat > /usr/local/bin/sudo <<'SHIM'
+    #!/bin/bash
+    # /usr/local/bin/sudo on the merge-queue runner VM. Jobs get no root: the network fence and
+    # the hook must stay out of the job's reach. The one place a job asks for root is
+    # `playwright install --with-deps`, which runs `sudo -- sh -c "apt-get ... install ... <packages>"`.
+    # Those packages are preinstalled in the template, so this succeeds only when every package
+    # it names is already installed, and runs nothing. Anything else is refused.
+    # Root gains nothing from sudo, so a root caller (Lima's own boot steps) gets the real one. Jobs run as the
+    # runner user and cannot reach this branch.
+    [ "$(id -u)" = 0 ] && exec /usr/bin/sudo "$@"
+    cmd="${*: -1}"
+    if [ "$1" = "--" ] && [ "$2" = "sh" ] && [ "$3" = "-c" ] && [ $# -eq 4 ] && [[ "$cmd" == *"apt-get"*" install "* ]]; then
+      pkgs=$(printf '%s\n' "$cmd" | sed -n 's/.*apt-get[^&]* install \(.*\)$/\1/p' | tr ' ' '\n' | grep -v '^-' | grep -v '^$')
+      [ -n "$pkgs" ] || { echo "runner sudo shim: no package list found; refused" >&2; exit 1; }
+      missing=""
+      for p in $pkgs; do
+        dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing="$missing $p"
+      done
+      [ -z "$missing" ] && { echo "runner sudo shim: all $(echo $pkgs | wc -w) packages are preinstalled; nothing to do"; exit 0; }
+      echo "runner sudo shim: not preinstalled in the runner template:$missing (add them to ci-runner.yaml)" >&2; exit 1
+    fi
+    echo "runner sudo shim: this merge-queue runner gives jobs no root; refused: $*" >&2
+    exit 1
+    SHIM
+    chown root:root /usr/local/bin/sudo; chmod 0755 /usr/local/bin/sudo
 # Egress fence, applied at every boot (fence.sh; the copy below must match it). Runs last, after the steps above.
 - mode: system
   script: |
@@ -56,6 +91,6 @@ provision:
     iptables -A OUTPUT -d 192.168.5.2 -p udp --dport 53 -j ACCEPT
     iptables -A OUTPUT -d 192.168.5.2 -p tcp --dport 53 -j ACCEPT
     iptables -A OUTPUT -p udp --sport 68 --dport 67 -j ACCEPT
-    for n in 192.168.5.0/24 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 100.64.0.0/10 169.254.0.0/16 224.0.0.0/4; do iptables -A OUTPUT -d $n -j REJECT; done
+    for n in 192.168.5.0/24 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 100.64.0.0/10 169.254.0.0/16 224.0.0.0/4 240.0.0.0/4; do iptables -A OUTPUT -d $n -j REJECT; done
     # No IPv6 route exists (link-local only); new IPv6 connections are refused outright.
     ip6tables -A OUTPUT -j REJECT

@@ -8,8 +8,8 @@ slot=$1; R=Elacity/elastos-agent-host-spike; ST="<studio-user>@<studio-host>"; L
 M="<office>/mq-runner"; LOG="$M/slot$slot.log"; A="<office>/chains/heartbeat-alerts.log"
 # Pinned locks (sha256): the job-started hook, the no-root sudo shim, and the egress fence rules (iptables + ip6tables OUTPUT).
 HOOK_SHA=6153b5cb385e8d257f70571f732a314b8951f3619a105ab1a4abd1d173f22776
-SHIM_SHA=a06dbc4df091ea4125a1b08ba782b7d9f7ef549ee84019fb0cc60e6c4cfc4ed6
-FENCE_SHA=c9f2e2ee270c90fe22bf6d7b2e822d42a4257579ce6b8338be8feca68985c650
+SHIM_SHA=dd20bba4e1d5fc36b0565d484f3f8e1f8f0b3d5e50e4140ca919ba6e5ff72e90
+FENCE_SHA=d83f251b4f69fd9864587e894cf92f529e9bdf76d5b9eb2390df5d7139a5e16b
 log() { echo "$(date '+%d %b %H:%M') slot$slot $*" >> "$LOG"; }
 pause() { echo "$(date '+%d %b %H:%M') ALERT CTO: $*; loop paused" >> "$A"; touch "$M/PAUSE"; }
 while :; do
@@ -20,9 +20,11 @@ while :; do
   N=mq$slot-$(date +%s); T0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   if ! ssh "$ST" "$L clone ci-runner $N --cpus=16 --memory=96 --tty=false >/dev/null 2>&1 && $L start $N --tty=false >/dev/null 2>&1"; then
     log "could not clone/start $N"; ssh "$ST" "$L delete -f $N" >/dev/null 2>&1; sleep 120; continue; fi
-  # Lock check before any job: hook installed and pinned, runner has no root, fence pinned, no leftover registration.
-  got=$(ssh "$ST" "$L shell $N /usr/bin/sudo bash -c 'sha256sum </home/runner/mq-only.sh; sha256sum </usr/local/bin/sudo; (iptables -S OUTPUT; ip6tables -S OUTPUT) | sha256sum; grep -cx ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh /home/runner/slot1/.env; ls -a /home/runner/slot1 | grep -cE \"^[.](credentials|runner)\"; ls /etc/sudoers.d | grep -cvE \"^(README|90-cloud-init-users)\$\"; id -nG runner'" 2>>"$LOG" | awk '{print $1}' | tr '\n' ' ')
-  want="$HOOK_SHA $SHIM_SHA $FENCE_SHA 1 0 0 runner "
+  # Lock check before any job (lockcheck.sh, run as root in the clone): hook, shim and fence rules match their pins,
+  # exactly one hook line in the runner's .env, no leftover registration, no sudo rule for the runner (checked with
+  # sudo -l, which reads /etc/sudoers and every group), and the runner in exactly the groups kvm and runner.
+  got=$(ssh "$ST" "$L shell $N /usr/bin/sudo bash -s" < "$M/lockcheck.sh" 2>>"$LOG")
+  want="$HOOK_SHA $SHIM_SHA $FENCE_SHA hooks=1/1 left=0 sudo=0 groups=kvm,runner"
   if [ "$got" != "$want" ]; then
     ssh "$ST" "$L stop -f $N; $L delete -f $N" >/dev/null 2>&1
     pause "SECURITY: Studio runner clone $N failed its lock check (got: $got)"; continue; fi
@@ -31,21 +33,27 @@ while :; do
   if [ -z "$jit" ]; then log "could not mint a runner config"; ssh "$ST" "$L stop -f $N; $L delete -f $N" >/dev/null 2>&1; sleep 120; continue; fi
   log "$N locks verified; waiting for a merge-queue job"
   printf '%s\n' "$jit" | ssh -o ServerAliveInterval=30 "$ST" "$L shell $N /usr/bin/sudo -u runner bash -c 'umask 022 && ulimit -n 65536 && cd /home/runner/slot1 && read -r J && ./run.sh --jitconfig \"\$J\"'" >> "$LOG" 2>&1
-  log "$N runner exited ($?); hook evidence, then deleting the clone"
-  ssh "$ST" "$L shell $N /usr/bin/sudo bash -c \"grep -h -iE 'job.started|hook' /home/runner/slot1/_diag/Worker_*.log 2>/dev/null | head -8\"" >> "$LOG" 2>&1
+  rc=$?; log "$N runner exited ($rc); hook evidence, then deleting the clone"
+  ssh "$ST" "$L shell $N /usr/bin/sudo -u runner timeout 10 find /home/runner/slot1/_diag -maxdepth 1 -type f -name 'Worker_*.log' -exec grep -h -D skip -iE 'job.started|hook' {} +" 2>/dev/null | head -8 >> "$LOG"
   ssh "$ST" "$L stop -f $N; $L delete -f $N" >/dev/null 2>&1
-  # Audit: every job this one-job runner took must be a spike/agent-host merge_group run. Reads every run
-  # created since the clone started (all pages). Any failure to read GitHub counts as unproved: pause.
-  runs=$(gh api --paginate "repos/$R/actions/runs?per_page=100&created=>=$T0" --jq '.workflow_runs[] | "\(.id) \(.event) \(.head_branch)"' 2>>"$LOG") \
+  # Audit: every job this one-job runner took must be a spike/agent-host merge_group run. A job can be picked up from
+  # a run created up to a day before the clone started (and re-runs keep their creation time), so read every run
+  # created in the last 25 hours and updated since the clone started, all pages. If the runner finished normally but
+  # no job is found for it, or GitHub cannot be read, the result is unproved: pause.
+  since=$(date -u -v-25H -j -f %Y-%m-%dT%H:%M:%SZ "$T0" +%Y-%m-%dT%H:%M:%SZ)
+  runs=$(gh api --paginate "repos/$R/actions/runs?per_page=100&created=>=$since" --jq ".workflow_runs[] | select(.updated_at >= \"$T0\") | \"\(.id) \(.event) \(.head_branch)\"" 2>>"$LOG") \
     || { pause "Studio runner audit could not read runs after studio1-$N"; continue; }
-  bad=""
+  bad=""; found=0
   while read -r id ev br; do
     [ -n "$id" ] || continue
     j=$(gh api --paginate "repos/$R/actions/runs/$id/jobs?per_page=100&filter=all" --jq ".jobs[] | select(.runner_name == \"studio1-$N\") | .name" 2>>"$LOG") \
       || { bad="audit read failed for run $id"; break; }
     [ -z "$j" ] && continue
+    found=$((found+1))
     case "$ev|$br" in "merge_group|gh-readonly-queue/spike/agent-host/pr-"*) ;; *) bad="run $id ($ev on $br) job $j";; esac
   done <<< "$runs"
+  [ -z "$bad" ] && [ "$rc" = 0 ] && [ "$found" = 0 ] && bad="runner finished but no job for studio1-$N was found"
   [ -n "$bad" ] && pause "SECURITY: Studio runner studio1-$N audit failed: $bad"
+  [ -n "$bad" ] || log "$N audit: $found job(s), all merge-queue"
   sleep 5
 done

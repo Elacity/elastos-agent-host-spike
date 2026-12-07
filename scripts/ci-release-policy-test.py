@@ -2356,6 +2356,61 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("::error::This runner takes only spike/agent-host merge-queue jobs", result.stdout)
 
+    @unittest.skipIf(os.geteuid() == 0, "the shim hands root callers to the real sudo; check it as a normal user")
+    def test_studio_sudo_shim_runs_nothing(self):
+        """The runner's /usr/local/bin/sudo answers only Playwright's dependency request, and only when every
+        package is already installed; it never runs anything it is handed."""
+        shim = STUDIO_HOOK.parent / "sudo-shim.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "dpkg-query"
+            fake.write_text('#!/bin/bash\ncase "${@: -1}" in libnss3|libgtk-3-0) printf "install ok installed";; '
+                            '*) exit 1;; esac\n')
+            fake.chmod(0o755)
+            marker = Path(tmp) / "ran"
+            env = {"PATH": tmp + ":" + os.environ.get("PATH", "/usr/bin:/bin")}
+
+            def sudo(*args):
+                return subprocess.run(["bash", str(shim), *args], env=env, capture_output=True, text=True, timeout=30)
+
+            apt = "apt-get update && apt-get install -y --no-install-recommends "
+            ok = sudo("--", "sh", "-c", apt + "libnss3 libgtk-3-0")
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            refused = [("--", "sh", "-c", apt + "libnss3 missing-package"),
+                       ("--", "sh", "-c", apt + f"libnss3; touch {marker}"),
+                       ("--", "sh", "-c", f"touch {marker}"),
+                       ("sh", "-c", apt + "libnss3"),
+                       ("--", "sh", "-c", apt + "libnss3", "extra"),
+                       ("touch", str(marker)), ("-n", "true"), ("iptables", "-F"), ()]
+            for args in refused:
+                with self.subTest(args=args):
+                    self.assertEqual(sudo(*args).returncode, 1)
+            self.assertFalse(marker.exists(), "the sudo shim ran a command it was handed")
+
+    def test_studio_recipe_loop_and_files_agree(self):
+        """ci-runner.yaml embeds fence.sh and sudo-shim.sh verbatim, forwards no VM port to the Studio, and
+        slot-loop.sh pins the committed hook and shim by SHA-256."""
+        here = STUDIO_HOOK.parent
+        recipe = (here / "ci-runner.yaml").read_text()
+
+        def indent(text):
+            return "".join("    " + line if line.strip() else line for line in text.splitlines(True))
+
+        fence = indent((here / "fence.sh").read_text())
+        self.assertIn("  script: |\n" + fence, recipe)
+        self.assertTrue(recipe.endswith(fence), "the fence must be the last provision step")
+        self.assertIn("<<'SHIM'\n" + indent((here / "sudo-shim.sh").read_text()) + "    SHIM\n", recipe)
+        forwards = recipe[recipe.index("portForwards:"):recipe.index("provision:")]
+        for guest_ip in ('"0.0.0.0"', '"127.0.0.1"'):
+            self.assertIn(f"- guestIP: {guest_ip}\n  guestPortRange: [1, 65535]\n  proto: any\n  ignore: true\n",
+                          forwards)
+        self.assertEqual(forwards.count("ignore: true"), forwards.count("- guestIP"))
+        loop = (here / "slot-loop.sh").read_text()
+        for name, path in (("HOOK_SHA", STUDIO_HOOK), ("SHIM_SHA", here / "sudo-shim.sh")):
+            with self.subTest(pin=name):
+                self.assertIn(f"\n{name}={hashlib.sha256(path.read_bytes()).hexdigest()}\n", loop)
+        self.assertIn('< "$M/lockcheck.sh"', loop)
+        self.assertTrue((here / "lockcheck.sh").is_file())
+
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {
             "source-gate": ("source-gate", "ubuntu-24.04"),

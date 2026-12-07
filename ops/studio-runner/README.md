@@ -13,7 +13,8 @@ This folder holds reviewable copies of the host-side files that enforce that:
 | `slot-loop.sh` | on the orchestrator Mac | clones a fresh VM for each job, gives it a one-job registration, deletes it after, then audits which job ran |
 | `ci-runner.yaml` | Lima VM recipe on the Studio | the VM template: no host folders, no root for jobs, the fence applied at every boot |
 | `fence.sh` | inside the VM, at every boot (as the last provision step of `ci-runner.yaml`) | the egress fence: DNS to Lima's gateway and the internet only |
-| `sudo-shim.sh` | inside the VM as `/usr/local/bin/sudo` | gives jobs no root: it answers Playwright's dependency request only when every package is already installed, and runs nothing |
+| `sudo-shim.sh` | inside the VM as `/usr/local/bin/sudo` (embedded in `ci-runner.yaml`) | gives jobs no root: it answers Playwright's dependency request only when every package is already installed, and runs nothing |
+| `lockcheck.sh` | inside each fresh clone, as root, fed by `slot-loop.sh` | prints the values the pre-job lock check compares with its pins |
 
 **The live host files must match these copies. Update both together.** A
 change to either the live hook or this copy without the other is a bug.
@@ -58,14 +59,21 @@ A job reaches the Studio only if all of these let it through.
    answer connections the host opens to it, which is how `slot-loop.sh` drives
    it. **Jobs have no root**, so a job cannot lift the fence or change the hook:
    the template removes the runner's sudo rule, and `/usr/local/bin/sudo` is
-   `sudo-shim.sh`, which runs nothing. Before each job `slot-loop.sh` checks the
+   `sudo-shim.sh`, which runs nothing for a non-root caller (a root caller,
+   such as Lima's own boot steps, gets the real `sudo`, which gives root
+   nothing new). No VM port is forwarded to the Studio (`portForwards`
+   ignores every guest address, port and protocol). Before each job `slot-loop.sh` checks the
    fresh clone against pinned SHA-256 values: the hook file, the shim, the live
    fence rules (`iptables` and `ip6tables`), the hook line in the runner's
-   `.env`, no leftover runner registration, no extra sudo rule, and the
-   runner's groups. On any mismatch it deletes the clone, alerts and pauses.
+   `.env` (exactly one hook line), no leftover runner registration, no sudo
+   rule for the runner (`sudo -l`, which covers `/etc/sudoers` and every
+   group), and the runner in exactly the groups `kvm` and `runner`. On any mismatch it deletes the clone, alerts and pauses.
 4. **The post-job audit pauses the loop on any non-queue job.** After each job,
-   `slot-loop.sh` reads every workflow run created since the clone started (all
-   pages) and asks GitHub which job the one-job runner took. If it was not a
+   `slot-loop.sh` reads every workflow run created in the last 25 hours and
+   updated since the clone started (all pages; a job can come from a run
+   queued earlier, and re-runs keep their creation time) and asks GitHub which
+   job the one-job runner took. If the runner finished normally and no job is
+   found for it, that counts as unproved too. If it was not a
    `merge_group` run on a `gh-readonly-queue/spike/agent-host/` branch, or if
    GitHub cannot be read, the loop writes an alert and pauses itself (the
    `PAUSE` file) until a person looks.
