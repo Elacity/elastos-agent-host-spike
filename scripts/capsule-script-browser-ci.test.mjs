@@ -9,6 +9,8 @@ const job = workflow.split('  test-elastos:\n')[1].split('\n  test-capsules:')[0
 // prototype-agents feature suite and the B4-R rows run by exact name. Every other
 // Cargo test in the job reuses the workspace build.
 const PREBUILD = 'build the elastos-server lib-test alone';
+// Swap goes on before that pre-build: its one rustc peaks at 14.5 GB of the runner's 16 GB.
+const SWAP = 'add swap for the elastos-server lib-test compile';
 const separateSelections = [PREBUILD, 'cargo test with prototype-agents', 'B4-R named localhost decision tests'];
 const STEP = '\n      - ';
 const separateStep = step => separateSelections.some(name => step.startsWith(`name: ${name}\n`));
@@ -49,6 +51,12 @@ test('only the three named separate selections leave the shared build', () => {
     'the pre-build only compiles the lib-test, with no extra features, and runs nothing');
   assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf('run: cargo test --workspace --no-fail-fast'),
     'the pre-build runs before the workspace step');
+  const swap = job.split(STEP).filter(step => step.startsWith(`name: ${SWAP}\n`));
+  assert.equal(swap.length, 1, 'one swap step');
+  assert.match(swap[0], /sudo swapon /, 'the swap step turns swap on');
+  assert.doesNotMatch(swap[0], /cargo /, 'the swap step builds nothing');
+  assert.ok(job.indexOf(`name: ${SWAP}\n`) < job.indexOf(`name: ${PREBUILD}\n`),
+    'swap is on before the first lib-test compile');
   assert.throws(() => assertWorkspaceSelection(job), /reuse the workspace feature graph/);
   const renamed = job.replace('name: cargo test with prototype-agents\n', 'name: another feature suite\n');
   assert.notEqual(renamed, job);
