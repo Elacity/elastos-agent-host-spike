@@ -182,8 +182,8 @@ plant('release-refusal-ignored', 'execution::tests::coordinator_retirement_close
 
 # Each rejected-slot invariant has a separate, single-edit falsifier.
 plant('r33-hosted-prune', 'provider::registry::tests::r33_hosted_save_remove_refresh_prunes_last_local_offer', [edit(P+'engine_owner.rs',
-    '        if local_count > 0 && slots.is_empty() && offers.len() == local_count {',
-    '        if local_count > 0 && slots.is_empty() {')])
+    '        if !retiring && local_count > 0 && slots.is_empty() && offers.len() == local_count {',
+    '        if !retiring && local_count > 0 && slots.is_empty() {')])
 plant('r27-start-vacant-slot', 'provider::bridge::tests::r27_model_start_returns_rejected_offer_socket_to_vacant_pool', [edit(P+'bridge.rs',
     '            if !retained.contains_key(id) {',
     '            if false && !retained.contains_key(id) {')])

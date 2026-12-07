@@ -131,7 +131,8 @@
 # Measured with the unchanged filesystem counter; Git enumeration is user-forbidden.
 
 # +4: slice 3 round 4 grants inbound accept only at the validated engine socket.
-# The signed engine row and watcher fork authority stay unchanged. Measured 5 Dec 2026.
+# The signed engine row stays unchanged; the macOS watcher profile no longer grants
+# process-fork/exec (the watcher forks before installing its fence), which is stricter. Measured 5 Dec 2026.
 # +54: slice 3 round 6. The server unit-test harness re-execs itself as the
 # macOS watcher and uses the same report wait as Runtime's own debug tests.
 # The installed binary keeps the five-second report bound. Engine stop removes
