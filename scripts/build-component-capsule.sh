@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+CALLER_DIR="$PWD"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RAW_ROOT="$ROOT"
 ROOT="$(cd "$ROOT" && pwd -P)"
@@ -62,6 +63,47 @@ PY
 )"
 ENTRYPOINT="${BUILD_META%%$'\t'*}"
 BUS_CONTRACT="${BUILD_META#*$'\t'}"
+
+# Resolve caller-owned paths before the Bus v2 build enters its source workspace.
+caller_path() {
+    case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$CALLER_DIR" "$1" ;; esac
+}
+BUILD_HOME="$(python3 - <<'PYHOME'
+import os, pathlib, pwd
+for key in ("HOME", "CARGO_HOME"):
+    os.environ.get(key, "").encode("utf-8", errors="strict")
+home = os.environ.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir
+if not home:
+    raise SystemExit("HOME cannot be resolved")
+print(pathlib.Path(home).resolve())
+PYHOME
+)"
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    export HOME="$BUILD_HOME"
+    CARGO_HOME="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' \
+        "$(caller_path "${CARGO_HOME:-$BUILD_HOME/.cargo}")")"
+    export CARGO_HOME
+    for variable in CARGO_BIN RUSTC_BIN RUNTIME ELASTOS; do
+        value="${!variable:-}"
+        if [[ "$value" == */* ]]; then
+            printf -v "$variable" '%s' "$(caller_path "$value")"
+        fi
+    done
+    for variable in RUNTIME ELASTOS; do
+        if [[ "${!variable+x}" == x ]]; then
+            value="${!variable}"
+            [[ -n "$value" && -f "$value" && -x "$value" ]] || {
+                echo "$variable must name an executable builder" >&2; exit 1;
+            }
+        fi
+    done
+    for variable in COMPONENT_CAPSULE_OUT_DIR CARGO_TARGET_DIR; do
+        value="${!variable:-}"
+        if [[ -n "$value" ]]; then
+            printf -v "$variable" '%s' "$(caller_path "$value")"
+        fi
+    done
+fi
 
 # Bus v1 callers select guest features through RUSTFLAGS. Bus v2 owns its flags.
 CALLER_RUSTFLAGS="${RUSTFLAGS:-}"
@@ -167,6 +209,9 @@ for root in roots:
         root.relative_to(workspace)
     except ValueError:
         needs_staging = True
+import os
+source_root = os.path.commonpath([str(root) for root in roots])
+pathlib.Path(sys.argv[1]).with_name("source-root").write_text(source_root)
 print("yes" if needs_staging else "no")
 PYMETA
     )"
@@ -183,13 +228,32 @@ PYMETA
     fi
 fi
 BUILD_SOURCE_ROOT="$ROOT"
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    BUILD_SOURCE_ROOT="$(cat "$BUILD_ROOT/source-root")"
+fi
 if [[ "$STAGED_CAPSULE_DIR" != "$CAPSULE_DIR" ]]; then
     BUILD_SOURCE_ROOT="$BUILD_ROOT/source"
 fi
 
-RUST_SYSROOT="$($RUSTC_BIN --print sysroot)"
-REMAP_FLAGS="--remap-path-prefix=$HOME=/home/builder"
-REMAP_FLAGS+=" --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+RUST_SYSROOT="$("$RUSTC_BIN" --print sysroot)"
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    python3 - "$BUILD_SOURCE_ROOT" "$BUILD_HOME" "$CARGO_HOME" "$RUST_SYSROOT" <<'PYREMAP'
+import pathlib, sys, tempfile
+paths = sys.argv[1:]
+for path in paths:
+    if not path or "=" in path or "\x1f" in path:
+        raise SystemExit("remap path cannot be encoded")
+source = pathlib.Path(paths[0]).resolve()
+for protected in paths[1:] + [tempfile.gettempdir()]:
+    try:
+        pathlib.Path(protected).resolve().relative_to(source)
+    except ValueError:
+        continue
+    raise SystemExit("source root is too broad to remap")
+PYREMAP
+fi
+REMAP_FLAGS="--remap-path-prefix=$BUILD_HOME=/home/builder"
+REMAP_FLAGS+=" --remap-path-prefix=${CARGO_HOME:-$BUILD_HOME/.cargo}=/cargo"
 REMAP_FLAGS+=" --remap-path-prefix=$BUILD_SOURCE_ROOT=/src/elastos-runtime"
 REMAP_FLAGS+=" --remap-path-prefix=$RUST_SYSROOT=/rust"
 
@@ -204,14 +268,21 @@ else
 fi
 CAPSULE_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/capsule}"
 if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
-    cd "$STAGED_CAPSULE_DIR"
-fi
+    ENCODED_FLAGS="--remap-path-prefix=$BUILD_HOME=/home/builder"$'\x1f'
+    ENCODED_FLAGS+="--remap-path-prefix=$CARGO_HOME=/cargo"$'\x1f'
+    ENCODED_FLAGS+="--remap-path-prefix=$BUILD_SOURCE_ROOT=/src/elastos-runtime"$'\x1f'
+    ENCODED_FLAGS+="--remap-path-prefix=$RUST_SYSROOT=/rust"
+    (cd "$STAGED_CAPSULE_DIR" &&
+        CARGO_ENCODED_RUSTFLAGS="$ENCODED_FLAGS" CARGO_TARGET_DIR="$CAPSULE_TARGET_DIR" "$CARGO_BIN" build \
+            --locked --manifest-path "$STAGED_CAPSULE_DIR/Cargo.toml" --lib --target "$TARGET" --release)
+else
 RUSTFLAGS="$GUEST_RUSTFLAGS" CARGO_TARGET_DIR="$CAPSULE_TARGET_DIR" "$CARGO_BIN" build \
     --locked \
     --manifest-path "$STAGED_CAPSULE_DIR/Cargo.toml" \
     --lib \
     --target "$TARGET" \
     --release
+fi
 
 CORE_WASM="$CAPSULE_TARGET_DIR/$TARGET/release/$TARGET_NAME.wasm"
 [[ -f "$CORE_WASM" ]] || { echo "missing built core module $CORE_WASM" >&2; exit 1; }
@@ -219,6 +290,21 @@ CORE_WASM="$CAPSULE_TARGET_DIR/$TARGET/release/$TARGET_NAME.wasm"
 # Production builds write beside the sources. A test sets this so `cargo test`
 # can componentize without rewriting the source tree.
 OUT_DIR="${COMPONENT_CAPSULE_OUT_DIR:-$CAPSULE_DIR}"
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    python3 - "$OUT_DIR" "$ENTRYPOINT" <<'PYOUTPUT'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+cursor = root
+for part in pathlib.PurePosixPath(sys.argv[2]).parts:
+    cursor = cursor / part
+    if cursor.is_symlink():
+        raise SystemExit("component entrypoint crosses a symlink")
+    try:
+        cursor.resolve().relative_to(root)
+    except ValueError:
+        raise SystemExit("component entrypoint leaves the output directory")
+PYOUTPUT
+fi
 mkdir -p "$OUT_DIR/$(dirname "$ENTRYPOINT")"
 COMPONENTIZE_ARGS=("$CORE_WASM" "$OUT_DIR/$ENTRYPOINT")
 if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
@@ -230,7 +316,7 @@ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/componentize}" "$CARGO_BIN" ru
     --manifest-path "$ROOT/elastos/tools/componentize/Cargo.toml" \
     -- "${COMPONENTIZE_ARGS[@]}"
 
-python3 - "$OUT_DIR/$ENTRYPOINT" "$ROOT" "$HOME" "${CARGO_HOME:-$HOME/.cargo}" "$RUST_SYSROOT" "$CAPSULE_DIR" "$BUILD_SOURCE_ROOT" "$RAW_ROOT" "$RAW_CAPSULE_DIR" "$BUILD_ROOT/metadata.json" <<'PY'
+python3 - "$OUT_DIR/$ENTRYPOINT" "$ROOT" "$BUILD_HOME" "${CARGO_HOME:-$BUILD_HOME/.cargo}" "$RUST_SYSROOT" "$CAPSULE_DIR" "$BUILD_SOURCE_ROOT" "$RAW_ROOT" "$RAW_CAPSULE_DIR" "$CAPSULE_TARGET_DIR" "$BUILD_ROOT/metadata.json" <<'PY'
 import hashlib
 import pathlib
 import sys

@@ -128,6 +128,19 @@ ALLOWED_CHANNELS=(
 
 # Navigate to project root; relative CLI paths belong to the original caller.
 PUBLISH_CALLER_DIR="$PWD"
+# Build paths belong to the caller, including in native-build subshells.
+for build_path in CARGO_HOME CARGO_TARGET_DIR RUNTIME ELASTOS; do
+    build_value="${!build_path:-}"
+    if [[ -n "$build_value" && "$build_value" != /* ]]; then
+        case "$build_path:$build_value" in
+            RUNTIME:*|ELASTOS:*)
+                [[ "$build_value" == */* ]] || continue ;;
+        esac
+        printf -v "$build_path" '%s/%s' "$PUBLISH_CALLER_DIR" "$build_value"
+        export "$build_path"
+    fi
+done
+unset build_path build_value
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # ── Help ──────────────────────────────────────────────────────────────
@@ -171,9 +184,30 @@ default_elastos_data_dir() {
         return
     fi
     (
-        # The publisher enters the repository root before defining helpers.
+        # Resolve the caller's Home before consulting the installer's path policy.
+        local resolved_home
+        resolved_home="$(python3 - "${PUBLISH_CALLER_DIR:-$PWD}" <<'PYHOME'
+import os, pathlib, pwd, sys
+home = os.environ.get("HOME")
+if not home:
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        home = ""
+if not home:
+    raise SystemExit("HOME cannot be resolved")
+try:
+    home.encode("utf-8", errors="strict")
+except UnicodeEncodeError:
+    raise SystemExit("HOME is not UTF-8")
+path = pathlib.Path(home)
+if not path.is_absolute():
+    path = pathlib.Path(sys.argv[1]) / path
+print(path.resolve())
+PYHOME
+        )"
         source scripts/install.sh
-        installer_data_dir "$HOME" "${XDG_DATA_HOME:-}"
+        installer_data_dir "$resolved_home" "${XDG_DATA_HOME:-}"
     )
 }
 
@@ -690,9 +724,24 @@ stage_wasm_capsule() {
             elastos:bus@2.0.0)
                 builder="${RUNTIME:-${ELASTOS:-}}"
                 [[ -n "$builder" && -f "$builder" && -x "$builder" ]] || die "Bus v2 build requires an executable RUNTIME or ELASTOS"
-                "$builder" build-capsule "$capsule_dir" >&2 || return
+                (
+                    if [[ -n "${RELEASE_HOST_TMPDIR:-}" ]]; then
+                        export TMPDIR="$RELEASE_HOST_TMPDIR"
+                    else
+                        unset TMPDIR
+                    fi
+                    "$builder" build-capsule "$capsule_dir" >&2
+                ) || return
                 ;;
-            elastos:bus@v1) scripts/build-component-capsule.sh "$capsule_dir" >&2 || return ;;
+            elastos:bus@v1)
+                (
+                    if [[ -n "${RELEASE_HOST_TMPDIR:-}" ]]; then
+                        export TMPDIR="$RELEASE_HOST_TMPDIR"
+                    else
+                        unset TMPDIR
+                    fi
+                    scripts/build-component-capsule.sh "$capsule_dir" >&2
+                ) || return ;;
             *) die "${capsule_name} uses unsupported bus_contract '${bus_contract:-unset}'" ;;
         esac
     elif [[ "$runtime_abi" == "elastos.runtime-projection/v1" ]]; then
@@ -1662,6 +1711,7 @@ if [[ -n "$PREVIEW_PLATFORM" ]]; then
         || die "--preview-platform ${PREVIEW_PLATFORM} requires exactly one --platform-input ${PREVIEW_PLATFORM}=DIR"
     PREVIEW_ARGS=(--preview-platform "$PREVIEW_PLATFORM")
 fi
+RELEASE_HOST_TMPDIR="${TMPDIR:-}"
 TMPDIR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR"' EXIT
 PREPARED_INPUT_ROOT=""

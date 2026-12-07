@@ -85,6 +85,157 @@ else:
                                          str(ROOT / capsule)], cwd=scratch, env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_bus_v2_caller_paths_home_and_encoded_flags(self):
+        for home, relative, linked_output in ((None, True, False), ("", True, False), ("home with spaces", True, False), (None, False, False), ("", False, False), ("home with spaces", False, False), (None, True, True)):
+            with self.subTest(home=home, relative=relative, linked_output=linked_output), tempfile.TemporaryDirectory() as tmp:
+                scratch = Path(tmp).resolve()
+                (scratch / "cache-parent").mkdir()
+                stub = scratch / "cargo"
+                stub.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+manifest = pathlib.Path(args[args.index('--manifest-path') + 1])
+caller = pathlib.Path(os.environ['EXPECTED_CWD'])
+if os.environ.get('CARGO_HOME') != str(caller / 'cache'):
+    sys.exit('relative CARGO_HOME changed identity')
+if args[0] == 'metadata':
+    if '--no-deps' not in args and '--filter-platform' not in args:
+        sys.exit('missing platform filter')
+    print(json.dumps({'workspace_root': str(manifest.parent), 'packages': [
+        {'id': 'app', 'source': None, 'manifest_path': str(manifest),
+         'targets': [{'crate_types': ['cdylib'], 'name': 'guest'}]}],
+        'resolve': {'root': 'app', 'nodes': [{'id': 'app', 'dependencies': []}]}}))
+elif args[0] == 'build':
+    flags = os.environ.get('CARGO_ENCODED_RUSTFLAGS', '').split(chr(31))
+    if len(flags) != 4 or os.environ.get('RUSTFLAGS'):
+        sys.exit('Bus v2 needs four encoded remaps')
+    if flags[2] != '--remap-path-prefix=' + str(manifest.parent) + '=/src/elastos-runtime':
+        sys.exit('unstaged workspace remap missing')
+    if os.environ['CARGO_TARGET_DIR'] != str(caller / 'target'):
+        sys.exit('relative target moved')
+    core = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'wasm32-unknown-unknown/release/guest.wasm'
+    core.parent.mkdir(parents=True, exist_ok=True)
+    core.write_bytes(b'guest')
+elif args[0] == 'run':
+    if pathlib.Path.cwd() != caller:
+        sys.exit('componentize changed caller cwd')
+    core, component, contract = args[args.index('--') + 1:]
+    pathlib.Path(component).write_bytes(pathlib.Path(core).read_bytes())
+''')
+                stub.chmod(0o755)
+                rustc = scratch / "rustc"
+                rustc.write_text('#!/bin/sh\nprintf "%s\\n" "/tool chain"\n')
+                rustc.chmod(0o755)
+                env = dict(os.environ, CARGO_BIN="./cargo", RUSTC_BIN="./rustc",
+                           CARGO_HOME="cache-parent/../cache", CARGO_TARGET_DIR="target",
+                           COMPONENT_CAPSULE_OUT_DIR="out", EXPECTED_CWD=str(scratch))
+                if not relative:
+                    for key in ("CARGO_BIN", "RUSTC_BIN", "CARGO_HOME", "CARGO_TARGET_DIR", "COMPONENT_CAPSULE_OUT_DIR"):
+                        env[key] = str(scratch / env[key])
+                env.pop("HOME", None)
+                if home is not None:
+                    env["HOME"] = str(scratch / home) if home else ""
+                if linked_output:
+                    (scratch / "out").mkdir()
+                    (scratch / "victim").write_bytes(b"keep")
+                    (scratch / "out/documents.component.wasm").symlink_to(scratch / "victim")
+                result = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"),
+                                         str(ROOT / "capsules/documents")], cwd=scratch, env=env,
+                                        capture_output=True, text=True)
+                if linked_output:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("entrypoint", result.stderr)
+                    self.assertEqual((scratch / "victim").read_bytes(), b"keep")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((scratch / 'out/documents.component.wasm').read_bytes(), b'guest')
+
+    def test_explicit_invalid_bus_v2_builder_is_refused(self):
+        for variable in ("RUNTIME", "ELASTOS"):
+            env = dict(os.environ, CARGO_BIN="/usr/bin/false", **{variable: "/absent-builder"})
+            result = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"),
+                str(ROOT / "capsules/documents")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("must name an executable builder", result.stderr)
+
+    def test_bus_v2_source_remap_keeps_cargo_cache_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "cargo"
+            stub.write_text('''#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+if args[0] != 'metadata':
+    sys.exit('unsafe guest build reached')
+manifest = pathlib.Path(args[args.index('--manifest-path') + 1])
+print(json.dumps({'workspace_root': str(manifest.parent), 'packages': [
+    {'id': 'app', 'source': None, 'manifest_path': str(manifest),
+     'targets': [{'crate_types': ['cdylib'], 'name': 'guest'}]}],
+    'resolve': {'root': 'app', 'nodes': [{'id': 'app', 'dependencies': []}]}}))
+''')
+            stub.chmod(0o755)
+            env = dict(os.environ, CARGO_BIN=str(stub),
+                       CARGO_HOME=str(ROOT / "capsules/documents/uncreated-cache"))
+            result = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"),
+                str(ROOT / "capsules/documents")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("source root is too broad to remap", result.stderr)
+
+    def test_bus_v1_unset_or_empty_home_has_a_real_remap(self):
+        for home in (None, ""):
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                stub = Path(tmp) / "cargo"
+                stub.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if args[0] == 'metadata':
+    manifest = pathlib.Path(args[args.index('--manifest-path') + 1])
+    print(json.dumps({'packages': [{'manifest_path': str(manifest), 'source': None,
+        'targets': [{'crate_types': ['cdylib'], 'name': 'guest'}]}]}))
+else:
+    if '--remap-path-prefix==' in os.environ['RUSTFLAGS']:
+        sys.exit('empty home remap reached guest')
+    sys.exit('home remap resolved')
+''')
+                stub.chmod(0o755)
+                env = dict(os.environ, CARGO_BIN=str(stub))
+                env.pop("HOME", None)
+                if home is not None:
+                    env["HOME"] = home
+                result = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"),
+                    str(ROOT / "lab/agent-conformance/probe")], env=env, capture_output=True, text=True)
+                self.assertIn("home remap resolved", result.stderr)
+
+    def test_parity_refuses_six_identical_unexpected_components(self):
+        import importlib.util
+        from unittest.mock import patch
+        import sys
+        spec = importlib.util.spec_from_file_location("component_parity", ROOT / "scripts/build-component-parity-test.py")
+        parity = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(parity)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            source = base / "source"
+            (source / "scripts").mkdir(parents=True)
+            (source / "capsules/documents").mkdir(parents=True)
+            (source / "capsules/documents/capsule.json").write_text("{}")
+            writer = "import pathlib,sys\np=pathlib.Path(sys.argv[-1])/'documents.component.wasm'\np.write_bytes(b'unexpected identical component')\n"
+            runtime = base / "runtime"
+            runtime.write_text("#!/usr/bin/env python3\n" + writer)
+            runtime.chmod(0o755)
+            (source / "scripts/build-component-capsule.sh").write_text(
+                'python3 - "$1" <<\'PY\'\n' + writer + 'PY\n')
+            def output(command, **kwargs):
+                if command[0] == "git":
+                    return b"scripts/build-component-capsule.sh\0capsules/documents/capsule.json\0"
+                self.assertEqual(command, ["rustc", "--version", "--verbose"])
+                self.assertEqual(kwargs.get("env", {}).get("RUSTUP_AUTO_INSTALL"), "0")
+                return "rustc 1.95.0 (59807616e 2026-04-14)\nhost: aarch64-apple-darwin\n"
+            with patch.object(parity, "ROOT", source), patch.object(sys, "argv",
+                    ["parity", "--runtime", str(runtime)]), patch.object(
+                    parity.subprocess, "check_output", side_effect=output):
+                with self.assertRaisesRegex(AssertionError, "unexpected Documents identity"):
+                    parity.main()
+
     def test_all_cargo_calls_inherit_policy(self):
         source = (ROOT / "scripts/build-component-capsule.sh").read_text()
         self.assertNotIn("--offline", source)

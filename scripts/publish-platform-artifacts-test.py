@@ -146,6 +146,42 @@ def served_view(files):
 
 
 class PlatformArtifactExportTest(unittest.TestCase):
+    def test_sourcing_resolves_caller_owned_build_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            caller = Path(directory).resolve()
+            paths = {"CARGO_HOME": "cache", "CARGO_TARGET_DIR": "target",
+                     "RUNTIME": "./runtime", "ELASTOS": "./elastos"}
+            env = dict(os.environ, **paths, TEST_PUBLISHER=str(PUBLISHER))
+            result = subprocess.run(["bash", "-euc", 'source "$TEST_PUBLISHER"; '
+                'python3 -c \'import json, os; print(json.dumps({k: os.environ[k] for k in '
+                '("CARGO_HOME", "CARGO_TARGET_DIR", "RUNTIME", "ELASTOS")}))\''],
+                cwd=caller, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for key, value in json.loads(result.stdout).items():
+                with self.subTest(path=key):
+                    self.assertEqual(Path(value), caller / paths[key], key)
+
+    def test_default_data_directory_resolves_missing_and_relative_home(self):
+        import pwd
+        account = pwd.getpwuid(os.getuid()).pw_dir
+        with tempfile.TemporaryDirectory() as directory:
+            caller = Path(directory).resolve()
+            base_env = {key: value for key, value in os.environ.items()
+                        if key not in ("HOME", "ELASTOS_HOST_DATA_DIR", "ELASTOS_DATA_DIR")}
+            base_env["TEST_PUBLISHER"] = str(PUBLISHER)
+            command = ["bash", "-euc", 'source "$TEST_PUBLISHER"; default_elastos_data_dir']
+            baseline = subprocess.run(command, cwd=caller, env=dict(base_env, HOME=account),
+                                      capture_output=True, text=True)
+            self.assertEqual(baseline.returncode, 0, baseline.stderr)
+            for home in (None, "", os.path.relpath(account, caller)):
+                with self.subTest(home=home):
+                    env = dict(base_env)
+                    if home is not None:
+                        env["HOME"] = home
+                    result = subprocess.run(command, cwd=caller, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, baseline.stdout)
+
     def test_source_provider_metadata_archives_pass_admission(self):
         repo = PUBLISHER.parent.parent
         external = json.loads((repo / "components.json").read_text())["external"]

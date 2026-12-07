@@ -145,6 +145,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 STAGING="$WORK_DIR/output"
+RELEASE_HOST_TMPDIR="${TMPDIR:-}"
 TMPDIR="$WORK_DIR/build"
 mkdir -p "$STAGING/artifacts" "$TMPDIR"
 [[ -z "$(git status --porcelain --untracked-files=normal)" ]] || die "Temporary output must be outside the checkout or ignored by Git"

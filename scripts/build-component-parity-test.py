@@ -16,13 +16,28 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+# Pin the starting candidate's bytes on its recorded compiler. Owner acceptance
+# of this identity is a separate release gate; another host supplies its reviewed pin.
+STARTING_CANDIDATE_SHA256 = "c65d302eac4a954510fe5e7000c8b162ce7f8d582a0cfdc2a3e09426a81ee80c"
+BASELINE_RUSTC = "rustc 1.95.0 (59807616e 2026-04-14)"
+BASELINE_HOST = "host: aarch64-apple-darwin"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", type=Path, default=ROOT / "elastos/target/debug/elastos")
     parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--expected-sha256", help="Reviewed Documents identity for another compiler/host")
     args = parser.parse_args()
+    compiler = subprocess.check_output(["rustc", "--version", "--verbose"], text=True,
+                                       env=dict(os.environ, RUSTUP_AUTO_INSTALL="0"))
+    expected = args.expected_sha256
+    if expected is None:
+        assert compiler.splitlines()[0] == BASELINE_RUSTC and BASELINE_HOST in compiler.splitlines(), (
+            "this compiler needs a reviewed --expected-sha256 baseline")
+        expected = STARTING_CANDIDATE_SHA256
+    if len(expected) != 64 or any(ch not in "0123456789abcdef" for ch in expected):
+        parser.error("--expected-sha256 must be a lowercase SHA-256 digest")
     runtime = args.runtime.resolve(strict=True)
     files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
     env = dict(os.environ, CARGO_NET_OFFLINE="true", RUNTIME=str(runtime), CARGO_INCREMENTAL="0")
@@ -65,7 +80,9 @@ def main():
                 for path in (checkout, checkout.resolve()):
                     assert str(path).encode() not in data, f"{name} leaked {path}"
                 hashes[name] = hashlib.sha256(data).hexdigest()
-                receipts.append({"name": name, "command": command, "sha256": hashes[name], "bytes": len(data)})
+                assert hashes[name] == expected, ("unexpected Documents identity", name, hashes[name], expected)
+                receipts.append({"name": name, "command": command, "sha256": hashes[name],
+                                 "expected_sha256": expected, "rustc": compiler, "bytes": len(data)})
                 if args.evidence:
                     (args.evidence / f"documents-{name}-r5c.component.wasm").write_bytes(data)
             finally:

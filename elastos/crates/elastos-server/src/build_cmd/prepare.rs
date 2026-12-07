@@ -52,12 +52,13 @@ pub fn stage(
     let home = super::home_folder()?;
     let protected = [
         PathBuf::from(&home),
-        PathBuf::from(super::cargo_home_for(&home)),
+        PathBuf::from(super::cargo_home_for(&home)?),
         std::env::temp_dir(),
     ];
     let destination = destination
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("missing build parent"))?
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
         .canonicalize()?
         .join(
             destination
@@ -417,6 +418,10 @@ impl CopyBudget {
             match part {
                 std::path::Component::ParentDir => {
                     normalized.pop();
+                    anyhow::ensure!(
+                        normalized.starts_with(root),
+                        "Rust source reference leaves the source root"
+                    );
                 }
                 std::path::Component::Normal(part) => {
                     normalized.push(part);
@@ -503,8 +508,13 @@ fn rust_tokens(text: &str) -> anyhow::Result<Vec<String>> {
             let literal = serde_json::from_str::<String>(&text[start..i])
                 .unwrap_or_else(|_| text[start + 1..i - 1].to_owned());
             tokens.push(format!("\"{literal}"));
-        } else if bytes[i] == b'r' && bytes.get(i + 1).is_some_and(|b| *b == b'#' || *b == b'"') {
-            let start = i + 1;
+        } else if (bytes[i] == b'r' && bytes.get(i + 1).is_some_and(|b| *b == b'#' || *b == b'"'))
+            || (matches!(bytes[i], b'b' | b'c')
+                && bytes.get(i + 1) == Some(&b'r')
+                && bytes.get(i + 2).is_some_and(|b| *b == b'#' || *b == b'"'))
+        {
+            let prefixed = bytes[i] != b'r';
+            let start = i + if prefixed { 2 } else { 1 };
             let mut quote = start;
             while bytes.get(quote) == Some(&b'#') {
                 quote += 1;
@@ -519,7 +529,11 @@ fn rust_tokens(text: &str) -> anyhow::Result<Vec<String>> {
             let offset = text[body..]
                 .find(&end)
                 .ok_or_else(|| anyhow::anyhow!("unterminated raw Rust string"))?;
-            tokens.push(format!("\"{}", &text[body..body + offset]));
+            if prefixed {
+                tokens.push("opaque-literal".into());
+            } else {
+                tokens.push(format!("\"{}", &text[body..body + offset]));
+            }
             i = body + offset + end.len();
         } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
@@ -932,6 +946,58 @@ mod tests {
     }
 
     #[test]
+    fn raw_byte_and_c_strings_are_opaque() {
+        for prefix in ["b", "c", ""] {
+            let text = format!("{prefix}r#\"\\\"#; include_str!(\"kept.txt\")");
+            let tokens = rust_tokens(&text).unwrap();
+            assert_eq!(
+                tokens
+                    .iter()
+                    .filter(|token| *token == "include_str")
+                    .count(),
+                1
+            );
+            assert!(tokens.contains(&"\"kept.txt".to_owned()));
+        }
+    }
+
+    #[test]
+    fn bare_relative_staging_destination_uses_caller_directory() {
+        with_fixture_home(
+            "build_cmd::prepare::tests::bare_relative_staging_destination_uses_caller_directory",
+            || {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().canonicalize().unwrap().join("checkout");
+                let app = root.join("app");
+                let dep = root.join("dep");
+                write_crate(&app, "app", "[workspace]", "");
+                write_crate(&dep, "dep", "[workspace]", "");
+                std::fs::write(app.join("Cargo.lock"), "version = 4\n").unwrap();
+                std::env::set_current_dir(temp.path()).unwrap();
+                assert_eq!(
+                    stage(&app, &app, &[app.clone(), dep], Path::new("source")).unwrap(),
+                    temp.path().canonicalize().unwrap().join("source/app")
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn reference_cannot_dip_above_root_then_reenter() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("data"), "kept").unwrap();
+        assert!(CopyBudget::default()
+            .copy_reference(
+                &root.join("../root/data"),
+                &root,
+                &temp.path().join("staged")
+            )
+            .is_err());
+    }
+
+    #[test]
     fn referenced_sources_refuse_escapes_and_symlinks() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
@@ -1052,6 +1118,7 @@ mod tests {
                 super::super::remap_prefix(base.to_str().unwrap(), super::super::REMAP_SOURCE_ROOT)
                     .unwrap();
             let output = super::super::cargo(base)
+                .unwrap()
                 .args([
                     "build",
                     "--offline",

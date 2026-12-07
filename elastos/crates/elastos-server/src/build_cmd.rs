@@ -21,7 +21,23 @@ pub fn prepare_from_metadata(
     metadata: &Path,
     destination: &Path,
 ) -> anyhow::Result<PathBuf> {
-    let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(metadata)?)?;
+    use std::io::Read;
+    const LIMIT: u64 = 16 << 20;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(metadata)?;
+    let info = file.metadata()?;
+    anyhow::ensure!(info.is_file(), "metadata must be a regular file");
+    anyhow::ensure!(info.len() <= LIMIT, "metadata exceeds 16 MiB");
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= LIMIT, "metadata exceeds 16 MiB");
+    let metadata: serde_json::Value = serde_json::from_slice(&bytes)?;
     let (workspace, roots) = reachable_local_roots(capsule, &metadata)?;
     prepare::stage(capsule, &workspace, &roots, destination)
 }
@@ -140,6 +156,8 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     }
     let (rustflags, paths) = remap_rustflags()?;
     let (mut rustflags, mut paths) = remap_local_roots(rustflags, paths, &local_roots)?;
+    paths.path_dep_roots.push(path_text(&target_dir)?);
+    let workspace = workspace.canonicalize()?;
     let source = target_dir.join("source");
     if local_roots.iter().any(|root| !root.starts_with(&workspace)) {
         anyhow::ensure!(
@@ -158,7 +176,7 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
         rustflags = flags.join("\u{1f}");
         paths.path_dep_roots.push(path_text(&source)?);
     }
-    let built = cargo(&build_dir)
+    let built = cargo(&build_dir)?
         .args([
             "build",
             "--locked",
@@ -556,7 +574,7 @@ impl Drop for RemoveFile<'_> {
 
 fn one_cdylib(dir: &Path) -> anyhow::Result<(String, Vec<PathBuf>, PathBuf)> {
     let manifest = dir.join("Cargo.toml").canonicalize()?;
-    let output = cargo(dir)
+    let output = cargo(dir)?
         .args([
             "metadata",
             "--no-deps",
@@ -604,12 +622,14 @@ fn one_cdylib(dir: &Path) -> anyhow::Result<(String, Vec<PathBuf>, PathBuf)> {
     // Full resolution needs a lockfile. Keep the no-lock build failure intact,
     // while preventing metadata from creating or changing a lockfile.
     if Path::new(workspace).join("Cargo.lock").is_file() {
-        let output = cargo(dir)
+        let output = cargo(dir)?
             .args([
                 "metadata",
                 "--format-version",
                 "1",
                 "--locked",
+                "--filter-platform",
+                TARGET,
                 "--manifest-path",
             ])
             .arg(&manifest)
@@ -632,8 +652,12 @@ fn one_cdylib(dir: &Path) -> anyhow::Result<(String, Vec<PathBuf>, PathBuf)> {
     Ok((name, roots, PathBuf::from(workspace)))
 }
 
-fn cargo(dir: &Path) -> Command {
+fn cargo(dir: &Path) -> anyhow::Result<Command> {
     let mut command = Command::new("cargo");
+    let home = home_folder()?;
+    command
+        .env("HOME", &home)
+        .env("CARGO_HOME", cargo_home_for(&home)?);
     command
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -643,7 +667,7 @@ fn cargo(dir: &Path) -> Command {
         .env_remove("CARGO_BUILD_RUSTFLAGS")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER");
-    command
+    Ok(command)
 }
 
 /// The four `--remap-path-prefix` flags from `scripts/build-component-capsule.sh`,
@@ -668,7 +692,7 @@ fn remap_rustflags_with(
     resolve_home: impl FnOnce() -> anyhow::Result<String>,
 ) -> anyhow::Result<(String, RemapPaths)> {
     let home = resolve_home()?;
-    let cargo_home = cargo_home_for(&home);
+    let cargo_home = cargo_home_for(&home)?;
     let paths = RemapPaths {
         home,
         cargo_home,
@@ -725,7 +749,8 @@ fn remap_local_roots(
         .map(|root| root.canonicalize())
         .collect::<Result<Vec<_>, _>>()?;
     let common = prepare::common_ancestor(&canonical)?;
-    let protected = [&paths.home, &paths.cargo_home, &paths.sysroot];
+    let temp_dir = path_text(&std::env::temp_dir())?;
+    let protected = [&paths.home, &paths.cargo_home, &paths.sysroot, &temp_dir];
     let safe = common
         .components()
         .any(|part| matches!(part, Component::Normal(_)))
@@ -825,31 +850,101 @@ fn check_no_host_paths_for_capsule(
             anyhow::bail!("component contains an unremapped host path: {label}");
         }
     }
+    for prefix in [
+        &paths.home,
+        &paths.cargo_home,
+        &paths.source_root,
+        &paths.sysroot,
+    ]
+    .into_iter()
+    .chain(paths.path_dep_roots.iter())
+    .chain(paths.checkout_root.iter())
+    {
+        if let Ok(path) = resolved_parent(Path::new(prefix)) {
+            let path = path_text(&path)?;
+            if !path.is_empty()
+                && path != "/"
+                && !under_remap_destination(&path)
+                && memchr::memmem::find(component, path.as_bytes()).is_some()
+            {
+                anyhow::bail!("component contains an unremapped canonical host path");
+            }
+        }
+    }
     Ok(())
 }
 
-fn env_text(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|value| !value.is_empty())
+fn cargo_home_for(home: &str) -> anyhow::Result<String> {
+    let value = match std::env::var("CARGO_HOME") {
+        Ok(value) => Some(value).filter(|value| !value.is_empty()),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("CARGO_HOME is not UTF-8"),
+    };
+    cargo_home_for_with(home, value)
 }
 
-fn cargo_home_for(home: &str) -> String {
-    cargo_home_for_with(home, env_text("CARGO_HOME"))
+fn cargo_home_for_with(home: &str, cargo_home: Option<String>) -> anyhow::Result<String> {
+    let path = cargo_home
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(home).join(".cargo"));
+    // A caller-relative cache keeps its identity when Cargo changes directory.
+    path_text(&resolved_parent(&path)?)
 }
 
-fn cargo_home_for_with(home: &str, cargo_home: Option<String>) -> String {
-    cargo_home.unwrap_or_else(|| {
-        Path::new(home)
-            .join(".cargo")
-            .to_string_lossy()
-            .into_owned()
-    })
+/// Resolve existing ancestors even when the protected leaf has yet to be made.
+fn resolved_parent(path: &Path) -> anyhow::Result<PathBuf> {
+    resolved_parent_at(path, 0)
+}
+
+fn resolved_parent_at(path: &Path, links: usize) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(links < 32, "protected path has too many symlinks");
+    let path = std::path::absolute(path)?;
+    let mut existing = path.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(mut resolved) => {
+                for part in suffix.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(lexical_normal(&resolved));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(existing) {
+                    Ok(info) if info.file_type().is_symlink() => {
+                        let target = std::fs::read_link(existing)?;
+                        let target = if target.is_absolute() {
+                            target
+                        } else {
+                            existing
+                                .parent()
+                                .ok_or_else(|| anyhow::anyhow!("missing symlink parent"))?
+                                .join(target)
+                        };
+                        let mut resolved = resolved_parent_at(&target, links + 1)?;
+                        for part in suffix.iter().rev() {
+                            resolved.push(part);
+                        }
+                        return Ok(lexical_normal(&resolved));
+                    }
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(error.into())
+                    }
+                    _ => {}
+                }
+                suffix.push(existing.components().next_back().ok_or(error)?.as_os_str());
+                existing = existing
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("missing existing ancestor"))?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 fn is_protected_ancestor(common: &Path, protected: &Path) -> bool {
-    protected.starts_with(common)
-        || protected
-            .canonicalize()
-            .is_ok_and(|path| path.starts_with(common))
+    resolved_parent(protected).map_or(true, |path| path.starts_with(common))
 }
 
 /// Folder the path remap starts from.
@@ -866,7 +961,10 @@ pub(super) fn home_folder() -> anyhow::Result<String> {
             )
         }
     };
-    home_folder_with(home, account_home)
+    path_text(&resolved_parent(Path::new(&home_folder_with(
+        home,
+        account_home,
+    )?))?)
 }
 
 fn home_folder_with(
@@ -1005,6 +1103,206 @@ mod tests {
                 "accepted {input}"
             );
             assert!(!temp.path().join("source").exists());
+        }
+    }
+
+    #[test]
+    fn metadata_input_has_a_size_bound() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("metadata");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len((16 << 20) + 1)
+            .unwrap();
+        let error = super::prepare_from_metadata(temp.path(), &path, &temp.path().join("out"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("metadata exceeds"), "{error}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn protected_path_resolves_uncreated_symlink_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("protected");
+        std::fs::create_dir(&root).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert!(super::is_protected_ancestor(
+            &root,
+            &alias.join("new/cargo")
+        ));
+        let dangling = temp.path().join("dangling");
+        std::os::unix::fs::symlink(root.join("uncreated"), &dangling).unwrap();
+        assert!(super::is_protected_ancestor(&root, &dangling.join("cargo")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cargo_home_non_utf8_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        const CHILD: &str = "AP5_CARGO_HOME_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let error = super::remap_rustflags().unwrap_err().to_string();
+            assert!(error.contains("CARGO_HOME"), "{error}");
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "build_cmd::tests::cargo_home_non_utf8_is_refused",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("CARGO_HOME", std::ffi::OsString::from_vec(vec![b'/', 0xff]))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn home_folder_normalizes_parent_components() {
+        let home = PathBuf::from(super::account_home().unwrap())
+            .canonicalize()
+            .unwrap();
+        let input = home.join("..").join(home.file_name().unwrap());
+        with_home_env(
+            "build_cmd::tests::home_folder_normalizes_parent_components",
+            Some(input.as_os_str()),
+            || {
+                let input = PathBuf::from(std::env::var_os("HOME").unwrap());
+                assert_eq!(
+                    Path::new(&super::home_folder().unwrap()),
+                    input.canonicalize().unwrap()
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn relative_cargo_home_stays_at_the_caller() {
+        let _guard = build_lock();
+        let home =
+            super::cargo_home_for_with("/home/build", Some("relative-cache".into())).unwrap();
+        assert_eq!(
+            Path::new(&home),
+            std::env::current_dir().unwrap().join("relative-cache")
+        );
+        let caller = std::env::current_dir().unwrap();
+        let relative = Path::new("..")
+            .join(caller.file_name().unwrap())
+            .join("relative-cache");
+        let home =
+            super::cargo_home_for_with("/home/build", Some(relative.to_str().unwrap().into()))
+                .unwrap();
+        assert_eq!(
+            Path::new(&home),
+            caller.canonicalize().unwrap().join("relative-cache")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn host_check_covers_canonical_environment_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let actual = temp.path().canonicalize().unwrap().join("actual");
+        std::fs::create_dir(&actual).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+        let alias = alias.to_str().unwrap().to_owned();
+        let paths = super::RemapPaths {
+            home: alias.clone(),
+            cargo_home: alias.clone(),
+            source_root: alias.clone(),
+            sysroot: alias,
+            checkout_root: None,
+            path_dep_roots: Vec::new(),
+        };
+        assert!(super::check_no_host_paths_for_capsule(
+            actual.to_str().unwrap().as_bytes(),
+            "/home/builder/app",
+            &paths
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn target_gated_host_dependency_stays_out_of_wasm_roots() {
+        let _guard = build_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("app");
+        let host = temp.path().join("host");
+        for (path, name, extra) in [
+            (&app, "app", "[lib]\ncrate-type=['cdylib']\n[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]\nhost={path='../host'}"),
+            (&host, "host", ""),
+        ] {
+            std::fs::create_dir_all(path.join("src")).unwrap();
+            std::fs::write(path.join("Cargo.toml"), format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[workspace]\n{extra}\n")).unwrap();
+            std::fs::write(path.join("src/lib.rs"), "").unwrap();
+        }
+        let output = Command::new(env!("CARGO"))
+            .current_dir(&app)
+            .args(["generate-lockfile", "--offline"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (_, roots, _) = super::one_cdylib(&app).unwrap();
+        assert!(!roots
+            .iter()
+            .any(|root| root.canonicalize().unwrap() == host.canonicalize().unwrap()));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn metadata_fifo_is_refused_without_waiting_for_a_writer() {
+        const CHILD: &str = "AP5_METADATA_FIFO_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            use std::os::unix::ffi::OsStrExt;
+            let temp = tempfile::tempdir().unwrap();
+            let fifo = temp.path().join("metadata");
+            let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: name is a live NUL-terminated path for this isolated fixture.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let error = super::prepare_from_metadata(temp.path(), &fifo, &temp.path().join("out"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("regular file"), "{error}");
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(&fifo, &link).unwrap();
+            assert!(
+                super::prepare_from_metadata(temp.path(), &link, &temp.path().join("out")).is_err()
+            );
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "build_cmd::tests::metadata_fifo_is_refused_without_waiting_for_a_writer",
+                "--exact",
+            ])
+            .env(CHILD, "1")
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if std::time::Instant::now() >= until {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("metadata FIFO read blocked");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
@@ -1188,7 +1486,9 @@ mod tests {
 
     #[test]
     fn cargo_clears_ambient_compiler_controls() {
-        let command = super::cargo(Path::new("."));
+        let command = super::cargo(Path::new(".")).unwrap();
+        assert!(command.get_envs().any(|(name, value)| name == "HOME"
+            && value.is_some_and(|value| Path::new(value).is_absolute())));
         for key in [
             "RUSTFLAGS",
             "CARGO_BUILD_RUSTFLAGS",
@@ -1580,12 +1880,12 @@ def require_build_rustflags():
     parsed = [split_remap(part) for part in parts]
     home = home_folder()
     set_home = os.environ.get("ELASTOS_TEST_REMAP_HOME") or ""
-    if set_home and home != set_home:
+    if set_home and Path(home).resolve() != Path(set_home).resolve():
         fail(
             "home folder %r is not the directory the test set %r" % (home, set_home)
         )
     if set_home:
-        home = set_home
+        home = str(Path(set_home).resolve())
     cargo_home = os.environ.get("CARGO_HOME") or os.path.join(home, ".cargo")
     sysroot = subprocess.check_output(
         ["rustc", "--print", "sysroot"], text=True
@@ -1694,7 +1994,7 @@ if command == "metadata":
         resolved_manifest,
     ]
     if "--no-deps" not in args:
-        expected = ["metadata", "--format-version", "1", "--locked", "--manifest-path", resolved_manifest]
+        expected = ["metadata", "--format-version", "1", "--locked", "--filter-platform", "wasm32-unknown-unknown", "--manifest-path", resolved_manifest]
     if not args_match(args, expected):
         fail("cargo metadata args %r want %r" % (args, expected))
     name = os.environ["ELASTOS_TEST_CDYLIB"]
@@ -1924,7 +2224,8 @@ fail("unexpected cargo command " + command)
             let set = std::env::var("HOME").expect("HOME");
             let resolved = super::home_folder().expect("home folder");
             assert_eq!(
-                resolved, set,
+                Path::new(&resolved),
+                Path::new(&set).canonicalize().unwrap(),
                 "build home {resolved} is not the folder this test set {set}"
             );
             let pinned = std::env::var("ELASTOS_TEST_REMAP_HOME").expect("set home");
@@ -2094,7 +2395,10 @@ fail("unexpected cargo command " + command)
         const CHILD: &str = "ELASTOS_BUILD_CAPSULE_FIXTURE_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let set = std::env::var("ELASTOS_TEST_REMAP_HOME").expect("set home");
-            assert_eq!(super::home_folder().expect("home folder"), set);
+            assert_eq!(
+                Path::new(&super::home_folder().expect("home folder")),
+                Path::new(&set).canonicalize().unwrap()
+            );
             assert!(std::env::var_os("ELASTOS_SOURCE").is_none());
             // Ambient values that `run` must replace. Dropping an override
             // leaves one of these and the stand-in cargo fails. The encoded
@@ -2394,11 +2698,12 @@ fail("unexpected cargo command " + command)
         let external = base.join("external-cargo");
         std::fs::create_dir(&home).unwrap();
         std::fs::create_dir(&external).unwrap();
-        let default = super::cargo_home_for_with(home.to_str().unwrap(), None);
+        let default = super::cargo_home_for_with(home.to_str().unwrap(), None).unwrap();
         let cargo_home = super::cargo_home_for_with(
             home.to_str().unwrap(),
             Some(external.to_str().unwrap().to_owned()),
-        );
+        )
+        .unwrap();
         assert_eq!(Path::new(&default), home.join(".cargo"));
         assert_eq!(Path::new(&cargo_home), external);
         assert!(super::is_protected_ancestor(

@@ -34,6 +34,8 @@ APPS = [
 MOCK_CARGO = r'''#!/usr/bin/env python3
 import json, os, pathlib, struct, sys
 args = sys.argv[1:]
+if os.environ.get("EXPECTED_CARGO_HOME"):
+    assert os.environ.get("CARGO_HOME") == os.environ["EXPECTED_CARGO_HOME"], "caller Cargo home moved"
 with open(os.environ["MOCK_LOG"], "a") as log:
     log.write(json.dumps({"cwd": str(pathlib.Path.cwd()), "args": args,
                           "target_dir": os.environ.get("CARGO_TARGET_DIR"),
@@ -431,6 +433,27 @@ class PrepareWorkerTest(unittest.TestCase):
         }))
         self.commit("fixture", init=True)
         (self.repo / "capsules/home/browser/secret.txt").write_text("ignored private input")
+
+    def test_relative_cargo_home_is_resolved_before_release_subshells(self):
+        output, result = self.prepare(env={**self.env, "CARGO_HOME": "cache",
+            "EXPECTED_CARGO_HOME": str(self.repo / "cache")})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
+    def test_ignored_output_preserves_exported_host_tmpdir(self):
+        with (self.repo / ".gitignore").open("a") as file:
+            file.write("output/\n")
+        self.commit("ignored release output")
+        builder = self.repo / "scripts/mock-build-capsule"
+        # Keep this fixture outside the source contract by committing its change.
+        builder.write_text(builder.read_text().replace("set -eu\n", "set -eu\n"
+            '[ "${TMPDIR:-}" = "$EXPECTED_HOST_TMPDIR" ] || exit 81\n'))
+        self.commit("assert host temporary root")
+        for host_tmp in (str(self.root), ""):
+            env = {**self.env, "TMPDIR": host_tmp, "EXPECTED_HOST_TMPDIR": host_tmp}
+            output, result = self.prepare(name=str(self.repo / "output" / ("set" if host_tmp else "empty")), env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(output.exists())
 
     def test_browser_host_files_are_signed_inputs_on_each_native_platform(self):
         for name in LINUX_ONLY:
