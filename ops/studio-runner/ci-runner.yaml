@@ -47,9 +47,11 @@ provision:
       touch $M
     fi
     # Playwright's browser dependencies, at the version ci.yml pins, so jobs never need root to install them. This
-    # uses the runner's own Node 20, so it runs on the first boot after the runner is installed (README: template build).
+    # uses the runner's own Node 20 and npm (GitHub's actions-runner ships both in externals/node20/bin), so it runs
+    # on the first boot after the runner is installed (README: template build). A runner without npm stops the boot.
     P=/var/lib/elastos-ci-playwright-deps; N=/home/runner/slot1/externals/node20/bin
     if [ ! -f $P ] && [ -x $N/node ]; then
+      [ -x $N/npm ] || { echo "ci-runner: $N has node but no npm; install GitHub's actions-runner as is" >&2; exit 1; }
       d=$(mktemp -d); PATH=$N:$PATH npm install --prefix $d --no-save --package-lock=false playwright@1.60.0
       PATH=$N:$PATH $d/node_modules/.bin/playwright install-deps chromium webkit; rm -rf $d /root/.npm; touch $P
     fi

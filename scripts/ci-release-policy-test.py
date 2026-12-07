@@ -2429,8 +2429,10 @@ class ReleasePolicyTests(unittest.TestCase):
                 (bin_dir / name).write_text("#!/bin/bash\n" + body + "\n")
                 (bin_dir / name).chmod(0o755)
 
-            tool("iptables", 'echo "-P OUTPUT ACCEPT"')
-            tool("ip6tables", 'echo "-P OUTPUT ACCEPT"')
+            # Stock macOS has no sha256sum; this stand-in reads stdin like the real one.
+            tool("sha256sum", 'python3 -c "import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), \'-\')"')
+            tool("iptables", '[ -n "${IPT_FAIL:-}" ] && exit 1; echo "-P OUTPUT ACCEPT"; echo "-A OUTPUT -j REJECT"')
+            tool("ip6tables", 'echo "-P OUTPUT ACCEPT"; echo "-A OUTPUT -j REJECT6"')
             tool("id", 'echo "${ID_GROUPS:-runner kvm}"')
             tool("fake-sudo", 'echo "${SUDO_SAYS:-User runner is not allowed to run sudo on vm.}"')
 
@@ -2439,9 +2441,12 @@ class ReleasePolicyTests(unittest.TestCase):
                 env = {"PATH": f"{bin_dir}:" + os.environ.get("PATH", "/usr/bin:/bin"), "LOCKCHECK_ROOT": str(root),
                        "LOCKCHECK_SUDO": str(bin_dir / "fake-sudo"), **(env_extra or {})}
                 done = subprocess.run(["bash", str(lockcheck)], env=env, capture_output=True, text=True, timeout=30)
-                return done.returncode, done.stdout.split()[3:] if done.returncode == 0 else done.stderr
+                return done.returncode, done.stdout.split() if done.returncode == 0 else done.stderr
 
-            good = ["hooks=1/1", "left=0", "denied=1", "groups=kvm,runner"]
+            digest = lambda data: hashlib.sha256(data).hexdigest()
+            rules = b"-P OUTPUT ACCEPT\n-A OUTPUT -j REJECT\n-P OUTPUT ACCEPT\n-A OUTPUT -j REJECT6\n"
+            good = [digest(STUDIO_HOOK.read_bytes()), digest(b"shim\n"), digest(rules),
+                    "hooks=1/1", "left=0", "denied=1", "groups=kvm,runner"]
             self.assertEqual(check(), (0, good))
             cases = {
                 "second hook line": ({}, "ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh\n"
@@ -2460,6 +2465,10 @@ class ReleasePolicyTests(unittest.TestCase):
             (slot / ".credentials").write_text("x")
             self.assertIn("left=1", check()[1])
             (slot / ".credentials").unlink()
+            (root / "home/runner/mq-only.sh").write_text("exit 0\n")
+            self.assertNotEqual(check()[1][0], good[0], "an altered hook must change the hook digest")
+            (root / "home/runner/mq-only.sh").write_bytes(STUDIO_HOOK.read_bytes())
+            self.assertNotEqual(check({"IPT_FAIL": "1"})[0], 0, "a failed rule read must stop the check")
             (root / "usr/local/bin/sudo").unlink()
             self.assertNotEqual(check()[0], 0, "a missing shim must stop the check, not print a line")
 
