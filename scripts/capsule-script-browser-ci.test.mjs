@@ -12,6 +12,7 @@ const PREBUILD = 'build the elastos-server lib-test alone';
 // Before that pre-build, whose one rustc peaks at 14.5 GB of the runner's 16 GB, swap goes on
 // and a 12 GB cgroup with swap allowed takes the sccache daemon; each compile step joins it.
 const CAP = "cap Rust compile memory below the runner's";
+const REMOVE = 'remove the lib-test swap';
 const JOIN = 'if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi';
 const capped = {
   [PREBUILD]: 'cargo test --locked -p elastos-server --lib --no-run',
@@ -30,14 +31,18 @@ const recipe = recipes.split('\nproduct-ui-capsule-browser:\n')[1].split('\n\n')
 const commands = step => step.split('\n').map(line => line.replace(/(^|\s)#.*$/, '')).join('\n');
 const stepsNamed = (source, name) => source.split(STEP).filter(step => step.startsWith(`name: ${name}\n`));
 
-// The memory cap: its step, in command order, before the first lib-test compile; every
-// compile step joins the cgroup first; one memory report after the lib-test build and one
-// after every compile, before the swap goes.
-function assertMemoryCap(source) {
+// The cap step's commands, in order. A job that runs the sccache daemon moves it in too.
+function assertCapStep(source, { daemon }) {
   const cap = stepsNamed(source, CAP);
   assert.equal(cap.length, 1, 'one memory cap step');
   const live = commands(cap[0]);
   assert.ok(live.includes("\n        if: runner.environment == 'github-hosted'\n"), 'the cap is for the hosted runner only');
+  const moveDaemon = [
+    'daemons=$(pgrep -x sccache || true)\n',
+    'for pid in $daemons; do echo "$pid" | sudo tee "$cg/cgroup.procs" >/dev/null; done\n',
+    'if [ -z "$daemons" ]; then\n',
+    'echo "::warning::no sccache daemon',
+  ];
   let last = -1;
   for (const command of [
     'sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL',
@@ -56,10 +61,8 @@ function assertMemoryCap(source) {
     'echo 12G | sudo tee "$cg/memory.max" >/dev/null\n',
     'echo max | sudo tee "$cg/memory.swap.max" >/dev/null\n',
     'echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"\n',
-    'daemons=$(pgrep -x sccache || true)\n',
-    'for pid in $daemons; do echo "$pid" | sudo tee "$cg/cgroup.procs" >/dev/null; done\n',
-    'if [ -z "$daemons" ]; then\n',
-    'echo "::warning::no sccache daemon',
+    ...(daemon ? moveDaemon : []),
+    'swapon --show\n',
   ]) {
     // Each command starts its line, after the indent.
     let index = live.indexOf(command, last + 1);
@@ -69,18 +72,23 @@ function assertMemoryCap(source) {
     assert.ok(index > last, `the cap step runs ${command.trim()} in order`);
     last = index;
   }
-  assert.equal(live.match(/sudo (?:tee|mkdir) /g).length, 5,
+  assert.equal(live.match(/sudo (?:tee|mkdir) /g).length, daemon ? 5 : 4,
     'the cap step writes nothing else into /sys as root');
-  const at = name => source.indexOf(`name: ${name}\n`);
-  assert.ok(at(CAP) >= 0 && at(CAP) < at(PREBUILD), 'the cap is on before the first lib-test compile');
+  assert.equal(live.includes('sccache'), daemon, daemon ? 'the cap step moves the sccache daemon' : 'no daemon to move');
+}
+
+// Each capped step moves its own shell into the cgroup, then runs its one command.
+function assertJoins(source, capped) {
   for (const [name, cargo] of Object.entries(capped)) {
     const step = stepsNamed(source, name);
     assert.equal(step.length, 1, `${name} is one step`);
     assert.ok(`${step[0]}\n`.includes(`\n        run: |\n          ${JOIN}\n          ${cargo}\n`),
       `${name} joins the compile cgroup before it runs Cargo`);
   }
-  const REPORTS = ['report Rust compile memory after the lib-test build', 'report Rust compile memory after every compile'];
-  for (const name of REPORTS) {
+}
+
+function assertReports(source, names) {
+  for (const name of names) {
     const report = stepsNamed(source, name);
     assert.equal(report.length, 1, `one step named ${name}`);
     const reportLive = commands(report[0]);
@@ -94,6 +102,28 @@ function assertMemoryCap(source) {
       assert.ok(reportLive.includes(command), `${name} runs ${command}`);
     }
   }
+}
+
+function assertSwapRemoval(source) {
+  const removal = stepsNamed(source, REMOVE);
+  assert.equal(removal.length, 1, 'one step removes the swap file');
+  const removalLive = commands(removal[0]);
+  assert.ok(removalLive.includes("if: always() && env.CI_LIBTEST_SWAP == '1'"),
+    'the removal step always runs, and only for swap this job made');
+  assert.ok(removalLive.includes('sudo swapoff /ci-swapfile') && removalLive.includes('sudo rm -f /ci-swapfile'),
+    'the removal step turns swap off and deletes the file');
+}
+
+// The memory cap: its step, in command order, before the first lib-test compile; every
+// compile step joins the cgroup first; one memory report after the lib-test build and one
+// after every compile, before the swap goes.
+function assertMemoryCap(source) {
+  assertCapStep(source, { daemon: true });
+  const at = name => source.indexOf(`name: ${name}\n`);
+  assert.ok(at(CAP) >= 0 && at(CAP) < at(PREBUILD), 'the cap is on before the first lib-test compile');
+  assertJoins(source, capped);
+  const REPORTS = ['report Rust compile memory after the lib-test build', 'report Rust compile memory after every compile'];
+  assertReports(source, REPORTS);
   assert.ok(at(PREBUILD) < at(REPORTS[0]) && at(REPORTS[0]) < at('cargo test'),
     'the first report follows the lib-test build, before the workspace step');
   assert.ok(at('list workspace tests') < at(REPORTS[1]) && at(REPORTS[1]) < at('remove the lib-test swap'),
@@ -133,14 +163,7 @@ test('only the three named separate selections leave the shared build', () => {
   assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf('\n          cargo test --workspace --no-fail-fast\n'),
     'the pre-build runs before the workspace step');
   assertMemoryCap(job);
-  const REMOVE = 'remove the lib-test swap';
-  const removal = job.split(STEP).filter(step => step.startsWith(`name: ${REMOVE}\n`));
-  assert.equal(removal.length, 1, 'one step removes the swap file');
-  const removalLive = commands(removal[0]);
-  assert.ok(removalLive.includes("if: always() && env.CI_LIBTEST_SWAP == '1'"),
-    'the removal step always runs, and only for swap this job made');
-  assert.ok(removalLive.includes('sudo swapoff /ci-swapfile') && removalLive.includes('sudo rm -f /ci-swapfile'),
-    'the removal step turns swap off and deletes the file');
+  assertSwapRemoval(job);
   const at = name => job.indexOf(`name: ${name}\n`);
   for (const before of ['cargo test', 'cargo test with prototype-agents', 'list workspace tests']) {
     assert.ok(at(before) >= 0 && at(REMOVE) > at(before), `swap is removed after ${before}`);
@@ -151,6 +174,30 @@ test('only the three named separate selections leave the shared build', () => {
   const renamed = job.replace('name: cargo test with prototype-agents\n', 'name: another feature suite\n');
   assert.notEqual(renamed, job);
   assert.throws(() => assertWorkspaceSelection(withoutSeparate(renamed)), /reuse the workspace feature graph/);
+});
+
+const musl = workflow.split('  musl-check-linux:\n')[1].split('\n  musl-check-linux-arm64:')[0];
+// Run 47819202349 lost this job's 16 GB hosted runner in its elastos-server lib-test compile,
+// the same rustc test-elastos caps. It runs no sccache daemon, so its cap moves none.
+const MUSL_CAPPED = {
+  'check native musl release crates': 'bash scripts/check-release-musl.sh x86_64-unknown-linux-musl',
+  'start musl helpers under the fence': 'bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl',
+};
+const MUSL_REPORT = 'report Rust compile memory after every compile';
+
+function assertMuslMemoryCap(source) {
+  assertCapStep(source, { daemon: false });
+  assertJoins(source, MUSL_CAPPED);
+  assertReports(source, [MUSL_REPORT]);
+  assertSwapRemoval(source);
+  const names = source.split(STEP).slice(1).map(step => step.match(/^name: ([^\n]+)\n/)?.[1]).filter(Boolean);
+  assert.deepEqual(names.slice(names.indexOf('install the musl toolchain')),
+    ['install the musl toolchain', CAP, ...Object.keys(MUSL_CAPPED), MUSL_REPORT, REMOVE],
+    'the cap goes on before the first compile; the report, then the swap removal, end the job');
+}
+
+test('musl-check-linux compiles inside the test-elastos memory cap', () => {
+  assertMuslMemoryCap(musl);
 });
 
 test('a package-only browser invocation changes the feature graph', () => {
