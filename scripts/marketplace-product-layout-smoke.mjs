@@ -899,6 +899,8 @@ function startServer() {
           mintId: mediaPurchasedMint,
           displayName: "Purchased Film",
           accessState: "purchased",
+          quantity: "0x3",
+          price: "0x6",
         }),
         metadata_cid: mediaBareMetadataCid,
         mime_type: "video/mp4",
