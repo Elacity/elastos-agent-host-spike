@@ -769,6 +769,42 @@ async fn request_refuses_a_capsule_token_with_a_null_origin() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn refused_app_origins_preserve_cli_mint_quota() {
+    let _mint = mint_test_guard().await;
+    for origin in ["null", "https://foreign.example"] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path());
+        let token = issue_home_launch_token(dir.path(), "assistant").unwrap();
+        for _ in 0..5 {
+            let request = test_browser_request("localhost:61180", origin)
+                .method("POST")
+                .uri("/api/home/cli-mint/request")
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .header("x-elastos-home-token", &token);
+            let (status, body) = post_json(
+                &app,
+                request,
+                json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{origin}: {body}");
+        }
+        // All four owner slots remain available, not only the next one.
+        for _ in 0..4 {
+            let (status, body) = register(&app, SECRET).await;
+            assert_eq!(status, StatusCode::OK, "{origin}: {body}");
+        }
+        assert_eq!(
+            register(&app, SECRET).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn claim_after_approve_returns_a_grant_that_verifies() {
     let _mint = mint_test_guard().await;
     let dir = tempfile::tempdir().unwrap();
@@ -2276,4 +2312,69 @@ async fn request_refuses_a_proxied_or_public_host_request() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_rate_limit_uses_retry_after_and_keeps_secret_echo_a_mismatch() {
+    for (retry, echo, expected) in [
+        (
+            Some("7"),
+            false,
+            "Too many terminal grant requests. Wait 7 seconds, then try again.\n",
+        ),
+        (
+            Some("1"),
+            false,
+            "Too many terminal grant requests. Wait 1 second, then try again.\n",
+        ),
+        (
+            None,
+            false,
+            "Too many terminal grant requests. Wait a moment, then try again.\n",
+        ),
+        (
+            Some("bad"),
+            false,
+            "Too many terminal grant requests. Wait a moment, then try again.\n",
+        ),
+        (
+            Some("0"),
+            false,
+            "Too many terminal grant requests. Wait a moment, then try again.\n",
+        ),
+        (Some("7"), true, "cli mint request mismatch\n"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/api/home/cli-mint/request",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+                let mut response = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    if echo {
+                        body["requester_secret"].as_str().unwrap().to_string()
+                    } else {
+                        "Slow down".into()
+                    },
+                )
+                    .into_response();
+                if let Some(retry) = retry {
+                    response
+                        .headers_mut()
+                        .insert("retry-after", retry.parse().unwrap());
+                }
+                response
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let result = super::super::gateway_home_cli_mint::request_and_wait_for_exported_home_cli_grant_for_test(&format!("http://{addr}"), std::time::Duration::from_millis(10), |_| async {}).await;
+        server.abort();
+        let (stdout, stderr, code) = command_text(result);
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, expected);
+    }
 }

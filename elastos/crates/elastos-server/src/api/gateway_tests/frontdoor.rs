@@ -336,3 +336,46 @@ async fn local_requests_refuse_proxy_headers_and_absolute_targets_in_both_layers
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_app_origins_are_refused_before_reading_a_body() {
+    use bytes::Bytes;
+    use std::convert::Infallible;
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let token = app_token_for_authority(dir.path(), "assistant", &authority);
+    let app = app(dir.path());
+    for path in [
+        "/api/home/cli-mint/request",
+        "/api/home/publisher-trust/request",
+    ] {
+        for origin in ["null", "https://foreign.example"] {
+            let read = Arc::new(AtomicUsize::new(0));
+            let counter = read.clone();
+            let stream = futures_lite::stream::unfold((), move |()| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { Some((Ok::<_, Infallible>(Bytes::from_static(b"{}")), ())) }
+            });
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .header(HOST, "localhost:61180")
+                .header("origin", origin)
+                .header("x-elastos-home-token", &token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(stream))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path} {origin}");
+            assert_eq!(
+                read.load(Ordering::SeqCst),
+                0,
+                "{path} {origin} read body bytes"
+            );
+        }
+    }
+}

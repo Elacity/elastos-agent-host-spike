@@ -67,6 +67,50 @@ fn path_value(expression: &str) -> String {
     serde_json::from_str(value).expect("constant literal path")
 }
 
+fn without_test_modules(text: &str) -> String {
+    let code = code_only(text);
+    let mut bytes = text.as_bytes().to_vec();
+    for (start, _) in code.match_indices("#[") {
+        let Some(end) = code[start..].find(']').map(|end| start + end) else {
+            continue;
+        };
+        let attr: String = code[start..=end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if attr != "#[cfg(test)]" {
+            continue;
+        }
+        let after = code[end + 1..].trim_start();
+        let after = after
+            .strip_prefix("pub(crate) ")
+            .or_else(|| after.strip_prefix("pub "))
+            .unwrap_or(after);
+        if !after.starts_with("mod ") {
+            continue;
+        }
+        let open = code[end + 1..].find('{').unwrap() + end + 1;
+        let mut depth = 0;
+        for (at, byte) in code.bytes().enumerate().skip(open) {
+            if byte == b'{' {
+                depth += 1;
+            }
+            if byte == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    for byte in &mut bytes[start..=at] {
+                        if *byte != b'\n' {
+                            *byte = b' ';
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    String::from_utf8(bytes).expect("source remains UTF-8")
+}
+
 fn registrations(file: &str, text: &str) -> Vec<Route> {
     let code = code_only(text);
     let mut rows = Vec::new();
@@ -181,15 +225,8 @@ fn every_registered_route_has_a_gate_row() {
                 .join(file),
         )
         .expect("registered route source");
-        let text = current.as_str();
-        let text = if *file == "routes.rs" {
-            text.split("pub(crate) async fn community_status(")
-                .next()
-                .unwrap()
-        } else {
-            text
-        };
-        for route in registrations(file, text) {
+        let text = without_test_modules(&current);
+        for route in registrations(file, &text) {
             *found.entry(route).or_insert(0usize) += 1;
         }
     }
@@ -255,51 +292,51 @@ fn function_body<'a>(text: &'a str, name: &str) -> &'a str {
     panic!("unclosed exemption function");
 }
 
+fn exemption_matches(text: &str, columns: &[&str]) -> bool {
+    use sha2::{Digest, Sha256};
+    let body = function_body(text, columns[1]);
+    let normalized: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    let literals = body
+        .split('"')
+        .enumerate()
+        .filter(|(index, _)| index % 2 == 1)
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    hex::encode(Sha256::digest(normalized)) == columns[3]
+        && body.bytes().filter(|byte| *byte == b'"').count() / 2
+            == columns[2].parse::<usize>().unwrap()
+        && literals == columns[4]
+        && !columns[5].is_empty()
+}
+
 #[test]
 fn front_door_exemptions_are_counted_with_their_conditions() {
-    use sha2::{Digest, Sha256};
-    let text = include_str!("../gateway_frontdoor.rs");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api");
+    let mut count = 0;
     for line in include_str!("frontdoor_exemptions.tsv")
         .lines()
         .filter(|line| !line.starts_with('#') && !line.is_empty())
     {
         let columns: Vec<_> = line.split('\t').collect();
-        assert_eq!(columns.len(), 5);
-        let body = function_body(text, columns[0]);
-        // The literal table counts paths, methods, prefixes and shape segments.
-        // The digest pins the boolean conditions too: broadening a prefix or
-        // dropping a method/peer guard needs an explicit review of this table.
-        let normalized: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-        assert_eq!(
-            hex::encode(Sha256::digest(normalized)),
-            columns[2],
-            "{} exemption conditions changed",
-            columns[0]
+        assert_eq!(columns.len(), 6);
+        let text = std::fs::read_to_string(root.join(columns[0])).unwrap();
+        assert!(
+            exemption_matches(&text, &columns),
+            "{}::{} exemption changed",
+            columns[0],
+            columns[1]
         );
-        let count = body.bytes().filter(|byte| *byte == b'"').count() / 2;
-        assert_eq!(
-            count,
-            columns[1].parse::<usize>().unwrap(),
-            "{} exemption count",
-            columns[0]
+        let body = function_body(&text, columns[1]);
+        let planted = text.replacen(body, &format!("{{ return true; {}", &body[1..]), 1);
+        assert!(
+            !exemption_matches(&planted, &columns),
+            "{} mutation escaped",
+            columns[1]
         );
-        let literals = body
-            .split('"')
-            .enumerate()
-            .filter(|(index, _)| index % 2 == 1)
-            .map(|(_, value)| value)
-            .collect::<Vec<_>>()
-            .join(" | ");
-        assert_eq!(literals, columns[3], "{} exemption entries", columns[0]);
-        assert!(!columns[4].is_empty(), "exemption reason");
+        count += 1;
     }
-    assert_eq!(
-        include_str!("frontdoor_exemptions.tsv")
-            .lines()
-            .filter(|line| !line.starts_with('#') && !line.is_empty())
-            .count(),
-        4
-    );
+    assert_eq!(count, 8);
 }
 
 #[test]
@@ -326,9 +363,106 @@ fn seeded_handler_gate_calls_stay_present() {
     }
 }
 
+fn bypass_bindings(text: &str) -> Vec<String> {
+    let body = function_body(text, "gateway_admission");
+    let code = code_only(body);
+    let names = [
+        "public",
+        "sign_in",
+        "wallet_attempt",
+        "ticket",
+        "walletconnect_transport",
+        "runtime_session",
+        "cli_mint_request",
+    ];
+    let mut bindings = Vec::new();
+    for (start, _) in code.match_indices("let") {
+        if start > 0 && code.as_bytes()[start - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let rest = &code[start + 3..];
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
+        let name = rest
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap();
+        if !names.contains(&name) {
+            continue;
+        }
+        let end = start + code[start..].find(';').expect("binding end");
+        bindings.push(
+            body[start..end]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect(),
+        );
+    }
+    bindings
+}
+
 #[test]
 fn front_door_bypass_predicates_and_merged_helpers_stay_listed() {
-    let code = code_only(include_str!("../gateway_frontdoor.rs"));
+    let raw = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/gateway_frontdoor.rs"),
+    )
+    .unwrap();
+    let expected = [
+        r#"letpublic=read&&(public_read(path)||public_publisher_bootstrap(&state.data_dir,path,request.uri().query()))"#,
+        r#"letsign_in=sign_in_route(path,method)&&same_gateway_origin(headers)"#,
+        r#"letwallet_attempt=origin==Some("null")&&gateway_walletconnect::attempt_route(path,method)&&gateway_walletconnect::admit_attempt(&state,headers).await.is_ok()"#,
+        r#"letticket=read&&gateway_home_terminal::admitted_terminal_ticket(path,request.uri().query()).await"#,
+        r#"letwalletconnect_transport=walletconnect_transport_route(path,method,origin)"#,
+        r#"letruntime_session=runtime_operator_route(path,method)&&headers.contains_key("authorization")&&!headers.contains_key("origin")&&!headers.contains_key("referer")&&!headers.contains_key("sec-fetch-site")"#,
+        r#"letcli_mint_request=cli_mint_request(path,method,headers)"#,
+    ];
+    assert_eq!(bypass_bindings(&raw), expected);
+    for name in [
+        "public",
+        "sign_in",
+        "wallet_attempt",
+        "ticket",
+        "walletconnect_transport",
+        "runtime_session",
+        "cli_mint_request",
+    ] {
+        let binding = bypass_bindings(&raw)
+            .into_iter()
+            .find(|b| b.starts_with(&format!("let{name}=")))
+            .unwrap();
+        // Mutate the raw statement, preserving strings and source spacing.
+        let body = function_body(&raw, "gateway_admission");
+        let code = code_only(body);
+        let start = code.find(&format!("let {name} =")).unwrap();
+        let end = start + code[start..].find(';').unwrap();
+        let planted = raw.replacen(
+            &body[start..end],
+            &format!(
+                "let {name} = true || ({})",
+                binding.split_once('=').unwrap().1
+            ),
+            1,
+        );
+        assert_ne!(
+            bypass_bindings(&planted),
+            expected,
+            "{name} wiring mutation escaped"
+        );
+        let shadowed = raw.replacen(
+            &body[start..=end],
+            &format!("{}; let {name} = true;", &body[start..end]),
+            1,
+        );
+        assert_ne!(
+            bypass_bindings(&shadowed),
+            expected,
+            "{name} shadow binding escaped"
+        );
+    }
+    let code = code_only(&raw);
     let admission = function_body(&code, "gateway_admission");
     let condition = admission
         .split_once("if !public")
@@ -507,4 +641,134 @@ fn home_bearer_client_census_rejects_unsafe_chains_and_ignores_comments() {
         ".no_proxy().redirect(reqwest::redirect::Policy::none()).build()",
     );
     assert!(home_bearer_client_violations(&explicit).is_empty());
+}
+
+fn compositions(text: &str) -> Vec<String> {
+    let code = code_only(text);
+    let mut found = Vec::new();
+    for (at, _) in code.match_indices('.') {
+        let rest = code[at + 1..].trim_start();
+        let name = rest
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap();
+        if ![
+            "nest",
+            "nest_service",
+            "fallback",
+            "fallback_service",
+            "route_service",
+            "merge",
+        ]
+        .contains(&name)
+        {
+            continue;
+        }
+        let after = at + 1 + code[at + 1..].len() - rest.len() + name.len();
+        let open = after + code[after..].len() - code[after..].trim_start().len();
+        if code.as_bytes().get(open) != Some(&b'(') {
+            continue;
+        }
+        let end = close(&code, open);
+        found.push(format!(
+            "{name}{}",
+            text[open..=end]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        ));
+    }
+    found
+}
+
+fn reviewed_compositions(file: &str) -> Vec<String> {
+    let rows: &[&str] = match file {
+        "gateway.rs" => &[r#"merge(user_content)"#],
+        "server.rs" => &[
+            r#"nest_service("/capsule-data",ServeDir::new(dir))"#,
+            r#"merge(routes::community_status_router(provider_registry.clone(),session_registry.clone(),))"#,
+            r#"merge(proxy_router)"#,
+            r#"merge(public_routes)"#,
+            r#"merge(attach_routes)"#,
+            r#"merge(frame_routes)"#,
+            r#"merge(auth_routes)"#,
+            r#"merge(shell_routes)"#,
+            r#"merge(orchestrator_routes)"#,
+            r#"merge(supervisor_routes)"#,
+            r#"merge(namespace_routes)"#,
+            r#"merge(storage_routes)"#,
+            r#"merge(identity_routes)"#,
+            r#"merge(docs_routes)"#,
+            r#"merge(capsule_mgmt_routes)"#,
+            r#"fallback_service(serve_dir)"#,
+        ],
+        "agent_plane.rs" => &[
+            r#"merge(capsules)"#,
+            r#"merge(asks)"#,
+            r#"merge(Router::new().route("/api/auth/attach",post(crate::api::handlers::attach::attach),).with_state(crate::api::handlers::attach::AttachState{session_registry,secret,shells:crate::api::handlers::attach::AttachShells::default(),data_dir:data_dir.clone(),}),)"#,
+        ],
+        "gateway_local_control.rs" => &[
+            r#"merge(community_status)"#,
+            r#"merge(attach)"#,
+            r#"merge(peer)"#,
+        ],
+        "routes.rs" => &[],
+        _ => panic!("unreviewed router source"),
+    };
+    rows.iter().map(|row| (*row).to_string()).collect()
+}
+
+#[test]
+fn router_composition_requires_review() {
+    for (file, _) in SOURCES {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/api")
+                .join(file),
+        )
+        .unwrap();
+        let production = without_test_modules(&raw);
+        assert_eq!(
+            compositions(&production),
+            reviewed_compositions(file),
+            "{file}"
+        );
+        for method in [
+            "nest",
+            "nest_service",
+            "fallback",
+            "fallback_service",
+            "route_service",
+            "merge",
+        ] {
+            let planted =
+                format!("{production}\nfn planted() {{ Router::new().{method} (fake); }}");
+            assert_ne!(
+                compositions(&planted),
+                reviewed_compositions(file),
+                "{file}: {method}"
+            );
+        }
+    }
+}
+
+#[test]
+fn routes_after_community_status_remain_in_the_census() {
+    let text = SOURCES
+        .iter()
+        .find(|(file, _)| *file == "routes.rs")
+        .unwrap()
+        .1;
+    let planted = format!("{text}\nfn planted() {{ Router::new().route(\"/api/census-after-community-status\", get(fake)); }}");
+    let routes = registrations("routes.rs", &without_test_modules(&planted));
+    assert!(routes
+        .iter()
+        .any(|route| route.path == "/api/census-after-community-status"
+            && !listed().contains_key(route)));
+    let fixture = "#[cfg(test)] pub(crate) mod tests { fn test() { Router::new().route(\"/test-only\", get(fake)); } }\nfn production() { #[cfg(test)] let app = app.route(\"/api/test/plane-route-panic\", get(fake)); }";
+    let found = registrations("agent_plane.rs", &without_test_modules(fixture));
+    assert_eq!(found.len(), 2);
+    assert!(found
+        .iter()
+        .all(|route| route.path == "/api/test/plane-route-panic"));
 }

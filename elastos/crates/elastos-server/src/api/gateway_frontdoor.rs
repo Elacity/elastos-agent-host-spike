@@ -267,6 +267,13 @@ pub(super) fn admit_local_request(
         "/api/home/publisher-trust/request" => 1,
         _ => return Err(local_request_refused("unknown local request")),
     };
+    if !cli_mint_request_origin_allowed(headers) {
+        return Err(local_request_refused(if bucket == 0 {
+            "cli mint request origin is refused"
+        } else {
+            "publisher request origin refused"
+        }));
+    }
     let home = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     if carried.is_some_and(|mark| mark.home == home && mark.bucket == bucket) {
         return Ok(LocalRequestAdmission { home, bucket });
@@ -371,6 +378,12 @@ pub(super) fn public_publisher_bootstrap(
             == Some(true)
 }
 
+fn walletconnect_transport_route(path: &str, method: &Method, origin: Option<&str>) -> bool {
+    method == Method::GET
+        && path == "/api/apps/wallet-walletconnect/relay"
+        && origin == Some("null")
+}
+
 pub(super) async fn gateway_admission(
     State(state): State<GatewayState>,
     Extension(frontdoor): Extension<GatewayFrontDoor>,
@@ -466,9 +479,7 @@ pub(super) async fn gateway_admission(
         read && gateway_home_terminal::admitted_terminal_ticket(path, request.uri().query()).await;
     // An opaque connector cannot send a launch-token header on a WebSocket.
     // Its first bounded frame redeems capsule-scoped, single-use admission.
-    let walletconnect_transport = method == Method::GET
-        && path == "/api/apps/wallet-walletconnect/relay"
-        && origin == Some("null");
+    let walletconnect_transport = walletconnect_transport_route(path, method, origin);
     let runtime_session = runtime_operator_route(path, method)
         && headers.contains_key("authorization")
         && !headers.contains_key("origin")

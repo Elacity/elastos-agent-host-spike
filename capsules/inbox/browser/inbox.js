@@ -9,6 +9,7 @@
     const state = {
       homeToken: new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "",
       entries: [],
+      agentAsksNote: "",
       refreshInFlight: null,
       filter: "all",
       requestedSelectionId: requestedNotificationId.trim(),
@@ -31,6 +32,7 @@
       entryRows: document.getElementById("entry-rows"),
       entryDetail: document.getElementById("entry-detail"),
       entrySplit: document.getElementById("entry-split"),
+      agentAsksNote: document.getElementById("agent-asks-note"),
       emptyState: document.getElementById("empty-state"),
       emptyTitle: document.getElementById("empty-title"),
       listTitle: document.getElementById("list-title"),
@@ -80,6 +82,7 @@
             if (current() && !elements.refresh.disabled) {
               state.entries = inboxEntries(payload);
               state.walletSession = payload.wallet_session === true;
+              state.agentAsksNote = payload.notifications?.agent_asks_note || "";
               state.requestedSelectionId = data.query.notification_id;
               state.selectedId = "";
               setFilter("all");
@@ -563,6 +566,7 @@
       if (generation !== state.readGeneration) return;
       state.entries = entries;
       state.walletSession = payload.wallet_session === true;
+      state.agentAsksNote = payload.notifications?.agent_asks_note || "";
       state.walletconnectInternet = permission;
       renderInbox();
       markVisibleRead();
@@ -639,6 +643,11 @@
     }
 
     function renderInbox() {
+      const agentAsksNote = state.agentAsksNote
+        ? publicInboxText(state.agentAsksNote, "Sign in again to review agent requests.")
+        : "";
+      elements.agentAsksNote.textContent = agentAsksNote;
+      elements.agentAsksNote.classList.toggle("hidden", !agentAsksNote);
       const entries = filteredEntries();
       const attentionCount = state.entries.filter((entry) => entry && entry.severity === "attention").length;
       const pendingCount = pendingRequestEntries().length;

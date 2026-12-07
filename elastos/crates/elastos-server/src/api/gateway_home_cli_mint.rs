@@ -1142,6 +1142,7 @@ enum WaitKind {
     Cancelled,
     Timeout,
     Mismatch,
+    RateLimited(Option<u64>),
     Unavailable,
     Unanswered,
     LostReply,
@@ -1202,6 +1203,16 @@ impl std::fmt::Display for CliMintWaitError {
         formatter.write_str(match self.kind {
             WaitKind::Cancelled => CANCELLED,
             WaitKind::Timeout => WAIT_TIMEOUT,
+            WaitKind::RateLimited(Some(seconds)) => {
+                return write!(
+                    formatter,
+                    "Too many terminal grant requests. Wait {seconds} second{}, then try again.",
+                    if seconds == 1 { "" } else { "s" }
+                )
+            }
+            WaitKind::RateLimited(None) => {
+                "Too many terminal grant requests. Wait a moment, then try again."
+            }
             WaitKind::Mismatch => MISMATCH,
             WaitKind::Unavailable => WAIT_UNAVAILABLE,
             WaitKind::Unanswered => WAIT_UNANSWERED,
@@ -1295,7 +1306,7 @@ async fn post_mint(
     client: &reqwest::Client,
     url: &str,
     body: serde_json::Value,
-) -> Result<(StatusCode, String), TransportClass> {
+) -> Result<(StatusCode, Option<u64>, String), TransportClass> {
     let response = client
         .post(url)
         .json(&body)
@@ -1303,8 +1314,14 @@ async fn post_mint(
         .await
         .map_err(|err| transport_class(&err))?;
     let status = response.status();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0);
     let text = response.text().await.map_err(|err| transport_class(&err))?;
-    Ok((status, text))
+    Ok((status, retry_after, text))
 }
 
 fn deadline_without_grant(
@@ -1341,7 +1358,7 @@ where
         .timeout(http_timeout)
         .build()
         .map_err(|_| CliMintWaitError::unavailable())?;
-    let (status, body) = match post_mint(
+    let (status, retry_after, body) = match post_mint(
         &client,
         &format!("{api_url}/api/home/cli-mint/request"),
         serde_json::json!({
@@ -1356,7 +1373,15 @@ where
         Err(TransportClass::Unreachable) => return Err(CliMintWaitError::unavailable()),
         Err(TransportClass::Interrupted) => return Err(CliMintWaitError::unanswered()),
     };
-    if body.contains(&secret) || status != StatusCode::OK {
+    if body.contains(&secret) {
+        return Err(CliMintWaitError::mismatch());
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(CliMintWaitError {
+            kind: WaitKind::RateLimited(retry_after),
+        });
+    }
+    if status != StatusCode::OK {
         return Err(CliMintWaitError::mismatch());
     }
     let parsed: serde_json::Value =
@@ -1403,7 +1428,7 @@ where
         )
         .await
         {
-            Ok((status, body)) => {
+            Ok((status, _, body)) => {
                 if body.contains(&secret) {
                     return Err(CliMintWaitError::mismatch());
                 }

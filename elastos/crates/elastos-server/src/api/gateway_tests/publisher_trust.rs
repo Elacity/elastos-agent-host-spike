@@ -41,7 +41,7 @@ async fn post_from(
         .await
         .unwrap();
     // The gateway admission fence returns plain text; accepted routes return JSON.
-    let body = if status == StatusCode::FORBIDDEN {
+    let body = if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
         json!({"error": String::from_utf8(bytes.to_vec()).unwrap()})
     } else {
         serde_json::from_slice(&bytes).unwrap()
@@ -821,4 +821,27 @@ async fn request_limits_each_home_across_loopback_peers_and_accepts_mapped_ipv4(
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn refused_app_origins_preserve_publisher_trust_quota() {
+    for origin in ["null", "https://foreign.example"] {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = passkey_authority(dir.path());
+        let app = gateway_router(test_state(dir.path()));
+        for _ in 0..5 {
+            let (status, body) = post_from(
+                &app,
+                "request",
+                Some(&owner.people_token),
+                json!({"requester_secret": SECRET, "did": "did:key:test", "app_name": "app"}),
+                origin,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{origin}: {body}");
+        }
+        for _ in 0..4 {
+            register(&app).await;
+        }
+    }
 }
