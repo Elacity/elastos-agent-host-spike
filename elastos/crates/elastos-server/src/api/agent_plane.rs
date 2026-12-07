@@ -331,12 +331,34 @@ impl Drop for AgentPlane {
 pub(crate) async fn live_coords(data_dir: &Path) -> Option<crate::runtime_control::RuntimeCoords> {
     #[cfg(unix)]
     {
-        read_live(coords_path(data_dir)).await
+        let expected_url = match live_plane(data_dir) {
+            LivePlane::Ended => return None,
+            LivePlane::Listening(url) => Some(url),
+            LivePlane::Absent => None,
+        };
+        read_live(coords_path(data_dir), expected_url.as_deref()).await
     }
     #[cfg(not(unix))]
     {
         let _ = data_dir;
         None
+    }
+}
+
+#[cfg(unix)]
+enum LivePlane {
+    Absent,
+    Ended,
+    Listening(String),
+}
+
+#[cfg(unix)]
+fn live_plane(data_dir: &Path) -> LivePlane {
+    let homes = homes_lock();
+    match homes.get(data_dir).and_then(|slot| slot.live.as_ref()) {
+        Some(plane) if plane.server.is_finished() => LivePlane::Ended,
+        Some(plane) => LivePlane::Listening(plane.api_url.clone()),
+        None => LivePlane::Absent,
     }
 }
 
@@ -1463,17 +1485,21 @@ fn write_coords(path: &Path, api_url: &str, attach_secret: &str) -> anyhow::Resu
 }
 
 #[cfg(unix)]
-async fn read_live(path: PathBuf) -> Option<crate::runtime_control::RuntimeCoords> {
+async fn read_live(
+    path: PathBuf,
+    expected_url: Option<&str>,
+) -> Option<crate::runtime_control::RuntimeCoords> {
     let coords: crate::runtime_control::RuntimeCoords =
         serde_json::from_slice(&read_owner_only(&path)?).ok()?;
-    if coords.runtime_kind != KIND
+    if expected_url.is_some_and(|url| url != coords.api_url)
+        || coords.runtime_kind != KIND
         || coords.pid != std::process::id()
         || !coords.api_url.starts_with("http://127.0.0.1:")
         || crate::local_http::LoopbackHttpBaseUrl::parse(&coords.api_url).is_err()
     {
         return None;
     }
-    health(&coords.api_url).await.then_some(coords)
+    health_once(&coords.api_url).await.then_some(coords)
 }
 
 #[cfg(unix)]
@@ -1521,6 +1547,22 @@ async fn health(url: &str) -> bool {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     false
+}
+
+#[cfg(unix)]
+async fn health_once(url: &str) -> bool {
+    let Ok(client) = crate::tls_provider::reqwest_client_builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    client
+        .get(format!("{url}/api/health"))
+        .send()
+        .await
+        .ok()
+        .is_some_and(|response| response.status().is_success())
 }
 
 #[cfg(test)]

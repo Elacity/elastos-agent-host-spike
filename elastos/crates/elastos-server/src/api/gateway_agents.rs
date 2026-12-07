@@ -2239,9 +2239,16 @@ async fn stop_agent(
             let data = data.clone();
             let agent = agent.clone();
             async move {
-                stop_runtime_agent(&data, &agent)
-                    .await
-                    .map(|outcome| (live_end(&agent, outcome), None))
+                match stop_runtime_agent(&data, &agent).await {
+                    Ok(outcome) => Ok((live_end(&agent, outcome), None)),
+                    Err(error) => {
+                        if !stop_is_a_refusal(&error) {
+                            crate::api::agent_plane::deny_agent_asks(&data, &agent, "stopped")
+                                .await;
+                        }
+                        Err(error)
+                    }
+                }
             }
         },
     )

@@ -5329,6 +5329,16 @@ async fn listener_gone_stop_of_agent_a_is_the_settled_stop() {
 /// A failed settle is an error and a `failed` row. It is not signed as stopping.
 #[tokio::test]
 async fn listener_gone_stop_reports_a_failed_stop() {
+    failed_stop_denies_ask(false).await;
+}
+
+/// A different HTTP server on the old port cannot take ownership of Stop.
+#[tokio::test]
+async fn listener_gone_stop_reports_a_failed_stop_with_reused_port() {
+    failed_stop_denies_ask(true).await;
+}
+
+async fn failed_stop_denies_ask(reuse_port: bool) {
     let (home, dir) = live_home();
     let agent = home.create_agent("Fail", &sign_probe(&dir));
     let gateway = Gateway::start(&home.data).await;
@@ -5351,6 +5361,29 @@ async fn listener_gone_stop_reports_a_failed_stop() {
         &home.data
     ));
     port_closed(&gateway.agent_url).await;
+    let replacement = if reuse_port {
+        let listener = tokio::net::TcpListener::bind(socket(&gateway.agent_url))
+            .await
+            .expect("bind the freed agent port");
+        let app = axum::Router::new()
+            .route("/api/health", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/api/auth/attach",
+                axum::routing::post(|| async { axum::http::StatusCode::FORBIDDEN }),
+            );
+        let (close, closed) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = closed.await;
+                })
+                .await
+                .unwrap();
+        });
+        Some((close, server))
+    } else {
+        None
+    };
     let (status, body) = post_json(
         &gateway.addr,
         &system_token(&home),
@@ -5370,11 +5403,47 @@ async fn listener_gone_stop_reports_a_failed_stop() {
         store.get_request(&ask).await.unwrap().is_denied(),
         "the waiting ask stayed open"
     );
+    assert!(body.contains("provider stop failed"), "{body}");
     let failed: Vec<_> = stopped_rows(&home.data)
         .into_iter()
         .filter(|row| row.result == "failed" && row.reason.contains(&agent))
         .collect();
     assert_eq!(failed.len(), 1, "{failed:?}");
+    if let Some((close, server)) = replacement {
+        let _ = close.send(());
+        server.await.unwrap();
+    }
+    gateway.shutdown().await;
+}
+
+/// An error before the plane Stop still closes the owner's waiting ask.
+#[tokio::test]
+async fn stop_task_fault_denies_the_waiting_ask() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Fault", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("runtime");
+    let session = "session-stop-task-fault";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    let ask = plant_pending(&home, session, &agent).await;
+    crate::api::agent_plane::arm_task_fault(&home.data, "the plane did not stop the agent");
+    let (status, body) = post_json(
+        &gateway.addr,
+        &system_token(&home),
+        "/api/apps/system/agents/stop",
+        &json!({ "agent_id": agent }).to_string(),
+    )
+    .await;
+    crate::api::agent_plane::clear_task_fault(&home.data);
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("the plane did not stop the agent"), "{body}");
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    assert!(
+        store.get_request(&ask).await.unwrap().is_denied(),
+        "the waiting ask stayed open"
+    );
     gateway.shutdown().await;
 }
 

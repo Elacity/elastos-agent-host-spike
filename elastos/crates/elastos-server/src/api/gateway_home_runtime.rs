@@ -1028,7 +1028,9 @@ async fn stop_held_plane(
         session_id,
         cause,
     })?;
-    let task_ended = gone.to_string() == crate::api::agent_plane::TASK_ENDED;
+    let task_ended = gone.to_string() == crate::api::agent_plane::TASK_ENDED
+        || crate::api::agent_plane::task_fault(data_dir)
+            == Some(crate::api::agent_plane::TASK_ENDED);
     let answer = crate::api::agent_plane::stop_on_retiring(data_dir, body).await;
     let missed = answer
         .as_ref()
@@ -1085,10 +1087,20 @@ async fn stop_runtime_agent_rows(
     let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(60))
         .build()?;
-    let shell =
-        gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
-            .await?;
-    let response = client
+    let shell = match gateway_attach_runtime_token(
+        &client,
+        &coords.api_url,
+        &coords.attach_secret,
+        "shell",
+    )
+    .await
+    {
+        Ok(shell) => shell,
+        Err(error) => {
+            return stop_held_plane(data_dir, agent_id, session_id, cause, error).await;
+        }
+    };
+    let response = match client
         .post(format!("{}/api/capsules/stop-agent", coords.api_url))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
         .json(&RuntimeAgentStopRequest {
@@ -1097,7 +1109,13 @@ async fn stop_runtime_agent_rows(
             cause,
         })
         .send()
-        .await?;
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            return stop_held_plane(data_dir, agent_id, session_id, cause, error.into()).await;
+        }
+    };
     stop_answer(response).await
 }
 
