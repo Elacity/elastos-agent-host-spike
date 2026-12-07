@@ -3,6 +3,92 @@ use super::*;
 use elastos_runtime::auth::{bitcoin, wallet_signin::*};
 use subtle::ConstantTimeEq;
 
+#[cfg(test)]
+static WALLET_TEST_CLOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn set_wallet_clock_for_test(data: &Path, now: Option<u64>) {
+    let mut clocks = WALLET_TEST_CLOCKS.lock().unwrap();
+    if let Some(now) = now {
+        clocks.insert(data.to_path_buf(), now);
+    } else {
+        clocks.remove(data);
+    }
+}
+
+fn wallet_now_ts(_data: &Path) -> u64 {
+    #[cfg(test)]
+    if let Some(now) = WALLET_TEST_CLOCKS.lock().unwrap().get(_data).copied() {
+        return now;
+    }
+    now_ts()
+}
+
+const MAX_BACKWARD_CLOCK_STEP_SECS: u64 = 60;
+struct CeremonyClock {
+    data: std::path::PathBuf,
+    issued_at: u64,
+    started: std::time::Instant,
+}
+static CEREMONY_CLOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, CeremonyClock>>,
+> = std::sync::LazyLock::new(Default::default);
+
+// Wall time still bounds expiry after host sleep. Only a bounded backward
+// step during a ceremony started by this process uses elapsed monotonic time.
+fn effective_ceremony_now(wall_now: u64, issued_at: u64, elapsed_secs: Option<u64>) -> u64 {
+    let Some(elapsed) = elapsed_secs else {
+        return wall_now;
+    };
+    let mono = issued_at.saturating_add(elapsed);
+    if wall_now >= issued_at {
+        wall_now.max(mono)
+    } else if issued_at - wall_now <= MAX_BACKWARD_CLOCK_STEP_SECS {
+        mono
+    } else {
+        wall_now
+    }
+}
+fn ceremony_now(data: &Path, p: &Pending, wall_now: u64) -> u64 {
+    let elapsed = CEREMONY_CLOCKS.lock().ok().and_then(|clocks| {
+        clocks
+            .get(&p.id)
+            .filter(|c| c.data == data && c.issued_at == p.issued_at)
+            .map(|c| c.started.elapsed().as_secs())
+    });
+    effective_ceremony_now(wall_now, p.issued_at, elapsed)
+}
+fn prune_ceremony_clocks(data: &Path, store: &Store) {
+    if let Ok(mut clocks) = CEREMONY_CLOCKS.lock() {
+        clocks.retain(|id, c| {
+            c.data.exists()
+                && (c.data != data || store.pending.iter().any(|p| p.id == *id && !p.cancelled()))
+        });
+    }
+}
+fn remember_ceremony_clock(
+    data: &Path,
+    id: String,
+    issued_at: u64,
+    started: std::time::Instant,
+) -> anyhow::Result<()> {
+    let mut clocks = CEREMONY_CLOCKS.lock().map_err(|_| Refused)?;
+    // Keep known deadlines until their disk records are pruned. Evicting a
+    // deadline could let an earlier wall time revive an expired ceremony.
+    require(clocks.len() < MAX_PENDING)?;
+    clocks.insert(
+        id,
+        CeremonyClock {
+            data: data.to_path_buf(),
+            issued_at,
+            started,
+        },
+    );
+    Ok(())
+}
+
 const FILE: &str = "wallet-signin.json";
 pub(crate) const SCHEMA: &str = "elastos.auth.wallet.signin/v1";
 const LEGACY_SCHEMA: &str = "elastos.auth.wallet-signin/v1";
@@ -536,16 +622,19 @@ fn mutate<T>(
     let auth = load_auth_state_with_identity(data)?.0;
     let mut store = read(data)?;
     let before = serde_json::to_vec(&store)?;
-    let now = now_ts();
+    let now = wallet_now_ts(data);
     let carried = carried_wallet_sessions(&store, now);
     reconcile(&mut store, &auth);
-    store.pending.retain(|p| p.retained(now));
+    store
+        .pending
+        .retain(|p| p.retained(ceremony_now(data, p, now)));
     store.passkey_add.retain(|p| p.expires_at > now);
     store.sessions.retain(|s| s.grant.expires_at > now);
     let result = f(&auth, &mut store)?;
     if serde_json::to_vec(&store)? != before {
         write(data, &store)?;
     }
+    prune_ceremony_clocks(data, &store);
     // After the write: an unwritten change ended no session.
     drop_ended_frame_shells(&auth, &carried, Some(&store));
     unlock_auth_state_file(lock)?;
@@ -870,8 +959,9 @@ pub(crate) fn begin_for_peer(
         require(input.action != "signin")?;
     }
     require(matches!(input.action.as_str(), "signin" | "add" | "remove"))?;
-    let now = now_ts();
-    mutate(data, |auth, store| {
+    let (result, now, started) = mutate(data, |auth, store| {
+        let now = wallet_now_ts(data);
+        let started = std::time::Instant::now();
         if let Some(actor) = &actor {
             require_actor(auth, store, actor, input.action == "add")?;
         } else {
@@ -1021,22 +1111,27 @@ pub(crate) fn begin_for_peer(
             .then_some(token),
         )?;
         store.pending.push(pending);
-        Ok(result)
-    })
+        Ok((result, now, started))
+    })?;
+    remember_ceremony_clock(data, result.ceremony_id.clone(), now, started)?;
+    Ok(result)
 }
 fn pending<'a>(
+    data: &Path,
     store: &'a Store,
     id: &str,
     browser: &str,
     origin: &str,
 ) -> anyhow::Result<&'a Pending> {
     let candidate = store.pending.iter().find(|p| p.id == id).ok_or(Refused)?;
+    let now = ceremony_now(data, candidate, wallet_now_ts(data));
     let expected = digest(&hex::encode(secret(browser)?));
     require(
         bool::from(candidate.browser.ct_eq(&expected))
             && candidate.origin == origin
             && !candidate.cancelled()
-            && candidate.retained(now_ts()),
+            && now >= candidate.issued_at
+            && candidate.retained(now),
     )?;
     Ok(candidate)
 }
@@ -1048,7 +1143,7 @@ pub(crate) fn intent(
     actor: &AuthSessionGrantV1,
 ) -> anyhow::Result<Value> {
     mutate(data, |auth, store| {
-        let p = pending(store, id, browser, origin)?;
+        let p = pending(data, store, id, browser, origin)?;
         require_actor(auth, store, actor, p.action == "add")?;
         require(same_actor(p.actor.as_ref(), Some(actor)))?;
         Ok(approval(p))
@@ -1086,7 +1181,7 @@ impl WalletProofStore for Store {
         Ok(())
     }
 }
-fn verify(store: &mut Store, p: &Pending, input: &Complete) -> anyhow::Result<()> {
+fn verify(data: &Path, store: &mut Store, p: &Pending, input: &Complete) -> anyhow::Result<()> {
     require(input.signature.len() <= 16384 && input.public_key.len() <= 132)?;
     if p.method.connector == "wallet-unisat" {
         let proof_type =
@@ -1119,7 +1214,7 @@ fn verify(store: &mut Store, p: &Pending, input: &Complete) -> anyhow::Result<()
             &signature,
             &purpose(p),
             &p.proof_secret,
-            now_ts(),
+            ceremony_now(data, p, wallet_now_ts(data)),
         )?;
         // The surrounding locked file transaction commits this verification's
         // single-use terminal AND authority effect together, or neither.
@@ -1135,7 +1230,14 @@ pub(crate) fn complete(
     approve: impl FnOnce(&Value) -> anyhow::Result<()>,
 ) -> anyhow::Result<Value> {
     let result = mutate(data, |auth, store| {
-        let p = pending(store, &input.ceremony_id, &input.browser_secret, origin)?.clone();
+        let p = pending(
+            data,
+            store,
+            &input.ceremony_id,
+            &input.browser_secret,
+            origin,
+        )?
+        .clone();
         require(same_actor(p.actor.as_ref(), actor))?;
         if let Some(actor) = actor {
             require_actor(auth, store, actor, p.action == "add")?;
@@ -1149,7 +1251,10 @@ pub(crate) fn complete(
             response_digest: saved_digest,
         } = &p.terminal
         {
-            require(p.expires_at > now_ts() && saved_digest == &response_digest)?;
+            require(
+                p.expires_at > ceremony_now(data, &p, wallet_now_ts(data))
+                    && saved_digest == &response_digest,
+            )?;
             if p.action == "signin" {
                 require(store.sessions.iter().any(|s| {
                     Some(s.grant.session_id.as_str()) == result["session_id"].as_str()
@@ -1159,7 +1264,7 @@ pub(crate) fn complete(
             return Ok(result.clone());
         }
         if matches!(p.action.as_str(), "add" | "signin") {
-            verify(store, &p, input)?;
+            verify(data, store, &p, input)?;
         }
         let result = if p.action == "signin" {
             let index = store
@@ -1335,7 +1440,7 @@ pub(crate) fn select(
     chain_id: u64,
 ) -> anyhow::Result<BeginResult> {
     mutate(data, |_, store| {
-        let mut p = pending(store, id, browser, origin)?.clone();
+        let mut p = pending(data, store, id, browser, origin)?.clone();
         require(
             matches!(p.action.as_str(), "signin" | "add")
                 && p.method.connector == "wallet-walletconnect"
@@ -1425,7 +1530,12 @@ pub(crate) fn approval_intent(
         let p = store
             .pending
             .iter()
-            .find(|p| p.id == id && !p.cancelled() && p.expires_at > now_ts() && p.open())
+            .find(|p| {
+                p.id == id && !p.cancelled() && p.open() && {
+                    let now = ceremony_now(data, p, wallet_now_ts(data));
+                    now >= p.issued_at && p.expires_at > now
+                }
+            })
             .ok_or(Refused)?;
         require_actor(auth, store, actor, p.action == "add")?;
         require(same_actor(p.actor.as_ref(), Some(actor)))?;
@@ -1459,7 +1569,10 @@ pub(crate) fn attempt_context(
                 && matches!(p.action.as_str(), "signin" | "add")
                 && !p.cancelled()
                 && p.open()
-                && p.expires_at > now
+                && {
+                    let now = ceremony_now(data, p, now);
+                    now >= p.issued_at && p.expires_at > now
+                }
         })
         .ok_or(Refused)?;
     if let Some(actor) = &p.actor {
@@ -1507,7 +1620,10 @@ pub(crate) fn inactive_attempts(data: &Path) -> anyhow::Result<Vec<String>> {
         .iter()
         .filter(|p| {
             !p.open()
-                || p.expires_at <= now_ts()
+                || {
+                    let now = ceremony_now(data, p, wallet_now_ts(data));
+                    now < p.issued_at || p.expires_at <= now
+                }
                 || p.actor
                     .as_ref()
                     .is_some_and(|a| require_actor(&auth, &store, a, true).is_err())
@@ -1586,6 +1702,78 @@ pub(crate) mod tests {
     use k256::ecdsa::SigningKey;
     const ORIGIN: &str = "http://localhost:4100";
     const BROWSER: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    #[test]
+    fn ceremony_clock_step_boundaries() {
+        for (wall, elapsed, expected) in [
+            (1000, Some(0), 1000),
+            (960, Some(1), 1001),
+            (940, Some(1), 1001),
+            (939, Some(1), 939),
+            (960, Some(180), 1180),
+            (1040, Some(1), 1040),
+            (1180, Some(1), 1180),
+            (4600, Some(1), 4600),
+            (960, None, 960),
+            (1040, None, 1040),
+        ] {
+            assert_eq!(effective_ceremony_now(wall, 1000, elapsed), expected);
+        }
+        assert_eq!(
+            effective_ceremony_now(u64::MAX, u64::MAX - 1, Some(10)),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn ceremony_clock_expiry_restart_and_cancel_fail_closed() {
+        for case in ["elapsed", "restart", "sleep", "cancel", "replay"] {
+            let f = fixture();
+            let b = begin(
+                f.data.path(),
+                ORIGIN,
+                "home-test",
+                input("add", "", &f.address),
+                Some(f.actor.clone()),
+            )
+            .unwrap();
+            let issued = b.expires_at - TTL;
+            let c = completion(&f, &b);
+            set_wallet_clock_for_test(f.data.path(), Some(issued - 40));
+            if case == "replay" {
+                complete(f.data.path(), ORIGIN, &c, Some(&f.actor), |_| Ok(())).unwrap();
+            }
+            match case {
+                "elapsed" | "replay" => {
+                    CEREMONY_CLOCKS
+                        .lock()
+                        .unwrap()
+                        .get_mut(&b.ceremony_id)
+                        .unwrap()
+                        .started -= std::time::Duration::from_secs(TTL);
+                }
+                "restart" => {
+                    CEREMONY_CLOCKS.lock().unwrap().remove(&b.ceremony_id);
+                }
+                "sleep" => set_wallet_clock_for_test(f.data.path(), Some(issued + 3600)),
+                "cancel" => {
+                    cancel(f.data.path(), &b.ceremony_id, BROWSER, ORIGIN).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                complete(f.data.path(), ORIGIN, &c, Some(&f.actor), |_| Ok(())).is_err(),
+                "{case}"
+            );
+            // A successful mutation persists expiry and prunes its clock together.
+            mutate(f.data.path(), |_, _| Ok(())).unwrap();
+            assert!(
+                !CEREMONY_CLOCKS.lock().unwrap().contains_key(&b.ceremony_id),
+                "{case}"
+            );
+            set_wallet_clock_for_test(f.data.path(), None);
+        }
+    }
+
     pub(crate) struct Fixture {
         pub data: tempfile::TempDir,
         pub actor: AuthSessionGrantV1,

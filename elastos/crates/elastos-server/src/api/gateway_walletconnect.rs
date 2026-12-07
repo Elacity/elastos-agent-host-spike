@@ -85,7 +85,7 @@ struct Inner {
     address_issues: BTreeMap<std::net::IpAddr, std::collections::VecDeque<Instant>>,
     attempt_issues: [std::collections::VecDeque<Instant>; 2],
     sockets: BTreeMap<String, SocketOwner>,
-    admissions: BTreeMap<String, (u64, HeaderMap, String)>,
+    admissions: BTreeMap<String, (Instant, HeaderMap, String)>,
 }
 struct SocketOwner {
     principal: String,
@@ -563,7 +563,7 @@ pub(in crate::api::gateway) async fn expire_admissions_for_test(state: &GatewayS
         .admissions
         .values_mut()
     {
-        *expiry = 0;
+        *expiry = Instant::now();
     }
 }
 #[cfg(test)]
@@ -579,6 +579,31 @@ pub(in crate::api::gateway) async fn admission_pending_for_test(
         .admissions
         .contains_key(ticket)
 }
+pub(in crate::api::gateway) async fn take_admission(
+    state: &GatewayState,
+    token: &str,
+) -> anyhow::Result<HeaderMap> {
+    let mut inner = state.walletconnect.inner.lock().await;
+    let (expiry, headers, _) = inner
+        .admissions
+        .remove(token)
+        .ok_or_else(|| anyhow::anyhow!("Live WalletConnect capsule admission required"))?;
+    anyhow::ensure!(expiry > Instant::now(), "WalletConnect admission expired");
+    Ok(headers)
+}
+
+#[cfg(test)]
+pub(in crate::api::gateway) async fn install_admission_for_test(state: &GatewayState, token: &str) {
+    state.walletconnect.inner.lock().await.admissions.insert(
+        token.into(),
+        (
+            Instant::now() + Duration::from_secs(15),
+            HeaderMap::new(),
+            "test".into(),
+        ),
+    );
+}
+
 pub(super) async fn admission(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     if attempt_headers_present(&headers) {
         return attempts::admission(&state, &headers).await;
@@ -591,7 +616,7 @@ pub(super) async fn admission(State(state): State<GatewayState>, headers: Header
         check_owner(&state, true).await?;
         inner
             .admissions
-            .retain(|_, (expiry, _, _)| *expiry > now_ts());
+            .retain(|_, (expiry, _, _)| *expiry > Instant::now());
         anyhow::ensure!(
             inner.admissions.len() < 128
                 && inner
@@ -603,9 +628,10 @@ pub(super) async fn admission(State(state): State<GatewayState>, headers: Header
             "WalletConnect admission quota exceeded"
         );
         let token = gateway_home_token::uuid_like_token();
-        inner
-            .admissions
-            .insert(token.clone(), (now_ts() + 15, headers, principal));
+        inner.admissions.insert(
+            token.clone(),
+            (Instant::now() + Duration::from_secs(15), headers, principal),
+        );
         Ok::<_, anyhow::Error>(json!({"token":token}))
     }
     .await;
@@ -822,15 +848,7 @@ async fn relay_connection(
         "WalletConnect hello exceeds its limit"
     );
     let hello: RelayHello = serde_json::from_slice(&hello)?;
-    let headers = {
-        let mut inner = state.walletconnect.inner.lock().await;
-        let (expiry, headers, _) = inner
-            .admissions
-            .remove(&hello.token)
-            .ok_or_else(|| anyhow::anyhow!("Live WalletConnect capsule admission required"))?;
-        anyhow::ensure!(expiry > now_ts(), "WalletConnect admission expired");
-        headers
-    };
+    let headers = take_admission(state, &hello.token).await?;
     let owner = relay_owner(state, &headers).await?;
     drop(permit);
     drop(remote_permit);
