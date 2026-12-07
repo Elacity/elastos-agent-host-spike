@@ -1306,6 +1306,49 @@ class ReleasePolicyTests(unittest.TestCase):
             JOBS[job] for job in JOBS if job not in expected)
         self.assertNotRegex(uncached, r"(?i)sccache|RUSTC_WRAPPER|rust-compile-cache")
 
+    def assert_redteam_gates(self, source=SOURCE, source_gate=SOURCE_GATE, runner=None):
+        workflow_jobs = jobs(source)
+        lab = steps("lab-gates", workflow_jobs)
+        redteam = [step for step in lab if 'name: full red-team suite\n' in step]
+        self.assertEqual(len(redteam), 1)
+        self.assertEqual(field(workflow_jobs["lab-gates"], "runs-on"), "macos-15")
+        self.assertEqual(redteam[0].split("\n  #", 1)[0], 'name: full red-team suite\n'
+                         '        working-directory: lab/redteam\n'
+                         '        run: |\n'
+                         '          python3 -I ../../scripts/redteam-gate.py full\n'
+                         '          test -z "$(git -C ../.. status --porcelain -- lab/redteam)"\n')
+        source_steps = steps("source-gate", workflow_jobs)
+        self.assertEqual(sum('run: ./scripts/test-source-gate.sh redteam\n' in step
+                             for step in source_steps), 1)
+        start = source_gate.index("redteam() {\n")
+        end = source_gate.index("\n}\n", start)
+        self.assertIn("  python3 -I scripts/redteam-gate.py source\n", source_gate[start:end] + "\n")
+        self.assertIn("test_every_plant_anchor_appears_exactly_once", source_gate[start:end])
+        if runner is None:
+            runner = (WORKFLOW.parents[2] / "scripts/redteam-gate.py").read_text()
+        self.assertIn("if result.testsRun == 0 or result.skipped:", runner)
+        self.assertIn("return result.wasSuccessful()", runner)
+        self.assertIn('loader.discover(str(PY), pattern="test_*.py")', runner)
+
+    def test_redteam_gates_run_and_fail_closed(self):
+        self.assert_redteam_gates()
+
+    def test_redteam_gate_removals_are_rejected(self):
+        runner = (WORKFLOW.parents[2] / "scripts/redteam-gate.py").read_text()
+        full, = [step for step in steps("lab-gates") if 'name: full red-team suite\n' in step]
+        mutations = (
+            (SOURCE.replace('      - ' + full, '', 1), SOURCE_GATE, runner),
+            (SOURCE.replace('          test -z "$(git -C ../.. status --porcelain -- lab/redteam)"\n', '', 1), SOURCE_GATE, runner),
+            (SOURCE.replace('        run: ./scripts/test-source-gate.sh redteam\n', '', 1), SOURCE_GATE, runner),
+            (SOURCE, SOURCE_GATE.replace('  python3 -I scripts/redteam-gate.py source\n', '', 1), runner),
+            (SOURCE, SOURCE_GATE, runner.replace('if result.testsRun == 0 or result.skipped:', 'if False:')),
+            (SOURCE.replace('python3 -I ../../scripts/redteam-gate.py full', 'python3 ../../scripts/redteam-gate.py full', 1), SOURCE_GATE, runner),
+        )
+        for index, (workflow, gate, candidate) in enumerate(mutations):
+            self.assertNotEqual((workflow, gate, candidate), (SOURCE, SOURCE_GATE, runner))
+            with self.subTest(mutation=index), self.assertRaises((AssertionError, ValueError)):
+                self.assert_redteam_gates(workflow, gate, candidate)
+
     def test_compile_free_source_gate_keeps_one_nested_installer_suite(self):
         source_gate = JOBS["source-gate"]
         self.assertNotRegex(source_gate, r"(?i)sccache|RUSTC_WRAPPER|rust-compile-cache")

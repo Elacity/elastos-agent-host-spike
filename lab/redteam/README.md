@@ -98,6 +98,51 @@ still fails. The loopback probe also reports SKIPPED when the host refuses a
 stock loopback listener, because its positive control cannot run. The other
 tests still run and the skip count stays visible in the suite result.
 
+## CI execution
+
+`lab-gates` on `macos-15` runs the same full discovery through
+`python3 -I ../../scripts/redteam-gate.py full` from this directory. The wrapper
+prints verbose unittest results and requires a positive test count, success,
+and zero skips. The step also requires a clean `lab/redteam` tree from the
+repository root. Thus a newly written finding fails CI even when the probe
+records it as an expected failure. Existing recorded expected failures remain
+part of the suite. CI currently accepts zero device-absence skips; any future
+exception needs evidence from the hosted runner and an exact reason and probe.
+
+The source gate keeps the Wasm plant-anchor check and runs
+`python3 -I scripts/redteam-gate.py source` from the repository root. Its
+explicit `SOURCE_TESTS` list selects the compile-free classes. A test of that
+selection runs with `sandbox-exec` absent and rejects compiler or live probe
+processes. The classes use Python, git, and tar for isolated fixtures.
+
+Tool dependencies for every `py/test_*.py` module:
+
+- `test_confine_wallet_profile`: live macOS `sandbox-exec` and stock binaries.
+- `test_confine_dev_open`, `test_confine_dev_read`, `test_confine_dev_write`,
+  `test_confine_extension`, `test_confine_fork`, `test_confine_iokit`,
+  `test_confine_iokit_set`, `test_confine_issue`, `test_confine_mach`,
+  `test_confine_pty`, `test_confine_register`, `test_confine_sched`,
+  `test_confine_sem`, `test_confine_shm`, `test_confine_signal`,
+  `test_confine_system_socket`, `test_confine_task`, `test_confine_task_name`:
+  live probe and named-right classes need macOS `sandbox-exec` and `cc`;
+  their Rules or Classifier classes run on either platform with mock probes.
+  The IOKit probes also need the measured host devices.
+- `test_confine_network`: the live probe needs macOS `sandbox-exec` and a
+  loopback listener; `NetworkConnectClassifier` is platform independent.
+- `test_agent_host_falsifier_honesty`, `test_model_provider_falsifier_honesty`,
+  `test_sbx_platform`: platform independent, with isolated fixtures and mocks.
+- `test_agent_host_falsifier_dynamic`: the live probe compiles Rust with cargo;
+  `AgentHostDynamicChecks` uses fixtures and mocks.
+- `test_grant_replay`: its probe class needs cargo and rustc.
+- `test_wasm_capsule_receipt`: the live receipt and build checks need cargo,
+  rustc 1.91.0 and its Wasm target; `SnapshotIsolationTest` is compile free.
+  The source gate separately keeps the single plant-anchor method.
+- `test_wasm_verify_swap`: the live swap probe compiles Rust;
+  `WasmVerifySwapFalsifiers` tests Python rules with mocked or absent tools.
+
+The full job retains its existing Rust probes. The added source checks and
+strict result checks compile no Rust and install no packages.
+
 ## Wallet `confine.sb` probe
 
 `py/test_confine_wallet_profile.py` attacks the merged wallet-provider profile
