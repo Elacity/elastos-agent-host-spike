@@ -1365,7 +1365,7 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/provider_install.rs",
-        "verify_approval",
+        "verify_saved_approval",
         "load_existing_did",
         1,
         mark("home-own", "provider install approval", "Home", "Home checks the saved approval against this device key"),
@@ -1382,7 +1382,7 @@ fn rows() -> Vec<HeldRow> {
         "sign_decision",
         "load_existing_did",
         1,
-        mark("home-own", "provider install decision signature", "Home owner", "Home signs the owner's CID-bound approval or denial with its device key. Inbox requires a human admin passkey context before signing; approval is saved only after request-bound owner passkey step-up is consumed. Denial requires the admin context."),
+        mark("home-own", "provider install decision signature", "Home owner", "Home signs the owner's CID-bound approval or denial with its device key. Inbox requires a human admin passkey context before signing; approval is saved only after request-bound owner passkey step-up is consumed. Denial requires the admin context. stage_provider verifies the saved signature and transfers only the same or narrower asks onto the successor CID while retaining the predecessor grant until start succeeds."),
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
