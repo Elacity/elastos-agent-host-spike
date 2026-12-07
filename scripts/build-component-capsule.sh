@@ -109,7 +109,9 @@ fi
 CALLER_RUSTFLAGS="${RUSTFLAGS:-}"
 # Reproducible builds own compiler controls and intermediates.
 unset RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+fi
 export RUSTUP_AUTO_INSTALL=0
 BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/elastos-component-build.XXXXXX")"
 BUILD_ROOT="$(cd "$BUILD_ROOT" && pwd -P)"
@@ -264,7 +266,6 @@ if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
     export CARGO_BUILD_BUILD_DIR="$BUILD_ROOT/build"
 else
     GUEST_RUSTFLAGS="${CALLER_RUSTFLAGS:+$CALLER_RUSTFLAGS }$REMAP_FLAGS"
-    export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$BUILD_ROOT/build}"
 fi
 CAPSULE_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/capsule}"
 if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then

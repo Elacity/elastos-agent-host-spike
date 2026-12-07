@@ -37,8 +37,8 @@ sys.exit('caller policy preserved')
         self.assertIn("python3 scripts/build-component-network-test.py", release)
 
     def test_bus_v1_uses_only_shallow_metadata_and_scopes_guest_flags(self):
-        for capsule in ("examples/archive-viewer", "examples/docs-viewer",
-                        "examples/photo-viewer", "lab/agent-conformance/probe"):
+        for capsule, build_dir in ((capsule, build_dir) for capsule in ("examples/archive-viewer", "examples/docs-viewer",
+                        "examples/photo-viewer", "lab/agent-conformance/probe") for build_dir in (None, "build")):
             with self.subTest(capsule=capsule), tempfile.TemporaryDirectory() as tmp:
                 scratch = Path(tmp)
                 stub = scratch / "cargo"
@@ -46,6 +46,8 @@ sys.exit('caller policy preserved')
 import json, os, pathlib, sys
 args = sys.argv[1:]
 manifest = pathlib.Path(args[args.index('--manifest-path') + 1])
+if any(os.environ.get(key) != 'caller-wrapper' for key in ('RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER')):
+    sys.exit('Bus v1 changed caller wrappers')
 if args[0] == 'metadata':
     if '--no-deps' not in args:
         sys.exit('Bus v1 requested full workspace metadata')
@@ -59,7 +61,7 @@ elif args[0] == 'build':
     flags = os.environ.get('RUSTFLAGS', '')
     if not flags.startswith('-Dwarnings --cfg feature="network" --remap-path-prefix='):
         sys.exit('guest selectors were dropped')
-    if os.environ.get('CARGO_BUILD_BUILD_DIR') != os.environ['EXPECTED_BUILD_DIR']:
+    if os.environ.get('CARGO_BUILD_BUILD_DIR', '') != os.environ['EXPECTED_BUILD_DIR']:
         sys.exit('Bus v1 changed caller build directory')
     core = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'wasm32-unknown-unknown/release/guest.wasm'
     core.parent.mkdir(parents=True, exist_ok=True)
@@ -78,9 +80,12 @@ else:
                 env = dict(os.environ, CARGO_BIN=str(stub),
                            RUSTFLAGS='-Dwarnings --cfg feature="network"',
                            CARGO_BUILD_BUILD_DIR=str(scratch / "build"),
-                           EXPECTED_BUILD_DIR=str(scratch / "build"),
+                           EXPECTED_BUILD_DIR=str(scratch / "build") if build_dir else "",
+                           RUSTC_WRAPPER="caller-wrapper", RUSTC_WORKSPACE_WRAPPER="caller-wrapper",
                            EXPECTED_CWD=str(scratch.resolve()),
                            COMPONENT_CAPSULE_OUT_DIR=str(scratch / "out"))
+                if build_dir is None:
+                    env.pop("CARGO_BUILD_BUILD_DIR", None)
                 result = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"),
                                          str(ROOT / capsule)], cwd=scratch, env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -96,6 +101,8 @@ import json, os, pathlib, sys
 args = sys.argv[1:]
 manifest = pathlib.Path(args[args.index('--manifest-path') + 1])
 caller = pathlib.Path(os.environ['EXPECTED_CWD'])
+if any(key in os.environ for key in ('RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER')):
+    sys.exit('Bus v2 inherited wrappers')
 if os.environ.get('CARGO_HOME') != str(caller / 'cache'):
     sys.exit('relative CARGO_HOME changed identity')
 if args[0] == 'metadata':
@@ -106,6 +113,8 @@ if args[0] == 'metadata':
          'targets': [{'crate_types': ['cdylib'], 'name': 'guest'}]}],
         'resolve': {'root': 'app', 'nodes': [{'id': 'app', 'dependencies': []}]}}))
 elif args[0] == 'build':
+    if not os.environ.get('CARGO_BUILD_BUILD_DIR') or os.environ['CARGO_BUILD_BUILD_DIR'] == 'caller-build':
+        sys.exit('Bus v2 needs isolated build directory')
     flags = os.environ.get('CARGO_ENCODED_RUSTFLAGS', '').split(chr(31))
     if len(flags) != 4 or os.environ.get('RUSTFLAGS'):
         sys.exit('Bus v2 needs four encoded remaps')
@@ -128,7 +137,9 @@ elif args[0] == 'run':
                 rustc.chmod(0o755)
                 env = dict(os.environ, CARGO_BIN="./cargo", RUSTC_BIN="./rustc",
                            CARGO_HOME="cache-parent/../cache", CARGO_TARGET_DIR="target",
-                           COMPONENT_CAPSULE_OUT_DIR="out", EXPECTED_CWD=str(scratch))
+                           COMPONENT_CAPSULE_OUT_DIR="out", EXPECTED_CWD=str(scratch),
+                           RUSTC_WRAPPER="caller-wrapper", RUSTC_WORKSPACE_WRAPPER="caller-wrapper",
+                           CARGO_BUILD_BUILD_DIR="caller-build")
                 if not relative:
                     for key in ("CARGO_BIN", "RUSTC_BIN", "CARGO_HOME", "CARGO_TARGET_DIR", "COMPONENT_CAPSULE_OUT_DIR"):
                         env[key] = str(scratch / env[key])
@@ -242,6 +253,71 @@ else:
                         "--expected-sha256", digest, "--expected-bytes", "131098"]):
                     with self.assertRaisesRegex(AssertionError, "unexpected Documents size"):
                         parity.main()
+
+    def test_parity_checks_each_fresh_isolated_build(self):
+        import hashlib
+        import importlib.util
+        import sys
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location("component_parity", ROOT / "scripts/build-component-parity-test.py")
+        parity = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(parity)
+        for fault in ("none", "stale", "environment", "reason", *range(6), *(f"leak-{i}" for i in range(6))):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                source = base / "source"
+                (source / "capsules/documents").mkdir(parents=True)
+                component = source / "capsules/documents/documents.component.wasm"
+                component.write_bytes(b"accepted")
+                runtime = base / "runtime"
+                runtime.touch()
+                calls = []
+                def output(command, **kwargs):
+                    if command[0] == "git":
+                        self.assertFalse(any(key.startswith("GIT_") for key in kwargs['env']))
+                        return b"capsules/documents/documents.component.wasm\0"
+                    return parity.BASELINE_RUSTC + "\n" + parity.BASELINE_HOST + "\n"
+                def build(command, **kwargs):
+                    index = len(calls)
+                    calls.append(command)
+                    target = Path(command[-1]) / "documents.component.wasm"
+                    if fault == "environment":
+                        for key in controls:
+                            self.assertNotIn(key, kwargs['env'])
+                    if fault != "stale":
+                        self.assertFalse(target.exists(), "stale output reached build")
+                        data = b"diverged" if fault == index else b"accepted"
+                        if fault == f"leak-{index}":
+                            data += str(kwargs['cwd']).encode()
+                        target.write_bytes(data)
+                    return subprocess.CompletedProcess(command, 0, b"", b"")
+                controls = ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "COMPONENT_CAPSULE_OUT_DIR",
+                            "RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+                            "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")
+                with patch.object(parity, "ROOT", source), patch.object(sys, "argv", ["parity", "--runtime", str(runtime)]), \
+                        patch.object(parity, "ACCEPTED_DOCUMENTS_SHA256", hashlib.sha256(b"accepted").hexdigest()), \
+                        patch.object(parity, "ACCEPTED_DOCUMENTS_BYTES", 8), \
+                        patch.object(parity.subprocess, "check_output", side_effect=output), \
+                        patch.object(parity.subprocess, "run", side_effect=build), \
+                        patch.dict(os.environ, {**dict.fromkeys(controls, "hostile-control"), "GIT_DIR": "/hostile"}):
+                    if fault == "reason":
+                        with patch.object(parity, "ACCEPTED_DOCUMENTS_REASON", "", create=True):
+                            with self.assertRaisesRegex(AssertionError, "acceptance reason"):
+                                parity.main()
+                    elif fault == "stale":
+                        with self.assertRaises(FileNotFoundError):
+                            parity.main()
+                    elif isinstance(fault, int):
+                        with self.assertRaisesRegex(AssertionError, "unexpected Documents identity"):
+                            parity.main()
+                        self.assertEqual(len(calls), fault + 1)
+                    elif str(fault).startswith("leak-"):
+                        with self.assertRaisesRegex(AssertionError, "leaked"):
+                            parity.main()
+                    else:
+                        parity.main()
+                        self.assertEqual(len(calls), 6)
+                self.assertEqual(component.read_bytes(), b"accepted")
 
     def test_all_cargo_calls_inherit_policy(self):
         source = (ROOT / "scripts/build-component-capsule.sh").read_text()

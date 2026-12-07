@@ -61,6 +61,9 @@ RUNTIME = r'''import hashlib, json, os, pathlib, sys
 args = sys.argv[1:]
 data = pathlib.Path(os.environ['XDG_DATA_HOME']) / 'elastos'
 event = {'phase': 'runtime', 'args': args}
+if args == ['build-capsule', '--help']:
+    print('Usage: runtime build-capsule <capsule>')
+    sys.exit(0)
 if args[:1] == ['build-capsule']:
     capsule = pathlib.Path(args[1])
     (capsule / 'documents.component.wasm').write_bytes(b'bus2-component')
@@ -179,6 +182,20 @@ class NativeSourceHomeTest(unittest.TestCase):
                         FIXTURE_OUTSIDE=str(self.root / 'outside'), FIXTURE_PLATFORM=PLATFORM,
                         FIXTURE_ARCH='x86_64' if PLATFORM == 'linux-amd64' else 'aarch64',
                         PYTHONDONTWRITEBYTECODE='1')
+
+    def test_help_names_required_runtime_command(self):
+        result = subprocess.run(['bash', str(SETUP), '--help'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('build-capsule', result.stdout)
+
+    def test_old_runtime_fails_before_cargo(self):
+        for status in (0, 1):
+            write(self.runtime, '#!/bin/sh\necho "Usage: old-runtime"\nexit ' + str(status) + '\n', 0o700)
+            result = self.run_setup()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('SETUP_SOURCE_HOME_RUNTIME_BIN', result.stderr)
+            self.assertIn('build-capsule', result.stderr)
+            self.assertFalse(self.events.exists(), 'old Runtime must fail before Cargo')
 
     def test_documents_component_dispatch_installs_and_stamps(self):
         for contract, expected in [('elastos:bus@2.0.0', 0), ('elastos:bus@v1', 0), ('unknown', 1)]:

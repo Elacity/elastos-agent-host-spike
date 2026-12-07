@@ -17,7 +17,7 @@ Configure tool paths with:
   ELASTOS_NODE_BIN
   ELASTOS_DEBUGFS_BIN
   SETUP_SOURCE_HOME_MEDIA_TOOLS_DIR (owner-only directory containing ffmpeg and ffprobe)
-  SETUP_SOURCE_HOME_RUNTIME_BIN (optional receipt-bound Runtime executable)
+  SETUP_SOURCE_HOME_RUNTIME_BIN (optional receipt-bound Runtime executable; requires build-capsule)
   SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN (optional receipt-bound ipfs-provider executable)
   ELASTOS_COLLABORATION_STARTUP_MODE (configured|isolated)
   ELASTOS_COLLABORATION_STARTUP_CONFIG_INPUT
@@ -40,6 +40,14 @@ if [[ "$#" -gt 0 ]]; then
     usage >&2
     exit 2
 fi
+
+require_runtime_build_capsule() {
+    local help_out
+    if ! help_out="$("$1" build-capsule --help 2>&1)" || [[ "$help_out" != *build-capsule* ]]; then
+        echo "SETUP_SOURCE_HOME_RUNTIME_BIN must support build-capsule: $1" >&2
+        exit 1
+    fi
+}
 
 detect_platform() {
     case "$(uname -s)-$(uname -m)" in
@@ -1613,6 +1621,7 @@ fi
 if [[ -n "${SETUP_SOURCE_HOME_RUNTIME_BIN:-}" ]]; then
     echo "[setup-source-home] using receipt-bound Runtime binary"
     require_reviewed_owner_only_path "${SETUP_SOURCE_HOME_RUNTIME_BIN}" "SETUP_SOURCE_HOME_RUNTIME_BIN" file
+    require_runtime_build_capsule "${SETUP_SOURCE_HOME_RUNTIME_BIN}"
 else
     echo "[setup-source-home] build runtime server"
     "$CARGO_BIN" build --locked --manifest-path "${ROOT}/elastos/Cargo.toml" --release -p elastos-server

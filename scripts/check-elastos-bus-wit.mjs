@@ -1,8 +1,9 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -71,11 +72,29 @@ export const extractTable = (source, tableName) => {
   return entries.sort();
 };
 
+// Only repository attributes may protect the bytes bound by capsule manifests.
+function checkWitAttributes(root, paths) {
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !key.startsWith("GIT_") && key !== "XDG_CONFIG_HOME"));
+  Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CEILING_DIRECTORIES: dirname(root) });
+  const relPaths = paths.map((path) => relative(root, path));
+  const fields = execFileSync("git", ["-C", root, "-c", "core.attributesfile=",
+    "check-attr", "-z", "text", "--", ...relPaths], { env, encoding: "utf8" }).split("\0");
+  assert.equal(fields.pop(), "", "git check-attr must return NUL triplets");
+  assert.equal(fields.length, relPaths.length * 3);
+  for (let i = 0; i < relPaths.length; i += 1) {
+    assert.deepEqual(fields.slice(i * 3, i * 3 + 3), [relPaths[i], "text", "unset"],
+      `${relPaths[i]} must have -text in repository attributes`);
+  }
+}
+
 // Product capsules carry the same contract as the Runtime and third-party builder.
 export function checkBusV2CapsuleWits(root = repoRoot) {
   const wit = readFileSync(resolve(root, "elastos/wit-bus-v2/elastos-bus-v2.wit"));
   const sha256 = createHash("sha256").update(wit).digest("hex");
   let productCount = 0;
+  const localWits = [];
   const scan = (dir, product) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
@@ -93,6 +112,7 @@ export function checkBusV2CapsuleWits(root = repoRoot) {
       if (product) productCount += 1;
       const witDir = resolve(capsule, "wit");
       const localWit = resolve(witDir, "elastos-bus-v2.wit");
+      localWits.push(localWit);
       assert.ok(lstatSync(witDir).isDirectory(), `${capsule}/wit must be a directory`);
       assert.ok(lstatSync(localWit).isFile(), `${localWit} must be a regular file`);
       assert.deepEqual(readdirSync(witDir).sort(), ["elastos-bus-v2.wit"],
@@ -109,9 +129,13 @@ export function checkBusV2CapsuleWits(root = repoRoot) {
   for (const dir of ["capsules", "elastos/capsules"]) scan(resolve(root, dir), true);
   scan(resolve(root, "elastos/tests/fixtures/components"), false);
   assert.ok(productCount > 0, "at least one product Bus v2 capsule must exist");
+  checkWitAttributes(root, localWits);
 }
 
 export function checkBusWit() {
+  checkWitAttributes(repoRoot, ["elastos/wit/elastos-bus-v1.wit",
+    "elastos/wit-bus-v2/elastos-bus-v2.wit", "examples/bus2-proof/wit/bus2.wit"]
+    .map((path) => resolve(repoRoot, path)));
   checkBusV2CapsuleWits();
   // The isolated proof host supplies test credentials. Product launch admission
   // supplies actor identity and authority bounds, so its WIT omits that extension.

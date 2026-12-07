@@ -15,6 +15,8 @@ lab/capsule-identity/recipes/** -text
 elastos/wit/elastos-bus-v1.wit -text
 elastos/wit-bus-v2/elastos-bus-v2.wit -text
 examples/bus2-proof/wit/bus2.wit -text
+capsules/**/wit/*.wit -text
+elastos/capsules/**/wit/*.wit -text
 # Minified upstream template literals retain meaningful whitespace in the bundle.
 capsules/wallet-walletconnect/vendor/reown-appkit.js -whitespace linguist-generated=true
 # This file keeps upstream licence bytes verbatim.

@@ -20,6 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # checkout-relative. The former package-root build hashed external path deps.
 ACCEPTED_DOCUMENTS_SHA256 = "c65d302eac4a954510fe5e7000c8b162ce7f8d582a0cfdc2a3e09426a81ee80c"
 ACCEPTED_DOCUMENTS_BYTES = 131098
+ACCEPTED_DOCUMENTS_REASON = (
+    "Workspace staging makes local Cargo SourceIds checkout-relative instead of "
+    "hashing external path dependencies; the capsule binds its staged local "
+    "wit/elastos-bus-v2.wit instead of the parent Runtime WIT directory."
+)
 BASELINE_RUSTC = "rustc 1.95.0 (59807616e 2026-04-14)"
 BASELINE_HOST = "host: aarch64-apple-darwin"
 
@@ -46,9 +51,16 @@ def main():
         expected_bytes = ACCEPTED_DOCUMENTS_BYTES
     if len(expected) != 64 or any(ch not in "0123456789abcdef" for ch in expected):
         parser.error("--expected-sha256 must be a lowercase SHA-256 digest")
+    assert ACCEPTED_DOCUMENTS_REASON.strip(), "Documents acceptance reason is required"
     runtime = args.runtime.resolve(strict=True)
-    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
+    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT,
+                                    env={key: value for key, value in os.environ.items()
+                                         if not key.startswith("GIT_")}).decode().split("\0")
     env = dict(os.environ, CARGO_NET_OFFLINE="true", RUNTIME=str(runtime), CARGO_INCREMENTAL="0")
+    for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "COMPONENT_CAPSULE_OUT_DIR",
+                "RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+                "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+        env.pop(key, None)
     hashes = {}
     with tempfile.TemporaryDirectory(prefix=".component-parity-", dir=ROOT) as home_tmp, \
             tempfile.TemporaryDirectory(prefix="component-parity-") as outside_tmp:
@@ -68,6 +80,7 @@ def main():
         else:
             alias = Path(outside_tmp) / "alias"
             alias.symlink_to(outside, target_is_directory=True)
+        assert alias != outside.resolve() and alias.resolve() == outside.resolve()
         cases = [("cli-home", ROOT, False), ("cli-control", home, False),
                  ("cli-tmp-alias", alias, False), ("cli-tmp-canonical", outside.resolve(), False),
                  ("shell-home", ROOT, True), ("shell-tmp", outside, True)]
@@ -79,6 +92,7 @@ def main():
             command = (["bash", str(checkout / "scripts/build-component-capsule.sh")]
                        if shell else [str(runtime), "build-capsule"]) + [str(capsule)]
             try:
+                component.unlink(missing_ok=True)
                 result = subprocess.run(command, cwd=checkout, env=env, capture_output=True, check=False)
                 if args.evidence:
                     args.evidence.mkdir(parents=True, exist_ok=True)
@@ -92,6 +106,7 @@ def main():
                 assert len(data) == expected_bytes, ("unexpected Documents size", name, len(data), expected_bytes)
                 receipts.append({"name": name, "command": command, "sha256": hashes[name],
                                  "expected_sha256": expected, "expected_bytes": expected_bytes,
+                                 "acceptance_reason": ACCEPTED_DOCUMENTS_REASON,
                                  "rustc": compiler, "bytes": len(data)})
                 if args.evidence:
                     (args.evidence / f"documents-{name}.component.wasm").write_bytes(data)
@@ -100,6 +115,7 @@ def main():
                     component.unlink(missing_ok=True)
                 else:
                     component.write_bytes(previous)
+        assert len(hashes) == len(cases) == 6, hashes
         assert len(set(hashes.values())) == 1, hashes
         if args.evidence:
             (args.evidence / "parity.json").write_text(json.dumps(receipts, indent=2) + "\n")

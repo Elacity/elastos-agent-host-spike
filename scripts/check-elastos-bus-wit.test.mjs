@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, cpSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { checkBusV2CapsuleWits, checkBusWit, extractTable } from "./check-elastos-bus-wit.mjs";
@@ -104,10 +105,16 @@ for (const tableName of ["ALLOWED_BUS_V2_INTERFACES", "ALLOWED_BUS_V2_IMPORTS"])
 }
 
 
-for (const fault of ["none", "trailing comma", "extra wit", "extra wit dir", "symlink dir", "fixture drift", "fixture only", "one byte", "missing", "symlink", "hash", "parent binding", "zero capsules", "second capsule"]) {
+for (const fault of ["none", "trailing comma", "missing attributes", "text attribute", "elastos capsule", "hostile git", "global attributes", "extra wit", "extra wit dir", "symlink dir", "fixture drift", "fixture only", "one byte", "missing", "symlink", "hash", "parent binding", "zero capsules", "second capsule"]) {
   test(`product Bus v2 WIT gate: ${fault}`, () => {
     const root = mkdtempSync(resolve(tmpdir(), "bus-v2-wit-"));
     try {
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_") && key !== "XDG_CONFIG_HOME"));
+      Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" });
+      execFileSync("git", ["init", "-q", root], { env });
+      const attributes = readFileSync(new URL("../.gitattributes", import.meta.url), "utf8");
+      if (fault !== "missing attributes") writeFileSync(resolve(root, ".gitattributes"), attributes);
+      if (fault === "text attribute") writeFileSync(resolve(root, ".gitattributes"), attributes + "\ncapsules/**/wit/*.wit text\n");
       const wit = Buffer.from("Bus v2 fixture\n");
       mkdirSync(resolve(root, "elastos/wit-bus-v2"), { recursive: true });
       mkdirSync(resolve(root, "elastos/capsules"), { recursive: true });
@@ -143,7 +150,26 @@ for (const fault of ["none", "trailing comma", "extra wit", "extra wit dir", "sy
         writeFileSync(resolve(root, "elastos/capsules/another/capsule.json"),
           JSON.stringify({ bus_contract: "elastos:bus@2.0.0" }));
       }
-      if (["none", "trailing comma"].includes(fault)) checkBusV2CapsuleWits(root);
+      if (fault === "elastos capsule") cpSync(resolve(root, "capsules/renamed"), resolve(root, "elastos/capsules/another"), { recursive: true });
+      if (["hostile git", "global attributes"].includes(fault)) {
+        const saved = { ...process.env };
+        try {
+          process.env.HOME = root;
+          writeFileSync(resolve(root, ".gitconfig"), `[core]\nattributesFile = ${resolve(root, "global-attributes")}\n`);
+          process.env.GIT_DIR = "/absent-hostile-repository";
+          process.env.GIT_CONFIG_COUNT = "1";
+          process.env.GIT_CONFIG_KEY_0 = "core.attributesfile";
+          process.env.GIT_CONFIG_VALUE_0 = resolve(root, "global-attributes");
+          writeFileSync(resolve(root, "global-attributes"), "* -text\n");
+          if (fault === "global attributes") rmSync(resolve(root, ".gitattributes"));
+          if (fault === "hostile git") checkBusV2CapsuleWits(root);
+          else assert.throws(() => checkBusV2CapsuleWits(root), /must have -text/);
+        } finally {
+          for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+          Object.assign(process.env, saved);
+        }
+      } else if (["none", "trailing comma", "elastos capsule"].includes(fault)) checkBusV2CapsuleWits(root);
+      else if (["missing attributes", "text attribute"].includes(fault)) assert.throws(() => checkBusV2CapsuleWits(root), /must have -text/);
       else if (["extra wit", "extra wit dir"].includes(fault)) {
         assert.throws(() => checkBusV2CapsuleWits(root), /must contain only elastos-bus-v2\.wit/);
       } else if (fault === "symlink dir") {
