@@ -1332,7 +1332,10 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(field(workflow_jobs["lab-gates"], "runs-on"), "macos-15")
         checkout, = [step for step in lab if step.startswith('uses: actions/checkout@')]
         self.assertEqual(field(checkout, "fetch-depth"), "0")
-        self.assertEqual(redteam[0].split("\n  #", 1)[0], HOSTED_REDTEAM_STEP)
+        step_lines = redteam[0].splitlines()
+        while step_lines and (not step_lines[-1].strip() or step_lines[-1].lstrip().startswith("#")):
+            step_lines.pop()
+        self.assertEqual("\n".join(step_lines) + "\n", HOSTED_REDTEAM_STEP)
         source_steps = steps("source-gate", workflow_jobs)
         redteam_source = [step for step in source_steps if step.startswith('name: lab red-team plant anchors\n')]
         self.assertEqual(redteam_source, ['name: lab red-team plant anchors\n'
@@ -1372,6 +1375,12 @@ class ReleasePolicyTests(unittest.TestCase):
             for field_line in ("if: false", "continue-on-error: true"):
                 mutations.append((SOURCE.replace(f"      - name: {name}\n",
                                                  f"      - name: {name}\n        {field_line}\n", 1), SOURCE_GATE, runner))
+        for field_line in ("if: false", "continue-on-error: true"):
+            for comment in ("\n  # comment\n", "  # comment\n"):
+                mutations.append((SOURCE.replace(
+                    HOSTED_REDTEAM_STEP,
+                    HOSTED_REDTEAM_STEP + comment + f"        {field_line}\n", 1),
+                    SOURCE_GATE, runner))
         for command in ("  python3 -I scripts/redteam-gate.py source",
                         "  python3 -I scripts/redteam-gate-test.py"):
             for replacement in ("", "#" + command, command + " || true", command + "\n" + command):

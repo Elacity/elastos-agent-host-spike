@@ -242,12 +242,19 @@ class RedteamGateTests(unittest.TestCase):
             if isinstance(test, unittest.TestSuite):
                 return [leaf for child in test for leaf in leaves(child)]
             return [test]
+        expected_hardware = frozenset({
+            "test_confine_iokit.IokitProbe",
+            "test_confine_iokit.IokitNamedRight",
+            "test_confine_iokit_set.PropProbe",
+        })
+        self.assertIsInstance(gate.HARDWARE_BOUND_TESTS, frozenset)
+        self.assertEqual(gate.HARDWARE_BOUND_TESTS, expected_hardware)
         discovered = classes(full)
         self.assertTrue(set(gate.SOURCE_TESTS) <= discovered)
         with contextlib.redirect_stderr(io.StringIO()) as output:
             hosted = gate.filter_suite(full)
-        self.assertEqual(classes(hosted), discovered - gate.HARDWARE_BOUND_TESTS)
-        for name in gate.HARDWARE_BOUND_TESTS:
+        self.assertEqual(classes(hosted), discovered - expected_hardware)
+        for name in expected_hardware:
             self.assertIn(name, output.getvalue())
         for name in ("test_confine_iokit.IokitRules", "test_confine_iokit_set.PropRules"):
             self.assertIn(name, classes(hosted))

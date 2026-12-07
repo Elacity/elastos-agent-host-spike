@@ -146,12 +146,8 @@ def allow_lines(text):
     return lines
 
 
-def require(right, text, stdout):
-    """Raise ``NamedRightExceeded`` unless ``text`` and ``stdout`` stay inside ``right``.
-
-    Each named line occurs exactly once as a whole line, no other line allows
-    the same operation, and the probe printed exactly the measured line.
-    """
+def require_profile(right, text):
+    """Raise ``NamedRightExceeded`` unless forms and family stay inside ``right``."""
     lines = allow_lines(text)
     for form in right.forms:
         count = lines.count(form)
@@ -166,6 +162,16 @@ def require(right, text, stdout):
         raise NamedRightExceeded(
             f"{right.name}: allow beyond the named right: " + "; ".join(wider)
         )
+    return right
+
+
+def require(right, text, stdout):
+    """Raise ``NamedRightExceeded`` unless ``text`` and ``stdout`` stay inside ``right``.
+
+    Each named line occurs exactly once as a whole line, no other line allows
+    the same operation, and the probe printed exactly the measured line.
+    """
+    require_profile(right, text)
     if right.observed.fullmatch(stdout or "") is None:
         raise NamedRightExceeded(
             f"{right.name}: probe line {stdout!r} is not the measured line"

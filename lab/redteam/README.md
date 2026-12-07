@@ -110,6 +110,8 @@ excludes exactly these hardware-bound classes, and prints each exclusion:
 
 The physical lab lane runs these classes with `redteam-gate.py full`, which
 keeps full discovery. Hosted discovery keeps `IokitRules` and `PropRules`.
+`IokitRules` checks every `named_rights.RIGHTS` profile form and family against
+the live model profile in both `source-gate` and `lab-gates`.
 A missing or renamed excluded class fails the hosted gate, so the exclusion
 list stays tied to discovery. Exclusion reports establish the hosted scope;
 a skipped test in either mode fails the gate and remains unverified.
