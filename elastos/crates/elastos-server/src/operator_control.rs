@@ -1840,7 +1840,15 @@ async fn build_operator_response(
         }
         OPERATOR_ACTION_CUSTODY_NODE_CARD_READ => {
             let root = custody_root_of_owner(&ctx.data_dir, &request.requester_did)
-                .unwrap_or_else(|| custody_provider::CUSTODY_INACTIVE_ROOT_PATH.to_string());
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    crate::protected_content_runtime::custody_inactive_root_path()
+                        .map(str::to_string)
+                });
+            let root = match root {
+                Ok(root) => root,
+                Err(error) => return error_response(&ctx.local_did, request_id.clone(), error),
+            };
             match crate::custody_node_card::local_node_card_answer(&ctx.data_dir, &root) {
                 Ok(Some(answer)) => success_response(
                     &ctx.local_did,

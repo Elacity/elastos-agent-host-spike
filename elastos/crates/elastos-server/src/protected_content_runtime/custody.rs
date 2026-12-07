@@ -1,6 +1,87 @@
 use super::*;
 use crate::binaries::{checked_native_provider, checked_native_provider_with_data_dir};
 
+// Preserve the provider's error formatting and source chain in bundled builds.
+#[cfg(not(feature = "product-bundle"))]
+use anyhow::Error as CustodyProviderReadError;
+#[cfg(feature = "product-bundle")]
+use custody_provider::CustodyProviderStateRootError as CustodyProviderReadError;
+
+// Keep custody-provider layout and key reads behind its optional feature.
+pub(crate) fn custody_inactive_root_path() -> anyhow::Result<&'static str> {
+    #[cfg(feature = "product-bundle")]
+    {
+        Ok(custody_provider::CUSTODY_INACTIVE_ROOT_PATH)
+    }
+    #[cfg(not(feature = "product-bundle"))]
+    {
+        anyhow::bail!("custody provider requires product-bundle")
+    }
+}
+
+pub(crate) fn custody_pool_roots_dir() -> anyhow::Result<&'static str> {
+    #[cfg(feature = "product-bundle")]
+    {
+        Ok(custody_provider::CUSTODY_POOL_ROOTS_DIR)
+    }
+    #[cfg(not(feature = "product-bundle"))]
+    {
+        anyhow::bail!("custody provider requires product-bundle")
+    }
+}
+
+pub(crate) fn custody_is_root_path(path: &str) -> anyhow::Result<bool> {
+    #[cfg(feature = "product-bundle")]
+    {
+        Ok(custody_provider::is_custody_root_path(path))
+    }
+    #[cfg(not(feature = "product-bundle"))]
+    {
+        let _ = path;
+        anyhow::bail!("custody provider requires product-bundle")
+    }
+}
+
+pub(crate) fn custody_node_share_store_dir(root: &Path) -> anyhow::Result<PathBuf> {
+    #[cfg(feature = "product-bundle")]
+    {
+        Ok(custody_provider::node_share_store_dir(root))
+    }
+    #[cfg(not(feature = "product-bundle"))]
+    {
+        let _ = root;
+        anyhow::bail!("custody provider requires product-bundle")
+    }
+}
+
+pub(crate) fn custody_load_node_public_key(
+    root: &Path,
+) -> Result<NodePublicKey, CustodyProviderReadError> {
+    #[cfg(feature = "product-bundle")]
+    {
+        custody_provider::load_node_public_key(root)
+    }
+    #[cfg(not(feature = "product-bundle"))]
+    {
+        let _ = root;
+        anyhow::bail!("custody provider requires product-bundle")
+    }
+}
+
+pub(crate) fn custody_load_trusted_runtime_issuer(
+    root: &Path,
+) -> Result<RuntimeOperationIssuerKeyV1, CustodyProviderReadError> {
+    #[cfg(feature = "product-bundle")]
+    {
+        custody_provider::load_trusted_runtime_issuer(root)
+    }
+    #[cfg(not(feature = "product-bundle"))]
+    {
+        let _ = root;
+        anyhow::bail!("custody provider requires product-bundle")
+    }
+}
+
 pub(crate) const CUSTODY_PROVIDER_ID: &str = crate::custody_surface::TARGET_CUSTODY;
 
 pub(crate) const CUSTODY_COMPOSITION_SCHEMA_V1: &str =
@@ -328,6 +409,8 @@ impl InactiveCustodyProvider {
                     );
                     refused("provisioning_refused")
                 })?;
+        let store_dir =
+            custody_node_share_store_dir(&root_dir).map_err(|_| refused("provisioning_refused"))?;
         let statement = mint_share.statement().clone();
         let accepted = AcceptedPoolShare {
             root_dir: root_dir.clone(),
@@ -335,16 +418,13 @@ impl InactiveCustodyProvider {
         };
         Ok((
             move || {
-                elastos_protected_content_custody::NodeLocalShareStoreV1::new(
-                    node,
-                    custody_provider::node_share_store_dir(&root_dir),
-                )
-                .pool_slot_held(
-                    statement.minter_runtime_issuer(),
-                    statement.content_access_id(),
-                )
-                // An unreadable slot is charged as a new one.
-                .unwrap_or(false)
+                elastos_protected_content_custody::NodeLocalShareStoreV1::new(node, store_dir)
+                    .pool_slot_held(
+                        statement.minter_runtime_issuer(),
+                        statement.content_access_id(),
+                    )
+                    // An unreadable slot is charged as a new one.
+                    .unwrap_or(false)
             },
             accepted,
         ))
@@ -418,7 +498,8 @@ impl InactiveCustodyProvider {
             let accepted = AcceptedPoolShare { root_dir, minter };
             let store = elastos_protected_content_custody::NodeLocalShareStoreV1::new(
                 node,
-                custody_provider::node_share_store_dir(&accepted.root_dir),
+                custody_node_share_store_dir(&accepted.root_dir)
+                    .map_err(|error| ProviderError::Provider(error.to_string()))?,
             );
             let access_id = authorization.content_access_id;
             let command =
@@ -477,16 +558,13 @@ impl InactiveCustodyProvider {
                 .unwrap_or_default()
                 .iter()
                 .map(|root| custody_root_dir(&data_dir, root))
-                .find(|root| {
-                    custody_provider::load_node_public_key(root).is_ok_and(|key| key == node)
-                })
+                .find(|root| custody_load_node_public_key(root).is_ok_and(|key| key == node))
                 .is_some_and(|root| {
-                    elastos_protected_content_custody::NodeLocalShareStoreV1::new(
-                        node,
-                        custody_provider::node_share_store_dir(&root),
-                    )
-                    .v1_slot_held(record.key_envelope_identity())
-                    .unwrap_or(false)
+                    custody_node_share_store_dir(&root).is_ok_and(|store| {
+                        elastos_protected_content_custody::NodeLocalShareStoreV1::new(node, store)
+                            .v1_slot_held(record.key_envelope_identity())
+                            .unwrap_or(false)
+                    })
                 })
         }
     }
@@ -1249,8 +1327,8 @@ fn custody_never_provisioned(data_dir: &Path) -> anyhow::Result<bool> {
         }
     }
     for path in [
-        base.join(custody_provider::CUSTODY_INACTIVE_ROOT_PATH),
-        base.join(custody_provider::CUSTODY_POOL_ROOTS_DIR),
+        base.join(custody_inactive_root_path()?),
+        base.join(custody_pool_roots_dir()?),
     ] {
         match fs::symlink_metadata(&path) {
             Ok(_) => return Ok(false),
@@ -1438,7 +1516,7 @@ pub(crate) fn host_custody_storage_bytes(data_dir: &Path) -> anyhow::Result<u64>
         .iter()
         .map(|root| custody_root_dir(data_dir, root))
         .collect();
-    let pools = custody_provider_base(data_dir).join(custody_provider::CUSTODY_POOL_ROOTS_DIR);
+    let pools = custody_provider_base(data_dir).join(custody_pool_roots_dir()?);
     match fs::read_dir(&pools) {
         Ok(entries) => {
             for entry in entries {
@@ -1464,7 +1542,7 @@ pub(crate) fn host_custody_storage_bytes(data_dir: &Path) -> anyhow::Result<u64>
             data_dir,
         )?);
     for root in roots {
-        let store = custody_provider::node_share_store_dir(&root);
+        let store = custody_node_share_store_dir(&root)?;
         let entries = match fs::read_dir(&store) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1573,13 +1651,10 @@ pub(crate) fn host_storage_refusal(data_dir: &Path, incoming_bytes: u64) -> Opti
 pub(crate) fn custody_provider_root_paths(data_dir: &Path) -> anyhow::Result<Vec<String>> {
     let base = custody_provider_base(data_dir);
     let mut roots = Vec::new();
-    if base
-        .join(custody_provider::CUSTODY_INACTIVE_ROOT_PATH)
-        .is_dir()
-    {
-        roots.push(custody_provider::CUSTODY_INACTIVE_ROOT_PATH.to_string());
+    if base.join(custody_inactive_root_path()?).is_dir() {
+        roots.push(custody_inactive_root_path()?.to_string());
     }
-    let pools = base.join(custody_provider::CUSTODY_POOL_ROOTS_DIR);
+    let pools = base.join(custody_pool_roots_dir()?);
     let entries = match fs::read_dir(&pools) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(roots),
@@ -1596,11 +1671,11 @@ pub(crate) fn custody_provider_root_paths(data_dir: &Path) -> anyhow::Result<Vec
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let path = format!("{}/{name}", custody_provider::CUSTODY_POOL_ROOTS_DIR);
+        let path = format!("{}/{name}", custody_pool_roots_dir()?);
         let is_dir = fs::symlink_metadata(entry.path())
             .map(|metadata| metadata.is_dir())
             .unwrap_or(false);
-        if is_dir && custody_provider::is_custody_root_path(&path) {
+        if is_dir && custody_is_root_path(&path)? {
             pool_roots.push(path);
         }
     }
@@ -2708,4 +2783,56 @@ pub(super) fn load_mint_composition_for_intent(
         "the retained custody composition does not match the mint intent"
     );
     Ok(composition)
+}
+
+#[cfg(all(test, not(feature = "product-bundle")))]
+#[test]
+fn custody_adapters_require_product_bundle() {
+    let root = Path::new("unused-custody-root");
+    let errors = [
+        custody_inactive_root_path().unwrap_err(),
+        custody_pool_roots_dir().unwrap_err(),
+        custody_is_root_path("").unwrap_err(),
+        custody_node_share_store_dir(root).unwrap_err(),
+        custody_load_node_public_key(root).unwrap_err(),
+        custody_load_trusted_runtime_issuer(root).unwrap_err(),
+    ];
+    for error in errors {
+        assert!(error.to_string().contains("product-bundle"), "{error:#}");
+    }
+}
+
+#[cfg(all(test, not(feature = "product-bundle")))]
+#[test]
+fn custody_state_reads_require_product_bundle_even_without_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let errors = [
+        custody_provider_root_paths(root).unwrap_err(),
+        host_custody_storage_bytes(root).unwrap_err(),
+        own_custody_node_keys(root).unwrap_err(),
+        crate::custody_consent::custody_root_trust_at(root, "").unwrap_err(),
+    ];
+    for error in errors {
+        assert!(format!("{error:#}").contains("product-bundle"), "{error:#}");
+    }
+    // A present root with no issuer also stays unknown, rather than naming nobody.
+    fs::create_dir_all(custody_root_dir(root, "")).unwrap();
+    let error = crate::custody_consent::custody_root_trust_at(root, "").unwrap_err();
+    assert!(format!("{error:#}").contains("product-bundle"), "{error:#}");
+}
+
+#[cfg(all(test, not(feature = "product-bundle")))]
+#[tokio::test]
+async fn custody_boot_without_protected_content_skips_optional_provider() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    // A present custody folder would reach the optional adapters if boot missed Off.
+    fs::create_dir_all(custody_provider_base(temp.path())).unwrap();
+    assert_eq!(
+        start_custody_provider_at_boot(&registry, Path::new("absent-provider"), temp.path())
+            .await
+            .unwrap(),
+        CustodyProviderStartup::NotProvisioned
+    );
 }

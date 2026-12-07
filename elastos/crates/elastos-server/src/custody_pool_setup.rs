@@ -906,10 +906,10 @@ pub async fn finish_interrupted_local_node_changes(data_dir: &Path) {
         if !pool_installed(data_dir)?
             && !path_present(&local_node_path(data_dir))?
             && !path_present(
-                &crate::protected_content_config::custody_node_descriptor_path_for(
+                &crate::protected_content_config::try_custody_node_descriptor_path_for(
                     data_dir,
                     &marked_root,
-                ),
+                )?,
             )?
             && root_trusts_this_home_at(data_dir, &marked_root)?
         {
@@ -946,9 +946,9 @@ fn marked_include_root(marker: &Path) -> anyhow::Result<String> {
     let text = String::from_utf8(text).context("the Include marker is not text")?;
     let root = text.trim();
     if root.is_empty() {
-        return Ok(custody_provider::CUSTODY_INACTIVE_ROOT_PATH.to_string());
+        return Ok(crate::protected_content_runtime::custody_inactive_root_path()?.to_string());
     }
-    if !custody_provider::is_custody_root_path(root) {
+    if !crate::protected_content_runtime::custody_is_root_path(root)? {
         anyhow::bail!("the Include marker names no custody root");
     }
     Ok(root.to_string())
@@ -969,7 +969,7 @@ pub(crate) fn own_root_path(data_dir: &Path) -> anyhow::Result<Option<String>> {
     if path_present(&marker)? {
         return marked_include_root(&marker).map(Some);
     }
-    let inactive = custody_provider::CUSTODY_INACTIVE_ROOT_PATH;
+    let inactive = crate::protected_content_runtime::custody_inactive_root_path()?;
     if path_present(&local_node_path(data_dir))?
         && matches!(
             crate::custody_consent::custody_root_trust_at(data_dir, inactive)?,
@@ -1007,8 +1007,8 @@ pub(crate) fn reserve_custody_root_for_new_pool(
     pool_fingerprint_full: &str,
 ) -> anyhow::Result<String> {
     let base = crate::protected_content_runtime::custody_provider_base(data_dir);
-    let inactive = base.join(custody_provider::CUSTODY_INACTIVE_ROOT_PATH);
-    let pools = base.join(custody_provider::CUSTODY_POOL_ROOTS_DIR);
+    let inactive = base.join(crate::protected_content_runtime::custody_inactive_root_path()?);
+    let pools = base.join(crate::protected_content_runtime::custody_pool_roots_dir()?);
     if !path_present(&inactive)?
         && !path_present(&pools)?
         && !path_present(&inactive.with_file_name("inactive.removing"))?
@@ -1016,14 +1016,17 @@ pub(crate) fn reserve_custody_root_for_new_pool(
         ensure_owner_only_dir(&protected_content_root(data_dir), "protected-content root")?;
         ensure_owner_only_dir(&base, "custody provider root")?;
         ensure_owner_only_dir(&pools, "custody pool roots")?;
-        return Ok(custody_provider::CUSTODY_INACTIVE_ROOT_PATH.to_string());
+        return Ok(crate::protected_content_runtime::custody_inactive_root_path()?.to_string());
     }
     let hex = pool_fingerprint_full
         .strip_prefix("sha256:")
         .filter(|hex| hex.len() == 64)
         .context("a pool fingerprint is sha256 and 64 hex digits")?;
-    let path = format!("{}/{hex}", custody_provider::CUSTODY_POOL_ROOTS_DIR);
-    if !custody_provider::is_custody_root_path(&path) {
+    let path = format!(
+        "{}/{hex}",
+        crate::protected_content_runtime::custody_pool_roots_dir()?
+    );
+    if !crate::protected_content_runtime::custody_is_root_path(&path)? {
         anyhow::bail!("a pool fingerprint is sha256 and 64 lowercase hex digits");
     }
     Ok(path)
@@ -1107,15 +1110,18 @@ fn removal_tombstone(data_dir: &Path, root_path: &str) -> PathBuf {
 /// Every removal tombstone on disk, with the root it was.
 fn removal_tombstones(data_dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
     let mut found = Vec::new();
-    let inactive = removal_tombstone(data_dir, custody_provider::CUSTODY_INACTIVE_ROOT_PATH);
+    let inactive = removal_tombstone(
+        data_dir,
+        crate::protected_content_runtime::custody_inactive_root_path()?,
+    );
     if path_present(&inactive)? {
         found.push((
-            custody_provider::CUSTODY_INACTIVE_ROOT_PATH.to_string(),
+            crate::protected_content_runtime::custody_inactive_root_path()?.to_string(),
             inactive,
         ));
     }
     let pools = crate::protected_content_runtime::custody_provider_base(data_dir)
-        .join(custody_provider::CUSTODY_POOL_ROOTS_DIR);
+        .join(crate::protected_content_runtime::custody_pool_roots_dir()?);
     let entries = match std::fs::read_dir(&pools) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
@@ -1129,8 +1135,11 @@ fn removal_tombstones(data_dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>>
         let Some(hex) = name.strip_suffix(".removing") else {
             continue;
         };
-        let root = format!("{}/{hex}", custody_provider::CUSTODY_POOL_ROOTS_DIR);
-        if custody_provider::is_custody_root_path(&root) {
+        let root = format!(
+            "{}/{hex}",
+            crate::protected_content_runtime::custody_pool_roots_dir()?
+        );
+        if crate::protected_content_runtime::custody_is_root_path(&root)? {
             found.push((root, entry.path()));
         }
     }
@@ -1850,7 +1859,7 @@ fn served_nodes_or_warn(data_dir: &Path) -> Vec<ServedNode> {
         // A node served from `inactive` before consents were kept has no
         // entry: it still shows, with no pool key, until its owner asks again
         // and the approval backfills the consent.
-        let inactive = custody_provider::CUSTODY_INACTIVE_ROOT_PATH;
+        let inactive = crate::protected_content_runtime::custody_inactive_root_path()?;
         if !nodes.iter().any(|node| node.root_path == inactive) {
             if let Some(card) = crate::custody_node_card::served_node_card(data_dir, inactive)? {
                 let descriptor =
@@ -2000,10 +2009,10 @@ pub(crate) fn publisher_target(data_dir: &Path, pool_hex: &str) -> anyhow::Resul
     if let Ok(pool_key) = served_pool_stoppable(data_dir, pool_hex) {
         return Ok(PublisherTarget::Served(pool_key));
     }
-    if !custody_provider::is_custody_root_path(&format!(
+    if !crate::protected_content_runtime::custody_is_root_path(&format!(
         "{}/{pool_hex}",
-        custody_provider::CUSTODY_POOL_ROOTS_DIR
-    )) {
+        crate::protected_content_runtime::custody_pool_roots_dir()?
+    ))? {
         return Err(CustodyRefusal::new("bad_pool").into());
     }
     match own_pool_view(data_dir, None) {
@@ -2042,10 +2051,10 @@ pub(crate) fn confirm_publisher(
 /// spent: 64 lowercase hex digits (`bad_pool`), served here (`unknown_pool`).
 pub(crate) fn served_pool_stoppable(data_dir: &Path, pool_hex: &str) -> anyhow::Result<String> {
     let pool_key = format!("sha256:{pool_hex}");
-    if !custody_provider::is_custody_root_path(&format!(
+    if !crate::protected_content_runtime::custody_is_root_path(&format!(
         "{}/{pool_hex}",
-        custody_provider::CUSTODY_POOL_ROOTS_DIR
-    )) {
+        crate::protected_content_runtime::custody_pool_roots_dir()?
+    ))? {
         return Err(CustodyRefusal::new("bad_pool").into());
     }
     let pools = crate::custody_consent::served_pools(data_dir)
@@ -2092,7 +2101,7 @@ pub(crate) async fn stop_serving_pool(
     }
     let root = crate::protected_content_runtime::custody_root_dir(data_dir, &entry.root_path);
     if path_present(&root).map_err(failed)? {
-        let tombstone = stopped_tombstone(data_dir, &entry.root_path, now);
+        let tombstone = stopped_tombstone(data_dir, &entry.root_path, now)?;
         if let Some(parent) = tombstone.parent() {
             ensure_owner_only_dir(parent, "custody pool roots").map_err(failed)?;
         }
@@ -2107,7 +2116,7 @@ pub(crate) async fn stop_serving_pool(
         .await
         .map_err(failed)?;
     // The `inactive` root's card lives beside the roots, not in its folder.
-    if entry.root_path == custody_provider::CUSTODY_INACTIVE_ROOT_PATH {
+    if entry.root_path == crate::protected_content_runtime::custody_inactive_root_path()? {
         let card = custody_node_descriptor_path(data_dir);
         if path_present(&card).map_err(failed)? {
             std::fs::remove_file(&card)
@@ -2169,11 +2178,13 @@ async fn custody_provider_holds_only_disk_roots(
 /// Where Stop serving sets the root `root_path` aside: under `pools/`, a name
 /// that is never a root, stamped with the time so a later stop never meets
 /// it.
-fn stopped_tombstone(data_dir: &Path, root_path: &str, now: u64) -> PathBuf {
+fn stopped_tombstone(data_dir: &Path, root_path: &str, now: u64) -> anyhow::Result<PathBuf> {
     let name = root_path.rsplit('/').next().unwrap_or(root_path);
-    crate::protected_content_runtime::custody_provider_base(data_dir)
-        .join(custody_provider::CUSTODY_POOL_ROOTS_DIR)
-        .join(format!("{name}.stopped-{now}"))
+    Ok(
+        crate::protected_content_runtime::custody_provider_base(data_dir)
+            .join(crate::protected_content_runtime::custody_pool_roots_dir()?)
+            .join(format!("{name}.stopped-{now}")),
+    )
 }
 
 /// This Home's Carrier ticket as its running Carrier node reports it, when
@@ -2468,7 +2479,7 @@ fn local_node_keyed(data_dir: &Path, node: &LocalNode) -> Keyed {
         Err(error) => return Keyed::Unknown(error),
     }
     let root = crate::protected_content_runtime::custody_root_dir(data_dir, &root_path);
-    match custody_provider::load_node_public_key(&root) {
+    match crate::protected_content_runtime::custody_load_node_public_key(&root) {
         Ok(key) if key == node.descriptor.node_public_key => Keyed::Yes,
         Ok(_) => Keyed::No,
         Err(error) => Keyed::Unknown(anyhow::anyhow!("custody root is unreadable: {error:?}")),
@@ -2854,6 +2865,20 @@ pub(crate) mod tests {
         distinct_custody_node_descriptors, install_custody_composition,
         validated_custody_node_descriptor,
     };
+
+    #[cfg(not(feature = "product-bundle"))]
+    #[test]
+    fn custody_local_node_keyed_is_unknown_without_product_bundle() {
+        let temp = safe_ancestor_tempdir();
+        let data_dir = data_dir(&temp);
+        write_local_node(&data_dir, "Alice", "Lisbon");
+        let node = read_local_node(&data_dir).unwrap().unwrap();
+        match local_node_keyed(&data_dir, &node) {
+            Keyed::Unknown(error) => assert!(format!("{error:#}").contains("product-bundle")),
+            _ => panic!("optional custody provider absence must leave the node undecided"),
+        }
+        assert!(local_node_path(&data_dir).is_file());
+    }
 
     const STORAGE: &[&str] = &["chain", "custody", "ipfs"];
     const CUSTODY_ONLY: &[&str] = &["chain", "custody"];

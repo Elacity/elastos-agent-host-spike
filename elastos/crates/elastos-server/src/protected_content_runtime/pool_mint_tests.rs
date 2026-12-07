@@ -723,6 +723,7 @@ async fn creator_lists_this_homes_pool_and_the_pools_it_uses() {
 // all its pools, whichever Home mints. No per-creator quota.
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "product-bundle")]
 fn plant_share_bytes(data_dir: &Path, root: &str, name: &str, bytes: usize) {
     let store = custody_provider::node_share_store_dir(&custody_root_dir(data_dir, root));
     std::fs::create_dir_all(&store).unwrap();
@@ -750,6 +751,7 @@ fn guard_a_wci_host_without_a_storage_maximum_refuses_shares() {
 }
 
 #[test]
+#[cfg(feature = "product-bundle")]
 fn guard_a_share_past_the_host_storage_maximum_is_refused_with_storage_full() {
     let (_dir, data_dir) = home();
     crate::host_trust::write_host_trust(
@@ -789,6 +791,7 @@ fn host_with_storage_maximum(max: u64) -> (tempfile::TempDir, std::path::PathBuf
 /// host-wide lock. Two writes that each fit alone but not together: one is
 /// stored, the other is refused with `storage_full`.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn guard_two_concurrent_share_writes_that_only_fit_alone_store_one() {
     let (_dir, data_dir) = host_with_storage_maximum(100);
     plant_share_bytes(&data_dir, "inactive", "held", 40);
@@ -845,6 +848,7 @@ async fn a_host_share_write_keeps_the_callers_dispatch_fence() {
 /// PM-F3: a stopped pool's retained shares still count toward the host
 /// maximum when another pool provisions.
 #[test]
+#[cfg(feature = "product-bundle")]
 fn guard_a_stopped_pools_retained_shares_still_count() {
     let (_dir, data_dir) = host_with_storage_maximum(100);
     let stopped = format!("pools/{}", "ab".repeat(32));
@@ -866,6 +870,7 @@ fn guard_a_stopped_pools_retained_shares_still_count() {
 /// charged: at a full maximum the stored receipt still comes back. A new slot
 /// at the same maximum is refused before it is sent.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn an_exact_retry_at_a_full_host_maximum_gets_its_stored_receipt_back() {
     let (_dir, data_dir) = host_with_storage_maximum(100);
     plant_share_bytes(&data_dir, "inactive", "stored", 100);

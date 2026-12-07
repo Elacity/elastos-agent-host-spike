@@ -1237,7 +1237,9 @@ fn read_served_pools(
         || file
             .entries
             .values()
-            .any(|entry| !custody_provider::is_custody_root_path(&entry.root_path))
+            .map(|entry| crate::protected_content_runtime::custody_is_root_path(&entry.root_path))
+            .collect::<anyhow::Result<Vec<_>>>()?
+            .contains(&false)
     {
         anyhow::bail!("custody served pools are not a known record");
     }
@@ -1288,7 +1290,7 @@ fn served_pools_from_v1(data_dir: &Path) -> anyhow::Result<ServedPools> {
                 term_days: consent.term_days,
                 signing_key_fingerprint_full: consent.signing_key_fingerprint_full,
             },
-            root_path: custody_provider::CUSTODY_INACTIVE_ROOT_PATH.to_string(),
+            root_path: crate::protected_content_runtime::custody_inactive_root_path()?.to_string(),
             admin_profile_did: None,
             pool_did: None,
             served_pool,
@@ -1635,12 +1637,12 @@ pub(crate) fn reconcile_minter_copy_admissions(data_dir: &Path) -> anyhow::Resul
     let mut unreadable = 0usize;
     for (pool_key, root_path) in copy_pool_roots(data_dir) {
         let root = crate::protected_content_runtime::custody_root_dir(data_dir, &root_path);
-        let Ok(node) = custody_provider::load_node_public_key(&root) else {
+        let Ok(node) = crate::protected_content_runtime::custody_load_node_public_key(&root) else {
             continue;
         };
         let minters = match elastos_protected_content_custody::NodeLocalShareStoreV1::new(
             node,
-            custody_provider::node_share_store_dir(&root),
+            crate::protected_content_runtime::custody_node_share_store_dir(&root)?,
         )
         .accepted_pool_minters()
         {
@@ -2359,13 +2361,16 @@ fn pool_mint_share_accepted_at(
     statement: &elastos_protected_content_contracts::PoolMintShareStatementV1,
 ) -> bool {
     let root = crate::protected_content_runtime::custody_root_dir(data_dir, root_path);
-    let Ok(node) = custody_provider::load_node_public_key(&root) else {
+    let Ok(store) = crate::protected_content_runtime::custody_node_share_store_dir(&root) else {
+        return false;
+    };
+    let Ok(node) = crate::protected_content_runtime::custody_load_node_public_key(&root) else {
         return false;
     };
     matches!(
         elastos_protected_content_custody::NodeLocalShareStoreV1::new(
             node,
-            custody_provider::node_share_store_dir(&root),
+            store,
         )
         .accepted_pool_mint_share(statement.minter_runtime_issuer(), statement.content_access_id()),
         Ok(Some(stored)) if stored.statement() == statement
@@ -2566,7 +2571,11 @@ pub(crate) async fn approve(
             RequestState::Approved => {
                 let pools = served_pools(data_dir)?;
                 let root = request_pool_root(data_dir, &pools, record)?
-                    .unwrap_or_else(|| custody_provider::CUSTODY_INACTIVE_ROOT_PATH.to_string());
+                    .map(Ok)
+                    .unwrap_or_else(|| {
+                        crate::protected_content_runtime::custody_inactive_root_path()
+                            .map(str::to_string)
+                    })?;
                 return Ok(ApproveStep::Served {
                     record: record.clone(),
                     root,
@@ -2855,7 +2864,7 @@ fn request_pool_root(
     {
         return Ok(Some(entry.root_path.clone()));
     }
-    let inactive = custody_provider::CUSTODY_INACTIVE_ROOT_PATH;
+    let inactive = crate::protected_content_runtime::custody_inactive_root_path()?;
     if pools
         .entries
         .values()
@@ -2953,6 +2962,8 @@ pub(crate) enum RootTrust {
 /// Plan B T2.2 (user decision 2026-11-12 10:35): who the custody root at
 /// `root_path` serves, from its own trusted issuer.
 pub(crate) fn custody_root_trust_at(data_dir: &Path, root_path: &str) -> anyhow::Result<RootTrust> {
+    #[cfg(not(feature = "product-bundle"))]
+    crate::protected_content_runtime::custody_is_root_path(root_path)?;
     let unavailable = |error: &dyn std::fmt::Debug| -> anyhow::Error {
         CustodyRefusal::with_detail("unavailable", format!("{error:?}")).into()
     };
@@ -2970,7 +2981,7 @@ pub(crate) fn custody_root_trust_at(data_dir: &Path, root_path: &str) -> anyhow:
         Ok(metadata) if metadata.len() == 0 => return Ok(RootTrust::NamesNobody),
         Ok(_) => {}
     }
-    let issuer = custody_provider::load_trusted_runtime_issuer(&root)
+    let issuer = crate::protected_content_runtime::custody_load_trusted_runtime_issuer(&root)
         .map_err(|error| unavailable(&error))?;
     let key = ed25519_dalek::VerifyingKey::from_bytes(issuer.as_bytes())
         .map_err(|error| unavailable(&error))?;
@@ -2993,7 +3004,10 @@ pub(crate) fn custody_root_trusts(data_dir: &Path) -> anyhow::Result<Vec<(String
 /// The `inactive` root's owner, as the single-owner code read it.
 #[cfg(test)]
 pub(crate) fn custody_owner_did(data_dir: &Path) -> Option<String> {
-    match custody_root_trust_at(data_dir, custody_provider::CUSTODY_INACTIVE_ROOT_PATH) {
+    match custody_root_trust_at(
+        data_dir,
+        crate::protected_content_runtime::custody_inactive_root_path().ok()?,
+    ) {
         Ok(RootTrust::Trusts(owner)) => Some(owner),
         _ => None,
     }

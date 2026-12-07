@@ -4062,6 +4062,7 @@ impl ListedItem {
     }
 
     /// The minting Home's signed share statement this item's listing carries.
+    #[cfg(feature = "product-bundle")]
     fn mint_share(&self) -> elastos_protected_content_contracts::SignedPoolMintShareV1 {
         use elastos_protected_content_contracts::CanonicalContract as _;
         let package: crate::protected_content_runtime::RuntimePortableListingPackage =
@@ -4075,6 +4076,7 @@ impl ListedItem {
     }
 
     /// The minting Home's Runtime key and the KID of this item.
+    #[cfg(feature = "product-bundle")]
     fn minted_slot(
         &self,
         minter_seed: u8,
@@ -4115,6 +4117,7 @@ impl ListedItem {
 /// The fixture committee node 1's provisioning record of a minted `item`'s
 /// share, the Runtime statement of the Home seeded `seed` for it, and that
 /// Home's Runtime key.
+#[cfg(feature = "product-bundle")]
 fn minted_provisioning(
     seed: u8,
     item: &ListedItem,
@@ -4624,10 +4627,12 @@ impl CopyFixture {
     /// the Home seeded `seed` provisioned for `item` (with `item`'s own
     /// statement unless `statement_of` names another item's), then settles
     /// the copy admission as the custody wrapper does.
+    #[cfg(feature = "product-bundle")]
     async fn accept_minted(&self, seed: u8, item: &ListedItem) {
         self.accept_minted_with(seed, item, item);
     }
 
+    #[cfg(feature = "product-bundle")]
     fn accept_minted_with(&self, seed: u8, item: &ListedItem, statement_of: &ListedItem) {
         let (root, issuer) = self.store_minted_share(seed, item, statement_of);
         settle_accepted_pool_share(&self.member.data_dir, &root, issuer).unwrap();
@@ -4635,6 +4640,7 @@ impl CopyFixture {
 
     /// The real share-store write alone: the share is stored, its
     /// admission not yet settled.
+    #[cfg(feature = "product-bundle")]
     fn store_minted_share(
         &self,
         seed: u8,
@@ -4670,6 +4676,7 @@ impl CopyFixture {
 
     /// The pool share request the Home seeded `seed` sends this member for
     /// `item`, as the custody wrapper receives it.
+    #[cfg(feature = "product-bundle")]
     fn pool_share_request_for(
         &self,
         record: &elastos_protected_content_contracts::CustodyNodeProvisioningRecordV1,
@@ -4689,6 +4696,7 @@ impl CopyFixture {
 
     /// The served pool's descriptor, as a minting Home sends it with each
     /// pool share write.
+    #[cfg(feature = "product-bundle")]
     fn served_descriptor(&self) -> elastos_protected_content_contracts::SignedPoolDescriptorAnyV1 {
         elastos_protected_content_contracts::test_fixtures::pool_descriptor(
             &served_custody_pool(),
@@ -4704,6 +4712,7 @@ impl CopyFixture {
 
     /// Keys the served pool by the pool's own fingerprint, as a real join
     /// does, so the custody wrapper finds its root for a pool share write.
+    #[cfg(feature = "product-bundle")]
     fn key_served_pool_as_a_join_does(&self) {
         let pool_key =
             crate::custody_node_card::Fingerprint::of(self.served_pool_did().issuer().as_bytes())
@@ -4719,6 +4728,7 @@ impl CopyFixture {
         .unwrap();
     }
 
+    #[cfg(feature = "product-bundle")]
     fn replica_granted(&self, did: &str) -> bool {
         crate::operator_control::granted_peer_actions(&self.member.data_dir, did)
             .unwrap_or_default()
@@ -4814,6 +4824,7 @@ impl CopyFixture {
 }
 
 /// The Runtime metadata a Carrier `content` invocation of `op` carries.
+#[cfg(feature = "product-bundle")]
 fn runtime_invocation(op: &str) -> serde_json::Value {
     serde_json::json!({
         "schema": "elastos.provider.invocation/v1", "source": "carrier-availability",
@@ -5270,6 +5281,7 @@ async fn guard_staging_and_share_writes_share_one_host_account() {
 /// PR2-F1: a reservation waits for a share write that holds the host lock,
 /// and is then checked against the bytes that write stored.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn guard_a_reservation_waits_for_an_admitted_share_write() {
     let (_dir, data_dir) = member_host(100);
     let (entered, entry) = tokio::sync::oneshot::channel::<()>();
@@ -5852,6 +5864,7 @@ fn serve_items(fixture: &CopyFixture, items: &[&ListedItem]) {
 /// write settled, its replica `ensure` passes admission, with no
 /// `content.replica` grant, and the member keeps and serves the set.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn a_non_owner_minter_whose_share_was_accepted_gets_its_copy_kept() {
     let fixture = CopyFixture::new(0xd1, &[], AMPLE).await;
     let item = ListedItem::minted("minted film", 0xe1, fixture.served_pool_did(), None);
@@ -5888,6 +5901,7 @@ async fn a_non_owner_minter_whose_share_was_accepted_gets_its_copy_kept() {
 /// whose statement has the same minter, KID and pool but another envelope
 /// is not the accepted item, though its (minter, KID) slot is held.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn guard_a_listing_whose_statement_differs_from_the_accepted_one_gets_no_copy() {
     let fixture = CopyFixture::new(0xd5, &[], AMPLE).await;
     let accepted = ListedItem::minted("accepted film", 0xe5, fixture.served_pool_did(), None);
@@ -5992,6 +6006,7 @@ async fn guard_a_minter_statement_for_another_kid_or_pool_gets_no_copy() {
 /// MC-F6 guard: an accepted minter's ensure of a CID outside a listing's
 /// artifact set (a plain folder, or the payload asked alone) keeps nothing.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn guard_an_accepted_minters_cid_outside_the_artifact_set_is_not_kept() {
     let fixture = CopyFixture::new(0xb9, &[], AMPLE).await;
     let item = ListedItem::minted("minted film", 0xc9, fixture.served_pool_did(), None);
@@ -6062,6 +6077,7 @@ async fn guard_a_minter_with_no_accepted_share_is_refused_at_admission() {
 /// M0R1-F2 guard: the copy admission is not `content.replica`: an accepted
 /// minter's `import_exact`, or an `ensure` of another policy, is refused.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn guard_an_accepted_minters_import_exact_is_refused() {
     let fixture = CopyFixture::new(0xd6, &[], AMPLE).await;
     let item = ListedItem::minted("minted film", 0xe6, fixture.served_pool_did(), None);
@@ -6109,6 +6125,7 @@ async fn guard_an_accepted_minters_import_exact_is_refused() {
 
 /// guard: the copy admission an accepted share settled goes with the pool.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn guard_after_stop_the_minters_admission_is_gone() {
     let fixture = CopyFixture::new(0xd3, &[], AMPLE).await;
     let item = ListedItem::minted("minted film", 0xe3, fixture.served_pool_did(), None);
@@ -6127,6 +6144,7 @@ async fn guard_after_stop_the_minters_admission_is_gone() {
 /// guard: a grant the member's operator added by hand is the operator's,
 /// and survives the pool's Stop.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn guard_a_hand_added_operator_grant_survives_stop() {
     let fixture = CopyFixture::new(0xd4, &[], AMPLE).await;
     let item = ListedItem::minted("minted film", 0xe4, fixture.served_pool_did(), None);
@@ -6140,6 +6158,7 @@ async fn guard_a_hand_added_operator_grant_survives_stop() {
 
 /// The answer a member's custody capsule gives a stored pool share, the one
 /// the minting Home's coordinator accepts (`validate_provisioned_against`).
+#[cfg(feature = "product-bundle")]
 fn provisioned_answer(
     record: &elastos_protected_content_contracts::CustodyNodeProvisioningRecordV1,
     provisioning: &elastos_protected_content_contracts::SignedRuntimeCustodyProvisioningV1,
@@ -6164,6 +6183,7 @@ fn provisioned_answer(
 /// accepts, so the mint goes on with the same request and nothing is
 /// resealed; the admission settles from the stored share afterwards.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn the_wrapper_settles_a_minters_admission_inside_its_share_write() {
     let fixture = CopyFixture::new(0xd7, &[], AMPLE).await;
     let item = ListedItem::minted("minted film", 0xe7, fixture.served_pool_did(), None);
@@ -6234,8 +6254,10 @@ async fn the_wrapper_settles_a_minters_admission_inside_its_share_write() {
 /// A committee node a minting Home's coordinator selects, standing in for
 /// another member: it answers a pool share write with its provisioned
 /// answer.
+#[cfg(feature = "product-bundle")]
 struct AnsweringPoolNode;
 
+#[cfg(feature = "product-bundle")]
 #[async_trait::async_trait]
 impl elastos_protected_content_runtime::RuntimeCustodyProvider for AnsweringPoolNode {
     async fn release_contribution(
@@ -6290,11 +6312,13 @@ impl elastos_protected_content_runtime::RuntimeCustodyProvider for AnsweringPool
 /// custody wrapper. The capsule stand-in answers each share write with the
 /// provisioned answer for that write, as a custody capsule does; the writes
 /// are kept so the test can store the share the capsule would have stored.
+#[cfg(feature = "product-bundle")]
 struct MemberPoolNode<'a> {
     wrapper: &'a crate::protected_content_runtime::tests::PoolShareWrapperForTest,
     writes: StdMutex<Vec<elastos_protected_content_provider_contracts::PoolCustodyRequestV1>>,
 }
 
+#[cfg(feature = "product-bundle")]
 #[async_trait::async_trait]
 impl elastos_protected_content_runtime::RuntimeCustodyProvider for MemberPoolNode<'_> {
     async fn release_contribution(
@@ -6349,6 +6373,7 @@ impl elastos_protected_content_runtime::RuntimeCustodyProvider for MemberPoolNod
 /// admission settles from the stored share, and the same mint replays its
 /// outcome without writing to any node again.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn a_pool_mint_completes_while_a_member_cannot_record_the_minters_admission() {
     use ed25519_dalek::Signer as _;
     use elastos_protected_content_contracts::test_fixtures::{
@@ -7236,4 +7261,5 @@ async fn replica_grants_kept_in_the_served_pools_file_move_to_their_own_file_on_
 mod audit_j4_member_copies;
 
 // AUDIT-REPRO J1/J5 (red tests, no fix).
+#[cfg(feature = "product-bundle")]
 mod audit_j1_j5_custody;

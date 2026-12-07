@@ -884,6 +884,7 @@ impl elastos_runtime::provider::ProviderCarrierInvoker for DescriptorDispatchCar
 /// A same-epoch update is needed even while a cached descriptor verifies and
 /// has more than a day left: real nodes may already enforce the next sequence.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn live_same_epoch_reader_refreshes_current_descriptor_before_release() {
     let now = crate::auth::now_ts();
     let (_reader_temp, reader) = data_dir();
@@ -965,6 +966,7 @@ async fn live_same_epoch_reader_refreshes_current_descriptor_before_release() {
     .await;
 }
 
+#[cfg(feature = "product-bundle")]
 fn same_epoch_real_envelope(
     bundle: &elastos_protected_content_contracts::PoolEpochBundleV1,
     encrypted: EncryptedContentIdentityV1,
@@ -994,6 +996,7 @@ fn same_epoch_real_envelope(
 /// Positive fixture/boundary check: actual custody child processes must
 /// accept the unrelated reader when it already has current sequence 2.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn live_same_epoch_real_custody_wrappers_accept_current_descriptor_without_peer_grants() {
     let now = crate::auth::now_ts();
     let bundle = pool_bundle(xwing, now);
@@ -1020,6 +1023,7 @@ async fn live_same_epoch_real_custody_wrappers_accept_current_descriptor_without
 /// mint must resolve with its own envelope and the current descriptor sequence
 /// even after the known-pool entry is replaced.
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn original_epoch_release_survives_learning_a_signed_successor() {
     let now = crate::auth::now_ts();
     let (_temp, reader) = data_dir();

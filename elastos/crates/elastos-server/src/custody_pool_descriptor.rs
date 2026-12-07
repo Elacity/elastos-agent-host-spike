@@ -1171,9 +1171,9 @@ pub(crate) fn admit_pool_provision(
     let root_dir = trusted.as_ref().map(|trusted| {
         crate::protected_content_runtime::custody_root_dir(data_dir, &trusted.root_path)
     });
-    let root_node = root_dir
-        .as_deref()
-        .and_then(|root_dir| custody_provider::load_node_public_key(root_dir).ok());
+    let root_node = root_dir.as_deref().and_then(|root_dir| {
+        crate::protected_content_runtime::custody_load_node_public_key(root_dir).ok()
+    });
     check_pool_provision(trusted.as_ref(), root_node, descriptor, node)?;
     root_dir.ok_or("pool_not_served")
 }

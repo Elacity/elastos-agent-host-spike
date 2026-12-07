@@ -584,7 +584,7 @@ pub(crate) async fn provision_custody_node(
 ) -> anyhow::Result<ProvisionedCustodyNode> {
     provision_custody_node_at(
         data_dir,
-        custody_provider::CUSTODY_INACTIVE_ROOT_PATH,
+        crate::protected_content_runtime::custody_inactive_root_path()?,
         trusted_runtime_issuer,
         operator,
         failure_domain,
@@ -646,13 +646,25 @@ pub(crate) fn custody_node_descriptor_path(data_dir: &Path) -> PathBuf {
 /// Plan B T2.2 (user decision 2026-11-12 10:35): one node descriptor file per
 /// root. The `inactive` root keeps its existing path; a `pools/<hex>` root
 /// keeps its file in its own folder, so stopping that root takes its file.
-pub(crate) fn custody_node_descriptor_path_for(data_dir: &Path, root_path: &str) -> PathBuf {
-    if root_path == custody_provider::CUSTODY_INACTIVE_ROOT_PATH {
-        custody_node_descriptor_path(data_dir)
+pub(crate) fn try_custody_node_descriptor_path_for(
+    data_dir: &Path,
+    root_path: &str,
+) -> anyhow::Result<PathBuf> {
+    if root_path == crate::protected_content_runtime::custody_inactive_root_path()? {
+        Ok(custody_node_descriptor_path(data_dir))
     } else {
-        crate::protected_content_runtime::custody_root_dir(data_dir, root_path)
-            .join(CUSTODY_NODE_DESCRIPTOR_FILE)
+        Ok(
+            crate::protected_content_runtime::custody_root_dir(data_dir, root_path)
+                .join(CUSTODY_NODE_DESCRIPTOR_FILE),
+        )
     }
+}
+
+// Existing fixtures keep their path API; custody operations use the fallible helper.
+#[cfg(test)]
+pub(crate) fn custody_node_descriptor_path_for(data_dir: &Path, root_path: &str) -> PathBuf {
+    try_custody_node_descriptor_path_for(data_dir, root_path)
+        .expect("custody fixture requires product-bundle")
 }
 
 /// Keep the descriptor of the `inactive` root's node.
@@ -662,7 +674,7 @@ pub(crate) fn store_custody_node_descriptor(
 ) -> anyhow::Result<()> {
     store_custody_node_descriptor_at(
         data_dir,
-        custody_provider::CUSTODY_INACTIVE_ROOT_PATH,
+        crate::protected_content_runtime::custody_inactive_root_path()?,
         descriptor_bytes,
     )
 }
@@ -675,7 +687,7 @@ pub(crate) fn store_custody_node_descriptor_at(
     root_path: &str,
     descriptor_bytes: &[u8],
 ) -> anyhow::Result<()> {
-    let path = custody_node_descriptor_path_for(data_dir, root_path);
+    let path = try_custody_node_descriptor_path_for(data_dir, root_path)?;
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             create_owner_only_file(&path, descriptor_bytes, "custody node details")
@@ -1408,7 +1420,7 @@ fn canonical_contract_base64<T: CanonicalContract>(value: &T) -> anyhow::Result<
 /// records that `inactive` was used, so `inactive` is never handed out again
 /// (Plan B T2.2, user decision 2026-11-12 10:35).
 fn provisioned_custody_root(data_dir: &Path, root_path: &str) -> anyhow::Result<PathBuf> {
-    if !custody_provider::is_custody_root_path(root_path) {
+    if !crate::protected_content_runtime::custody_is_root_path(root_path)? {
         anyhow::bail!("custody root path is not a root");
     }
     validate_existing_data_dir(data_dir)?;
@@ -1420,7 +1432,7 @@ fn provisioned_custody_root(data_dir: &Path, root_path: &str) -> anyhow::Result<
         .context("custody provider state root has no parent directory")?;
     ensure_owner_only_dir(custody_dir, "custody provider root")?;
     ensure_owner_only_dir(
-        &custody_dir.join(custody_provider::CUSTODY_POOL_ROOTS_DIR),
+        &custody_dir.join(crate::protected_content_runtime::custody_pool_roots_dir()?),
         "custody pool roots",
     )?;
     Ok(custody_dir.join(root_path))

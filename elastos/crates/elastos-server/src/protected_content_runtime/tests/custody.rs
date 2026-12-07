@@ -1582,6 +1582,7 @@ async fn runtime_custody_registry_adapter_process_happy_path_uses_public_provisi
 /// not together, never both commit.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn guard_a_share_write_cancelled_after_dispatch_keeps_the_host_lock_until_it_lands() {
     let host = HostShareWriteFixture::start(None).await;
     let first = host.v1_share_request(0x11);

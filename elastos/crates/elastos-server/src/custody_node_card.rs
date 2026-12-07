@@ -197,7 +197,10 @@ pub(crate) struct LocalNodeCard {
 /// is approved.
 #[allow(dead_code)]
 pub(crate) fn local_node_card(data_dir: &Path) -> anyhow::Result<Option<LocalNodeCard>> {
-    served_node_card(data_dir, custody_provider::CUSTODY_INACTIVE_ROOT_PATH)
+    served_node_card(
+        data_dir,
+        crate::protected_content_runtime::custody_inactive_root_path()?,
+    )
 }
 
 /// Plan B T2.2: the card facts of the node at custody root `root_path`, or
@@ -207,7 +210,7 @@ pub(crate) fn served_node_card(
     root_path: &str,
 ) -> anyhow::Result<Option<LocalNodeCard>> {
     let path =
-        crate::protected_content_config::custody_node_descriptor_path_for(data_dir, root_path);
+        crate::protected_content_config::try_custody_node_descriptor_path_for(data_dir, root_path)?;
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("failed to inspect custody node details"),
