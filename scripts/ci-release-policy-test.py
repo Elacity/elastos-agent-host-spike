@@ -1299,7 +1299,8 @@ class ReleasePolicyTests(unittest.TestCase):
         for job in UNIT_CACHE_JOBS:
             setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
             self.assertEqual(field(setup, "if"), "env.CI_USE_CACHE == 'true'")
-            self.assertLess(JOBS[job].index(setup), JOBS[job].index("run: cargo")
+            # The first Cargo command, on a run: line or inside a run block.
+            self.assertLess(JOBS[job].index(setup), re.search(r"(?m)^ +(?:run: )?cargo ", JOBS[job]).start()
                             if job != "test-capsules" else JOBS[job].index("name: lint and test"))
             self.assertIn("run: sccache --show-stats", JOBS[job])
         uncached = SOURCE.split("\njobs:\n", 1)[0] + "\n".join(
