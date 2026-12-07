@@ -250,17 +250,15 @@ fn home_record_lock(dir: &Path) -> std::sync::MutexGuard<'static, ()> {
 }
 
 struct HomeRecordOperation {
-    _serialized: crate::agents::SerializedBudgetRecord,
-    _probe: crate::agents::ChargeLockWaited,
     _home: std::sync::MutexGuard<'static, ()>,
 }
 
 /// An expired probe can have waited on this process's current record write.
-/// After that Home operation finishes, one immediate recheck settles the probe.
-/// An external lock that is still held keeps its original refusal and bound.
+/// After that Home operation finishes, a short bounded recheck settles the probe.
+/// An external lock that stays held is refused after the bounded recheck.
 fn home_record_operation(
     dir: &Path,
-    probe: Result<crate::agents::ChargeLockWaited, &'static str>,
+    probe: Result<(), &'static str>,
 ) -> Result<HomeRecordOperation, Refusal> {
     if let Err(reason) = &probe {
         if *reason != crate::agents::LOCK_NOT_FREE {
@@ -268,15 +266,10 @@ fn home_record_operation(
         }
     }
     let home = home_record_lock(dir);
-    let probe = match probe {
-        Ok(probe) => probe,
-        Err(_) => crate::agents::try_agent_file_lock(dir).map_err(Refusal::Record)?,
-    };
-    Ok(HomeRecordOperation {
-        _serialized: crate::agents::serialize_budget_record(),
-        _probe: probe,
-        _home: home,
-    })
+    if probe.is_err() {
+        crate::agents::try_agent_file_lock(dir).map_err(Refusal::Record)?;
+    }
+    Ok(HomeRecordOperation { _home: home })
 }
 
 /// Each agent owns one account lock. The map lock only finds or inserts that
@@ -1180,6 +1173,130 @@ mod tests {
             "one agent's lock wait held up the other: {took:?}"
         );
         drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_holder_after_probe_refuses_within_bound_and_recovers() {
+        use std::time::{Duration, Instant};
+        let (dir, owner, first) = planted_agent();
+        let second = crate::agents::tests::plant_another_dispatch(dir.path(), &owner, "outside-b");
+        let (budget, key_a) = opened_on(dir.path(), &first, 100);
+        let budget = Arc::new(budget);
+        let key_b = AgentKey::for_test(&second);
+        budget.open(&key_b, 100).unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        *budget.before_charge.lock().unwrap() =
+            Some((first.clone(), entered.clone(), release.clone()));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let charge = {
+            let budget = budget.clone();
+            let key = key_a.clone();
+            let agent = first.clone();
+            std::thread::spawn(move || {
+                let result = budget.reserve(&key, &run_key(&agent, "outside-a"), 10);
+                tx.send(result).unwrap();
+            })
+        };
+        entered.wait(); // The successful probe has already released its flock.
+        let path = crate::agents::agent_file_path(dir.path())
+            .unwrap()
+            .with_file_name("agent-records.json.lock");
+        let held = crate::host_lock::FileLock::exclusive(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap(),
+        )
+        .unwrap();
+        let began = Instant::now();
+        release.wait();
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        let took = began.elapsed();
+        // Release before assertions and joining, including on a wedged regression.
+        drop(held);
+        charge.join().unwrap();
+        assert_eq!(
+            result,
+            Ok(Err(Refusal::Record(crate::agents::LOCK_NOT_FREE)))
+        );
+        assert!(
+            took >= Duration::from_millis(1500),
+            "short fallback: {took:?}"
+        );
+        assert!(took < Duration::from_secs(5), "unbounded charge: {took:?}");
+        assert_eq!(budget.held_for_test(&key_a), 0);
+        assert_eq!(budget.charged_for_test(&key_a), 0);
+        assert!(budget
+            .agents
+            .lock()
+            .unwrap()
+            .get(&key_a.0)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .holds
+            .is_empty());
+        assert_eq!(file_spent(dir.path(), &first), 0);
+        *budget.before_charge.lock().unwrap() = None;
+        // Retry the refused run to prove its hold was not cached.
+        assert_eq!(
+            budget.reserve(&key_a, &run_key(&first, "outside-a"), 10),
+            Ok(Hold { tokens: 10 })
+        );
+        assert_eq!(
+            budget.reserve(&key_b, &run_key(&second, "outside-b"), 10),
+            Ok(Hold { tokens: 10 })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recheck_waits_briefly_for_short_lock_and_refuses_long_lock() {
+        use std::time::{Duration, Instant};
+        let (dir, _owner, _agent) = planted_agent();
+        let path = crate::agents::agent_file_path(dir.path())
+            .unwrap()
+            .with_file_name("agent-records.json.lock");
+        let lock = || {
+            crate::host_lock::FileLock::exclusive(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let held = lock();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (short, took) = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let began = Instant::now();
+                started_tx.send(()).unwrap();
+                let result = crate::agents::try_agent_file_lock(dir.path());
+                (result.is_ok(), began.elapsed())
+            });
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            drop(held);
+            waiter.join().unwrap()
+        });
+        assert!(short, "short holder refused after {took:?}");
+        assert!(
+            took >= Duration::from_millis(15),
+            "recheck did not wait: {took:?}"
+        );
+        let held = lock();
+        let began = Instant::now();
+        let result = crate::agents::try_agent_file_lock(dir.path());
+        let took = began.elapsed();
+        drop(held);
+        assert!(matches!(result, Err(crate::agents::LOCK_NOT_FREE)));
+        assert!(took >= Duration::from_millis(100), "{took:?}");
+        assert!(took < Duration::from_millis(500), "{took:?}");
     }
 
     #[cfg(unix)]

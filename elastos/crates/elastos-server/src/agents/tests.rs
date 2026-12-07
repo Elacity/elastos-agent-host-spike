@@ -5291,7 +5291,7 @@ fn a_lock_wait_on_a_home_without_agents_leaves_no_lock_file() {
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
         "the home has an agents file"
     );
-    let _waited = wait_agent_file_lock(dir.path()).expect("the wait takes the lock");
+    wait_agent_file_lock(dir.path()).expect("the wait takes the lock");
     let path = records.with_file_name("agent-records.json.lock");
     assert!(
         path.symlink_metadata()
