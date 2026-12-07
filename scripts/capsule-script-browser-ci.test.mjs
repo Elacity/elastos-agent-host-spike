@@ -53,7 +53,17 @@ test('only the three named separate selections leave the shared build', () => {
     'the pre-build runs before the workspace step');
   const swap = job.split(STEP).filter(step => step.startsWith(`name: ${SWAP}\n`));
   assert.equal(swap.length, 1, 'one swap step');
-  assert.match(swap[0], /sudo swapon /, 'the swap step turns swap on');
+  // Commands only: drop shell comments, whole-line or trailing.
+  const live = swap[0].split('\n').map(line => line.replace(/(^|\s)#.*$/, '')).join('\n');
+  for (const command of ['sudo fallocate -l 8G /ci-swapfile', 'sudo mkswap /ci-swapfile', 'sudo swapon /ci-swapfile', 'sudo rm -f /ci-swapfile']) {
+    assert.ok(live.includes(command), `the swap step runs ${command}`);
+  }
+  const removal = job.split(STEP).filter(step => step.startsWith('name: remove the lib-test swap\n'));
+  assert.equal(removal.length, 1, 'one step removes the swap file');
+  assert.ok(removal[0].includes('sudo swapoff /ci-swapfile') && removal[0].includes('sudo rm -f /ci-swapfile'),
+    'the removal step turns swap off and deletes the file');
+  assert.ok(job.indexOf('name: remove the lib-test swap\n') > job.indexOf('run: cargo test --workspace --no-fail-fast'),
+    'swap is removed only after the Cargo test steps');
   assert.doesNotMatch(swap[0], /cargo /, 'the swap step builds nothing');
   assert.ok(job.indexOf(`name: ${SWAP}\n`) < job.indexOf(`name: ${PREBUILD}\n`),
     'swap is on before the first lib-test compile');
