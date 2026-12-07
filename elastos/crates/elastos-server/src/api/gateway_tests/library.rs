@@ -1990,6 +1990,7 @@ async fn test_library_provider_object_lifecycle() {
 
 #[tokio::test]
 async fn test_library_provider_separates_public_placement_from_publish_visibility() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -7345,6 +7346,7 @@ async fn test_library_provider_publish_fails_closed_without_content_provider() {
 
 #[tokio::test]
 async fn test_library_provider_publish_uses_content_provider() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -7405,6 +7407,7 @@ async fn test_library_provider_publish_uses_content_provider() {
 
 #[tokio::test]
 async fn test_library_gateway_coordinates_content_for_external_provider() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_external_provider_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -7455,6 +7458,7 @@ async fn test_library_gateway_coordinates_content_for_external_provider() {
 
 #[tokio::test]
 async fn test_library_provider_share_requires_active_publish_record() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -7522,6 +7526,7 @@ async fn test_library_provider_share_requires_active_publish_record() {
 
 #[tokio::test]
 async fn test_library_provider_records_recipient_scoped_share_grants() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -7841,6 +7846,7 @@ async fn test_library_provider_records_recipient_scoped_share_grants() {
 
 #[tokio::test]
 async fn test_library_provider_rejects_recipient_key_release_share_policy() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -14842,6 +14848,7 @@ mod route_17_two_person_purchases {
         fixture.wallet.clear_requests().await;
 
         let delayed = last_good.saturating_add(2);
+        fixture.process_fixture.refuse_next_contributions(4);
         let (refused, reads) = route_17_open_on(&fixture, &[last_good, last_good, delayed]).await;
         assert_eq!(
             refused["message"],
@@ -14849,6 +14856,14 @@ mod route_17_two_person_purchases {
             "{refused}"
         );
         assert_eq!(reads, 3, "no custody round may start: {refused}");
+        // Expiry legitimately ends the open before any contribution call:
+        // all four armed refusals remain, and none was built.
+        assert_eq!(
+            fixture.process_fixture.unanswered_refusals(),
+            4,
+            "{refused}"
+        );
+        assert_eq!(fixture.process_fixture.built_refusals(), 0, "{refused}");
         assert_eq!(route_17_rights_requests(&fixture).await, 1);
 
         let (again, _) = route_17_open_on(&fixture, &[delayed, delayed]).await;
@@ -14898,7 +14913,14 @@ mod route_17_two_person_purchases {
         let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
-        let pending = route_17_open_at_wall(&fixture).await;
+        route_17_fresh_availability_receipt();
+        let pending = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         fixture
             .wallet
             .approve_rights_signature(&route_17_approval_id(&pending));
@@ -14914,16 +14936,23 @@ mod route_17_two_person_purchases {
         assert!(!record["pending_release"].is_null(), "{record}");
 
         fixture.process_fixture.refuse_next_contributions(1);
-        let opened = route_17_open_at_wall(&fixture).await;
+        route_17_fresh_availability_receipt();
+        let opened = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         assert_eq!(
             fixture.process_fixture.unanswered_refusals(),
             0,
-            "the node refusal must have been answered"
+            "the node refusal must have been answered: {opened}"
         );
         assert_eq!(
             fixture.process_fixture.built_refusals(),
             1,
-            "exactly one node refusal must have been built and returned"
+            "exactly one node refusal must have been built and returned: {opened}"
         );
         assert_eq!(opened["status"], "ok", "{opened}");
         assert_eq!(
@@ -14943,7 +14972,14 @@ mod route_17_two_person_purchases {
     /// disk with the path to read it again.
     async fn route_17_approved_pending_open(fixture: &Route17Fixture) -> std::path::PathBuf {
         fixture.wallet.hold_rights_signatures();
-        let pending = route_17_open_at_wall(fixture).await;
+        route_17_fresh_availability_receipt();
+        let pending = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         fixture
             .wallet
             .approve_rights_signature(&route_17_approval_id(&pending));
@@ -14971,12 +15007,19 @@ mod route_17_two_person_purchases {
         let record_path = route_17_approved_pending_open(&fixture).await;
 
         fixture.process_fixture.refuse_next_contributions(2);
-        let opened = route_17_open_at_wall(&fixture).await;
-        assert_eq!(fixture.process_fixture.unanswered_refusals(), 0);
+        route_17_fresh_availability_receipt();
+        let opened = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
+        assert_eq!(fixture.process_fixture.unanswered_refusals(), 0, "{opened}");
         assert_eq!(
             fixture.process_fixture.built_refusals(),
             2,
-            "the dispatch and the resume must each have met a built refusal"
+            "the dispatch and the resume must each have met a built refusal: {opened}"
         );
         assert_eq!(opened["status"], "ok", "{opened}");
         assert_eq!(route_17_rights_requests(&fixture).await, 1);
@@ -15000,16 +15043,23 @@ mod route_17_two_person_purchases {
         let record_path = route_17_approved_pending_open(&fixture).await;
 
         fixture.process_fixture.refuse_next_contributions(4);
-        let refused = route_17_open_at_wall(&fixture).await;
+        route_17_fresh_availability_receipt();
+        let refused = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         assert_eq!(
             fixture.process_fixture.unanswered_refusals(),
             0,
-            "every armed refusal must have been used"
+            "every armed refusal must have been used: {refused}"
         );
         assert_eq!(
             fixture.process_fixture.built_refusals(),
             4,
-            "one dispatch, two resumed and one spare refusal must have been built"
+            "one dispatch, two resumed and one spare refusal must have been built: {refused}"
         );
         assert_eq!(
             refused["message"],
@@ -18198,6 +18248,7 @@ async fn test_library_provider_runtime_custody_publish_passes_one_file_to_runtim
 
 #[tokio::test]
 async fn test_library_provider_unpublish_and_repair_update_status() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
