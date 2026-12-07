@@ -369,3 +369,142 @@ fn each_named_gate_exists_in_the_current_boundary_sources() {
         );
     }
 }
+
+// Every client constructed in a production file that sends a Home bearer is
+// constrained, including clients constructed in a different function from send.
+// production_sources removes cfg(test) items; code_only removes comments/strings.
+fn client_builder_chain(code: &str, at: usize) -> Vec<(&str, &str)> {
+    let open = at + code[at..].find('(').expect("client constructor call");
+    let mut cursor = close(code, open) + 1;
+    let mut methods = Vec::new();
+    loop {
+        cursor += code[cursor..].len() - code[cursor..].trim_start().len();
+        if code.as_bytes().get(cursor) != Some(&b'.') {
+            break;
+        }
+        let name_start = cursor + 1;
+        let name_end = name_start
+            + code[name_start..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(code.len() - name_start);
+        let open = name_end + code[name_end..].len() - code[name_end..].trim_start().len();
+        if code.as_bytes().get(open) != Some(&b'(') {
+            break;
+        }
+        let end = close(code, open);
+        methods.push((&code[name_start..name_end], code[open + 1..end].trim()));
+        cursor = end + 1;
+    }
+    methods
+}
+
+fn home_bearer_client_violations(raw: &str) -> Vec<String> {
+    let code = code_only(raw);
+    let sends_home_bearer = [".header", ".insert"].iter().any(|method| {
+        code.match_indices(*method).any(|(at, _)| {
+            let after = at + method.len();
+            let open = after + code[after..].len() - code[after..].trim_start().len();
+            code.as_bytes().get(open) == Some(&b'(')
+                && raw[open + 1..]
+                    .trim_start()
+                    .starts_with("\"x-elastos-home-token\"")
+        })
+    });
+    if !sends_home_bearer {
+        return Vec::new();
+    }
+    let mut violations = Vec::new();
+    for constructor in [
+        "reqwest_client_builder(",
+        "reqwest_loopback_client_builder(",
+        "reqwest_blocking_client_builder(",
+        "reqwest_client(",
+        "Client::builder(",
+        "Client::new(",
+    ] {
+        for (at, _) in code.match_indices(constructor) {
+            let methods = client_builder_chain(&code, at);
+            let canonical = constructor == "reqwest_loopback_client_builder(";
+            let explicitly_safe = methods.contains(&("no_proxy", ""))
+                && methods.contains(&("redirect", "reqwest::redirect::Policy::none()"));
+            let overrides_policy = methods.iter().any(|(name, args)| {
+                *name == "proxy"
+                    || *name == "redirect" && *args != "reqwest::redirect::Policy::none()"
+            });
+            if (!canonical && !explicitly_safe) || overrides_policy {
+                violations.push(format!(
+                    "{}: {constructor}",
+                    crate::start_census_tests::enclosing_fn(&code, at)
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn home_bearer_clients_have_loopback_transport_authority() {
+    let mut violations = Vec::new();
+    let sources = crate::start_census_tests::production_sources();
+    for (file, raw) in &sources {
+        for violation in home_bearer_client_violations(raw) {
+            violations.push(format!("{file}: {violation}"));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Home bearer client bypasses loopback policy: {violations:?}"
+    );
+    let tls = code_only(&sources["elastos-server/src/tls_provider.rs"]);
+    let helper = tls
+        .split_once("fn reqwest_loopback_client_builder()")
+        .expect("canonical loopback builder")
+        .1;
+    let helper = helper.split('}').next().unwrap();
+    assert!(helper.contains("reqwest_client_builder()"));
+    assert!(helper.contains(".no_proxy()"));
+    assert!(helper.contains(".redirect(reqwest::redirect::Policy::none())"));
+}
+
+#[test]
+fn home_bearer_client_census_rejects_unsafe_chains_and_ignores_comments() {
+    let unsafe_client = r#"
+        fn sender() {
+            let client = crate::tls_provider::reqwest_client_builder().build()?;
+            client.get(url).header("x-elastos-home-token", token).send().await?;
+        }
+    "#;
+    assert_eq!(home_bearer_client_violations(unsafe_client).len(), 1);
+    let safe_client = unsafe_client.replace(
+        "reqwest_client_builder()",
+        "reqwest_loopback_client_builder()",
+    );
+    assert!(home_bearer_client_violations(&safe_client).is_empty());
+    let no_proxy_only = unsafe_client.replace(".build()", ".no_proxy().build()");
+    assert_eq!(
+        home_bearer_client_violations(&no_proxy_only).len(),
+        1,
+        "redirects also need refusal"
+    );
+    let comment_only = format!("/* {unsafe_client} */");
+    assert!(home_bearer_client_violations(&comment_only).is_empty());
+    let string_only = format!("const DOC: &str = {unsafe_client:?};");
+    assert!(home_bearer_client_violations(&string_only).is_empty());
+    let decoy = unsafe_client.replace(
+        ".build()",
+        "/* .no_proxy().redirect(reqwest::redirect::Policy::none()) */.build()",
+    );
+    assert_eq!(home_bearer_client_violations(&decoy).len(), 1);
+    let nested_decoy = unsafe_client.replace(".build()", ".timeout({ another.no_proxy().redirect(reqwest::redirect::Policy::none()); duration }).build()");
+    assert_eq!(home_bearer_client_violations(&nested_decoy).len(), 1);
+    let overwritten = safe_client.replace(
+        ".build()",
+        ".redirect(reqwest::redirect::Policy::limited(3)).build()",
+    );
+    assert_eq!(home_bearer_client_violations(&overwritten).len(), 1);
+    let explicit = unsafe_client.replace(
+        ".build()",
+        ".no_proxy().redirect(reqwest::redirect::Policy::none()).build()",
+    );
+    assert!(home_bearer_client_violations(&explicit).is_empty());
+}

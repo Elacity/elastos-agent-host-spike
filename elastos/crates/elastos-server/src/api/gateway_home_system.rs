@@ -1519,10 +1519,10 @@ fn frame_slot() -> &'static Mutex<FrameSlot> {
     static SLOT: OnceLock<Mutex<FrameSlot>> = OnceLock::new();
     SLOT.get_or_init(|| {
         Mutex::new(FrameSlot {
-            client: crate::tls_provider::reqwest_client_builder()
+            client: crate::tls_provider::reqwest_loopback_client_builder()
                 .timeout(elastos_compute::providers::V2_FRAME_ROUTE_DEADLINE)
                 .build()
-                .unwrap_or_else(|_| crate::tls_provider::reqwest_client()),
+                .expect("preconfigured loopback frame client"),
             shells: Vec::new(),
             served: Vec::new(),
             ended: std::collections::VecDeque::new(),
@@ -6538,6 +6538,9 @@ async fn home_realtime_snapshot(
         })
         .collect::<Vec<_>>();
     notification_signature.sort();
+    if let Some(note) = &notifications.agent_asks_note {
+        notification_signature.push(format!("agent-asks-note:{note}"));
+    }
     if contact_authority_unavailable {
         notification_signature.push("contact-authority-unavailable".to_string());
     }
@@ -8055,6 +8058,8 @@ fn services_attach_peer_runtime_blocking(
         let coords = load_home_runtime_coords(data_dir)
             .ok_or_else(|| anyhow::anyhow!("local ElastOS service is not running"))?;
         let client = crate::tls_provider::reqwest_blocking_client_builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
             .build()?;
         let shell_token = services_attach_scope_token_blocking(&client, &coords, "shell")

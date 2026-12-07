@@ -226,6 +226,7 @@ pub(super) async fn home_cli_mint_request(
     State(state): State<GatewayState>,
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     admitted: Option<Extension<gateway_frontdoor::LocalRequestAdmission>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Json(input): Json<RequestBody>,
 ) -> Response {
@@ -233,6 +234,7 @@ pub(super) async fn home_cli_mint_request(
         &state.data_dir,
         peer.map(|peer| peer.0),
         &headers,
+        &uri,
         "/api/home/cli-mint/request",
         admitted.as_ref().map(|mark| &mark.0),
     ) {
@@ -1335,9 +1337,7 @@ where
     crate::local_http::LoopbackHttpBaseUrl::parse(api_url)
         .map_err(|_| CliMintWaitError::mismatch())?;
     let secret = fresh_requester_secret()?;
-    let client = crate::tls_provider::reqwest_client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(http_timeout)
         .build()
         .map_err(|_| CliMintWaitError::unavailable())?;

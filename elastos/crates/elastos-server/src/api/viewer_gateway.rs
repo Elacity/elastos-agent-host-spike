@@ -1005,9 +1005,8 @@ pub(super) async fn kept_launch_from_runtime(
     let coords = load_live_runtime_coords(data_dir).await?;
     // No redirect is followed: an answer elsewhere would carry the page's
     // token there. Any answer but 200, a 3xx among them, is `None`.
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
     let shell =
@@ -1105,9 +1104,8 @@ async fn open_at_runtime(
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| unavailable("local runtime is not running"))?;
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(70))
-        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| unavailable("runtime client unavailable"))?;
     let shell =

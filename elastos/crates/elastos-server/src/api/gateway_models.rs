@@ -863,6 +863,8 @@ impl Default for HomeRoomSummary {
 
 #[derive(Default, Serialize)]
 struct HomeNotificationsSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_asks_note: Option<String>,
     unread_count: usize,
     attention_count: usize,
     #[serde(default)]

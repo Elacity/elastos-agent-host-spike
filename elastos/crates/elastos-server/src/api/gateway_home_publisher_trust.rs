@@ -143,6 +143,7 @@ pub(super) async fn request(
     State(state): State<GatewayState>,
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     admitted: Option<Extension<gateway_frontdoor::LocalRequestAdmission>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Json(input): Json<RequestBody>,
 ) -> Response {
@@ -150,6 +151,7 @@ pub(super) async fn request(
         &state.data_dir,
         peer.map(|peer| peer.0),
         &headers,
+        &uri,
         "/api/home/publisher-trust/request",
         admitted.as_ref().map(|mark| &mark.0),
     ) {

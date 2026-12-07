@@ -1,6 +1,13 @@
 use super::*;
 use elastos_runtime::signature::{generate_keypair, SigningKey};
 
+#[cfg(unix)]
+fn test_loopback_client() -> reqwest::Client {
+    crate::tls_provider::reqwest_loopback_client_builder()
+        .build()
+        .unwrap()
+}
+
 const HOME_CLI_CAPSULE_ID_FOR_TEST: &str = "home-cli";
 pub(super) static HOME_GATEWAY_TEST_ENV_LOCK: TokioMutex<()> = TokioMutex::const_new(());
 /// Frame shells are one process slot. These tests take it for the whole test.
@@ -223,7 +230,7 @@ async fn home_frame_comes_from_the_managed_runtime() {
         1,
         "another person binds their own shell, have {bound:?}"
     );
-    let named = reqwest::Client::new()
+    let named = test_loopback_client()
         .get(format!(
             "{api_url}/api/residents/frame?app={app_id}&principal={}",
             other.principal_id
@@ -248,7 +255,7 @@ async fn home_frame_comes_from_the_managed_runtime() {
             "other-home",
         )],
     );
-    let stolen = reqwest::Client::new()
+    let stolen = test_loopback_client()
         .get(format!(
             "{api_url}/api/residents/frame?app={app_id}&principal={}",
             other.principal_id
@@ -552,7 +559,7 @@ async fn a_thousand_frame_polls_keep_one_shell_and_a_restart_mints_once() {
         "a poll does not attach a client session, recent {recent:?}"
     );
     let frame_token = first[0].clone();
-    let client = reqwest::Client::new();
+    let client = test_loopback_client();
     for _ in 0..9 {
         client
             .post(format!("{api_url}/api/auth/attach"))
@@ -605,7 +612,7 @@ async fn a_thousand_frame_polls_keep_one_shell_and_a_restart_mints_once() {
     let (evict_url, evict_task, evict_shells, _, _) =
         spawn_frame_runtime(dir.path(), third, "frame-attach-evict").await;
     evict_shells.note_frame("not-a-session", "person");
-    let missed = reqwest::Client::new()
+    let missed = test_loopback_client()
         .get(format!("{evict_url}/api/residents/frame?app=a&principal=p"))
         .header(AUTHORIZATION, "Bearer not-a-session")
         .send()
@@ -616,7 +623,7 @@ async fn a_thousand_frame_polls_keep_one_shell_and_a_restart_mints_once() {
         evict_shells.frame_principal("not-a-session").is_none(),
         "a validate miss drops the token"
     );
-    let client = reqwest::Client::new();
+    let client = test_loopback_client();
     let mut tokens = Vec::new();
     for _ in 0..9 {
         let value = client
@@ -801,7 +808,7 @@ async fn an_evicted_frame_shell_gets_401_and_the_poll_attaches_once() {
     let (status, body) = frame_body(&app, &owner.home_token, "app=kept").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let old = shells.frame_tokens()[0].clone();
-    let client = reqwest::Client::new();
+    let client = test_loopback_client();
     for _ in 0..crate::api::handlers::attach::FRAME_SHELL_CAP {
         client
             .post(format!("{api_url}/api/auth/attach"))
@@ -997,7 +1004,7 @@ async fn ordinary_attaches_do_not_change_a_frame_answer() {
     assert_eq!(status, StatusCode::OK, "{first_body}");
     assert!(first_body.contains("owner-frame"), "{first_body}");
     let frame_token = shells.frame_tokens()[0].clone();
-    let client = reqwest::Client::new();
+    let client = test_loopback_client();
     let mut ordinary = Vec::new();
     for _ in 0..9 {
         let value = client
@@ -1394,7 +1401,7 @@ async fn spawn_bad_frame_runtime() -> String {
 
 #[cfg(unix)]
 async fn runtime_frame_refusal(api_url: &str, secret: &str) -> String {
-    let client = reqwest::Client::new();
+    let client = test_loopback_client();
     let url = format!("{api_url}/api/residents/frame?app=app-frame&principal=person");
     let nobody = client.get(&url).send().await.unwrap();
     let nobody_body = nobody.text().await.unwrap();
@@ -17977,4 +17984,117 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         task.abort();
         task.await.unwrap_err();
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inbox_owner_mint_failure_warns_and_only_admins_receive_a_summary_note() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    #[derive(Clone)]
+    struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = LogWriter(logs.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let guest = passkey_authority_with_name_role(
+        dir.path(),
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let health = Router::new().route("/api/health", get(|| async { StatusCode::OK }));
+    let task = tokio::spawn(async move { axum::serve(listener, health).await.unwrap() });
+    let path = crate::api::agent_plane::coords_path(dir.path());
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "api_url":api_url, "attach_secret":"private-fixture-secret", "pid":std::process::id(),
+            "runtime_kind":"agent", "binary_sha256":"", "policy_sha256":""
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let state = test_state(dir.path());
+    let _remaining_admin = passkey_authority_with_name_role_credential(
+        dir.path(),
+        Some("Remaining admin"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "remaining-admin-note-fixture",
+    );
+    for (authority, admin) in [(&owner, true), (&guest, false), (&owner, false)] {
+        if authority.principal_id == owner.principal_id && !admin {
+            crate::agents::demote_passkey_and_stop_owner(
+                dir.path(),
+                &owner.proof_binding_id,
+                crate::auth::now_ts(),
+            )
+            .unwrap();
+        }
+        // Keep the current principal/role, but exercise a grant the issuer cannot renew.
+        let context = HomeLaunchTokenContext::for_test(
+            &authority.principal_id,
+            &authority.session_id,
+            Some(authority.proof_binding_id.clone()),
+            "missing-fixture-grant",
+            crate::auth::PrincipalKind::Human,
+        );
+        let mut summary = HomeNotificationsSummary::default();
+        super::super::gateway_inbox::append_inbox_requests(
+            &state,
+            &context,
+            Vec::new(),
+            &mut summary,
+        )
+        .await;
+        if admin {
+            assert_eq!(
+                summary.agent_asks_note.as_deref(),
+                Some("Agent requests are unavailable. Sign in again and retry.")
+            );
+        } else {
+            assert!(summary.agent_asks_note.is_none());
+        }
+        assert!(!summary
+            .entries
+            .iter()
+            .any(|entry| entry.kind == "agent_ask"));
+        assert_eq!(
+            summary.unread_count,
+            summary.entries.iter().filter(|entry| !entry.read).count()
+        );
+        let encoded = serde_json::to_string(&summary).unwrap();
+        if !admin {
+            assert!(!encoded.contains("agent_asks_note"));
+        }
+        assert!(!encoded.contains("private-fixture-secret"));
+        assert!(!encoded.contains(dir.path().to_str().unwrap()));
+    }
+    task.abort();
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(
+        captured.contains("WARN")
+            && captured.contains("Inbox agent requests need renewed owner authority"),
+        "{captured}"
+    );
+    assert!(!captured.contains("private-fixture-secret"));
+    assert!(!captured.contains(dir.path().to_str().unwrap()));
 }

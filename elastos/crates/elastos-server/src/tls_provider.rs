@@ -104,6 +104,14 @@ pub fn reqwest_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().use_preconfigured_tls(reqwest_client_config())
 }
 
+/// Loopback authority stays on this connection: ambient proxies and redirect
+/// destinations cannot receive the Home bearer or attach secret.
+pub(crate) fn reqwest_loopback_client_builder() -> reqwest::ClientBuilder {
+    reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 /// Returns a `reqwest::Client` preconfigured with the ElastOS aws-lc-rs
 /// provider and webpki root store.
 pub fn reqwest_client() -> reqwest::Client {

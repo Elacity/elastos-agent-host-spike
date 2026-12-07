@@ -193,12 +193,21 @@ pub(super) fn forget_local_request_quota_for_test(data_dir: &FsPath) {
 
 /// Headers a reverse proxy adds. A local request carries none of them: a
 /// proxy on 127.0.0.1 would otherwise make a remote client look local.
-const PROXY_HEADERS: [&str; 5] = [
+const PROXY_HEADERS: [&str; 14] = [
     "forwarded",
     "x-forwarded-for",
     "x-real-ip",
     "x-forwarded-host",
     "x-forwarded-proto",
+    "via",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+    "x-original-forwarded-for",
+    "x-cluster-client-ip",
+    "x-forwarded-port",
+    "x-forwarded-prefix",
+    "x-forwarded-server",
 ];
 
 /// The one Host header names this machine: localhost or a loopback address.
@@ -229,12 +238,18 @@ pub(super) fn admit_local_request(
     data_dir: &FsPath,
     peer: Option<std::net::SocketAddr>,
     headers: &HeaderMap,
+    uri: &axum::http::Uri,
     path: &str,
     carried: Option<&LocalRequestAdmission>,
 ) -> Result<LocalRequestAdmission, Box<Response>> {
     if !peer.is_some_and(|peer| peer.ip().to_canonical().is_loopback()) {
         return Err(local_request_refused(
             "local request requires a loopback peer",
+        ));
+    }
+    if uri.scheme().is_some() || uri.authority().is_some() {
+        return Err(local_request_refused(
+            "local request requires an origin-form target",
         ));
     }
     if PROXY_HEADERS.iter().any(|name| headers.contains_key(*name)) {
@@ -544,10 +559,11 @@ pub(super) async fn gateway_admission(
             .extensions()
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
             .map(|peer| peer.0);
-        let admitted = match admit_local_request(&state.data_dir, peer, headers, path, None) {
-            Ok(admitted) => admitted,
-            Err(response) => return *response,
-        };
+        let admitted =
+            match admit_local_request(&state.data_dir, peer, headers, request.uri(), path, None) {
+                Ok(admitted) => admitted,
+                Err(response) => return *response,
+            };
         request.extensions_mut().insert(admitted);
     }
 
@@ -626,13 +642,22 @@ mod local_request_tests {
         for address in 1..=4u32 {
             let peer =
                 std::net::SocketAddr::from((std::net::Ipv4Addr::from(0x7f00_0000 + address), 1234));
-            assert!(admit_local_request(dir.path(), Some(peer), &headers, path, None).is_ok());
+            assert!(admit_local_request(
+                dir.path(),
+                Some(peer),
+                &headers,
+                &path.parse().unwrap(),
+                path,
+                None
+            )
+            .is_ok());
         }
         for peer in ["127.0.0.9:1234", "127.0.0.1:1234", "[::1]:1234"] {
             let refused = admit_local_request(
                 dir.path(),
                 Some(peer.parse().unwrap()),
                 &headers,
+                &path.parse().unwrap(),
                 path,
                 None,
             )
@@ -643,6 +668,7 @@ mod local_request_tests {
             dir.path(),
             Some("127.0.0.1:1234".parse().unwrap()),
             &headers,
+            &"/api/home/cli-mint/request".parse().unwrap(),
             "/api/home/cli-mint/request",
             None
         )
@@ -659,8 +685,15 @@ mod local_request_tests {
         for header in PROXY_HEADERS {
             for value in ["127.0.0.1", "203.0.113.10", "for=127.0.0.1", "http"] {
                 let headers = local_headers(&[("host", "127.0.0.1:61180"), (header, value)]);
-                let refused =
-                    admit_local_request(dir.path(), peer, &headers, path, None).unwrap_err();
+                let refused = admit_local_request(
+                    dir.path(),
+                    peer,
+                    &headers,
+                    &path.parse().unwrap(),
+                    path,
+                    None,
+                )
+                .unwrap_err();
                 assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{header}: {value}");
             }
         }
@@ -675,18 +708,36 @@ mod local_request_tests {
                 Some(host) => local_headers(&[("host", host)]),
                 None => HeaderMap::new(),
             };
-            let refused = admit_local_request(dir.path(), peer, &headers, path, None).unwrap_err();
+            let refused = admit_local_request(
+                dir.path(),
+                peer,
+                &headers,
+                &path.parse().unwrap(),
+                path,
+                None,
+            )
+            .unwrap_err();
             assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{host:?}");
         }
         let mut twice = local_headers(&[("host", "127.0.0.1:61180")]);
         twice.append(HOST, "localhost:61180".parse().unwrap());
-        let refused = admit_local_request(dir.path(), peer, &twice, path, None).unwrap_err();
+        let refused =
+            admit_local_request(dir.path(), peer, &twice, &path.parse().unwrap(), path, None)
+                .unwrap_err();
         assert_eq!(refused.status(), StatusCode::FORBIDDEN);
         // Four admissions: the refusals above took no quota.
         for host in ["localhost:61180", "LOCALHOST", "[::1]:61180", "127.9.9.9:1"] {
             let headers = local_headers(&[("host", host)]);
             assert!(
-                admit_local_request(dir.path(), peer, &headers, path, None).is_ok(),
+                admit_local_request(
+                    dir.path(),
+                    peer,
+                    &headers,
+                    &path.parse().unwrap(),
+                    path,
+                    None
+                )
+                .is_ok(),
                 "{host}"
             );
         }

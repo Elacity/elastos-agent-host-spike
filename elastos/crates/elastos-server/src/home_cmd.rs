@@ -667,6 +667,8 @@ async fn run_managed_dashboard() -> anyhow::Result<()> {
     std::env::set_var("ELASTOS_RUNTIME_COORDS_FILE", &coords_override);
     let coords = runtime_control::ensure_runtime_for_home(&data_dir).await?;
     let client = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()?;
     let tokens = runtime_control::attach_to_runtime(&coords).await?;
@@ -1955,6 +1957,8 @@ async fn people_api_post(
     let token = issue_capsule_launch_token(&data_dir, PEOPLE_CAPSULE_NAME)?;
     let api_url = gateway_home_cli_api_url().unwrap_or_else(|| coords.api_url.clone());
     let client = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()?;
     let url = format!(
@@ -2498,6 +2502,8 @@ async fn gather_runtime_status(data_dir: &Path) -> RuntimeStatus {
     };
 
     let client = match elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -2601,6 +2607,8 @@ async fn gather_home_summary_projection(
         Err(_) => return Ok(None),
     };
     let client = match elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -2673,6 +2681,8 @@ async fn gather_capsule_interface_snapshot(
         }
     };
     let client = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()?;
     let url = format!("{}/api/capsules/interfaces", api_url.trim_end_matches('/'));

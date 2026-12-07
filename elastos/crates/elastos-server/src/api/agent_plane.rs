@@ -887,9 +887,9 @@ pub(super) async fn grant_if_asker_is_live(
         if record.owner != caller {
             return (StatusCode::FORBIDDEN, "the ask belongs to another owner").into_response();
         }
-        let dir = data_dir
-            .as_deref()
-            .expect("verified owner has a Home store");
+        let Some(dir) = data_dir.as_deref() else {
+            return (StatusCode::FORBIDDEN, "owner authority is unavailable").into_response();
+        };
         if let Err(error) = crate::agents::refuse_inactive_agent(dir, &record.agent_id) {
             return (StatusCode::CONFLICT, error.to_string()).into_response();
         }
@@ -1547,7 +1547,7 @@ fn read_owner_only(path: &Path) -> Option<Vec<u8>> {
 
 #[cfg(unix)]
 async fn health(url: &str) -> bool {
-    let Ok(client) = crate::tls_provider::reqwest_client_builder()
+    let Ok(client) = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(2))
         .build()
     else {
@@ -1576,6 +1576,15 @@ mod tests {
     use elastos_runtime::primitives::audit::AuditLog;
     use elastos_runtime::session::{Session, SessionId, SessionType};
     use std::sync::Arc;
+
+    #[test]
+    fn missing_home_store_refuses_owner_authority_without_panicking() {
+        let response = super::carried_owner_launch(None, &axum::http::HeaderMap::new());
+        match response {
+            Err(response) => assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN),
+            Ok(_) => panic!("a missing Home store cannot authorize a grant"),
+        }
+    }
 
     #[cfg(unix)]
     #[test]

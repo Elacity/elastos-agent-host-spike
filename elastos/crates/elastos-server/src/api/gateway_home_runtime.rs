@@ -721,7 +721,7 @@ async fn send_runtime_capsule_launch(
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(5))
         .build()?;
     let home_token =
@@ -2275,6 +2275,7 @@ pub(super) fn home_notifications_summary(
     summary: crate::notifications::NotificationSummary,
 ) -> HomeNotificationsSummary {
     HomeNotificationsSummary {
+        agent_asks_note: None,
         unread_count: summary.unread_count,
         attention_count: summary.attention_count,
         entries: summary
