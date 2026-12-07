@@ -90,6 +90,7 @@ MOCK_RUSTUP_SLOW = r'''#!/usr/bin/env python3
 import sys, time
 if sys.argv[1:] != ["target", "list", "--installed"]:
     raise SystemExit("unexpected rustup arguments: %r" % (sys.argv[1:],))
+print("wasm32-unknown-unknown", flush=True)
 print("aarch64-apple-darwin", flush=True)
 time.sleep(0.2)
 for index in range(2000):
@@ -202,6 +203,16 @@ class PrepareWorkerTest(unittest.TestCase):
         publisher_path = scripts / "publish-release.sh"
         publisher_path.write_text(publisher_path.read_text().replace(
             "SUPPORT_BINARY_ASSETS=(\n", "SUPPORT_BINARY_ASSETS=(\n    linux-fixture-helper\n", 1))
+        # Keep the real builder guard; the header-only Runtime cannot execute.
+        dispatch = '"$builder" build-capsule "$capsule_dir"'
+        self.assertEqual(publisher_path.read_text().count(dispatch), 1)
+        publisher_path.write_text(publisher_path.read_text().replace(
+            dispatch, 'RUNTIME="$RUNTIME" scripts/mock-build-capsule "$builder" build-capsule "$capsule_dir"'))
+        (scripts / "mock-build-capsule").write_text(
+            '#!/bin/sh\nset -eu\n[ "$1" = "$RUNTIME" ]\n[ "$2" = build-capsule ]\n'
+            '[ "$(basename "$3")" = documents ]\n'
+            'printf "\\000asm\\015\\000\\001\\000fixture" > "$3/documents.component.wasm"\n')
+        (scripts / "mock-build-capsule").chmod(0o755)
         spec = importlib.util.spec_from_file_location("guest_inputs", scripts / "browser-vm-image-inputs.py")
         self.guest_inputs = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.guest_inputs)
@@ -245,12 +256,22 @@ class PrepareWorkerTest(unittest.TestCase):
                     (capsule / "icons" / f"icon-{size}.png").write_bytes(b"fixture icon")
         for name in APPS:
             capsule = self.repo / "capsules" / name
-            (capsule / "browser").mkdir(parents=True)
-            (capsule / "browser/index.html").write_text(f"tracked-{name}")
-            (capsule / "capsule.json").write_text(json.dumps({
-                "name": name, "type": "wasm", "runtime_abi": "elastos.runtime-projection/v1",
-                "execution": "web-projection",
-                "entrypoint": "browser/index.html"}))
+            if name == "documents":
+                capsule.mkdir(parents=True)
+                (capsule / "capsule.json").write_text(json.dumps({
+                    "name": name, "role": "viewer", "type": "wasm",
+                    "runtime_abi": "elastos.component/v1", "execution": "component",
+                    "bus_contract": "elastos:bus@2.0.0",
+                    "entrypoint": "documents.component.wasm", "icon": "icons"}))
+                (capsule / "icons").mkdir()
+                for size in (32, 64, 128, 256):
+                    (capsule / "icons" / f"icon-{size}.png").write_bytes(b"fixture icon")
+            else:
+                (capsule / "browser").mkdir(parents=True)
+                (capsule / "browser/index.html").write_text(f"tracked-{name}")
+                (capsule / "capsule.json").write_text(json.dumps({
+                    "name": name, "type": "wasm", "runtime_abi": "elastos.runtime-projection/v1",
+                    "execution": "web-projection", "entrypoint": "browser/index.html"}))
             external[name] = {"install_path": f"capsules/{name}",
                               "platforms": {"*": self.stale_descriptor(name)}}
             if name == "home-cli":
@@ -364,12 +385,12 @@ class PrepareWorkerTest(unittest.TestCase):
         (self.repo / "elastos").mkdir(exist_ok=True)
         (self.repo / "elastos/Cargo.toml").write_text("[workspace]\n")
         (self.repo / "elastos/Cargo.lock").write_text("version = 4\n")
-        (self.repo / ".gitignore").write_text("__pycache__/\nsecret.txt\n")
+        (self.repo / ".gitignore").write_text("__pycache__/\nsecret.txt\n*.wasm\n")
         mock = self.root / "mock"
         mock.mkdir()
         (mock / "cargo").write_text(MOCK_CARGO)
         (mock / "rustup").write_text(
-            '#!/bin/sh\nprintf "aarch64-apple-darwin\\nx86_64-unknown-linux-musl\\naarch64-unknown-linux-musl\\n"\n')
+            '#!/bin/sh\nprintf "aarch64-apple-darwin\\nx86_64-unknown-linux-musl\\naarch64-unknown-linux-musl\\nwasm32-unknown-unknown\\n"\n')
         (mock / "rustc").write_text(
             '#!/bin/sh\n'
             'if [ "$1" = "-vV" ]; then\n'
@@ -766,7 +787,7 @@ class PrepareWorkerTest(unittest.TestCase):
             '#!/bin/sh\n'
             'printf "aarch64-apple-darwin\\n"\n'
             'sleep 0.2\n'
-            'printf "x86_64-unknown-linux-musl\\naarch64-unknown-linux-musl\\n"\n')
+            'printf "x86_64-unknown-linux-musl\\naarch64-unknown-linux-musl\\nwasm32-unknown-unknown\\n"\n')
         output, result = self.prepare()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((output / "platform-input.json").is_file())
@@ -786,6 +807,15 @@ class PrepareWorkerTest(unittest.TestCase):
         with tarfile.open(output / "artifacts/home.tar.gz") as archive:
             self.assertFalse(any("secret" in name for name in archive.getnames()))
             self.assertEqual(archive.extractfile("home/browser/index.html").read(), b"tracked-home")
+        with tarfile.open(output / "artifacts/documents.tar.gz") as archive:
+            self.assertEqual(set(archive.getnames()), {
+                "documents", "documents/capsule.json", "documents/documents.component.wasm",
+                "documents/icons", *(f"documents/icons/icon-{size}.png" for size in (32, 64, 128, 256))})
+            self.assertEqual(archive.extractfile("documents/documents.component.wasm").read(),
+                             b"\x00asm\x0d\x00\x01\x00fixture")
+            capsule = json.load(archive.extractfile("documents/capsule.json"))
+            self.assertEqual(capsule["runtime_abi"], "elastos.component/v1")
+            self.assertEqual(capsule["bus_contract"], "elastos:bus@2.0.0")
         self.assertFalse((output / "artifacts/home-cli.tar.gz").exists())
         with tarfile.open(output / "artifacts/home-cli-darwin-arm64.tar.gz") as archive:
             renderer = archive.getmember("home-cli/bin/home-cli")
@@ -1184,6 +1214,61 @@ class PrepareWorkerTest(unittest.TestCase):
         failed, result = self.prepare("audit-refused", env={**env, "FAIL_AUDIT": "1"})
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(failed.exists())
+
+
+class ComponentBuildMetadataTests(unittest.TestCase):
+    def check_metadata(self, change, expected):
+        # Exercise the shipped Python 3.9-compatible gate, including workspace
+        # members that Cargo resolves but the selected capsule does not use.
+        script = (SOURCE / "scripts/build-component-capsule.sh").read_text()
+        gate = script.split("<<'PYMETA'\n", 1)[1].split("\nPYMETA", 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            workspace = base / "workspace"
+            capsule = workspace / "capsule"
+            outside = base / "outside"
+            capsule.mkdir(parents=True)
+            outside.mkdir()
+            metadata = {
+                "workspace_root": str(workspace),
+                "packages": [
+                    {"id": "capsule", "source": None, "manifest_path": str(capsule / "Cargo.toml")},
+                    {"id": "outside", "source": None, "manifest_path": str(outside / "Cargo.toml")},
+                ],
+                "resolve": {"root": "capsule", "nodes": [
+                    {"id": "capsule", "dependencies": []},
+                    {"id": "outside", "dependencies": []},
+                ]},
+            }
+            change(metadata)
+            path = base / "metadata.json"
+            path.write_text(json.dumps(metadata))
+            result = subprocess.run(["python3", "-", str(path), str(capsule)], input=gate,
+                                    capture_output=True, text=True, check=False)
+            if expected is None:
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
+
+    def test_unrelated_workspace_member_does_not_require_runtime(self):
+        self.check_metadata(lambda metadata: None, "no")
+
+    def test_reachable_external_dependency_requires_runtime(self):
+        self.check_metadata(lambda metadata: metadata["resolve"]["nodes"][0]["dependencies"].append("outside"), "yes")
+
+    def test_metadata_gate_fails_closed(self):
+        mutations = [
+            lambda metadata: metadata.pop("workspace_root"),
+            lambda metadata: metadata.update(packages={}),
+            lambda metadata: metadata["packages"][1].pop("manifest_path"),
+            lambda metadata: metadata.pop("resolve"),
+            lambda metadata: metadata["resolve"].update(nodes=[]),
+            lambda metadata: metadata["resolve"]["nodes"][0]["dependencies"].append("missing"),
+        ]
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                self.check_metadata(mutation, None)
 
 
 if __name__ == "__main__":

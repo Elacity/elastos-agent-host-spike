@@ -9,10 +9,42 @@ use elastos_common::{
 use sha2::{Digest, Sha256};
 
 mod encode;
+mod prepare;
 
 const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
 const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit");
 const TARGET: &str = "wasm32-unknown-unknown";
+
+/// Validate Cargo metadata before staging any local source tree.
+pub fn prepare_from_metadata(
+    capsule: &Path,
+    metadata: &Path,
+    destination: &Path,
+) -> anyhow::Result<PathBuf> {
+    let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(metadata)?)?;
+    let workspace = metadata["workspace_root"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing workspace_root string"))?;
+    let packages = metadata["packages"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing packages array"))?;
+    let mut roots = Vec::new();
+    for package in packages {
+        if package["source"].is_null() {
+            let manifest = package["manifest_path"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("local package needs manifest_path string"))?;
+            let parent = Path::new(manifest)
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .ok_or_else(|| anyhow::anyhow!("local manifest_path needs a parent"))?;
+            roots.push(parent.to_path_buf());
+        }
+    }
+    prepare::stage(capsule, Path::new(workspace), &roots, destination)
+}
 
 pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let dir = dir.canonicalize()?;
@@ -30,14 +62,27 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
             anyhow::bail!("{WIT_FILE} does not match the embedded Bus v2 WIT");
         }
     }
-    let cdylib = one_cdylib(&dir)?;
+    let (cdylib, local_roots, workspace) = one_cdylib(&dir)?;
     let scratch = tempfile::tempdir()?;
     let target_dir = scratch.path().canonicalize()?;
     if target_dir.starts_with(&dir) {
         anyhow::bail!("the build directory must stay outside the capsule");
     }
     let (rustflags, paths) = remap_rustflags()?;
-    let built = cargo(&dir)
+    let (mut rustflags, mut paths) = remap_local_roots(rustflags, paths, &local_roots)?;
+    let source = target_dir.join("source");
+    let build_dir = prepare::stage(&dir, &workspace, &local_roots, &source)?;
+    if build_dir != dir {
+        let mut flags: Vec<_> = rustflags.split('\u{1f}').map(str::to_owned).collect();
+        anyhow::ensure!(
+            flags.len() == 4,
+            "staging requires one bounded checkout remap"
+        );
+        flags[2] = remap_prefix(&path_text(&source)?, REMAP_SOURCE_ROOT)?;
+        rustflags = flags.join("\u{1f}");
+        paths.path_dep_roots.push(path_text(&source)?);
+    }
+    let built = cargo(&build_dir)
         .args([
             "build",
             "--locked",
@@ -47,9 +92,11 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
             "--release",
             "--manifest-path",
         ])
-        .arg(dir.join("Cargo.toml"))
+        .arg(build_dir.join("Cargo.toml"))
         .env("CARGO_ENCODED_RUSTFLAGS", rustflags)
         .env("CARGO_TARGET_DIR", &target_dir)
+        .env("CARGO_BUILD_TARGET_DIR", &target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir.join("build"))
         .env("CARGO_INCREMENTAL", "0")
         .env("SOURCE_DATE_EPOCH", "0")
         .output()?;
@@ -88,6 +135,26 @@ fn read_capsule_wit(dir: &Path) -> std::io::Result<Vec<u8>> {
         .is_file()
     {
         return Err(wit_not_file());
+    }
+    let mut seen = false;
+    for entry in std::fs::read_dir(&wit_dir)? {
+        let entry = entry?;
+        if entry.file_name() != "elastos-bus-v2.wit" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "unexpected wit entry: {}",
+                    entry.file_name().to_string_lossy()
+                ),
+            ));
+        }
+        seen = true;
+    }
+    if !seen {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "missing Bus v2 WIT entry",
+        ));
     }
     #[cfg(unix)]
     {
@@ -411,12 +478,13 @@ impl Drop for RemoveFile<'_> {
     }
 }
 
-fn one_cdylib(dir: &Path) -> anyhow::Result<String> {
+fn one_cdylib(dir: &Path) -> anyhow::Result<(String, Vec<PathBuf>, PathBuf)> {
     let manifest = dir.join("Cargo.toml").canonicalize()?;
     let output = cargo(dir)
         .args([
             "metadata",
             "--no-deps",
+            "--offline",
             "--format-version",
             "1",
             "--manifest-path",
@@ -453,7 +521,53 @@ fn one_cdylib(dir: &Path) -> anyhow::Result<String> {
     if names.next().is_some() {
         anyhow::bail!("component crate must expose exactly one cdylib target");
     }
-    Ok(name.replace('-', "_"))
+    let name = name.replace('-', "_");
+    let workspace = meta["workspace_root"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("workspace root missing from cargo metadata"))?;
+    let mut roots = vec![dir.to_path_buf(), PathBuf::from(workspace)];
+    // Full resolution needs a lockfile. Keep the no-lock build failure intact,
+    // while preventing metadata from creating or changing a lockfile.
+    if Path::new(workspace).join("Cargo.lock").is_file() {
+        let output = cargo(dir)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--locked",
+                "--offline",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .output()?;
+        if !output.status.success() {
+            return Err(cargo_failed("metadata", &output));
+        }
+        let full: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        for package in full["packages"].as_array().into_iter().flatten() {
+            if package["source"].is_null() {
+                let manifest = package["manifest_path"].as_str().ok_or_else(|| {
+                    anyhow::anyhow!("local package manifest missing from metadata")
+                })?;
+                roots.push(
+                    Path::new(manifest)
+                        .parent()
+                        .ok_or_else(|| anyhow::anyhow!("local package manifest has no parent"))?
+                        .to_path_buf(),
+                );
+            }
+        }
+    }
+    let raw = roots.clone();
+    for root in raw {
+        roots.push(root.canonicalize()?);
+    }
+    roots.sort();
+    roots.dedup();
+    for root in &roots {
+        path_text(root)?;
+    }
+    Ok((name, roots, PathBuf::from(workspace)))
 }
 
 fn cargo(dir: &Path) -> Command {
@@ -462,7 +576,11 @@ fn cargo(dir: &Path) -> Command {
         .current_dir(dir)
         .stdin(Stdio::null())
         .env("RUSTUP_AUTO_INSTALL", "0")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_BUILD_RUSTFLAGS")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER");
     command
 }
 
@@ -476,7 +594,13 @@ const REMAP_HOME: &str = "/home/builder";
 const REMAP_CARGO: &str = "/cargo";
 const REMAP_SOURCE_ROOT: &str = "/src/elastos-runtime";
 const REMAP_SYSROOT: &str = "/rust";
-const REMAP_DESTINATIONS: [&str; 4] = [REMAP_HOME, REMAP_CARGO, REMAP_SOURCE_ROOT, REMAP_SYSROOT];
+const REMAP_DESTINATIONS: [&str; 5] = [
+    REMAP_HOME,
+    REMAP_CARGO,
+    REMAP_SOURCE_ROOT,
+    REMAP_SYSROOT,
+    "/src/deps",
+];
 
 fn remap_rustflags_with(
     resolve_home: impl FnOnce() -> anyhow::Result<String>,
@@ -492,6 +616,8 @@ fn remap_rustflags_with(
         cargo_home,
         source_root: source_root()?,
         sysroot: rustc_sysroot()?,
+        checkout_root: None,
+        path_dep_roots: Vec::new(),
     };
     let flags = [
         remap_prefix(&paths.home, REMAP_HOME)?,
@@ -508,6 +634,77 @@ struct RemapPaths {
     cargo_home: String,
     source_root: String,
     sysroot: String,
+    checkout_root: Option<String>,
+    path_dep_roots: Vec<String>,
+}
+
+fn path_text(path: &Path) -> anyhow::Result<String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("local package root is not UTF-8"))
+}
+
+/// rustc uses the last matching prefix. Put checkout roots after HOME so
+/// a checkout under the account home has the same names as an external copy.
+fn remap_local_roots(
+    flags: String,
+    mut paths: RemapPaths,
+    roots: &[PathBuf],
+) -> anyhow::Result<(String, RemapPaths)> {
+    paths.path_dep_roots = roots
+        .iter()
+        .map(|root| path_text(root))
+        .collect::<anyhow::Result<_>>()?;
+    let mut flags: Vec<String> = flags.split('\u{1f}').map(str::to_owned).collect();
+    // Keep the toolchain remap last, as in the shell component builder.
+    let sysroot_flag = flags
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("missing sysroot remap"))?;
+    // Replace the compiled-source flag, rather than adding a fifth flag.
+    flags.retain(|flag| !flag.ends_with("=/src/elastos-runtime"));
+    let canonical = roots
+        .iter()
+        .map(|root| root.canonicalize())
+        .collect::<Result<Vec<_>, _>>()?;
+    let common = prepare::common_ancestor(&canonical)?;
+    let protected = [&paths.home, &paths.cargo_home, &paths.sysroot];
+    let safe = common
+        .components()
+        .any(|part| matches!(part, Component::Normal(_)))
+        && !protected.iter().any(|path| {
+            common == Path::new(path)
+                || Path::new(path).canonicalize().ok().as_ref() == Some(&common)
+        });
+    if safe {
+        let checkout = path_text(&common)?;
+        flags.push(remap_prefix(&checkout, REMAP_SOURCE_ROOT)?);
+        paths.checkout_root = Some(checkout);
+    } else {
+        // Disjoint path dependencies have no checkout ancestor. Map each
+        // package to a stable name rather than remapping / or the whole home.
+        for root in &canonical {
+            if !root
+                .components()
+                .any(|part| matches!(part, Component::Normal(_)))
+                || protected.iter().any(|path| {
+                    root == Path::new(path)
+                        || Path::new(path).canonicalize().ok().as_ref() == Some(root)
+                })
+            {
+                anyhow::bail!("local package root is too broad to remap");
+            }
+            let name = root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| anyhow::anyhow!("local package root has no UTF-8 name"))?;
+            flags.push(remap_prefix(
+                &path_text(root)?,
+                &format!("/src/deps/{name}"),
+            )?);
+        }
+    }
+    flags.push(sysroot_flag);
+    Ok((flags.join("\u{1f}"), paths))
 }
 
 /// All callers share this final byte check before the output is written.
@@ -548,6 +745,25 @@ fn check_no_host_paths_for_capsule(
         if !prefix.is_empty()
             && prefix != "/"
             && prefix != destination
+            && memchr::memmem::find(component, prefix.as_bytes()).is_some()
+        {
+            anyhow::bail!("component contains an unremapped host path: {label}");
+        }
+    }
+    for (label, prefix) in paths
+        .path_dep_roots
+        .iter()
+        .map(|root| ("path dependency root", root.as_str()))
+        .chain(
+            paths
+                .checkout_root
+                .as_deref()
+                .map(|root| ("checkout root", root)),
+        )
+    {
+        if prefix != "/"
+            && !prefix.is_empty()
+            && !under_remap_destination(prefix)
             && memchr::memmem::find(component, prefix.as_bytes()).is_some()
         {
             anyhow::bail!("component contains an unremapped host path: {label}");
@@ -670,6 +886,51 @@ mod tests {
 
     use super::{run, WIT_FILE};
 
+    #[test]
+    fn prepare_from_metadata_accepts_local_packages() {
+        let temp = tempfile::tempdir().unwrap();
+        let capsule = temp.path().join("capsule");
+        std::fs::create_dir(&capsule).unwrap();
+        let metadata = temp.path().join("metadata.json");
+        std::fs::write(
+            &metadata,
+            serde_json::to_vec(&serde_json::json!({
+                "workspace_root": capsule,
+                "packages": [{"source": null, "manifest_path": capsule.join("Cargo.toml")}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::prepare_from_metadata(&capsule, &metadata, &temp.path().join("source")).unwrap(),
+            capsule.canonicalize().unwrap()
+        );
+        assert!(!temp.path().join("source").exists());
+    }
+
+    #[test]
+    fn prepare_from_metadata_refuses_malformed_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let metadata = temp.path().join("metadata.json");
+        for input in [
+            "{",
+            "{}",
+            r#"{"workspace_root":12,"packages":[]}"#,
+            r#"{"workspace_root":"/","packages":{}}"#,
+            r#"{"workspace_root":"/","packages":[{}]}"#,
+            r#"{"workspace_root":"/","packages":[{"source":null,"manifest_path":12}]}"#,
+            r#"{"workspace_root":"/","packages":[{"source":null,"manifest_path":""}]}"#,
+        ] {
+            std::fs::write(&metadata, input).unwrap();
+            assert!(
+                super::prepare_from_metadata(temp.path(), &metadata, &temp.path().join("source"))
+                    .is_err(),
+                "accepted {input}"
+            );
+            assert!(!temp.path().join("source").exists());
+        }
+    }
+
     struct RestoreCwd(PathBuf);
 
     impl Drop for RestoreCwd {
@@ -770,12 +1031,142 @@ mod tests {
     }
 
     #[test]
+    fn build_capsule_refuses_foreign_wit_entries() {
+        let _guard = build_lock();
+        for kind in ["file", "directory", "symlink"] {
+            let (_dir, project) = generated();
+            let extra = project.join("wit/foreign.wit");
+            match kind {
+                "directory" => std::fs::create_dir(&extra).unwrap(),
+                #[cfg(unix)]
+                "symlink" => std::os::unix::fs::symlink(project.join(WIT_FILE), &extra).unwrap(),
+                _ => std::fs::write(&extra, b"foreign").unwrap(),
+            }
+            let err = super::read_capsule_wit(&project).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("foreign.wit"), "{err}");
+        }
+    }
+
+    #[test]
+    fn checkout_remap_follows_home_and_protects_broad_roots() {
+        let fixture = tempfile::tempdir().unwrap();
+        let fixture = fixture.path().canonicalize().unwrap();
+        let local = |path: &str| {
+            let result = fixture.join(path.trim_start_matches('/'));
+            std::fs::create_dir_all(&result).unwrap();
+            result
+        };
+        let make_paths = || -> super::RemapPaths {
+            super::RemapPaths {
+                home: local("/account/home").to_str().unwrap().into(),
+                cargo_home: local("/account/cargo").to_str().unwrap().into(),
+                source_root: "/compiled/checkout".into(),
+                sysroot: local("/toolchain").to_str().unwrap().into(),
+                checkout_root: None,
+                path_dep_roots: Vec::new(),
+            }
+        };
+        let initial = "--remap-path-prefix=/account/home=/home/builder\u{1f}--remap-path-prefix=/toolchain=/rust";
+        let (flags, paths) = super::remap_local_roots(
+            initial.into(),
+            make_paths(),
+            &[
+                local("/account/home/checkout/capsules/documents"),
+                local("/account/home/checkout/examples/model"),
+                local("/account/home/checkout/elastos/rules"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            paths.checkout_root.as_deref(),
+            local("/account/home/checkout").to_str()
+        );
+        let flags: Vec<_> = flags.split('\u{1f}').collect();
+        assert!(flags[0].ends_with("=/home/builder"));
+        assert_eq!(
+            flags[1],
+            format!(
+                "--remap-path-prefix={}=/src/elastos-runtime",
+                local("/account/home/checkout").display()
+            )
+        );
+        assert!(flags[2].ends_with("=/rust"));
+        fn prepare_common_for_test(roots: &[PathBuf]) -> PathBuf {
+            super::prepare::common_root(roots).unwrap()
+        }
+        for roots in [
+            vec![local("/account/home/a"), local("/account/home/b")],
+            vec![local("/outside/a"), local("/elsewhere/b")],
+        ] {
+            let mut paths = make_paths();
+            paths.home = prepare_common_for_test(&roots).to_str().unwrap().into();
+            let (flags, paths) = super::remap_local_roots(initial.into(), paths, &roots).unwrap();
+            assert!(paths.checkout_root.is_none());
+            assert!(!flags.contains("=/src/elastos-runtime"));
+            assert!(flags.contains("=/src/deps/a"));
+            assert!(flags.contains("=/src/deps/b"));
+        }
+    }
+
+    #[test]
+    fn cargo_clears_ambient_compiler_controls() {
+        let command = super::cargo(Path::new("."));
+        for key in [
+            "RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+        ] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == key && value.is_none()),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checkout_remap_uses_canonical_roots_and_one_source_flag() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir_all(checkout.join("app")).unwrap();
+        std::fs::create_dir_all(checkout.join("dep")).unwrap();
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+        let (initial, paths) = super::remap_rustflags().unwrap();
+        let (flags, paths) =
+            super::remap_local_roots(initial, paths, &[alias.join("app"), checkout.join("dep")])
+                .unwrap();
+        assert_eq!(
+            paths.checkout_root.as_deref(),
+            checkout.canonicalize().unwrap().to_str()
+        );
+        let flags: Vec<_> = flags.split('\u{1f}').collect();
+        assert_eq!(flags.len(), 4);
+        assert_eq!(
+            flags[2],
+            format!(
+                "--remap-path-prefix={}=/src/elastos-runtime",
+                checkout.canonicalize().unwrap().display()
+            )
+        );
+        assert!(paths
+            .path_dep_roots
+            .contains(&alias.join("app").to_str().unwrap().to_string()));
+    }
+
+    #[test]
     fn host_path_check_accepts_only_remap_destination_boundaries() {
         let paths = super::RemapPaths {
             home: "/host/home".into(),
             cargo_home: "/host/cargo".into(),
             source_root: "/host/source".into(),
             sysroot: "/host/rust".into(),
+            checkout_root: Some("/host/checkout".into()),
+            path_dep_roots: vec!["/host/dependency".into()],
         };
         for destination in ["/home/builder", "/src/elastos-runtime", "/cargo", "/rust"] {
             for capsule in [destination.to_string(), format!("{destination}/app")] {
@@ -799,6 +1190,8 @@ mod tests {
             ("cargo home", &paths.cargo_home),
             ("source root", &paths.source_root),
             ("sysroot", &paths.sysroot),
+            ("checkout root", paths.checkout_root.as_ref().unwrap()),
+            ("path dependency root", &paths.path_dep_roots[0]),
         ] {
             let err = super::check_no_host_paths_for_capsule(
                 host.as_bytes(),
@@ -818,9 +1211,20 @@ mod tests {
             "ELASTOS_BUILD_CAPSULE_HOST_PATHS_CHILD",
             "build_cmd::tests::build_capsule_refuses_host_paths_before_writing",
             || {
+                let dependency = tempfile::tempdir().unwrap();
                 for (label, path) in [
                     ("source root", super::source_root().unwrap()),
                     ("home", super::home_folder().unwrap()),
+                    (
+                        "path dependency root",
+                        dependency
+                            .path()
+                            .canonicalize()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .to_string(),
+                    ),
                 ] {
                     let mut core = bus_v2_core();
                     let mut payload = vec![4];
@@ -844,6 +1248,9 @@ mod tests {
                     .unwrap();
                     assert!(memchr::memmem::find(&encoded, path.as_bytes()).is_some());
                     with_fake_cargo(&core, |project| {
+                        let _dependency = (label == "path dependency root")
+                            .then(|| RestoreEnv::set("ELASTOS_TEST_PATH_DEP", &path));
+                        std::fs::write(project.join("Cargo.lock"), "version = 4\n").unwrap();
                         let err = run(project.to_path_buf()).unwrap_err().to_string();
                         assert!(err.contains("unremapped host path"), "{err}");
                         assert!(err.contains(label), "{err}");
@@ -1058,6 +1465,8 @@ def split_remap(flag):
         suffix = "=" + dest
         if body.endswith(suffix):
             return body[: -len(suffix)], dest
+    if "=/src/deps/" in body:
+        return tuple(body.rsplit("=", 1))
     fail("remap destination is not one of the builder flags: %r" % (flag,))
 
 def home_folder():
@@ -1112,9 +1521,10 @@ def require_build_rustflags():
     root = parsed[2][0]
     if not os.path.isabs(root) or ".." in Path(root).parts:
         fail("repo root remap is not a normalized absolute path: %r" % (root,))
-    marker = os.path.join(root, "scripts", "build-component-capsule.sh")
-    if not os.path.isfile(marker):
-        fail("repo root %s is not the runtime checkout" % (root,))
+    expected_root = os.path.commonpath([str(Path.cwd().resolve())] +
+        ([str(Path(os.environ["ELASTOS_TEST_PATH_DEP"]).resolve())] if "ELASTOS_TEST_PATH_DEP" in os.environ else []))
+    if root != expected_root:
+        fail("source remap %s want canonical checkout %s" % (root, expected_root))
 
 def plant_during_build(capsule):
     plant = os.environ.get("ELASTOS_TEST_PLANT", "")
@@ -1173,6 +1583,9 @@ def args_match(actual, expected):
     return True
 
 require("RUSTUP_AUTO_INSTALL", "0")
+for key in ("RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+    if key in os.environ:
+        fail("ambient compiler control reached cargo: " + key)
 ambient_flags = os.environ.get("CARGO_ENCODED_RUSTFLAGS")
 if ambient_flags is not None and "must-not-reach-cargo" in ambient_flags:
     fail("ambient CARGO_ENCODED_RUSTFLAGS reached cargo: %r" % (ambient_flags,))
@@ -1188,22 +1601,27 @@ if command == "metadata":
     expected = [
         "metadata",
         "--no-deps",
+        "--offline",
         "--format-version",
         "1",
         "--manifest-path",
         resolved_manifest,
     ]
+    if "--no-deps" not in args:
+        expected = ["metadata", "--format-version", "1", "--locked", "--offline", "--manifest-path", resolved_manifest]
     if not args_match(args, expected):
         fail("cargo metadata args %r want %r" % (args, expected))
     name = os.environ["ELASTOS_TEST_CDYLIB"]
     json.dump(
         {
+            "workspace_root": os.path.commonpath([str(capsule), os.environ["ELASTOS_TEST_PATH_DEP"]]) if "ELASTOS_TEST_PATH_DEP" in os.environ else str(capsule),
             "packages": [
                 {
                     "manifest_path": resolved_manifest,
                     "targets": [{"name": name, "crate_types": ["cdylib"]}],
                 }
-            ]
+            ] + ([{"source": None, "manifest_path": os.environ["ELASTOS_TEST_PATH_DEP"] + "/Cargo.toml"}]
+                 if "ELASTOS_TEST_PATH_DEP" in os.environ else [])
         },
         sys.stdout,
     )
@@ -1239,6 +1657,8 @@ if command == "build":
             "CARGO_TARGET_DIR %s is not under the temporary directory %s"
             % (target_dir, temporary_root)
         )
+    require("CARGO_BUILD_BUILD_DIR", str(target_dir / "build"))
+    require("CARGO_BUILD_TARGET_DIR", str(target_dir))
     require_build_rustflags()
     name = os.environ["ELASTOS_TEST_CDYLIB"]
     artifact = name.replace("-", "_") + ".wasm"
@@ -1583,6 +2003,15 @@ fail("unexpected cargo command " + command)
             // not this ambient value.
             std::env::set_var("RUSTUP_AUTO_INSTALL", "1");
             std::env::set_var("CARGO_ENCODED_RUSTFLAGS", "must-not-reach-cargo");
+            for key in [
+                "RUSTFLAGS",
+                "CARGO_BUILD_RUSTFLAGS",
+                "RUSTC_WRAPPER",
+                "RUSTC_WORKSPACE_WRAPPER",
+                "CARGO_BUILD_BUILD_DIR",
+            ] {
+                std::env::set_var(key, "must-not-reach-cargo");
+            }
             std::env::set_var("CARGO_INCREMENTAL", "1");
             std::env::set_var("SOURCE_DATE_EPOCH", "1");
             std::env::set_var("CARGO_TARGET_DIR", "not-a-temporary-target");
@@ -1667,5 +2096,63 @@ fail("unexpected cargo command " + command)
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stdout}{stderr}");
         assert!(!dir.path().join("hello/hello.component.wasm").exists());
+    }
+    #[test]
+    fn staging_preserves_layout_lock_and_dependency_workspace() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path();
+        let result = (|| -> anyhow::Result<()> {
+            let checkout = base.join("checkout");
+            let app = checkout.join("app");
+            let dep = checkout.join("deps/dep");
+            std::fs::create_dir_all(&app)?;
+            std::fs::create_dir_all(&dep)?;
+            std::fs::write(app.join("Cargo.toml"), "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\n[profile.release]\nopt-level='s'\n")?;
+            std::fs::write(app.join("Cargo.lock"), "version = 4\n")?;
+            std::fs::write(
+                dep.join("Cargo.toml"),
+                "[package]\nname='dep'\nversion.workspace=true\n",
+            )?;
+            std::fs::write(
+                checkout.join("deps/Cargo.toml"),
+                "[workspace]\n[workspace.package]\nversion='0.1.0'\n",
+            )?;
+            std::fs::write(checkout.join("shared.rs"), "shared include")?;
+            std::fs::create_dir(checkout.join("target-build"))?;
+            std::fs::write(checkout.join("target-build/stale"), "stale")?;
+            let staged = base.join("source");
+            assert_eq!(
+                super::prepare::stage(&app, &app, &[app.clone(), dep.clone()], &staged)?,
+                staged.join("app")
+            );
+            let manifest: toml::Value =
+                toml::from_str(&std::fs::read_to_string(staged.join("Cargo.toml"))?)?;
+            assert_eq!(manifest["workspace"]["resolver"].as_str(), Some("2"));
+            assert_eq!(manifest["workspace"]["members"][0].as_str(), Some("app"));
+            assert_eq!(
+                manifest["workspace"]["exclude"][0].as_str(),
+                Some("deps/dep")
+            );
+            assert_eq!(
+                manifest["profile"]["release"]["opt-level"].as_str(),
+                Some("s")
+            );
+            assert_eq!(
+                std::fs::read(staged.join("Cargo.lock"))?,
+                std::fs::read(app.join("Cargo.lock"))?
+            );
+            assert_eq!(
+                std::fs::read(staged.join("deps/Cargo.toml"))?,
+                std::fs::read(checkout.join("deps/Cargo.toml"))?
+            );
+            assert_eq!(
+                std::fs::read_to_string(staged.join("shared.rs"))?,
+                "shared include"
+            );
+            assert!(!staged.join("target-build").exists());
+            assert!(std::fs::read_to_string(app.join("Cargo.toml"))?.contains("[workspace]"));
+            Ok(())
+        })();
+        result.unwrap();
     }
 }

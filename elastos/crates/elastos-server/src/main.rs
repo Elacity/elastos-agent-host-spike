@@ -411,6 +411,13 @@ enum Commands {
         dir: PathBuf,
     },
 
+    #[command(name = "__prepare-capsule-build", hide = true)]
+    PrepareCapsuleBuild {
+        capsule: PathBuf,
+        metadata: PathBuf,
+        destination: PathBuf,
+    },
+
     /// Open a shared capsule by URI through content availability
     Open {
         /// elastos://<cid>, bare CID, https://gateway/ipfs/<cid>/, or localhost://MyWebSite
@@ -1600,6 +1607,17 @@ async fn run() -> anyhow::Result<()> {
 
         Commands::BuildCapsule { dir } => {
             build_cmd::run(dir)?;
+        }
+
+        Commands::PrepareCapsuleBuild {
+            capsule,
+            metadata,
+            destination,
+        } => {
+            println!(
+                "{}",
+                build_cmd::prepare_from_metadata(&capsule, &metadata, &destination)?.display()
+            );
         }
 
         Commands::Open { uri, browser, port } => {
@@ -2957,6 +2975,34 @@ mod tests {
         ] {
             assert!(super::Cli::try_parse_from(["elastos", "setup", "--browser", option]).is_err());
         }
+    }
+
+    #[test]
+    fn build_cmd_prepare_cli_is_hidden_and_requires_all_paths() {
+        use clap::{CommandFactory, Parser};
+        let cli = super::Cli::try_parse_from([
+            "elastos",
+            "__prepare-capsule-build",
+            "capsule",
+            "metadata.json",
+            "source",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command, Some(super::Commands::PrepareCapsuleBuild { capsule, metadata, destination })
+            if capsule == std::path::Path::new("capsule") && metadata == std::path::Path::new("metadata.json") && destination == std::path::Path::new("source"))
+        );
+        assert!(super::Cli::try_parse_from([
+            "elastos",
+            "__prepare-capsule-build",
+            "capsule",
+            "metadata.json"
+        ])
+        .is_err());
+        assert!(!super::Cli::command()
+            .render_help()
+            .to_string()
+            .contains("__prepare-capsule-build"));
     }
 
     #[test]

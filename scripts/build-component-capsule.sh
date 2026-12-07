@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RAW_ROOT="$ROOT"
+ROOT="$(cd "$ROOT" && pwd -P)"
 CARGO_BIN="${CARGO_BIN:-cargo}"
 RUSTC_BIN="${RUSTC_BIN:-rustc}"
 CAPSULE_DIR="${1:-}"
@@ -12,6 +14,8 @@ if [[ -z "$CAPSULE_DIR" ]]; then
 fi
 
 CAPSULE_DIR="$(cd "$CAPSULE_DIR" && pwd)"
+RAW_CAPSULE_DIR="$CAPSULE_DIR"
+CAPSULE_DIR="$(cd "$CAPSULE_DIR" && pwd -P)"
 MANIFEST="$CAPSULE_DIR/capsule.json"
 CARGO_MANIFEST="$CAPSULE_DIR/Cargo.toml"
 [[ -f "$CARGO_MANIFEST" ]] || { echo "missing $CARGO_MANIFEST" >&2; exit 1; }
@@ -59,8 +63,17 @@ PY
 ENTRYPOINT="${BUILD_META%%$'\t'*}"
 BUS_CONTRACT="${BUILD_META#*$'\t'}"
 
+# Reproducible builds own compiler controls and intermediates.
+unset RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+export RUSTUP_AUTO_INSTALL=0 CARGO_NET_OFFLINE=true
+BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/elastos-component-build.XXXXXX")"
+BUILD_ROOT="$(cd "$BUILD_ROOT" && pwd -P)"
+trap 'rm -rf "$BUILD_ROOT"' EXIT
+
 TARGET_NAME="$($CARGO_BIN metadata \
     --no-deps \
+    --offline \
     --format-version 1 \
     --manifest-path "$CARGO_MANIFEST" \
     | python3 -c '
@@ -85,23 +98,109 @@ print(targets[0]["name"].replace("-", "_"))
 ' "$CARGO_MANIFEST")"
 
 TARGET="wasm32-unknown-unknown"
-BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/elastos-component-build.XXXXXX")"
-trap 'rm -rf "$BUILD_ROOT"' EXIT
+"$CARGO_BIN" metadata --locked --offline --format-version 1 \
+    --manifest-path "$CARGO_MANIFEST" > "$BUILD_ROOT/metadata.json"
+# In-workspace fixtures build before CI fetches Runtime dependencies.
+NEEDS_STAGING="$(python3 - "$BUILD_ROOT/metadata.json" "$CAPSULE_DIR" <<'PYMETA'
+import json
+import pathlib
+import sys
+
+metadata = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+workspace = metadata.get("workspace_root")
+packages = metadata.get("packages")
+if not isinstance(workspace, str) or not workspace:
+    raise SystemExit("missing workspace_root string")
+if not isinstance(packages, list):
+    raise SystemExit("missing packages array")
+workspace = pathlib.Path(workspace).resolve(strict=True)
+capsule = pathlib.Path(sys.argv[2]).resolve(strict=True)
+local_roots = {}
+package_ids = set()
+for package in packages:
+    if not isinstance(package, dict):
+        raise SystemExit("package must be an object")
+    package_id = package.get("id")
+    if not isinstance(package_id, str) or not package_id or package_id in package_ids:
+        raise SystemExit("package needs a unique id string")
+    package_ids.add(package_id)
+    if package.get("source") is None:
+        manifest = package.get("manifest_path")
+        if not isinstance(manifest, str) or not manifest or str(pathlib.Path(manifest).parent) == ".":
+            raise SystemExit("local package needs manifest_path with a parent")
+        local_roots[package_id] = pathlib.Path(manifest).parent.resolve(strict=True)
+# Cargo includes other workspace members and their dependencies in metadata.
+# Only the selected capsule's reachable sources affect its compiled identities.
+resolve = metadata.get("resolve")
+if not isinstance(resolve, dict) or not isinstance(resolve.get("root"), str):
+    raise SystemExit("missing resolve root string")
+if local_roots.get(resolve["root"]) != capsule:
+    raise SystemExit("resolve root must identify the capsule")
+nodes = resolve.get("nodes")
+if not isinstance(nodes, list):
+    raise SystemExit("missing resolve nodes array")
+graph = {}
+for node in nodes:
+    if not isinstance(node, dict) or not isinstance(node.get("id"), str):
+        raise SystemExit("resolve node needs id string")
+    dependencies = node.get("dependencies")
+    if node["id"] in graph or not isinstance(dependencies, list) or any(not isinstance(dep, str) for dep in dependencies):
+        raise SystemExit("resolve node needs unique id and dependency strings")
+    graph[node["id"]] = dependencies
+pending = [resolve["root"]]
+reachable = set()
+while pending:
+    package_id = pending.pop()
+    if package_id in reachable:
+        continue
+    if package_id not in package_ids or package_id not in graph:
+        raise SystemExit("missing reachable package or resolve node")
+    reachable.add(package_id)
+    pending.extend(graph[package_id])
+roots = [capsule] + [local_roots[package_id] for package_id in reachable if package_id in local_roots]
+needs_staging = False
+for root in roots:
+    try:
+        root.relative_to(workspace)
+    except ValueError:
+        needs_staging = True
+print("yes" if needs_staging else "no")
+PYMETA
+)"
+STAGED_CAPSULE_DIR="$CAPSULE_DIR"
+if [[ "$NEEDS_STAGING" == "yes" ]]; then
+    BUILDER="${RUNTIME:-${ELASTOS:-}}"
+    if [[ -f "$BUILDER" && -x "$BUILDER" ]]; then
+        STAGED_CAPSULE_DIR="$("$BUILDER" __prepare-capsule-build \
+            "$CAPSULE_DIR" "$BUILD_ROOT/metadata.json" "$BUILD_ROOT/source")"
+    else
+        STAGED_CAPSULE_DIR="$("$CARGO_BIN" run --quiet --locked --offline \
+            --manifest-path "$ROOT/elastos/Cargo.toml" -p elastos-server --bin elastos -- \
+            __prepare-capsule-build "$CAPSULE_DIR" "$BUILD_ROOT/metadata.json" "$BUILD_ROOT/source")"
+    fi
+fi
+BUILD_SOURCE_ROOT="$ROOT"
+if [[ "$STAGED_CAPSULE_DIR" != "$CAPSULE_DIR" ]]; then
+    BUILD_SOURCE_ROOT="$BUILD_ROOT/source"
+fi
 
 RUST_SYSROOT="$($RUSTC_BIN --print sysroot)"
 REMAP_FLAGS="--remap-path-prefix=$HOME=/home/builder"
 REMAP_FLAGS+=" --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-REMAP_FLAGS+=" --remap-path-prefix=$ROOT=/src/elastos-runtime"
+REMAP_FLAGS+=" --remap-path-prefix=$BUILD_SOURCE_ROOT=/src/elastos-runtime"
 REMAP_FLAGS+=" --remap-path-prefix=$RUST_SYSROOT=/rust"
 
 export CARGO_INCREMENTAL=0
 export SOURCE_DATE_EPOCH=0
-export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$REMAP_FLAGS"
+export RUSTFLAGS="$REMAP_FLAGS"
 
+export CARGO_BUILD_BUILD_DIR="$BUILD_ROOT/build"
 CAPSULE_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/capsule}"
+cd "$STAGED_CAPSULE_DIR"
 CARGO_TARGET_DIR="$CAPSULE_TARGET_DIR" "$CARGO_BIN" build \
+    --offline \
     --locked \
-    --manifest-path "$CARGO_MANIFEST" \
+    --manifest-path "$STAGED_CAPSULE_DIR/Cargo.toml" \
     --lib \
     --target "$TARGET" \
     --release
@@ -119,19 +218,27 @@ if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
 fi
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/componentize}" "$CARGO_BIN" run \
     --quiet \
+    --offline \
     --locked \
     --manifest-path "$ROOT/elastos/tools/componentize/Cargo.toml" \
     -- "${COMPONENTIZE_ARGS[@]}"
 
-python3 - "$OUT_DIR/$ENTRYPOINT" "$ROOT" "$HOME" <<'PY'
+python3 - "$OUT_DIR/$ENTRYPOINT" "$ROOT" "$HOME" "${CARGO_HOME:-$HOME/.cargo}" "$RUST_SYSROOT" "$CAPSULE_DIR" "$BUILD_SOURCE_ROOT" "$RAW_ROOT" "$RAW_CAPSULE_DIR" "$BUILD_ROOT/metadata.json" <<'PY'
 import hashlib
 import pathlib
 import sys
 
 artifact = pathlib.Path(sys.argv[1])
 data = artifact.read_bytes()
-for forbidden in (sys.argv[2].encode(), sys.argv[3].encode()):
-    if forbidden and forbidden in data:
+import json
+metadata = json.loads(pathlib.Path(sys.argv[-1]).read_text())
+roots = list(sys.argv[2:-1])
+roots += [str(pathlib.Path(package["manifest_path"]).parent)
+          for package in metadata["packages"] if package["source"] is None]
+roots += [str(pathlib.Path(root).resolve()) for root in roots]
+for root in roots:
+    forbidden = root.encode()
+    if root not in ("", "/", "/home/builder", "/cargo", "/rust", "/src/elastos-runtime") and forbidden in data:
         raise SystemExit(f"{artifact} contains an unremapped host path")
 print(f"{hashlib.sha256(data).hexdigest()}  {artifact}")
 PY
