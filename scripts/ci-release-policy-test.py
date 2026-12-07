@@ -70,6 +70,7 @@ def jobs(source):
 
 
 JOBS = jobs(SOURCE)
+TEST_ELASTOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/\')) && fromJSON(\'["self-hosted","linux","arm64","elastos-mq"]\') || \'ubuntu-24.04\''
 CACHE_RE = re.compile(
     r"uses: (?:Swatinem/rust-cache|actions/cache(?:/restore|/save)?)@"
     r"|uses: \./\.github/actions/rust-compile-cache\b"
@@ -108,7 +109,7 @@ def evaluate(expression, context):
     expression = re.sub(r"(?:github|inputs|env|steps|matrix|needs)\.[\w.-]+",
                         lambda match: repr(context[match[0]]), expression)
     return eval(expression, {"__builtins__": {}},
-                {"startsWith": str.startswith, "true": True, "false": False})
+                {"startsWith": str.startswith, "fromJSON": json.loads, "true": True, "false": False})
 
 
 def event_context(event, ref, ref_type="", override="", head_ref=None, **extra):
@@ -2289,6 +2290,34 @@ class ReleasePolicyTests(unittest.TestCase):
             with self.subTest(mutation=name), self.assertRaises(AssertionError):
                 validate_restores_are_verified(changed)
 
+    def test_only_the_fork_merge_queue_uses_the_studio_runner(self):
+        """Evaluate test-elastos runs-on: only this fork's spike/agent-host merge queue gets the Studio runner."""
+        runs_on = field(JOBS["test-elastos"], "runs-on")
+        self.assertEqual(runs_on, "${{ " + TEST_ELASTOS_RUNS_ON + " }}")
+        studio = ["self-hosted", "linux", "arm64", "elastos-mq"]
+        fork, upstream = "Elacity/elastos-agent-host-spike", "elastos/elastos-runtime"
+        queue = "refs/heads/gh-readonly-queue/spike/agent-host/pr-1-abc"
+
+        def pick(event, repo, ref):
+            return evaluate(runs_on, event_context(event, ref, **{"github.repository": repo}))
+
+        self.assertEqual(pick("merge_group", fork, queue), studio)
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+            for ref in (queue, "refs/heads/spike/agent-host", "refs/pull/1/merge"):
+                self.assertEqual(pick(event, fork, ref), "ubuntu-24.04", (event, ref))
+        self.assertEqual(pick("merge_group", upstream, queue), "ubuntu-24.04")
+        for ref in ("refs/heads/gh-readonly-queue/main/pr-1-abc",
+                    "refs/heads/gh-readonly-queue/spike/agent-host-other/pr-1-abc",
+                    "refs/heads/spike/agent-host"):
+            self.assertEqual(pick("merge_group", fork, ref), "ubuntu-24.04", ref)
+        # No other job in any workflow may ask for a self-hosted runner.
+        for path in WORKFLOWS:
+            for job, text in jobs(path.read_text()).items():
+                if path == WORKFLOW and job == "test-elastos":
+                    continue
+                self.assertNotIn("elastos-mq", text, (path.name, job))
+                self.assertNotIn("self-hosted", text, (path.name, job))
+
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {
             "source-gate": ("source-gate", "ubuntu-24.04"),
@@ -2298,7 +2327,8 @@ class ReleasePolicyTests(unittest.TestCase):
             "engine-llama-arm64": ("engine-llama-arm64", "ubuntu-24.04-arm"),
             "engine-llama-amd64": ("engine-llama-amd64", "ubuntu-24.04"),
             "lint": ("lint", "ubuntu-24.04"),
-            "test-elastos": ("test-elastos", "ubuntu-24.04"),
+            # Only this fork's spike/agent-host merge queue uses the Studio runner (Sash, 7 Dec 2026).
+            "test-elastos": ("test-elastos", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
             "test-behaviour": ("test-behaviour", "ubuntu-24.04"),
             "test-capsules": ("test-capsules", "ubuntu-24.04"),
             "custody-harness-smoke": ("custody-harness-smoke", "ubuntu-24.04"),
