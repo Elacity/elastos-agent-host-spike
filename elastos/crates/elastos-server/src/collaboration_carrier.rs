@@ -19,6 +19,7 @@ use crate::collaboration_network::{
 use crate::collaboration_protocol::{
     verify_collaboration_transport_frame, MAX_COLLABORATION_TRANSPORT_FRAME_BYTES,
 };
+use elastos_common::collaboration_protocol::MAX_COLLABORATION_CLOCK_SKEW_SECS;
 
 const COLLABORATION_TOPIC_DOMAIN: &[u8] = b"elastos.collaboration.carrier.topic.v1";
 const COLLABORATION_TOPIC_PREFIX: &str = "__elastos_internal/collaboration-v1/";
@@ -773,9 +774,10 @@ impl CommunityRecoveryView {
     fn connected_at(&self, now: Instant, wall: std::time::SystemTime) -> bool {
         self.connected
             && now.saturating_duration_since(self.checked_at) <= Duration::from_secs(45)
-            && wall
-                .duration_since(self.checked_wall_at)
-                .is_ok_and(|elapsed| elapsed <= Duration::from_secs(45))
+            && wall.duration_since(self.checked_wall_at).map_or_else(
+                |error| error.duration() <= Duration::from_secs(MAX_COLLABORATION_CLOCK_SKEW_SECS),
+                |elapsed| elapsed <= Duration::from_secs(45),
+            )
     }
 
     #[cfg(test)]
@@ -1098,6 +1100,40 @@ mod tests {
             peer_count: 1,
             received_frames: 0,
         })
+    }
+
+    fn connected_recovery_view() -> CommunityRecoveryView {
+        let checked_at = Instant::now();
+        CommunityRecoveryView {
+            connected: true,
+            checked_at,
+            checked_wall_at: std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+            wall_clock: CommunityWallClock::System,
+            retry_at: checked_at,
+            reason: None,
+        }
+    }
+
+    /// A small backward wall step, like an NTP correction or a resumed WSL2
+    /// host, keeps the link connected; a larger rewind, a forward jump past
+    /// one check interval, and a monotonic clock past it all read as stale.
+    #[test]
+    fn community_recovery_tolerates_only_small_backward_wall_steps() {
+        let view = connected_recovery_view();
+        let checked_wall_at = view.checked_wall_at;
+        let now = Instant::now();
+        assert!(view.connected_at(now, checked_wall_at - Duration::from_secs(2)));
+        assert!(view.connected_at(
+            now,
+            checked_wall_at - Duration::from_secs(MAX_COLLABORATION_CLOCK_SKEW_SECS)
+        ));
+        assert!(!view.connected_at(
+            now,
+            checked_wall_at - Duration::from_secs(MAX_COLLABORATION_CLOCK_SKEW_SECS + 1)
+        ));
+        assert!(view.connected_at(now, checked_wall_at + Duration::from_secs(45)));
+        assert!(!view.connected_at(now, checked_wall_at + Duration::from_secs(46)));
+        assert!(!view.connected_at(now + Duration::from_secs(46), checked_wall_at));
     }
 
     #[test]

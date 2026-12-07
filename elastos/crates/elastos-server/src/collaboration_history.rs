@@ -1570,13 +1570,60 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Connects the Community link on paused time, so a long measurement does
+    /// not depend on the machine's wall clock or on how long its file system
+    /// takes to answer. Both clocks of the recovery view start together and
+    /// advance with Tokio time, which a paused test controls. Returns the
+    /// anchor the clocks were pinned to, for a later wall step.
+    fn set_paused_connected(
+        product: &CollaborationChatProductPort,
+    ) -> (tokio::time::Instant, std::time::SystemTime) {
+        let at = tokio::time::Instant::now();
+        let wall_at = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        product.set_community_recovery(crate::collaboration_carrier::CommunityRecoveryView {
+            connected: true,
+            checked_at: at,
+            checked_wall_at: wall_at,
+            wall_clock: crate::collaboration_carrier::CommunityWallClock::Tokio { at, wall_at },
+            retry_at: at,
+            reason: None,
+        });
+        (at, wall_at)
+    }
+
+    #[cfg(unix)]
+    /// Records a wall read `seconds` ahead of the wall clock the view reads
+    /// now, as if the host clock the link was checked against has stepped
+    /// back since that check.
+    fn step_wall_clock_backward(
+        product: &CollaborationChatProductPort,
+        anchor: (tokio::time::Instant, std::time::SystemTime),
+        seconds: u64,
+    ) {
+        let (at, wall_at) = anchor;
+        let wall_now = wall_at + tokio::time::Instant::now().saturating_duration_since(at);
+        product.set_community_recovery(crate::collaboration_carrier::CommunityRecoveryView {
+            connected: true,
+            checked_at: at,
+            checked_wall_at: wall_now + Duration::from_secs(seconds),
+            wall_clock: crate::collaboration_carrier::CommunityWallClock::Tokio { at, wall_at },
+            retry_at: at,
+            reason: None,
+        });
+    }
+
+    #[cfg(unix)]
     /// Runtime checks, 15 s apart, measured as the seconds at which the
     /// Runtime asked another Home for earlier posts while nobody was watching.
-    async fn seconds_of_history_asks(answers: bool, ticks: u64) -> Vec<u64> {
+    async fn seconds_of_history_asks(
+        answers: bool,
+        ticks: u64,
+        step_wall_back_at: Option<u64>,
+    ) -> Vec<u64> {
         let now = now_secs();
         let a = fixture("history-measured", "community", now).await;
         let b = fixture("history-measured", "community", now).await;
-        a.product.set_community_connected(true);
+        let anchor = set_paused_connected(&a.product);
         let (network_id, conversation_id) = a.product.history_scope();
         let plane = Arc::new(CadencePlane {
             endpoint: b.product.local_device_did(),
@@ -1591,7 +1638,13 @@ mod tests {
         for tick in 0..ticks {
             let at = now + tick * HISTORY_BASE_WAIT_SECS;
             keep_both_present(&a, &b, at).await;
+            if step_wall_back_at == Some(tick) {
+                step_wall_clock_backward(&a.product, anchor, 2);
+            }
             a.service.fetch_if_due(at).await.unwrap();
+            if step_wall_back_at == Some(tick) {
+                tokio::time::advance(Duration::from_secs(3)).await;
+            }
             let calls = plane.calls.lock().unwrap().len();
             if calls > asks {
                 asked_at.push(at - now);
@@ -1604,10 +1657,10 @@ mod tests {
     #[cfg(unix)]
     /// A Home whose passes bring answers backs off towards a quarter of an
     /// hour, because the Homes it reached already gave it their posts.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn answered_history_passes_back_off_to_the_long_wait() {
         assert_eq!(
-            seconds_of_history_asks(true, 125).await,
+            seconds_of_history_asks(true, 125, None).await,
             [0, 15, 45, 105, 225, 465, 945, 1845]
         );
     }
@@ -1616,11 +1669,23 @@ mod tests {
     /// A Home whose passes reach nobody keeps asking every minute. The Homes
     /// it wants are present and can become reachable at any check, so a
     /// person who opens Community waits one minute, not a quarter of an hour.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unanswered_history_passes_keep_the_short_wait() {
         assert_eq!(
-            seconds_of_history_asks(false, 41).await,
+            seconds_of_history_asks(false, 41, None).await,
             [0, 15, 45, 105, 165, 225, 285, 345, 405, 465, 525, 585]
+        );
+    }
+
+    #[cfg(unix)]
+    /// A backward wall-clock step, like an NTP correction or a resumed WSL2
+    /// host, must not read as a Community link that returned: the back-off
+    /// keeps growing instead of restarting from the short wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_backward_wall_step_does_not_restart_the_history_backoff() {
+        assert_eq!(
+            seconds_of_history_asks(true, 125, Some(31)).await,
+            [0, 15, 45, 105, 225, 465, 945, 1845]
         );
     }
 
@@ -1742,12 +1807,12 @@ mod tests {
     /// Answered passes run long enough to reach the quiet Home's longest
     /// wait. A ten-second switch away keeps the previous heartbeat fresh,
     /// so reopening has to work even when every check sees an open view.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn quick_reopening_community_keeps_history_within_the_short_wait() {
         let now = now_secs();
         let a = fixture("history-quick-reopen", "community", now).await;
         let b = fixture("history-quick-reopen", "community", now).await;
-        a.product.set_community_connected(true);
+        set_paused_connected(&a.product);
         let (network_id, conversation_id) = a.product.history_scope();
         let plane = Arc::new(CadencePlane {
             endpoint: b.product.local_device_did(),
