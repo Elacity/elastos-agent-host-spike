@@ -327,17 +327,17 @@ impl CheckedExecutable {
         }
     }
 
-    /// Bind the verified provider's private copy to the Home it serves.
-    pub fn with_home_data_dir(mut self, data_dir: &Path) -> Self {
-        self.home_data_dir = Some(data_dir.to_path_buf());
-        self
-    }
-
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     pub(super) fn home_data_dir(&self) -> Result<&Path, String> {
         self.home_data_dir
             .as_deref()
-            .ok_or_else(|| "provider executable copy requires a Home data directory".into())
+            .ok_or_else(|| "child watcher refused: Home data directory unavailable".into())
+    }
+
+    /// Bind the verified provider's private copy to the Home it serves.
+    pub fn with_home_data_dir(mut self, data_dir: &Path) -> Self {
+        self.home_data_dir = Some(data_dir.to_path_buf());
+        self
     }
 
     /// Copy this executable into its private slot even when the file is

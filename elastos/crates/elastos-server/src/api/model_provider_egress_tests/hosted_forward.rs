@@ -99,11 +99,13 @@ fn compile_hosted_probe(base: &Path) -> anyhow::Result<std::path::PathBuf> {
 /// Sends one hosted effect through the production confined model spawn.
 /// The returned text is the broker reply the child read.
 pub(crate) async fn forward_hosted_text_for_test(
-    data_dir: &Path,
+    dir: &Arc<tempfile::TempDir>,
     runs_create: &serde_json::Value,
     run_id: &str,
     request_id: &str,
 ) -> anyhow::Result<String> {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let data_dir = dir.path();
     let base = data_dir.canonicalize()?;
     let binary = compile_hosted_probe(&base)?;
     let journal = base.join("providers/model-provider/journal");
@@ -119,7 +121,12 @@ pub(crate) async fn forward_hosted_text_for_test(
     let checked = crate::test_support::fixture_executable(&binary);
     let mut attempts = 0u32;
     let spawned = loop {
-        match ProviderBridge::spawn_confined_model(&checked, config.clone()).await {
+        match crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
+            &checked,
+            config.clone(),
+        ))
+        .await
+        {
             Err(BridgeError::Spawn(error))
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 40 =>
             {
@@ -132,6 +139,12 @@ pub(crate) async fn forward_hosted_text_for_test(
     let (bridge, _, _, confined_config, listener) =
         spawned.map_err(|err| anyhow::anyhow!("confined model spawn failed: {err}"))?;
     let bridge = Arc::new(bridge);
+    let settling = bridge.clone();
+    let dir_hold = dir.clone();
+    heavy.keep_until_released(dir_hold);
+    heavy.on_release(async move {
+        settling.shutdown().await.expect("test provider cleanup");
+    });
     if let Err(err) = super::start(listener, bridge.clone(), data_dir.to_path_buf()) {
         let _ = bridge.shutdown().await;
         anyhow::bail!("hosted broker did not start: {err}");

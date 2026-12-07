@@ -74,6 +74,17 @@
 # +4: P2-10 S1 round 3 refuses whitespace-padded schemes before the atomic claim.
 # -1: round 5 measures 13,612 after the main merge; the claim guard adds +44
 # against its baseline. Round 5 changes server policy and tests only.
+# +468: the upstream v2.0.2 sync brings upstream's provider bridge, registry and dispatch
+# growth, plus the sync's bridge_protocol and std_command ports and the chain Init log
+# (every accepted Init recorded in order under the restart lock; a restart replays what
+# does not fold over its own pipe send, and fails closed past 8). The
+# planned move of the public-IPFS and chain-config JSON helpers out of registry.rs will
+# lower it again. Measured on the sync branch 1 Dec 2026.
+# +12: join 2 of the sync brings main's P2-10 S1 claim guard (+44 above) onto the sync
+# branch; upstream 2.0.2's register_unheld and register_unheld_replacing doors (-32) fold
+# into the claim guard's owner-checked register, which already refuses a held scheme
+# atomically and replaces only its own owner's claim. Measured 14,048 on the join-2
+# tree 1 Dec 2026.
 # +101: P2-10 slice 4 adds confined bundle-provider routing, explicit rights,
 # exit notification, Linux read-only executable copies, and bounded scheme interning.
 # +74: P2-10 slice 4 round 2 refuses a reserved or full scheme before spawn,
@@ -100,6 +111,12 @@
 # on the runtime config and on the signature verifier, so the bundle check can
 # read the fingerprint the person approved. The accept-or-refuse decision stays
 # in elastos-server. Measured 2 Dec 2026.
+# Merging main (2a026608e) into the sync keeps both entries: 14,048 + 36, measured
+# 14,084 on the merged tree 2 Dec 2026.
+# -13: merging main (4a1f54d5d: KT3 hardening, the Ed25519 3 move, update-controller
+# clock) into the sync; measured 14,071 on the merged tree 3 Dec 2026.
+# -110: merging main (36a947b05, #1930: process groups in elastos-provider-fence, -98)
+# with the bridge's child tracking kept as main's one design (-12); measured 13,961.
 # Merged with main 2 Dec 2026: slice 4 (13851) + KT3 c2.3 (+36) = 13887, measured on the merged tree.
 # -13: merged main (3 Dec 03:2x, after #1951 and #1895); measured after the merge.
 # Merged with main 2 Dec 2026: split A (13514) + KT3 c2.3 (+36) = 13550, measured on the merged tree.
@@ -108,8 +125,14 @@
 # +25: copy recovery keeps its liveness lock until content removal succeeds,
 # and explicitly unlocks a recovery descriptor before the next retry.
 # Measured 3 Dec 2026.
+# Merging main (ab9742ce5: #1947 approved provider bundles start confined, #1958, #1962)
+# into the sync: base 13,537 + sync 424 + main 260 = 14,221, and +4 keeps upstream
+# 2.0.2's retired drm, rights, key and decrypt names in the Runtime's reserved schemes
+# now that main moved that list into the Runtime. Measured 14,225 on the merged tree
+# 3 Dec 2026.
 # +1: forward ELASTOS_TLS_PQ in CHAIN_OPERATOR_KEYS so confined chain-provider
 # receives the TLS key-exchange kill switch through Init.
+# Merged with main 4 Dec 2026 (sync merge 5): measured on the merged tree.
 # +612: B3-R/C0-R slice 1 keeps the checked child, launcher, and re-exec watcher in Runtime; slice 4 retires 134 legacy lines.
 # +26: slice 1 round 2 installs the watcher fence after fork and shares the macOS descriptor sweep. Measured 4 Dec 2026.
 # +35: slice 1 round 3 checks prepared storage names before fork and enables the
@@ -203,7 +226,6 @@
 # Round 42 measured 7 Dec 2026 with python3 scripts/core-size.py --report:
 # 16,304 -> 16,312 code lines (+8). The engine owner carries cold-health
 # expiry through stop completion and returns the typed timeout to its waiters.
-16379
 # +60: B3-R slice 3 round 43 merges one-shot Runtime prune IDs in engine_owner
 # and distinguishes provider refusal from post-accept refresh failure in registry.
 # Measured 16312 -> 16372 with nice -n 10 python3 scripts/core-size.py --report
@@ -212,3 +234,10 @@
 # (cfg-gated; macOS opens read-only, since 0x200000 is O_SYMLINK there) and the
 # last-hosted-offer disconnect beside drifted local offers. Measured 16372 ->
 # 16379 with nice -n 10 python3 scripts/core-size.py --report --base HEAD, 7 Dec 2026.
+
+# +28: B3-R slice 1 round 4 (CTO 5 Dec 07:42): OwnerGuard holds a pid only after the watcher report is validated, and the watcher pin uses the running Runtime's identity. Measured with scripts/core-size.py.
+# Merge 3: retain upstream sync and newer main slices; measured on the merged tree.
+
+# B3-R slice 3 refresh onto origin/spike/agent-host: measured 16827 code lines
+# (14916 upstream + 1911 slice/merge growth); preserves both histories and watcher validation.
+16827

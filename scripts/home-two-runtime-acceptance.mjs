@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { withBrowserLaunchRecovery } from "./lib/browser-launch-recovery.mjs";
 // Local two-runtime People/Chat acceptance.
 //
 // Drives two independent Home runtimes through the collaboration journey a
@@ -26,7 +27,7 @@ import { execSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
-import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { launchPersistentContextWithRetry, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 import {
   assertRecoverySetupEvidence,
@@ -72,7 +73,7 @@ const SIDE_B = CONFIG.b;
 const RENAMED_A = `${SIDE_A.name} Renamed`;
 
 const require = createRequire(new URL("../elastos/tools/browser-playwright-engine/package.json", import.meta.url));
-const { chromium } = require("playwright");
+const { chromium } = withBrowserLaunchRecovery(require("playwright"));
 
 function fail(message, details) {
   const error = new Error(message);
@@ -153,7 +154,7 @@ async function openSide(side) {
   const stored = readCredentialStore(side.profile);
   // Recheck before launch if fixture state changed after configuration admission.
   assertFreshOwnerEnrollmentPrecondition(stored.length, 0);
-  const context = await chromium.launchPersistentContext(side.profile, {
+  const context = await launchPersistentContextWithRetry(chromium, side.profile, {
     acceptDownloads: true,
     headless: true,
     ...productSmokeLaunchOptions(),

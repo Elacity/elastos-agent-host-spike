@@ -1,12 +1,13 @@
 //! Census of capsule starts.
 //!
 //! One test finds every production call of a capsule load, a capsule spawn or
-//! `register_capsule` in `elastos-server` and `elastos-runtime`, and fails
+//! `register_capsule` in `elastos-server`, `elastos-runtime` and the VM host
+//! crates (including the VZ supervisor), and fails
 //! unless each call sits in a place this file lists with the gate named in one
 //! short phrase.
 //!
 //! Test code is left out by construction. The sources are the closure of
-//! `mod` and `include!` from each crate root (`lib.rs` and `main.rs`) after
+//! `mod` and `include!` from the listed library and binary roots after
 //! every `#[cfg(test)]` item is removed. So an inline test module, a
 //! `mod tests;` declaration and a file included only from a test module are
 //! never read. This module is not reachable from those roots, and every needle
@@ -30,6 +31,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+pub(super) mod vm_host_tools;
 
 /// A listed caller: the file, the function that makes the call, the call as a
 /// label, how many times that function makes it, and the gate in one phrase.
@@ -94,7 +97,7 @@ fn places() -> Vec<Place> {
     let register = joined(REGISTER);
     let launch = joined(LAUNCH);
     let spawn = joined(SPAWN);
-    vec![
+    let mut listed = vec![
         place(
             "elastos-server/src/runtime.rs",
             "load_dev_unsigned_component",
@@ -314,10 +317,11 @@ fn places() -> Vec<Place> {
             1,
             "update version probe; outside capsule start",
         ),
-        // The load moved into load_microvm_capsule, which checks the entrypoint first.
+        // The load moved into load_serve_microvm (upstream 2.0.2's name), which
+        // checks the entrypoint first.
         place(
             "elastos-server/src/serve_cmd.rs",
-            "load_microvm_capsule",
+            "load_serve_microvm",
             label_of("provider", &load),
             1,
             "entrypoint file checked before MicroVM load; P2-2 authority pending",
@@ -354,7 +358,9 @@ fn places() -> Vec<Place> {
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
             spawn.clone(),
-            12,
+            // Upstream 2.0.2 removed the four legacy drm, rights, key and
+            // decrypt starts here.
+            8,
             P2_2,
         ),
         place(
@@ -406,23 +412,31 @@ fn places() -> Vec<Place> {
             1,
             "Wallet: admitted binary, OS gate, confined storage",
         ),
+        // Upstream 2.0.2 moved these starts to protected_content_runtime/custody.rs.
         place(
-            "elastos-server/src/protected_content_runtime.rs",
-            "register_inactive_custody_provider",
+            "elastos-server/src/protected_content_runtime/custody.rs",
+            "spawn_custody_provider",
             spawn.clone(),
             1,
             P2_2,
         ),
         place(
-            "elastos-server/src/protected_content_runtime.rs",
+            "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protect_provider",
             spawn.clone(),
             1,
             P2_2,
         ),
         place(
-            "elastos-server/src/protected_content_runtime.rs",
+            "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protected_content_decrypt_provider",
+            spawn.clone(),
+            1,
+            P2_2,
+        ),
+        place(
+            "elastos-server/src/public_ipfs_store.rs",
+            "launch_public_provider",
             spawn.clone(),
             1,
             P2_2,
@@ -476,7 +490,56 @@ fn places() -> Vec<Place> {
             1,
             P2_2,
         ),
-    ]
+    ];
+    for command in vm_host_tools::COMMANDS {
+        listed.push(place(
+            command.file,
+            command.function,
+            command.label.into(),
+            1,
+            if command.os_path.is_empty() {
+                "P2-8 slice 4: checked digest owed"
+            } else {
+                "fixed OS-tool: absolute path, no search"
+            },
+        ));
+    }
+    listed.push(place(
+        "elastos-crosvm/src/provider.rs",
+        "start",
+        "vm.start".into(),
+        1,
+        "P2-2",
+    ));
+    listed.push(place(
+        "elastos-crosvm/src/vm.rs",
+        "start",
+        "spawn()".into(),
+        1,
+        "P2-8 slice 4: checked digest owed",
+    ));
+    listed.push(place(
+        "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
+        "spawn_gated",
+        "spawn()".into(),
+        1,
+        "P2-8 slice 4: checked digest owed",
+    ));
+    listed.push(place(
+        "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
+        "run",
+        "start_provider.start".into(),
+        1,
+        "P2-2",
+    ));
+    listed.push(place(
+        "elastos-vz/src/provider.rs",
+        "start",
+        "vm.start".into(),
+        1,
+        "P2-2",
+    ));
+    listed
 }
 
 /// One row: every found call is listed, and every listed place still has its
@@ -539,7 +602,7 @@ fn census_preload_checks_run_before_their_loads() {
     let sources = production_sources();
     let required_orders = [(
         "elastos-server/src/serve_cmd.rs",
-        "load_microvm_capsule",
+        "load_serve_microvm",
         "check_entrypoint_file(",
         "provider.load",
     )];
@@ -645,6 +708,7 @@ pub(super) fn sites(file: &str, text: &str) -> Vec<Site> {
             });
         }
     }
+    sites.extend(vm_host_tools::sites(file, text));
     sites
 }
 
@@ -827,6 +891,9 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
         crates.join("elastos-runtime/src/lib.rs"),
+        crates.join("elastos-vz/src/lib.rs"),
+        crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
+        crates.join("elastos-crosvm/src/lib.rs"),
     ];
     let mut sources = BTreeMap::new();
     while let Some(path) = queue.pop() {

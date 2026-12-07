@@ -18,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -36,6 +37,13 @@ provenance_spec.loader.exec_module(provenance)
 git_env_spec = importlib.util.spec_from_file_location("fixture_git_env", Path(__file__).with_name("fixture-git-env.py"))
 fixture_git = importlib.util.module_from_spec(git_env_spec)
 git_env_spec.loader.exec_module(fixture_git)
+
+
+timeout_spec = importlib.util.spec_from_file_location(
+    "fixture_subprocess_timeout", Path(__file__).with_name("fixture-subprocess-timeout.py"))
+timeouts = importlib.util.module_from_spec(timeout_spec)
+sys.modules[timeout_spec.name] = timeouts
+timeout_spec.loader.exec_module(timeouts)
 
 
 def binary(platform):
@@ -71,6 +79,30 @@ guest_inputs = importlib.util.module_from_spec(_GUEST_SPEC)
 _GUEST_SPEC.loader.exec_module(guest_inputs)
 
 class PlatformInputTest(unittest.TestCase):
+    def test_meeting_point_build_identity_is_complete_and_retained(self):
+        self.assertIsNone(inputs.relay_build_identity({}))
+        origin = "https://meeting.fixture:4433/"
+        expected = {"origin": origin, "spki_sha256": ["ab" * 32, "cd" * 32]}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(inputs, "SOURCE_ROOT", Path(directory)):
+            pin_file = Path(directory) / "carrier-relay-spki-sha256.txt"
+            for empty in ("", "# awaiting approval\n"):
+                pin_file.write_text(empty)
+                with self.assertRaises(ValueError): inputs.relay_build_identity({"ELASTOS_RELEASE_RELAY_URL": origin})
+            pin_file.write_text("# primary, then backup\n" + "AB" * 32 + "\n" + "cd" * 32 + "\n")
+            self.assertEqual(inputs.relay_build_identity({"ELASTOS_RELEASE_RELAY_URL": origin,
+                "ELASTOS_RELEASE_RELAY_SPKI_SHA256": "ef" * 32}), expected)
+        for invalid_origin, pins in ((origin, []), (origin, ["wrong"]), (origin, ["ab" * 32] * 3),
+                                    ("http://meeting.fixture/", expected["spki_sha256"]),
+                                    ("https://user@meeting.fixture/", expected["spki_sha256"]),
+                                    ("https://meeting.fixture/other", expected["spki_sha256"])):
+            with self.assertRaises(ValueError): inputs.relay_identity(invalid_origin, pins)
+        for root in self.bundles.values():
+            receipt = json.loads((root / "platform-input.json").read_text())
+            receipt["carrier_relay"] = expected
+            inputs.verify_receipt_header(receipt)
+            receipt["carrier_relay"] = {**expected, "spki_sha256": ["wrong"]}
+            with self.assertRaises(ValueError): inputs.verify_receipt_header(receipt)
+
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
@@ -2213,7 +2245,7 @@ class ReleaseSignerInputTest(unittest.TestCase):
         # CI's existing release-input gate runs these public-data/fake-backend
         # cases with the same isolated interpreter flags as the signer.
         script = Path(__file__).with_name("release-signer-test.py").resolve()
-        result = subprocess.run(
+        result = timeouts.run_subprocess(
             [sys.executable, "-I", "-S", str(script)],
             cwd=script.parent.parent, capture_output=True, text=True, timeout=90,
         )
@@ -2234,9 +2266,12 @@ class InstallerAdmissionTest(unittest.TestCase):
         # Keep installer admission in the existing CI entry point. All Homes,
         # transports, binaries and signing seeds in this suite are unit fixtures.
         script = Path(__file__).with_name("install-bootstrap-test.py").resolve()
-        result = subprocess.run(
+        # This runs the whole installer suite (over 100 tests). It takes about
+        # 3 minutes on a quiet Mac and up to 5 under full load, so the base
+        # ceiling is 15 minutes: a real hang still fails, a busy host does not.
+        result = timeouts.run_subprocess(
             [sys.executable, str(script), "--bash", "/bin/bash"],
-            cwd=script.parent.parent, capture_output=True, text=True, timeout=180,
+            cwd=script.parent.parent, capture_output=True, text=True, timeout=900,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2247,7 +2282,8 @@ def load_tests(loader, tests, pattern):
     # loader keeps unittest -k filters; explicit class/method selections retain
     # unittest's normal behavior and do not enter this module hook.
     for name in ("release-upstream-input-test.py", "release-source-upstream-test.py", "release-provenance-seal-test.py",
-                 "browser-host-release-test.py", "browser-upstream-build-test.py"):
+                 "browser-host-release-test.py", "browser-upstream-build-test.py",
+                 "fixture-subprocess-timeout-test.py"):
         sibling_spec = importlib.util.spec_from_file_location(
             name.replace("-", "_").removesuffix(".py"), Path(__file__).with_name(name))
         sibling = importlib.util.module_from_spec(sibling_spec)

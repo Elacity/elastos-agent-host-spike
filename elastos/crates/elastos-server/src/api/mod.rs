@@ -47,3 +47,6 @@ pub(crate) use model_provider_egress_decision::{approved_for_owner, plant_offer_
 pub mod routes;
 pub mod server;
 pub mod viewer_gateway;
+
+#[cfg(test)]
+mod debug_session_route;

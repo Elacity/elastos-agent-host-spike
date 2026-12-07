@@ -1177,6 +1177,7 @@ pub(super) fn viewer_error_response(err: anyhow::Error) -> Response {
         return response;
     }
     let text = err.to_string();
+    let shown = super::gateway::gateway_shown_text("viewer", text.clone(), &err);
     let status = if text == "home_page_only" || text == "home_cli_launch_grant_mismatch" {
         StatusCode::FORBIDDEN
     } else if text.contains("not found") {
@@ -1196,7 +1197,7 @@ pub(super) fn viewer_error_response(err: anyhow::Error) -> Response {
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };
-    (status, text).into_response()
+    (status, shown).into_response()
 }
 
 #[cfg(test)]
@@ -1249,6 +1250,7 @@ mod r4_root_tests {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: dir.path().to_path_buf(),
             data_dir: dir.path().to_path_buf(),
