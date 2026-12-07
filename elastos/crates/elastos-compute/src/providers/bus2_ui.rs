@@ -6,7 +6,8 @@
 //!
 //! Bounds: 32 blocks, 64 spans, 32 list items, 32 quote paragraphs, depth 2,
 //! 1000 text bytes in one string, 16 KiB of text and resource names in one
-//! document. Depth 1 is the document. A list item's blocks are depth 2. A
+//! document. An entry value can use the remaining document byte budget.
+//! Depth 1 is the document. A list item's blocks are depth 2. A
 //! list at depth 2 holds spans only. A text may contain newline and tab. Any
 //! other C0 control is refused by name. A document that passes here fits the
 //! 48 KiB answer.
@@ -23,7 +24,8 @@ use serde_json::{json, Value};
 
 pub use elastos_frame_rules::{
     is_image, MAX_ACTION_BYTES, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_BUTTONS, MAX_DEPTH,
-    MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_QUOTE_PARAGRAPHS, MAX_SPANS, MAX_TEXT_BYTES,
+    MAX_DOCUMENT_BYTES, MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_ITEMS, MAX_QUOTE_PARAGRAPHS, MAX_SPANS,
+    MAX_TEXT_BYTES,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +62,11 @@ pub enum Block {
         items: Vec<Item>,
     },
     Rule,
+    Entry {
+        action: String,
+        label: String,
+        value: String,
+    },
     Button {
         action: String,
         spans: Vec<Span>,
@@ -318,6 +325,8 @@ struct Counts {
     items: usize,
     paragraphs: usize,
     text: usize,
+    buttons: usize,
+    entries: usize,
     actions: HashSet<String>,
 }
 
@@ -341,6 +350,8 @@ pub fn present_blocks(
         items: 0,
         paragraphs: 0,
         text: 0,
+        buttons: 0,
+        entries: 0,
         actions: HashSet::new(),
     };
     let mut out = Vec::with_capacity(blocks.len());
@@ -435,6 +446,45 @@ fn check_block(
                 items: out,
             })
         }
+        Block::Entry {
+            action,
+            label,
+            value,
+        } => {
+            if depth > 1 {
+                return Err(PresentError::Invalid("an entry is top-level only".into()));
+            }
+            counts.entries += 1;
+            if counts.entries > MAX_ENTRIES {
+                return Err(PresentError::Invalid(
+                    "a document has at most 1 entry".into(),
+                ));
+            }
+            if let Some(why) = elastos_frame_rules::action_refusal(&action) {
+                return Err(PresentError::Invalid(why.into()));
+            }
+            if !counts.actions.insert(action.clone()) {
+                return Err(PresentError::Invalid(
+                    "actions are unique within a frame".into(),
+                ));
+            }
+            count_text(&action, counts)?;
+            count_text(&label, counts)?;
+            if let Some(why) = elastos_frame_rules::entry_refusal(0, 0, true, false, &value) {
+                return Err(PresentError::Invalid(why.into()));
+            }
+            counts.text += value.len();
+            if counts.text > MAX_DOCUMENT_BYTES {
+                return Err(PresentError::Invalid(format!(
+                    "size cap {MAX_DOCUMENT_BYTES}"
+                )));
+            }
+            Ok(Block::Entry {
+                action,
+                label,
+                value,
+            })
+        }
         Block::Rule => Ok(Block::Rule),
         Block::Button {
             action,
@@ -450,7 +500,8 @@ fn check_block(
                     "actions are unique within a frame".into(),
                 ));
             }
-            if counts.actions.len() > MAX_BUTTONS {
+            counts.buttons += 1;
+            if counts.buttons > MAX_BUTTONS {
                 return Err(PresentError::Invalid(format!(
                     "a document has at most {MAX_BUTTONS} buttons"
                 )));
@@ -650,6 +701,13 @@ pub fn presented_image_grant<'a>(nodes: &'a [Block], resource: &str) -> Option<&
     })
 }
 
+/// Entries belong to the document itself, rather than a list item.
+pub fn entry(nodes: &[Block], action: &str) -> bool {
+    nodes
+        .iter()
+        .any(|node| matches!(node, Block::Entry { action: named, .. } if named == action))
+}
+
 /// Each picture's grant and resource, once each, in document order.
 pub fn image_grants(frame: &Frame) -> Vec<(String, String)> {
     let mut grants: Vec<(String, String)> = Vec::new();
@@ -725,6 +783,11 @@ fn encode_block(block: &Block) -> Value {
             "ordered": ordered,
             "items": items.iter().map(encode_item).collect::<Vec<_>>(),
         }),
+        Block::Entry {
+            action,
+            label,
+            value,
+        } => json!({ "kind": "entry", "action": action, "label": label, "value": value }),
         Block::Rule => json!({ "kind": "rule" }),
         Block::Button {
             action,
@@ -778,6 +841,8 @@ struct Caps {
     items: usize,
     paragraphs: usize,
     text: usize,
+    buttons: usize,
+    entries: usize,
     actions: HashSet<String>,
 }
 
@@ -823,6 +888,8 @@ pub fn accept_frame(bytes: &[u8], max: usize) -> Option<AcceptedFrame> {
         items: 0,
         paragraphs: 0,
         text: 0,
+        buttons: 0,
+        entries: 0,
         actions: HashSet::new(),
     };
     let mut out = Vec::new();
@@ -887,11 +954,28 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
                 "items": clean,
             }))
         }
+        "entry" if object.len() == 4 => {
+            let action = object.get("action")?.as_str()?;
+            let label = object.get("label")?.as_str()?;
+            let value = object.get("value")?.as_str()?;
+            if depth > 1
+                || !take(&mut caps.entries, 1, MAX_ENTRIES)
+                || elastos_frame_rules::action_refusal(action).is_some()
+                || !caps.actions.insert(action.to_string())
+                || !take_text(action, caps)
+                || !take_text(label, caps)
+                || elastos_frame_rules::entry_refusal(0, 0, true, false, value).is_some()
+                || !take(&mut caps.text, value.len(), MAX_DOCUMENT_BYTES)
+            {
+                return None;
+            }
+            Some(json!({ "kind": "entry", "action": action, "label": label, "value": value }))
+        }
         "button" if object.len() == 4 => {
             let action = object.get("action")?.as_str()?;
             if elastos_frame_rules::action_refusal(action).is_some()
                 || !caps.actions.insert(action.to_string())
-                || caps.actions.len() > MAX_BUTTONS
+                || !take(&mut caps.buttons, 1, MAX_BUTTONS)
                 || !take_text(action, caps)
             {
                 return None;
@@ -990,6 +1074,136 @@ mod tests {
             spans: vec![Span::Plain("Save".into())],
             grant: grant.map(str::to_string),
             disabled: false,
+        }
+    }
+
+    fn edit(action: &str, label: &str, value: &str) -> Block {
+        Block::Entry {
+            action: action.into(),
+            label: label.into(),
+            value: value.into(),
+        }
+    }
+
+    fn entry_button(action: &str) -> Block {
+        Block::Button {
+            action: action.into(),
+            spans: Vec::new(),
+            grant: None,
+            disabled: false,
+        }
+    }
+
+    #[test]
+    fn entry_round_trips_above_the_short_text_limit_and_at_the_document_limit() {
+        for value in [
+            "é".repeat(1001),
+            "\t".repeat(MAX_ENTRY_BYTES - "editText".len()),
+        ] {
+            let frame =
+                present_blocks(vec![edit("edit", "Text", &value)], &GrantBook::default(), 0)
+                    .unwrap();
+            let bytes = encode_frame(&frame);
+            assert!(bytes.len() <= MAX_ANSWER_BYTES);
+            let accepted = accept_frame(&bytes, MAX_ANSWER_BYTES).unwrap();
+            assert_eq!(
+                accepted.nodes,
+                vec![json!({"kind":"entry", "action":"edit", "label":"Text", "value":value})]
+            );
+            assert!(entry(&frame.nodes, "edit"));
+            assert!(!entry(&frame.nodes, "wrong"));
+        }
+    }
+
+    #[test]
+    fn entry_and_eight_buttons_have_separate_caps_and_shared_action_uniqueness() {
+        for entry_first in [false, true] {
+            let mut nodes: Vec<_> = (0..MAX_BUTTONS)
+                .map(|i| entry_button(&format!("b{i}")))
+                .collect();
+            nodes.insert(
+                if entry_first { 0 } else { nodes.len() },
+                edit("edit", "Text", ""),
+            );
+            let frame = present_blocks(nodes, &GrantBook::default(), 0).unwrap();
+            assert!(accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).is_some());
+        }
+    }
+
+    #[test]
+    fn entry_refusal_rows_cover_typed_and_wire_frames() {
+        let nested = Block::List {
+            ordered: false,
+            items: vec![Item::Blocks(vec![edit("edit", "Text", "")])],
+        };
+        assert!(!entry(std::slice::from_ref(&nested), "edit"));
+        for (nodes, why) in [
+            (vec![nested], "an entry is top-level only".to_string()),
+            (
+                vec![edit("one", "", ""), edit("two", "", "")],
+                "a document has at most 1 entry".into(),
+            ),
+            (
+                vec![entry_button("edit"), edit("edit", "", "")],
+                "actions are unique within a frame".into(),
+            ),
+            (
+                vec![edit("edit", "", ""), entry_button("edit")],
+                "actions are unique within a frame".into(),
+            ),
+            (
+                vec![edit("", "Text", "")],
+                elastos_frame_rules::action_refusal("").unwrap().into(),
+            ),
+            (
+                vec![edit("Bad", "Text", "")],
+                elastos_frame_rules::action_refusal("Bad").unwrap().into(),
+            ),
+            (
+                vec![edit(&"a".repeat(MAX_ACTION_BYTES + 1), "Text", "")],
+                elastos_frame_rules::action_refusal("").unwrap().into(),
+            ),
+            (
+                vec![edit("edit", "bad\0", "")],
+                elastos_frame_rules::CONTROL.into(),
+            ),
+            (
+                vec![edit("edit", &"x".repeat(MAX_TEXT_BYTES + 1), "")],
+                format!("a text has at most {MAX_TEXT_BYTES} bytes"),
+            ),
+            (
+                vec![edit("edit", "Text", "bad\0")],
+                elastos_frame_rules::CONTROL.into(),
+            ),
+            (
+                vec![edit("edit", "Text", &"x".repeat(MAX_ENTRY_BYTES + 1))],
+                "the entry is too large".into(),
+            ),
+            (
+                vec![edit("edit", "Text", &"x".repeat(MAX_ENTRY_BYTES))],
+                format!("size cap {MAX_DOCUMENT_BYTES}"),
+            ),
+        ] {
+            assert!(
+                matches!(present_blocks(nodes.clone(), &GrantBook::default(), 0), Err(PresentError::Invalid(text)) if text == why),
+                "{why}"
+            );
+            let bytes = encode_frame(&Frame { revision: 1, nodes });
+            assert!(accept_frame(&bytes, MAX_ANSWER_BYTES).is_none(), "{why}");
+        }
+    }
+
+    #[test]
+    fn entry_wire_shape_has_exactly_four_typed_keys() {
+        for node in [
+            json!({"kind":"entry", "action":"edit", "label":"Text"}),
+            json!({"kind":"entry", "action":"edit", "label":"Text", "value":"", "extra":false}),
+            json!({"kind":"entry", "action":false, "label":"Text", "value":""}),
+            json!({"kind":"entry", "action":"edit", "label":[], "value":""}),
+            json!({"kind":"entry", "action":"edit", "label":"Text", "value":[]}),
+        ] {
+            let bytes = serde_json::to_vec(&json!({"revision":1, "nodes":[node]})).unwrap();
+            assert!(accept_frame(&bytes, MAX_ANSWER_BYTES).is_none());
         }
     }
 

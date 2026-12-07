@@ -95,6 +95,11 @@ pub fn is_safe_browser_profile_key(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// SHA-256 of the exact bytes accepted by the Runtime.
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 #[cfg(test)]
 mod browser_profile_tests {
     use super::*;

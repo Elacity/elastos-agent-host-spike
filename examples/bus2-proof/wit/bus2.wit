@@ -5,7 +5,7 @@
 //
 // A surface shows a typed document and reports declared button actions.
 // It tells the guest when it opens, closes, or a grant is revoked.
-// It does not send text.
+// A declared top-level entry receives UTF-8 text through user-input, once per revision.
 
 package elastos:bus@2.0.0;
 
@@ -44,6 +44,7 @@ interface ui {
   variant span { plain(string), strong(string), emphasis(string), code(string) }
   record image { grant: grant-id, alt: string }
   record button { action: string, label: list<span>, grant: option<grant-id> }
+  record entry { action: string, label: string, value: string }
   // A block inside a list. Its lists hold spans only, so depth stops at 2.
   variant nested {
     heading(tuple<u8, list<span>>),
@@ -65,6 +66,7 @@ interface ui {
     rule,
     image(image),
     button(button),
+    entry(entry),
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }

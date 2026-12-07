@@ -466,6 +466,7 @@ static NEXT_FRAME_REVISION: AtomicU64 = AtomicU64::new(1);
 struct StoredFrame {
     revision: u64,
     pressed: HashSet<String>,
+    entered: Option<[u8; 32]>,
     principal: Option<String>,
     frame: crate::providers::bus2_ui::Frame,
 }
@@ -735,6 +736,54 @@ impl ComponentProvider {
             .map_err(|_| "the guest event pipe is closed")
     }
 
+    /// Sends the caller's text to this activation once per frame revision.
+    /// The frame retains only its digest for a later authorized write.
+    pub async fn enter_v2_frame(
+        &self,
+        caller: Option<&str>,
+        app: &str,
+        revision: u64,
+        action: &str,
+        text: &str,
+    ) -> std::result::Result<(), &'static str> {
+        let instances = self.instances.read().await;
+        let instance = instances
+            .get(&CapsuleId::new(app))
+            .ok_or("the app has stopped")?;
+        let book = instance.grants.lock().expect("grant book");
+        if book.closed
+            || instance.stop_requested.load(Ordering::Acquire)
+            || instance.cancel_requested.load(Ordering::Acquire)
+        {
+            return Err("the app has stopped");
+        }
+        let sender = instance
+            .events
+            .as_ref()
+            .ok_or("the guest event pipe is closed")?;
+        let mut frames = self.frames.lock().expect("frames");
+        let stored = frames.get_mut(app).ok_or("the app has no frame")?;
+        if stored.principal.as_deref() != caller {
+            return Err("the frame belongs to another principal");
+        }
+        if let Some(why) = elastos_frame_rules::entry_refusal(
+            revision,
+            stored.revision,
+            crate::providers::bus2_ui::entry(&stored.frame.nodes, action),
+            stored.entered.is_some(),
+            text,
+        ) {
+            return Err(why);
+        }
+        sender
+            .send(v2::elastos::bus::types::Event::UserInput(
+                text.as_bytes().to_vec(),
+            ))
+            .map_err(|_| "the guest event pipe is closed")?;
+        stored.entered = Some(elastos_common::sha256_bytes(text.as_bytes()));
+        Ok(())
+    }
+
     /// The grant behind the picture of `resource` that `app` shows `caller`
     /// now: the grant id written on that picture, checked in that app's own
     /// live book. A stopped app has no book. Another app's book is not used.
@@ -783,6 +832,7 @@ impl ComponentProvider {
             StoredFrame {
                 revision,
                 pressed: HashSet::new(),
+                entered: None,
                 principal: principal.map(str::to_string),
                 frame: crate::providers::bus2_ui::Frame { revision, nodes },
             },
@@ -3238,6 +3288,7 @@ impl ComponentState {
                 StoredFrame {
                     revision,
                     pressed: HashSet::new(),
+                    entered: None,
                     principal: self.principal_id.clone(),
                     frame,
                 },
@@ -3950,6 +4001,11 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             spans: button.label.into_iter().map(host_span).collect(),
             grant: button.grant,
             disabled: false,
+        },
+        Guest::Entry(entry) => Block::Entry {
+            action: entry.action,
+            label: entry.label,
+            value: entry.value,
         },
         Guest::Rule => Block::Rule,
         Guest::Image(image) => Block::Image {
@@ -5166,6 +5222,7 @@ mod tests {
             StoredFrame {
                 revision: 0,
                 pressed: HashSet::new(),
+                entered: None,
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
                     revision: 0,
@@ -6715,6 +6772,386 @@ mod tests {
         (provider, state, rx)
     }
 
+    async fn entry_fixture() -> (
+        ComponentProvider,
+        ComponentState,
+        mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
+    ) {
+        let (provider, mut state, rx) = press_fixture().await;
+        state
+            .present_document(vec![Block::Entry {
+                action: "edit".into(),
+                label: "Text".into(),
+                value: "old".into(),
+            }])
+            .unwrap();
+        (provider, state, rx)
+    }
+
+    #[tokio::test]
+    async fn entered_text_reaches_the_guest_once_per_revision() {
+        let (provider, mut state, mut rx) = entry_fixture().await;
+        let frame = provider
+            .read_v2_frame(Some("person:a"), &state.capsule_id)
+            .await
+            .unwrap();
+        let text = "new\n\tété";
+        provider
+            .enter_v2_frame(
+                Some("person:a"),
+                &state.capsule_id,
+                frame.revision,
+                "edit",
+                text,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(rx.try_recv(), Ok(v2::elastos::bus::types::Event::UserInput(bytes)) if bytes == text.as_bytes())
+        );
+        assert_eq!(
+            provider.frames.lock().unwrap()[&state.capsule_id].entered,
+            Some(elastos_common::sha256_bytes(text.as_bytes()))
+        );
+        assert_eq!(
+            provider
+                .enter_v2_frame(
+                    Some("person:a"),
+                    &state.capsule_id,
+                    frame.revision,
+                    "edit",
+                    "again"
+                )
+                .await,
+            Err("the entry was already entered")
+        );
+        assert!(rx.try_recv().is_err());
+        state.present_document(frame.nodes).unwrap();
+        let revision = provider.frames.lock().unwrap()[&state.capsule_id].revision;
+        assert_eq!(
+            provider.frames.lock().unwrap()[&state.capsule_id].entered,
+            None
+        );
+        provider
+            .enter_v2_frame(
+                Some("person:a"),
+                &state.capsule_id,
+                revision,
+                "edit",
+                "again",
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(rx.try_recv(), Ok(v2::elastos::bus::types::Event::UserInput(bytes)) if bytes == b"again")
+        );
+    }
+
+    #[tokio::test]
+    async fn entry_refuses_each_stopped_state() {
+        for stopped in [
+            "closed book",
+            "stop requested",
+            "cancel requested",
+            "removed app",
+        ] {
+            let (provider, state, mut rx) = entry_fixture().await;
+            let revision = provider.frames.lock().unwrap()[&state.capsule_id].revision;
+            {
+                let mut instances = provider.instances.write().await;
+                let id = CapsuleId::new(&state.capsule_id);
+                let instance = instances.get_mut(&id).unwrap();
+                match stopped {
+                    "closed book" => instance.grants.lock().unwrap().clear(),
+                    "stop requested" => instance.stop_requested.store(true, Ordering::Release),
+                    "cancel requested" => instance.cancel_requested.store(true, Ordering::Release),
+                    "removed app" => {
+                        instances.remove(&id);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(
+                provider
+                    .enter_v2_frame(
+                        Some("person:a"),
+                        &state.capsule_id,
+                        revision,
+                        "edit",
+                        "text"
+                    )
+                    .await,
+                Err("the app has stopped"),
+                "{stopped}"
+            );
+            assert!(rx.try_recv().is_err());
+            assert_eq!(
+                provider.frames.lock().unwrap()[&state.capsule_id].entered,
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn entry_refuses_closed_and_missing_pipes_without_consumption() {
+        for missing in [false, true] {
+            let (provider, state, rx) = entry_fixture().await;
+            let revision = provider.frames.lock().unwrap()[&state.capsule_id].revision;
+            drop(rx);
+            if missing {
+                provider
+                    .instances
+                    .write()
+                    .await
+                    .get_mut(&CapsuleId::new(&state.capsule_id))
+                    .unwrap()
+                    .events = None;
+            }
+            assert_eq!(
+                provider
+                    .enter_v2_frame(
+                        Some("person:a"),
+                        &state.capsule_id,
+                        revision,
+                        "edit",
+                        "text"
+                    )
+                    .await,
+                Err("the guest event pipe is closed")
+            );
+            assert_eq!(
+                provider.frames.lock().unwrap()[&state.capsule_id].entered,
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn entry_refuses_wrong_principal_revision_action_text_and_missing_frame() {
+        let (provider, state, mut rx) = entry_fixture().await;
+        let revision = provider.frames.lock().unwrap()[&state.capsule_id].revision;
+        let big = "x".repeat(elastos_frame_rules::MAX_ENTRY_BYTES + 1);
+        for (caller, rev, action, text, why) in [
+            (
+                Some("person:b"),
+                revision,
+                "edit",
+                "ok",
+                "the frame belongs to another principal",
+            ),
+            (
+                None,
+                revision,
+                "edit",
+                "ok",
+                "the frame belongs to another principal",
+            ),
+            (
+                Some("person:a"),
+                revision - 1,
+                "edit",
+                "ok",
+                "the frame revision is stale",
+            ),
+            (
+                Some("person:a"),
+                revision,
+                "save",
+                "ok",
+                "the frame does not declare this entry",
+            ),
+            (
+                Some("person:a"),
+                revision,
+                "edit",
+                big.as_str(),
+                "the entry is too large",
+            ),
+            (
+                Some("person:a"),
+                revision,
+                "edit",
+                "bad\r",
+                elastos_frame_rules::CONTROL,
+            ),
+        ] {
+            assert_eq!(
+                provider
+                    .enter_v2_frame(caller, &state.capsule_id, rev, action, text)
+                    .await,
+                Err(why)
+            );
+            assert!(rx.try_recv().is_err());
+            assert_eq!(
+                provider.frames.lock().unwrap()[&state.capsule_id].entered,
+                None
+            );
+        }
+        provider.frames.lock().unwrap().remove(&state.capsule_id);
+        assert_eq!(
+            provider
+                .enter_v2_frame(Some("person:a"), &state.capsule_id, revision, "edit", "ok")
+                .await,
+            Err("the app has no frame")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn entry_requires_an_entry_rather_than_a_button() {
+        let (provider, state, mut rx) = press_fixture().await;
+        let revision = provider.frames.lock().unwrap()[&state.capsule_id].revision;
+        assert_eq!(
+            provider
+                .enter_v2_frame(Some("person:a"), &state.capsule_id, revision, "save", "ok")
+                .await,
+            Err("the frame does not declare this entry")
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            provider.frames.lock().unwrap()[&state.capsule_id].entered,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn entry_concurrent_submissions_deliver_once() {
+        let (provider, state, mut rx) = entry_fixture().await;
+        let revision = provider.frames.lock().unwrap()[&state.capsule_id].revision;
+        let (a, b) = tokio::join!(
+            provider.enter_v2_frame(
+                Some("person:a"),
+                &state.capsule_id,
+                revision,
+                "edit",
+                "first"
+            ),
+            provider.enter_v2_frame(
+                Some("person:a"),
+                &state.capsule_id,
+                revision,
+                "edit",
+                "second"
+            )
+        );
+        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+        let v2::elastos::bus::types::Event::UserInput(bytes) = rx.try_recv().unwrap() else {
+            panic!("user input")
+        };
+        assert_eq!(
+            bytes,
+            if a.is_ok() {
+                b"first".to_vec()
+            } else {
+                b"second".to_vec()
+            }
+        );
+        assert_eq!(
+            provider.frames.lock().unwrap()[&state.capsule_id].entered,
+            Some(elastos_common::sha256_bytes(&bytes))
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn entry_delivers_the_exact_submission_byte_limit_and_empty_text() {
+        let (provider, mut state, mut rx) = entry_fixture().await;
+        for text in [
+            "é".repeat(elastos_frame_rules::MAX_ENTRY_BYTES / 2),
+            String::new(),
+        ] {
+            let frame = provider
+                .read_v2_frame(Some("person:a"), &state.capsule_id)
+                .await
+                .unwrap();
+            provider
+                .enter_v2_frame(
+                    Some("person:a"),
+                    &state.capsule_id,
+                    frame.revision,
+                    "edit",
+                    &text,
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(rx.try_recv(), Ok(v2::elastos::bus::types::Event::UserInput(bytes)) if bytes == text.as_bytes())
+            );
+            state.present_document(frame.nodes).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn entry_text_stays_with_the_named_app_and_revision() {
+        let (provider, state, mut rx) = entry_fixture().await;
+        let handle = load_v2_fixture(
+            &provider,
+            wat::parse_str(include_str!(
+                "../../../../tests/fixtures/components/v2-resident.wat"
+            ))
+            .unwrap(),
+        )
+        .await;
+        let (tx, mut other_rx) = mpsc::unbounded_channel();
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .events = Some(tx);
+        provider.testing_store_v2_frame(
+            &handle.id.0,
+            Some("person:a"),
+            vec![Block::Entry {
+                action: "edit".into(),
+                label: "Other".into(),
+                value: String::new(),
+            }],
+        );
+        let revision = provider.frames.lock().unwrap()[&state.capsule_id].revision;
+        provider
+            .enter_v2_frame(
+                Some("person:a"),
+                &state.capsule_id,
+                revision,
+                "edit",
+                "private",
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(rx.try_recv(), Ok(v2::elastos::bus::types::Event::UserInput(bytes)) if bytes == b"private")
+        );
+        assert!(other_rx.try_recv().is_err());
+        assert_eq!(provider.frames.lock().unwrap()[&handle.id.0].entered, None);
+        assert_eq!(
+            provider
+                .enter_v2_frame(Some("person:a"), &handle.id.0, revision, "edit", "private")
+                .await,
+            Err("the frame revision is stale")
+        );
+        assert!(other_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn entry_guest_record_maps_without_changing_text() {
+        assert_eq!(
+            host_block(v2::elastos::bus::ui::Block::Entry(
+                v2::elastos::bus::ui::Entry {
+                    action: "edit".into(),
+                    label: "Text".into(),
+                    value: "été\n\t".into(),
+                }
+            )),
+            Block::Entry {
+                action: "edit".into(),
+                label: "Text".into(),
+                value: "été\n\t".into()
+            }
+        );
+    }
+
     #[tokio::test]
     async fn v2_second_press_of_the_same_button_is_refused() {
         let (provider, state, mut rx) = press_fixture().await;
@@ -6941,6 +7378,7 @@ mod tests {
             StoredFrame {
                 revision: 0,
                 pressed: HashSet::new(),
+                entered: None,
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
                     revision: 0,
@@ -6977,6 +7415,7 @@ mod tests {
             StoredFrame {
                 revision: 0,
                 pressed: HashSet::new(),
+                entered: None,
                 principal: Some("person:local:a".into()),
                 frame: crate::providers::bus2_ui::Frame {
                     revision: 0,
@@ -6998,6 +7437,7 @@ mod tests {
             StoredFrame {
                 revision: 0,
                 pressed: HashSet::new(),
+                entered: None,
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
                     revision: 0,
@@ -7023,6 +7463,7 @@ mod tests {
             StoredFrame {
                 revision: 0,
                 pressed: HashSet::new(),
+                entered: None,
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
                     revision: 0,

@@ -6,7 +6,8 @@
 //!
 //! Bounds match the Runtime: 32 blocks, 64 spans, 32 list items, 32 quote
 //! paragraphs, depth 2, 1000 text bytes in one string, 16 KiB of text in one
-//! document, and a drawn frame that fits the 48 KiB answer.
+//! document, and a drawn frame that fits the 48 KiB answer. An entry value
+//! can use the remaining document byte budget.
 
 use crate::elastos::bus::ui::{Block, Button, Item, Nested, Span};
 use crate::{BusError, HostState};
@@ -55,6 +56,11 @@ pub enum Node {
         items: Vec<ListItem>,
     },
     Rule,
+    Entry {
+        action: String,
+        label: String,
+        value: String,
+    },
     Button {
         action: String,
         spans: Vec<Piece>,
@@ -73,6 +79,8 @@ struct Counts {
     items: usize,
     paragraphs: usize,
     text: usize,
+    buttons: usize,
+    entries: usize,
     actions: HashSet<String>,
 }
 
@@ -89,6 +97,8 @@ pub fn check_document(state: &HostState, document: &[Block]) -> Result<Frame, Bu
         items: 0,
         paragraphs: 0,
         text: 0,
+        buttons: 0,
+        entries: 0,
         actions: HashSet::new(),
     };
     let mut nodes = Vec::with_capacity(document.len());
@@ -142,6 +152,11 @@ fn wire_node(node: &Node) -> serde_json::Value {
         } => {
             serde_json::json!({ "kind": "button", "action": action, "spans": wire_spans(spans), "disabled": disabled })
         }
+        Node::Entry {
+            action,
+            label,
+            value,
+        } => serde_json::json!({"kind":"entry", "action":action, "label":label, "value":value}),
         Node::Rule => serde_json::json!({ "kind": "rule" }),
         Node::Image { resource, alt, .. } => serde_json::json!({
             "kind": "image",
@@ -241,6 +256,34 @@ fn check_block(
                 items: out,
             })
         }
+        Block::Entry(entry) => {
+            counts.entries += 1;
+            if counts.entries > elastos_frame_rules::MAX_ENTRIES {
+                return Err(BusError::Invalid("a document has at most 1 entry".into()));
+            }
+            if let Some(why) = elastos_frame_rules::action_refusal(&entry.action) {
+                return Err(BusError::Invalid(why.into()));
+            }
+            if !counts.actions.insert(entry.action.clone()) {
+                return Err(BusError::Invalid(
+                    "actions are unique within a frame".into(),
+                ));
+            }
+            count_text(&entry.action, counts)?;
+            count_text(&entry.label, counts)?;
+            if let Some(why) = elastos_frame_rules::entry_refusal(0, 0, true, false, &entry.value) {
+                return Err(BusError::Invalid(why.into()));
+            }
+            counts.text += entry.value.len();
+            if counts.text > MAX_DOCUMENT_BYTES {
+                return Err(BusError::Invalid(format!("size cap {MAX_DOCUMENT_BYTES}")));
+            }
+            Ok(Node::Entry {
+                action: entry.action.clone(),
+                label: entry.label.clone(),
+                value: entry.value.clone(),
+            })
+        }
         Block::Button(button) => check_button(state, button, counts),
         Block::Rule => Ok(Node::Rule),
         Block::Image(image) => {
@@ -334,7 +377,8 @@ fn check_button(state: &HostState, button: &Button, counts: &mut Counts) -> Resu
             "actions are unique within a frame".into(),
         ));
     }
-    if counts.actions.len() > elastos_frame_rules::MAX_BUTTONS {
+    counts.buttons += 1;
+    if counts.buttons > elastos_frame_rules::MAX_BUTTONS {
         return Err(BusError::Invalid("a document has at most 8 buttons".into()));
     }
     count_text(&button.action, counts)?;
@@ -427,4 +471,71 @@ fn image_grant(state: &HostState, id: &str) -> Result<String, BusError> {
         });
     }
     Ok(found.expect("a grant that passed").resource.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elastos::bus::ui::Entry;
+
+    fn entry(value: String) -> Block {
+        Block::Entry(Entry {
+            action: "edit".into(),
+            label: "Text".into(),
+            value,
+        })
+    }
+
+    #[test]
+    fn entry_keeps_long_values_and_shares_actions_with_eight_buttons() {
+        let mut blocks = vec![entry("é".repeat(1001))];
+        blocks.extend((0..elastos_frame_rules::MAX_BUTTONS).map(|i| {
+            Block::Button(Button {
+                action: format!("b{i}"),
+                label: Vec::new(),
+                grant: None,
+            })
+        }));
+        let state = HostState::default();
+        let frame = check_document(&state, &blocks).unwrap();
+        assert!(matches!(&frame.nodes[0], Node::Entry { value, .. } if value == &"é".repeat(1001)));
+        let answer: serde_json::Value = serde_json::from_slice(&wire_answer(&frame)).unwrap();
+        assert_eq!(answer["nodes"][0]["kind"], "entry");
+        blocks.push(Block::Button(Button {
+            action: "edit".into(),
+            label: Vec::new(),
+            grant: None,
+        }));
+        assert!(
+            matches!(check_document(&state, &blocks), Err(BusError::Invalid(why)) if why == "actions are unique within a frame")
+        );
+    }
+
+    #[test]
+    fn entry_refuses_a_second_entry_controls_and_document_overflow() {
+        let state = HostState::default();
+        for blocks in [
+            vec![
+                entry(String::new()),
+                Block::Entry(Entry {
+                    action: "other".into(),
+                    label: String::new(),
+                    value: String::new(),
+                }),
+            ],
+            vec![entry("bad\0".into())],
+            vec![entry("x".repeat(elastos_frame_rules::MAX_ENTRY_BYTES + 1))],
+            vec![entry("x".repeat(elastos_frame_rules::MAX_ENTRY_BYTES))],
+        ] {
+            assert!(matches!(
+                check_document(&state, &blocks),
+                Err(BusError::Invalid(_))
+            ));
+        }
+        assert!(check_document(
+            &state,
+            &[entry("x".repeat(MAX_DOCUMENT_BYTES - "editText".len()))]
+        )
+        .is_ok());
+    }
 }

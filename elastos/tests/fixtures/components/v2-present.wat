@@ -47,6 +47,8 @@
     (export "image" (type $image (eq $image-record)))
     (type $button-record (record (field "action" string) (field "label" $spans) (field "grant" (option string))))
     (export "button" (type $button (eq $button-record)))
+    (type $entry-record (record (field "action" string) (field "label" string) (field "value" string)))
+    (export "entry" (type $entry (eq $entry-record)))
     (type $nested-record (variant
       (case "heading" $heading) (case "paragraph" $spans) (case "code-block" string)
       (case "quote" $rows) (case "list" $nested-list) (case "rule") (case "image" $image) (case "button" $button)))
@@ -58,7 +60,7 @@
     (type $block-list (tuple bool $items))
     (type $block-record (variant
       (case "heading" $heading) (case "paragraph" $spans) (case "code-block" string)
-      (case "quote" $rows) (case "list" $block-list) (case "rule") (case "image" $image) (case "button" $button)))
+      (case "quote" $rows) (case "list" $block-list) (case "rule") (case "image" $image) (case "button" $button) (case "entry" $entry)))
     (export "block" (type $block (eq $block-record)))
     (type $document (list $block))
     (export "bus-error" (type $ui-error (eq $error)))

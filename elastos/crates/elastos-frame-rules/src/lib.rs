@@ -1,6 +1,8 @@
 //! Grant and text rules for one typed document. The Runtime and the proof host
 //! both call these. This crate has no runtime, server, or wasmtime dependency.
 
+pub const MAX_ENTRIES: usize = 1;
+pub const MAX_ENTRY_BYTES: usize = MAX_DOCUMENT_BYTES;
 pub const MAX_BUTTONS: usize = 8;
 pub const MAX_ACTION_BYTES: usize = 64;
 
@@ -94,6 +96,29 @@ pub fn press_refusal(
     None
 }
 
+/// Checks text against the current declared entry while the frame lock is held.
+pub fn entry_refusal(
+    revision: u64,
+    current: u64,
+    declared: bool,
+    entered: bool,
+    text: &str,
+) -> Option<&'static str> {
+    if revision != current {
+        return Some("the frame revision is stale");
+    }
+    if !declared {
+        return Some("the frame does not declare this entry");
+    }
+    if entered {
+        return Some("the entry was already entered");
+    }
+    if text.len() > MAX_ENTRY_BYTES {
+        return Some("the entry is too large");
+    }
+    control_refusal(text)
+}
+
 /// A button needs a held, unexpired grant when it declares one.
 /// This checks grant ownership, without conferring an operation's authority.
 pub fn grant_refusal(
@@ -177,6 +202,34 @@ pub fn read_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_refusal_checks_each_boundary() {
+        let max = "x".repeat(MAX_ENTRY_BYTES);
+        assert_eq!(entry_refusal(2, 2, true, false, &max), None);
+        assert_eq!(entry_refusal(2, 2, true, false, "\n\tété"), None);
+        for (revision, declared, entered, text, why) in [
+            (1, true, false, "ok", "the frame revision is stale"),
+            (
+                2,
+                false,
+                false,
+                "ok",
+                "the frame does not declare this entry",
+            ),
+            (2, true, true, "ok", "the entry was already entered"),
+            (2, true, false, "\0", CONTROL),
+        ] {
+            assert_eq!(
+                entry_refusal(revision, 2, declared, entered, text),
+                Some(why)
+            );
+        }
+        assert_eq!(
+            entry_refusal(2, 2, true, false, &(max + "x")),
+            Some("the entry is too large")
+        );
+    }
 
     #[test]
     fn a_dropped_id_is_refused_even_when_a_stale_book_still_holds_it() {

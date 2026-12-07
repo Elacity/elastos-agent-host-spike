@@ -351,7 +351,7 @@ impl Room {
                 UiBlock::List((*ordered, out))
             }
             UiBlock::CodeBlock(text) => UiBlock::CodeBlock(self.text(text)),
-            UiBlock::Button(_) => {
+            UiBlock::Button(_) | UiBlock::Entry(_) => {
                 self.cut = true;
                 return None;
             }
@@ -412,6 +412,7 @@ fn as_nested(block: UiBlock) -> Nested {
                 })
                 .collect(),
         )),
+        UiBlock::Entry(_) => unreachable!("the read-only fitter removes entries before nesting"),
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Rule => Nested::Rule,
         UiBlock::Image(v) => Nested::Image(v),
@@ -659,6 +660,7 @@ mod tests {
             UiBlock::CodeBlock(t) => t.len(),
             UiBlock::Image(i) => i.alt.len(),
             UiBlock::Button(b) => b.action.len() + b.label.iter().map(span_len).sum::<usize>(),
+            UiBlock::Entry(entry) => entry.action.len() + entry.label.len() + entry.value.len(),
             Rule => 0,
         }
     }
@@ -747,6 +749,10 @@ mod tests {
                                     }
                                 }
                             }
+                        }
+                        UiBlock::Entry(entry) => {
+                            out.push_str(&entry.label);
+                            out.push_str(&entry.value);
                         }
                         UiBlock::CodeBlock(t) => out.push_str(t),
                         UiBlock::Image(i) => out.push_str(&i.alt),

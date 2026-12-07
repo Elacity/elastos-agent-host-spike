@@ -114,6 +114,11 @@ fn node_value(node: &Node) -> serde_json::Value {
         } => {
             serde_json::json!({ "kind":"button", "action":action, "spans":pieces_value(spans), "disabled":disabled })
         }
+        Node::Entry {
+            action,
+            label,
+            value,
+        } => serde_json::json!({"kind":"entry", "action":action, "label":label, "value":value}),
         Node::Rule => serde_json::json!({ "kind": "rule" }),
         Node::Image { resource, alt, .. } => serde_json::json!({
             "kind": "image",
@@ -142,6 +147,7 @@ fn node_line(node: &Node) -> String {
         Node::Button { spans, .. } | Node::Heading { spans, .. } | Node::Paragraph { spans } => {
             piece_text(spans)
         }
+        Node::Entry { label, value, .. } => format!("{label}{value}"),
         Node::Code { text } => text.clone(),
         Node::Quote { paragraphs } => paragraphs
             .iter()
