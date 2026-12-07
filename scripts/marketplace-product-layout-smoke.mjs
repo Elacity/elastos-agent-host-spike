@@ -913,7 +913,21 @@ function startServer() {
       ],
     },
   };
+  // Every 500 the fixture answers, whatever path sends it, so the run can
+  // name exactly which requests failed on purpose.
+  const served500 = [];
   const server = createServer(async (request, response) => {
+    const writeHead = response.writeHead.bind(response);
+    response.writeHead = (status, ...rest) => {
+      if (status === 500) {
+        served500.push({
+          path: new URL(request.url, "http://localhost").pathname,
+          method: request.method,
+          token: String(request.headers["x-elastos-home-token"] || ""),
+        });
+      }
+      return writeHead(status, ...rest);
+    };
     try {
       const url = new URL(request.url, "http://localhost");
       if (request.method === "OPTIONS") {
@@ -1657,7 +1671,7 @@ function startServer() {
       response.end(error.stack || String(error));
     }
   });
-  return { notFoundPaths, requestLog, server, state };
+  return { notFoundPaths, requestLog, served500, server, state };
 }
 
 async function waitForMarketplaceFrame(page) {
@@ -2314,11 +2328,13 @@ async function runCardAccessRetryScenario(browser, port, state, requestLog) {
 }
 
 async function run() {
-  const { notFoundPaths, requestLog, server, state } = startServer();
+  const { notFoundPaths, requestLog, served500, server, state } = startServer();
   const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const pageErrors = [];
   const consoleErrors = [];
+  // The resource each console 500 names (its location), in the same order.
+  const console500Sources = [];
   const nonOkResponses = [];
   const requestFailures = [];
   try {
@@ -2338,6 +2354,7 @@ async function run() {
     page.on("console", (message) => {
       if (message.type() === "error") {
         consoleErrors.push(message.text());
+        if (message.text().includes("status of 500 ")) console500Sources.push(message.location()?.url || "");
       }
     });
     page.on("response", async (response) => {
@@ -4383,10 +4400,31 @@ async function run() {
     const unexpectedConsoleErrors = consoleErrors.filter(
       (entry) => entry !== expectedConsoleError && entry !== expectedMetadataMiss && !expectedListingRefusals.includes(entry),
     );
+    // The fixture answers exactly two 500s in the whole run, the two
+    // deliberate failures, and the browser receives exactly those two (the
+    // network check above). Chromium's console can report one failed load
+    // twice: seen once in about 60 loaded runs, the media failure was
+    // answered once by the fixture, seen as one response by Playwright, and
+    // still logged twice, the second line arriving as the next page's frames
+    // attached. So the console is held to the same two requests by the
+    // resource each 500 line names, not by its line count.
+    const deliberate500Urls = [
+      `http://127.0.0.1:${port}/api/capsules/catalog`,
+      `http://127.0.0.1:${port}/api/provider/object/list_runtime_custody`,
+    ];
     assert(
-      consoleErrors.filter((entry) => entry === expectedConsoleError).length === 2,
+      served500.length === 2
+        && served500.some((entry) => entry.path === "/api/capsules/catalog" && entry.method === "GET" && entry.token === errorToken)
+        && served500.some((entry) => entry.path === "/api/provider/object/list_runtime_custody" && entry.method === "POST" && entry.token === mediaErrorToken),
+      "The fixture must answer 500 only to the deliberate catalog and media failures, once each",
+      served500,
+    );
+    assert(
+      consoleErrors.filter((entry) => entry === expectedConsoleError).length === console500Sources.length
+        && console500Sources.every((source) => deliberate500Urls.includes(source))
+        && deliberate500Urls.every((source) => console500Sources.includes(source)),
       "Marketplace layout smoke must see only the deliberate catalog and media fixture console errors",
-      consoleErrors,
+      { consoleErrors, console500Sources },
     );
     assert(unexpectedConsoleErrors.length === 0, "Marketplace layout smoke saw console errors", unexpectedConsoleErrors);
     // A person can leave the shelf while its documents are still arriving, and
