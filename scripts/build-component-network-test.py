@@ -235,6 +235,13 @@ else:
                     parity.subprocess, "check_output", side_effect=output):
                 with self.assertRaisesRegex(AssertionError, "unexpected Documents identity"):
                     parity.main()
+                # A reviewed digest alone cannot waive the recorded byte length.
+                import hashlib
+                digest = hashlib.sha256(b"unexpected identical component").hexdigest()
+                with patch.object(sys, "argv", ["parity", "--runtime", str(runtime),
+                        "--expected-sha256", digest, "--expected-bytes", "131098"]):
+                    with self.assertRaisesRegex(AssertionError, "unexpected Documents size"):
+                        parity.main()
 
     def test_all_cargo_calls_inherit_policy(self):
         source = (ROOT / "scripts/build-component-capsule.sh").read_text()

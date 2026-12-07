@@ -2510,7 +2510,7 @@ fail("unexpected cargo command " + command)
             let dep = checkout.join("deps/dep");
             std::fs::create_dir_all(&app)?;
             std::fs::create_dir_all(&dep)?;
-            std::fs::write(app.join("Cargo.toml"), "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\n[profile.release]\nopt-level='s'\n")?;
+            std::fs::write(app.join("Cargo.toml"), "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\n[profile.release]\nopt-level='s'\nlto=true\ncodegen-units=1\nstrip=true\npanic='abort'\n")?;
             std::fs::write(app.join("Cargo.lock"), "version = 4\n")?;
             std::fs::write(
                 dep.join("Cargo.toml"),
@@ -2538,10 +2538,11 @@ fail("unexpected cargo command " + command)
                 manifest["workspace"]["exclude"][0].as_str(),
                 Some("deps/dep")
             );
-            assert_eq!(
-                manifest["profile"]["release"]["opt-level"].as_str(),
-                Some("s")
-            );
+            let original: toml::Value =
+                toml::from_str(&std::fs::read_to_string(app.join("Cargo.toml"))?)?;
+            // Workspace promotion preserves every release setting, including
+            // Documents' LTO, stripping, codegen units, and panic behavior.
+            assert_eq!(manifest.get("profile"), original.get("profile"));
             assert_eq!(
                 std::fs::read(staged.join("Cargo.lock"))?,
                 std::fs::read(app.join("Cargo.lock"))?

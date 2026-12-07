@@ -16,9 +16,10 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-# Pin the starting candidate's bytes on its recorded compiler. Owner acceptance
-# of this identity is a separate release gate; another host supplies its reviewed pin.
-STARTING_CANDIDATE_SHA256 = "c65d302eac4a954510fe5e7000c8b162ce7f8d582a0cfdc2a3e09426a81ee80c"
+# Accepted staged identity: one workspace root makes local Cargo SourceIds
+# checkout-relative. The former package-root build hashed external path deps.
+ACCEPTED_DOCUMENTS_SHA256 = "c65d302eac4a954510fe5e7000c8b162ce7f8d582a0cfdc2a3e09426a81ee80c"
+ACCEPTED_DOCUMENTS_BYTES = 131098
 BASELINE_RUSTC = "rustc 1.95.0 (59807616e 2026-04-14)"
 BASELINE_HOST = "host: aarch64-apple-darwin"
 
@@ -28,14 +29,21 @@ def main():
     parser.add_argument("--runtime", type=Path, default=ROOT / "elastos/target/debug/elastos")
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--expected-sha256", help="Reviewed Documents identity for another compiler/host")
+    parser.add_argument("--expected-bytes", type=int, help="Reviewed Documents byte length for another compiler/host")
     args = parser.parse_args()
+    if (args.expected_sha256 is None) != (args.expected_bytes is None):
+        parser.error("supply both --expected-sha256 and --expected-bytes")
+    if args.expected_bytes is not None and args.expected_bytes <= 0:
+        parser.error("--expected-bytes must be positive")
     compiler = subprocess.check_output(["rustc", "--version", "--verbose"], text=True,
                                        env=dict(os.environ, RUSTUP_AUTO_INSTALL="0"))
     expected = args.expected_sha256
+    expected_bytes = args.expected_bytes
     if expected is None:
         assert compiler.splitlines()[0] == BASELINE_RUSTC and BASELINE_HOST in compiler.splitlines(), (
-            "this compiler needs a reviewed --expected-sha256 baseline")
-        expected = STARTING_CANDIDATE_SHA256
+            "this compiler needs reviewed --expected-sha256 and --expected-bytes baselines")
+        expected = ACCEPTED_DOCUMENTS_SHA256
+        expected_bytes = ACCEPTED_DOCUMENTS_BYTES
     if len(expected) != 64 or any(ch not in "0123456789abcdef" for ch in expected):
         parser.error("--expected-sha256 must be a lowercase SHA-256 digest")
     runtime = args.runtime.resolve(strict=True)
@@ -74,17 +82,19 @@ def main():
                 result = subprocess.run(command, cwd=checkout, env=env, capture_output=True, check=False)
                 if args.evidence:
                     args.evidence.mkdir(parents=True, exist_ok=True)
-                    (args.evidence / f"{name}-r5c.log").write_bytes(result.stdout + result.stderr)
+                    (args.evidence / f"{name}.log").write_bytes(result.stdout + result.stderr)
                 assert result.returncode == 0, (name, result.stderr.decode(errors="replace"))
                 data = component.read_bytes()
                 for path in (checkout, checkout.resolve()):
                     assert str(path).encode() not in data, f"{name} leaked {path}"
                 hashes[name] = hashlib.sha256(data).hexdigest()
                 assert hashes[name] == expected, ("unexpected Documents identity", name, hashes[name], expected)
+                assert len(data) == expected_bytes, ("unexpected Documents size", name, len(data), expected_bytes)
                 receipts.append({"name": name, "command": command, "sha256": hashes[name],
-                                 "expected_sha256": expected, "rustc": compiler, "bytes": len(data)})
+                                 "expected_sha256": expected, "expected_bytes": expected_bytes,
+                                 "rustc": compiler, "bytes": len(data)})
                 if args.evidence:
-                    (args.evidence / f"documents-{name}-r5c.component.wasm").write_bytes(data)
+                    (args.evidence / f"documents-{name}.component.wasm").write_bytes(data)
             finally:
                 if previous is None:
                     component.unlink(missing_ok=True)
@@ -92,7 +102,7 @@ def main():
                     component.write_bytes(previous)
         assert len(set(hashes.values())) == 1, hashes
         if args.evidence:
-            (args.evidence / "parity-r5c.json").write_text(json.dumps(receipts, indent=2) + "\n")
+            (args.evidence / "parity.json").write_text(json.dumps(receipts, indent=2) + "\n")
         print(json.dumps(hashes, indent=2))
 
 

@@ -10702,57 +10702,92 @@ pub(crate) mod tests {
         }
     }
 
-    /// Lima's host toolchain compiles these tests and does not install the
-    /// guest target. A Mac toolchain already has it. The build uses that
-    /// same sysroot, in its own directories, so the host test compile is left
-    /// alone.
+    /// Build once per test process, then give each launch test its own bytes.
+    /// Cargo verifies the CLI against the current sources before it is selected
+    /// as the staging builder; inherited Runtime paths cannot select old code.
     #[cfg(unix)]
     fn build_documents_component(source: &Path, out_dir: &Path) {
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let sysroot = std::process::Command::new("rustc")
-            .args(["--print", "sysroot"])
-            .current_dir(&repo)
-            .output()
-            .expect("rustc prints its sysroot");
-        assert!(
-            sysroot.status.success(),
-            "rustc --print sysroot failed: {}",
-            String::from_utf8_lossy(&sysroot.stderr)
-        );
-        let root = String::from_utf8_lossy(&sysroot.stdout);
-        let root = root.trim();
-        let installed = Path::new(root)
-            .join("lib/rustlib/wasm32-unknown-unknown")
-            .is_dir();
-        if !installed {
-            let added = std::process::Command::new("rustup")
-                .args(["target", "add", "wasm32-unknown-unknown"])
+        static COMPONENT: std::sync::OnceLock<(String, Vec<u8>)> = std::sync::OnceLock::new();
+        let (entrypoint, bytes) = COMPONENT.get_or_init(|| {
+            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+            let sysroot = std::process::Command::new("rustc")
+                .args(["--print", "sysroot"])
                 .current_dir(&repo)
                 .output()
-                .expect("rustup target add");
+                .expect("rustc prints its sysroot");
             assert!(
-                added.status.success(),
-                "wasm32-unknown-unknown is missing from {root} and rustup could not add it\n{}",
-                String::from_utf8_lossy(&added.stderr)
+                sysroot.status.success(),
+                "rustc --print sysroot failed: {}",
+                String::from_utf8_lossy(&sysroot.stderr)
             );
-        }
-        let output = std::process::Command::new("bash")
-            .arg(source.join("../../scripts/build-component-capsule.sh"))
-            .arg(source)
-            .current_dir(&repo)
-            .env("COMPONENT_CAPSULE_OUT_DIR", out_dir)
-            .env("CARGO_TARGET_DIR", out_dir.join("cargo-target"))
-            .env("CARGO_BUILD_BUILD_DIR", out_dir.join("cargo-build"))
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .env_remove("RUSTC")
-            .output()
-            .expect("start the Documents component build");
-        assert!(
-            output.status.success(),
-            "Documents component build failed\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+            let root = String::from_utf8_lossy(&sysroot.stdout);
+            let root = root.trim();
+            let installed = Path::new(root)
+                .join("lib/rustlib/wasm32-unknown-unknown")
+                .is_dir();
+            if !installed {
+                let added = std::process::Command::new("rustup")
+                    .args(["target", "add", "wasm32-unknown-unknown"])
+                    .current_dir(&repo)
+                    .output()
+                    .expect("rustup target add");
+                assert!(
+                    added.status.success(),
+                    "wasm32-unknown-unknown is missing from {root} and rustup could not add it\n{}",
+                    String::from_utf8_lossy(&added.stderr)
+                );
+            }
+            // Keep this Cargo child separate from the parent test command's
+            // build locks. OnceLock serializes both launch tests around it.
+            let build = tempfile::tempdir().unwrap();
+            let target = build.path().join("host-target");
+            let cli = std::process::Command::new(env!("CARGO"))
+                .args(["build", "--locked", "--bin", "elastos", "--manifest-path"])
+                .arg(repo.join("elastos/Cargo.toml"))
+                .current_dir(&repo)
+                .env("CARGO_TARGET_DIR", &target)
+                .env("CARGO_BUILD_TARGET_DIR", &target)
+                .env("CARGO_BUILD_BUILD_DIR", build.path().join("host-build"))
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env_remove("RUSTC")
+                .output()
+                .expect("verify the current Documents builder with Cargo");
+            assert!(
+                cli.status.success(),
+                "current Documents builder failed\n{}\n{}",
+                String::from_utf8_lossy(&cli.stdout),
+                String::from_utf8_lossy(&cli.stderr)
+            );
+            let output = std::process::Command::new("bash")
+                .arg(repo.join("scripts/build-component-capsule.sh"))
+                .arg(source)
+                .current_dir(&repo)
+                .env("RUNTIME", target.join("debug/elastos"))
+                .env_remove("ELASTOS")
+                .env("CARGO_BIN", env!("CARGO"))
+                .env_remove("RUSTC_BIN")
+                .env("COMPONENT_CAPSULE_OUT_DIR", build.path())
+                .env("CARGO_TARGET_DIR", build.path().join("cargo-target"))
+                .env("CARGO_BUILD_TARGET_DIR", build.path().join("cargo-target"))
+                .env("CARGO_BUILD_BUILD_DIR", build.path().join("cargo-build"))
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env_remove("RUSTC")
+                .output()
+                .expect("start the Documents component build");
+            assert!(
+                output.status.success(),
+                "Documents component build failed\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let manifest: CapsuleManifest =
+                serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap())
+                    .unwrap();
+            let bytes = std::fs::read(build.path().join(&manifest.entrypoint))
+                .expect("successful Documents builder writes the declared entrypoint");
+            (manifest.entrypoint, bytes)
+        });
+        std::fs::write(out_dir.join(entrypoint), bytes).unwrap();
     }
 
     /// Exercise the shipped guest against the real bridge and protected object
