@@ -1749,10 +1749,18 @@ async function releaseInstalledClock(page) {
 // The overdue re-check is a timer already due. Flushing it paints the card.
 // The minute after it stays in the future while the clock is held, so a slow
 // paint cannot add a second read. 15 s bounds the wait for that one read.
-async function waitForExactListingReads(page, read, expected, done) {
+//
+// The page repaints from a 0 ms timer (repaintAfterFinalityCheck). Playwright's
+// clock schedules a 0 ms timer set while it is firing another one at now + 1,
+// and runFor(0) never reaches that on a held clock: the read was counted but
+// the card never repainted. Once the read is in, step the held clock 1 ms at a
+// time. 15 s of polling is at most 750 ms of page time, far inside the 15 s
+// first re-check floor, so no further read can fall due.
+async function waitForExactListingReads(page, read, expected, done, describe = async () => "") {
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
-    await page.clock.runFor(0);
+    const before = read();
+    await page.clock.runFor(before === expected ? 1 : 0);
     const current = read();
     if (current > expected) {
       throw new Error(`listing reads reached ${current}, expected ${expected}`);
@@ -1762,7 +1770,7 @@ async function waitForExactListingReads(page, read, expected, done) {
     }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  throw new Error(`listing reads stayed ${read()}, expected ${expected}`);
+  throw new Error(`listing reads stayed ${read()}, expected ${expected}; page: ${await describe().catch((error) => String(error))}`);
 }
 
 async function assertNoHorizontalOverflow(frame, label) {
@@ -2046,6 +2054,9 @@ async function assertModelsPhone(page, frame) {
 // on a held clock, so nothing here moves the main page's counts.
 async function runFinalityScenario(browser, port, state, requestLog, notFoundPaths) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  // Holds the pressed card's background access read; released below, and on
+  // failure, so the fixture never keeps a request open.
+  let pressedReadHold = null;
   const notFoundBefore = notFoundPaths.length;
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error?.stack || String(error)));
@@ -2109,6 +2120,13 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
 
     // Final at ready_at: the one re-check there enables Buy.
     scenario.finality.set(finalityKey(finalityFreshItem), { final: true });
+    // The jump to ready_at also ages the pressed card's own access answer
+    // past ACCESS_SETTLED_TTL_MS (5 min), so the repaint after the re-check
+    // reads it once more in the background. The fixture holds that read, so
+    // the test can see the card repaint from its answer (below).
+    const pressedReadsAtLoad = listingReads(finalityPressedItem);
+    pressedReadHold = createBarrier();
+    scenario.finality.set(finalityKey(finalityPressedItem), { final: true, barrier: pressedReadHold });
     await page.clock.fastForward(245_000);
     await frame.waitForFunction(
       (id) => document.querySelector(`[data-id="${id}"] [data-action="buy-listing"]`) !== null,
@@ -2120,6 +2138,35 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
       "The re-check at ready_at enables Buy and drops the note",
       { reads: listingReads(finalityFreshItem), after },
     );
+    // The pressed card's background read must be answered and painted before
+    // Runtime starts answering `pending_finality` for it: a read that arrives
+    // after that takes the pending answer and removes the Buy before it is
+    // pressed. Refreshing a card that is already available sets no busy or
+    // disabled state, so the Buy on screen cannot say whether that answer has
+    // been painted. Wait until the fixture holds the read, take the Buy the
+    // card shows now, release the read, and wait for its repaint to replace
+    // that Buy with exactly one fresh one. Done before the next minute jump,
+    // so the held read never reaches its own 40 s deadline.
+    const pressedBuy = card(frame, finalityPressedItem)
+      .locator('button[data-action="buy-listing"]:enabled:not([aria-busy="true"])');
+    await waitForExactListingReads(
+      page,
+      () => listingReads(finalityPressedItem),
+      pressedReadsAtLoad + 1,
+      async () => (await pressedBuy.count()) === 1,
+      async () => JSON.stringify(await cardState(frame, finalityPressedItem)),
+    );
+    const heldBuy = await pressedBuy.elementHandle();
+    pressedReadHold.release();
+    await waitForExactListingReads(
+      page,
+      () => listingReads(finalityPressedItem),
+      pressedReadsAtLoad + 1,
+      async () => !(await heldBuy.evaluate((node) => node.isConnected)) && (await pressedBuy.count()) === 1,
+      async () => JSON.stringify(await cardState(frame, finalityPressedItem)),
+    );
+    await heldBuy.dispose();
+
     // Stay within the settled access TTL. A later background access refresh
     // is independent of the finality watch and can replace these buttons.
     await page.clock.fastForward(60_000);
@@ -2128,7 +2175,6 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
     // A press Runtime answers `pending_finality`: the person reads why, and
     // the card waits from then on.
     const pageNow = Math.floor((await frame.evaluate(() => Date.now())) / 1000);
-    const pressedBuy = card(frame, finalityPressedItem).locator('button[data-action="buy-listing"]:enabled');
     await pressedBuy.waitFor({ state: "visible" });
     const pressedReadsBefore = listingReads(finalityPressedItem);
     scenario.finality.set(finalityKey(finalityPressedItem), { readyAt: pageNow + 600 });
@@ -2185,6 +2231,7 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
         pressedListingReads,
         pressedReadsAfter + 1,
         () => pressedNote("Confirming on Base · ready in about 2 min"),
+        async () => JSON.stringify(await cardState(frame, finalityPressedItem)),
       );
       assert(pressedListingReads() === pressedReadsAfter + 1,
         "Back in sight, the overdue re-check runs once");
@@ -2205,6 +2252,7 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
           (id) => document.querySelector(`[data-id="${id}"] [data-action="buy-listing"]`) !== null,
           pressedCard,
         ),
+        async () => JSON.stringify(await cardState(frame, finalityPressedItem)),
       );
       assert(pressedListingReads() === pressedReadsAfter + 2, "Shown again, the overdue re-check runs once");
     } finally {
@@ -2217,6 +2265,7 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
       notFoundPaths.slice(notFoundBefore),
     );
   } finally {
+    pressedReadHold?.release();
     await page.close();
   }
 }

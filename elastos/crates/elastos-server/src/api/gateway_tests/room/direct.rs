@@ -117,37 +117,38 @@ async fn wait_for_direct_peer_ready(
     peer: &crate::collaboration_discovery_runtime::tests::DirectGatewayPeerFixture,
     remote_node: &crate::carrier::CarrierNode,
 ) {
-    // Probe over the same plane the delivery path uses: the fixture's local
-    // node endpoint plus an explicitly seeded remote address. Dialing a bare
-    // endpoint id from a fresh anonymous endpoint would depend on live
-    // mDNS/DNS discovery, which is a different resolution plane than the
-    // code under test.
-    use iroh::Watcher as _;
-    let remote_addr = remote_node.endpoint.watch_addr().get();
+    // Use delivery's bare peer-id lookup and FileHandler stream path. A
+    // transport handshake alone does not prove the peer can answer a stream.
+    let remote_addr =
+        crate::carrier::tests::wait_for_direct_endpoint_addr(&remote_node.endpoint).await;
     peer._local_node
         .memory_lookup
-        .add_endpoint_info(remote_addr.clone());
+        .set_endpoint_info(remote_addr.clone());
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let provider_ready = peer.remote_registry.schemes().await.iter().any(|scheme| {
                 scheme == crate::collaboration_direct_messages::DIRECT_MESSAGE_PROVIDER_SCHEME
             });
-            if provider_ready
-                && crate::carrier::CarrierClient::connect_known_endpoint(
+            if provider_ready {
+                let stream_ready = match crate::carrier::CarrierClient::connect_resolved_peer(
                     &peer._local_node.endpoint,
-                    remote_addr.clone(),
+                    remote_addr.id,
                     1,
                 )
                 .await
-                .is_ok()
-            {
-                return;
+                {
+                    Ok(client) => client.release_head().await.is_ok(),
+                    Err(_) => false,
+                };
+                if stream_ready {
+                    return;
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("direct Carrier peer/provider readiness deadline exceeded");
+    .expect("direct peer readiness exceeded 10s: provider/peer-id lookup/FileHandler round trip");
 }
 
 async fn direct_send(
@@ -167,6 +168,39 @@ async fn direct_send(
         .unwrap();
     let status = response.status();
     (status, json_response(response).await)
+}
+
+// Repeating the same request keeps its durable envelope and receipt identity.
+// A ready stream can still hit delivery's bounded wait under concurrent load.
+async fn direct_send_settled(
+    fixture: &DirectApiRouteFixture,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut attempts = 0;
+    let mut last = None;
+    loop {
+        attempts += 1;
+        let response = tokio::time::timeout_at(deadline, direct_send(fixture, body.clone()))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "direct send exceeded 15s after {attempts} attempts; last response: {last:?}"
+                )
+            });
+        if response != (StatusCode::ACCEPTED, json!({"status":"pending"})) {
+            return response;
+        }
+        last = Some(response);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "direct send exceeded 15s after {attempts} attempts; last response: {last:?}"
+        );
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(100)),
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -319,7 +353,7 @@ async fn direct_api_auth_list_and_message_projection_are_bounded_and_redacted() 
         "conversation_id": fixture.peer.conversation_id,
         "text": "verified delivery"
     });
-    let (status, body) = direct_send(&fixture, settled_send.clone()).await;
+    let (status, body) = direct_send_settled(&fixture, settled_send.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"status":"receipt_settled"}));
     let retained_records = direct
@@ -471,7 +505,7 @@ async fn direct_api_send_is_strict_idempotent_and_contact_gated() {
         "conversation_id":conversation_id,
         "text":"hello"
     });
-    let (status, body) = direct_send(&fixture, exact.clone()).await;
+    let (status, body) = direct_send_settled(&fixture, exact.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"status":"receipt_settled"}));
     let first_records = direct
@@ -597,7 +631,7 @@ async fn direct_api_pending_retry_settles_the_same_durable_envelope() {
     let exact_envelope = pending[0].envelope_bytes.clone();
 
     let remote_did = crate::crypto::encode_signing_key_did(&fixture.peer.remote_key);
-    let restarted = crate::carrier::start_carrier_node_with_registry(
+    let restarted = crate::carrier::start_isolated_carrier_node_with_registry(
         &fixture.peer.remote_key,
         &remote_did,
         fixture.dir.path().join("direct-api-remote-restarted"),
@@ -606,10 +640,24 @@ async fn direct_api_pending_retry_settles_the_same_durable_envelope() {
     .await
     .unwrap();
     wait_for_direct_peer_ready(&fixture.peer, &restarted).await;
-    direct
-        .retry_pending(&local_profile_did, crate::auth::now_ts())
-        .await
-        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            match direct
+                .retry_pending(&local_profile_did, crate::auth::now_ts())
+                .await
+            {
+                Ok(()) => break,
+                Err(error)
+                    if error.to_string() == "collaboration delivery transport is unavailable" =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                Err(error) => panic!("retry_pending did not settle: {error:#}"),
+            }
+        }
+    })
+    .await
+    .expect("direct retry_pending did not settle within 30s");
     let settled = direct
         .records_for_test(&local_profile_did, crate::auth::now_ts())
         .unwrap();
