@@ -1066,6 +1066,44 @@ class ReleasePolicyTests(unittest.TestCase):
                         for command in builds[1:]:
                             self.assertEqual(command[2], [mode, "--locked", "--release", "--target", target])
 
+    def test_musl_check_linux_compiles_inside_the_test_elastos_memory_cap(self):
+        # Run 47819202349 lost the 16 GB hosted runner in this job's elastos-server lib-test
+        # compile, the rustc test-elastos caps. Its fence is test-elastos's, step for step,
+        # less the move of a compile cache daemon this job does not run.
+        def named(job, name):
+            found = [step for step in steps(job) if step.startswith(f"name: {name}\n")]
+            self.assertEqual(len(found), 1, (job, name))
+            # Comments between steps belong to neither step.
+            return re.sub(r"(?m)^      #[^\n]*\n", "", found[0]).rstrip("\n") + "\n"
+
+        cap = "cap Rust compile memory below the runner's"
+        report = "report Rust compile memory after every compile"
+        remove = "remove the lib-test swap"
+        join = ('          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee '
+                '"$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi\n')
+        daemon = re.compile(r"(?ms)^          # The sccache daemon .*?^          fi\n")
+        elastos_cap = named("test-elastos", cap)
+        self.assertEqual(len(daemon.findall(elastos_cap)), 1)
+        self.assertEqual(named("musl-check-linux", cap), daemon.sub("", elastos_cap))
+        for name in (report, remove):
+            self.assertEqual(named("musl-check-linux", name), named("test-elastos", name), name)
+        self.assertEqual(named("musl-check-linux", "check native musl release crates"),
+                         "name: check native musl release crates\n        timeout-minutes: 30\n        run: |\n"
+                         + join + "          bash scripts/check-release-musl.sh x86_64-unknown-linux-musl\n")
+        self.assertEqual(named("musl-check-linux", "start musl helpers under the fence"),
+                         "name: start musl helpers under the fence\n"
+                         "        # 40, not 30: the arm64 twin takes 24 minutes uncapped, and swapping slows the\n"
+                         "        # capped lib-test compile.\n"
+                         "        timeout-minutes: 40\n        run: |\n"
+                         + join + "          bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl\n")
+        # The cap goes on after the toolchain install and before the first compile; the job
+        # ends with the report and then the swap removal.
+        order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("musl-check-linux")
+                 if step.startswith("name: ")]
+        self.assertEqual(order[order.index("install the musl toolchain"):],
+                         ["install the musl toolchain", cap, "check native musl release crates",
+                          "start musl helpers under the fence", report, remove])
+
     def test_source_home_missing_linux_engine_bundle_refuses_before_tools_or_writes(self):
         for arch, platform, variable in (("x86_64", "linux-amd64", "ELASTOS_LLAMA_AMD64_BUNDLE"),
                                           ("aarch64", "linux-arm64", "ELASTOS_LLAMA_ARM64_BUNDLE")):
@@ -1299,7 +1337,8 @@ class ReleasePolicyTests(unittest.TestCase):
         for job in UNIT_CACHE_JOBS:
             setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
             self.assertEqual(field(setup, "if"), "env.CI_USE_CACHE == 'true'")
-            self.assertLess(JOBS[job].index(setup), JOBS[job].index("run: cargo")
+            # The first Cargo command, on a run: line or inside a run block.
+            self.assertLess(JOBS[job].index(setup), re.search(r"(?m)^ +(?:run: )?cargo ", JOBS[job]).start()
                             if job != "test-capsules" else JOBS[job].index("name: lint and test"))
             self.assertIn("run: sccache --show-stats", JOBS[job])
         uncached = SOURCE.split("\njobs:\n", 1)[0] + "\n".join(
