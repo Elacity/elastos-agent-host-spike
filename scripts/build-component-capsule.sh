@@ -1,28 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CALLER_DIR="$PWD"
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-RAW_ROOT="$ROOT"
-ROOT="$(cd "$ROOT" && pwd -P)"
-CARGO_BIN="${CARGO_BIN:-cargo}"
-RUSTC_BIN="${RUSTC_BIN:-rustc}"
-CAPSULE_DIR="${1:-}"
-
-if [[ -z "$CAPSULE_DIR" ]]; then
-    echo "usage: $0 <capsule-directory>" >&2
-    exit 2
-fi
-
-CAPSULE_DIR="$(cd "$CAPSULE_DIR" && pwd)"
-RAW_CAPSULE_DIR="$CAPSULE_DIR"
-CAPSULE_DIR="$(cd "$CAPSULE_DIR" && pwd -P)"
-MANIFEST="$CAPSULE_DIR/capsule.json"
-CARGO_MANIFEST="$CAPSULE_DIR/Cargo.toml"
-[[ -f "$CARGO_MANIFEST" ]] || { echo "missing $CARGO_MANIFEST" >&2; exit 1; }
-[[ -f "$MANIFEST" ]] || { echo "missing $MANIFEST" >&2; exit 1; }
-
-BUILD_META="$(python3 - "$MANIFEST" "$ROOT" <<'PY'
+read_build_meta() {
+    python3 - "$MANIFEST" "$ROOT" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -60,15 +40,10 @@ if declared != wit_hash:
 print(f"{entrypoint}\t{contract}")
 
 PY
-)"
-ENTRYPOINT="${BUILD_META%%$'\t'*}"
-BUS_CONTRACT="${BUILD_META#*$'\t'}"
-
-# Resolve caller-owned paths before the Bus v2 build enters its source workspace.
-caller_path() {
-    case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$CALLER_DIR" "$1" ;; esac
 }
-BUILD_HOME="$(python3 - <<'PYHOME'
+
+resolve_build_home() {
+    python3 - <<'PYHOME'
 import os, pathlib, pwd
 for key in ("HOME", "CARGO_HOME"):
     os.environ.get(key, "").encode("utf-8", errors="strict")
@@ -77,78 +52,10 @@ if not home:
     raise SystemExit("HOME cannot be resolved")
 print(pathlib.Path(home).resolve())
 PYHOME
-)"
-if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
-    export HOME="$BUILD_HOME"
-    CARGO_HOME="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' \
-        "$(caller_path "${CARGO_HOME:-$BUILD_HOME/.cargo}")")"
-    export CARGO_HOME
-    for variable in CARGO_BIN RUSTC_BIN RUNTIME ELASTOS; do
-        value="${!variable:-}"
-        if [[ "$value" == */* ]]; then
-            printf -v "$variable" '%s' "$(caller_path "$value")"
-        fi
-    done
-    for variable in RUNTIME ELASTOS; do
-        if [[ "${!variable+x}" == x ]]; then
-            value="${!variable}"
-            [[ -n "$value" && -f "$value" && -x "$value" ]] || {
-                echo "$variable must name an executable builder" >&2; exit 1;
-            }
-        fi
-    done
-    for variable in COMPONENT_CAPSULE_OUT_DIR CARGO_TARGET_DIR; do
-        value="${!variable:-}"
-        if [[ -n "$value" ]]; then
-            printf -v "$variable" '%s' "$(caller_path "$value")"
-        fi
-    done
-fi
+}
 
-# Bus v1 callers select guest features through RUSTFLAGS. Bus v2 owns its flags.
-CALLER_RUSTFLAGS="${RUSTFLAGS:-}"
-# Reproducible builds own compiler controls and intermediates.
-unset RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
-    unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
-fi
-export RUSTUP_AUTO_INSTALL=0
-BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/elastos-component-build.XXXXXX")"
-BUILD_ROOT="$(cd "$BUILD_ROOT" && pwd -P)"
-trap 'rm -rf "$BUILD_ROOT"' EXIT
-
-"$CARGO_BIN" metadata \
-    --no-deps \
-    --format-version 1 \
-    --manifest-path "$CARGO_MANIFEST" > "$BUILD_ROOT/metadata.json"
-TARGET_NAME="$(python3 -c '
-import json
-import pathlib
-import sys
-
-manifest = pathlib.Path(sys.argv[1]).resolve()
-packages = [
-    package
-    for package in json.load(sys.stdin)["packages"]
-    if pathlib.Path(package["manifest_path"]).resolve() == manifest
-]
-if len(packages) != 1:
-    raise SystemExit("component Cargo package not found in metadata")
-targets = [
-    target for target in packages[0]["targets"] if "cdylib" in target["crate_types"]
-]
-if len(targets) != 1:
-    raise SystemExit("component crate must expose exactly one cdylib target")
-print(targets[0]["name"].replace("-", "_"))
-' "$CARGO_MANIFEST" < "$BUILD_ROOT/metadata.json")"
-
-TARGET="wasm32-unknown-unknown"
-STAGED_CAPSULE_DIR="$CAPSULE_DIR"
-if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
-    "$CARGO_BIN" metadata --locked --filter-platform "$TARGET" --format-version 1 \
-        --manifest-path "$CARGO_MANIFEST" > "$BUILD_ROOT/metadata.json"
-    # In-workspace fixtures build before CI fetches Runtime dependencies.
-    NEEDS_STAGING="$(python3 - "$BUILD_ROOT/metadata.json" "$CAPSULE_DIR" <<'PYMETA'
+inspect_v2_metadata() {
+    python3 - "$BUILD_ROOT/metadata.json" "$CAPSULE_DIR" <<'PYMETA'
 import json
 import pathlib
 import sys
@@ -216,7 +123,123 @@ source_root = os.path.commonpath([str(root) for root in roots])
 pathlib.Path(sys.argv[1]).with_name("source-root").write_text(source_root)
 print("yes" if needs_staging else "no")
 PYMETA
-    )"
+}
+
+CALLER_DIR="$PWD"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RAW_ROOT="$ROOT"
+ROOT="$(cd "$ROOT" && pwd -P)"
+CARGO_BIN="${CARGO_BIN:-cargo}"
+RUSTC_BIN="${RUSTC_BIN:-rustc}"
+CAPSULE_DIR="${1:-}"
+
+if [[ -z "$CAPSULE_DIR" ]]; then
+    echo "usage: $0 <capsule-directory>" >&2
+    exit 2
+fi
+
+CAPSULE_DIR="$(cd "$CAPSULE_DIR" && pwd)"
+RAW_CAPSULE_DIR="$CAPSULE_DIR"
+CAPSULE_DIR="$(cd "$CAPSULE_DIR" && pwd -P)"
+MANIFEST="$CAPSULE_DIR/capsule.json"
+CARGO_MANIFEST="$CAPSULE_DIR/Cargo.toml"
+[[ -f "$CARGO_MANIFEST" ]] || { echo "missing $CARGO_MANIFEST" >&2; exit 1; }
+[[ -f "$MANIFEST" ]] || { echo "missing $MANIFEST" >&2; exit 1; }
+
+BUILD_META="$(read_build_meta)"
+IFS=$'\t' read -r ENTRYPOINT BUS_CONTRACT <<< "$BUILD_META"
+[[ -n "$ENTRYPOINT" && -n "$BUS_CONTRACT" ]] || {
+    echo "missing component entrypoint or bus contract" >&2; exit 1;
+}
+
+# Resolve caller-owned paths before the Bus v2 build enters its source workspace.
+caller_path() {
+    case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$CALLER_DIR" "$1" ;; esac
+}
+BUILD_HOME="$(resolve_build_home)"
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    export HOME="$BUILD_HOME"
+    CARGO_HOME="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' \
+        "$(caller_path "${CARGO_HOME:-$BUILD_HOME/.cargo}")")"
+    export CARGO_HOME
+    for variable in CARGO_BIN RUSTC_BIN RUNTIME ELASTOS; do
+        value="${!variable:-}"
+        if [[ "$value" == */* ]]; then
+            printf -v "$variable" '%s' "$(caller_path "$value")"
+        fi
+    done
+    for variable in RUNTIME ELASTOS; do
+        if [[ "${!variable+x}" == x ]]; then
+            value="${!variable}"
+            [[ -n "$value" && -f "$value" && -x "$value" ]] || {
+                echo "$variable must name an executable builder" >&2; exit 1;
+            }
+        fi
+    done
+    for variable in COMPONENT_CAPSULE_OUT_DIR CARGO_TARGET_DIR; do
+        value="${!variable:-}"
+        if [[ -n "$value" ]]; then
+            printf -v "$variable" '%s' "$(caller_path "$value")"
+        fi
+    done
+fi
+
+# Bus v1 callers select guest features through RUSTFLAGS. Bus v2 owns its flags.
+CALLER_RUSTFLAGS="${RUSTFLAGS:-}"
+# Reproducible builds own compiler controls and intermediates.
+unset RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+fi
+export RUSTUP_AUTO_INSTALL=0
+BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/elastos-component-build.XXXXXX")"
+BUILD_ROOT="$(cd "$BUILD_ROOT" && pwd -P)"
+BUILD_COMPLETE=0
+cleanup() {
+    local status=$?
+    if [[ -n "${BUILD_ROOT:-}" ]]; then
+        rm -rf "$BUILD_ROOT" || { [[ "$status" -ne 0 ]] || status=1; }
+    fi
+    if [[ "$status" -eq 0 && "$BUILD_COMPLETE" != "1" ]]; then
+        echo "build-component-capsule.sh exited before writing component" >&2
+        status=1
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+
+"$CARGO_BIN" metadata \
+    --no-deps \
+    --format-version 1 \
+    --manifest-path "$CARGO_MANIFEST" > "$BUILD_ROOT/metadata.json"
+TARGET_NAME="$(python3 -c '
+import json
+import pathlib
+import sys
+
+manifest = pathlib.Path(sys.argv[1]).resolve()
+packages = [
+    package
+    for package in json.load(sys.stdin)["packages"]
+    if pathlib.Path(package["manifest_path"]).resolve() == manifest
+]
+if len(packages) != 1:
+    raise SystemExit("component Cargo package not found in metadata")
+targets = [
+    target for target in packages[0]["targets"] if "cdylib" in target["crate_types"]
+]
+if len(targets) != 1:
+    raise SystemExit("component crate must expose exactly one cdylib target")
+print(targets[0]["name"].replace("-", "_"))
+' "$CARGO_MANIFEST" < "$BUILD_ROOT/metadata.json")"
+
+TARGET="wasm32-unknown-unknown"
+STAGED_CAPSULE_DIR="$CAPSULE_DIR"
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    "$CARGO_BIN" metadata --locked --filter-platform "$TARGET" --format-version 1 \
+        --manifest-path "$CARGO_MANIFEST" > "$BUILD_ROOT/metadata.json"
+    # In-workspace fixtures build before CI fetches Runtime dependencies.
+    NEEDS_STAGING="$(inspect_v2_metadata)"
     if [[ "$NEEDS_STAGING" == "yes" ]]; then
         BUILDER="${RUNTIME:-${ELASTOS:-}}"
         if [[ -f "$BUILDER" && -x "$BUILDER" ]]; then
@@ -307,7 +330,9 @@ for part in pathlib.PurePosixPath(sys.argv[2]).parts:
 PYOUTPUT
 fi
 mkdir -p "$OUT_DIR/$(dirname "$ENTRYPOINT")"
-COMPONENTIZE_ARGS=("$CORE_WASM" "$OUT_DIR/$ENTRYPOINT")
+# A fresh private output makes a successful no-op fail even with an old entrypoint.
+BUILT_COMPONENT="$BUILD_ROOT/built.component.wasm"
+COMPONENTIZE_ARGS=("$CORE_WASM" "$BUILT_COMPONENT")
 if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
     COMPONENTIZE_ARGS+=("$BUS_CONTRACT")
 fi
@@ -317,7 +342,11 @@ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/componentize}" "$CARGO_BIN" ru
     --manifest-path "$ROOT/elastos/tools/componentize/Cargo.toml" \
     -- "${COMPONENTIZE_ARGS[@]}"
 
-python3 - "$OUT_DIR/$ENTRYPOINT" "$ROOT" "$BUILD_HOME" "${CARGO_HOME:-$BUILD_HOME/.cargo}" "$RUST_SYSROOT" "$CAPSULE_DIR" "$BUILD_SOURCE_ROOT" "$RAW_ROOT" "$RAW_CAPSULE_DIR" "$CAPSULE_TARGET_DIR" "$BUILD_ROOT/metadata.json" <<'PY'
+[[ -f "$BUILT_COMPONENT" && ! -L "$BUILT_COMPONENT" ]] || {
+    echo "missing built component $BUILT_COMPONENT" >&2; exit 1;
+}
+
+python3 - "$BUILT_COMPONENT" "$ROOT" "$BUILD_HOME" "${CARGO_HOME:-$BUILD_HOME/.cargo}" "$RUST_SYSROOT" "$CAPSULE_DIR" "$BUILD_SOURCE_ROOT" "$RAW_ROOT" "$RAW_CAPSULE_DIR" "$CAPSULE_TARGET_DIR" "$BUILD_ROOT/metadata.json" "$OUT_DIR/$ENTRYPOINT" <<'PY'
 import hashlib
 import pathlib
 import sys
@@ -325,8 +354,8 @@ import sys
 artifact = pathlib.Path(sys.argv[1])
 data = artifact.read_bytes()
 import json
-metadata = json.loads(pathlib.Path(sys.argv[-1]).read_text())
-roots = list(sys.argv[2:-1])
+metadata = json.loads(pathlib.Path(sys.argv[-2]).read_text())
+roots = list(sys.argv[2:-2])
 roots += [str(pathlib.Path(package["manifest_path"]).parent)
           for package in metadata["packages"] if package["source"] is None]
 roots += [str(pathlib.Path(root).resolve()) for root in roots]
@@ -336,5 +365,10 @@ for root in roots:
     remapped = any(root == dest or root.startswith(dest + "/") for dest in destinations)
     if root not in ("", "/") and not remapped and forbidden in data:
         raise SystemExit(f"{artifact} contains an unremapped host path")
-print(f"{hashlib.sha256(data).hexdigest()}  {artifact}")
+print(f"{hashlib.sha256(data).hexdigest()}  {sys.argv[-1]}")
 PY
+mv -f "$BUILT_COMPONENT" "$OUT_DIR/$ENTRYPOINT"
+[[ -f "$OUT_DIR/$ENTRYPOINT" && ! -L "$OUT_DIR/$ENTRYPOINT" ]] || {
+    echo "missing built component $OUT_DIR/$ENTRYPOINT" >&2; exit 1;
+}
+BUILD_COMPLETE=1

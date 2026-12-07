@@ -10783,11 +10783,44 @@ pub(crate) mod tests {
             let manifest: CapsuleManifest =
                 serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap())
                     .unwrap();
-            let bytes = std::fs::read(build.path().join(&manifest.entrypoint))
-                .expect("successful Documents builder writes the declared entrypoint");
+            let bytes = std::fs::read(build.path().join(&manifest.entrypoint)).unwrap_or_else(|err| {
+                panic!(
+                    "successful Documents builder writes the declared entrypoint: {err}\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
             (manifest.entrypoint, bytes)
         });
         std::fs::write(out_dir.join(entrypoint), bytes).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn component_build_scripts_parse_with_system_bash() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        for script in [
+            "build-component-capsule.sh",
+            "setup-source-home.sh",
+            "publish-release.sh",
+            "prepare-release-platform.sh",
+            "check-bus-v2-fixture-drift.sh",
+            "ci-installed-journeys.sh",
+            "test-source-gate.sh",
+            "test-behaviour.sh",
+            "vendor-ui-tokens.sh",
+        ] {
+            let output = std::process::Command::new("/bin/bash")
+                .arg("-n")
+                .arg(repo.join("scripts").join(script))
+                .output()
+                .expect("/bin/bash is required to check build script syntax");
+            assert!(
+                output.status.success(),
+                "{script} failed /bin/bash -n\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     /// Exercise the shipped guest against the real bridge and protected object

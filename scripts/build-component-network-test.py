@@ -9,7 +9,93 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+BUILD_SCRIPTS = (
+    "build-component-capsule.sh", "setup-source-home.sh", "publish-release.sh",
+    "prepare-release-platform.sh", "check-bus-v2-fixture-drift.sh",
+    "ci-installed-journeys.sh", "test-source-gate.sh", "test-behaviour.sh",
+    "vendor-ui-tokens.sh",
+)
+
+
 class NetworkPolicy(unittest.TestCase):
+    def test_system_bash_parses_build_scripts(self):
+        for script in BUILD_SCRIPTS:
+            with self.subTest(script=script):
+                result = subprocess.run(["/bin/bash", "-n", str(ROOT / "scripts" / script)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_builder_heredocs_are_plain_commands(self):
+        # Each Python heredoc starts on its plain command line, outside $(...).
+        for script in BUILD_SCRIPTS:
+            source = (ROOT / "scripts" / script).read_text()
+            for line in source.splitlines():
+                if "<<" in line:
+                    self.assertNotIn("$(", line, script)
+
+    def test_incomplete_build_fails_and_cleans_scratch(self):
+        import shutil
+        for fault in ("noop", "early-success", "early-error", "syntax"):
+            for stale in (False, True):
+                with self.subTest(fault=fault, stale=stale), tempfile.TemporaryDirectory() as tmp:
+                    scratch = Path(tmp)
+                    source = scratch / "source"
+                    (source / "scripts").mkdir(parents=True)
+                    (source / "elastos/wit").mkdir(parents=True)
+                    shutil.copy(ROOT / "elastos/wit/elastos-bus-v1.wit", source / "elastos/wit")
+                    script = source / "scripts/build-component-capsule.sh"
+                    text = (ROOT / "scripts/build-component-capsule.sh").read_text()
+                    if fault != "noop":
+                        injection = {"early-success": "exit 0", "early-error": "exit 37",
+                                     "syntax": "if then"}[fault]
+                        # Insert after the EXIT trap, as a later parse unit.
+                        lines = text.splitlines(keepends=True)
+                        trap = next(i for i, line in enumerate(lines) if line.startswith("trap "))
+                        lines.insert(trap + 1, injection + "\n")
+                        text = "".join(lines)
+                    script.write_text(text)
+                    stub = scratch / "cargo"
+                    stub.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if args[0] == 'metadata':
+    manifest = args[args.index('--manifest-path') + 1]
+    print(json.dumps({'packages': [{'manifest_path': manifest, 'source': None,
+          'targets': [{'crate_types': ['cdylib'], 'name': 'guest'}]}]}))
+elif args[0] == 'build':
+    core = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'wasm32-unknown-unknown/release/guest.wasm'
+    core.parent.mkdir(parents=True, exist_ok=True)
+    core.write_bytes(b'guest')
+# componentize deliberately succeeds without writing output.
+''')
+                    stub.chmod(0o755)
+                    out = scratch / "out"
+                    out.mkdir()
+                    entry = out / "agent-conformance-probe.component.wasm"
+                    if stale:
+                        entry.write_bytes(b'stale')
+                    builds = scratch / "builds"
+                    builds.mkdir()
+                    env = dict(os.environ, CARGO_BIN=str(stub), TMPDIR=str(builds),
+                               COMPONENT_CAPSULE_OUT_DIR=str(out))
+                    result = subprocess.run(["/bin/bash", str(script),
+                        str(ROOT / "lab/agent-conformance/probe")], env=env,
+                        capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    if fault == "early-error":
+                        self.assertEqual(result.returncode, 37, result.stderr)
+                    elif fault == "noop":
+                        self.assertIn("missing built component", result.stderr)
+                    elif fault == "early-success":
+                        self.assertIn("exited before writing component", result.stderr)
+                    else:
+                        self.assertIn("syntax error", result.stderr)
+                    self.assertEqual(list(builds.glob("elastos-component-build.*")), [], result.stderr)
+                    if stale:
+                        self.assertEqual(entry.read_bytes(), b'stale')
+                    else:
+                        self.assertFalse(entry.exists())
+
     def test_caller_policy_reaches_cargo(self):
         for offline in (None, "true", "false"):
             with self.subTest(offline=offline), tempfile.TemporaryDirectory() as tmp:
@@ -26,7 +112,7 @@ sys.exit('caller policy preserved')
                 env.pop("EXPECTED_OFFLINE", None)
                 if offline is not None:
                     env.update(CARGO_NET_OFFLINE=offline, EXPECTED_OFFLINE=offline)
-                result = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"),
+                result = subprocess.run(["/bin/bash", str(ROOT / "scripts/build-component-capsule.sh"),
                                          str(ROOT / "lab/agent-conformance/probe")],
                                         env=env, capture_output=True, text=True, check=False)
                 self.assertIn("caller policy preserved", result.stderr)
@@ -86,7 +172,7 @@ else:
                            COMPONENT_CAPSULE_OUT_DIR=str(scratch / "out"))
                 if build_dir is None:
                     env.pop("CARGO_BUILD_BUILD_DIR", None)
-                result = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"),
+                result = subprocess.run(["/bin/bash", str(ROOT / "scripts/build-component-capsule.sh"),
                                          str(ROOT / capsule)], cwd=scratch, env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -150,7 +236,7 @@ elif args[0] == 'run':
                     (scratch / "out").mkdir()
                     (scratch / "victim").write_bytes(b"keep")
                     (scratch / "out/documents.component.wasm").symlink_to(scratch / "victim")
-                result = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"),
+                result = subprocess.run(["/bin/bash", str(ROOT / "scripts/build-component-capsule.sh"),
                                          str(ROOT / "capsules/documents")], cwd=scratch, env=env,
                                         capture_output=True, text=True)
                 if linked_output:
@@ -164,7 +250,7 @@ elif args[0] == 'run':
     def test_explicit_invalid_bus_v2_builder_is_refused(self):
         for variable in ("RUNTIME", "ELASTOS"):
             env = dict(os.environ, CARGO_BIN="/usr/bin/false", **{variable: "/absent-builder"})
-            result = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"),
+            result = subprocess.run(["/bin/bash", str(ROOT / "scripts/build-component-capsule.sh"),
                 str(ROOT / "capsules/documents")], env=env, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("must name an executable builder", result.stderr)
@@ -186,7 +272,7 @@ print(json.dumps({'workspace_root': str(manifest.parent), 'packages': [
             stub.chmod(0o755)
             env = dict(os.environ, CARGO_BIN=str(stub),
                        CARGO_HOME=str(ROOT / "capsules/documents/uncreated-cache"))
-            result = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"),
+            result = subprocess.run(["/bin/bash", str(ROOT / "scripts/build-component-capsule.sh"),
                 str(ROOT / "capsules/documents")], env=env, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("source root is too broad to remap", result.stderr)
@@ -212,7 +298,7 @@ else:
                 env.pop("HOME", None)
                 if home is not None:
                     env["HOME"] = home
-                result = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"),
+                result = subprocess.run(["/bin/bash", str(ROOT / "scripts/build-component-capsule.sh"),
                     str(ROOT / "lab/agent-conformance/probe")], env=env, capture_output=True, text=True)
                 self.assertIn("home remap resolved", result.stderr)
 

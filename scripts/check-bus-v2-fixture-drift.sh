@@ -17,7 +17,7 @@ FIXTURE="$ROOT/elastos/tests/fixtures/components/bus-v2"
 [[ -f "$FIXTURE/capsule.json" ]] || { echo "missing $FIXTURE/capsule.json" >&2; exit 1; }
 [[ -f "$FIXTURE/Cargo.toml" ]] || { echo "missing $FIXTURE/Cargo.toml" >&2; exit 1; }
 
-ENTRYPOINT="$(python3 - "$FIXTURE/capsule.json" <<'PY'
+ENTRYPOINT="$(python3 -c '
 import json
 import pathlib
 import sys
@@ -27,8 +27,7 @@ entrypoint = manifest.get("entrypoint")
 if not isinstance(entrypoint, str) or not entrypoint:
     raise SystemExit("fixture manifest names no entrypoint")
 print(entrypoint)
-PY
-)"
+' "$FIXTURE/capsule.json")"
 [[ -f "$FIXTURE/$ENTRYPOINT" ]] || {
     echo "missing committed fixture component $FIXTURE/$ENTRYPOINT" >&2
     exit 1

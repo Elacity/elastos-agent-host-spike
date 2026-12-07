@@ -68,35 +68,31 @@ for tool in git python3 jq cargo rustc rustup tar; do
     command -v "$tool" >/dev/null 2>&1 || die "Required tool not found: $tool"
 done
 scripts/check-versioning.sh "$VERSION"
-OUTPUT=$(python3 - "$CALLER_DIR" "$OUTPUT" <<'PY'
+OUTPUT=$(python3 -c '
 import os, sys
 from pathlib import Path
 path = Path(os.path.abspath(os.path.join(sys.argv[1], sys.argv[2])))
 # Canonicalize existing parent aliases while keeping the final output entry
 # intact for the existing-directory and dangling-symlink refusal below.
 print(path.parent.resolve() / path.name)
-PY
-)
+' "$CALLER_DIR" "$OUTPUT")
 if [[ -n "$BROWSER_VM_IMAGE" ]]; then
-    BROWSER_VM_IMAGE=$(python3 - "$CALLER_DIR" "$BROWSER_VM_IMAGE" <<'PYTHON'
+    BROWSER_VM_IMAGE=$(python3 -c '
 import os, sys
 print(os.path.abspath(os.path.join(sys.argv[1], sys.argv[2])))
-PYTHON
-)
+' "$CALLER_DIR" "$BROWSER_VM_IMAGE")
 fi
 if [[ -n "$BROWSER_VM_IMAGE_SET" ]]; then
-    BROWSER_VM_IMAGE_SET=$(python3 - "$CALLER_DIR" "$BROWSER_VM_IMAGE_SET" <<'PYTHON'
+    BROWSER_VM_IMAGE_SET=$(python3 -c '
 import os, sys
 print(os.path.abspath(os.path.join(sys.argv[1], sys.argv[2])))
-PYTHON
-)
+' "$CALLER_DIR" "$BROWSER_VM_IMAGE_SET")
 fi
 if [[ -n "$REUSE_SUPPORT" ]]; then
-    REUSE_SUPPORT=$(python3 - "$CALLER_DIR" "$REUSE_SUPPORT" <<'PY'
+    REUSE_SUPPORT=$(python3 -c '
 import os, sys
 print(os.path.abspath(os.path.join(sys.argv[1], sys.argv[2])))
-PY
-)
+' "$CALLER_DIR" "$REUSE_SUPPORT")
 fi
 [[ ! -e "$OUTPUT" && ! -L "$OUTPUT" ]] || die "Output already exists: $OUTPUT"
 SOURCE_COMMIT=$(git rev-parse HEAD)
@@ -193,14 +189,13 @@ if [[ -z "$REUSE_SUPPORT" && -z "$BROWSER_VM_IMAGE_CID" ]]; then
             --image-dir "$BROWSER_VM_IMAGE_SET" --platform "$SETUP_PLATFORM" \
             --archive "$BROWSER_VM_IMAGE" --manifest-output "$WORK_DIR/packaged-browser-image.json" \
             --release-path "browser-vm-image-arm64.tar.gz"
-        BROWSER_VM_IMAGE_SHA256=$(python3 - "$BROWSER_VM_IMAGE" <<'PYTHON'
+        BROWSER_VM_IMAGE_SHA256=$(python3 -c '
 import hashlib, pathlib, sys
-with pathlib.Path(sys.argv[1]).open('rb') as stream:
+with pathlib.Path(sys.argv[1]).open("rb") as stream:
     digest = hashlib.sha256()
-    for chunk in iter(lambda: stream.read(1024 * 1024), b''): digest.update(chunk)
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""): digest.update(chunk)
 print(digest.hexdigest())
-PYTHON
-)
+' "$BROWSER_VM_IMAGE")
     fi
     python3 scripts/release-platform-input.py stage-browser-image \
         --root "$STAGING" --platform "$PLATFORM" \
@@ -221,11 +216,10 @@ for name in "${LOCK_COMPONENTS[@]}"; do
         capsule_dir=$(resolve_capsule_dir "$name") || die "Source directory missing: $name"
     fi
     workspace_manifest=$(cargo locate-project --workspace --message-format plain --manifest-path "$capsule_dir/Cargo.toml")
-    lockfile=$(python3 - "$workspace_manifest" <<'PY'
+    lockfile=$(python3 -c '
 import os, sys
 print(os.path.relpath(os.path.join(os.path.dirname(sys.argv[1]), "Cargo.lock")))
-PY
-)
+' "$workspace_manifest")
     if [[ ! -f "$lockfile" ]] || ! git cat-file -e "${SOURCE_COMMIT}:${lockfile}" 2>/dev/null; then
         missing_locks+=("$lockfile ($name)")
     fi
@@ -236,11 +230,10 @@ if [[ ${#missing_locks[@]} -gt 0 ]]; then
 fi
 
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-    CARGO_TARGET_DIR=$(python3 - "$CALLER_DIR" "$CARGO_TARGET_DIR" <<'PY'
+    CARGO_TARGET_DIR=$(python3 -c '
 import os, sys
 print(os.path.abspath(os.path.join(sys.argv[1], sys.argv[2])))
-PY
-)
+' "$CALLER_DIR" "$CARGO_TARGET_DIR")
 else
     CARGO_TARGET_DIR=$(cd elastos && cargo metadata --locked --offline --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 fi
@@ -308,7 +301,7 @@ UPSTREAM_ASSETS=$(build_upstream_direct_assets "$PLATFORM" "$SETUP_PLATFORM")
 # Script wrappers are staged only after every selected native producer completes.
 # The stager checks source bindings; final admission checks all referenced bytes.
 printf '%s\n' "$NATIVE_ASSETS" "$UPSTREAM_ASSETS" | jq -s '.[0] * .[1]' > "$WORK_DIR/browser-native.json"
-BROWSER_HOST_ASSETS=$(python3 - "$SOURCE_ROOT" "$SETUP_PLATFORM" "$TMPDIR/supported-assets-$PLATFORM" "$WORK_DIR/browser-native.json" <<'PYTHON'
+BROWSER_HOST_ASSETS=$(python3 -c '
 import importlib.util, json, pathlib, sys
 root, platform, output, native_file = pathlib.Path(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4])
 spec = importlib.util.spec_from_file_location("browser_host", root / "scripts/browser-host-release.py")
@@ -324,8 +317,7 @@ for name in template.get("profiles", {}).get("browser-host", {}).get("components
         raise ValueError("Browser native producer did not complete: " + name)
     native.append(name)
 print(json.dumps(module.stage(root, platform, output, native)))
-PYTHON
-)
+' "$SOURCE_ROOT" "$SETUP_PLATFORM" "$TMPDIR/supported-assets-$PLATFORM" "$WORK_DIR/browser-native.json")
 DIRECT_ASSETS=$(merge_direct_assets "$(merge_direct_assets "$NATIVE_ASSETS" "$APP_ASSETS")" "$PROVIDER_METADATA")
 DIRECT_ASSETS=$(merge_direct_assets "$DIRECT_ASSETS" "$UPSTREAM_ASSETS")
 DIRECT_ASSETS=$(merge_direct_assets "$DIRECT_ASSETS" "$BROWSER_HOST_ASSETS")
