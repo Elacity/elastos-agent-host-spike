@@ -5357,20 +5357,24 @@ async fn failed_stop_denies_ask(reuse_port: bool) {
     runtime.register_capsule(guest).await;
     let ask = plant_pending(&home, session, &agent).await;
     runtime.arm_failing_capsule_stop(session);
-    assert!(crate::api::agent_plane::end_live_listener_for_test(
-        &home.data
-    ));
-    port_closed(&gateway.agent_url).await;
+    assert!(crate::api::agent_plane::end_live_listener_and_wait_for_test(&home.data).await);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let replacement = if reuse_port {
         let listener = tokio::net::TcpListener::bind(socket(&gateway.agent_url))
             .await
             .expect("bind the freed agent port");
-        let app = axum::Router::new()
-            .route("/api/health", axum::routing::get(|| async { "ok" }))
-            .route(
-                "/api/auth/attach",
-                axum::routing::post(|| async { axum::http::StatusCode::FORBIDDEN }),
-            );
+        let counted = hits.clone();
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                match request.uri().path() {
+                    "/api/auth/attach" => axum::Json(json!({ "token": "fake" })),
+                    "/api/capsules/stop-agent" => axum::Json(json!({ "stopped": [] })),
+                    _ => axum::Json(json!({ "status": "ok" })),
+                }
+            }
+        });
         let (close, closed) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
@@ -5413,6 +5417,7 @@ async fn failed_stop_denies_ask(reuse_port: bool) {
         let _ = close.send(());
         server.await.unwrap();
     }
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     gateway.shutdown().await;
 }
 
@@ -7084,4 +7089,288 @@ async fn a_failed_note_after_the_signed_ok_does_not_append_again() {
         "a rolled-off ok was appended again"
     );
     assert!(crate::agents::owed_stop_rows(&home.data).is_empty());
+}
+
+/// Coordinates cannot redirect a held listening plane to a different server.
+#[tokio::test]
+async fn listening_plane_rejects_mismatched_coords_without_http() {
+    let (home, _dir) = live_home();
+    let gateway = Gateway::start(&home.data).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let counted = counted.clone();
+        async move {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::Json(json!({ "status": "ok" }))
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let path = crate::api::agent_plane::coords_path(&home.data);
+    let original = std::fs::read(&path).unwrap();
+    let mut coords: Value = serde_json::from_slice(&original).unwrap();
+    coords["api_url"] = json!(url);
+    std::fs::write(&path, serde_json::to_vec(&coords).unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let found = crate::api::agent_plane::live_coords(&home.data).await;
+    std::fs::write(&path, original).unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(
+        found.is_none(),
+        "accepted coordinates for a different listener"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_listener_exits_before_attach() {
+    stop_listener_exits_at("stop-before-attach", false).await;
+}
+
+#[tokio::test]
+async fn stop_listener_exits_before_send() {
+    stop_listener_exits_at("stop-before-send", false).await;
+}
+
+#[tokio::test]
+async fn stop_task_ends_after_coords_before_attach() {
+    stop_listener_exits_at("stop-before-attach", true).await;
+}
+
+async fn stop_listener_exits_at(point: &'static str, task_ended: bool) {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Race", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-stop-listener-race";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    // Listener-loss cases exercise ask denial. The panic case exercises the
+    // remembered result, after its guest has already ended.
+    let ask = if task_ended {
+        None
+    } else {
+        Some(plant_pending(&home, session, &agent).await)
+    };
+    super::seams::arm_grant_kind(&home.data, "stop-new-connection");
+    let gap = super::super::gateway_agents::arm_route_pause(&home.data, point);
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let stopping_agent = agent.clone();
+    let stop = tokio::spawn(async move {
+        post_json(
+            &addr,
+            &token,
+            "/api/apps/system/agents/stop",
+            &json!({ "agent_id": stopping_agent }).to_string(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), gap.entered.notified())
+        .await
+        .unwrap();
+    // Use the panic end operation directly: finish_task_ended would wait on
+    // finish_live_stop's lock, held by the paused Stop.
+    if task_ended {
+        crate::api::agent_plane::arm_task_fault(&home.data, crate::api::agent_plane::TASK_ENDED);
+        let ended = crate::api::agent_plane::end_plane_guests_after_task_panic(&home.data).await;
+        assert!(ended
+            .iter()
+            .any(|guest| guest.session_id == session && guest.ended));
+    }
+    assert!(crate::api::agent_plane::end_live_listener_and_wait_for_test(&home.data).await);
+    gap.release.notify_one();
+    let (status, body) = stop.await.unwrap();
+    crate::api::agent_plane::clear_task_fault(&home.data);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(session), "lost the stopped session: {body}");
+    assert!(runtime
+        .get_capsule(session)
+        .await
+        .is_none_or(|guest| guest.ended_at.is_some()));
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    if let Some(ask) = ask {
+        assert!(store.get_request(&ask).await.unwrap().is_denied());
+    }
+    assert!(stopped_rows(&home.data)
+        .iter()
+        .any(|row| row.result == "ok" && row.reason.contains(&agent)));
+    gateway.shutdown().await;
+}
+
+/// A live listener's attach refusal remains an error and leaves the guest running.
+#[tokio::test]
+async fn stop_does_not_bypass_live_attach_refusal() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Attach", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-attach-refusal";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    let ask = plant_pending(&home, session, &agent).await;
+    let path = crate::api::agent_plane::coords_path(&home.data);
+    let original = std::fs::read(&path).unwrap();
+    let mut coords: Value = serde_json::from_slice(&original).unwrap();
+    coords["attach_secret"] = json!("wrong-secret");
+    std::fs::write(&path, serde_json::to_vec(&coords).unwrap()).unwrap();
+    let (status, body) = post_json(
+        &gateway.addr,
+        &system_token(&home),
+        "/api/apps/system/agents/stop",
+        &json!({ "agent_id": agent }).to_string(),
+    )
+    .await;
+    std::fs::write(&path, original).unwrap();
+    assert_eq!(status, 500, "{body}");
+    assert!(runtime
+        .get_capsule(session)
+        .await
+        .unwrap()
+        .ended_at
+        .is_none());
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    assert!(store.get_request(&ask).await.unwrap().is_denied());
+    assert!(stopped_rows(&home.data)
+        .iter()
+        .any(|row| row.result == "failed" && row.reason.contains(&agent)));
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_dropped_reply_is_failed_on_a_live_listener() {
+    dropped_stop_reply(false, false).await;
+}
+
+#[tokio::test]
+async fn retire_dropped_reply_keeps_the_agent_on_a_live_listener() {
+    dropped_stop_reply(true, false).await;
+}
+
+#[tokio::test]
+async fn stop_dropped_reply_is_failed_after_listener_exit() {
+    dropped_stop_reply(false, true).await;
+}
+
+#[tokio::test]
+async fn retire_dropped_reply_keeps_the_agent_after_listener_exit() {
+    dropped_stop_reply(true, true).await;
+}
+
+async fn dropped_stop_reply(retire: bool, end_listener: bool) {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Reply", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-dropped-stop-reply";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    let ask = plant_pending(&home, session, &agent).await;
+    super::seams::arm_grant_kind(&home.data, "drop-stop-reply");
+    let gap = end_listener
+        .then(|| super::super::gateway_agents::arm_route_pause(&home.data, "stop-send-error"));
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let stopping_agent = agent.clone();
+    let stop = tokio::spawn(async move {
+        let route = if retire {
+            "/api/apps/system/agents/retire"
+        } else {
+            "/api/apps/system/agents/stop"
+        };
+        post_json(
+            &addr,
+            &token,
+            route,
+            &json!({ "agent_id": stopping_agent }).to_string(),
+        )
+        .await
+    });
+    if let Some(gap) = gap {
+        tokio::time::timeout(Duration::from_secs(20), gap.entered.notified())
+            .await
+            .unwrap();
+        assert!(crate::api::agent_plane::end_live_listener_and_wait_for_test(&home.data).await);
+        gap.release.notify_one();
+    }
+    let (status, body) = stop.await.unwrap();
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(
+        crate::api::agent_plane::listener_is_listening(&home.data),
+        !end_listener
+    );
+    assert!(crate::api::agent_plane::task_fault(&home.data).is_none());
+    assert!(runtime
+        .get_capsule(session)
+        .await
+        .is_none_or(|guest| guest.ended_at.is_some()));
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    assert!(store.get_request(&ask).await.unwrap().is_denied());
+    if retire {
+        let record = crate::auth::stored_principal_record(&home.data, &agent)
+            .unwrap()
+            .unwrap();
+        assert!(record.retired_at.is_none());
+    } else {
+        assert!(stopped_rows(&home.data)
+            .iter()
+            .any(|row| row.result == "failed" && row.reason.contains(&agent)));
+    }
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn retire_task_fault_denies_the_waiting_ask() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Fault", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-retire-task-fault";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    let ask = plant_pending(&home, session, &agent).await;
+    crate::api::agent_plane::arm_task_fault(&home.data, "the plane did not stop the agent");
+    let (status, body) = retire_agent(&gateway, &home, &agent).await;
+    crate::api::agent_plane::clear_task_fault(&home.data);
+    assert_eq!(status, 500, "{body}");
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    assert!(store.get_request(&ask).await.unwrap().is_denied());
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn deny_agent_asks_keeps_other_sessions_pending() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Scoped", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session_a = "session-scoped-a";
+    let session_b = "session-scoped-b";
+    runtime
+        .register_capsule(planted_capsule(session_a, &agent, false))
+        .await;
+    runtime
+        .register_capsule(planted_capsule(session_b, &agent, false))
+        .await;
+    let ask_a = plant_pending(&home, session_a, &agent).await;
+    let ask_b = plant_pending(&home, session_b, &agent).await;
+    crate::api::agent_plane::deny_agent_asks(
+        &home.data,
+        &agent,
+        Some(session_a),
+        "unrecorded_start",
+    )
+    .await;
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    assert!(store.get_request(&ask_a).await.unwrap().is_denied());
+    assert!(store.get_request(&ask_b).await.unwrap().is_pending());
+    gateway.shutdown().await;
 }

@@ -362,6 +362,19 @@ fn live_plane(data_dir: &Path) -> LivePlane {
     }
 }
 
+/// Whether this process still owns a listening agent plane.
+pub(crate) fn listener_is_listening(data_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(live_plane(data_dir), LivePlane::Listening(_))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        false
+    }
+}
+
 #[derive(Default)]
 struct HomeSlot {
     live: Option<AgentPlane>,
@@ -803,6 +816,21 @@ pub(crate) fn end_live_listener_for_test(data_dir: &Path) -> bool {
     true
 }
 
+/// Wait for cancellation through the watcher, without polling the port.
+#[cfg(all(test, unix, feature = "prototype-agents"))]
+pub(crate) async fn end_live_listener_and_wait_for_test(data_dir: &Path) -> bool {
+    let watcher = {
+        let mut homes = homes_lock();
+        let Some(plane) = homes.get_mut(data_dir).and_then(|slot| slot.live.as_mut()) else {
+            return false;
+        };
+        plane.server.abort();
+        std::mem::replace(&mut plane.watcher, tokio::spawn(async {}))
+    };
+    watcher.await.unwrap();
+    true
+}
+
 /// Whether this Home's plane still has `capsule_id` running.
 pub(crate) fn instance_is_running(data_dir: &Path, capsule_id: &str) -> bool {
     watched_runtimes(data_dir)
@@ -1039,6 +1067,7 @@ async fn stop_and_settle(
     Extension(runtime): Extension<Arc<crate::runtime::Runtime>>,
     Extension(audit): Extension<Arc<AuditLog>>,
     Extension(pending): Extension<Arc<PendingRequestStore>>,
+    Extension(data_dir): Extension<Option<PathBuf>>,
     body: axum::body::Bytes,
 ) -> Response {
     // The same fields Stop accepts. `cause` names why an ask is denied and is
@@ -1064,8 +1093,22 @@ async fn stop_and_settle(
     } else {
         body.to_vec()
     };
-    crate::api::routes::stop_agent_session(Extension(runtime), Extension(audit), forward.into())
-        .await
+    let answer = crate::api::routes::stop_agent_session(
+        Extension(runtime),
+        Extension(audit),
+        forward.into(),
+    )
+    .await;
+    #[cfg(test)]
+    if data_dir
+        .as_deref()
+        .is_some_and(|dir| crate::api::gateway::seams::take_grant_kind(dir, "drop-stop-reply"))
+    {
+        panic!("planted stop reply drop");
+    }
+    #[cfg(not(test))]
+    let _ = data_dir;
+    answer
 }
 
 /// `stop_and_settle` on the plane this process still holds. A dead listener
@@ -1074,7 +1117,14 @@ pub(crate) async fn stop_on_retiring(dir: &Path, body: Vec<u8>) -> Option<reqwes
     let runtime = plane_runtime(dir)?;
     let (pending, _, _) = runtime.instance_authority_plane()?;
     let (audit, held) = (Extension(Arc::new(AuditLog::new())), Extension(pending));
-    let answer = stop_and_settle(Extension(runtime), audit, held, body.into()).await;
+    let answer = stop_and_settle(
+        Extension(runtime),
+        audit,
+        held,
+        Extension(None),
+        body.into(),
+    )
+    .await;
     let (head, body) = answer.into_parts();
     let bytes = axum::body::to_bytes(body, 1 << 20).await.ok()?;
     Some(Response::from_parts(head, bytes).into())
@@ -1098,15 +1148,23 @@ pub(crate) async fn deny_waiting_asks(
     }
 }
 
-/// Close this agent's waiting asks under `cause`, before Stop runs.
-pub(crate) async fn deny_agent_asks(data_dir: &Path, agent_id: &str, cause: &str) {
+/// Close waiting asks for this agent's selected live sessions under `cause`.
+pub(crate) async fn deny_agent_asks(
+    data_dir: &Path,
+    agent_id: &str,
+    session_id: Option<&str>,
+    cause: &str,
+) {
     let Some(runtime) = plane_runtime(data_dir) else {
         return;
     };
     let Some((store, _, _)) = runtime.instance_authority_plane() else {
         return;
     };
-    let ids = runtime.live_sessions_for_agent(agent_id).await;
+    let mut ids = runtime.live_sessions_for_agent(agent_id).await;
+    if let Some(sid) = session_id {
+        ids.retain(|id| id == sid);
+    }
     deny_waiting_asks(&store, &ids, &format!("{cause}: {agent_id}")).await;
 }
 

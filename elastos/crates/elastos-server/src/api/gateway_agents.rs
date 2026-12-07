@@ -1013,6 +1013,15 @@ where
             return Err(error);
         }
         Err(error) => {
+            if let Some(agent_id) = request.agent_id {
+                crate::api::agent_plane::deny_agent_asks(
+                    data_dir,
+                    agent_id,
+                    request.session_id,
+                    request.cause,
+                )
+                .await;
+            }
             if request.sign_failed {
                 if let Some(agent_id) = request.agent_id {
                     match sign_one(data_dir, request, agent_id, None, "failed") {
@@ -2095,12 +2104,6 @@ pub(in crate::api) async fn stop_agents_after_admin_lost(
                         Ok(outcome) => plain_end(live_end(&agent_for_stop, outcome)),
                         Err(error) if stop_is_a_refusal(&error) => plain_end(empty_end()),
                         Err(error) => {
-                            crate::api::agent_plane::deny_agent_asks(
-                                &data,
-                                &agent_for_stop,
-                                &cause_for_stop,
-                            )
-                            .await;
                             tracing::warn!(
                                 "stop of agent '{agent_for_stop}' after {cause_for_stop} did not finish: {error:#}"
                             );
@@ -2241,13 +2244,7 @@ async fn stop_agent(
             async move {
                 match stop_runtime_agent(&data, &agent).await {
                     Ok(outcome) => Ok((live_end(&agent, outcome), None)),
-                    Err(error) => {
-                        if !stop_is_a_refusal(&error) {
-                            crate::api::agent_plane::deny_agent_asks(&data, &agent, "stopped")
-                                .await;
-                        }
-                        Err(error)
-                    }
+                    Err(error) => Err(error),
                 }
             }
         },

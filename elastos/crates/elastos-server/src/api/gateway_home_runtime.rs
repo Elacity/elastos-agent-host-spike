@@ -1022,6 +1022,7 @@ async fn stop_held_plane(
     session_id: Option<&str>,
     cause: Option<&str>,
     gone: anyhow::Error,
+    post_dispatch: bool,
 ) -> anyhow::Result<RuntimeAgentStop> {
     let body = serde_json::to_vec(&RuntimeAgentStopRequest {
         agent_id,
@@ -1044,6 +1045,11 @@ async fn stop_held_plane(
             already: Some("ended".to_string()),
             ..RuntimeAgentStop::default()
         });
+    }
+    // A dispatched Stop can end the guest before losing its reply. Keep the
+    // transport error when a second lookup finds that session already gone.
+    if post_dispatch && missed {
+        return Err(gone);
     }
     stop_answer(answer.ok_or(gone)?).await
 }
@@ -1080,13 +1086,22 @@ async fn stop_runtime_agent_rows(
             if error.to_string() == crate::api::agent_plane::TASK_ENDED
                 || error.to_string() == "agent runtime is not running" =>
         {
-            return stop_held_plane(data_dir, agent_id, session_id, cause, error).await;
+            return stop_held_plane(data_dir, agent_id, session_id, cause, error, false).await;
         }
         Err(error) => return Err(error),
     };
-    let client = crate::tls_provider::reqwest_client_builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
+    let builder = crate::tls_provider::reqwest_client_builder().timeout(Duration::from_secs(60));
+    // The race fixture dispatches on a fresh connection, so an idle attach
+    // connection cannot keep serving after the listener exits.
+    #[cfg(test)]
+    let builder = if crate::api::gateway::seams::take_grant_kind(data_dir, "stop-new-connection") {
+        builder.pool_max_idle_per_host(0)
+    } else {
+        builder
+    };
+    let client = builder.build()?;
+    #[cfg(all(test, unix))]
+    super::gateway_agents::pause_route(data_dir, "stop-before-attach").await;
     let shell = match gateway_attach_runtime_token(
         &client,
         &coords.api_url,
@@ -1097,9 +1112,18 @@ async fn stop_runtime_agent_rows(
     {
         Ok(shell) => shell,
         Err(error) => {
-            return stop_held_plane(data_dir, agent_id, session_id, cause, error).await;
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|error| error.is_connect())
+                || !crate::api::agent_plane::listener_is_listening(data_dir)
+            {
+                return stop_held_plane(data_dir, agent_id, session_id, cause, error, false).await;
+            }
+            return Err(error);
         }
     };
+    #[cfg(all(test, unix))]
+    super::gateway_agents::pause_route(data_dir, "stop-before-send").await;
     let response = match client
         .post(format!("{}/api/capsules/stop-agent", coords.api_url))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
@@ -1113,7 +1137,17 @@ async fn stop_runtime_agent_rows(
     {
         Ok(response) => response,
         Err(error) => {
-            return stop_held_plane(data_dir, agent_id, session_id, cause, error.into()).await;
+            #[cfg(all(test, unix))]
+            super::gateway_agents::pause_route(data_dir, "stop-send-error").await;
+            if error.is_connect() {
+                return stop_held_plane(data_dir, agent_id, session_id, cause, error.into(), false)
+                    .await;
+            }
+            if !crate::api::agent_plane::listener_is_listening(data_dir) {
+                return stop_held_plane(data_dir, agent_id, session_id, cause, error.into(), true)
+                    .await;
+            }
+            return Err(error.into());
         }
     };
     stop_answer(response).await
