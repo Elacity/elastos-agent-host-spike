@@ -9,6 +9,15 @@ const job = workflow.split('  test-elastos:\n')[1].split('\n  test-capsules:')[0
 // prototype-agents feature suite and the B4-R rows run by exact name. Every other
 // Cargo test in the job reuses the workspace build.
 const PREBUILD = 'build the elastos-server lib-test alone';
+// Before that pre-build, whose one rustc peaks at 14.5 GB of the runner's 16 GB, swap goes on
+// and a 12 GB cgroup with swap allowed takes the sccache daemon; each compile step joins it.
+const CAP = "cap Rust compile memory below the runner's";
+const JOIN = 'if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi';
+const capped = {
+  [PREBUILD]: 'cargo test --locked -p elastos-server --lib --no-run',
+  'cargo test': 'cargo test --workspace --no-fail-fast',
+  'cargo test with prototype-agents': 'cargo test --locked -p elastos-server --lib --features prototype-agents',
+};
 const separateSelections = [PREBUILD, 'cargo test with prototype-agents', 'B4-R named localhost decision tests'];
 const STEP = '\n      - ';
 const separateStep = step => separateSelections.some(name => step.startsWith(`name: ${name}\n`));
@@ -16,6 +25,80 @@ const withoutSeparate = source => source.split(STEP).filter(step => !separateSte
 const shared = withoutSeparate(job);
 const recipes = readFileSync(new URL('../justfile', import.meta.url), 'utf8');
 const recipe = recipes.split('\nproduct-ui-capsule-browser:\n')[1].split('\n\n')[0];
+
+// Commands only: drop shell comments, whole-line or trailing.
+const commands = step => step.split('\n').map(line => line.replace(/(^|\s)#.*$/, '')).join('\n');
+const stepsNamed = (source, name) => source.split(STEP).filter(step => step.startsWith(`name: ${name}\n`));
+
+// The memory cap: its step, in command order, before the first lib-test compile; every
+// compile step joins the cgroup first; one memory report after the lib-test build and one
+// after every compile, before the swap goes.
+function assertMemoryCap(source) {
+  const cap = stepsNamed(source, CAP);
+  assert.equal(cap.length, 1, 'one memory cap step');
+  const live = commands(cap[0]);
+  assert.ok(live.includes("\n        if: runner.environment == 'github-hosted'\n"), 'the cap is for the hosted runner only');
+  let last = -1;
+  for (const command of [
+    'sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL',
+    'if test -e /ci-swapfile || test -L /ci-swapfile; then',
+    'exit 0',
+    'elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \\',
+    '&& sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then',
+    'echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"',
+    'sudo swapoff /ci-swapfile 2>/dev/null || true',
+    'sudo rm -f /ci-swapfile',
+    'exit 0',
+    'echo Y | sudo tee /sys/module/zswap/parameters/enabled >/dev/null \\',
+    '|| echo "::warning::could not enable zswap',
+    'cg=/sys/fs/cgroup/ci-rust-compile\n',
+    'sudo mkdir "$cg"\n',
+    'echo 12G | sudo tee "$cg/memory.max" >/dev/null\n',
+    'echo max | sudo tee "$cg/memory.swap.max" >/dev/null\n',
+    'echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"\n',
+    'daemons=$(pgrep -x sccache || true)\n',
+    'for pid in $daemons; do echo "$pid" | sudo tee "$cg/cgroup.procs" >/dev/null; done\n',
+    'if [ -z "$daemons" ]; then\n',
+    'echo "::warning::no sccache daemon',
+  ]) {
+    // Each command starts its line, after the indent.
+    let index = live.indexOf(command, last + 1);
+    while (index >= 0 && live.slice(live.lastIndexOf('\n', index - 1) + 1, index).trim() !== '') {
+      index = live.indexOf(command, index + 1);
+    }
+    assert.ok(index > last, `the cap step runs ${command.trim()} in order`);
+    last = index;
+  }
+  assert.equal(live.match(/sudo (?:tee|mkdir) /g).length, 5,
+    'the cap step writes nothing else into /sys as root');
+  const at = name => source.indexOf(`name: ${name}\n`);
+  assert.ok(at(CAP) >= 0 && at(CAP) < at(PREBUILD), 'the cap is on before the first lib-test compile');
+  for (const [name, cargo] of Object.entries(capped)) {
+    const step = stepsNamed(source, name);
+    assert.equal(step.length, 1, `${name} is one step`);
+    assert.ok(`${step[0]}\n`.includes(`\n        run: |\n          ${JOIN}\n          ${cargo}\n`),
+      `${name} joins the compile cgroup before it runs Cargo`);
+  }
+  const REPORTS = ['report Rust compile memory after the lib-test build', 'report Rust compile memory after every compile'];
+  for (const name of REPORTS) {
+    const report = stepsNamed(source, name);
+    assert.equal(report.length, 1, `one step named ${name}`);
+    const reportLive = commands(report[0]);
+    for (const command of [
+      "if: always() && env.CI_COMPILE_CGROUP != ''",
+      'cg="$CI_COMPILE_CGROUP"',
+      'for f in memory.peak memory.swap.peak; do',
+      'cat "$cg/memory.events" "$cg/memory.swap.events"',
+      "grep -E '^(zswap|zswapped|zswpout|zswpin) ' \"$cg/memory.stat\"",
+    ]) {
+      assert.ok(reportLive.includes(command), `${name} runs ${command}`);
+    }
+  }
+  assert.ok(at(PREBUILD) < at(REPORTS[0]) && at(REPORTS[0]) < at('cargo test'),
+    'the first report follows the lib-test build, before the workspace step');
+  assert.ok(at('list workspace tests') < at(REPORTS[1]) && at(REPORTS[1]) < at('remove the lib-test swap'),
+    'the second report follows every compile, before the swap goes');
+}
 
 function assertWorkspaceSelection(source) {
   const commands = [...source.matchAll(/cargo test ([^\n]+)/g)].map(match => match[1]);
@@ -30,7 +113,7 @@ function assertWorkspaceSelection(source) {
 test('capsule browser CI and recipe reuse the workspace test build', () => {
   assertWorkspaceSelection(shared);
   assertWorkspaceSelection(recipe);
-  const unit = job.indexOf('run: cargo test --workspace --no-fail-fast');
+  const unit = job.indexOf('\n          cargo test --workspace --no-fail-fast\n');
   const install = job.indexOf('- name: install content boundary browser fixture');
   const browser = job.indexOf('run: node ../scripts/run-browser-launch-harness.mjs cargo test --workspace content_sandbox_browser -- --ignored --nocapture');
   assert.ok(unit >= 0 && install > unit && browser > install, 'unit build, engine install, then cached browser tests');
@@ -45,10 +128,25 @@ test('only the three named separate selections leave the shared build', () => {
     assert.match(steps[0], /cargo test --locked -p elastos-server --lib /, `${name} runs its own selection`);
   }
   const prebuild = job.split(STEP).filter(step => step.startsWith(`name: ${PREBUILD}\n`))[0];
-  assert.match(prebuild, /\n        run: cargo test --locked -p elastos-server --lib --no-run(?:\n|$)/,
+  assert.match(prebuild, /\n        run: \|\n {10}[^\n]+\n {10}cargo test --locked -p elastos-server --lib --no-run\n?$/,
     'the pre-build only compiles the lib-test, with no extra features, and runs nothing');
-  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf('run: cargo test --workspace --no-fail-fast'),
+  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf('\n          cargo test --workspace --no-fail-fast\n'),
     'the pre-build runs before the workspace step');
+  assertMemoryCap(job);
+  const REMOVE = 'remove the lib-test swap';
+  const removal = job.split(STEP).filter(step => step.startsWith(`name: ${REMOVE}\n`));
+  assert.equal(removal.length, 1, 'one step removes the swap file');
+  const removalLive = commands(removal[0]);
+  assert.ok(removalLive.includes("if: always() && env.CI_LIBTEST_SWAP == '1'"),
+    'the removal step always runs, and only for swap this job made');
+  assert.ok(removalLive.includes('sudo swapoff /ci-swapfile') && removalLive.includes('sudo rm -f /ci-swapfile'),
+    'the removal step turns swap off and deletes the file');
+  const at = name => job.indexOf(`name: ${name}\n`);
+  for (const before of ['cargo test', 'cargo test with prototype-agents', 'list workspace tests']) {
+    assert.ok(at(before) >= 0 && at(REMOVE) > at(before), `swap is removed after ${before}`);
+  }
+  assert.ok(at(REMOVE) < at('install content boundary browser fixture'),
+    'swap is removed before the browser fixture steps');
   assert.throws(() => assertWorkspaceSelection(job), /reuse the workspace feature graph/);
   const renamed = job.replace('name: cargo test with prototype-agents\n', 'name: another feature suite\n');
   assert.notEqual(renamed, job);
