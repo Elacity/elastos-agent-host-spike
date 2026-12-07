@@ -25,10 +25,6 @@ provision:
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
     apt-get install -y build-essential pkg-config libssl-dev clang lld cmake jq git curl unzip zip xz-utils python3 python3-pip ca-certificates iptables-persistent libdbus-1-dev libudev-dev protobuf-compiler
-    # Fence: the VM may reach the internet, never the lab (home LAN, tailnet, other private ranges); Lima's own gateway/DNS stays open.
-    iptables -C OUTPUT -d 192.168.5.0/24 -j ACCEPT 2>/dev/null || iptables -A OUTPUT -d 192.168.5.0/24 -j ACCEPT
-    for n in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 100.64.0.0/10 169.254.0.0/16; do iptables -C OUTPUT -d $n -j REJECT 2>/dev/null || iptables -A OUTPUT -d $n -j REJECT; done
-    netfilter-persistent save
     # Our sandbox tests (and GitHub's ubuntu-24.04 runners) need unprivileged user namespaces.
     echo kernel.apparmor_restrict_unprivileged_userns=0 > /etc/sysctl.d/60-elastos-ci-userns.conf
     sysctl -p /etc/sysctl.d/60-elastos-ci-userns.conf
@@ -36,7 +32,30 @@ provision:
     usermod -aG kvm runner
     # GitHub's runners allow 65536 open files; the suite runs out at Ubuntu's 1024.
     printf 'runner soft nofile 65536\nrunner hard nofile 65536\n' > /etc/security/limits.d/60-elastos-ci.conf
-    echo "runner ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/runner
+    # Jobs get no root, so they cannot lift the fence below or touch the hook. The one root request a job makes is
+    # Playwright's `install --with-deps`; its packages are preinstalled here (same pinned version as ci.yml) and
+    # sudo-shim.sh, installed as /usr/local/bin/sudo, answers that request without running anything.
+    rm -f /etc/sudoers.d/runner
+    if [ ! -x /usr/local/bin/sudo ]; then
+      d=$(mktemp -d); PATH=/home/runner/slot1/externals/node20/bin:$PATH npm install --prefix $d --no-save --package-lock=false playwright@1.60.0
+      $d/node_modules/.bin/playwright install-deps chromium webkit; rm -rf $d /root/.npm
+      install -o root -g root -m 0755 /tmp/sudo-shim.sh /usr/local/bin/sudo   # copied in from this folder at template build
+    fi
     # GitHub's runners use umask 022; Ubuntu's 002 makes checkouts group-writable, which our provider sandbox rightly refuses.
     sed -i 's/^UMASK.*/UMASK\t\t022/' /etc/login.defs
     echo 'umask 022' >> /home/runner/.profile
+# Egress fence, applied at every boot (fence.sh; the copy below must match it). Runs last, after the steps above.
+- mode: system
+  script: |
+    #!/bin/bash
+    # Egress fence for the merge-queue runner VM. Runs as root at every boot (Lima system provision); jobs have no root.
+    # 192.168.5.2 is Lima's gateway, its DNS server and the Studio host itself: the VM may answer connections the host
+    # opens (Lima's own control channel) and send DNS, nothing else. Private, tailnet and link-local ranges are refused.
+    set -eu
+    for t in iptables ip6tables; do $t -F OUTPUT; $t -A OUTPUT -o lo -j ACCEPT; $t -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; done
+    iptables -A OUTPUT -d 192.168.5.2 -p udp --dport 53 -j ACCEPT
+    iptables -A OUTPUT -d 192.168.5.2 -p tcp --dport 53 -j ACCEPT
+    iptables -A OUTPUT -p udp --sport 68 --dport 67 -j ACCEPT
+    for n in 192.168.5.0/24 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 100.64.0.0/10 169.254.0.0/16 224.0.0.0/4; do iptables -A OUTPUT -d $n -j REJECT; done
+    # No IPv6 route exists (link-local only); new IPv6 connections are refused outright.
+    ip6tables -A OUTPUT -j REJECT

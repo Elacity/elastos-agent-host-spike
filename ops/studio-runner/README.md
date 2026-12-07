@@ -11,17 +11,20 @@ This folder holds reviewable copies of the host-side files that enforce that:
 | --- | --- | --- |
 | `mq-only.sh` | inside the VM template, as the runner's job-started hook | refuses every job that is not this repo's `spike/agent-host` merge-queue run |
 | `slot-loop.sh` | on the orchestrator Mac | clones a fresh VM for each job, gives it a one-job registration, deletes it after, then audits which job ran |
-| `ci-runner.yaml` | Lima VM recipe on the Studio | the VM template: no host folders, private address ranges blocked |
+| `ci-runner.yaml` | Lima VM recipe on the Studio | the VM template: no host folders, no root for jobs, the fence applied at every boot |
+| `fence.sh` | inside the VM, at every boot (as the last provision step of `ci-runner.yaml`) | the egress fence: DNS to Lima's gateway and the internet only |
+| `sudo-shim.sh` | inside the VM as `/usr/local/bin/sudo` | gives jobs no root: it answers Playwright's dependency request only when every package is already installed, and runs nothing |
 
 **The live host files must match these copies. Update both together.** A
 change to either the live hook or this copy without the other is a bug.
 
 Private details are replaced by placeholders: `<studio-user>@<studio-host>` is
 the Studio's SSH login and `<office>` is the orchestrator's office folder. The
-address ranges in `ci-runner.yaml` are kept as they are: `192.168.5.0/24` is
-Lima's built-in user network (the VM's own gateway and DNS), and the rest are
-the standard private, carrier-grade NAT and link-local ranges, not lab
-addresses. No tokens are in these files.
+address ranges in `fence.sh` are kept as they are: `192.168.5.0/24` is Lima's
+built-in user network, where `192.168.5.2` is the VM's gateway, its DNS server
+and the Studio host itself. The rest are the standard private, carrier-grade
+NAT, link-local and multicast ranges, not lab addresses. No tokens are in these
+files.
 
 ## The five locks
 
@@ -46,11 +49,23 @@ A job reaches the Studio only if all of these let it through.
 3. **Each job runs in a fresh VM clone that is deleted after it.**
    `slot-loop.sh` clones the stopped `ci-runner` template, runs exactly one job
    in the clone, then stops and deletes it, so nothing a job does outlives it.
-   The VM has no host folders mounted (`mounts: []`), and its firewall rejects outbound traffic to private ranges (home LAN, tailnet,
-   other private and link-local ranges); only Lima's own gateway and DNS stay
-   open. It can reach the internet, as GitHub's hosted runners can.
+   The VM has no host folders mounted (`mounts: []`). Its firewall
+   (`fence.sh`, re-applied as root at every boot) lets the VM open new
+   connections only to the internet and to DNS on Lima's gateway. The Studio
+   host (`192.168.5.2`, apart from DNS), the rest of Lima's network, the home
+   LAN, the tailnet and every other private, link-local or multicast range are
+   refused, and so is all IPv6 (the VM has no IPv6 route). The VM can still
+   answer connections the host opens to it, which is how `slot-loop.sh` drives
+   it. **Jobs have no root**, so a job cannot lift the fence or change the hook:
+   the template removes the runner's sudo rule, and `/usr/local/bin/sudo` is
+   `sudo-shim.sh`, which runs nothing. Before each job `slot-loop.sh` checks the
+   fresh clone against pinned SHA-256 values: the hook file, the shim, the live
+   fence rules (`iptables` and `ip6tables`), the hook line in the runner's
+   `.env`, no leftover runner registration, no extra sudo rule, and the
+   runner's groups. On any mismatch it deletes the clone, alerts and pauses.
 4. **The post-job audit pauses the loop on any non-queue job.** After each job,
-   `slot-loop.sh` asks GitHub which job the one-job runner took. If it was not a
+   `slot-loop.sh` reads every workflow run created since the clone started (all
+   pages) and asks GitHub which job the one-job runner took. If it was not a
    `merge_group` run on a `gh-readonly-queue/spike/agent-host/` branch, or if
    GitHub cannot be read, the loop writes an alert and pauses itself (the
    `PAUSE` file) until a person looks.
@@ -76,4 +91,21 @@ orchestrator Mac; only the one-job config goes into the VM, on stdin.
 A merge-queue run executes the queued pull request's own content, including its
 workflow file. Anyone who can add a pull request to the queue (write access)
 can therefore run code on the runner. That is why locks 3 and 4 exist: the code
-runs in a throwaway VM that cannot reach the lab.
+runs without root in a throwaway VM that cannot reach the lab. What is left is
+a kernel or hypervisor escape from inside the VM, the same class of risk as any
+VM-based CI.
+
+The runner itself (GitHub's `actions-runner` for linux-arm64, unpacked in
+`/home/runner/slot1`) is installed in the template by hand, with
+`ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh` in its `.env`. The
+pre-job lock check in `slot-loop.sh` verifies both, so a stale or altered
+template is caught before any job.
+
+### Known limits
+
+- The first full ARM64 `test-elastos` run in the queue has not happened yet.
+  Earlier ARM64 runs covered the Rust suites; the Playwright, content-sandbox
+  and end-to-end steps are first proven by that queue run. If an ARM64-only step
+  fails, the job fails and the queue stops (it never passes silently); the fix
+  then is either a test fix or reverting the `runs-on` line.
+- If the Studio is down, queue runs wait for it. There is no hosted fallback.
