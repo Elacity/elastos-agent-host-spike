@@ -21,6 +21,14 @@ pub(in crate::api) use attempts::{
     install_confirmation, issue_lock, preflight, retire_attempt, AttemptCapacity,
 };
 
+#[cfg(test)]
+pub(super) async fn attempt_deadline_for_test(
+    state: &GatewayState,
+    id: &str,
+) -> anyhow::Result<Instant> {
+    attempts::deadline(state, id).await
+}
+
 pub(crate) use attempts::retire_inactive_attempts;
 
 #[derive(Debug)]

@@ -1760,6 +1760,22 @@ pub(crate) fn availability(data: &Path) -> anyhow::Result<(bool, bool, Vec<&'sta
 pub(crate) mod tests {
     use super::*;
     use k256::ecdsa::SigningKey;
+
+    struct WalletClockGuard(PathBuf);
+
+    impl WalletClockGuard {
+        fn pin(data: &Path, now: u64) -> Self {
+            set_wallet_clock_for_test(data, Some(now));
+            Self(data.to_path_buf())
+        }
+    }
+
+    impl Drop for WalletClockGuard {
+        fn drop(&mut self) {
+            set_wallet_clock_for_test(&self.0, None);
+        }
+    }
+
     const ORIGIN: &str = "http://localhost:4100";
     const BROWSER: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     #[test]
@@ -1920,10 +1936,12 @@ pub(crate) mod tests {
     fn wallet_clock_refusal_keeps_pending_disk_unchanged() {
         let f = fixture();
         enabled(&f);
+        let now = f.actor.issued_at + 100;
+        let _clock = WalletClockGuard::pin(f.data.path(), now);
         let mut store = read(f.data.path()).unwrap();
         let mut template = store.pending[0].clone();
-        template.issued_at = now_ts() - 61;
-        template.expires_at = now_ts() + 119;
+        template.issued_at = now - 61;
+        template.expires_at = now + 119;
         store.pending = vec![template.clone()];
         // Fill the actual registry bound, with matching retained receipts.
         for n in 0..2000 {

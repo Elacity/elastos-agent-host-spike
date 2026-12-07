@@ -148,6 +148,42 @@ async fn wallet_signin_relay_ticket_is_monotonic_and_single_use() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn wallet_signin_connector_admission_is_monotonic_and_single_use() {
+    let f = wallet_fixture::fixture();
+    let state = relay_state(&f).await;
+    seed_walletconnect_connector_config(f.data.path());
+    let connector = wallet_app_token(f.data.path(), WALLET_WALLETCONNECT_CAPSULE_ID, &f.actor);
+    let mut headers = HeaderMap::new();
+    headers.insert(HOST, "localhost:61180".parse().unwrap());
+    headers.insert("origin", "null".parse().unwrap());
+    headers.insert("x-elastos-home-token", connector.parse().unwrap());
+    headers.insert("if-match", "\"0\"".parse().unwrap());
+    let mut tickets = Vec::new();
+    for _ in 0..2 {
+        let response =
+            gateway_walletconnect::admission(AxumState(state.clone()), headers.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        tickets.push(body["token"].as_str().unwrap().to_string());
+    }
+    tokio::time::advance(Duration::from_secs(14)).await;
+    assert!(gateway_walletconnect::take_admission(&state, &tickets[0])
+        .await
+        .is_ok());
+    assert!(gateway_walletconnect::take_admission(&state, &tickets[0])
+        .await
+        .is_err());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let error = gateway_walletconnect::take_admission(&state, &tickets[1])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("expired"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn wallet_signin_attempt_admission_caps_ticket_at_attempt_deadline() {
     let f = wallet_fixture::fixture();
     let state = relay_state(&f).await;
@@ -158,6 +194,9 @@ async fn wallet_signin_attempt_admission_caps_ticket_at_attempt_deadline() {
         Some(f.actor.clone()),
     ).unwrap();
     gateway_walletconnect::install_confirmation(&state, &pending, &f.actor.session_id)
+        .await
+        .unwrap();
+    let deadline = gateway_walletconnect::attempt_deadline_for_test(&state, &pending.ceremony_id)
         .await
         .unwrap();
     let mut headers = HeaderMap::new();
@@ -175,7 +214,12 @@ async fn wallet_signin_attempt_admission_caps_ticket_at_attempt_deadline() {
     );
     for advance in [15, 11] {
         if advance == 11 {
-            tokio::time::advance(Duration::from_secs(pending.expires_at - now_ts() - 25)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                remaining > Duration::from_secs(10),
+                "remaining={remaining:?}"
+            );
+            tokio::time::advance(remaining - Duration::from_secs(10)).await;
         }
         let response =
             gateway_walletconnect::admission(AxumState(state.clone()), headers.clone()).await;
