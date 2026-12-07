@@ -3279,7 +3279,15 @@ async fn test_home_summary_reports_identity_and_launch_targets() {
         let browser = browser.expect("browser target");
         assert_eq!(browser["role"], "app");
         assert_eq!(browser["title"], "Browser");
-        assert_eq!(browser["description"], "Browse websites from this device.");
+        let platform = crate::setup::detect_platform();
+        // A Linux ARM64 Home shows its setup step until `elastos setup --browser`.
+        let expected = if platform == "linux-arm64" {
+            crate::setup::linux_host_setup_message(dir.path(), &platform)
+                .expect("Linux ARM64 Browser setup step")
+        } else {
+            "Browse websites from this device."
+        };
+        assert_eq!(browser["description"], expected);
         assert_eq!(browser["route"], "/apps/browser/");
         assert_eq!(browser["attach_kind"], "iframe");
         assert_eq!(browser["target_kind"], "app");

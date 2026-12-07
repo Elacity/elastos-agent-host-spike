@@ -1989,6 +1989,11 @@ JSON
         for (name, role) in [("vmlinux", "kernel"), ("initrd", "initrd")] {
             let path = installed.join(name);
             let original_file = fs::read(&path).unwrap();
+            wait_for_later_ctime(&[
+                path.clone(),
+                installed.join(RECEIPT),
+                installed.join(RECEIPT_HASH),
+            ]);
             fs::write(&path, b"forged").unwrap();
             let mut receipt: Value = serde_json::from_slice(&original_receipt).unwrap();
             receipt[role]["sha256"] = json!(sha(b"forged"));
@@ -2009,6 +2014,11 @@ JSON
                     .contains(name),
                 "{name}"
             );
+            wait_for_later_ctime(&[
+                path.clone(),
+                installed.join(RECEIPT),
+                installed.join(RECEIPT_HASH),
+            ]);
             fs::write(&path, original_file).unwrap();
             fs::write(installed.join(RECEIPT), &original_receipt).unwrap();
             fs::write(
@@ -2993,7 +3003,31 @@ JSON
         for (name, bytes) in arm64_fixture(b"working-image") {
             fs::write(path.join(name), bytes).unwrap();
         }
-        FILES.map(|name| path.join(name))
+        let paths = FILES.map(|name| path.join(name));
+        wait_for_later_ctime(&paths);
+        paths
+    }
+
+    /// Linux stamps ctime from a coarse clock tick (about 1-4 ms), and the
+    /// image identity detects a same-size, mtime-restored rewrite by ctime. A
+    /// real later write lands in a later tick; make each fixture mutation do so.
+    fn wait_for_later_ctime(files: &[PathBuf]) {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt;
+        let stamp = |m: fs::Metadata| (m.ctime(), m.ctime_nsec());
+        let newest = files
+            .iter()
+            .map(|file| stamp(fs::symlink_metadata(file).unwrap()))
+            .max()
+            .unwrap();
+        let mut probe = tempfile::tempfile().unwrap();
+        loop {
+            probe.write_all(b"x").unwrap();
+            if stamp(probe.metadata().unwrap()) > newest {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -3508,6 +3542,7 @@ JSON
             .unwrap();
             let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
             identity.check(&alias).unwrap();
+            wait_for_later_ctime(std::slice::from_ref(&alias));
             fs::remove_file(&alias).unwrap();
             symlink(&paths[1], &alias).unwrap();
             assert!(identity

@@ -777,9 +777,38 @@ async fn net_exit_test_state(cache_dir: &std::path::Path) -> GatewayState {
     }
 }
 
+/// A Linux ARM64 Home opens Browser only after `elastos setup --browser`
+/// admitted its native Engine. Browser route fixtures model that finished
+/// setup with a signed native supervisor that reports host capability. Runtime
+/// still checks KVM, the signed release and the probe on every open.
+fn install_browser_home_fixture(data: &std::path::Path) {
+    use sha2::Digest as _;
+    let platform = crate::setup::detect_platform();
+    if platform == "linux-arm64" {
+        let supervisor = data.join("bin/browser-vz-engine-supervisor");
+        std::fs::create_dir_all(supervisor.parent().unwrap()).unwrap();
+        let script = b"#!/bin/sh\nprintf '%s\\n' '{\"schema\":\"elastos.browser.vm-host-capabilities/v1\",\"available\":true}'\n";
+        crate::test_support::write_from_child(&supervisor, script, 0o755);
+        let path = data.join("components.json");
+        let mut components: serde_json::Value = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            Err(_) => serde_json::json!({"external":{},"profiles":{}}),
+        };
+        components["external"]["browser-vz-engine-supervisor"] = serde_json::json!({
+            "install_path": "bin/browser-vz-engine-supervisor",
+            "platforms": {(platform): {
+                "install_path": "bin/browser-vz-engine-supervisor",
+                "checksum": format!("sha256:{}", hex::encode(sha2::Sha256::digest(script)))
+            }}
+        });
+        std::fs::write(&path, serde_json::to_vec(&components).unwrap()).unwrap();
+    }
+    crate::setup::install_signed_browser_vm_image_fixture(data);
+}
+
 async fn browser_engine_test_state(cache_dir: &std::path::Path) -> GatewayState {
     let state = net_exit_test_state(cache_dir).await;
-    crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
         .register_sub_provider("browser-engine", Arc::new(MockBrowserEngineProvider))
@@ -859,7 +888,7 @@ async fn browser_engine_reconciliation_test_state(
     BrowserReconciliationCallRecorder,
 ) {
     seed_test_browser_capsules(cache_dir);
-    crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -934,7 +963,7 @@ async fn browser_engine_retrying_close_test_state(
         None
     };
     seed_test_browser_capsules(cache_dir);
-    crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -993,7 +1022,7 @@ async fn browser_engine_retrying_close_test_state(
 
 async fn browser_engine_policy_blocked_test_state(cache_dir: &std::path::Path) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
-    crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -1045,7 +1074,7 @@ async fn browser_engine_remote_carrier_exit_test_state_with_close_failures(
     close_failures: usize,
 ) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
-    crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -1104,7 +1133,7 @@ async fn rejecting_browser_engine_remote_carrier_exit_test_state_with_close_fail
     close_failures: usize,
 ) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
-    crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -1150,6 +1179,7 @@ async fn rejecting_browser_engine_remote_carrier_exit_test_state_with_close_fail
 
 async fn malformed_browser_summary_test_state(cache_dir: &std::path::Path) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockMalformedNetProvider))
@@ -1187,7 +1217,7 @@ async fn browser_engine_attached_test_state_with_relay(
 ) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
     if install_image {
-        crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+        install_browser_home_fixture(cache_dir);
     }
     let registry = Arc::new(ProviderRegistry::new());
     registry
