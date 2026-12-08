@@ -44,8 +44,9 @@ class NetworkPolicy(unittest.TestCase):
         self.assertIn("capsules/documents", pin["ACCEPTED_DOCUMENTS_REASON"])
         self.assertEqual(pin["ACCEPTED_DOCUMENTS_SHA256"], "49d3d6dbbbdd99d44d3588af1fdad15fff3f362fa3986a56de9dd7b5baaa6c70")
         self.assertEqual(pin["ACCEPTED_DOCUMENTS_BYTES"], 130059)
-        self.assertIn("per-host identities, each measured twice by the CTO", pin["ACCEPTED_DOCUMENTS_APPROVAL"])
-        self.assertIn("slice 7 identity is the pinned 1.95.0 output", pin["ACCEPTED_DOCUMENTS_APPROVAL"])
+        self.assertEqual(pin["ACCEPTED_DOCUMENTS_APPROVAL"],
+                         "AP5 slice 7 on refreshed slice 6: per-host identities, each measured twice by the CTO "
+                         "on 8 Dec 2026; slice 7 identity is the pinned 1.95.0 output")
         self.assertEqual(set(pin["ACCEPTED_DOCUMENTS_BY_HOST"]),
                          {"aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"})
 
