@@ -423,23 +423,21 @@ are historical and do not review these edits.
 
 ## The model provider's inline profile
 
-`elastos/crates/elastos-runtime/src/provider/bridge.rs` builds a third,
-pre-existing convention for the model provider. Four facts differ from the
-contract above: it starts `(allow default)` instead of `(deny default)`; it
-interpolates storage paths into `(regex ...)` rules rather than binding a
-`(param ...)` token; it grants an explicit
-`(allow network-outbound (literal ...))` socket; and it passes its policy
-inline with `sandbox-exec -p` rather than `-f confine.sb`. It does not share
-the file-profile contract and this document does not claim it does. Aligning
-the model provider is future Runtime work in `elastos/`, outside this lane.
-The rule `model_inline_profile_problems` reads this section's quoted forms
-against the bridge's production region, and the rule
-`model_inline_profile_copies_agree` reads the same section in both documents
-for one text; `model_inline_profile_sections_match_the_bridge` runs both, and
-the did and wallet providers run under their own profile.
-The model provider's own file profile, `../model-provider/confine.sb`,
-presents this contract as an oracle, and the shared test requires it; the
-generated profile for the model provider must match it too.
+Runtime builds the model provider's policy through `ModelInputs::new` in
+`elastos/crates/elastos-runtime/src/provider/model_plan.rs` and starts it through
+`child::start` from `elastos/crates/elastos-runtime/src/provider/bridge.rs`.
+The plan holds `(deny default)` and excludes `(allow default)`. It binds checked
+storage paths with literal and subpath forms, rather than `(regex ...)` or
+`(param ...)` forms. It grants each admitted socket with
+`(allow network-outbound (literal ...))`. The bridge hands the checked plan to
+the child launcher; the bridge passes neither `sandbox-exec -p` nor
+`-f confine.sb`. Runtime owns the generated policy and its launch.
+The rule `model_inline_profile_problems` reads these claims against the bridge
+and plan production regions. `model_inline_profile_copies_agree` requires this
+section to be identical in both documents, and
+`model_inline_profile_sections_match_the_bridge` runs both rules. The did and
+wallet providers retain their own file profiles. This source check proves
+agreement between code and documents; installed confinement needs host proof.
 
 ## Operations and the rights they need
 

@@ -3696,8 +3696,8 @@
       "edits": [
         {
           "file": "../../capsules/wallet-provider/tests/confine.rs",
-          "old": "const MODEL_RUNTIME_ESSENTIALS: &[&str] = &[\n    // M1a Linux probe rows, excluding unscoped kill.\n    \"accept4\",",
-          "new": "const MODEL_RUNTIME_ESSENTIALS: &[&str] = &[\n    // M1a Linux probe rows, excluding unscoped kill.\n    \"ptrace\",\n    \"accept4\","
+          "old": "const MODEL_RUNTIME_ESSENTIALS: &[&str] = &[\n    // B3-R provider rows; engine bind/listen/accept stay in the engine filter.\n    \"connect\",",
+          "new": "const MODEL_RUNTIME_ESSENTIALS: &[&str] = &[\n    // B3-R provider rows; engine bind/listen/accept stay in the engine filter.\n    \"ptrace\",\n    \"connect\","
         }
       ],
       "tests": [
@@ -3731,8 +3731,8 @@
       "edits": [
         {
           "file": "../../capsules/wallet-provider/tests/confine.rs",
-          "old": "    program.pop();\n    program.extend([\n",
-          "new": "    program.pop();\n    program.extend([\n        SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, 246, 0, 1),\n        allow,\n"
+          "old": "    let mut program = seccomp_program(syscalls, audit_arch);\n    program.pop();\n",
+          "new": "    let mut program = seccomp_program(syscalls, audit_arch);\n    program.pop();\n    program.extend([\n        SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, 246, 0, 1),\n        allow,\n    ]);\n"
         }
       ],
       "tests": [
@@ -3813,8 +3813,8 @@
       "edits": [
         {
           "file": "../../capsules/wallet-provider/tests/confine.rs",
-          "old": "        SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, number(\"clone\"), 0, 6),",
-          "new": "        SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, number(\"clone\"), 0, 4),"
+          "old": "        SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, number(\"clone\"), 0, 4),",
+          "new": "        SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, number(\"clone\"), 0, 2),"
         }
       ],
       "tests": [
