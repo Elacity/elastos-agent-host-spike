@@ -10273,6 +10273,7 @@ pub(crate) mod tests {
     /// P2-8: a paid Bus v2 component, signed by a trusted publisher and
     /// installed, does not start on the launch route while nothing checks
     /// that the holder owns its item. It is refused by name before any load.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_paid_v2_component_is_refused_before_load_until_access_is_enforced() {
         let (runtime, temp) = component_runtime().await;

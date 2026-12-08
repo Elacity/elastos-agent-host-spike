@@ -823,7 +823,7 @@ impl CapsuleManifest {
         let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
         if hex.len() != 40 || !hex.bytes().all(lower_hex) {
             return Err(format!(
-                "access_policy_invalid_contract: {:?} is not 0x and 40 hex digits",
+                "access_policy_invalid_contract: {:?} is not 0x and 40 lowercase hex digits",
                 access.contract
             ));
         }
