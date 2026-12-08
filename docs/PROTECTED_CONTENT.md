@@ -815,6 +815,26 @@ the verified values. The session binding is derived over that verified actor,
 so a binding minted for one viewer can never match the other, and a viewer
 launched for one kind of content cannot open the other kind.
 
+For every viewer actor, including `elacity-reader`, `open_viewer` requires
+Runtime Wallet authority from the verified launch and an installed capsule
+whose bundle Runtime pins for that session.
+
+Runtime stores one durable signed play receipt before it releases the session's
+first media segment, at any segment index. The receipt records that index as
+`first_segment_index`. This rule also applies when a new session resumes
+mid-stream. If Runtime cannot store or verify the receipt, it returns an error
+with zero clear segment bytes. The receipt binds the installed player bundle,
+viewer, release, and Runtime device issuer.
+Runtime reuses the receipt stored on disk by `(issuer_did, audit_request_id)`
+across retries of the same live release. A Runtime or decrypt restart settles
+open sessions and requires a new open. Runtime keeps receipt files through
+viewer close and restart. The owner-only `protected-content/play-receipts`
+folder holds at most 4,096 files, with at most 4 KiB per file (16 MiB total).
+At capacity, existing receipts can recover. A new play returns
+`play_receipt_unavailable` and releases zero segment bytes. The operator exports
+accepted evidence before removing its retained files to make room for new plays.
+Runtime validates existing receipt permissions and signatures before reuse.
+
 ## Private providers
 
 `ProviderRegistry` owns reserved Runtime-only native provider targets:

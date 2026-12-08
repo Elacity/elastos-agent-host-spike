@@ -423,6 +423,7 @@ impl ContentAvailabilityTestProvider {
     }
 }
 
+#[cfg(feature = "product-bundle")]
 pub(crate) async fn register_remote_seal_content_fixture(
     registry: &ProviderRegistry,
     signing_key: SigningKey,
@@ -438,6 +439,7 @@ pub(crate) async fn register_remote_seal_content_fixture(
     content
 }
 
+#[cfg(feature = "product-bundle")]
 pub(crate) async fn register_remote_seal_provisional_policy_fixture(registry: &ProviderRegistry) {
     registry
         .register_sub_provider(
@@ -448,9 +450,11 @@ pub(crate) async fn register_remote_seal_provisional_policy_fixture(registry: &P
         .unwrap();
 }
 
+#[cfg(feature = "product-bundle")]
 pub(super) struct RemoteSealProvisionalPolicyFixture;
 
 #[async_trait::async_trait]
+#[cfg(feature = "product-bundle")]
 impl Provider for RemoteSealProvisionalPolicyFixture {
     async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
         Err(ProviderError::Provider(
@@ -3933,6 +3937,7 @@ done
 /// over a capsule script that answers a pool share write `ok` after
 /// `delay_secs` (a stored share, or an exact retry answered from it).
 #[cfg(unix)]
+#[cfg(feature = "product-bundle")]
 pub(crate) struct PoolShareWrapperForTest {
     pub(super) _temp: Arc<tempfile::TempDir>,
     pub(super) answer_path: PathBuf,
@@ -3942,6 +3947,7 @@ pub(crate) struct PoolShareWrapperForTest {
 }
 
 #[cfg(unix)]
+#[cfg(feature = "product-bundle")]
 impl PoolShareWrapperForTest {
     /// The capsule answers a pool share write with `answer` (its `data`).
     pub(crate) async fn start(data_dir: &Path, delay_secs: u64, answer: &Value) -> Self {
@@ -4226,6 +4232,7 @@ pub(super) struct HostShareWriteFixture {
     pub(super) _temp: Arc<tempfile::TempDir>,
     pub(super) data_dir: PathBuf,
     pub(super) provider: Arc<InactiveCustodyProvider>,
+    #[cfg(feature = "product-bundle")]
     pub(super) pid_file: PathBuf,
     pub(super) node_public_key: NodePublicKey,
     pub(super) custody_epoch: SignedCustodyEpochV1,
@@ -4283,6 +4290,7 @@ impl HostShareWriteFixture {
             _temp: temp,
             data_dir,
             provider,
+            #[cfg(feature = "product-bundle")]
             pid_file,
             node_public_key: provisioned.node_public_key,
             custody_epoch: signed_custody_epoch_with_first_node(
@@ -4322,6 +4330,7 @@ impl HostShareWriteFixture {
     }
 
     /// What the wrapper charges a write: its frame without the envelope.
+    #[cfg(feature = "product-bundle")]
     pub(super) fn charged_bytes(request: &Value) -> u64 {
         let mut frame = request.clone();
         frame.as_object_mut().unwrap().remove("_runtime_invocation");
@@ -4332,6 +4341,7 @@ impl HostShareWriteFixture {
         super::super::host_custody_storage_bytes(&self.data_dir).unwrap()
     }
 
+    #[cfg(feature = "product-bundle")]
     pub(super) fn signal_provider(&self, signal: nix::sys::signal::Signal) {
         let pid: i32 = fs::read_to_string(&self.pid_file)
             .unwrap()
@@ -6202,12 +6212,14 @@ pub(super) fn fixture_raw_cid(bytes: &[u8]) -> String {
 }
 
 #[derive(Default)]
+#[cfg(feature = "product-bundle")]
 pub(super) struct RemoteSealFinalityFixture {
     pub(super) policy: Mutex<Option<RightsPolicyBodyV1>>,
     pub(super) requests: Mutex<Vec<Value>>,
 }
 
 #[async_trait::async_trait]
+#[cfg(feature = "product-bundle")]
 impl Provider for RemoteSealFinalityFixture {
     async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
         Err(ProviderError::Provider(
@@ -7221,6 +7233,29 @@ pub(super) async fn dash_viewer(components: MediaDashComponents, label: &str) ->
         opaque_handle(0x21),
         crate::auth::now_ts() + 60,
     );
+    let data_dir = &harness.base.data_dir;
+    install_play_receipt_player_for_test(data_dir);
+    let mut record = super::super::load_runtime_custody_viewer_record(
+        data_dir,
+        &principal_id,
+        harness.base.mint_id,
+    )
+    .unwrap()
+    .unwrap();
+    record.play_binding.player_pin = Some(
+        super::super::runtime_viewer_player_pin(data_dir, TEST_VIEWER_EXECUTABLE_ACTOR)
+            .await
+            .unwrap(),
+    );
+    record.play_binding.play_receipt_issuer =
+        Some(elastos_identity::load_existing_did(data_dir).unwrap().1);
+    super::super::persist_runtime_custody_viewer_record(
+        data_dir,
+        &principal_id,
+        harness.base.mint_id,
+        &record,
+    )
+    .unwrap();
     make_runtime_custody_listing_imported_without_creator_mint(
         &harness.base.data_dir,
         mint.draft().mint_id(),
@@ -8128,6 +8163,7 @@ pub(super) fn viewer_reply_shape(value: &Value) -> Value {
 /// node-side sequence 2 protection and dispatches from an unrelated Runtime
 /// through the receiving Carrier provider boundary, with no peer grants.
 #[cfg(unix)]
+#[cfg(feature = "product-bundle")]
 pub(crate) async fn assert_same_epoch_custody_wrapper_boundary_for_test(
     descriptor: &elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
     envelope: &CustodyEnvelopeV1,
@@ -8448,4 +8484,23 @@ async fn availability_test_receipts_stamp_fixed_or_at_issue() {
         stamped >= before && stamped <= crate::auth::now_ts(),
         "{stamped} is not the issue time"
     );
+}
+
+/// An installed player fixture whose bundle can be pinned by the Runtime.
+pub(super) fn install_play_receipt_player_for_test(data_dir: &Path) {
+    let player = data_dir.join("capsules/elacity-player");
+    fs::create_dir_all(&player).unwrap();
+    fs::write(
+        player.join("capsule.json"),
+        include_bytes!("../../../../../../capsules/elacity-player/capsule.json"),
+    )
+    .unwrap();
+    let path = data_dir.join("components.json");
+    let mut components: Value = fs::read(&path)
+        .ok()
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+        .unwrap_or_else(|| json!({"external": {}, "profiles": {}}));
+    components["external"]["elacity-player"] =
+        json!({"install_path": "capsules/elacity-player", "platforms": {}});
+    fs::write(path, serde_json::to_vec(&components).unwrap()).unwrap();
 }
