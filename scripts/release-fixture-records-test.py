@@ -132,6 +132,29 @@ class FixtureRecordsTests(unittest.TestCase):
                     run.assert_called_once_with(["/helper", str(folder)], capture_output=True,
                                                 text=True, check=False, timeout=60)
 
+    def test_installed_without_manifest_write_preserves_data(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            data = Path(temporary)
+            manifest = data / 'components.json'
+            original = b'{"external": {}, "capsules": {"old": {}}}'
+            manifest.write_bytes(original)
+            manifest.chmod(0o640)
+            result = fixture.installed(data, 'linux-amd64', Path('/helper'), write_manifest=False)
+            self.assertEqual(result['capsules'], {})
+            self.assertEqual(manifest.read_bytes(), original)
+            self.assertEqual(stat.S_IMODE(manifest.stat().st_mode), 0o640)
+            folder = data / 'capsules/tool'
+            folder.mkdir(parents=True)
+            (folder / 'capsule.json').write_text('{"name":"tool"}')
+            manifest.write_text(json.dumps({'external': {'tool': {'install_path': 'capsules/tool',
+                'platforms': {'*': {'release_path': 'tool.tar.gz'}}}}}))
+            original = manifest.read_bytes()
+            with self.assertRaisesRegex(ValueError, 'write_manifest=False cannot mutate capsule folders'):
+                fixture.installed(data, 'linux-amd64', Path('/helper'), write_manifest=False)
+            self.assertEqual(manifest.read_bytes(), original)
+            self.assertEqual(list(folder.iterdir()), [folder / 'capsule.json'])
+            self.assertFalse((data / 'capsules/.archives').exists())
+
     def test_installed_source_capsules_become_signed_cached_release_members(self):
         helper = self.real_helper()
         self.assertTrue(helper.is_file())

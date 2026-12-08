@@ -31,12 +31,33 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import tempfile
 
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 SOURCE_NAME = "custody-harness"
 CHANNEL = "stable"
+OPENSSL_FALLBACKS = ("/opt/homebrew/opt/openssl@3/bin/openssl",
+                     "/usr/local/opt/openssl@3/bin/openssl")
+
+
+def resolve_openssl():
+    candidates = dict.fromkeys([shutil.which("openssl"), *OPENSSL_FALLBACKS])
+    for path in candidates:
+        if not path or not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            continue
+        try:
+            result = subprocess.run([path, "version"], capture_output=True, text=True,
+                                    stdin=subprocess.DEVNULL, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0 and re.match(r"OpenSSL 3\.[0-9]+\.", result.stdout):
+            return path
+    raise SystemExit("FAIL: OpenSSL >= 3.0 is required (checked openssl on PATH, "
+                     "/opt/homebrew/opt/openssl@3/bin/openssl, "
+                     "/usr/local/opt/openssl@3/bin/openssl)")
 
 
 def canonical(value):
@@ -66,14 +87,15 @@ def did_key(public_key):
 
 class Publisher:
     def __init__(self, workdir):
+        self.openssl = resolve_openssl()
         self.key = workdir / "publisher.pem"
         self.workdir = workdir
-        subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(self.key)],
-                       check=True, capture_output=True)
-        der = subprocess.run(["openssl", "pkey", "-in", str(self.key), "-pubout", "-outform", "DER"],
-                             check=True, capture_output=True).stdout
+        subprocess.run([self.openssl, "genpkey", "-algorithm", "ed25519", "-out", str(self.key)],
+                       check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
+        der = subprocess.run([self.openssl, "pkey", "-in", str(self.key), "-pubout", "-outform", "DER"],
+                             check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=20).stdout
         # SubjectPublicKeyInfo for Ed25519 ends with the 32-byte raw key.
-        if len(der) != 44:
+        if len(der) != 44 or der[:12] != bytes.fromhex("302a300506032b6570032100"):
             raise SystemExit(f"FAIL: unexpected Ed25519 public key encoding ({len(der)} bytes)")
         self.did = did_key(der[-32:])
 
@@ -82,8 +104,8 @@ class Publisher:
         message = self.workdir / "message.bin"
         message.write_bytes(hashlib.sha256(domain.encode("utf-8") + b"\0" + canonical(payload)).digest())
         signature = subprocess.run(
-            ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(self.key), "-in", str(message)],
-            check=True, capture_output=True).stdout
+            [self.openssl, "pkeyutl", "-sign", "-rawin", "-inkey", str(self.key), "-in", str(message)],
+            check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=20).stdout
         if len(signature) != 64:
             raise SystemExit("FAIL: openssl did not return a 64-byte Ed25519 signature")
         return {"payload": payload, "signature": signature.hex(), "signer_did": self.did}
@@ -93,11 +115,17 @@ class Publisher:
 
 
 def write_private(path, data):
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(data)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def private_dirs(root, relative):
@@ -132,8 +160,7 @@ def main():
     with ExitStack() as cleanup:
         helper = (fixture.stage_bundle_helper(args.bundle_cid_bin, cleanup=cleanup.callback)
                   if args.bundle_cid_bin else fixture.bundle_helper(cleanup=cleanup.callback))
-        manifest = fixture.installed(data_root, platforms[args.platform], helper)
-        os.chmod(data_root / "components.json", 0o600)
+        manifest = fixture.installed(data_root, platforms[args.platform], helper, write_manifest=False)
         installed = {path.name: path for path in (data_root / "bin").iterdir() if path.name != "elastos"}
         signer = fixture.signer()
         for name, path in installed.items():
@@ -153,7 +180,7 @@ def main():
         recorded = {record["payload"]["name"] for record in capsule_records}
         if not capsule_records or not installed.keys() <= recorded:
             raise ValueError("installed providers require signed capsule records")
-        components = (data_root / "components.json").read_bytes()
+        components = (json.dumps(manifest, sort_keys=True) + "\n").encode("utf-8")
         release = publisher.envelope({
             "schema": "elastos.release/v1", "version": args.version, "channel": CHANNEL,
             "capsule_records": capsule_records,
@@ -170,8 +197,9 @@ def main():
 
     # publisher_release_head_path / publisher_release_manifest_path
     publisher_root = private_dirs(data_root, Path("ElastOS/SystemServices/Publisher"))
-    write_private(publisher_root / "release-head.json", head)
+    write_private(data_root / "components.json", components)
     write_private(publisher_root / "release.json", release)
+    write_private(publisher_root / "release-head.json", head)
     write_private(data_root / "sources.json", json.dumps({
         "schema": "elastos.trusted-sources/v1",
         "default_source": SOURCE_NAME,

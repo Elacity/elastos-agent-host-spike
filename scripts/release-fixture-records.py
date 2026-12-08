@@ -92,11 +92,12 @@ def records(manifest, version, sign):
             for payload in module.capsule_record_payloads(manifest, did, version)]
 
 
-def installed(data, platform, helper):
+def installed(data, platform, helper, *, write_manifest=True):
     """Freeze installed source folders as fixture archives and cache their bytes.
 
     Source Homes may have unpublished capsule rows. The disposable release owns
     the packaged installed bytes, its receipts, and the empty release registry.
+    write_manifest=False prepares native rows in memory and refuses folder writes.
     """
     module = signer()
     manifest = json.loads((data / "components.json").read_bytes())
@@ -154,6 +155,8 @@ def installed(data, platform, helper):
                         info.pop("release_path", None)
                         continue
                     info["bundle_cid"] = info["cid"]
+    if not write_manifest and folders:
+        raise ValueError("write_manifest=False cannot mutate capsule folders")
     # Name only the archives this fixture owns; retained host archives keep
     # their signed archive identity and are outside capsule-store admission.
     for folder, info in folders:
@@ -189,5 +192,6 @@ def installed(data, platform, helper):
         for field in ("release_path", "checksum", "size", "cid", "bundle_cid"):
             binary[field] = metadata[field]
         binary["extract_path"] = extracted
-    (data / "components.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
+    if write_manifest:
+        (data / "components.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
     return manifest

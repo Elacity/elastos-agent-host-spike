@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Exercise the custody image's installed release signing path."""
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).with_name('sign-harness-release.py')
@@ -18,6 +21,55 @@ PLATFORM = {('Darwin', 'arm64'): ('aarch64-darwin', 'darwin-arm64'),
             ('Darwin', 'x86_64'): ('x86_64-darwin', 'darwin-amd64'),
             ('Linux', 'x86_64'): ('x86_64-linux', 'linux-amd64'),
             ('Linux', 'aarch64'): ('aarch64-linux', 'linux-arm64')}[(platform.system(), platform.machine())]
+
+
+spec = importlib.util.spec_from_file_location('harness', SCRIPT)
+harness = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(harness)
+
+
+class OpenSSLResolution(unittest.TestCase):
+    def test_resolution_precedence_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            def shim(name, version):
+                path = base / name
+                path.write_text('#!/bin/sh\nprintf "%s\\n" "' + version + '"\n')
+                path.chmod(0o700)
+                return str(path)
+            first = shim('arm', 'OpenSSL 3.0.0')
+            second = shim('intel', 'OpenSSL 3.6.0')
+            link = base / 'homebrew-link'
+            link.symlink_to(first)
+            for version in ('LibreSSL 3.3.6', 'OpenSSL 1.1.1', 'OpenSSL 3.1.0'):
+                path = shim('openssl', version)
+                with self.subTest(version=version), mock.patch.object(harness.shutil, 'which', return_value=path), \
+                     mock.patch.object(harness, 'OPENSSL_FALLBACKS', (str(link), second)):
+                    self.assertEqual(harness.resolve_openssl(), path if version.startswith('OpenSSL 3.') else str(link))
+            Path(first).unlink()
+            with mock.patch.object(harness.shutil, 'which', return_value=None), \
+                 mock.patch.object(harness, 'OPENSSL_FALLBACKS', (str(link), second)):
+                self.assertEqual(harness.resolve_openssl(), second)
+
+    def test_missing_openssl_fails_with_plain_message(self):
+        with mock.patch.object(harness.shutil, 'which', return_value=None), \
+             mock.patch.object(harness, 'OPENSSL_FALLBACKS', ()):
+            with self.assertRaisesRegex(SystemExit, 'OpenSSL >= 3.0'):
+                harness.resolve_openssl()
+
+    def test_private_write_retries_and_cleans_up_on_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'private'
+            stale = path.with_name('private.tmp')
+            stale.write_bytes(b'stale')
+            harness.write_private(path, b'complete')
+            self.assertEqual(path.read_bytes(), b'complete')
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with mock.patch.object(harness.os, 'replace', side_effect=OSError('replace failed')):
+                with self.assertRaisesRegex(OSError, 'replace failed'):
+                    harness.write_private(path, b'partial')
+            self.assertEqual(path.read_bytes(), b'complete')
+            self.assertEqual(set(Path(temporary).iterdir()), {path, stale})
 
 
 class HarnessRelease(unittest.TestCase):
@@ -38,8 +90,15 @@ class HarnessRelease(unittest.TestCase):
         (self.data / 'components.json').chmod(0o600)
         self.env = dict(os.environ, TMPDIR=str(self.base))
 
-    def sign(self, *extra, release_platform=PLATFORM[0]):
-        return subprocess.run(['python3', '-I', str(SCRIPT), '--data-root', str(self.data),
+    def sign(self, *extra, release_platform=PLATFORM[0], openssl_fallbacks=None):
+        command = [sys.executable, '-I']
+        if openssl_fallbacks is not None:
+            # Test-only isolation from the machine's real Homebrew installations.
+            command += ['-c', "import runpy, sys, json; fallbacks = json.loads(sys.argv.pop(1)); "
+                        "ns = runpy.run_path(sys.argv[1]); "
+                        "ns['main'].__globals__['OPENSSL_FALLBACKS'] = fallbacks; "
+                        "sys.argv = sys.argv[1:]; ns['main']()", json.dumps(openssl_fallbacks)]
+        return subprocess.run([*command, str(SCRIPT), '--data-root', str(self.data),
                                '--platform', release_platform, '--version', '9.8.7', *extra],
                               env=self.env, capture_output=True, text=True)
 
@@ -130,6 +189,64 @@ class HarnessRelease(unittest.TestCase):
                 release = json.loads((self.data / 'ElastOS/SystemServices/Publisher/release.json').read_bytes())
                 self.assertEqual(len(release['payload']['capsule_records']), 3)
                 self.assert_clean()
+
+    def snapshot(self):
+        return {str(path.relative_to(self.data)): (path.lstat().st_mode,
+                path.read_bytes() if path.is_file() else None)
+                for path in (self.data, *self.data.rglob('*'))}
+
+    def test_failed_resign_leaves_data_root_untouched(self):
+        real_openssl = harness.resolve_openssl()
+        for signed in (False, True):
+            if signed:
+                result = self.sign('--bundle-cid-bin', self.helper(2))
+                self.assertEqual(result.returncode, 0, result.stderr)
+            for failure in ('helper', 'unlisted', 'platform', 'missing-openssl', 'signing'):
+                with self.subTest(signed=signed, failure=failure):
+                    manifest = self.data / 'components.json'
+                    original = manifest.read_bytes()
+                    extra = self.data / 'bin/unlisted-provider'
+                    if failure == 'unlisted':
+                        extra.write_bytes(b'unlisted')
+                    value = json.loads(original)
+                    if failure == 'platform':
+                        value['external'][PROVIDERS[0]]['platforms'] = {}
+                    # Preserve the input's bytes and mode, even when they differ
+                    # from the canonical output of an earlier successful sign.
+                    manifest.write_text(json.dumps(value, indent=2))
+                    manifest.chmod(0o640)
+                    shim = self.base / 'openssl'
+                    if failure == 'missing-openssl':
+                        shim.write_text('#!/bin/sh\necho "LibreSSL 3.3.6"\n')
+                    elif failure == 'signing':
+                        shim.write_text('#!/bin/sh\nif [ "$1" = pkeyutl ]; then exit 1; fi\n'
+                                        'exec "' + real_openssl + '" "$@"\n')
+                    if shim.exists():
+                        shim.chmod(0o700)
+                    self.env['PATH'] = str(self.base) + os.pathsep + os.environ['PATH']
+                    before = self.snapshot()
+                    result = self.sign('--bundle-cid-bin', self.helper(1 if failure == 'helper' else 2),
+                                       openssl_fallbacks=[] if failure == 'missing-openssl' else None)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    if failure == 'missing-openssl':
+                        self.assertIn('OpenSSL >= 3.0', result.stderr)
+                        self.assertEqual(len(result.stderr.strip().splitlines()), 1)
+                    self.assertEqual(self.snapshot(), before)
+                    self.assert_clean()
+                    self.assertEqual(list(self.base.glob('custody-harness-publisher-*')), [])
+                    if extra.exists():
+                        extra.unlink()
+                    shim.unlink(missing_ok=True)
+                    manifest.write_bytes(original)
+
+    def test_libressl_on_path_uses_openssl3_fallback(self):
+        real_openssl = harness.resolve_openssl()
+        shim = self.base / 'openssl'
+        shim.write_text('#!/bin/sh\necho "LibreSSL 3.3.6"\n')
+        shim.chmod(0o700)
+        self.env['PATH'] = str(self.base) + os.pathsep + self.env['PATH']
+        result = self.sign('--bundle-cid-bin', self.helper(2), openssl_fallbacks=[real_openssl])
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_unknown_platform_is_refused(self):
         result = self.sign(release_platform='unknown-platform')
