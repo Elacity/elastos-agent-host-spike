@@ -22493,6 +22493,8 @@ mod tests {
     }
 
     /// The one manifest row: its resource and the actions on that resource.
+    /// It first pins all 8 manifest asks: their order, each resource and
+    /// each action list. A changed, widened, added or dropped ask fails here.
     fn manifest_journal_ask() -> (String, Vec<String>) {
         let capsule: serde_json::Value =
             serde_json::from_str(MANIFEST_JSON).expect("capsule.json parses");
@@ -22502,32 +22504,42 @@ mod tests {
         );
         let asks = parse_manifest_asks(MANIFEST_JSON)
             .unwrap_or_else(|reason| panic!("the manifest asks are refused: {reason}"));
-        assert_eq!(
-            asks.len(),
-            8,
-            "the manifest lists journal, submit, document write, exact task read and four model asks"
-        );
-        assert_eq!(asks[1].resource, "elastos://inspect/submit_agent_plan");
-        assert_eq!(asks[1].actions, ["write"]);
-        assert_eq!(asks[2].resource, "localhost://UsersAI/self/Documents/*");
-        assert_eq!(asks[2].actions, ["write"]);
-        assert_eq!(
-            asks[3].resource,
-            "localhost://UsersAI/self/Documents/task.txt"
-        );
-        assert_eq!(asks[3].actions, ["read"]);
-        assert_eq!(asks[4].resource, "elastos://model/offers");
-        assert_eq!(asks[4].actions, ["read"]);
-        assert_eq!(
-            asks[5].resource,
+        let ask = |resource: String, actions: &[&str]| ManifestDeclaredAsk {
+            resource,
+            actions: actions.iter().map(|action| action.to_string()).collect(),
+        };
+        let runs = |offer: &str| {
             format!(
                 "elastos://model/offers/sha256/{}/runs",
-                hex_digest(&sha256(b"model:openrouter"))
+                hex_digest(&sha256(offer.as_bytes()))
             )
+        };
+        let expected = vec![
+            ask(
+                "localhost://UsersAI/self/.AppData/Agents/agent-host/*".to_string(),
+                &["write", "read"],
+            ),
+            ask(
+                "elastos://inspect/submit_agent_plan".to_string(),
+                &["write"],
+            ),
+            ask(
+                "localhost://UsersAI/self/Documents/*".to_string(),
+                &["write"],
+            ),
+            ask(
+                "localhost://UsersAI/self/Documents/task.txt".to_string(),
+                &["read"],
+            ),
+            ask("elastos://model/offers".to_string(), &["read"]),
+            ask(runs("model:openrouter"), &["execute"]),
+            ask("elastos://model/runs/sha256/*".to_string(), &["read"]),
+            ask(runs(BOOKING_OFFER), &["execute"]),
+        ];
+        assert_eq!(
+            asks, expected,
+            "the manifest lists exactly journal, submit, document write, exact task read and four model asks"
         );
-        assert_eq!(asks[5].actions, ["execute"]);
-        assert_eq!(asks[6].resource, "elastos://model/runs/sha256/*");
-        assert_eq!(asks[6].actions, ["read"]);
         let ask = &asks[0];
         (ask.resource.clone(), ask.actions.clone())
     }

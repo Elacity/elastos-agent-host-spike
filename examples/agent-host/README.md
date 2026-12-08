@@ -232,9 +232,11 @@ It declares 8 asks:
 | `elastos://model/runs/sha256/*` | read | polling a run |
 | `elastos://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs` | execute | a run on the booking offer `model:hosted-f574ed93bde0d6ba918744f8261a6d28` (`src/lib.rs:4074-4077`) |
 
-The helper `manifest_journal_ask` (`src/lib.rs:22496`), used by the row
-`the_two_journal_requests_fit_the_manifest_asks` (`:22612`), fails unless
-there are exactly these 8. The Runtime reads these rows. Approval and policy
+The helper `manifest_journal_ask` (`src/lib.rs:22498`), used by the row
+`the_two_journal_requests_fit_the_manifest_asks` (`:22624`), fails unless
+there are exactly these 8, in this order, each with exactly the resource and
+actions above. The two run rows are rebuilt from the sha256 of each offer id.
+The Runtime reads these rows. Approval and policy
 decide each request. Each `localhost://` row names the launched agent's own
 root, `UsersAI/self`, and no host route and no `Users/` path. The scenarios
 observe every proposal kind. An observed resource is the resource that
