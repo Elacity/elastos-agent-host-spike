@@ -190,16 +190,21 @@ fn require_real_root(
     path: &Path,
     placement: Placement,
 ) -> Result<(u64, u64, std::os::fd::OwnedFd, PathBuf), String> {
+    // A declared root names its own path; a fixed root lives in the data directory.
+    let at = match placement {
+        Placement::Declared => format!("at {}", path.display()),
+        _ => "in the data directory".to_string(),
+    };
     let metadata = std::fs::symlink_metadata(path)
-        .map_err(|_| format!("provider start is refused: {name} is missing. Create a directory named {name} that you own in the data directory, then start Home again."))?;
+        .map_err(|_| format!("provider start is refused: {name} is missing. Create a directory named {name} that you own {at}, then start Home again."))?;
     if metadata.file_type().is_symlink() {
         return Err(format!("provider start is refused: {name} is a symlink"));
     }
     if !metadata.is_dir() {
-        return Err(format!("provider start is refused: {name} is not a directory. Replace it with a directory you own, then start Home again."));
+        return Err(format!("provider start is refused: {name} is not a directory. Replace it with a directory you own {at}, then start Home again."));
     }
     if metadata.uid() != current_user() {
-        return Err(format!("provider start is refused: {name} is not owned by the current user. Give {name} to this user, or replace it with a directory this user owns, then start Home again."));
+        return Err(format!("provider start is refused: {name} is not owned by the current user. Give {name} to this user ({at}), or replace it with a directory this user owns, then start Home again."));
     }
     let resolved = std::fs::canonicalize(path)
         .map_err(|_| format!("provider start is refused: {name} could not be resolved"))?;
@@ -1495,6 +1500,34 @@ mod tests {
                 render_declared(&home, &declared).expect_err(&format!("{param} must be refused"));
             assert!(error.contains(expected), "{param}: {error}");
         }
+    }
+
+    /// A refusal's remedy names where the directory belongs: a declared root
+    /// names its own path, a fixed root names the data directory.
+    #[test]
+    fn refusal_remedies_name_where_the_root_belongs() {
+        let home = declared_home();
+        let top = home.data.parent().unwrap().to_path_buf();
+        let missing = top.join("absent-site");
+        let error =
+            super::require_real_root(&home.data, "SiteRoot", &missing, super::Placement::Declared)
+                .expect_err("a missing declared root is refused");
+        assert!(
+            error.contains(&format!("at {}", missing.display())),
+            "{error}"
+        );
+        assert!(!error.contains("in the data directory"), "{error}");
+        let file = top.join("site-file");
+        std::fs::write(&file, b"x").unwrap();
+        let error =
+            super::require_real_root(&home.data, "SiteRoot", &file, super::Placement::Declared)
+                .expect_err("a declared root that is a file is refused");
+        assert!(error.contains(&format!("at {}", file.display())), "{error}");
+        let fixed = home.data.join("NotThere");
+        let error =
+            super::require_real_root(&home.data, "NotThere", &fixed, super::Placement::Child)
+                .expect_err("a missing fixed root is refused");
+        assert!(error.contains("in the data directory"), "{error}");
     }
 
     /// The macOS arm: Seatbelt with the rendered profile reads both declared

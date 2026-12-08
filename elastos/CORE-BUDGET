@@ -142,5 +142,6 @@
 # +28: B3-R slice 1 round 4 (CTO 5 Dec 07:42): OwnerGuard holds a pid only after the watcher report is validated, and the watcher pin uses the running Runtime's identity. Measured with scripts/core-size.py.
 # Merge 3: retain upstream sync and newer main slices; measured on the merged tree.
 # +46: SEC-CON slice 5 declared provider roots (identity-bound, read-only or writable, may sit outside the data directory) add 58 lines to slice 2's 14,904; measured 14,962 on 8 Dec 2026.
-# +23: SEC-CON slice 9 Webspace provider declaration and plan (one declared WebSpaces root, Webspace on the path allow-list entry; no caller cut over); measured 14,985 on 8 Dec 2026.
-14985
+# +4: SEC-CON slice 5 review fix: refusal remedies name where a declared root belongs (Gemini); measured 14,966 on 8 Dec 2026.
+# SEC-CON slice 9 Webspace provider declaration and plan (one declared WebSpaces root, Webspace on the path allow-list entry; no caller cut over); measured 14,989 on 8 Dec 2026 after merging slice 5's fixes.
+14989
