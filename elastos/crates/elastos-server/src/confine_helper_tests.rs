@@ -147,16 +147,6 @@ async fn localhost_and_object_providers_work_inside_their_fences() {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
 
-    fn helper_authority() -> elastos_common::ProviderAuthority {
-        serde_json::from_value(serde_json::json!({
-            "reason": "runtime grant",
-            "capabilities": [],
-            "audit_events": [],
-            "rights": []
-        }))
-        .expect("full grant authority")
-    }
-
     fn pinned(path: &Path, data_dir: &Path) -> elastos_runtime::provider::CheckedExecutable {
         let digest = hex::encode(Sha256::digest(std::fs::read(path).unwrap()));
         elastos_runtime::provider::CheckedExecutable::pinned(path, &format!("sha256:{digest}"))
@@ -945,13 +935,7 @@ async fn fenced_object_library_list_gets_viewers_from_the_runtime() {
     use std::os::unix::fs::PermissionsExt;
 
     fn authority() -> elastos_common::ProviderAuthority {
-        serde_json::from_value(serde_json::json!({
-            "reason": "runtime grant",
-            "capabilities": [],
-            "audit_events": [],
-            "rights": []
-        }))
-        .expect("full grant authority")
+        helper_authority()
     }
 
     let temp = std::sync::Arc::new(tempfile::tempdir().unwrap());
@@ -1189,13 +1173,7 @@ async fn musl_release_helpers_start_under_the_fence() {
     }
 
     fn authority() -> elastos_common::ProviderAuthority {
-        serde_json::from_value(serde_json::json!({
-            "reason": "runtime grant",
-            "capabilities": [],
-            "audit_events": [],
-            "rights": []
-        }))
-        .unwrap()
+        helper_authority()
     }
 
     async fn exchange(
@@ -1550,11 +1528,16 @@ async fn musl_release_helpers_start_under_the_fence() {
     )
 ))]
 fn helper_authority() -> elastos_common::ProviderAuthority {
+    // The three helpers declare the same explicit rights; empty rights are refused.
+    let shipped: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+        "../../../capsules/localhost-provider/capsule.json"
+    ))
+    .expect("localhost manifest");
     serde_json::from_value(serde_json::json!({
         "reason": "runtime grant",
         "capabilities": [],
         "audit_events": [],
-        "rights": []
+        "rights": shipped.authority.expect("authority").rights
     }))
     .expect("full grant authority")
 }

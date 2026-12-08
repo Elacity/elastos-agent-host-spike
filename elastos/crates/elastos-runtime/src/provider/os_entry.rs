@@ -1262,13 +1262,7 @@ mod tests {
         )
     ))]
     fn full_grant() -> ProviderAuthority {
-        serde_json::from_value(serde_json::json!({
-            "reason": "runtime grant",
-            "capabilities": [],
-            "audit_events": [],
-            "rights": []
-        }))
-        .expect("full grant authority")
+        super::super::rights::explicit_runtime_grant(RuntimeProviderId::Chain)
     }
 
     /// Retained peers prove closure even when parallel tests reuse fd numbers.
@@ -1389,12 +1383,23 @@ mod tests {
             let manifest: elastos_common::CapsuleManifest =
                 serde_json::from_str(raw).unwrap_or_else(|err| panic!("{key}: {err}"));
             let authority = manifest.authority.expect("authority");
-            assert!(
-                authority.rights.is_empty(),
-                "{key} product manifest declares rights"
-            );
-            admit_path_allow(key, &authority)
+            // SEC-CON slice 2: the shipped manifest declares its whole grant.
+            let (provider, admitted) = admit_path_allow(key, &authority)
                 .unwrap_or_else(|err| panic!("{key} embedded manifest refused: {err}"));
+            assert_eq!(
+                serde_json::to_value(&authority.rights).unwrap(),
+                serde_json::to_value(super::super::rights::explicit_runtime_grant(provider).rights)
+                    .unwrap(),
+                "{key} declares its Runtime grant with the template rules"
+            );
+            let ids: Vec<_> = admitted.rows().iter().map(|row| row.id).collect();
+            assert_eq!(ids, provider.rights(), "{key} admitted rows");
+            let mut cleared = authority.clone();
+            cleared.rights.clear();
+            assert_eq!(
+                admit_path_allow(key, &cleared).err().expect("empty rights refuse"),
+                format!("provider start is refused: {key} declares no rights, and the Runtime grants only declared rights")
+            );
             let mut value = serde_json::to_value(&authority).unwrap();
             value["rights"] = serde_json::json!([{
                 "id": "storage",
@@ -1890,13 +1895,47 @@ mod tests {
         assert!(!marker.exists(), "the provider binary never runs");
     }
 
+    /// SEC-CON slice 2 acceptance: both production gates refuse a provider
+    /// that declares no rights, name it, and start nothing.
+    #[test]
+    fn empty_rights_are_refused_before_the_payload_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, marker) = marker_program(dir.path());
+        let executable = super::super::CheckedExecutable::for_test(&program);
+        let refusal = |key: &str| {
+            format!("provider start is refused: {key} declares no rights, and the Runtime grants only declared rights")
+        };
+        for name in ["did", "wallet", "model"] {
+            let key = format!("{name}-provider");
+            let mut authority = committed_authority(name);
+            authority.rights.clear();
+            let provider = RuntimeProviderId::from_component_key(&key).unwrap();
+            let started = start_provider(
+                provider,
+                &authority,
+                &executable,
+                checked_directory(dir.path()),
+                stdio(),
+            );
+            assert_eq!(started.expect_err("refused"), refusal(&key));
+        }
+        let omitted: ProviderAuthority = serde_json::from_value(serde_json::json!({
+            "reason": "v2 package without rights", "capabilities": [], "audit_events": []
+        }))
+        .unwrap();
+        for key in ["localhost-provider", "object-provider", "chain-provider"] {
+            let started = start_path_allow(key, &omitted, &executable, dir.path(), stdio());
+            assert_eq!(started.expect_err("refused"), refusal(key));
+        }
+        assert!(!marker.exists(), "the provider binary never runs");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_changed_storage_root_refuses_before_spawn() {
         let dir = tempfile::tempdir().unwrap();
         let (program, marker) = marker_program(dir.path());
-        let mut authority = committed_authority("did");
-        authority.rights.clear();
+        let authority = committed_authority("did");
         let mut checked = checked_directory(dir.path());
         checked.ino += 1;
         assert_eq!(

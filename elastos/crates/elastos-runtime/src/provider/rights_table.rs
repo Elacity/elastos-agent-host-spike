@@ -146,6 +146,7 @@ impl RuntimeProviderId {
     }
 }
 
+#[cfg(test)]
 pub(super) fn resolve(provider: RuntimeProviderId, dictionary: &[RightRow]) -> Vec<&RightRow> {
     provider
         .rights()
@@ -159,8 +160,8 @@ pub(super) fn resolve(provider: RuntimeProviderId, dictionary: &[RightRow]) -> V
         .collect()
 }
 
-/// A v2 package without `rights` uses its Runtime-owned provider grant.
-/// Tests are the only caller. Production admission reads `RIGHTS` directly.
+/// The rows of `provider`'s Runtime grant. Tests are the only caller: a
+/// package without `rights` gets no grant, and admission reads `RIGHTS`.
 #[cfg(test)]
 pub(super) fn for_provider(provider: RuntimeProviderId) -> Vec<&'static RightRow> {
     resolve(provider, RIGHTS)
@@ -201,11 +202,13 @@ mod tests {
             let mut v2: serde_json::Value = serde_json::from_str(&json).unwrap();
             v2["authority"].as_object_mut().unwrap().remove("rights");
             let v2: CapsuleManifest = serde_json::from_value(v2).unwrap();
-            assert!(v2.authority.unwrap().rights.is_empty());
-            assert_eq!(
-                granted.iter().map(|row| row.id).collect::<Vec<_>>(),
-                provider.rights(),
-                "{name} omitted rights grant"
+            let v2 = v2.authority.unwrap();
+            assert!(v2.rights.is_empty());
+            // SEC-CON slice 2: a package without `rights` gets no grant.
+            assert!(
+                super::super::rights::check_rights_against_runtime_templates(provider, &v2, RIGHTS)
+                    .is_err(),
+                "{name} omitted rights are refused"
             );
         }
         assert_eq!(APPROVED_RIGHT_IDS.as_slice(), table_ids);
