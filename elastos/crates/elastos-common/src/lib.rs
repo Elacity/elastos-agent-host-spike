@@ -1,5 +1,6 @@
 //! Common types and utilities for ElastOS
 
+pub mod access_proof;
 pub mod browser_protocol;
 #[cfg(unix)]
 pub mod browser_vm_seed;
@@ -38,6 +39,7 @@ pub mod test_fixtures;
 pub mod timestamp;
 mod types;
 
+pub use access_proof::{AccessProof, AccessProofError};
 pub use cid_form::cid_form;
 pub use error::{ElastosError, Result};
 pub use free_space::{require_free_space, NotEnoughFreeSpace, FREE_SPACE_RESERVE_BYTES};
