@@ -697,7 +697,13 @@ async fn s4_unconfirmed_namespace_refuses_and_reaps_engine() {
     };
     let owner = fixture.owner_with(authority(), policy).await;
     let offer = owner.assigned("slot-a").await.unwrap();
-    let bind = tempfile::tempdir_in(&offer.base).unwrap();
+    // Under /tmp at 0700, like the positive control: a group-writable parent
+    // (umask 0002) or a long base path must not fail the bind before fork.
+    let bind = tempfile::Builder::new()
+        .prefix("s4-unconfirmed-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(bind.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let (started, observer) = start_witness_child(&offer, bind.path(), policy);
     let refusal = match started {
         Ok(mut child) => {
