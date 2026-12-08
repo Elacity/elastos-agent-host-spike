@@ -426,6 +426,14 @@ impl Drop for ClearCheckedDirectory {
     }
 }
 
+fn netns_refusal(
+    child: std::io::Result<std::path::PathBuf>,
+    parent: std::io::Result<std::path::PathBuf>,
+) -> Option<&'static str> {
+    (!matches!((child, parent), (Ok(c), Ok(p)) if c != p))
+        .then_some("child start refused: private network namespace verification failed")
+}
+
 fn launch(
     prepared: &preexec_installer::Prepared,
     executable: &CheckedExecutable,
@@ -640,9 +648,7 @@ fn launch(
                     let netns_refusal = if prepared.isolates_network() {
                         let child = std::fs::read_link(format!("/proc/{pid}/ns/net"));
                         let parent = std::fs::read_link("/proc/self/ns/net");
-                        (!matches!((child, parent), (Ok(c), Ok(p)) if c != p)).then_some(
-                            "child start refused: private network namespace verification failed",
-                        )
+                        netns_refusal(child, parent)
                     } else {
                         None
                     };
@@ -1317,6 +1323,81 @@ mod tests {
         assert!(reason.contains("NoNewPrivs"), "{reason}");
         assert!(reason.contains("Seccomp"), "{reason}");
         assert!(!text.contains("NoNewPrivs:\t1") || !text.contains("Seccomp:\t2"));
+    }
+
+    #[test]
+    fn netns_refuses_same_or_unreadable_namespace() {
+        let ns = || Ok(std::path::PathBuf::from("net:[1]"));
+        let missing = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        for (child, parent) in [
+            (ns(), ns()),
+            (missing(), ns()),
+            (ns(), missing()),
+            (missing(), missing()),
+        ] {
+            assert!(netns_refusal(child, parent)
+                .unwrap()
+                .contains("private network namespace verification failed"));
+        }
+        assert_eq!(netns_refusal(ns(), Ok("net:[2]".into())), None);
+        let real = || std::fs::read_link("/proc/self/ns/net");
+        assert!(real().is_ok());
+        assert!(netns_refusal(real(), real()).is_some());
+        assert!(netns_refusal(std::fs::read_link("/proc/0/ns/net"), real()).is_some());
+    }
+
+    #[test]
+    fn launch_refuses_and_reaps_a_child_in_the_parent_network_namespace() {
+        use super::super::super::child::tests::Fixture;
+        struct Restore(i32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                preexec_installer::NETNS_ERRNO.with(|v| v.set(self.0));
+            }
+        }
+        let fixture = Fixture::new();
+        let spec = fixture.spec();
+        let (mut prepared, _verified) = prepare(
+            spec.provider,
+            &spec.admitted,
+            spec.root,
+            &spec.executable,
+            &Declared::default(),
+        )
+        .unwrap();
+        prepared.set_isolate_network_for_test(true);
+        let _restore = Restore(preexec_installer::NETNS_ERRNO.with(|v| v.replace(-1)));
+        let args: Vec<_> = spec.args.iter().map(|arg| arg.as_c_str()).collect();
+        let result = launch(
+            &prepared,
+            &spec.executable,
+            &args,
+            TestReport::Normal,
+            Some(spec.stdio.stdin.as_raw_fd()),
+            Some(spec.stdio.stdout.as_raw_fd()),
+            None,
+        );
+        // If the parent check is removed, clean up the escaped child before failing.
+        if let Ok(pid) = result {
+            assert!(reap_unconfined(pid));
+            panic!("launch accepted the parent's network namespace");
+        }
+        let Err(LaunchError::ChildFailed { pid, reason }) = result else {
+            panic!("namespace verification did not refuse: {result:?}");
+        };
+        assert!(
+            reason.contains("private network namespace verification failed"),
+            "{reason}"
+        );
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[test]

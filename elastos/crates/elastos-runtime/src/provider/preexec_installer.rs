@@ -152,6 +152,11 @@ impl Prepared {
     }
 
     #[cfg(test)]
+    pub(super) fn set_isolate_network_for_test(&mut self, value: bool) {
+        self.isolate_network = value;
+    }
+
+    #[cfg(test)]
     pub(super) fn drop_held_for_test(&mut self, index: usize) {
         if let Some(fd) = self.plan.held.get_mut(index).and_then(Option::take) {
             self.fds.retain(|kept| *kept != fd.as_raw_fd());
@@ -252,6 +257,7 @@ use unshare_network as network_namespace;
 fn network_namespace() -> Result<(), i32> {
     match NETNS_ERRNO.with(|v| v.get()) {
         0 => unshare_network(),
+        -1 => Ok(()),
         errno => Err(errno),
     }
 }

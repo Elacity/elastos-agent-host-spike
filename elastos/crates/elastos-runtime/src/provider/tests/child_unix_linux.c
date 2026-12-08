@@ -9,10 +9,19 @@
 #define SOCKET 198
 #define CONNECT 203
 #endif
+static void zero_bytes(void *ptr, unsigned long len) {
+    volatile unsigned char *bytes = ptr;
+    while (len--) *bytes++ = 0;
+}
 static long unix_call(const char *path, int abstract, int exchange) {
-    struct { unsigned short family; char path[108]; } addr = {1, {0}};
+    struct { unsigned short family; char path[108]; } addr;
+    zero_bytes(&addr, sizeof addr);
+    addr.family = 1;
     int i = abstract;
-    while (*path) addr.path[i++] = *path++;
+    while (*path) {
+        if (i >= 107 + abstract) finish(97);
+        addr.path[i++] = *path++;
+    }
     long fd = raw(SOCKET, 1, 1, 0, 0);
     if (fd < 0) return -fd;
     long result = raw(CONNECT, fd, (long)&addr, abstract ? 2+i : 3+i, 0);
@@ -25,7 +34,9 @@ static long unix_call(const char *path, int abstract, int exchange) {
     return -result;
 }
 static long tcp_call(int port, int outside, int kind) {
-    struct { unsigned short family, port; unsigned char ip[4]; char zero[8]; } addr = {2, 0, {127,0,0,1}, {0}};
+    struct { unsigned short family, port; unsigned char ip[4]; char zero[8]; } addr;
+    zero_bytes(&addr, sizeof addr);
+    addr.family = 2; addr.ip[0] = 127; addr.ip[3] = 1;
     addr.port = (unsigned short)((port >> 8) | (port << 8));
     if (outside) { addr.ip[0]=192; addr.ip[1]=0; addr.ip[2]=2; addr.ip[3]=1; }
     long fd = raw(SOCKET, 2, kind, 0, 0);

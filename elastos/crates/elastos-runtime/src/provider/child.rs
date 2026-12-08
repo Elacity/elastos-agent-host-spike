@@ -871,29 +871,55 @@ int main(int argc, char **argv) {
         (spec, listeners)
     }
 
-    /// The next probe line. The macOS watcher is this test binary, so its
-    /// own harness lines on the same pipe are skipped.
-    fn probe_line(fd: &OwnedFd) -> String {
+    fn probe_ready(fd: i32, events: i16, deadline: std::time::Instant) {
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "probe I/O timed out");
+            let mut poll = libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            };
+            let result = unsafe { libc::poll(&mut poll, 1, remaining.as_millis().max(1) as i32) };
+            if result < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            assert!(result > 0, "probe I/O timed out or failed");
+            return;
+        }
+    }
+
+    fn probe_read(fd: &OwnedFd, deadline: std::time::Instant) -> Option<String> {
         let mut file = std::fs::File::from(fd.try_clone().unwrap());
         let mut text = Vec::new();
         loop {
-            let mut poll = libc::pollfd {
-                fd: file.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert!(
-                unsafe { libc::poll(&mut poll, 1, 5000) } > 0,
-                "probe line timed out"
-            );
+            probe_ready(file.as_raw_fd(), libc::POLLIN, deadline);
             let mut byte = [0];
-            assert_eq!(file.read(&mut byte).unwrap(), 1, "probe exited early");
-            if byte[0] != b'\n' {
-                text.push(byte[0]);
-                assert!(text.len() < 4096);
-                continue;
+            match file.read(&mut byte) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(0) => {
+                    assert!(text.is_empty(), "partial probe line");
+                    return None;
+                }
+                Ok(1) => {}
+                other => panic!("probe read failed: {other:?}"),
             }
-            let line = String::from_utf8(std::mem::take(&mut text)).unwrap();
+            if byte[0] == b'\n' {
+                return Some(String::from_utf8(text).unwrap());
+            }
+            text.push(byte[0]);
+            assert!(text.len() < 4096);
+        }
+    }
+
+    /// The macOS watcher shares the pipe with its harness. Bound the whole
+    /// search, including harness lines, by one deadline.
+    fn probe_line(fd: &OwnedFd) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let line = probe_read(fd, deadline).expect("probe exited early");
             if ["declared:", "sibling", "helper"]
                 .iter()
                 .any(|prefix| line.starts_with(prefix))
@@ -901,6 +927,15 @@ int main(int argc, char **argv) {
                 return line;
             }
         }
+    }
+
+    #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+    fn raw_line(fd: &OwnedFd) -> String {
+        probe_read(
+            fd,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .expect("probe exited early")
     }
 
     /// SEC-CON slice 6 acceptance. The declared helper runs and its sibling
@@ -1145,36 +1180,57 @@ int main(int argc, char **argv) {
             } else {
                 libc::EACCES
             };
-            assert_eq!(probe_line(&child.from_child), format!("tcp:{denied}"));
-            assert_eq!(probe_line(&child.from_child), format!("outside:{denied}"));
-            assert_eq!(probe_line(&child.from_child), format!("dns:{denied}"));
-            let mut poll = libc::pollfd {
-                fd: server.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
+            assert_eq!(raw_line(&child.from_child), format!("tcp:{denied}"));
+            assert_eq!(raw_line(&child.from_child), format!("outside:{denied}"));
+            assert_eq!(raw_line(&child.from_child), format!("dns:{denied}"));
+            let wait = std::time::Duration::from_secs(5);
+            server.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + wait;
+            let (mut stream, _) = loop {
+                probe_ready(server.as_raw_fd(), libc::POLLIN, deadline);
+                match server.accept() {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue
+                    }
+                    result => break result.unwrap(),
+                }
             };
-            assert!(unsafe { libc::poll(&mut poll, 1, 5000) } > 0);
-            let (mut stream, _) = server.accept().unwrap();
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(wait)).unwrap();
+            stream.set_write_timeout(Some(wait)).unwrap();
             let mut byte = [0];
             stream.read_exact(&mut byte).unwrap();
             assert_eq!(byte, *b"x");
             stream.write_all(b"y").unwrap();
-            assert_eq!(probe_line(&child.from_child), "declared:0");
+            assert_eq!(raw_line(&child.from_child), "declared:0");
             assert_eq!(
-                probe_line(&child.from_child),
+                raw_line(&child.from_child),
                 format!("sibling:{}", libc::EACCES)
             );
             assert_eq!(
-                probe_line(&child.from_child),
+                raw_line(&child.from_child),
                 format!("abstract:{}", libc::ECONNREFUSED)
             );
             assert_eq!(
-                probe_line(&child.from_child),
+                raw_line(&child.from_child),
                 format!("resolver:{}", libc::EACCES)
             );
-            std::fs::File::from(child.to_child.try_clone().unwrap())
-                .write_all(b"x")
-                .unwrap();
+            probe_ready(
+                child.to_child.as_raw_fd(),
+                libc::POLLOUT,
+                std::time::Instant::now() + wait,
+            );
+            std::fs::File::from(child.to_child).write_all(b"x").unwrap();
+            assert_eq!(
+                probe_read(&child.from_child, std::time::Instant::now() + wait),
+                None
+            );
+            drop(child.from_child);
             let status = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 child.process.status_mut(),
