@@ -22,7 +22,7 @@ are outside the agreed capsule scope.
 
 ## Addressing decision (8 December 2026)
 
-The CEO (Sash) and CTO decided on 8 December 2026 how a Bus call is addressed.
+Sash and the CTO decided on 8 December 2026 how a Bus call is addressed.
 This closes the two former OPEN items on short numbers and on typed DID invoke.
 
 - A Bus call is addressed to a DID in the general sense: any issuer. Runtime
@@ -35,6 +35,12 @@ This closes the two former OPEN items on short numbers and on typed DID invoke.
   DID stays the address.
 - A DID-addressed call is a Carrier operation: the planned `carrier` / `call`
   below. `providers.invoke` stays for WebSpace files.
+- Resolving a DID grants no authority. The resolver returns a key, and the
+  peer reached is checked against that key before the call proceeds (today's
+  check: `Route::endpoint_matches_peer` in
+  `elastos/crates/elastos-server/src/carrier_peer_route.rs`).
+- Agent ids are not Bus addresses in v3. An agent is reached through its
+  Home's DID.
 
 ## Closed inventory
 

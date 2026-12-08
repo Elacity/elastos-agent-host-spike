@@ -734,7 +734,7 @@ fn doc_section<'a>(doc: &'a str, title: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// P2-3 (8 Dec 2026): the CEO and CTO decided Bus addressing, so the doc keeps
+/// P2-3 (8 Dec 2026): Sash and the CTO decided Bus addressing, so the doc keeps
 /// it off the OPEN list, records the decision, and names `carrier` / `call`
 /// as planned: not shipped, so neither the WIT nor the resource map has it.
 #[test]
@@ -767,20 +767,32 @@ fn bus_v2_doc_lists_no_open_addressing_decision() {
 
     let decision = doc_section(&doc, "Addressing decision (8 December 2026)").join("\n");
     for needle in [
-        "CEO",
-        "CTO",
+        "Sash and the CTO",
         "any issuer",
         "shape only",
         "resolver chosen by the DID method",
         "`did:key` only",
         "Elastos Number",
         "alias",
+        "grants no authority",
+        "checked against that key",
+        "endpoint_matches_peer",
+        "Agent ids are not Bus addresses",
+        "Home's DID",
     ] {
         assert!(
             decision.contains(needle),
             "addressing decision does not say {needle:?}"
         );
     }
+    // The cited peer-key check must still exist where the doc says it is.
+    let route = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/carrier_peer_route.rs");
+    let route = fs::read_to_string(&route)
+        .unwrap_or_else(|error| panic!("read {}: {error}", route.display()));
+    assert!(
+        route.contains("fn endpoint_matches_peer("),
+        "BUS_V2.md cites endpoint_matches_peer in carrier_peer_route.rs; update both"
+    );
 
     let planned = doc_section(&doc, "Planned operations");
     assert!(

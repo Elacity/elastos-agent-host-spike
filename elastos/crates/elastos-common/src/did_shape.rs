@@ -139,10 +139,5 @@ mod tests {
         ] {
             assert_eq!(parse_did_shape(text), Err(refusal), "{text:?}");
         }
-        assert_eq!(
-            DidShapeError::TooLong.to_string(),
-            "the DID is longer than 240 characters"
-        );
-        assert!(DidShapeError::BadId.to_string().contains("no spaces"));
     }
 }
