@@ -468,6 +468,7 @@ mod tests {
             RuntimeProviderId::Localhost,
             RuntimeProviderId::Object,
             RuntimeProviderId::Chain,
+            RuntimeProviderId::Media,
         ] {
             let mut cleared = explicit_runtime_grant(provider);
             cleared.rights.clear();

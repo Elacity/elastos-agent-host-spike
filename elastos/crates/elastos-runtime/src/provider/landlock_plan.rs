@@ -678,6 +678,19 @@ fn hold_regular_follow(path: &Path) -> Option<OwnedFd> {
     read.filter(|(i, _)| i.st_mode & libc::S_IFMT == libc::S_IFREG).map(|(_, fd)| fd)
 }
 
+fn hold_char_device_nofollow(path: &Path) -> Result<OwnedFd, String> {
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let (info, held) = open_stat(path, flags)
+        .map_err(|_| "provider plan refused: cannot hold character device".to_string())?;
+    if info.st_mode & libc::S_IFMT != libc::S_IFCHR {
+        return Err("provider plan refused: expected a character device".into());
+    }
+    Ok(held)
+}
+
 #[cfg(test)]
 fn after_open_resolv(path: &Path) {
     super::chain_resolver::swap_resolv_after_open(path);
@@ -1105,6 +1118,13 @@ pub(super) fn build_path_allow_plan(
             }
         }
     }
+    if matches!(provider, RuntimeProviderId::Media) {
+        let path = PathBuf::from("/dev/null");
+        let fd = hold_char_device_nofollow(&path)?;
+        rules.push(PathRule("READ_ONLY_FILE", path, READ_FILE));
+        file_pins.push(None);
+        held.push(Some(fd));
+    }
     let storage_dev = root_dev.first().copied().unwrap_or(0);
     let storage_ino = root_ino.first().copied().unwrap_or(0);
     let plan = Plan {
@@ -1126,6 +1146,19 @@ pub(super) fn build_path_allow_plan(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn character_device_hold_refuses_missing_regular_and_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("device");
+        assert!(super::hold_char_device_nofollow(&path).is_err());
+        std::fs::write(&path, b"regular").unwrap();
+        assert!(super::hold_char_device_nofollow(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        assert!(super::hold_char_device_nofollow(&path).is_err());
+        assert!(super::hold_char_device_nofollow(std::path::Path::new("/dev/null")).is_ok());
+    }
+
     use super::*;
     use std::collections::HashMap;
     use std::os::unix::io::AsRawFd;

@@ -446,27 +446,36 @@ pub(super) fn render_declared_with_helpers_and_plan(
     super::landlock_plan::bind_helpers(&mut plan, &bindings.helpers)?;
     #[cfg(target_os = "macos")]
     for helper in &bindings.helpers {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(helper)
-            .map_err(|e| e.to_string())?;
-        let held = file.metadata().map_err(|e| e.to_string())?;
-        let named = std::fs::symlink_metadata(helper).map_err(|e| e.to_string())?;
-        if !held.is_file() || (held.dev(), held.ino()) != (named.dev(), named.ino()) {
-            return Err("provider plan refused: helper changed during check".into());
-        }
+        let (file, dev, ino) = hold_macos_helper(helper)?;
         plan.rules.push(super::landlock_plan::PathRule(
             "HELPER_EXECUTABLE",
             helper.clone(),
             super::landlock_plan::BINARY,
         ));
-        plan.file_pins.push(Some((held.dev(), held.ino())));
-        plan.held.push(Some(file.into()));
+        plan.file_pins.push(Some((dev, ino)));
+        plan.held.push(Some(file));
     }
     confinement.landlock = plan.rules.clone();
     Ok((confinement, plan))
+}
+
+#[cfg(target_os = "macos")]
+fn hold_macos_helper(helper: &Path) -> Result<(std::os::fd::OwnedFd, u64, u64), String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(helper)
+        .map_err(|_| "provider plan refused: cannot hold helper".to_string())?;
+    let held = file.metadata().map_err(|e| e.to_string())?;
+    let named = std::fs::symlink_metadata(helper).map_err(|e| e.to_string())?;
+    if !held.is_file() || (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+        return Err("provider plan refused: helper changed during check".into());
+    }
+    if held.permissions().mode() & 0o111 == 0 {
+        return Err("provider plan refused: helper has no execute bit".into());
+    }
+    Ok((file.into(), held.dev(), held.ino()))
 }
 
 pub(super) fn render_declared_with_plan(
@@ -524,6 +533,9 @@ pub(super) fn render_declared_with_plan(
         // this subpath. Linux Landlock cannot exclude that child; this line is
         // macOS only and is not a Landlock rule.
         seatbelt.push_str(LOCALHOST_WALLET_DENY);
+    }
+    if matches!(provider, RuntimeProviderId::Media) {
+        seatbelt.push_str("(allow file-read* (literal \"/dev/null\"))\n");
     }
     let plan = super::landlock_plan::build_path_allow_plan(
         provider,
@@ -1734,8 +1746,36 @@ mod tests {
         media_probe(false);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn media_held_helper_refuses_nonexecutable_and_fifo() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let helper = temp.path().join("helper");
+        std::fs::write(&helper, b"helper").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            super::hold_macos_helper(&helper).unwrap_err(),
+            "provider plan refused: helper has no execute bit"
+        );
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (held, _, _) = super::hold_macos_helper(&helper).unwrap();
+        use std::os::fd::AsRawFd;
+        assert_ne!(
+            unsafe { libc::fcntl(held.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
+            0
+        );
+        let fifo = temp.path().join("fifo");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o700) }, 0);
+        assert_eq!(
+            super::hold_macos_helper(&fifo).unwrap_err(),
+            "provider plan refused: helper changed during check"
+        );
+    }
+
     fn media_probe(enforce: bool) {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().canonicalize().unwrap();
         let staging = data.join("media/session/staging");
@@ -1751,8 +1791,8 @@ mod tests {
 #include <unistd.h>
 #include <sys/wait.h>
 int main(int n, char **v) {
- if(n==1) return 0;
- if(v[1][0]=='x') { int p=fork(),s; if(p==0) { execl(v[2],v[2],(char*)0); _exit(111); } if(p<0) return 112; waitpid(p,&s,0); return WIFEXITED(s)?WEXITSTATUS(s):113; }
+ if(n==1) { char b; return read(0,&b,1)==0 ? 0 : 118; }
+ if(v[1][0]=='x') { int d=open("/dev/null",O_RDONLY|O_CLOEXEC); if(d<0) return 116; int p=fork(),s; if(p==0) { if(dup2(d,0)<0) _exit(117); execl(v[2],v[2],(char*)0); _exit(111); } if(p<0) return 112; waitpid(p,&s,0); return WIFEXITED(s)?WEXITSTATUS(s):113; }
  int f=open(v[2],v[1][0]=='w'?O_WRONLY|O_CREAT:O_RDONLY,0600);
  if(f<0) return 114;
  if(v[1][0]=='w' && write(f,"ok",2)!=2) return 115;
@@ -1802,6 +1842,26 @@ int main(int n, char **v) {
             )
         };
         let (confinement, plan) = build(&declared).unwrap();
+
+        assert!(confinement
+            .seatbelt
+            .contains("(allow file-read* (literal \"/dev/null\"))"));
+        assert!(!confinement
+            .seatbelt
+            .lines()
+            .any(|line| line.contains("file-write") && line.contains("/dev/null")));
+        let null_index = plan
+            .rules
+            .iter()
+            .position(|r| r.0 == "READ_ONLY_FILE" && r.1 == Path::new("/dev/null"))
+            .unwrap();
+        assert_eq!(plan.rules[null_index].2, 4);
+        assert_eq!(plan.rules.len(), plan.file_pins.len());
+        assert_eq!(plan.rules.len(), plan.held.len());
+        assert_eq!(plan.file_pins[null_index], None);
+        let null =
+            std::fs::File::from(plan.held[null_index].as_ref().unwrap().try_clone().unwrap());
+        assert!(null.metadata().unwrap().file_type().is_char_device());
 
         assert_eq!(plan.root_dev.len(), 1, "media owns only staging");
         assert_eq!(plan.rules[0].1, staging);
@@ -1876,27 +1936,39 @@ int main(int n, char **v) {
             if !output.stderr.is_empty() {
                 eprintln!("{}", String::from_utf8_lossy(&output.stderr));
             }
-            output.status.success()
+            output.status.code()
         };
         #[cfg(target_os = "linux")]
         let run = |mode: &str, path: &Path| linux_media_probe(&plan, &probe, mode, path);
         #[cfg(target_os = "linux")]
         assert!(confinement.seatbelt.contains("process-fork"));
         if enforce {
-            assert!(run("r", &staging.join("input")));
-            assert!(run("w", &staging.join("output")));
+            assert_eq!(run("r", Path::new("/dev/null")), Some(0));
+            assert_eq!(run("w", Path::new("/dev/null")), Some(114));
+            assert_eq!(run("r", &staging.join("input")), Some(0));
+            assert_eq!(run("w", &staging.join("output")), Some(0));
             for name in ["ffmpeg", "ffprobe"] {
-                assert!(run("x", &tools.join(name)));
+                assert_eq!(run("x", &tools.join(name)), Some(0));
             }
             for denied in [
                 other.join("input"),
                 data.join("media/session/config.json"),
                 data.join("identity/device.key"),
             ] {
-                assert!(!run("r", &denied), "{} readable", denied.display());
-                assert!(!run("w", &denied), "{} writable", denied.display());
+                assert_eq!(
+                    run("r", &denied),
+                    Some(114),
+                    "{} readable",
+                    denied.display()
+                );
+                assert_eq!(
+                    run("w", &denied),
+                    Some(114),
+                    "{} writable",
+                    denied.display()
+                );
             }
-            assert!(!run("x", &tools.join("other")));
+            assert_eq!(run("x", &tools.join("other")), Some(111));
         }
         declared.tcp_connect.push(12345);
         assert!(build(&declared).is_err());
@@ -1950,7 +2022,7 @@ int main(int n, char **v) {
         probe: &Path,
         mode: &str,
         path: &Path,
-    ) -> bool {
+    ) -> Option<i32> {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
         // The same path-beneath ABI as the installer, with the plan's held descriptors.
@@ -2011,6 +2083,6 @@ int main(int n, char **v) {
                 Ok(())
             });
         }
-        cmd.status().expect("Landlock attached").success()
+        cmd.status().expect("Landlock attached").code()
     }
 }
