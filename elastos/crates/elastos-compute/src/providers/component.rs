@@ -178,6 +178,22 @@ struct LaunchDocument {
     spent_document: Option<String>,
     launch_revision: Option<String>,
     write_claimed: bool,
+    /// One save body at a time per launched document; cleared by its guard.
+    write_in_flight: bool,
+    #[cfg(test)]
+    write_buffers_allocated: usize,
+}
+
+/// Re-opens the launched document's save slot when the write leaves.
+struct WriteInFlightGuard(Arc<Mutex<LaunchDocument>>);
+
+impl Drop for WriteInFlightGuard {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .write_in_flight = false;
+    }
 }
 
 struct ComponentActivation {
@@ -469,13 +485,22 @@ struct ComponentState {
 // Process-wide revisions keep a replacement activation distinct from its old frame.
 static NEXT_FRAME_REVISION: AtomicU64 = AtomicU64::new(1);
 
+/// One frame revision's entry: open, entered and awaiting its save, or used.
+/// A used entry never re-opens on the same revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EntryState {
+    Open,
+    Pending([u8; 32]),
+    Consumed,
+}
+
 /// The host's copy of one presented frame. The principal is the caller the
 /// shell read must match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StoredFrame {
     revision: u64,
     pressed: HashSet<String>,
-    entered: Option<[u8; 32]>,
+    entered: EntryState,
     principal: Option<String>,
     frame: crate::providers::bus2_ui::Frame,
 }
@@ -795,7 +820,7 @@ impl ComponentProvider {
             revision,
             stored.revision,
             crate::providers::bus2_ui::entry(&stored.frame.nodes, action),
-            stored.entered.is_some(),
+            stored.entered != EntryState::Open,
             text,
         ) {
             return Err(why);
@@ -805,7 +830,7 @@ impl ComponentProvider {
                 text.as_bytes().to_vec(),
             ))
             .map_err(|_| "the guest event pipe is closed")?;
-        stored.entered = Some(elastos_common::sha256_bytes(text.as_bytes()));
+        stored.entered = EntryState::Pending(elastos_common::sha256_bytes(text.as_bytes()));
         Ok(())
     }
 
@@ -857,7 +882,7 @@ impl ComponentProvider {
             StoredFrame {
                 revision,
                 pressed: HashSet::new(),
-                entered: None,
+                entered: EntryState::Open,
                 principal: principal.map(str::to_string),
                 frame: crate::providers::bus2_ui::Frame { revision, nodes },
             },
@@ -1114,7 +1139,8 @@ impl ComponentProvider {
             || instance.cancel_requested.load(Ordering::Acquire)
             || document.launch_revision.is_none()
             || frames.get(&id.0).is_none_or(|stored| {
-                stored.entered.is_none() || stored.principal.as_deref() != principal
+                !matches!(stored.entered, EntryState::Pending(_))
+                    || stored.principal.as_deref() != principal
             })
         {
             return LaunchRead::NotReady;
@@ -3388,7 +3414,9 @@ impl ComponentState {
         let stored = frames
             .get(&self.capsule_id)
             .ok_or_else(|| V2BusError::Denied("the app has no entered frame".into()))?;
-        if stored.principal != self.principal_id || stored.entered.is_none() {
+        if stored.principal != self.principal_id
+            || !matches!(stored.entered, EntryState::Pending(_))
+        {
             return Err(V2BusError::Denied(
                 "the app has no entered text for this principal".into(),
             ));
@@ -3403,6 +3431,18 @@ impl ComponentState {
             .clone()
             .ok_or_else(|| V2BusError::Denied("the launch read has no revision".into()))?;
         Ok((grant.to_string(), revision))
+    }
+
+    /// Refuses a second save body before its buffer is allocated.
+    fn begin_write_flight(&self) -> V2Result<WriteInFlightGuard> {
+        let mut document = self.launch.document.lock().expect("launch document");
+        if document.write_in_flight {
+            return Err(V2BusError::Unavailable(
+                "a write is already in flight".into(),
+            ));
+        }
+        document.write_in_flight = true;
+        Ok(WriteInFlightGuard(self.launch.document.clone()))
     }
 
     fn begin_write(
@@ -3422,12 +3462,12 @@ impl ComponentState {
             let stored = frames
                 .get_mut(&self.capsule_id)
                 .ok_or_else(|| V2BusError::Denied("the frame is closed".into()))?;
-            if stored.entered != Some(elastos_common::sha256_bytes(bytes)) {
+            if stored.entered != EntryState::Pending(elastos_common::sha256_bytes(bytes)) {
                 return Err(V2BusError::Denied(
                     "the bytes differ from the entered text".into(),
                 ));
             }
-            stored.entered.take();
+            stored.entered = EntryState::Consumed;
         }
         let line = guest_bus::bridge_envelope_json(1, guest_bus::invoke_request(guest_bus::InvokeRequest {
             resource: request.resource.clone(), operation: "write".into(), grant: Some(grant.clone()),
@@ -3642,7 +3682,7 @@ impl ComponentState {
                 StoredFrame {
                     revision,
                     pressed: HashSet::new(),
-                    entered: None,
+                    entered: EntryState::Open,
                     principal: self.principal_id.clone(),
                     frame,
                 },
@@ -4210,14 +4250,21 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
             let stream = accessor
                 .with(|mut access| body.try_into_stream_any(&mut access))
                 .map_err(|err| V2BusError::Internal(err.to_string()))?;
+            // Declared before the body close, so the body drops first on every path.
+            let mut write_flight = None;
             let body_close = EnteredBodyClose {
                 accessor,
                 stream: stream.clone(),
             };
             let result = async {
+                write_flight = Some(accessor.with(|mut access| access.get().begin_write_flight())?);
                 checked?;
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 accessor.with(|mut access| {
+                    #[cfg(test)]
+                    {
+                        access.get().launch.document.lock().expect("launch document").write_buffers_allocated += 1;
+                    }
                     stream.clone().try_into_stream_reader::<u8>()?.pipe(&mut access, EnteredBody {
                         bytes: Vec::with_capacity(elastos_frame_rules::MAX_DOCUMENT_BYTES + 1), result: Some(tx),
                     })
@@ -4240,6 +4287,7 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
                 accessor.with(|mut access| access.get().finish_write(pending, raw))
             }.await;
             drop(body_close);
+            drop(write_flight);
             accessor.with(|mut access| release_access(&mut access));
             let audit = result?;
             return accessor
@@ -5645,7 +5693,7 @@ mod tests {
             StoredFrame {
                 revision: 0,
                 pressed: HashSet::new(),
-                entered: None,
+                entered: EntryState::Open,
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
                     revision: 0,
@@ -7319,7 +7367,7 @@ mod tests {
                 .unwrap()
                 .get_mut(&id.0)
                 .unwrap()
-                .entered = Some(elastos_common::sha256_bytes(text.as_bytes()));
+                .entered = EntryState::Pending(elastos_common::sha256_bytes(text.as_bytes()));
         }
         // Another person's claim cannot use this entry.
         assert_eq!(
@@ -7368,7 +7416,7 @@ mod tests {
         );
         assert_eq!(
             provider.frames.lock().unwrap()[&state.capsule_id].entered,
-            None
+            EntryState::Consumed
         );
         state.finish_write(pending, Ok(serde_json::json!({"id":1,"response":{"type":"resource_result","use_spent":true,"result":{"status":"ok"}}}).to_string())).unwrap();
         assert!(state.grants.lock().unwrap().blocks_write("save", SAVE_URI));
@@ -7421,6 +7469,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_takes_only_the_entered_bytes_and_keeps_the_entry_used() {
+        let (provider, state, request) = save_fixture("first").await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&CapsuleId::new(&state.capsule_id))
+            .unwrap()
+            .events = Some(tx);
+        let revision = provider.frames.lock().unwrap()[&state.capsule_id].revision;
+        let pending = state.begin_write(&request, b"first").expect("launch save");
+        // A duplicate entry on the same revision while that save is in flight.
+        assert_eq!(
+            provider
+                .enter_v2_frame(
+                    Some("person:a"),
+                    &state.capsule_id,
+                    revision,
+                    "edit",
+                    "second"
+                )
+                .await,
+            Err("the entry was already entered")
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            provider.frames.lock().unwrap()[&state.capsule_id].entered,
+            EntryState::Consumed
+        );
+        assert!(state.begin_write(&request, b"second").is_err());
+        assert!(state.begin_write(&request, b"first").is_err());
+        let line: serde_json::Value = serde_json::from_str(&pending.bridge.line).unwrap();
+        assert_eq!(line["request"]["body"]["content"], "first");
+    }
+
+    #[tokio::test]
     async fn launch_save_refusal_rows() {
         for row in [
             "another_file",
@@ -7435,6 +7520,7 @@ mod tests {
             "no_revision",
             "no_claim",
             "no_entry",
+            "used_entry",
         ] {
             let text = if row == "oversize" {
                 "x".repeat(elastos_frame_rules::MAX_DOCUMENT_BYTES + 1)
@@ -7483,14 +7569,18 @@ mod tests {
                 }
                 "no_revision" => state.launch.document.lock().unwrap().launch_revision = None,
                 "no_claim" => state.launch.document.lock().unwrap().write_claimed = false,
-                "no_entry" => {
+                "no_entry" | "used_entry" => {
                     provider
                         .frames
                         .lock()
                         .unwrap()
                         .get_mut(&state.capsule_id)
                         .unwrap()
-                        .entered = None
+                        .entered = if row == "no_entry" {
+                        EntryState::Open
+                    } else {
+                        EntryState::Consumed
+                    }
                 }
                 _ => {}
             }
@@ -7540,11 +7630,11 @@ mod tests {
         assert!(right_state.begin_write(&request, b"left secret").is_err());
         assert_eq!(
             left.frames.lock().unwrap()[&left_state.capsule_id].entered,
-            Some(elastos_common::sha256_bytes(b"left secret"))
+            EntryState::Pending(elastos_common::sha256_bytes(b"left secret"))
         );
         assert_eq!(
             left.frames.lock().unwrap()[&right_state.capsule_id].entered,
-            Some(elastos_common::sha256_bytes(b"right text"))
+            EntryState::Pending(elastos_common::sha256_bytes(b"right text"))
         );
     }
 
@@ -7698,6 +7788,162 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launch_save_admits_one_body_at_a_time() {
+        for row in ["cancelled", "succeeded"] {
+            let (_provider, mut state, request) = save_fixture("entered").await;
+            let launch = state.launch.document.clone();
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let bridged = Arc::new(AtomicBool::new(false));
+            state.async_hostcall = Some(Arc::new({
+                let gate = gate.clone();
+                let bridged = bridged.clone();
+                move |_, _, _| {
+                    let gate = gate.clone();
+                    let bridged = bridged.clone();
+                    Box::pin(async move {
+                        bridged.store(true, Ordering::Release);
+                        gate.notified().await;
+                        Ok(serde_json::json!({"id":1,"response":{"type":"resource_result","use_spent":true,"result":{"status":"ok"}}}).to_string())
+                    })
+                }
+            }));
+            let first_polls = Arc::new(AtomicUsize::new(0));
+            let first_dropped = Arc::new(AtomicBool::new(false));
+            let second_polls = Arc::new(AtomicUsize::new(0));
+            let second_dropped = Arc::new(AtomicBool::new(false));
+            let first_producer = WaitingSaveBody(first_polls.clone(), first_dropped.clone());
+            let second_producer = WaitingSaveBody(second_polls.clone(), second_dropped.clone());
+            let mut store = Store::new(&ComponentProvider::v2_engine().unwrap(), state);
+            store.set_fuel(COMPONENT_FUEL).unwrap();
+            store.set_epoch_deadline(u64::MAX / 2);
+            store
+                .run_concurrent(async move |accessor| {
+                    let first_body = accessor
+                        .with(|mut access| {
+                            if row == "cancelled" {
+                                StreamReader::new(&mut access, first_producer)
+                            } else {
+                                drop(first_producer);
+                                StreamReader::new(&mut access, b"entered".to_vec())
+                            }
+                        })
+                        .unwrap();
+                    let mut first = Box::pin(<HasSelf<ComponentState> as v2::elastos::bus::providers::HostWithStore<
+                        ComponentState,
+                    >>::invoke(accessor, request.clone(), Some(first_body)));
+                    // Hold the first save in its body read, or in its bridge call.
+                    let mut held = false;
+                    for _ in 0..400 {
+                        tokio::select! {
+                            biased;
+                            _ = &mut first => panic!("the first save left early in {row}"),
+                            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                        }
+                        held = if row == "cancelled" {
+                            launch.lock().unwrap().write_buffers_allocated == 1
+                        } else {
+                            bridged.load(Ordering::Acquire)
+                        };
+                        if held {
+                            break;
+                        }
+                    }
+                    assert!(held, "first save not held in {row}");
+                    let second_body = accessor
+                        .with(|mut access| StreamReader::new(&mut access, second_producer))
+                        .unwrap();
+                    let mut second_handle = accessor
+                        .with(|mut access| second_body.try_into_stream_any(&mut access))
+                        .unwrap();
+                    let second_body = second_handle.clone().try_into_stream_reader::<u8>().unwrap();
+                    let Err(refusal) = <HasSelf<ComponentState> as v2::elastos::bus::providers::HostWithStore<
+                        ComponentState,
+                    >>::invoke(accessor, request.clone(), Some(second_body))
+                    .await
+                    else {
+                        panic!("a second save was admitted in {row}");
+                    };
+                    assert!(
+                        matches!(&refusal, V2BusError::Unavailable(why) if why == "a write is already in flight"),
+                        "{row}: {refusal:?}"
+                    );
+                    assert_eq!(launch.lock().unwrap().write_buffers_allocated, 1, "{row}");
+                    assert_eq!(second_polls.load(Ordering::Relaxed), 0, "{row}");
+                    assert!(
+                        accessor
+                            .with(|mut access| second_handle.close(&mut access))
+                            .is_err(),
+                        "second reader left open in {row}"
+                    );
+                    let close = |(_, mut stream, mut trailer): (
+                        v2::elastos::bus::types::InvokeStatus,
+                        StreamReader<u8>,
+                        wasmtime::component::FutureReader<std::result::Result<(), V2BusError>>,
+                    )| {
+                        accessor.with(|mut access| {
+                            stream.close(&mut access).unwrap();
+                            trailer.close(&mut access).unwrap();
+                        });
+                    };
+                    if row == "cancelled" {
+                        drop(first);
+                        assert!(!launch.lock().unwrap().write_in_flight);
+                        // The slot re-opens: the next authorized save succeeds.
+                        gate.notify_one();
+                        // A body opened only after the first save left.
+                        let third_body = accessor
+                            .with(|mut access| StreamReader::new(&mut access, b"entered".to_vec()))
+                            .unwrap();
+                        match <HasSelf<ComponentState> as v2::elastos::bus::providers::HostWithStore<
+                            ComponentState,
+                        >>::invoke(accessor, request.clone(), Some(third_body))
+                        .await
+                        {
+                            Ok(done) => close(done),
+                            Err(err) => panic!("save after cancel refused: {err:?}"),
+                        }
+                        assert_eq!(launch.lock().unwrap().write_buffers_allocated, 2);
+                    } else {
+                        gate.notify_one();
+                        match first.await {
+                            Ok(done) => close(done),
+                            Err(err) => panic!("first save refused: {err:?}"),
+                        }
+                        assert!(!launch.lock().unwrap().write_in_flight);
+                        // The slot re-opens; this save is refused for its spent grant.
+                        // A body opened only after the first save left.
+                        let third_body = accessor
+                            .with(|mut access| StreamReader::new(&mut access, b"entered".to_vec()))
+                            .unwrap();
+                        let Err(err) = <HasSelf<ComponentState> as v2::elastos::bus::providers::HostWithStore<
+                            ComponentState,
+                        >>::invoke(accessor, request.clone(), Some(third_body))
+                        .await
+                        else {
+                            panic!("a spent save was admitted");
+                        };
+                        assert!(matches!(err, V2BusError::Denied(_)), "{err:?}");
+                        assert_eq!(launch.lock().unwrap().write_buffers_allocated, 1);
+                    }
+                    assert!(!launch.lock().unwrap().write_in_flight, "{row}");
+                    Ok::<_, wasmtime::Error>(())
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            drop(store);
+            assert!(
+                second_dropped.load(Ordering::Acquire),
+                "second body retained in {row}"
+            );
+            assert!(
+                first_dropped.load(Ordering::Acquire),
+                "first body retained in {row}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn launch_save_conflict_spends_the_token() {
         for top_level in [false, true] {
             let (_provider, state, request) = save_fixture("entered").await;
@@ -7739,7 +7985,7 @@ mod tests {
         );
         assert_eq!(
             provider.frames.lock().unwrap()[&state.capsule_id].entered,
-            Some(elastos_common::sha256_bytes(text.as_bytes()))
+            EntryState::Pending(elastos_common::sha256_bytes(text.as_bytes()))
         );
         assert_eq!(
             provider
@@ -7758,7 +8004,7 @@ mod tests {
         let revision = provider.frames.lock().unwrap()[&state.capsule_id].revision;
         assert_eq!(
             provider.frames.lock().unwrap()[&state.capsule_id].entered,
-            None
+            EntryState::Open
         );
         provider
             .enter_v2_frame(
@@ -7815,7 +8061,7 @@ mod tests {
             assert!(rx.try_recv().is_err());
             assert_eq!(
                 provider.frames.lock().unwrap()[&state.capsule_id].entered,
-                None
+                EntryState::Open
             );
         }
     }
@@ -7849,7 +8095,7 @@ mod tests {
             );
             assert_eq!(
                 provider.frames.lock().unwrap()[&state.capsule_id].entered,
-                None
+                EntryState::Open
             );
         }
     }
@@ -7912,7 +8158,7 @@ mod tests {
             assert!(rx.try_recv().is_err());
             assert_eq!(
                 provider.frames.lock().unwrap()[&state.capsule_id].entered,
-                None
+                EntryState::Open
             );
         }
         provider.frames.lock().unwrap().remove(&state.capsule_id);
@@ -7938,7 +8184,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(
             provider.frames.lock().unwrap()[&state.capsule_id].entered,
-            None
+            EntryState::Open
         );
     }
 
@@ -7976,7 +8222,7 @@ mod tests {
         );
         assert_eq!(
             provider.frames.lock().unwrap()[&state.capsule_id].entered,
-            Some(elastos_common::sha256_bytes(&bytes))
+            EntryState::Pending(elastos_common::sha256_bytes(&bytes))
         );
         assert!(rx.try_recv().is_err());
     }
@@ -8052,7 +8298,10 @@ mod tests {
             matches!(rx.try_recv(), Ok(v2::elastos::bus::types::Event::UserInput(bytes)) if bytes == b"private")
         );
         assert!(other_rx.try_recv().is_err());
-        assert_eq!(provider.frames.lock().unwrap()[&handle.id.0].entered, None);
+        assert_eq!(
+            provider.frames.lock().unwrap()[&handle.id.0].entered,
+            EntryState::Open
+        );
         assert_eq!(
             provider
                 .enter_v2_frame(Some("person:a"), &handle.id.0, revision, "edit", "private")
@@ -8306,7 +8555,7 @@ mod tests {
             StoredFrame {
                 revision: 0,
                 pressed: HashSet::new(),
-                entered: None,
+                entered: EntryState::Open,
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
                     revision: 0,
@@ -8343,7 +8592,7 @@ mod tests {
             StoredFrame {
                 revision: 0,
                 pressed: HashSet::new(),
-                entered: None,
+                entered: EntryState::Open,
                 principal: Some("person:local:a".into()),
                 frame: crate::providers::bus2_ui::Frame {
                     revision: 0,
@@ -8365,7 +8614,7 @@ mod tests {
             StoredFrame {
                 revision: 0,
                 pressed: HashSet::new(),
-                entered: None,
+                entered: EntryState::Open,
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
                     revision: 0,
@@ -8391,7 +8640,7 @@ mod tests {
             StoredFrame {
                 revision: 0,
                 pressed: HashSet::new(),
-                entered: None,
+                entered: EntryState::Open,
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
                     revision: 0,
