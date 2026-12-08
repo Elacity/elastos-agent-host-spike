@@ -42,7 +42,9 @@ def isolation_prefix():
 def run(spec, repo, work_dir, target):
     """Return (Wasm Path, SHA-256 hex). Caller removes work_dir after use."""
     if not isinstance(target, str): raise TypeError('target must be a string')
-    repo, work = Path(repo), Path(work_dir).absolute().resolve()
+    repo, work_path = Path(repo), Path(work_dir)
+    try: work = work_path.absolute().resolve()
+    except OSError as error: raise Refusal('invalid_input') from error
     prefix = isolation_prefix()
     verbose = spec.get('rustc_verbose') if isinstance(spec, dict) else None
     pairs = dict(line.split(': ', 1) for line in verbose.splitlines()[1:] if ': ' in line) if isinstance(verbose, str) else {}
@@ -53,23 +55,26 @@ def run(spec, repo, work_dir, target):
     env.update(HOME=str(work / 'home'), TMPDIR=str(work / 'tmp'), CARGO_HOME=str(work / 'cargo-home'),
                CARGO_TARGET_DIR=str(work / 'target'), RUSTUP_TOOLCHAIN=pairs['release'] + '-' + pairs['host'],
                CARGO_INCREMENTAL='0', SOURCE_DATE_EPOCH='0', LC_ALL='C', TZ='UTC')
-    try:
-        result = subprocess.run(wrap(prefix, ['rustc', '-vV']), cwd='/', env=env,
-                                capture_output=True, timeout=30)
-        if result.returncode: raise Refusal('unpinned_compiler')
-        observed = result.stdout.decode('utf-8')
-    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as error:
-        raise Refusal('unpinned_compiler') from error
-    src, env, command = build_input.prepare(spec, repo, work_dir, observed, target)
+    def observe(args):
+        try:
+            result = subprocess.run(wrap(prefix, args), cwd='/', env=env, capture_output=True, timeout=30)
+            if result.returncode: raise Refusal('unpinned_compiler')
+            return result.stdout.decode('utf-8')
+        except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as error:
+            raise Refusal('unpinned_compiler') from error
+    observed = observe(['rustc', '-vV'])
+    sysroot = build_input.check_sysroot(observe(['rustc', '--print', 'sysroot']).rstrip('\r\n'))
+    src, env, command = build_input.prepare(spec, repo, work_dir, observed, target, sysroot=sysroot)
     try:
         # A session lets timeout cleanup terminate Cargo's owned descendants too.
-        with subprocess.Popen(wrap(prefix, command), cwd=src, env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, start_new_session=True) as process:
+        with subprocess.Popen(wrap(prefix, command), cwd=src, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True) as process:
             try:
-                process.communicate(timeout=600)
+                process.wait(timeout=600)
             except BaseException:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.communicate()
+                try: os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+                process.wait()
                 raise
             if process.returncode: raise Refusal('build_failed')
     except (OSError, subprocess.TimeoutExpired) as error:

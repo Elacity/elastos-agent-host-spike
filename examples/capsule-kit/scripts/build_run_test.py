@@ -1,9 +1,11 @@
 """Offline runner acceptance. Every fixture and build directory is removed."""
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -120,18 +122,19 @@ class UnitTests(FixtureBase):
         env = {'CARGO_TARGET_DIR': str(target.parent.parent)}
         command = ['cargo', 'build']
         effects = effect or [subprocess.CompletedProcess([], 0, fixtures.RUSTC.encode()),
+                             subprocess.CompletedProcess([], 0, (str(self.base) + '\n').encode()),
                              subprocess.CompletedProcess([], 0)]
         child = Mock(returncode=0, pid=123)
         child.__enter__ = Mock(return_value=child)
         child.__exit__ = Mock(return_value=False)
-        cargo_effect = effects[1] if len(effects) > 1 else None
-        if isinstance(cargo_effect, BaseException): child.communicate.side_effect = [cargo_effect, None]
+        cargo_effect = effects[2] if len(effects) > 2 else None
+        if isinstance(cargo_effect, BaseException): child.wait.side_effect = [cargo_effect, None]
         elif cargo_effect is not None: child.returncode = cargo_effect.returncode
         with patch.object(runner, 'isolation_prefix', return_value=['isolator']), \
              patch.object(runner.build_input, 'prepare', return_value=(self.root, env, command)) as prepare, \
              patch.object(runner.os, 'killpg') as kill, \
              patch.object(runner.subprocess, 'Popen', return_value=child) as execute, \
-             patch.object(runner.subprocess, 'run', side_effect=effects[:1]):
+             patch.object(runner.subprocess, 'run', side_effect=effects[:2]):
             result = runner.run(self.spec, self.root, self.work, TARGET)
             self.assertEqual(execute.call_args.kwargs['env'], env)
             self.assertEqual(execute.call_args.kwargs['cwd'], self.root)
@@ -154,24 +157,83 @@ class UnitTests(FixtureBase):
                       subprocess.CompletedProcess([], 0, b'\xff')):
             with self.subTest(error=error), self.assertRaisesRegex(runner.Refusal, '^unpinned_compiler$'):
                 self.invoke([error])
+        sysroot = subprocess.CompletedProcess([], 0, (str(self.base) + '\n').encode())
+        for error in (OSError(), subprocess.TimeoutExpired('x', 1), subprocess.CompletedProcess([], 1),
+                      subprocess.CompletedProcess([], 0, b'\xff')):
+            with self.subTest(sysroot=error), self.assertRaisesRegex(runner.Refusal, '^unpinned_compiler$'):
+                self.invoke([good, error])
         for error in (OSError(), subprocess.TimeoutExpired('x', 1), subprocess.CompletedProcess([], 1)):
             with self.subTest(error=error), self.assertRaisesRegex(runner.Refusal, '^build_failed$'):
-                self.invoke([good, error])
+                self.invoke([good, sysroot, error])
 
     def test_observation_environment_and_order(self):
+        commands = []
         def observe(command, **kwargs):
             self.assertFalse(self.work.exists())
-            self.assertEqual(command, ['isolator', 'rustc', '-vV'])
+            commands.append(command)
+            self.assertEqual(command, ['isolator', 'rustc', '-vV'] if len(commands) == 1 else
+                             ['isolator', 'rustc', '--print', 'sysroot'])
             self.assertEqual(kwargs['cwd'], '/')
+            self.assertEqual(kwargs['timeout'], 30)
+            self.assertTrue(kwargs['capture_output'])
+            self.assertEqual(set(kwargs['env']), {'HOME', 'TMPDIR', 'CARGO_HOME', 'CARGO_TARGET_DIR',
+                             'RUSTUP_TOOLCHAIN', 'CARGO_INCREMENTAL', 'SOURCE_DATE_EPOCH', 'LC_ALL', 'TZ'} |
+                             {k for k in ('PATH', 'RUSTUP_HOME') if k in os.environ})
             self.assertEqual(kwargs['env']['RUSTUP_TOOLCHAIN'], '1.95.0-aarch64-apple-darwin')
             self.assertEqual(kwargs['env']['CARGO_HOME'], str(self.work / 'cargo-home'))
-            self.assertNotIn('SECRET', kwargs['env'])
-            return subprocess.CompletedProcess([], 0, fixtures.RUSTC.encode())
-        with patch.object(runner, 'isolation_prefix', return_value=['isolator']), \
+            output = fixtures.RUSTC if len(commands) == 1 else str(self.base) + '\n'
+            return subprocess.CompletedProcess([], 0, output.encode())
+        with patch.dict(os.environ, {'SECRET': '1', 'LD_PRELOAD': 'evil', 'RUSTFLAGS': 'evil'}), \
+             patch.object(runner, 'isolation_prefix', return_value=['isolator']), \
              patch.object(runner.subprocess, 'run', side_effect=observe), \
-             patch.object(runner.build_input, 'prepare', side_effect=runner.Refusal('stopped')):
+             patch.object(runner.build_input, 'prepare', side_effect=runner.Refusal('stopped')) as prepare:
             with self.assertRaisesRegex(runner.Refusal, '^stopped$'):
                 runner.run(self.spec, self.root, self.work, TARGET)
+            self.assertEqual(len(commands), 2)
+            prepare.assert_called_once_with(self.spec, self.root, self.work, fixtures.RUSTC, TARGET,
+                                            sysroot=str(self.base))
+
+    def test_timeout_kills_process_group(self):
+        for kill_error in (None, ProcessLookupError()):
+            child = Mock(returncode=0, pid=123)
+            child.__enter__ = Mock(return_value=child)
+            child.__exit__ = Mock(return_value=False)
+            child.wait.side_effect = [subprocess.TimeoutExpired('cargo', 600), None]
+            with self.subTest(kill_error=kill_error), \
+                 patch.object(runner, 'isolation_prefix', return_value=['isolator']), \
+                 patch.object(runner.subprocess, 'run', side_effect=[
+                     subprocess.CompletedProcess([], 0, fixtures.RUSTC.encode()),
+                     subprocess.CompletedProcess([], 0, (str(self.base) + '\n').encode())]), \
+                 patch.object(runner.build_input, 'rustc_sysroot') as unisolated, \
+                 patch.object(runner.os, 'killpg', side_effect=kill_error) as kill, \
+                 patch.object(runner.subprocess, 'Popen', return_value=child) as execute:
+                with patch.object(runner.build_input, 'prepare', return_value=(self.root, {}, ['cargo'])):
+                    with self.assertRaisesRegex(runner.Refusal, '^build_failed$'):
+                        runner.run(self.spec, self.root, self.work, TARGET)
+                unisolated.assert_not_called()
+                kill.assert_called_once_with(123, signal.SIGKILL)
+                self.assertEqual(child.wait.call_args_list, [unittest.mock.call(timeout=600), unittest.mock.call()])
+                for key in ('stdin', 'stdout', 'stderr'):
+                    self.assertEqual(execute.call_args.kwargs[key], subprocess.DEVNULL)
+
+    def test_supplied_sysroot_skips_unisolated_observation(self):
+        real_run = subprocess.run
+        def observe(command, **kwargs):
+            if command[:1] == ['isolator']:
+                output = fixtures.RUSTC if command[-1] == '-vV' else str(self.base) + '\n'
+                return subprocess.CompletedProcess([], 0, output.encode())
+            return real_run(command, **kwargs)
+        with patch.object(runner, 'isolation_prefix', return_value=['isolator']), \
+             patch.object(runner.subprocess, 'run', side_effect=observe), \
+             patch.object(runner.build_input, 'rustc_sysroot') as unisolated:
+            real_popen = subprocess.Popen
+            def spawn(command, **kwargs):
+                if command[:1] == ['isolator']: raise OSError()
+                return real_popen(command, **kwargs)
+            with patch.object(runner.subprocess, 'Popen', side_effect=spawn):
+                with self.assertRaisesRegex(runner.Refusal, '^build_failed$'):
+                    runner.run(self.spec, self.root, self.work, TARGET)
+            unisolated.assert_not_called()
 
     def test_isolation_selection_and_probe(self):
         for platform, expected in [('darwin', '/usr/bin/sandbox-exec'), ('linux', '/usr/bin/unshare')]:
@@ -213,7 +275,9 @@ class UnitTests(FixtureBase):
         with patch.object(runner.subprocess, 'Popen', side_effect=OSError()):
             # invoke owns a separate Popen mock, so exercise run directly here.
             with patch.object(runner, 'isolation_prefix', return_value=['isolator']), \
-                 patch.object(runner.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, fixtures.RUSTC.encode())), \
+                 patch.object(runner.subprocess, 'run', side_effect=[
+                     subprocess.CompletedProcess([], 0, fixtures.RUSTC.encode()),
+                     subprocess.CompletedProcess([], 0, (str(self.base) + '\n').encode())]), \
                  patch.object(runner.build_input, 'prepare', return_value=(self.root, {}, ['cargo'])):
                 with self.assertRaisesRegex(runner.Refusal, '^build_failed$'):
                     runner.run(self.spec, self.root, self.work, TARGET)
@@ -229,9 +293,23 @@ class UnitTests(FixtureBase):
                 runner.run({}, self.root, self.work, TARGET)
             execute.assert_not_called()
 
+    def test_work_dir_resolve_failure(self):
+        with patch.object(Path, 'resolve', side_effect=OSError()):
+            with self.assertRaisesRegex(runner.Refusal, '^invalid_input$'):
+                runner.run(self.spec, self.root, self.work, TARGET)
+
+    def test_spec_size_cap(self):
+        spec = self.base / 'large.json'
+        spec.write_bytes(json.dumps(self.spec).encode() + b' ' * runner.build_input.MAX_BYTES)
+        with patch.object(runner, 'run', return_value=(Path('app.wasm'), 'digest')) as execute, \
+             patch.object(runner.sys, 'stderr', new_callable=io.StringIO) as errors:
+            self.assertEqual(runner.main([str(spec), str(self.root), str(self.work), TARGET]), 1)
+            self.assertEqual(errors.getvalue(), 'refused: invalid_spec\n')
+            execute.assert_not_called()
+
     def test_cli_errors(self):
         spec = self.base / 'spec.json'
-        for data in (b'{', b'\xff', b' ' * (runner.build_input.MAX_BYTES + 1), b'{}'):
+        for data in (b'{', b'\xff', b'{}'):
             spec.write_bytes(data)
             result = subprocess.run([sys.executable, '-I', '-B', str(runner.MODULE),
                                      str(spec), str(self.root), str(self.work), TARGET], capture_output=True, text=True)

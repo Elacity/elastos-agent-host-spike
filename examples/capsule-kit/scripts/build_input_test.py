@@ -292,6 +292,33 @@ class BuildInputTests(unittest.TestCase):
                 with self.assertRaisesRegex(kit.Refusal, '^unpinned_compiler$'):
                     kit.rustc_sysroot(env)
 
+    def test_sysroot_observation_contract(self):
+        env = {'PATH': os.environ['PATH']}
+        with patch.object(kit.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, (str(self.base) + '\n').encode())) as observe:
+            self.assertEqual(kit.rustc_sysroot(env), str(self.base))
+            observe.assert_called_once_with(['rustc', '--print', 'sysroot'], cwd='/', env=env,
+                                            capture_output=True, timeout=30)
+        for error in (OSError(), subprocess.TimeoutExpired('rustc', 30)):
+            with patch.object(kit.subprocess, 'run', side_effect=error):
+                with self.assertRaisesRegex(kit.Refusal, '^unpinned_compiler$'):
+                    kit.rustc_sysroot(env)
+
+    def test_supplied_sysroot(self):
+        for value in ([], 1, False):
+            with self.subTest(value=value), self.assertRaises(TypeError):
+                kit.prepare(self.spec, self.root, self.work, RUSTC, TARGET, sysroot=value)
+        for index, value in enumerate(('', '/absent', '/tmp\ninjected', '/tmp\0')):
+            with self.subTest(value=value), patch.object(kit, 'rustc_sysroot') as observe:
+                with self.assertRaisesRegex(kit.Refusal, '^unpinned_compiler$'):
+                    kit.prepare(self.spec, self.root, self.base / str(index), RUSTC, TARGET, sysroot=value)
+                observe.assert_not_called()
+        with patch.object(kit, 'rustc_sysroot') as observe:
+            _, env, _ = kit.prepare(self.spec, self.root, self.work, RUSTC, TARGET, sysroot=str(self.base))
+            observe.assert_not_called()
+        config = tomllib.loads((Path(env['CARGO_HOME']) / 'config.toml').read_text())
+        self.assertIn('--remap-path-prefix=' + str(self.base) + '=/rust', config['build']['rustflags'])
+
     def test_environment_and_remap_toml(self):
         self.work = self.base / 'work"\\tab\t😀'
         hostile = dict(RUSTFLAGS='evil', RUSTC_WRAPPER='evil', CARGO_BUILD_RUSTC='evil', RUSTUP_TOOLCHAIN='evil',

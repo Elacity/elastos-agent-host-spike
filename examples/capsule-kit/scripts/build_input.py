@@ -18,11 +18,16 @@ def git(root, *args, stream=False):
     if stream: return subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     result = subprocess.run(cmd, env=env, capture_output=True)
     require(result.returncode == 0, 'invalid_repository'); return result.stdout
+def check_sysroot(value):
+    try: require(bool(value) and not any(c in value for c in '\r\n\0') and Path(value).is_dir(), 'unpinned_compiler')
+    except OSError as error: raise Refusal('unpinned_compiler') from error
+    return value
 def rustc_sysroot(env):
-    result = subprocess.run(['rustc', '--print', 'sysroot'], env=env, capture_output=True)
-    try: sysroot = result.stdout.decode('utf-8').rstrip('\r\n')
-    except UnicodeDecodeError as error: raise Refusal('unpinned_compiler') from error
-    require(result.returncode == 0 and bool(sysroot) and not any(c in sysroot for c in '\r\n\0') and Path(sysroot).is_dir(), 'unpinned_compiler'); return sysroot
+    try:
+        result = subprocess.run(['rustc', '--print', 'sysroot'], cwd='/', env=env, capture_output=True, timeout=30)
+        require(result.returncode == 0, 'unpinned_compiler')
+        return check_sysroot(result.stdout.decode('utf-8').rstrip('\r\n'))
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as error: raise Refusal('unpinned_compiler') from error
 def cargo_inputs(src, files, release, target):
     def table(value):
         require(isinstance(value, dict), 'malformed_toml'); return value
@@ -71,14 +76,15 @@ def cargo_inputs(src, files, release, target):
     lock = tomllib.loads((src / 'Cargo.lock').read_text(encoding='utf-8'))
     require(isinstance(lock.get('package'), list) and all(isinstance(p, dict) for p in lock['package']), 'malformed_toml')
     return lock['package'], local
-def prepare(spec, repo, work_dir, rustc_verbose, target):
+def prepare(spec, repo, work_dir, rustc_verbose, target, sysroot=None):
     """Return (src_dir, cleared environment, cargo argv); run argv with cwd=src_dir."""
     if not isinstance(rustc_verbose, str) or not isinstance(target, str): raise TypeError('rustc_verbose and target must be strings')
+    if sysroot is not None and not isinstance(sysroot, str): raise TypeError('sysroot must be a string')
     repo, work_dir = Path(repo), Path(work_dir)
-    try: return _prepare(spec, repo.resolve(strict=True), work_dir.absolute(), rustc_verbose, target)
+    try: return _prepare(spec, repo.resolve(strict=True), work_dir.absolute(), rustc_verbose, target, sysroot)
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error: raise Refusal('malformed_toml') from error
     except OSError as error: raise Refusal('invalid_input') from error
-def _prepare(spec, repo, work, observed, target):
+def _prepare(spec, repo, work, observed, target, sysroot=None):
     fields(spec, ('revision', 'rustc_verbose', 'target', 'source_closure', 'dependencies'))
     require(isinstance(spec['rustc_verbose'], str), 'unpinned_compiler')
     lines = spec['rustc_verbose'].strip().splitlines(); require(bool(lines), 'unpinned_compiler'); pairs = [s.split(': ', 1) for s in lines[1:]]
@@ -134,6 +140,6 @@ def _prepare(spec, repo, work, observed, target):
         require((p['name'], p['version']) in local, 'external_path_dependency')
     env = {k: os.environ[k] for k in ('PATH', 'RUSTUP_HOME') if k in os.environ}
     env.update(HOME=str(work / 'home'), TMPDIR=str(work / 'tmp'), CARGO_HOME=str(cargo), CARGO_TARGET_DIR=str(work / 'target'), RUSTUP_TOOLCHAIN=compiler['release'] + '-' + compiler['host'], CARGO_INCREMENTAL='0', SOURCE_DATE_EPOCH='0', LC_ALL='C', TZ='UTC')
-    sysroot = rustc_sysroot(env); flags = ['--remap-path-prefix=' + str(path) + '=' + replacement for path, replacement in ((sysroot, '/rust'), (work / 'home', '/home'), (cargo, '/cargo'), (src, '/src'))]
+    sysroot = check_sysroot(sysroot) if sysroot is not None else rustc_sysroot(env); flags = ['--remap-path-prefix=' + str(path) + '=' + replacement for path, replacement in ((sysroot, '/rust'), (work / 'home', '/home'), (cargo, '/cargo'), (src, '/src'))]
     (cargo / 'config.toml').write_text('[net]\noffline = true\n[build]\nrustflags = ' + json.dumps(flags, ensure_ascii=False) + '\n', encoding='utf-8')
     return src, env, ['cargo', 'build', '--locked', '--offline', '--target', target, '--manifest-path', str(src / 'Cargo.toml')]
