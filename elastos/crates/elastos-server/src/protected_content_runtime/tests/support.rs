@@ -3029,13 +3029,28 @@ impl Provider for ProcessChainEvidenceProvider {
                 "chain evidence request did not match the expected release operation".to_string(),
             ));
         }
-        let evidence_now = crate::auth::now_ts();
-        Ok(ok_provider_response(chain_evidence_for_request_at(
-            &self.expected_request,
-            evidence_now,
-            evidence_now,
-            self.has_access,
-        )))
+        Ok(ok_provider_response(
+            self.evidence_at(crate::auth::now_ts()),
+        ))
+    }
+}
+
+impl ProcessChainEvidenceProvider {
+    fn evidence_at(&self, now: u64) -> Value {
+        use elastos_protected_content_contracts::RuntimeReleaseOperationAnyV1;
+
+        let operation = self
+            .expected_request
+            .signed_runtime_release_operation()
+            .unwrap();
+        let issued_at = match operation {
+            RuntimeReleaseOperationAnyV1::V1(operation) => operation.statement().issued_at(),
+            RuntimeReleaseOperationAnyV1::V2(operation) => operation.statement().issued_at(),
+        };
+        // Evidence observes the operation even if the wall clock steps back.
+        // Keep request validation on the real clock so expiry still fails.
+        let evidence_now = now.max(issued_at.saturating_add(1));
+        chain_evidence_for_request_at(&self.expected_request, now, evidence_now, self.has_access)
     }
 }
 
@@ -8139,107 +8154,15 @@ pub(crate) async fn assert_same_epoch_custody_wrapper_boundary_for_test(
     use elastos_protected_content_contracts::test_fixtures as fixture;
     use elastos_protected_content_contracts::{
         RuntimeReleaseOperationAnyV1, RuntimeReleaseOperationStatementV2,
-        SignedRuntimeReleaseOperationV2,
+        SignedRuntimeReleaseOperationV2, MAX_RUNTIME_RELEASE_OPERATION_LIFETIME_SECS,
+        RIGHTS_CLOCK_SKEW_SECS,
     };
     use elastos_protected_content_custody::NodeLocalShareStoreV1;
     let binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
     let temp = Arc::new(crate::protected_content_config::tests::safe_ancestor_tempdir());
-    // The evidence fixture observes the current second minus one. Its
-    // complete release bundle must already exist at that observation time.
-    let operation_time = now.saturating_sub(1);
-    let mut spec = fixture::PoolReleaseSpecV1::new(
-        xwing_public_key_bytes,
-        policy_body_for(
-            envelope.manifest().encrypted_content().clone(),
-            ContentAccessIdV1::new([0x44; 16]).unwrap(),
-            RightsActionV1::View,
-        ),
-        operation_time,
-    );
-    spec.runtime_seed = 0x79; // reader Runtime differs from the minter (0x43)
-    spec.key_envelope = Some(envelope.key_envelope_identity().unwrap());
-    spec.descriptor_sequence = descriptor.sequence();
-    let supplied = fixture::pool_release_fixture(&spec);
-    let original = supplied.operation.statement();
-    // Use the exact descriptor the reader resolved, not one built by the
-    // fake Wallet or silently substituted by a release transport.
-    let statement = RuntimeReleaseOperationStatementV2::new(
-        original.runtime_operation_issuer(),
-        original.rights_request().clone(),
-        original.recipients().to_vec(),
-        original.policy_body().clone(),
-        original.evidence_request().clone(),
-        descriptor.clone(),
-        original.audit_request_id(),
-        operation_time,
-        original.expires_at(),
-    )
-    .unwrap();
-    let operation = RuntimeReleaseOperationAnyV1::V2(
-        SignedRuntimeReleaseOperationV2::new(
-            statement.clone(),
-            fixture::signing_key(0x79)
-                .sign(&statement.canonical_bytes().unwrap())
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap(),
-    );
-    operation
-        .verify(
-            elastos_protected_content_contracts::RuntimeIssuerPolicyV1::Declared,
-            now,
-        )
-        .unwrap();
-    // The first real child may ask for evidence within this same second.
-    // Assert the fixture's actual evidence passes the production binding
-    // check then, rather than depending on child startup crossing a tick.
-    let first_request =
-        RightsProviderRequestV1::new_evaluate_any(fixture::node_public_key(1), &operation).unwrap();
-    let first_evidence = chain_evidence_for_request_at(&first_request, now, now, true);
-    let evidence = RightsEvaluationEvidenceV1::from_canonical_bytes(
-        &hex::decode(
-            first_evidence["rights_evaluation_evidence"]
-                .as_str()
-                .unwrap()
-                .strip_prefix("0x")
-                .unwrap(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let validated = ValidatedRightsProviderRequestV1::decode_and_validate_at(
-        &first_request.to_json_vec().unwrap(),
-        now,
-    )
-    .unwrap();
-    let binding = evidence.validate_against_runtime_release_any_at(
-        validated.authenticated_runtime_release_operation(),
-        now,
-    );
-    assert!(
-        binding.is_ok(),
-        "the real-wrapper fixture must supply valid same-second evidence: {binding:?}"
-    );
-    let source = iroh::SecretKey::from_bytes(&[0x79; 32]).public();
-    let mut decisions = 0;
-    let mut outcomes = Vec::new();
-    let public_code = |value: &Value| {
-        value
-            .get("code")
-            .or_else(|| value.pointer("/error/code"))
-            .or_else(|| value.pointer("/data/code"))
-            .and_then(Value::as_str)
-            .filter(|code| {
-                !code.is_empty()
-                    && code.len() <= 64
-                    && code
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-            })
-            .unwrap_or("missing_code")
-            .to_string()
-    };
+    // Provision and start every child before the shared operation's clock
+    // starts. Process startup and durable writes can be slow under load.
+    let mut nodes = Vec::new();
     for seed in 1u8..=3 {
         let home = temp.path().join(format!("node-{seed}"));
         owner_only_dir(&home);
@@ -8295,6 +8218,112 @@ pub(crate) async fn assert_same_epoch_custody_wrapper_boundary_for_test(
         crate::host_trust::seed_wci_host_for_test(&home);
         let registry = Arc::new(ProviderRegistry::new());
         settle_registry_on_test_release(&_heavy, &registry, &temp, &[CUSTODY_PROVIDER_ID]);
+        crate::test_support::on_provider_runtime(register_custody_provider(
+            &registry, &binary, &home,
+        ))
+        .await
+        .unwrap();
+        nodes.push((seed, home, registry, high_water));
+    }
+    let eval_now = crate::auth::now_ts().max(now);
+    // Allow the contract's clock skew while keeping one operation for the
+    // whole quorum, within the signed rights and attestation windows.
+    let operation_time = eval_now.saturating_sub(RIGHTS_CLOCK_SKEW_SECS);
+    let mut spec = fixture::PoolReleaseSpecV1::new(
+        xwing_public_key_bytes,
+        policy_body_for(
+            envelope.manifest().encrypted_content().clone(),
+            ContentAccessIdV1::new([0x44; 16]).unwrap(),
+            RightsActionV1::View,
+        ),
+        operation_time,
+    );
+    spec.runtime_seed = 0x79; // reader Runtime differs from the minter (0x43)
+    spec.key_envelope = Some(envelope.key_envelope_identity().unwrap());
+    spec.descriptor_sequence = descriptor.sequence();
+    let supplied = fixture::pool_release_fixture(&spec);
+    let original = supplied.operation.statement();
+    // Use the exact descriptor the reader resolved, not one built by the
+    // fake Wallet or silently substituted by a release transport.
+    let statement = RuntimeReleaseOperationStatementV2::new(
+        original.runtime_operation_issuer(),
+        original.rights_request().clone(),
+        original.recipients().to_vec(),
+        original.policy_body().clone(),
+        original.evidence_request().clone(),
+        descriptor.clone(),
+        original.audit_request_id(),
+        operation_time,
+        operation_time + MAX_RUNTIME_RELEASE_OPERATION_LIFETIME_SECS,
+    )
+    .unwrap();
+    let operation = RuntimeReleaseOperationAnyV1::V2(
+        SignedRuntimeReleaseOperationV2::new(
+            statement.clone(),
+            fixture::signing_key(0x79)
+                .sign(&statement.canonical_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap(),
+    );
+    operation
+        .verify(
+            elastos_protected_content_contracts::RuntimeIssuerPolicyV1::Declared,
+            eval_now,
+        )
+        .unwrap();
+    // The first real child may ask for evidence within this same second.
+    // Assert the fixture's actual evidence passes the production binding
+    // check then, rather than depending on child startup crossing a tick.
+    let first_request =
+        RightsProviderRequestV1::new_evaluate_any(fixture::node_public_key(1), &operation).unwrap();
+    let first_evidence = chain_evidence_for_request_at(&first_request, eval_now, eval_now, true);
+    let evidence = RightsEvaluationEvidenceV1::from_canonical_bytes(
+        &hex::decode(
+            first_evidence["rights_evaluation_evidence"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("0x")
+                .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let validated = ValidatedRightsProviderRequestV1::decode_and_validate_at(
+        &first_request.to_json_vec().unwrap(),
+        eval_now,
+    )
+    .unwrap();
+    let binding = evidence.validate_against_runtime_release_any_at(
+        validated.authenticated_runtime_release_operation(),
+        eval_now,
+    );
+    assert!(
+        binding.is_ok(),
+        "the real-wrapper fixture must supply valid same-second evidence: {binding:?}"
+    );
+    let source = iroh::SecretKey::from_bytes(&[0x79; 32]).public();
+    let mut decisions = 0;
+    let mut outcomes = Vec::new();
+    let public_code = |value: &Value| {
+        value
+            .get("code")
+            .or_else(|| value.pointer("/error/code"))
+            .or_else(|| value.pointer("/data/code"))
+            .and_then(Value::as_str)
+            .filter(|code| {
+                !code.is_empty()
+                    && code.len() <= 64
+                    && code
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            })
+            .unwrap_or("missing_code")
+            .to_string()
+    };
+    for (seed, home, registry, high_water) in &nodes {
+        let node = fixture::node_public_key(*seed);
         let request = RightsProviderRequestV1::new_evaluate_any(node, &operation).unwrap();
         registry
             .register_sub_provider(
@@ -8307,11 +8336,6 @@ pub(crate) async fn assert_same_epoch_custody_wrapper_boundary_for_test(
             )
             .await
             .unwrap();
-        crate::test_support::on_provider_runtime(register_custody_provider(
-            &registry, &binary, &home,
-        ))
-        .await
-        .unwrap();
         let invocation = ProviderInvocation {
             source: RUNTIME_PROVIDER_ID.into(),
             target: CUSTODY_PROVIDER_ID.into(),
@@ -8333,7 +8357,7 @@ pub(crate) async fn assert_same_epoch_custody_wrapper_boundary_for_test(
             .set_carrier_invoker(Arc::new(
                 crate::custody_pool_resolver::tests::DescriptorDispatchCarrier {
                     remote: registry.clone(),
-                    remote_home: home,
+                    remote_home: home.clone(),
                     source,
                 },
             ))
@@ -8348,22 +8372,24 @@ pub(crate) async fn assert_same_epoch_custody_wrapper_boundary_for_test(
                 let decision = parsed.signed_node_rights_decision().unwrap();
                 assert_eq!(decision.statement().node_public_key(), node);
                 decisions += 1;
-                outcomes.push((seed, "decision", "ok".to_string()));
+                outcomes.push((*seed, "decision", "ok".to_string()));
             }
-            Ok(answer) => outcomes.push((seed, "provider_response", public_code(&answer))),
+            Ok(answer) => outcomes.push((*seed, "provider_response", public_code(&answer))),
             Err(ProviderError::Provider(message)) => {
                 let code = message
                     .strip_prefix("descriptor dispatch refused: ")
                     .and_then(|json| serde_json::from_str::<Value>(json).ok())
                     .map(|value| public_code(&value))
                     .unwrap_or_else(|| "provider_error".to_string());
-                outcomes.push((seed, "invoke_error", code));
+                outcomes.push((*seed, "invoke_error", code));
             }
-            Err(_) => outcomes.push((seed, "invoke_error", "other_provider_error".to_string())),
+            Err(_) => outcomes.push((*seed, "invoke_error", "other_provider_error".to_string())),
         }
         assert!(!high_water
             .admits(descriptor.pool().issuer().as_bytes(), 1)
             .unwrap());
+    }
+    for (_, _, registry, _) in nodes {
         registry
             .unregister_runtime_provider_target(CUSTODY_PROVIDER_ID)
             .await
@@ -8406,6 +8432,61 @@ fn chain_test_evidence_stays_inside_release_operation_window() {
         );
         assert_eq!(evidence.expires_at(), expires_at);
     }
+}
+
+#[test]
+fn process_chain_test_evidence_handles_backward_clock_without_hiding_expiry() {
+    use elastos_protected_content_contracts::test_fixtures as fixture;
+    use elastos_protected_content_contracts::RuntimeReleaseOperationAnyV1;
+
+    let supplied = fixture::pool_release_fixture(&fixture::PoolReleaseSpecV1::new(
+        xwing_public_key_bytes,
+        policy_body(),
+        NOW,
+    ));
+    let issued_at = supplied.operation.statement().issued_at();
+    let expires_at = supplied.operation.statement().expires_at();
+    let operation = RuntimeReleaseOperationAnyV1::V2(supplied.operation);
+    let request =
+        RightsProviderRequestV1::new_evaluate_any(fixture::node_public_key(1), &operation).unwrap();
+    let provider = ProcessChainEvidenceProvider {
+        expected_request: request.clone(),
+        requests: Mutex::new(Vec::new()),
+        has_access: true,
+    };
+    for now in [issued_at - 1, issued_at, expires_at - 1] {
+        let data = provider.evidence_at(now);
+        let evidence =
+            elastos_protected_content_rights::parse_chain_rights_evidence_data(&data).unwrap();
+        let validated = ValidatedRightsProviderRequestV1::decode_and_validate_at(
+            &request.to_json_vec().unwrap(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            evidence.validate_against_runtime_release_any_at(
+                validated.authenticated_runtime_release_operation(),
+                now,
+            ),
+            Ok(()),
+            "process evidence must fit the operation after a clock step at {now}"
+        );
+        assert_eq!(
+            evidence.expires_at(),
+            (now.max(issued_at + 1) - 1 + MAX_RIGHTS_EVIDENCE_LIFETIME_SECS).min(expires_at)
+        );
+    }
+    // The real observation clock still validates the request. Lower-bound
+    // clamping must leave a genuinely expired operation refused.
+    assert!(ValidatedRightsProviderRequestV1::decode_and_validate_at(
+        &request.to_json_vec().unwrap(),
+        expires_at,
+    )
+    .is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        provider.evidence_at(expires_at)
+    }))
+    .is_err());
 }
 
 /// The fake provider's two stamping modes, read from the receipt `status`
