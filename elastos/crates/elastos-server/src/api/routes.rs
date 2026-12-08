@@ -275,26 +275,27 @@ pub(super) const ENTER_REQUEST_MAX_BYTES: usize =
 pub(super) async fn read_enter_request(
     request: axum::extract::Request,
 ) -> Result<ResidentEnterRequest, axum::response::Response> {
-    read_bounded_json(request, ENTER_REQUEST_MAX_BYTES).await
+    read_bounded_json(request, ENTER_REQUEST_MAX_BYTES, "the entry is too large").await
 }
 
 /// Called only after the route has established the press authority.
 pub(super) async fn read_press_request(
     request: axum::extract::Request,
 ) -> Result<ResidentPressRequest, axum::response::Response> {
-    read_bounded_json(request, 1024).await
+    read_bounded_json(request, 1024, "the press is too large").await
 }
 
 async fn read_bounded_json<T: serde::de::DeserializeOwned>(
     request: axum::extract::Request,
     max_bytes: usize,
+    too_large: &'static str,
 ) -> Result<T, axum::response::Response> {
     use axum::extract::FromRequest;
 
     let (parts, body) = request.into_parts();
     let bytes = axum::body::to_bytes(body, max_bytes)
         .await
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())?;
+        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, too_large).into_response())?;
     let request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
     Json::<T>::from_request(request, &())
         .await

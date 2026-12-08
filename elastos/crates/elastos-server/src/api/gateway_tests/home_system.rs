@@ -1066,6 +1066,12 @@ async fn home_press_refuses_guest_app_and_foreign_origin_before_runtime_access()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+        "the press is too large"
+    );
     let (status, answer) = press_body(
         &app,
         &owner.home_token,
@@ -1354,6 +1360,12 @@ async fn resident_press_requires_shell_principal_and_refuses_stale_and_second_pr
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+        "the press is too large"
+    );
     let mut stale = body.clone();
     stale["revision"] = json!(old);
     let (status, answer) = runtime_press_body(&app, Some(&shell.token), &stale).await;
@@ -1577,6 +1589,34 @@ async fn press_body(
     let mut request = Request::builder()
         .method("POST")
         .uri("/api/apps/home/press")
+        .header(HOST, "localhost:61180")
+        .header("content-type", "application/json")
+        .header("x-elastos-home-token", token);
+    if let Some(origin) = origin {
+        request = request.header("origin", origin);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[cfg(unix)]
+async fn enter_body(
+    app: &axum::Router,
+    token: &str,
+    origin: Option<&str>,
+    body: &serde_json::Value,
+) -> (StatusCode, String) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/apps/home/enter")
         .header(HOST, "localhost:61180")
         .header("content-type", "application/json")
         .header("x-elastos-home-token", token);
@@ -19599,6 +19639,14 @@ async fn assert_child_frame_admits(app: &axum::Router, token: &str) {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = enter_body(
+        app,
+        token,
+        Some("http://localhost:61180"),
+        &json!({ "app": "documents", "revision": 1, "action": "edit", "text": "draft" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
 
 #[cfg(unix)]
@@ -19615,6 +19663,15 @@ async fn assert_child_frame_refuses_proof_binding(app: &axum::Router, token: &st
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body, reason);
+    let (status, body) = enter_body(
+        app,
+        token,
+        Some("http://localhost:61180"),
+        &json!({ "app": "documents", "revision": 1, "action": "edit", "text": "draft" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, reason);
 }
 
 #[cfg(unix)]
@@ -19627,7 +19684,7 @@ fn save_auth_principals(
     crate::auth::save_auth_state(data_dir, &state, None).unwrap();
 }
 
-/// A child Runtime keeps an empty sign-in file. Home's frame and press read
+/// A child Runtime keeps an empty sign-in file. Home's frame, press and enter read
 /// the passkey binding from the parent store named by
 /// `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR`.
 #[cfg(unix)]
@@ -19688,6 +19745,10 @@ async fn child_runtime_home_v2_frame_admits_parent_passkey() {
         .route(
             "/api/residents/press",
             post(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/api/residents/enter",
+            post(|| async { StatusCode::NO_CONTENT }),
         );
     tokio::spawn(async move {
         axum::serve(listener, runtime).await.unwrap();
@@ -19700,7 +19761,7 @@ async fn child_runtime_home_v2_frame_admits_parent_passkey() {
     assert_child_frame_admits(&app, &other.home_token).await;
     assert!(
         !child_auth.exists(),
-        "frame and press leave the child store empty"
+        "frame, press and enter leave the child store empty"
     );
 
     let other_id = other.principal_id.clone();
@@ -19803,6 +19864,12 @@ async fn home_enter_refuses_app_guest_and_null_origin_tokens_before_body() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+            "the entry is too large"
+        );
     }
     save_auth_principals(dir.path(), |state| {
         state
@@ -19958,6 +20025,12 @@ async fn home_enter_runtime_uses_shell_principal_and_refuses_stale_second_and_st
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+        "the entry is too large"
+    );
     let mut stale = body.clone();
     stale["revision"] = json!(old);
     let (status, answer) = runtime_enter_body(&app, Some(&shell.token), &stale).await;
@@ -20282,7 +20355,78 @@ async fn home_enter_refusal_case(case: &str) {
         _ => panic!("unknown refusal case"),
     };
     let (status, answer) = runtime_enter_body(&app, Some(&shell.token), &body).await;
-    if case != "stopped" {
+    if case == "other app" {
+        use elastos_compute::providers::ActivationOutcome;
+        use elastos_compute::ResidentLifecycle;
+
+        let source = include_str!("../../../../../tests/fixtures/components/v2-resident.wat")
+            .replace(
+                "    ;; A blocked async read",
+                r#"    (global $out (mut i32) (i32.const 4096))
+    (func $observe (result i32)
+      i32.const 128 i32.load8_u i32.const 1 i32.eq
+      if
+        global.get $out i32.const 77 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+        global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
+        global.get $out i32.const 136 i32.load i32.add global.set $out
+        global.get $out i32.const 124 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+      end
+      i32.const 128 i32.load8_u i32.const 3 i32.eq
+      if
+        i32.const 1 i32.const 0 i32.const 4096
+        global.get $out i32.const 4096 i32.sub call $done
+        i32.const 1 return
+      end
+      i32.const 0)
+    ;; A blocked async read"#,
+            )
+            .replace(
+                "        local.get $code i32.const 15 i32.and i32.eqz br_if $again)",
+                r#"        local.get $code i32.const 15 i32.and i32.eqz
+        if
+          call $observe if i32.const 0 return end
+          br $again
+        end)"#,
+            )
+            .replace(
+                "          call $next return",
+                "          call $observe if i32.const 0 return end call $next return",
+            );
+
+        let bytes = wat::parse_str(source).unwrap();
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/components/bus-v1/capsule.json");
+        let mut manifest: elastos_common::CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+        manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        let other = provider.load_admitted(bytes, manifest).await.unwrap();
+        let mut other_activation = provider.start_resident(&other).await.unwrap();
+        body["app"] = json!(other.id.0);
+        let (other_status, other_answer) =
+            runtime_enter_body(&app, Some(&shell.token), &body).await;
+        provider
+            .deliver_grant_revoked(&other.id, "end")
+            .await
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), other_activation.ended()).await;
+        ComputeProvider::stop(provider.as_ref(), &other)
+            .await
+            .unwrap();
+        ComputeProvider::stop(provider.as_ref(), &handle)
+            .await
+            .unwrap();
+        assert_eq!(other_status, StatusCode::CONFLICT, "{other_answer}");
+        assert_eq!(other_answer, "the app has no frame");
+        let outcome = outcome.unwrap();
+        assert!(
+            matches!(&outcome, ActivationOutcome::Trapped(report) if report.ends_with("Denied(\"\")")),
+            "second app received input: {outcome:?}"
+        );
+    }
+    if case != "stopped" && case != "other app" {
         ComputeProvider::stop(provider.as_ref(), &handle)
             .await
             .unwrap();
@@ -20387,12 +20531,11 @@ async fn home_enter_refuses_oversized_body() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert!(
-        answer.is_empty(),
-        "the body cap returns an empty 413 response"
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+        "the entry is too large"
     );
 }
 

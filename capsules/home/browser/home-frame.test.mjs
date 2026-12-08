@@ -868,7 +868,7 @@ test("entry inside a list is refused", () => {
   assert.equal(descendants(panel, "textarea").length, 0);
 });
 
-test("entry reports stale and repeated submissions and repolls after success", async () => {
+test("entry reports stale, repeated and oversized submissions and repolls after success", async () => {
   const panel = root();
   panel.dataset.app = "docs-v2";
   panel.id = "home-v2-frame";
@@ -884,6 +884,9 @@ test("entry reports stale and repeated submissions and repolls after success", a
   const answers = [
     { ok: false, status: 409, text: "the frame revision is stale" },
     { ok: false, status: 409, text: "the entry was already entered" },
+    { ok: false, status: 413, text: "the entry is too large" },
+    { ok: false, status: 413, text: "" },
+    { ok: false, status: 409, text: "the entry is too large" },
     { ok: true, status: 204, text: "" },
   ];
   const timer = startHomeFrame(
@@ -930,6 +933,17 @@ test("entry reports stale and repeated submissions and repolls after success", a
     button.click();
     await until(() => status.textContent === "That text was already submitted.");
     assert.deepEqual(entries[1], { app: "docs-v2", revision: 8, action: "edit", text: "draft" });
+
+    for (let i = 0; i < 3; i += 1) {
+      const readsBeforeRefusal = reads;
+      const entriesBeforeRefusal = entries.length;
+      status.textContent = "";
+      button.click();
+      await until(() => entries.length > entriesBeforeRefusal && status.textContent !== "");
+      assert.equal(status.textContent, "That text is too large.");
+      assert.equal(status.textContent.includes("Try again."), false);
+      assert.equal(reads, readsBeforeRefusal);
+    }
 
     // A 204 clears status and triggers an immediate repoll.
     const readsBeforeOk = reads;

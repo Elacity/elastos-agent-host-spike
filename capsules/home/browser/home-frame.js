@@ -458,8 +458,12 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
               repoll();
               return;
             }
+            const lower = text.toLowerCase();
+            if (status === 413 || (entered && status === 409 && lower.includes("too large"))) {
+              setStatus(entered ? "That text is too large." : "That request is too large.");
+              return;
+            }
             if (status === 409) {
-              const lower = text.toLowerCase();
               if (lower.includes("revision")) {
                 setStatus("This document changed; it will refresh.");
                 repoll();
