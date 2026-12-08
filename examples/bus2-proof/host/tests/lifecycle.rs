@@ -377,3 +377,23 @@ fn resident_transport_preserves_a_runtime_refusal() {
     );
     assert!(outcome.state.frames.is_empty());
 }
+
+#[test]
+fn closing_the_stream_runs_the_resident_cleanup_once_within_the_grace_period() {
+    let events = vec![
+        Event::Message(b"report-cleanup".to_vec()),
+        Event::UserInput(b"hi".to_vec()),
+    ];
+    let (outcome, _) = run(
+        "bus2_resident_guest",
+        Limits::default(),
+        events,
+        Duration::ZERO,
+    );
+    // Stopped, not cancelled-after-grace: it returned within the grace period.
+    assert_eq!(outcome.ending, Ending::Stopped);
+    assert_eq!(
+        texts(&outcome),
+        ["event 1: 2 bytes", "cleanup ran 1 time(s)"]
+    );
+}
