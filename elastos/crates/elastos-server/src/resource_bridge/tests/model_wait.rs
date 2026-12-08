@@ -118,7 +118,8 @@ async fn s1_guest_expired_id_reaches_provider_unchanged_and_is_refused() {
     );
 }
 
-#[tokio::test]
+// Measure the provider deadline on Tokio time, independent of host scheduling.
+#[tokio::test(start_paused = true)]
 async fn s1_runs_get_wait_is_bounded_for_pending_and_stalled_providers() {
     for (stall, state) in [
         (false, "prepared"),
@@ -140,7 +141,9 @@ async fn s1_runs_get_wait_is_bounded_for_pending_and_stalled_providers() {
         );
         assert!(start.elapsed() >= std::time::Duration::from_secs(2));
         let calls = provider.calls.load(Ordering::SeqCst);
-        assert!((1..=8).contains(&calls), "polling must park: {calls}");
+        // One initial read plus eight 250 ms intervals fit the two-second window.
+        // When both futures are ready, the timeout may poll the read at the boundary.
+        assert!((1..=9).contains(&calls), "polling must park: {calls}");
     }
 }
 
