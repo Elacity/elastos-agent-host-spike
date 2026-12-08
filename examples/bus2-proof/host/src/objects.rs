@@ -91,21 +91,52 @@ pub fn request_grant(
 
 /// Reads retain the legacy cap or select a revision-checked window.
 fn guest_cap(params: &[u8]) -> Result<(usize, u64, bool, Option<String>), BusError> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Default)]
     struct Params {
         max_bytes: Option<u64>,
         offset: Option<u64>,
         length: Option<u64>,
         if_revision: Option<String>,
     }
-    let bad = |why: &str| BusError::Invalid(format!("read params {why}"));
-    let value: serde_json::Value =
-        serde_json::from_slice(params).map_err(|_| bad("are not JSON"))?;
-    if value.get("if_revision").is_some_and(|v| v.is_null()) {
-        return Err(bad("invalid if_revision"));
+    struct Fields;
+    impl<'de> serde::de::Visitor<'de> for Fields {
+        type Value = Params;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("exact read parameter keys with non-null values")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Params, M::Error> {
+            use serde::de::Error;
+            let mut fields = Params::default();
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "max_bytes" if fields.max_bytes.is_none() => {
+                        fields.max_bytes = Some(map.next_value::<u64>()?)
+                    }
+                    "offset" if fields.offset.is_none() => {
+                        fields.offset = Some(map.next_value::<u64>()?)
+                    }
+                    "length" if fields.length.is_none() => {
+                        fields.length = Some(map.next_value::<u64>()?)
+                    }
+                    "if_revision" if fields.if_revision.is_none() => {
+                        fields.if_revision = Some(map.next_value::<String>()?)
+                    }
+                    _ => return Err(M::Error::custom("duplicate or unknown read parameter")),
+                }
+            }
+            Ok(fields)
+        }
     }
-    let fields: Params = serde_json::from_value(value).map_err(|_| bad("have invalid fields"))?;
+    let bad = |why: &str| BusError::Invalid(format!("read params {why}"));
+    if params.len() > 256 {
+        return Err(bad("exceed 256 bytes"));
+    }
+    use serde::Deserializer;
+    let mut decoder = serde_json::Deserializer::from_slice(params);
+    let fields = decoder
+        .deserialize_map(Fields)
+        .map_err(|_| bad("have invalid fields"))?;
+    decoder.end().map_err(|_| bad("are not JSON"))?;
     let ranged = fields.offset.is_some();
     let (offset, cap) = match (fields.max_bytes, fields.offset, fields.length) {
         (Some(cap), None, None) if fields.if_revision.is_none() => (0, cap),
@@ -113,7 +144,7 @@ fn guest_cap(params: &[u8]) -> Result<(usize, u64, bool, Option<String>), BusErr
         _ => return Err(bad("have invalid fields")),
     };
     let revision = fields.if_revision;
-    if cap == 0 || (ranged && (cap > HOST_MAX_READ_BYTES as u64 || params.len() > 256)) {
+    if cap == 0 || (ranged && cap > HOST_MAX_READ_BYTES as u64) {
         return Err(bad("length is outside the cap"));
     }
     offset
@@ -187,15 +218,17 @@ pub fn start_read(
         return Err(BusError::Denied(format!("{grant_id} does not allow read")));
     }
     let (guest_cap, offset, ranged, if_revision) = guest_cap(&request.params)?;
+    if ranged && guest_cap > state.max_read_bytes {
+        return Err(BusError::Invalid("read length exceeds host cap".into()));
+    }
     let cap = if state.ignore_guest_cap {
         state.max_read_bytes
     } else {
         guest_cap.min(state.max_read_bytes)
     };
-    let mut object = state
+    let object = state
         .objects
         .get(&request.resource)
-        .cloned()
         .ok_or_else(|| BusError::NotFound(format!("no object {}", request.resource)))?;
     let revision = ranged.then(|| format!("{:x}", sha2::Sha256::digest(&object.bytes)));
     if if_revision
@@ -204,22 +237,25 @@ pub fn start_read(
     {
         return Err(BusError::Conflict("stale_revision".into()));
     }
-    if ranged {
+    let object = if ranged {
         if object.grows_by > 0 {
             return Err(BusError::Conflict("revision_conflict".into()));
         }
         let start = usize::try_from(offset)
             .unwrap_or(usize::MAX)
             .min(object.bytes.len());
-        object.bytes =
-            object.bytes[start..start.saturating_add(cap).min(object.bytes.len())].to_vec();
-    }
-    if object.bytes.len() > cap {
-        return Err(BusError::Invalid(format!(
-            "object is {} bytes, over the cap of {cap}",
-            object.bytes.len()
-        )));
-    }
+        StubObject::new(
+            object.bytes[start..start.saturating_add(cap).min(object.bytes.len())].to_vec(),
+        )
+    } else {
+        if object.bytes.len() > cap {
+            return Err(BusError::Invalid(format!(
+                "object is {} bytes, over the cap of {cap}",
+                object.bytes.len()
+            )));
+        }
+        object.clone()
+    };
     state.next_id += 1;
     Ok(Read {
         resource: request.resource,
@@ -326,6 +362,47 @@ impl Drop for ObjectStream {
 mod tests {
     use super::*;
     use crate::HostState;
+
+    #[test]
+    fn ranged_params_are_exact_and_bounded() {
+        for params in [
+            r#"{"max_bytes":null,"offset":4,"length":3}"#,
+            r#"{"max_bytes":8,"offset":null}"#,
+            r#"{"offset":0,"offset":4,"length":3}"#,
+            r#"{"offset":0,"length":3,"if_revision":null}"#,
+            r#"{"offset":0,"length":3,"extra":1}"#,
+        ] {
+            assert!(
+                matches!(guest_cap(params.as_bytes()), Err(BusError::Invalid(_))),
+                "{params}"
+            );
+        }
+        let oversized = format!("{}{}", " ".repeat(257), r#"{"max_bytes":8}"#);
+        assert!(matches!(
+            guest_cap(oversized.as_bytes()),
+            Err(BusError::Invalid(_))
+        ));
+        let mut state = HostState {
+            max_read_bytes: 2,
+            ..HostState::default()
+        };
+        let uri = "localhost://Users/self/range.bin";
+        state.policy.push((uri.into(), vec!["read".into()]));
+        state
+            .objects
+            .insert(uri.into(), StubObject::new(b"012345".to_vec()));
+        let grant = request_grant(&mut state, uri.into(), vec!["read".into()]).unwrap();
+        let request = InvokeRequest {
+            resource: uri.into(),
+            operation: "read".into(),
+            grant: Some(grant.id),
+            params: br#"{"offset":0,"length":3}"#.to_vec(),
+        };
+        assert!(matches!(
+            start_read(&mut state, request, false),
+            Err(BusError::Invalid(_))
+        ));
+    }
 
     #[test]
     fn ranged_window_revision_acceptance() {

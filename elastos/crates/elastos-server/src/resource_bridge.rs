@@ -3365,10 +3365,49 @@ fn protected_principal_root_resource_response(
                 .get("check_revision")
                 .and_then(|value| value.as_bool())
                 == Some(true);
-            // v2 sets `check_revision`. The cap is `length`, one past the
-            // guest's cap. A v1 window is `length` too, and a larger object
-            // is still read and sliced. The bound comes from the object's
-            // head and tail. Over that cap, the body stays unread.
+            if ranged {
+                let Some(len) =
+                    length.filter(|len| (1..=WHOLE_OBJECT_RANGED_MAX_BYTES).contains(len))
+                else {
+                    return Some(provider_error_result(
+                        "invalid",
+                        "length is outside 1..=16 MiB",
+                    ));
+                };
+                if request
+                    .get("offset")
+                    .is_some_and(|value| !value.is_null() && value.as_u64().is_none())
+                {
+                    return Some(provider_error_result("invalid", "offset is not a u64"));
+                }
+                if offset.unwrap_or(0).checked_add(len).is_none() {
+                    return Some(provider_error_result("invalid", "offset + length overflow"));
+                }
+            }
+            let check_whole_object_bound = || {
+                let bound = crate::auth::principal_root_object_content_bound(
+                    data_dir,
+                    principal_id,
+                    &localhost_root,
+                    &rooted,
+                    &path,
+                    Some(protection.data_key_id.as_str()),
+                )
+                .map_err(|err| provider_error_result("read_failed", &err.to_string()))?;
+                if bound > WHOLE_OBJECT_RANGED_MAX_BYTES {
+                    return Err(provider_error_result(
+                        "invalid",
+                        WHOLE_OBJECT_RANGED_LIMIT_MSG,
+                    ));
+                }
+                Ok(())
+            };
+            if ranged {
+                if let Err(response) = check_whole_object_bound() {
+                    return Some(response);
+                }
+            }
+            // Legacy checked reads retain their whole-response cap.
             if check_revision && !ranged {
                 if let Some(length) = length {
                     let bound = match crate::auth::principal_root_object_content_bound(
@@ -3402,6 +3441,12 @@ fn protected_principal_root_resource_response(
                 Ok(bytes) => bytes,
                 Err(err) => return Some(provider_error_result("read_failed", &err.to_string())),
             };
+            if ranged && bytes.len() as u64 > WHOLE_OBJECT_RANGED_MAX_BYTES {
+                return Some(provider_error_result(
+                    "invalid",
+                    WHOLE_OBJECT_RANGED_LIMIT_MSG,
+                ));
+            }
             // `length` is one past the guest's cap. The pre-check let the tag
             // and a byte of padding through. The plaintext stops at the cap.
             if let Some(asked) = length.filter(|_| check_revision && !ranged) {
@@ -3417,30 +3462,45 @@ fn protected_principal_root_resource_response(
                 crate::auth::principal_root_object_revision(principal_id, &rooted, &bytes);
             // A v2 read sets this. The object is read again. A change between
             // the two reads is a conflict, so the call ends as an error.
-            if check_revision {
+            let bytes = if check_revision {
+                drop(bytes);
                 #[cfg(test)]
                 run_read_revision_gap(data_dir);
-                let again = match crate::auth::read_principal_root_object(
+                if ranged {
+                    if let Err(response) = check_whole_object_bound() {
+                        return Some(response);
+                    }
+                }
+                let bytes = match crate::auth::read_principal_root_object(
                     data_dir,
                     principal_id,
                     &localhost_root,
                     &rooted,
                     &path,
                 ) {
-                    Ok(again) => again,
+                    Ok(bytes) => bytes,
                     Err(err) => {
                         return Some(provider_error_result("read_failed", &err.to_string()))
                     }
                 };
-                let again_revision =
-                    crate::auth::principal_root_object_revision(principal_id, &rooted, &again);
-                if again != bytes || again_revision != revision {
+                if ranged && bytes.len() as u64 > WHOLE_OBJECT_RANGED_MAX_BYTES {
+                    return Some(provider_error_result(
+                        "invalid",
+                        WHOLE_OBJECT_RANGED_LIMIT_MSG,
+                    ));
+                }
+                if crate::auth::principal_root_object_revision(principal_id, &rooted, &bytes)
+                    != revision
+                {
                     return Some(provider_error_result(
                         "revision_conflict",
                         "the object changed during the read",
                     ));
                 }
-            }
+                bytes
+            } else {
+                bytes
+            };
             if request
                 .get("if_revision")
                 .and_then(|v| v.as_str())
@@ -3711,7 +3771,11 @@ fn read_content_value(bytes: &[u8], binary: bool) -> serde_json::Value {
     }
 }
 
-fn apply_read_window(bytes: Vec<u8>, offset: Option<u64>, length: Option<u64>) -> Vec<u8> {
+const WHOLE_OBJECT_RANGED_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const WHOLE_OBJECT_RANGED_LIMIT_MSG: &str =
+    "ranged read of a whole-object store is limited to 16 MiB until a chunked format exists";
+
+fn apply_read_window(mut bytes: Vec<u8>, offset: Option<u64>, length: Option<u64>) -> Vec<u8> {
     let start = usize::try_from(offset.unwrap_or(0)).unwrap_or(usize::MAX);
     if start >= bytes.len() {
         return Vec::new();
@@ -3722,7 +3786,12 @@ fn apply_read_window(bytes: Vec<u8>, offset: Option<u64>, length: Option<u64>) -
             .min(bytes.len()),
         None => bytes.len(),
     };
-    bytes[start..end].to_vec()
+    if start == 0 && end == bytes.len() {
+        return bytes;
+    }
+    bytes.truncate(end);
+    bytes.drain(..start);
+    bytes
 }
 
 fn provider_ok_result(data: serde_json::Value) -> serde_json::Value {
@@ -11063,6 +11132,75 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(stale["response"]["result"]["code"], "stale_revision");
             assert!(stale["response"]["result"].get("data").is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ranged_whole_object_limit_before_open() {
+        let (temp, ctx, uri) = journal_context("person:local:journal-owner");
+        let path = journal_path(&temp, &uri);
+        crate::auth::write_principal_root_object(
+            temp.path(),
+            "person:local:journal-owner",
+            &crate::auth::principal_localhost_root("person:local:journal-owner"),
+            &uri,
+            &path,
+            &vec![b'x'; 16 * 1024 * 1024 + 17],
+        )
+        .unwrap();
+        for checked in [false, true] {
+            let token = bridge_token(&ctx, &uri, Action::Read);
+            let mut line: serde_json::Value =
+                serde_json::from_str(&journal_read_line(91, JOURNAL_SELF_URI, token)).unwrap();
+            line["request"]["body"] =
+                serde_json::json!({"ranged":true,"check_revision":checked,"offset":4,"length":3});
+            let read = handle_request(&line.to_string(), &Some(ctx.clone()))
+                .await
+                .unwrap();
+            assert_eq!(read["response"]["result"]["code"], "invalid", "{read}");
+            assert_eq!(read["response"]["result"]["message"],
+                "ranged read of a whole-object store is limited to 16 MiB until a chunked format exists");
+            assert!(crate::auth::principal_root_object_opens(temp.path()).is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ranged_invalid_bounds_before_open() {
+        let (temp, ctx, uri) = journal_context("person:local:journal-owner");
+        for (body, message) in [
+            (
+                serde_json::json!({"ranged":true,"length":0}),
+                "length is outside 1..=16 MiB",
+            ),
+            (
+                serde_json::json!({"ranged":true,"length":16777217}),
+                "length is outside 1..=16 MiB",
+            ),
+            (
+                serde_json::json!({"ranged":true}),
+                "length is outside 1..=16 MiB",
+            ),
+            (
+                serde_json::json!({"ranged":true,"offset":u64::MAX,"length":1}),
+                "offset + length overflow",
+            ),
+            (
+                serde_json::json!({"ranged":true,"offset":"bad","length":1}),
+                "offset is not a u64",
+            ),
+        ] {
+            let token = bridge_token(&ctx, &uri, Action::Read);
+            let mut line: serde_json::Value =
+                serde_json::from_str(&journal_read_line(92, JOURNAL_SELF_URI, token)).unwrap();
+            line["request"]["body"] = body;
+            let read = handle_request(&line.to_string(), &Some(ctx.clone()))
+                .await
+                .unwrap();
+            assert_eq!(read["response"]["result"]["code"], "invalid", "{read}");
+            assert_eq!(read["response"]["result"]["message"], message);
+            assert!(crate::auth::principal_root_object_opens(temp.path()).is_empty());
         }
     }
 
