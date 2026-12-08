@@ -4,17 +4,22 @@
 //! Test controls, sent as `message` events, so one guest covers each ending:
 //! - `linger`: after the close, wait instead of returning;
 //! - `fail-on-stop`: after the close, return an error;
-//! - `return-now`: return at once, before any close.
+//! - `return-now`: return at once, before any close;
+//! - `report-cleanup`: after the close, draw how many times cleanup ran;
+//! - `panic`: take a grant on `stub:resident-session`, then panic. The release
+//!   build has panic = "abort", so this is a trap with no cleanup.
 //!
 //! `stop-requested` is ignored: closing the stream is the one way to stop.
+//! The loop and its cleanup are the capsule kit's (`v2::resident`).
 
 wit_bindgen::generate!({ path: "../../wit", world: "product-capsule-v2" });
 
+use capsule_kit_guest::v2::resident::{self, Ended, Flow};
 use capsule_kit_guest::v2::Transport;
 
 use elastos::bus::types::{BusError, Event};
 use elastos::bus::ui::{Block, Span};
-use elastos::bus::{clock, ui};
+use elastos::bus::{capabilities, clock, ui};
 
 capsule_kit_guest::v2_error_conversions!(BusError);
 
@@ -36,25 +41,68 @@ async fn draw(text: &str) -> Result<(), BusError> {
         .map_err(Into::into)
 }
 
-impl exports::elastos::bus::lifecycle::Guest for Resident {
-    async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        let (mut seen, mut linger, mut fail) = (0u32, false, false);
-        while let Some(event) = events.next().await {
-            match event {
-                Event::Message(bytes) if bytes == b"linger" => linger = true,
-                Event::Message(bytes) if bytes == b"fail-on-stop" => fail = true,
-                Event::Message(bytes) if bytes == b"return-now" => return Ok(()),
-                Event::StopRequested | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}
-                Event::UserInput(bytes) | Event::Message(bytes) => {
-                    seen += 1;
-                    draw(&format!("event {seen}: {} bytes", bytes.len())).await?;
-                }
+/// The host's events stream, for the kit's loop.
+struct Stream(wit_bindgen::StreamReader<Event>);
+
+impl resident::Events for Stream {
+    type Event = Event;
+    async fn next(&mut self) -> Option<Event> {
+        self.0.next().await
+    }
+}
+
+/// What one session keeps: its count and the test controls it was sent.
+#[derive(Default)]
+struct Session {
+    seen: u32,
+    linger: bool,
+    fail: bool,
+    report: bool,
+    cleanups: u32,
+}
+
+impl resident::Resident for Session {
+    type Event = Event;
+    async fn handle(&mut self, event: Event) -> Result<Flow, capsule_kit_guest::v2::BusError> {
+        match event {
+            Event::Message(bytes) if bytes == b"linger" => self.linger = true,
+            Event::Message(bytes) if bytes == b"fail-on-stop" => self.fail = true,
+            Event::Message(bytes) if bytes == b"report-cleanup" => self.report = true,
+            Event::Message(bytes) if bytes == b"return-now" => return Ok(Flow::Return),
+            Event::Message(bytes) if bytes == b"panic" => {
+                let (resource, actions) = ("stub:resident-session", vec!["read".to_string()]);
+                capabilities::request(resource.into(), actions, "held across a panic".into())
+                    .await?;
+                panic!("asked to panic while holding a grant");
+            }
+            Event::StopRequested | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}
+            Event::UserInput(bytes) | Event::Message(bytes) => {
+                self.seen += 1;
+                draw(&format!("event {}: {} bytes", self.seen, bytes.len())).await?;
             }
         }
-        if linger {
+        Ok(Flow::Continue)
+    }
+
+    fn cleanup(&mut self) {
+        self.seen = 0;
+        self.cleanups += 1;
+    }
+}
+
+impl exports::elastos::bus::lifecycle::Guest for Resident {
+    async fn run(events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
+        let mut session = Session::default();
+        if resident::run(Stream(events), &mut session).await? == Ended::Returned {
+            return Ok(());
+        }
+        if session.report {
+            draw(&format!("cleanup ran {} time(s)", session.cleanups)).await?;
+        }
+        if session.linger {
             clock::sleep_until_ms(u64::MAX).await;
         }
-        if fail {
+        if session.fail {
             return Err(BusError::Internal("asked to fail when stopped".to_string()));
         }
         Ok(())

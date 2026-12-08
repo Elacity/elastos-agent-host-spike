@@ -107,3 +107,6 @@ macro_rules! v2_error_conversions {
         }
     };
 }
+
+/// The resident loop: events until the host closes them, then one cleanup.
+pub mod resident;

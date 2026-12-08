@@ -118,10 +118,28 @@ CASES = [
         [("lifecycle", "a_guest_that_returns_before_the_close_is_recorded_as_returned")],
     ),
     (
+        "a trapped guest is recorded as a clean stop",
+        "host/src/run.rs",
+        [("    Ending::Trapped(format!(\"{error:#}\"))\n", "    Ending::Stopped\n")],
+        [("lifecycle", "an_abort_style_guest_panic_is_a_named_internal_failure_and_releases_its_session")],
+    ),
+    (
+        "a trapped guest keeps its session",
+        "host/src/run.rs",
+        [("        release_session(&mut state);\n", "")],
+        [("lifecycle", "an_abort_style_guest_panic_is_a_named_internal_failure_and_releases_its_session")],
+    ),
+    (
         "the guest stops on stop-requested",
         "guests/resident/src/lib.rs",
-        [("                Event::StopRequested | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}", "                Event::StopRequested => return Ok(()),\n                Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}")],
+        [("            Event::StopRequested | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}", "            Event::StopRequested => return Ok(Flow::Return),\n            Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}")],
         [("lifecycle", "stop_requested_adds_nothing_the_close_cannot_do")],
+    ),
+    (
+        "the kit loop never runs the cleanup",
+        "../capsule-kit/guest/src/v2/resident.rs",
+        [("        self.0.cleanup();\n", "")],
+        [("lifecycle", "closing_the_stream_runs_the_resident_cleanup_once_within_the_grace_period")],
     ),
     (
         "a trap during instantiation is returned as a bare error",
@@ -324,7 +342,8 @@ CASES = [
 
 def build(relative):
     # kit.build stops the run unless Cargo compiled the crate of the mutant in place.
-    if relative.startswith("guests/") or relative == KIT_V2:
+    # The capsule kit's guest crate is built into the resident guest.
+    if relative.startswith(("guests/", "../capsule-kit/")):
         kit.build(["cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown", *GUESTS], ROOT)
     else:
         kit.build(["cargo", "test", "--locked", "-p", "bus2-host", "--no-run"], ROOT)
