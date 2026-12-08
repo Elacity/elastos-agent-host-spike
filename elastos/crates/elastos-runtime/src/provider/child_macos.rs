@@ -97,6 +97,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         &spec.declared.helpers,
         &spec.declared.tcp_connect,
         &spec.declared.tcp_listen,
+        false,
     ));
     let args: Vec<&CStr> = spec.args.iter().map(CString::as_c_str).collect();
     let engine = os_entry::macos_sandbox_command(

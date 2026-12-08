@@ -95,7 +95,8 @@ extern char **environ;
 int main(int n, char **v) {
  if(n==1) { char b; return read(0,&b,1)==0 && write(1,"ok",2)==2 ? 0 : 118; }
  if(v[1][0]=='x') { posix_spawn_file_actions_t f; posix_spawn_file_actions_init(&f); posix_spawn_file_actions_addopen(&f,0,"/dev/null",O_RDONLY,0); posix_spawn_file_actions_addopen(&f,1,"/dev/null",O_WRONLY,0); pid_t p; char *args[]={v[2],0}; if(posix_spawn(&p,v[2],&f,0,args,environ)) return 111; siginfo_t info={0}; if(waitid(P_PID,p,&info,WEXITED)) return 113; return info.si_code==CLD_EXITED?info.si_status:113; }
- if(v[1][0]=='l' || v[1][0]=='b' || v[1][0]=='a' || v[1][0]=='z') { int s=socket(AF_INET,SOCK_STREAM,0); struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_addr.s_addr=htonl(v[1][0]=='a'?INADDR_ANY:INADDR_LOOPBACK); a.sin_port=htons(v[1][0]=='z'?0:atoi(v[2])); if(s<0 || bind(s,(void*)&a,sizeof(a)) || listen(s,1)) return 120; if(v[1][0]=='l') { alarm(3); int c=accept(s,0,0); return c>=0?0:121; } return 0; }
+ if(v[1][0]=='l') { alarm(3); int c=accept(3,0,0); return c>=0?0:121; }
+ if(v[1][0]=='b' || v[1][0]=='a' || v[1][0]=='z') { int s=socket(AF_INET,SOCK_STREAM,0); struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_addr.s_addr=htonl(v[1][0]=='a'?INADDR_ANY:INADDR_LOOPBACK); a.sin_port=htons(v[1][0]=='z'?0:atoi(v[2])); if(s<0 || bind(s,(void*)&a,sizeof(a)) || listen(s,1)) return 120; return 0; }
  if(v[1][0]=='n') { int s=socket(AF_INET,SOCK_STREAM,0); struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_addr.s_addr=htonl(INADDR_LOOPBACK); a.sin_port=htons(atoi(v[2])); return s>=0 && connect(s,(void*)&a,sizeof(a))==0 ? 0 : 119; }
  int f=open(v[2],v[1][0]=='w'?O_WRONLY|O_CREAT:O_RDONLY,0600);
  if(f<0) return 114;
@@ -172,16 +173,10 @@ int main(int n, char **v) {
                 (p.confinement, p.plan)
             })
         };
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            let file = std::fs::File::open(&probe).unwrap();
-            super::super::landlock_plan::with_interpreter_fd(file.as_raw_fd(), render)
-        }
-        #[cfg(target_os = "macos")]
         render()
     };
     let (confinement, plan) = build(&roots, &declared).unwrap();
+    assert!(!confinement.seatbelt.contains("network-bind"));
     #[cfg(target_os = "macos")]
     for suffix in ["coords.json", "coords.tmp", "startup.lock"] {
         assert!(confinement
@@ -275,6 +270,21 @@ int main(int n, char **v) {
                 .arg(&probe)
                 .arg(mode)
                 .arg(path);
+            let listener = (mode == "l").then(|| {
+                std::net::TcpListener::bind(format!("127.0.0.1:{}", path.display())).unwrap()
+            });
+            if let Some(listener) = &listener {
+                use std::os::{fd::AsRawFd, unix::process::CommandExt};
+                let fd = listener.as_raw_fd();
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
             let mut child = cmd.spawn().unwrap();
             if mode == "l" {
                 for _ in 0..100 {
@@ -349,12 +359,13 @@ int main(int n, char **v) {
             assert_eq!(run("n", Path::new(&ports[2].to_string())), Some(119));
             drop(listeners);
             for port in &ports[..2] {
-                assert_eq!(run("b", Path::new(&port.to_string())), Some(0));
+                assert_eq!(run("b", Path::new(&port.to_string())), Some(120));
                 assert_eq!(run("a", Path::new(&port.to_string())), Some(120));
                 assert_eq!(run("l", Path::new(&port.to_string())), Some(0));
             }
             assert_eq!(run("z", Path::new(&ports[0].to_string())), Some(120));
             assert_eq!(run("b", Path::new(&ports[2].to_string())), Some(120));
+            assert_eq!(run("l", Path::new(&ports[2].to_string())), Some(121));
         }
     }
     let saved_listen = declared.tcp_listen.clone();
@@ -424,4 +435,85 @@ fn input_copy(i: &super::IpfsPlanInput) -> super::IpfsPlanInput {
         api_port: i.api_port,
         gateway_port: i.gateway_port,
     }
+}
+
+#[test]
+fn ipfs_coord_path_requires_an_owned_file_or_absence() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("file");
+    let uid = unsafe { libc::geteuid() };
+    assert!(super::check_coord_path(&file, uid).is_ok());
+    std::fs::write(&file, b"coord").unwrap();
+    assert!(super::check_coord_path(&file, uid).is_ok());
+    assert!(super::check_coord_path(&file, uid.wrapping_add(1)).is_err());
+    assert!(super::check_coord_path(&file.join("coord"), uid).is_err());
+    assert!(super::check_coord_path(temp.path(), uid).is_err());
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(super::check_coord_path(&link, uid).is_err());
+}
+
+#[test]
+fn ipfs_coord_path_refuses_enotdir() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("file");
+    std::fs::write(&file, b"coord").unwrap();
+    assert!(super::check_coord_path(&file.join("coord"), unsafe { libc::geteuid() }).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ipfs_public_renderer_inspects_the_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().canonicalize().unwrap();
+    let repository = data.join("ipfs-repo");
+    std::fs::create_dir(&repository).unwrap();
+    let exe = data.join("static");
+    let mut elf = [0u8; 64];
+    elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    std::fs::write(&exe, elf).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let kubo = data.join("kubo");
+    std::fs::copy(&exe, &kubo).unwrap();
+    let input = super::IpfsPlanInput {
+        data_dir: data.clone(),
+        repository,
+        kubo: kubo.clone(),
+        api_port: 34567,
+        gateway_port: None,
+    };
+    let authority = rights::explicit_runtime_grant(RuntimeProviderId::Ipfs);
+    let render = |path: &Path| super::render_ipfs_plan(&input, &authority, path, 3);
+    let plan = render(&exe).unwrap();
+    assert!(plan
+        .plan
+        .rules
+        .iter()
+        .all(|r| r.0 != "LANDLOCK_LOADER_PATHS"));
+    let link = data.join("exe-link");
+    std::os::unix::fs::symlink(&exe, &link).unwrap();
+    assert!(render(&link).is_err());
+    assert!(render(&input.repository).is_err());
+    let plain = data.join("plain");
+    std::fs::write(&plain, [0u8; 64]).unwrap();
+    assert!(render(&plain).is_err());
+    // Dynamic Kubo requires a loader that a static provider plan does not hold.
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    let loader = if cfg!(target_arch = "aarch64") {
+        "/lib/ld-linux-aarch64.so.1"
+    } else {
+        "/lib64/ld-linux-x86-64.so.2"
+    };
+    let mut dynamic = elf.to_vec();
+    dynamic.resize(120, 0);
+    dynamic[64..68].copy_from_slice(&3u32.to_le_bytes());
+    dynamic[72..80].copy_from_slice(&120u64.to_le_bytes());
+    dynamic[96..104].copy_from_slice(&((loader.len() + 1) as u64).to_le_bytes());
+    dynamic.extend_from_slice(loader.as_bytes());
+    dynamic.push(0);
+    std::fs::write(&kubo, dynamic).unwrap();
+    assert!(render(&exe).is_err());
 }

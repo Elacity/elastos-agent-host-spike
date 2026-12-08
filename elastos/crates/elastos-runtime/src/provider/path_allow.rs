@@ -355,7 +355,9 @@ pub struct IpfsPlanInput {
 }
 
 /// Declaration only. Linux installation proves files and syscalls, with sockets
-/// denied. Slice 8 owns loopback netns, coord-file relocation, public swarm policy,
+/// denied. Runtime owns loopback listeners and passes sockets to providers;
+/// macOS permits inbound use only. Slice 8 owns relay wiring, coord-file relocation,
+/// public swarm policy,
 /// preselected ports (startup currently binds port zero), staging and idle signals.
 pub struct IpfsPlan {
     pub(super) confinement: HelperConfinement,
@@ -426,20 +428,25 @@ pub fn render_ipfs_plan(
         path: input.repository.clone(),
         write: true,
     }];
-    let (mut confinement, plan) = render_declared_with_helpers_and_plan(
-        provider,
-        &admitted,
-        &data,
-        &roots,
-        executable,
-        landlock_abi,
-        &bindings,
-    )?;
+    let render = || {
+        render_declared_with_helpers_and_plan(
+            provider,
+            &admitted,
+            &data,
+            &roots,
+            executable,
+            landlock_abi,
+            &bindings,
+        )
+    };
+    #[cfg(target_os = "linux")]
+    let (mut confinement, plan) =
+        super::landlock_plan::with_executable_interpreter_if_unset(executable, render)?;
+    #[cfg(not(target_os = "linux"))]
+    let (mut confinement, plan) = render()?;
     for suffix in ["coords.json", "coords.tmp", "startup.lock"] {
         let path = data.join(format!("{stem}-{suffix}"));
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
-            return Err("IPFS plan refuses a non-file coordination path".into());
-        }
+        check_coord_path(&path, current_user())?;
         if cfg!(target_os = "macos") {
             let i = confinement.metadata.len();
             confinement.seatbelt.push_str(&format!(
@@ -454,6 +461,15 @@ pub fn render_ipfs_plan(
         tcp_listen,
         tcp_connect: vec![input.api_port],
     })
+}
+
+fn check_coord_path(path: &Path, expected_uid: u32) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && m.uid() == expected_uid => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err("IPFS plan requires an owned regular coordination file".into()),
+        Err(e) => Err(format!("IPFS coordination path check failed: {e}")),
+    }
 }
 
 pub(super) fn render_with_plan(
@@ -499,6 +515,7 @@ pub(super) fn render_declared_with_helpers_and_plan(
             &bindings.helpers,
             &bindings.tcp_connect,
             &bindings.tcp_listen,
+            true,
         ));
     for path in declared
         .iter()

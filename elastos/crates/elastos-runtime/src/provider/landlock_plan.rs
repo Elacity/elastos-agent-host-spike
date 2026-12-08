@@ -168,12 +168,31 @@ pub(super) fn take_omitted_libraries() -> Vec<String> {
 /// Read `PT_INTERP` from this descriptor while `body` plans the loaders.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn with_interpreter_fd<T>(fd: i32, body: impl FnOnce() -> T) -> T {
-    INTERPRETER_FD.with(|slot| {
-        let previous = slot.replace(fd);
-        let result = body();
-        slot.set(previous);
-        result
-    })
+    struct Restore(i32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INTERPRETER_FD.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(INTERPRETER_FD.with(|slot| slot.replace(fd)));
+    body()
+}
+
+/// Public planners use the same held executable for ELF inspection and path rules.
+#[cfg(target_os = "linux")]
+pub(super) fn with_executable_interpreter_if_unset<T>(
+    exe: &Path,
+    body: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if INTERPRETER_FD.with(|slot| slot.get()) >= 0 {
+        return body();
+    }
+    let (info, held) = open_stat(exe, libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .map_err(|e| e.to_string())?;
+    if info.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err("provider executable must be a regular file".into());
+    }
+    with_interpreter_fd(held.as_raw_fd(), body)
 }
 
 /// The directory opened at the check. `build` takes it for `STORAGE_ROOT`.
@@ -2173,6 +2192,19 @@ mod tests {
             !body.contains("open_pinned_regular_file"),
             "the child does not reopen the planned file by name"
         );
+    }
+
+    #[test]
+    fn interpreter_scope_restores_after_nested_panic() {
+        let before = INTERPRETER_FD.with(|slot| slot.get());
+        with_interpreter_fd(41, || {
+            assert!(std::panic::catch_unwind(|| {
+                with_interpreter_fd(42, || panic!("scope restoration probe"));
+            })
+            .is_err());
+            assert_eq!(INTERPRETER_FD.with(|slot| slot.get()), 41);
+        });
+        assert_eq!(INTERPRETER_FD.with(|slot| slot.get()), before);
     }
 
     #[cfg(unix)]
