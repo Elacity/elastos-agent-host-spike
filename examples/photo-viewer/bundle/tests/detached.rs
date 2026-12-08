@@ -103,6 +103,76 @@ fn detached_claim_verifies_packed_cid_and_refuses_changed_bundle() {
 }
 
 #[test]
+fn detached_claim_is_bound_to_this_bundle_cid() {
+    let f = Fixture::new();
+    f.sign();
+    let packed = f.root.join("packed");
+    let cid = closure_cid(&packed).unwrap().0;
+    let before = list_closure(&packed).unwrap();
+    // A second, validly signed bundle with different bytes and so another CID.
+    std::fs::create_dir(f.root.join("source2")).unwrap();
+    std::fs::copy(
+        f.root.join("source/capsule.json"),
+        f.root.join("source2/capsule.json"),
+    )
+    .unwrap();
+    std::fs::write(f.root.join("source2/x.wasm"), b"\0asm\x01").unwrap();
+    f.ok(&["pack", "source2", "packed2"]);
+    f.ok(&["sign", "packed2", "--key", "key", "--out", "claim2"]);
+    let cid2 = closure_cid(&f.root.join("packed2")).unwrap().0;
+    assert_ne!(cid2, cid);
+    let out = f.ok(&["verify", "packed2", "claim2"]);
+    assert_eq!(String::from_utf8(out).unwrap().trim(), cid2);
+    // 1. The unchanged first bundle refuses the second bundle's valid claim.
+    f.refuses(&["verify", "packed", "claim2"], "cid_mismatch");
+    let other = SignedClaim::parse(&std::fs::read(f.root.join("claim2")).unwrap()).unwrap();
+    other.verify().unwrap();
+    assert_eq!(other.claim.cid, cid2);
+    assert_eq!(
+        verify_bundle_claim(&packed, &f.root.join("claim2"))
+            .unwrap_err()
+            .code(),
+        "cid_mismatch"
+    );
+    // 2. This bundle's claim with a tampered signature.
+    let mut signed = SignedClaim::parse(&std::fs::read(f.root.join("claim")).unwrap()).unwrap();
+    assert_eq!(signed.claim.cid, cid);
+    let flipped = if signed.signature.starts_with('0') {
+        "1"
+    } else {
+        "0"
+    };
+    signed.signature.replace_range(0..1, flipped);
+    std::fs::write(f.root.join("bad-signature"), signed.to_bytes()).unwrap();
+    f.refuses(&["verify", "packed", "bad-signature"], "signature_invalid");
+    // 3. A validly signed claim for this CID whose fields disagree with capsule.json.
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+    for (field, value) in [("name", "y"), ("version", "1.0.1"), ("role", "viewer")] {
+        let mut claim = Claim {
+            cid: cid.clone(),
+            name: "x".into(),
+            version: "1.0.0".into(),
+            role: "app".into(),
+            publisher_did: sign::did(&key),
+        };
+        match field {
+            "name" => claim.name = value.into(),
+            "version" => claim.version = value.into(),
+            _ => claim.role = value.into(),
+        }
+        std::fs::write(f.root.join("wrong-manifest"), claim.sign(&key).to_bytes()).unwrap();
+        f.refuses(
+            &["verify", "packed", "wrong-manifest"],
+            "claim_manifest_mismatch",
+        );
+    }
+    // The first bundle was never changed, and its own claim still verifies.
+    assert_eq!(list_closure(&packed).unwrap(), before);
+    let out = f.ok(&["verify", "packed", "claim"]);
+    assert_eq!(String::from_utf8(out).unwrap().trim(), cid);
+}
+
+#[test]
 fn detached_io_refuses_links_special_files_and_oversized_inputs() {
     use std::os::unix::fs::symlink;
     let f = Fixture::new();
