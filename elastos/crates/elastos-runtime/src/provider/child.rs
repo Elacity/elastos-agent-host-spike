@@ -40,7 +40,7 @@ impl Declared {
         if (!exec && !self.helpers.is_empty()) || !bounded || self.tcp_connect.contains(&0) {
             return Err("child start refused: at most 8 helpers under bound-executable and 8 nonzero TCP ports".into());
         }
-        if !cfg!(target_os = "macos") && self.tcp_connect.len() > 1 {
+        if cfg!(target_os = "linux") && self.tcp_connect.len() > 1 {
             return Err("child start refused: Linux local-service relay supports at most 1 declared TCP port".into());
         }
         for helper in &self.helpers {

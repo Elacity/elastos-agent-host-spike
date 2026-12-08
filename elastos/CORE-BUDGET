@@ -148,4 +148,7 @@
 # +149: SEC-CON slice 6b adds declared Unix sockets, ABI 9 exact-socket rules and verified Linux netns; measured with scripts/core-size.py on 8 Dec 2026.
 # +5: SEC-CON slice 6b round 2 extracts parent netns refusal for direct tests; measured 15,199 (slice total +154).
 # +26: SEC-CON 6b round 3 replaces ABI-9 paths with a bounded Runtime relay; measured 15,225 (slice total +180).
-15225
+# +17: SEC-CON 6b round 4 passes each relay EOF on as a write shutdown and checks hangup only after the child's bytes drain; measured 15,242 (slice total +197).
+# +2: round 4b shuts the child's read side when the service stops taking bytes, so its writes fail with EPIPE; measured 15,244 (slice total +199).
+# +9: round 4c drains bytes an exited child queued (bounded to 2 s) when its end has hung up; measured 15,253 (slice total +208).
+15253
