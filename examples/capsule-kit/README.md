@@ -36,3 +36,12 @@ the same gate to refuse it. The full viewer gate calls that same hash command be
 
 A6 and A7 stay where their one source already is: the bundle tool and the Bus v2 proof are each the only copy,
 used directly, so nothing moved.
+
+`scripts/build_input.py` provides the offline input verifier for the next kit builder (Python 3.11+).
+Import `verify(spec, root, rustc_verbose, target)` with the selected compiler's verbose output and target;
+it returns `None` or raises `Refusal` with a stable reason. Keep the spec outside the clean source repo.
+The strict spec has `compiler: {release, commit_hash}`, `target`, `platform` (compiler host),
+`source_closure: [{path, sha256}]` (sorted, unique, every tracked file), and
+`dependencies: {lockfile, sha256, packages}`. `packages` contains the exact Cargo.lock package tables,
+including transitive dependencies. Files are regular, symlink-free and limited to 16 MiB each.
+Run its tests with `python3 -I -B -m unittest discover -s examples/capsule-kit/scripts -p build_input_test.py`.
