@@ -10,14 +10,30 @@
 
 wit_bindgen::generate!({ path: "../../wit", world: "product-capsule-v2" });
 
+use capsule_kit_guest::v2::Transport;
+
 use elastos::bus::types::{BusError, Event};
 use elastos::bus::ui::{Block, Span};
 use elastos::bus::{clock, ui};
 
+capsule_kit_guest::v2_error_conversions!(BusError);
+
 struct Resident;
+struct UiTransport;
+
+impl Transport for UiTransport {
+    type Request = Vec<Block>;
+    type Response = ();
+    async fn call(&mut self, document: Vec<Block>) -> Result<(), capsule_kit_guest::v2::BusError> {
+        ui::present(document).await.map_err(Into::into)
+    }
+}
 
 async fn draw(text: &str) -> Result<(), BusError> {
-    ui::present(vec![Block::Paragraph(vec![Span::Plain(text.to_string())])]).await
+    UiTransport
+        .call(vec![Block::Paragraph(vec![Span::Plain(text.to_string())])])
+        .await
+        .map_err(Into::into)
 }
 
 impl exports::elastos::bus::lifecycle::Guest for Resident {
@@ -46,3 +62,27 @@ impl exports::elastos::bus::lifecycle::Guest for Resident {
 }
 
 export!(Resident);
+
+#[cfg(test)]
+mod tests {
+    use super::BusError;
+
+    #[test]
+    fn generated_errors_preserve_identity_and_reason() {
+        let variants = [
+            BusError::Denied,
+            BusError::NotFound,
+            BusError::Invalid,
+            BusError::Unavailable,
+            BusError::Timeout,
+            BusError::Conflict,
+            BusError::Internal,
+        ];
+        for variant in variants {
+            let original = variant("the selected object changed".into());
+            let expected = format!("{original:?}");
+            let shared = capsule_kit_guest::v2::BusError::from(original);
+            assert_eq!(format!("{:?}", BusError::from(shared)), expected);
+        }
+    }
+}

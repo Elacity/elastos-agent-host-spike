@@ -22,6 +22,9 @@ pub mod list;
 pub mod text;
 pub mod uri;
 
+/// Shared Bus v2 transport and errors, independent of generated bindings.
+pub mod v2;
+
 #[cfg(feature = "bus")]
 pub mod bus;
 #[cfg(feature = "bus")]
@@ -32,7 +35,7 @@ pub use bus::{Bus, BusFailure, CallError, InvokeReply};
 #[cfg(feature = "bus")]
 pub use read::{grant, read_at, read_bounded, read_counted, App, Refusal, READ_CHUNK_BYTES};
 
-#[cfg(any(test, feature = "fake"))]
+#[cfg(all(feature = "bus", any(test, feature = "fake")))]
 pub mod fake;
 
 /// The bindings of the `product-capsule-v1` world, generated once here. A
@@ -54,5 +57,5 @@ pub mod wit {
 #[cfg(all(feature = "wit", target_arch = "wasm32"))]
 pub mod component;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bus"))]
 mod tests;
