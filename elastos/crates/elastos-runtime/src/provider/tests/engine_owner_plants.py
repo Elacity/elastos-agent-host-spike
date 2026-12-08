@@ -147,9 +147,15 @@ for name, access, mac_rule in [('exec',5,'process-exec file-read*'),('weight',4,
     extra = '''    let path = inputs.roots[0].0.ancestors().nth(3).unwrap().to_path_buf();
     held.push(Some(hold_directory_path(&path).unwrap())); file_pins.push(None);
     rules.push(PathRule("PLANT", path, ACCESS));
-    let planned = plan_loaders(RuntimeProviderId::Model, LoaderArch::host())?;'''.replace('ACCESS',str(access))
-    plant('provider-grant-'+name, R+'s3_f_provider_cannot_exec_read_signal_or_reap_its_runtime_engine', [edit(P+'landlock_plan.rs', '    let planned = plan_loaders(RuntimeProviderId::Model, LoaderArch::host())?;', extra)], hosts=('linux',))
+        let planned = plan_loaders(RuntimeProviderId::Model, LoaderArch::host())?;'''.replace('ACCESS',str(access))
+    plant('provider-grant-'+name, R+'s3_f_provider_cannot_exec_read_signal_or_reap_its_runtime_engine', [edit(P+'landlock_plan.rs', '        let planned = plan_loaders(RuntimeProviderId::Model, LoaderArch::host())?;', extra)], hosts=('linux',))
     plant('provider-grant-'+name, R+'s3_f_provider_cannot_exec_read_signal_or_reap_its_runtime_engine', [edit(P+'model_plan.rs', '        Ok(profile)', '        profile.push_str(&format!("(allow '+mac_rule+' (subpath {}))\\n", literal(self.roots[0].0.ancestors().nth(3).unwrap())?));\n        Ok(profile)')], hosts=('darwin',))
+# SEC-CON slice 3: the real model Init must observe policy denial when storage is absent.
+for host, source in [('darwin', 'model_plan.rs'), ('linux', 'landlock_plan.rs')]:
+    plant('model-journal-admission', 'provider::bridge::tests::seccon_s3_model_applied_policy_tracks_admitted_rights', [edit(P+source,
+        '        if admitted.admits("storage") {' if host == 'darwin' else '    if admitted.admits("storage") {',
+        '        if true || admitted.admits("storage") {' if host == 'darwin' else '    if true || admitted.admits("storage") {')], hosts=(host,))
+
 plant('provider-grant-signal', R+'s3_f_provider_cannot_exec_read_signal_or_reap_its_runtime_engine', [edit(P+'model_plan.rs', '        Ok(profile)', '        profile.push_str("(allow signal)\\n");\n        Ok(profile)')], hosts=('darwin',))
 
 plant('engine-filter-install', R+'s3_f_engine_weight_bind_and_separate_authority_probes', [edit(P+'preexec_installer.rs',

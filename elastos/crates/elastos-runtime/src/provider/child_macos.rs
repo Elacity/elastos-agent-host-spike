@@ -97,7 +97,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
             super::super::engine_plan::render_macos(authority, &inputs, &inputs.weight)?
         }
         None => match spec.model {
-            Some(inputs) => inputs.render(&binary)?,
+            Some(inputs) => inputs.render(&spec.admitted, &binary)?,
             None => {
                 super::super::macos_profile::render_macos_profile(spec.provider, &spec.admitted)
             }

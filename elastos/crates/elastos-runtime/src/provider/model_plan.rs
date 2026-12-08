@@ -3,7 +3,29 @@
 use super::bridge::ProviderConfig;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::os_entry::CheckedDirectory;
-#[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            test,
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+use super::rights::AdmittedRights;
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            test,
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 use std::collections::BTreeSet;
 use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -129,8 +151,22 @@ impl ModelInputs {
         }
         Ok(())
     }
-    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
-    pub(super) fn render(&self, binary: &Path) -> Result<String, String> {
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                test,
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    pub(super) fn render(
+        &self,
+        admitted: &AdmittedRights,
+        binary: &Path,
+    ) -> Result<String, String> {
         self.check()?;
         fn literal(path: &Path) -> Result<String, String> {
             let text = path
@@ -140,24 +176,26 @@ impl ModelInputs {
             Ok(format!("\"{text}\""))
         }
         let mut profile = String::from("(version 1)\n(deny default)\n(deny network*)\n(allow sysctl-read)\n(allow file-read-data (literal \"/\"))\n(allow file-read* (subpath \"/usr/lib\") (subpath \"/System/Library\") (literal \"/dev/urandom\") (literal \"/dev/null\"))\n(allow file-write-data (literal \"/dev/null\"))\n");
-        profile.push_str(&format!(
-            "(allow process-exec (literal {}))\n(allow file-read* (literal {}))\n",
-            literal(binary)?,
-            literal(binary)?
-        ));
-        for (index, (path, _, _)) in self.roots.iter().enumerate() {
-            let access = if index == 0 {
-                "file-read* file-write*"
-            } else {
-                "file-read*"
-            };
-            profile.push_str(&format!("(allow {access} (subpath {}))\n", literal(path)?));
-        }
         let mut ancestors = BTreeSet::new();
-        for (path, _, _) in &self.roots {
-            ancestors.extend(path.ancestors().skip(1));
+        if admitted.admits("bound-executable") {
+            profile.push_str(&format!(
+                "(allow process-exec (literal {}))\n(allow file-read* (literal {}))\n",
+                literal(binary)?,
+                literal(binary)?
+            ));
+            ancestors.extend(binary.ancestors().skip(1));
         }
-        ancestors.extend(binary.ancestors().skip(1));
+        if admitted.admits("storage") {
+            for (index, (path, _, _)) in self.roots.iter().enumerate() {
+                let access = if index == 0 {
+                    "file-read* file-write*"
+                } else {
+                    "file-read*"
+                };
+                profile.push_str(&format!("(allow {access} (subpath {}))\n", literal(path)?));
+                ancestors.extend(path.ancestors().skip(1));
+            }
+        }
         for path in ancestors {
             profile.push_str(&format!(
                 "(allow file-read-metadata (literal {}))\n",
@@ -178,6 +216,92 @@ impl ModelInputs {
 mod tests {
     use super::*;
 
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                test,
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    #[test]
+    fn seccon_s3_model_renderers_track_admitted_rights() {
+        use super::super::{rights, rights_table::RuntimeProviderId};
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().canonicalize().unwrap();
+        let config = ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"journal_dir":base.join("providers/model-provider/journal")}),
+            ..Default::default()
+        };
+        let inputs = ModelInputs::new(&config, vec![base.join("broker.sock")]).unwrap();
+        let binary = base.join("separate/bin/provider");
+        for (removed, storage, executable) in [
+            (None, true, true),
+            (Some("storage"), false, true),
+            (Some("bound-executable"), true, false),
+            (Some("gpu-only"), false, false),
+        ] {
+            let mut authority = rights::explicit_runtime_grant(RuntimeProviderId::Model);
+            authority.rights.retain(|right| {
+                if removed == Some("gpu-only") {
+                    right.id == "model-gpu"
+                } else {
+                    Some(right.id.as_str()) != removed
+                }
+            });
+            let admitted = rights::check_rights_against_runtime_templates(
+                RuntimeProviderId::Model,
+                &authority,
+                super::super::rights_table::RIGHTS,
+            )
+            .unwrap();
+            let profile = inputs.render(&admitted, &binary).unwrap();
+            assert_eq!(profile.contains("(allow process-exec"), executable);
+            assert_eq!(
+                profile.contains(&format!(
+                    "(allow file-read* (literal \"{}\"))",
+                    binary.display()
+                )),
+                executable
+            );
+            assert_eq!(
+                profile.contains(&format!(
+                    "(allow file-read-metadata (literal \"{}\"))",
+                    binary.parent().unwrap().display()
+                )),
+                executable
+            );
+            for (path, _, _) in &inputs.roots {
+                assert_eq!(
+                    profile.contains(&format!("(subpath \"{}\")", path.display())),
+                    storage
+                );
+                assert_eq!(
+                    profile.contains(&format!(
+                        "(allow file-read-metadata (literal \"{}\"))",
+                        path.parent().unwrap().display()
+                    )),
+                    storage
+                );
+            }
+            assert!(profile.contains("(allow network-outbound"));
+            let names = super::super::seccomp_list::declared_linux_names(
+                RuntimeProviderId::Model,
+                &admitted,
+            );
+            for name in ["rename", "renameat"] {
+                assert_eq!(names.contains(&name), storage);
+            }
+            for name in ["execve", "execveat"] {
+                assert_eq!(names.contains(&name), executable);
+            }
+        }
+    }
+
     #[test]
     fn r10_model_storage_ancestors_are_private_before_projection() {
         for existing in [false, true] {
@@ -197,9 +321,31 @@ mod tests {
             };
             let plan = ModelInputs::new(&config, vec![]).unwrap();
             plan.check().unwrap();
-            #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+            #[cfg(all(
+                not(elastos_unsupported_os_check),
+                any(
+                    target_os = "macos",
+                    all(
+                        test,
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
+                )
+            ))]
             {
-                let profile = plan.render(&base.join("model-provider")).unwrap();
+                let profile = plan
+                    .render(
+                        &super::super::rights::check_rights_against_runtime_templates(
+                            super::super::rights_table::RuntimeProviderId::Model,
+                            &super::super::rights::explicit_runtime_grant(
+                                super::super::rights_table::RuntimeProviderId::Model,
+                            ),
+                            super::super::rights_table::RIGHTS,
+                        )
+                        .unwrap(),
+                        &base.join("model-provider"),
+                    )
+                    .unwrap();
                 assert!(profile.contains("(subpath \"/System/Library\")"));
                 assert!(!profile.contains("(subpath \"/System\")"));
             }

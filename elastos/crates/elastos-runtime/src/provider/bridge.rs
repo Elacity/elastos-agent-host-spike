@@ -6420,6 +6420,152 @@ int main(void) {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn seccon_s3_model_applied_policy_tracks_admitted_rights() {
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().canonicalize().unwrap();
+        let journal = base.join("providers/model-provider/journal");
+        let config = ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"offers":[], "journal_dir":journal}),
+            ..Default::default()
+        };
+        let inputs = super::super::model_plan::ModelInputs::new(&config, vec![]).unwrap();
+        use sha2::{Digest, Sha256};
+        let projection = inputs.roots[1]
+            .0
+            .join(format!("{:x}.json", Sha256::digest(b"probe")));
+        std::fs::write(&projection, br#"{"schema":"elastos.model-offer-projection/v1","offer_id":"probe","engine_sha256":null,"weight_sha256":null}"#).unwrap();
+        let canary = journal.join("canary");
+        let source = base.join("rights-probe.c");
+        let binary = base.join("rights-probe");
+        // Report both failed effects through Init itself: an early admission
+        // refusal would hide an unconditional OS-policy grant from this test.
+        let c = r#"
+#include <unistd.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <errno.h>
+#include <string.h>
+static int denied(int error) { return error == EPERM || error == EACCES; }
+int main(void) {
+    char line[65536];
+    if (!fgets(line, sizeof line, stdin)) return 80;
+    int fd = open("@@PROJECTION@@", O_RDONLY), read_error = errno;
+    if (fd >= 0) close(fd);
+    int out = open("@@CANARY@@", O_WRONLY | O_TRUNC), write_error = errno;
+    if (out >= 0) { if (write(out, "written", 7) != 7) return 81; close(out); }
+    int bits = (fd < 0 && denied(read_error)) | ((out < 0 && denied(write_error)) << 1);
+    if (fd < 0 || out < 0) {
+        printf("{\"status\":\"error\",\"code\":\"rights\",\"message\":\"storage:%d:%d:%d\"}\n", bits, getpid(), getppid());
+        fflush(stdout);
+        /* The failed Init path owns termination and reaping. */
+        while (fgets(line, sizeof line, stdin)) {
+            if (strstr(line, "shutdown")) { puts("{\"status\":\"ok\"}"); fflush(stdout); return 0; }
+        }
+        return 0;
+    }
+    puts("{\"status\":\"ok\"}"); fflush(stdout);
+    while (fgets(line, sizeof line, stdin)) {
+        if (strstr(line, "shutdown")) { puts("{\"status\":\"ok\"}"); fflush(stdout); return 0; }
+        printf("{\"status\":\"ok\",\"data\":{\"pid\":%d,\"watcher\":%d}}\n", getpid(), getppid()); fflush(stdout);
+    }
+    return 0;
+}
+"#;
+        std::fs::write(
+            &source,
+            c.replace("@@PROJECTION@@", projection.to_str().unwrap())
+                .replace("@@CANARY@@", canary.to_str().unwrap()),
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["-O2"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        for removed in [None, Some("storage"), Some("bound-executable")] {
+            std::fs::write(&canary, b"untouched").unwrap();
+            let mut authority = committed_authority("model");
+            authority
+                .rights
+                .retain(|right| Some(right.id.as_str()) != removed);
+            let mut config = config.clone();
+            config.extra["runtime_provider_authority"] = serde_json::json!(authority);
+            #[cfg(target_os = "macos")]
+            let result =
+                ProviderBridge::spawn_confined_model(&CheckedExecutable::for_test(&binary), config)
+                    .await
+                    .map(|(bridge, _, _, _, _)| bridge);
+            #[cfg(target_os = "linux")]
+            let result = ProviderBridge::spawn_confined_model_linux(
+                &CheckedExecutable::for_test(&binary),
+                config,
+            )
+            .await
+            .map(|(bridge, _, _, _)| bridge);
+            if removed.is_none() {
+                let bridge = result.unwrap();
+                let response = bridge
+                    .request(ProviderRequest::Exists {
+                        path: String::new(),
+                        token: String::new(),
+                    })
+                    .await
+                    .unwrap();
+                let ProviderResponse::Ok { data } = response else {
+                    panic!("probe response")
+                };
+                let data = data.unwrap();
+                bridge.shutdown().await.unwrap();
+                assert_process_absent(&data["pid"].to_string());
+                #[cfg(target_os = "macos")]
+                assert_process_absent(&data["watcher"].to_string());
+                assert_eq!(std::fs::read(&canary).unwrap(), b"written");
+            } else {
+                let error = match result {
+                    Err(error) => error.to_string(),
+                    Ok(bridge) => {
+                        bridge.shutdown().await.unwrap();
+                        panic!("removed {removed:?} still grants authority")
+                    }
+                };
+                if removed == Some("storage") {
+                    let report = error
+                        .split("storage:3:")
+                        .nth(1)
+                        .expect("both storage effects must be denied by OS policy");
+                    let pids: Vec<_> = report.split(':').take(2).collect();
+                    assert_process_absent(pids[0]);
+                    #[cfg(target_os = "macos")]
+                    assert_process_absent(pids[1]);
+                } else {
+                    assert!(
+                        !error.contains("storage:"),
+                        "payload entered without executable authority: {error}"
+                    );
+                }
+                assert_eq!(std::fs::read(&canary).unwrap(), b"untouched");
+            }
+            let copies = base.join("provider-copies");
+            if copies.exists() {
+                assert_eq!(
+                    std::fs::read_dir(copies).unwrap().count(),
+                    0,
+                    "failed or stopped model retained an executable copy"
+                );
+            }
+        }
+    }
+
     // === Slice 10: spawn_confined and Confined ===
 
     fn committed_authority(name: &str) -> ProviderAuthority {

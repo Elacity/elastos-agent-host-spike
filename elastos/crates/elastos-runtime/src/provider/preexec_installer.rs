@@ -674,6 +674,35 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn seccon_s3_gpu_only_model_prepares_empty_rules_without_storage_or_fds() {
+        use super::super::super::{bridge::ProviderConfig, model_plan::ModelInputs, rights};
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().canonicalize().unwrap();
+        let config = ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"journal_dir":base.join("providers/model-provider/journal")}),
+            ..Default::default()
+        };
+        let inputs = ModelInputs::new(&config, vec![]).unwrap();
+        let mut authority = rights::explicit_runtime_grant(RuntimeProviderId::Model);
+        authority.rights.retain(|right| right.id == "model-gpu");
+        let admitted = rights::check_rights_against_runtime_templates(
+            RuntimeProviderId::Model,
+            &authority,
+            super::super::super::rights_table::RIGHTS,
+        )
+        .unwrap();
+        let plan =
+            landlock_plan::build_model(&admitted, &inputs, &base.join("absent-executable"), 5)
+                .unwrap();
+        assert!(plan.rules.is_empty());
+        let prepared = assemble(RuntimeProviderId::Model, &admitted, plan).unwrap();
+        assert!(prepared.fds.is_empty());
+        prepared.confirm_storage_roots().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn r9_model_and_engine_directory_replacement_is_refused_before_fork() {
         use super::super::super::{engine_plan::EngineInputs, model_plan::ModelInputs};
         use std::os::unix::fs::MetadataExt;

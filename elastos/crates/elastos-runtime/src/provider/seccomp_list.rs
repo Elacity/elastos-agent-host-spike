@@ -65,7 +65,9 @@ pub(super) fn declared_linux_names(
         RuntimeProviderId::Wallet => names.extend(["rename", "renameat"]),
         RuntimeProviderId::Model => {
             names.extend(ENGINE_MODEL.split_whitespace());
-            names.extend(["rename", "renameat"]);
+            if admitted.rows().iter().any(|row| row.id == "storage") {
+                names.extend(["rename", "renameat"]);
+            }
         }
     }
     names

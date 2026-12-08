@@ -1084,7 +1084,7 @@ pub(super) fn build_engine(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn build_model(
     admitted: &AdmittedRights,
     inputs: &super::model_plan::ModelInputs,
@@ -1096,37 +1096,44 @@ pub(super) fn build_model(
     let mut rules = Vec::new();
     let mut held = Vec::new();
     let mut file_pins = Vec::new();
-    for (index, (path, dev, ino)) in inputs.roots.iter().enumerate() {
-        let fd = hold_directory_path(path).ok_or("model start refused: root unavailable")?;
-        let meta = std::fs::File::from(fd.try_clone().map_err(|error| error.to_string())?)
-            .metadata()
-            .map_err(|error| error.to_string())?;
-        use std::os::unix::fs::MetadataExt;
-        if (meta.dev(), meta.ino()) != (*dev, *ino) {
-            return Err("model start refused: root changed".into());
+    if admitted.admits("storage") {
+        for (index, (path, dev, ino)) in inputs.roots.iter().enumerate() {
+            let fd = hold_directory_path(path).ok_or("model start refused: root unavailable")?;
+            let meta = std::fs::File::from(fd.try_clone().map_err(|error| error.to_string())?)
+                .metadata()
+                .map_err(|error| error.to_string())?;
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != (*dev, *ino) {
+                return Err("model start refused: root changed".into());
+            }
+            rules.push(PathRule(
+                if index == 0 {
+                    "MODEL_JOURNAL"
+                } else {
+                    "MODEL_ADMITTED"
+                },
+                path.clone(),
+                if index == 0 { STORAGE } else { READ_FILE | 8 },
+            ));
+            held.push(Some(fd));
+            file_pins.push(Some((*dev, *ino)));
         }
-        rules.push(PathRule(
-            if index == 0 {
-                "MODEL_JOURNAL"
-            } else {
-                "MODEL_ADMITTED"
-            },
-            path.clone(),
-            if index == 0 { STORAGE } else { READ_FILE | 8 },
-        ));
-        held.push(Some(fd));
-        file_pins.push(Some((*dev, *ino)));
     }
-    rules.push(PathRule("PROVIDER_EXECUTABLE", executable.into(), BINARY));
-    held.push(Some(
-        hold_regular_nofollow(executable).ok_or("model start refused: executable unavailable")?,
-    ));
-    file_pins.push(None);
-    let planned = plan_loaders(RuntimeProviderId::Model, LoaderArch::host())?;
-    for file in planned.files {
-        file_pins.push(file.pinned.then_some((file.dev, file.ino)));
-        rules.push(PathRule("LANDLOCK_LOADER_PATHS", file.path, BINARY));
-        held.push(file.held);
+    let mut omitted_libraries = Vec::new();
+    if admitted.admits("bound-executable") {
+        rules.push(PathRule("PROVIDER_EXECUTABLE", executable.into(), BINARY));
+        held.push(Some(
+            hold_regular_nofollow(executable)
+                .ok_or("model start refused: executable unavailable")?,
+        ));
+        file_pins.push(None);
+        let planned = plan_loaders(RuntimeProviderId::Model, LoaderArch::host())?;
+        for file in planned.files {
+            file_pins.push(file.pinned.then_some((file.dev, file.ino)));
+            rules.push(PathRule("LANDLOCK_LOADER_PATHS", file.path, BINARY));
+            held.push(file.held);
+        }
+        omitted_libraries = planned.omitted;
     }
     let (root_dev, root_ino) = rules
         .iter()
@@ -1151,7 +1158,7 @@ pub(super) fn build_model(
         root_dev,
         root_ino,
         file_pins,
-        omitted_libraries: planned.omitted,
+        omitted_libraries,
         held,
     })
 }
@@ -1258,6 +1265,97 @@ pub(super) fn build_path_allow_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seccon_s3_model_landlock_tracks_admitted_rights() {
+        use super::super::{bridge::ProviderConfig, model_plan::ModelInputs, rights};
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().canonicalize().unwrap();
+        let config = ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"journal_dir":base.join("providers/model-provider/journal")}),
+            ..Default::default()
+        };
+        let inputs = ModelInputs::new(&config, vec![]).unwrap();
+        let binary = base.join("provider");
+        std::fs::write(&binary, b"probe").unwrap();
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                set_loader_fixture(None);
+            }
+        }
+        let _clear = Clear;
+        let arch = LoaderArch::host();
+        for musl in [false, true] {
+            let libraries = tempfile::tempdir().unwrap();
+            let loader = if musl {
+                musl_loader_name(arch)
+            } else {
+                loader_name(arch)
+            };
+            for name in [loader, "libc.so.6", "libgcc_s.so.1"] {
+                plant(libraries.path(), &format!("/lib/{name}"), 0o755);
+            }
+            set_loader_fixture(Some((libraries.path().into(), unsafe { libc::geteuid() })));
+            let elf = elf_file(Some(&format!("/lib/{loader}")));
+            for (removed, storage, executable) in [
+                (None, true, true),
+                (Some("storage"), false, true),
+                (Some("bound-executable"), true, false),
+                (Some("gpu-only"), false, false),
+            ] {
+                let mut authority = rights::explicit_runtime_grant(RuntimeProviderId::Model);
+                authority.rights.retain(|right| {
+                    if removed == Some("gpu-only") {
+                        right.id == "model-gpu"
+                    } else {
+                        Some(right.id.as_str()) != removed
+                    }
+                });
+                let admitted = rights::check_rights_against_runtime_templates(
+                    RuntimeProviderId::Model,
+                    &authority,
+                    super::super::rights_table::RIGHTS,
+                )
+                .unwrap();
+                let plan = with_interpreter_fd(elf.as_raw_fd(), || {
+                    build_model(&admitted, &inputs, &binary, 5)
+                })
+                .unwrap();
+                for (index, label) in ["MODEL_JOURNAL", "MODEL_ADMITTED"].iter().enumerate() {
+                    let rule = plan.rules.iter().find(|rule| rule.0 == *label);
+                    assert_eq!(rule.is_some(), storage);
+                    if let Some(rule) = rule {
+                        assert_eq!(rule.1, inputs.roots[index].0);
+                        assert_eq!(rule.2, if index == 0 { STORAGE } else { READ_FILE | 8 });
+                    }
+                }
+                assert_eq!(
+                    plan.rules
+                        .iter()
+                        .any(|rule| rule.0 == "PROVIDER_EXECUTABLE"),
+                    executable
+                );
+                assert_eq!(
+                    plan.rules
+                        .iter()
+                        .any(|rule| rule.0 == "LANDLOCK_LOADER_PATHS"),
+                    executable
+                );
+                assert_eq!(plan.rules.len(), plan.held.len());
+                assert_eq!(plan.rules.len(), plan.file_pins.len());
+                assert_eq!(plan.rules.len(), plan.root_dev.len());
+                assert_eq!(plan.rules.len(), plan.root_ino.len());
+                if !executable {
+                    assert!(plan.omitted_libraries.is_empty());
+                }
+                if !executable && !storage {
+                    assert!(plan.rules.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn slice1_provider_landlock_golden() {
