@@ -85,6 +85,8 @@ mod wasm_runtime {
 
     struct Bump;
 
+    // 16-byte aligned so an aligned offset is an aligned address (alignments above 16 are refused).
+    #[repr(align(16))]
     struct SharedHeap(UnsafeCell<[u8; HEAP_LEN]>);
 
     // The bump offset is atomic. Each successful allocation owns a disjoint range.
@@ -96,6 +98,9 @@ mod wasm_runtime {
     unsafe impl GlobalAlloc for Bump {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let align = layout.align().max(1);
+            if align > 16 {
+                return core::ptr::null_mut();
+            }
             let size = layout.size();
             let mut current = OFFSET.load(Ordering::Relaxed);
             loop {
