@@ -50,6 +50,7 @@ def run(spec_path, repo, work_dir, target, capsule_dir, *, key, out, bundle_cmd=
         require(isinstance(entry, str) and entry.endswith('.wasm') and
                 all(p.casefold() not in ('', '.', '..', 'capsule.json') for p in entry.split('/')) and
                 not any(unicodedata.category(c) == 'Cc' or c == '\\' for c in entry), 'invalid_entrypoint')
+        stage = 'output'
         tmp = Path(tempfile.mkdtemp(prefix='.release-', dir=out.parent))
         source, result = tmp / 'source', tmp / 'result'
         source.mkdir(); result.mkdir()
