@@ -7,6 +7,10 @@ import {signinFixture,installSigninProviders,evmAddress,bitcoinAddress} from './
 import {requireProductSmokePlaywright} from './product-smoke-browser.mjs';
 import {windowTestOptions} from './lib/walletconnect-window-resources.mjs';
 const pictures=process.env.WALLET_ROUND5_PICTURES;
+// System marks Add busy (aria-busy) from the press until its account list is
+// redrawn, and renderAccounts moves the button into the wallets list. A click
+// before then can land on a button being moved and never reach Home.
+const ADD_READY='#account-list .system-signin-wallets #wallet-signin-add:not([aria-busy])';
 async function shot(page,name){if(pictures){await mkdir(pictures,{recursive:true});await page.screenshot({path:join(pictures,name+'.png'),animations:'disabled'});}}
 for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(const kind of ['MetaMask','UniSat','WalletConnect'])test(`round5 new ${kind}: one Add signature, sign in and Remove in ${engine} at ${width}`,windowTestOptions(engine,30000),async()=>{
  const f=await signinFixture(),browser=await requireProductSmokePlaywright()[engine].launch({headless:true});
@@ -20,7 +24,7 @@ for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(cons
  const pair=async purpose=>{await page.locator('.signin-dialog[data-state=pairing]').waitFor();assert.equal((await page.locator('.signin-dialog').innerText()).match(/relay that can see this computer's internet address/g)?.length,1,'pairing shows the relay disclosure once');const bounds=await page.locator('.signin-dialog').boundingBox();assert(purpose==='signin'?bounds.height<=900:bounds.height<700,'QR dialog fits its content and the sign-in choices stay within the viewport');await shot(page,name+'-'+purpose+'-qr');await page.locator('iframe[title=WalletConnect]').evaluate(frame=>frame.contentWindow.postMessage('fixture-pair','*'));};
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);if(process.env.WALLET_ROUND5_BASELINE)assert(baselineLoads>0,'pinned baseline module was served');await page.evaluate(()=>{window.showFixtureApps();window.walletFixture.passkeyMode='pending';});
-  await system.getByRole('button',{name:'Add wallet',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();
+  await system.locator(ADD_READY).waitFor();await system.getByRole('button',{name:'Add wallet',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();
   assert.doesNotMatch(await wallet.locator('.signin-dialog').innerText(),/Not connected|\bConnected\b/i);
   if(kind==='WalletConnect'){assert.match(await wallet.locator('.signin-dialog').innerText(),/Rainbow, Trust/);assert.match(await wallet.locator('.signin-dialog').innerText(),/relay.*internet address/);}
   await shot(page,name+'-chooser');
@@ -48,7 +52,7 @@ for(const engine of ['chromium','webkit'])test(`round5 cancel new WalletConnect 
  const context=await browser.newContext();await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});const page=await context.newPage();page.setDefaultTimeout(5000);
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
-  await page.frameLocator('iframe[title=system]').getByRole('button',{name:'Add wallet',exact:true}).click();
+  await page.frameLocator('iframe[title=system]').locator(ADD_READY).waitFor();await page.frameLocator('iframe[title=system]').getByRole('button',{name:'Add wallet',exact:true}).click();
   await page.locator('.signin-dialog .connection-option').filter({hasText:'WalletConnect'}).click();
   await page.locator('.signin-dialog[data-state=pairing]').getByRole('button',{name:'Cancel',exact:true}).click();
   await page.locator('.signin-dialog').waitFor({state:'detached'});assert.equal(await page.locator('iframe[title=WalletConnect]').count(),0);
@@ -61,7 +65,7 @@ test('round5 a saved sign-in method without a payment connection keeps WalletCon
  const context=await browser.newContext();await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});const page=await context.newPage();page.setDefaultTimeout(5000);
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
-  await page.frameLocator('iframe[title=system]').getByRole('button',{name:'Add wallet',exact:true}).click();
+  await page.frameLocator('iframe[title=system]').locator(ADD_READY).waitFor();await page.frameLocator('iframe[title=system]').getByRole('button',{name:'Add wallet',exact:true}).click();
   const choice=page.locator('.signin-dialog .connection-option').filter({hasText:'WalletConnect'});assert(await choice.isEnabled());await shot(page,'saved-signin-walletconnect-chooser-1280');await page.setViewportSize({width:390,height:900});await shot(page,'saved-signin-walletconnect-chooser-390');await choice.click();
   await page.locator('.signin-dialog[data-state=pairing]').getByRole('button',{name:'Cancel',exact:true}).click();await page.locator('.signin-dialog').waitFor({state:'detached'});
   assert.equal(f.state.methods.length,1);assert.equal(f.state.connected.length,0);
