@@ -1494,7 +1494,7 @@ class CliFixtureTests(unittest.TestCase):
         observer.write(support / "components.json", registry)
         return support
 
-    def previous_release(self, runtime, version="0.7.1", did_metadata=False):
+    def previous_release(self, runtime, version="0.7.1"):
         """A maintainer-signed published release laid out as fetch-previous-release writes it."""
         previous = self.root / "previous"
         support = self.qualified_home_support(previous / "support", b"published ")
@@ -1504,13 +1504,6 @@ class CliFixtureTests(unittest.TestCase):
             name: {"platforms": {"darwin-arm64": {"cid": "Qm" + name, "release_path": name + "-darwin-arm64", "size": 1,
                                                   "checksum": "sha256:" + observer.digest(support / "bin" / name)}}}
             for name in observer.CLI_NATIVE_SETUP}})
-        if did_metadata:
-            archive = self.qualified_did_metadata(support, legacy=True)
-            shutil.copyfile(archive, previous / observer.CLI_DID_METADATA)
-            published = observer.cli_json(previous / "components.json")
-            published["external"]["did-provider"]["capsule_metadata"] = observer.cli_json(
-                support / "components.json")["external"]["did-provider"]["capsule_metadata"]
-            observer.write(previous / "components.json", published)
         (previous / "install.sh").write_text(Path(observer.__file__).with_name("install.sh").read_text())
         source = {"commit": "9" * 40, "tree": "8" * 40}
         artifacts = {key: {"cid": "Qm" + key, "sha256": observer.digest(previous / name), "size": (previous / name).stat().st_size}
@@ -1576,39 +1569,9 @@ class CliFixtureTests(unittest.TestCase):
         observer.write(support / "components.json", registry)
         return path
 
-    def qualified_did_metadata(self, support, legacy=False):
-        source = Path(observer.__file__).resolve().parents[1] / "capsules/did-provider"
-        files = {name: (source / name).read_bytes() for name in (
-            "capsule.json", *("icons/icon-" + str(size) + ".png" for size in (32, 64, 128, 256)))}
-        if legacy:
-            document = json.loads(files["capsule.json"])
-            document["authority"].pop("rights")
-            files["capsule.json"] = json.dumps(document).encode()
-        output = io.BytesIO()
-        with observer.gzip.GzipFile(fileobj=output, mode="wb", filename="", mtime=0) as compressed:
-            with observer.tarfile.open(fileobj=compressed, mode="w", format=observer.tarfile.USTAR_FORMAT) as archive:
-                for name, raw in sorted(files.items()):
-                    member = observer.tarfile.TarInfo("did-provider/" + name)
-                    member.size, member.mode, member.mtime = len(raw), 0o644, 0
-                    archive.addfile(member, io.BytesIO(raw))
-        path = self.root / observer.CLI_DID_METADATA
-        path.write_bytes(output.getvalue())
-        path.chmod(0o600)
-        registry = observer.cli_json(support / "components.json")
-        registry["external"]["did-provider"]["capsule_metadata"] = {
-            "install_path": "capsules/did-provider", "platforms": {"*": {
-                "cid": observer.cli_v0_cid(path.read_bytes()),
-                "checksum": "sha256:" + observer.digest(path), "size": path.stat().st_size,
-                "release_path": observer.CLI_DID_METADATA, "extract_path": "did-provider",
-                "install_path": "capsules/did-provider"}}}
-        observer.write(support / "components.json", registry)
-        (support / "capsules/did-provider/capsule.json").write_bytes(files["capsule.json"])
-        return path
-
-    def setup_fixture(self, initial_home=False, support=None, metadata=False, did_metadata=False, legacy_did=False):
+    def setup_fixture(self, initial_home=False, support=None, metadata=False):
         support = support or self.qualified_home_support()
         metadata_path = self.qualified_localhost_metadata(support) if metadata else None
-        did_path = self.qualified_did_metadata(support, legacy=legacy_did) if did_metadata else None
         entries, paths = {}, []
         for name in observer.CLI_WEB_CAPSULES:
             entries[name], capsule_paths, _ = observer.cli_qualified_home(support, "darwin-arm64", name)
@@ -1644,25 +1607,22 @@ class CliFixtureTests(unittest.TestCase):
             components["external"][name] = {"install_path": target, "platforms": {"darwin-arm64": selected}}
             if name == "did-provider":
                 components["external"][name]["provider_runtime"] = observer.cli_json(support / "components.json")["external"][name]["provider_runtime"]
-        for name, key, path in (("localhost-provider", "localhost_metadata", metadata_path),
-                                ("did-provider", "did_metadata", did_path)):
-            archive_name = name + "-capsule-metadata.tar.gz"
-            if path is not None:
-                qualified = observer.cli_json(support / "components.json")
-                descriptor = qualified["external"][name]
-                selected = observer.cli_provider_metadata_info(name, descriptor, "darwin-arm64")
-                expected = observer.cli_provider_metadata_files(name, path.read_bytes(), selected)
-                relative = self.add("setup/" + archive_name, path.read_bytes())
+        if metadata_path is not None:
+            qualified = observer.cli_json(support / "components.json")
+            descriptor = qualified["external"]["localhost-provider"]
+            selected = observer.cli_localhost_metadata_info(descriptor, "darwin-arm64")
+            expected = observer.cli_localhost_metadata_files(metadata_path.read_bytes(), selected)
+            relative = self.add("setup/" + observer.CLI_LOCALHOST_METADATA, metadata_path.read_bytes())
+            self.manifest["holder"]["content"][self.manifest["files"][relative]["cid"]] = relative
+            selected["cid"] = self.manifest["files"][relative]["cid"]
+            components["external"]["localhost-provider"]["capsule_metadata"] = descriptor["capsule_metadata"]
+            self.manifest["setup"]["artifacts"][observer.CLI_LOCALHOST_METADATA] = relative
+            self.manifest["setup"]["localhost_metadata"] = {"artifact": observer.CLI_LOCALHOST_METADATA, "files": sorted(expected)}
+            for target, (raw, mode) in expected.items():
+                relative = self.add("setup/" + target, raw, mode)
+                mapping[target] = relative
+                self.manifest["consumer"]["files"][target] = relative
                 self.manifest["holder"]["content"][self.manifest["files"][relative]["cid"]] = relative
-                selected["cid"] = self.manifest["files"][relative]["cid"]
-                components["external"][name]["capsule_metadata"] = descriptor["capsule_metadata"]
-                self.manifest["setup"]["artifacts"][archive_name] = relative
-                self.manifest["setup"][key] = {"artifact": archive_name, "files": sorted(expected)}
-                for target, (raw, mode) in expected.items():
-                    relative = self.add("setup/" + target, raw, mode)
-                    mapping[target] = relative
-                    self.manifest["consumer"]["files"][target] = relative
-                    self.manifest["holder"]["content"][self.manifest["files"][relative]["cid"]] = relative
         relative = self.add("components.json", components)
         binding = self.manifest["files"][relative]
         self.manifest["holder"]["content"][binding["cid"]] = relative
@@ -2422,112 +2382,10 @@ class CliFixtureTests(unittest.TestCase):
     def test_generator_preserves_qualified_localhost_metadata_archive_and_complete_setup_closure(self):
         self.assert_generated_signed_fixture(metadata=True)
 
-    def test_generator_publishes_source_did_metadata_with_rights_and_icons(self):
-        generated, manifest = self.assert_generated_signed_fixture()
-        components = observer.cli_json(generated / manifest["publications"]["new"]["components"])
-        descriptor = components["external"]["did-provider"]["capsule_metadata"]
-        selected = observer.cli_provider_metadata_info("did-provider", {"capsule_metadata": descriptor}, "darwin-arm64")
-        raw = (generated / manifest["setup"]["artifacts"][observer.CLI_DID_METADATA]).read_bytes()
-        self.assertEqual(raw, observer.cli_source_did_metadata())
-        self.assertEqual(raw[4:8], b"\0" * 4)
-        with observer.tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
-            for member in archive:
-                self.assertEqual(member.mtime, 0)
-                self.assertEqual(member.mode, 0o755 if member.isdir() else 0o644)
-        expected = observer.cli_provider_metadata_files("did-provider", raw, selected)
-        source = Path(observer.__file__).resolve().parents[1] / "capsules/did-provider"
-        self.assertEqual(set(expected), {"capsules/did-provider/capsule.json", *(
-            "capsules/did-provider/icons/icon-" + str(size) + ".png" for size in (32, 64, 128, 256))})
-        for target, (data, mode) in expected.items():
-            self.assertEqual(data, (source / target.removeprefix("capsules/did-provider/")).read_bytes())
-            self.assertEqual(mode, 0o600)
-        self.assertTrue(json.loads(expected["capsules/did-provider/capsule.json"][0])["authority"]["rights"])
-        self.assertEqual(manifest["setup"]["did_metadata"]["files"], sorted(expected))
-        self.assertNotIn("capsules/did-provider/icons/icon-32.png",
-                         observer.cli_support_view(manifest, "old")["consumer"]["files"])
-
-    def test_published_did_metadata_survives_update_and_undo(self):
-        generated, manifest = self.assert_generated_signed_fixture(did_metadata=True)
-        observer.cli_admit_previous(generated, manifest, {})
-        home = generated / "installed-home"
-        directory = home / observer.CLI_DATA
-        for release in ("old", "new", "old"):
-            view = observer.cli_support_view(manifest, release)
-            observer.cli_admit_setup(generated, view)
-            mapping = observer.cli_setup_files(view)
-            observer.cli_copy(generated, manifest, mapping, directory)
-            components = observer.cli_json(generated / manifest["publications"][release]["components"])
-            observer.write(directory / "components.json", components)
-            for name in observer.CLI_WEB_CAPSULES:
-                selected = components["external"][name]["platforms"]["darwin-arm64"]
-                for key, value in zip(observer.CLI_HOME_CACHE, (selected["cid"], selected["checksum"])):
-                    target = directory / "capsules" / name / key
-                    target.write_text(value + "\n")
-                    target.chmod(0o600)
-            selected = observer.cli_provider_metadata_info("did-provider", components["external"]["did-provider"], "darwin-arm64")
-            for key, value in zip(observer.CLI_HOME_CACHE, (selected["cid"], selected["checksum"])):
-                target = directory / "capsules/did-provider" / key
-                target.write_text(value + "\n")
-                target.chmod(0o600)
-            observer.cli_verify_setup_support(generated, view, home)
-            document = observer.cli_json(directory / "capsules/did-provider/capsule.json")
-            self.assertEqual(bool(document["authority"].get("rights")), release == "new")
-            if release == "new":
-                installed = directory / "capsules/did-provider/capsule.json"
-                good = installed.read_bytes()
-                document["authority"].pop("rights")
-                installed.write_text(json.dumps(document))
-                with self.assertRaisesRegex(ValueError, "installed setup support differs: capsules/did-provider/capsule.json"):
-                    observer.cli_verify_setup_support(generated, view, home)
-                installed.write_bytes(good)
-
-    def test_new_did_metadata_refuses_legacy_rights_but_old_view_accepts_it(self):
-        self.setup_fixture(did_metadata=True, legacy_did=True)
-        refusal = "provider start is refused: did-provider declares no rights, and the Runtime grants only declared rights"
-        with self.assertRaisesRegex(ValueError, refusal):
-            observer.cli_admit_setup(self.root, self.manifest)
-        observer.cli_admit_setup(self.root, {**self.manifest, "support_of": "old"})
-
-    def test_did_metadata_setup_admission_and_installed_closure(self):
-        self.setup_fixture(did_metadata=True)
-        observer.cli_admit_setup(self.root, self.manifest)
-        home = self.root / "did-home"
-        directory = home / observer.CLI_DATA
-        observer.cli_copy(self.root, self.manifest, observer.cli_setup_files(self.manifest), directory)
-        components = observer.cli_json(self.root / self.manifest["publications"]["old"]["components"])
-        observer.write(directory / "components.json", components)
-        caches = []
-        for name in (*observer.CLI_WEB_CAPSULES, "did-provider"):
-            selected = (observer.cli_provider_metadata_info(name, components["external"][name], "darwin-arm64")
-                        if name == "did-provider" else components["external"][name]["platforms"]["darwin-arm64"])
-            for key, value in zip(observer.CLI_HOME_CACHE, (selected["cid"], selected["checksum"])):
-                target = directory / "capsules" / name / key
-                target.write_text(value + "\n")
-                target.chmod(0o600)
-                caches.append(target)
-        observer.cli_verify_setup_support(self.root, self.manifest, home)
-        for target in [directory / path for path in self.manifest["setup"]["did_metadata"]["files"]] + caches[-2:]:
-            original = target.read_bytes()
-            for fault in ("missing", "corrupt"):
-                with self.subTest(target=target.name, fault=fault):
-                    target.unlink()
-                    if fault == "corrupt":
-                        target.write_bytes(b"corrupt")
-                        target.chmod(0o600)
-                    with self.assertRaises((ValueError, FileNotFoundError)):
-                        observer.cli_verify_setup_support(self.root, self.manifest, home)
-                    target.write_bytes(original)
-                    target.chmod(0o600)
-        for target in self.manifest["setup"]["did_metadata"]["files"]:
-            changed = copy.deepcopy(self.manifest)
-            del changed["consumer"]["files"][target]
-            with self.assertRaises(ValueError):
-                observer.cli_admit_setup(self.root, changed)
-
     def test_local_build_receipt_is_refused_by_ci_generation_and_keys_are_removed(self):
         self.assert_generated_signed_fixture(foreign_build=True)
 
-    def assert_generated_signed_fixture(self, local_rehearsal=None, foreign_build=False, metadata=False, did_metadata=False):
+    def assert_generated_signed_fixture(self, local_rehearsal=None, foreign_build=False, metadata=False):
         # Fake command delivery exercises generation; existing RFC 8032 test
         # signing supplies valid signatures to the actual installer verifier.
         # This proves observer admission only, and reports harness-self-test.
@@ -2539,7 +2397,7 @@ class CliFixtureTests(unittest.TestCase):
         system_runtime.write_bytes(native.read_bytes() + b"System-applied version")
         build_receipt = self.root / "build-receipt.json"
         source = {"commit": "a" * 40, "tree": "a" * 40}
-        previous, published_source = self.previous_release(native, did_metadata=did_metadata)
+        previous, published_source = self.previous_release(native)
         observer.write(build_receipt, {"schema": "elastos.update-hop.build/v1", "source": source,
             "command": ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"],
             "status": "passed", "cleanup": {"passed": True}, **{name: {"source": binary_source, "version": version,
@@ -3138,13 +2996,6 @@ class CliFixtureTests(unittest.TestCase):
         for value in (alpha6, restored):
             with self.assertRaisesRegex(ValueError, "System did not install the release with changed support"):
                 observer.cli_check_result(value, linux)
-        refusal = "provider start is refused: did-provider declares no rights, and the Runtime grants only declared rights"
-        stale = result()
-        warnings = observer.cli_provider_warnings_text("WARN Skipping did-provider: " + refusal)
-        self.assertTrue(warnings)
-        home(stale)["system"]["provider_warnings"]["new"] = warnings
-        with self.assertRaisesRegex(ValueError, refusal):
-            observer.cli_check_result(stale, linux)
         faults = {"failed run": lambda value: value.update(status="failed", failure="System did not update"),
                   "DID helper skipped": lambda value: home(value)["system"].update(did_provider_started=False),
                   "new provider warning": lambda value: home(value)["system"]["provider_warnings"].update(new=["provider refused"]),
@@ -3561,11 +3412,10 @@ class CliFixtureTests(unittest.TestCase):
                             capsules = observer.cli_json(directory / "components.json")["capsules"]
                             caches = [("capsules/" + name, (capsules[name]["cid"], capsules[name]["sha256"]))
                                       for name in observer.CLI_WEB_CAPSULES]
-                            for name, key in observer.CLI_PROVIDER_METADATA:
-                                if key in manifest["setup"]:
-                                    components = observer.cli_json(directory / "components.json")
-                                    selected = observer.cli_provider_metadata_info(name, components["external"][name], "darwin-arm64")
-                                    caches.append(("capsules/" + name, (selected["cid"], selected["checksum"])))
+                            if "localhost_metadata" in manifest["setup"]:
+                                components = observer.cli_json(directory / "components.json")
+                                selected = observer.cli_localhost_metadata_info(components["external"]["localhost-provider"], "darwin-arm64")
+                                caches.append(("capsules/localhost-provider", (selected["cid"], selected["checksum"])))
                             for folder, values in caches:
                                 for filename, value in zip(observer.CLI_HOME_CACHE, values):
                                     target = directory / folder / filename
@@ -4176,7 +4026,7 @@ class PreviousReleaseInstallTests(unittest.TestCase):
             target.start()
             self.addCleanup(target.stop)
 
-    def published(self, case, home_components=None, with_did=False, did_metadata=False):
+    def published(self, case, home_components=None, with_did=False):
         """The pinned release as Runtime installs it, its signed release and components, and the pin."""
         root = self.root / case
         installed, stage, optional = root / "installed", root / "stage", root / "optional"
@@ -4228,23 +4078,6 @@ class PreviousReleaseInstallTests(unittest.TestCase):
             external[name] = {"install_path": "bin/" + name, "platforms": {self.PLATFORM: entry(
                 natives[name], name + "-" + self.PLATFORM, install_path="bin/" + name)},
                 "provider_runtime": {"provides": did["provides"]}}
-        if did_metadata:
-            source = Path(observer.__file__).resolve().parents[1] / "capsules/did-provider"
-            did["authority"].pop("rights")
-            files = {"capsule.json": json.dumps(did).encode(), **{
-                "icons/icon-" + str(size) + ".png": (source / "icons" / ("icon-" + str(size) + ".png")).read_bytes()
-                for size in (32, 64, 128, 256)}}
-            for relative, raw in files.items():
-                put(stage / "did-provider" / relative, raw, 0o644)
-                put(installed / "capsules/did-provider" / relative, raw, 0o600)
-            archive = root / "published" / observer.CLI_DID_METADATA
-            subprocess.run(["bash", "-c", builder + 'create_capsule_tar "$@"', "bash", str(archive), str(stage), "did-provider"], check=True)
-            archives["did-provider"] = archive.read_bytes()
-            signed = entry(archives["did-provider"], observer.CLI_DID_METADATA,
-                           extract_path="did-provider", install_path="capsules/did-provider")
-            external["did-provider"]["capsule_metadata"] = {"install_path": "capsules/did-provider", "platforms": {"*": signed}}
-            for receipt, value in zip(observer.CLI_HOME_CACHE, (signed["cid"], signed["checksum"].removeprefix("sha256:"))):
-                put(installed / "capsules/did-provider" / receipt, value.encode() + "\n".encode(), 0o600)
         external["localhost-provider"]["capsule_metadata"] = metadata
         # Kubo's upstream archive is not rebuilt; setup's receipts bind what it extracted.
         natives["kubo"] = b"kubo executable"
@@ -4346,20 +4179,6 @@ class PreviousReleaseInstallTests(unittest.TestCase):
         changed = self.published("with-did-changed", with_did=True)
         (changed["installed"] / "bin/did-provider").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "did-provider-.* differs from its signed hash"):
-            self.install(changed)
-
-    def test_previous_layout_preserves_signed_legacy_did_metadata_and_manifest(self):
-        fixture = self.published("did-metadata", with_did=True, did_metadata=True)
-        self.install(fixture)
-        previous = fixture["root"] / "previous"
-        self.assertEqual((previous / observer.CLI_DID_METADATA).read_bytes(), fixture["archives"]["did-provider"])
-        self.assertEqual((previous / "support/capsules/did-provider/capsule.json").read_bytes(),
-                         (fixture["installed"] / "capsules/did-provider/capsule.json").read_bytes())
-        components = observer.cli_json(previous / "support/components.json")
-        self.assertIsNotNone(observer.cli_provider_metadata_info("did-provider", components["external"]["did-provider"], self.PLATFORM))
-        changed = self.published("did-metadata-corrupt", with_did=True, did_metadata=True)
-        (changed["installed"] / "capsules/did-provider/icons/icon-32.png").write_bytes(b"corrupt")
-        with self.assertRaisesRegex(ValueError, "did-provider-capsule-metadata.tar.gz differs from its signed hash"):
             self.install(changed)
 
     def test_setup_selects_both_protected_providers_and_custody_like_upstream(self):

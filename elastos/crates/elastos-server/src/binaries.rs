@@ -342,7 +342,7 @@ pub struct AdmittedProvider {
 
 /// Manifest bytes compiled into this Runtime. The fence binding is the
 /// template match in `rights`, not a second signature on these bytes. These
-/// three helpers have no separate signed manifest: the binary is the
+/// six helpers have no separate signed manifest: the binary is the
 /// authority. Every other provider still reads `capsules/<key>/capsule.json`
 /// from the data directory.
 fn embedded_helper_manifest(key: &str) -> Option<&'static str> {
@@ -356,6 +356,15 @@ fn embedded_helper_manifest(key: &str) -> Option<&'static str> {
         "chain-provider" => Some(include_str!(
             "../../../../capsules/chain-provider/capsule.json"
         )),
+        "did-provider" => Some(include_str!(
+            "../../../../capsules/did-provider/capsule.json"
+        )),
+        "wallet-provider" => Some(include_str!(
+            "../../../../capsules/wallet-provider/capsule.json"
+        )),
+        "model-provider" => Some(include_str!(
+            "../../../../capsules/model-provider/capsule.json"
+        )),
         _ => None,
     }
 }
@@ -363,10 +372,13 @@ fn embedded_helper_manifest(key: &str) -> Option<&'static str> {
 /// A file in the data folder is not authority. The signed binary is the
 /// authority against `capsules/<key>/capsule.json`. An owner who installs
 /// another signed source is outside this check. A missing file is normal.
+/// Metadata for 2.0.2 omits rights; only that exact projection is also silent.
 /// Anything else is logged and ignored.
 fn note_on_disk_helper_manifest(key: &str, path: &Path, embedded: &str) {
     match elastos_common::capsule_manifest_file::read(path) {
-        Ok(on_disk) if on_disk == embedded.as_bytes() => {}
+        Ok(on_disk)
+            if on_disk == embedded.as_bytes()
+                || compatible_helper_manifest(&on_disk, embedded) => {}
         Ok(_) => tracing::warn!(
             "{key} on-disk capsule.json differs from the signed binary; ignoring {}",
             path.display()
@@ -379,10 +391,30 @@ fn note_on_disk_helper_manifest(key: &str, path: &Path, embedded: &str) {
     }
 }
 
+fn compatible_helper_manifest(on_disk: &[u8], embedded: &str) -> bool {
+    let matches = || -> Option<bool> {
+        let manifest: CapsuleManifest = serde_json::from_slice(on_disk).ok()?;
+        manifest.validate().ok()?;
+        if !manifest.authority.as_ref()?.rights.is_empty() {
+            return Some(false);
+        }
+        let mut actual: serde_json::Value = serde_json::from_slice(on_disk).ok()?;
+        let mut expected: serde_json::Value = serde_json::from_str(embedded).ok()?;
+        for value in [&mut actual, &mut expected] {
+            value
+                .get_mut("authority")?
+                .as_object_mut()?
+                .remove("rights");
+        }
+        Some(actual == expected)
+    };
+    matches() == Some(true)
+}
+
 impl AdmittedProvider {
     /// `Ok(None)` when no row resolves for `key` here; `Err` when a resolved
-    /// row or its manifest does not verify. Localhost, object, and chain read
-    /// the manifest compiled into this binary. Every other provider still
+    /// row or its manifest does not verify. The six first-party native helpers
+    /// read the manifest compiled into this binary. Every other provider still
     /// reads `capsules/<key>/capsule.json`.
     pub fn admit(data_dir: &Path, key: &str) -> anyhow::Result<Option<Self>> {
         let bin_dir = std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(PathBuf::from);
@@ -910,23 +942,28 @@ mod tests {
         .is_err());
     }
 
-    /// A Home whose `did-provider` row, binary and manifest all verify.
+    /// A Home whose `sample-provider` row, binary and manifest all verify.
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("data");
         let bin_dir = data_dir.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
-        let bytes = b"did-provider-binary";
-        let path = bin_dir.join("did-provider");
+        let bytes = b"sample-provider-binary";
+        let path = bin_dir.join("sample-provider");
         std::fs::write(&path, bytes).unwrap();
         let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)));
         write_components_manifest(
             &data_dir,
-            "did-provider",
+            "sample-provider",
             &checksum,
             Some(native_runtime("elastos://did/*")),
         );
-        write_manifest(&data_dir, "did-provider", "did-provider", "elastos://did/*");
+        write_manifest(
+            &data_dir,
+            "sample-provider",
+            "sample-provider",
+            "elastos://did/*",
+        );
         (temp, data_dir, path)
     }
 
@@ -946,7 +983,7 @@ mod tests {
         data_dir: &Path,
         signers: &BTreeMap<String, String>,
     ) -> anyhow::Result<Option<AdmittedProvider>> {
-        AdmittedProvider::admit_with_bin_dir(data_dir, "did-provider", None, signers)
+        AdmittedProvider::admit_with_bin_dir(data_dir, "sample-provider", None, signers)
     }
     #[cfg(unix)]
     /// R1 ADMIT.
@@ -954,11 +991,11 @@ mod tests {
     fn admit_returns_the_verified_row_and_the_manifest_authority() {
         let (_temp, data_dir, path) = fixture();
         let admitted = admit(&data_dir, &BTreeMap::new()).unwrap().expect("admits");
-        assert_eq!(admitted.key(), "did-provider");
+        assert_eq!(admitted.key(), "sample-provider");
         assert_eq!(admitted.path(), path);
         let expected = format!(
             "sha256:{}",
-            hex::encode(sha2::Sha256::digest(b"did-provider-binary"))
+            hex::encode(sha2::Sha256::digest(b"sample-provider-binary"))
         );
         assert_eq!(admitted.checksum(), expected);
         assert_eq!(admitted.authority().rights.len(), 1);
@@ -971,7 +1008,7 @@ mod tests {
         let (_temp, data_dir, _path) = fixture();
         write_manifest(
             &data_dir,
-            "did-provider",
+            "sample-provider",
             "wallet-provider",
             "elastos://did/*",
         );
@@ -983,8 +1020,8 @@ mod tests {
 
         write_manifest(
             &data_dir,
-            "did-provider",
-            "did-provider",
+            "sample-provider",
+            "sample-provider",
             "elastos://wallet/meta/status",
         );
         let error = admit(&data_dir, &BTreeMap::new()).err().expect("refused");
@@ -1000,7 +1037,7 @@ mod tests {
     #[test]
     fn admit_refuses_a_resolved_row_without_its_manifest() {
         let (_temp, data_dir, _path) = fixture();
-        std::fs::remove_file(data_dir.join("capsules/did-provider/capsule.json")).unwrap();
+        std::fs::remove_file(data_dir.join("capsules/sample-provider/capsule.json")).unwrap();
         let error = admit(&data_dir, &BTreeMap::new()).err().expect("refused");
         assert!(error.to_string().contains("capsule.json"), "{error}");
     }
@@ -1052,7 +1089,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// The three first-party helpers admit from the manifest in the binary.
+    /// The six first-party helpers admit from the manifest in the binary.
     #[test]
     fn embedded_helpers_admit_when_no_capsule_file_exists() {
         for (key, raw) in [
@@ -1067,6 +1104,18 @@ mod tests {
             (
                 "chain-provider",
                 include_str!("../../../../capsules/chain-provider/capsule.json"),
+            ),
+            (
+                "did-provider",
+                include_str!("../../../../capsules/did-provider/capsule.json"),
+            ),
+            (
+                "wallet-provider",
+                include_str!("../../../../capsules/wallet-provider/capsule.json"),
+            ),
+            (
+                "model-provider",
+                include_str!("../../../../capsules/model-provider/capsule.json"),
             ),
         ] {
             let manifest: CapsuleManifest = serde_json::from_str(raw).unwrap();
@@ -1084,6 +1133,24 @@ mod tests {
                 "{key}"
             );
             assert!(log.is_empty(), "{key} logged about a missing file: {log}");
+            let mut compatible: serde_json::Value = serde_json::from_str(raw).unwrap();
+            compatible["authority"]
+                .as_object_mut()
+                .unwrap()
+                .remove("rights");
+            std::fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+            let bytes = serde_json::to_vec(&compatible).unwrap();
+            std::fs::write(&manifest_path, &bytes).unwrap();
+            let (admitted, log) = capture_warn(|| {
+                AdmittedProvider::admit_with_bin_dir(&data_dir, key, None, &BTreeMap::new())
+                    .unwrap()
+            });
+            assert_eq!(
+                admitted.unwrap().authority(),
+                manifest.authority.as_ref().unwrap()
+            );
+            assert!(log.is_empty(), "{key}: {log}");
+            assert_eq!(std::fs::read(&manifest_path).unwrap(), bytes);
         }
     }
 
@@ -1155,21 +1222,62 @@ mod tests {
             helper_home("chain-provider", manifest.provides.as_deref().unwrap());
         let path = data_dir.join("capsules/chain-provider/capsule.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, raw.as_bytes()).unwrap();
-        let (admitted, log) = capture_warn(|| {
-            AdmittedProvider::admit_with_bin_dir(
-                &data_dir,
-                "chain-provider",
-                None,
-                &BTreeMap::new(),
-            )
+        let mut compatible: serde_json::Value = serde_json::from_str(raw).unwrap();
+        compatible["authority"]
+            .as_object_mut()
             .unwrap()
-        });
-        assert_eq!(
-            admitted.unwrap().authority(),
-            manifest.authority.as_ref().unwrap()
-        );
-        assert!(log.is_empty(), "{log}");
+            .remove("rights");
+        for bytes in [
+            raw.as_bytes().to_vec(),
+            serde_json::to_vec(&compatible).unwrap(),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            let (admitted, log) = capture_warn(|| {
+                AdmittedProvider::admit_with_bin_dir(
+                    &data_dir,
+                    "chain-provider",
+                    None,
+                    &BTreeMap::new(),
+                )
+                .unwrap()
+            });
+            assert_eq!(
+                admitted.unwrap().authority(),
+                manifest.authority.as_ref().unwrap()
+            );
+            assert!(log.is_empty(), "{log}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        for pointer in [
+            "/name",
+            "/provides",
+            "/authority/capabilities/0/resource",
+            "/authority/rights",
+        ] {
+            let mut tampered = compatible.clone();
+            tampered["authority"]["rights"] = serde_json::json!([]);
+            *tampered.pointer_mut(pointer).unwrap() = if pointer == "/authority/rights" {
+                let mut rights = serde_json::from_str::<serde_json::Value>(raw).unwrap()
+                    ["authority"]["rights"]
+                    .clone();
+                rights[0]["id"] = serde_json::json!("tampered");
+                rights
+            } else if pointer == "/name" {
+                serde_json::json!("other-provider")
+            } else {
+                serde_json::json!("elastos://storage/*")
+            };
+            std::fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+            let (_, log) =
+                capture_warn(|| note_on_disk_helper_manifest("chain-provider", &path, raw));
+            assert!(
+                log.contains("differs from the signed binary"),
+                "{pointer}: {log}"
+            );
+        }
+        std::fs::write(&path, b"{").unwrap();
+        let (_, log) = capture_warn(|| note_on_disk_helper_manifest("chain-provider", &path, raw));
+        assert!(log.contains("differs from the signed binary"), "{log}");
     }
 
     #[cfg(unix)]
@@ -1209,7 +1317,7 @@ mod tests {
     fn admit_reports_the_signer_of_the_rows_record() {
         let (_temp, data_dir, _path) = fixture();
         let mut signers = BTreeMap::new();
-        signers.insert("did-provider".to_string(), "did:key:zTest".to_string());
+        signers.insert("sample-provider".to_string(), "did:key:zTest".to_string());
         assert_eq!(
             admit(&data_dir, &signers).unwrap().unwrap().signer_did(),
             Some("did:key:zTest")
@@ -1328,7 +1436,7 @@ mod tests {
     #[test]
     fn admit_refuses_a_manifest_that_does_not_validate() {
         let (_temp, data_dir, _path) = fixture();
-        let path = data_dir.join("capsules/did-provider/capsule.json");
+        let path = data_dir.join("capsules/sample-provider/capsule.json");
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, text.replace("\"rootfs.ext4\"", "\"../rootfs.ext4\"")).unwrap();
         let error = admit(&data_dir, &BTreeMap::new()).err().expect("refused");
@@ -1340,7 +1448,7 @@ mod tests {
     fn admit_refuses_a_home_whose_release_cannot_be_read() {
         let (_temp, data_dir, _path) = fixture();
         std::fs::write(data_dir.join("installation"), b"").unwrap();
-        let error = AdmittedProvider::admit(&data_dir, "did-provider")
+        let error = AdmittedProvider::admit(&data_dir, "sample-provider")
             .err()
             .expect("refused");
         assert!(
