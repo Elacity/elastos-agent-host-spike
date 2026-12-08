@@ -1,16 +1,7 @@
 """Build, pack and sign one pinned capsule; publish only a verified result."""
-import argparse
-import hashlib
-import importlib.util
-import json
-import os
+import argparse, hashlib, importlib.util, json, os, re, shutil, signal, stat, subprocess, sys
+import tempfile, unicodedata
 from pathlib import Path
-import shutil
-import stat
-import subprocess
-import sys
-import tempfile
-import unicodedata
 
 MODULE = Path(__file__).absolute()
 loader = importlib.util.spec_from_file_location('build_run', MODULE.with_name('build_run.py'))
@@ -24,9 +15,12 @@ def require(ok, reason):
     if not ok: raise Refusal(reason)
 
 
+def has_symlink(path): return any(p.is_symlink() for p in (path, *path.parents))
+
+
 def read(path, limit):
     # Check prefixes too: copying into staging must preserve symlink refusals.
-    require(not any(p.is_symlink() for p in (path, *path.parents)), 'symlink_input')
+    require(not has_symlink(path), 'symlink_input')
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as file:
         require(stat.S_ISREG(os.fstat(file.fileno()).st_mode), 'regular_file_required')
         data = file.read(limit + 1)
@@ -41,8 +35,8 @@ def run(spec_path, repo, work_dir, target, capsule_dir, *, key, out, bundle_cmd=
         require(raw_out not in ('', '.', '/') and '..' not in raw_out.split('/') and
                 raw_out.split('/')[-1] not in ('', '.'), 'invalid_output')
         out = Path(out).absolute()
+        require(out.parent.is_dir() and not has_symlink(out.parent), 'invalid_output')
         require(not os.path.lexists(out), 'out_exists')
-        require(out.parent.is_dir(), 'invalid_output')
         spec_path, repo, work_dir, capsule_dir, key = [Path(p).absolute() for p in
                                                      (spec_path, repo, work_dir, capsule_dir, key)]
         stage = 'build'
@@ -54,7 +48,7 @@ def run(spec_path, repo, work_dir, target, capsule_dir, *, key, out, bundle_cmd=
                 doc.get('execution') != 'web-projection', 'component_required')
         entry = doc.get('entrypoint')
         require(isinstance(entry, str) and entry.endswith('.wasm') and
-                all(p not in ('', '.', '..', 'capsule.json') for p in entry.split('/')) and
+                all(p.casefold() not in ('', '.', '..', 'capsule.json') for p in entry.split('/')) and
                 not any(unicodedata.category(c) == 'Cc' or c == '\\' for c in entry), 'invalid_entrypoint')
         tmp = Path(tempfile.mkdtemp(prefix='.release-', dir=out.parent))
         source, result = tmp / 'source', tmp / 'result'
@@ -72,10 +66,18 @@ def run(spec_path, repo, work_dir, target, capsule_dir, *, key, out, bundle_cmd=
             'cargo', 'run', '--locked', '--offline', '--quiet', '--manifest-path',
             str(BUNDLE_MANIFEST), '-p', 'capsule-bundle', '--']
         def invoke(args):
-            reply = subprocess.run(command + args, cwd=BUNDLE_MANIFEST.parent,
-                                   capture_output=True, text=True, timeout=120)
-            require(reply.returncode == 0, stage + '_failed')
-            return reply.stdout.strip()
+            with subprocess.Popen(command + args, cwd=BUNDLE_MANIFEST.parent, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as proc:
+                try: stdout, stderr = proc.communicate(timeout=120)
+                except BaseException:
+                    try: os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError: pass
+                    proc.wait()
+                    raise
+                if proc.returncode != 0:
+                    match = re.search(r'^refused: ([a-z_]+):', stderr, re.MULTILINE)
+                    raise Refusal(match.group(1) if match else stage + '_failed')
+                return stdout.strip()
         bundle, claim = result / 'bundle', result / 'claim.json'
         stage = 'pack'
         cid = invoke(['pack', str(source), str(bundle)])
@@ -90,7 +92,8 @@ def run(spec_path, repo, work_dir, target, capsule_dir, *, key, out, bundle_cmd=
         os.rename(result, out)
         return out / 'bundle', cid, out / 'claim.json'
     except (Refusal, OSError, ValueError, subprocess.SubprocessError) as error:
-        code = str(error) if isinstance(error, Refusal) else 'invalid_input'
+        code = (str(error) if isinstance(error, Refusal) else 'timeout' if isinstance(error, subprocess.TimeoutExpired)
+                else 'io_error' if isinstance(error, OSError) else 'invalid_input')
         raise Refusal(stage + '_failed: ' + code) from None
     finally:
         if tmp is not None and tmp.exists(): shutil.rmtree(tmp)

@@ -139,7 +139,7 @@ errors exit 2. The caller owns the build work directory and removes it after use
 
 Run `python3 -I -B examples/capsule-kit/scripts/release_test.py` with Python 3.11+.
 Integration tests use the real offline bundle CLI and a fixture build result. The full
-CLI test also uses the network-isolated build; it skips only when OS isolation reports
+CLI test also uses the network-isolated build; it fails when OS isolation reports
 `network_isolation_unavailable`, as on a Mac inside a nested sandbox. The CTO reruns
 that test on the host Mac. Linux host acceptance runs the same test with network
 namespaces available. Fixture keys and all test directories are removed after each test.
