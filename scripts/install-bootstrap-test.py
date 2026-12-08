@@ -470,16 +470,34 @@ class ShellTests(unittest.TestCase):
         threads = set(threading.enumerate())
         with tempfile.TemporaryDirectory(prefix="installer-terminal-") as directory:
             pid_file = Path(directory, "sleeper")
-            with mock.patch.object(subprocess, "Popen", record), \
-                    self.assertRaises(subprocess.TimeoutExpired):
-                shell_on_terminal(f'sleep {int(math.ceil(timeouts.scaled_timeout(3))) + 30} &\nprintf %s "$!" > "$1.tmp" && mv "$1.tmp" "$1"\nwait\n', pid_file, timeout=3)
-            sleeper = int(pid_file.read_text())
-        # The script is killed and reaped, its reader thread is joined, and the
-        # process it started in the background is stopped too.
-        self.assertEqual(started[0].returncode, -signal.SIGKILL)
-        self.assertEqual(set(threading.enumerate()), threads)
-        self.assertTrue(timeouts.wait_process_stopped(sleeper, timeout=HANG_GUARD_SECONDS),
-                        f"background process {sleeper} still runs")
+            hold = Path(directory, "hold")
+            os.mkfifo(hold, 0o600)
+            sleeper, stopped = None, False
+            try:
+                with mock.patch.object(subprocess, "Popen", record), \
+                        self.assertRaises(subprocess.TimeoutExpired):
+                    shell_on_terminal('/bin/cat "$2" &\nprintf %s "$!" > "$1.tmp" && mv "$1.tmp" "$1"\nwait\n',
+                                      pid_file, hold, timeout=3)
+                sleeper = int(pid_file.read_text())
+                # The script is reaped, its reader is joined, and its child
+                # must stop through cleanup rather than a fixture deadline.
+                self.assertEqual(started[0].returncode, -signal.SIGKILL)
+                self.assertEqual(set(threading.enumerate()), threads)
+                stopped = timeouts.wait_process_stopped(sleeper, timeout=HANG_GUARD_SECONDS)
+                self.assertTrue(stopped, f"background process {sleeper} still runs")
+            finally:
+                # Preserve the PID even when an earlier assertion fails.
+                if sleeper is None and pid_file.exists():
+                    sleeper = int(pid_file.read_text())
+                if sleeper is not None and not stopped:
+                    try:
+                        snapshot = PROCESSES["process_snapshot"](sleeper)
+                        if snapshot is not None and str(hold) in snapshot[1]:
+                            os.kill(sleeper, signal.SIGKILL)
+                            self.assertTrue(timeouts.wait_process_stopped(
+                                sleeper, timeout=HANG_GUARD_SECONDS))
+                    except (ValueError, ProcessLookupError, PermissionError):
+                        pass
 
     def test_installed_version_reads_sources_and_rejects_control_text(self):
         with tempfile.TemporaryDirectory(prefix="installer-version-") as directory:
@@ -2257,6 +2275,13 @@ class NativeProcessTests(unittest.TestCase):
                 os.kill(pid, signal.SIGKILL)
         self.scratch.cleanup()
 
+    def start_foreign_process(self):
+        # Two guarded shell calls can run before the final liveness assertion.
+        lifetime = int(math.ceil(timeouts.scaled_timeout(HANG_GUARD_SECONDS * 2))) + 60
+        child = subprocess.Popen(["/bin/sleep", str(lifetime)])
+        self.extra_children.append(child)
+        return child
+
     def write_coords(self, path, pid):
         path.write_text(json.dumps({"pid": pid, "runtime_kind": "operator",
                                     "binary_sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest()}))
@@ -2269,7 +2294,10 @@ class NativeProcessTests(unittest.TestCase):
         self.binary.symlink_to("/bin/sh")
         script = self.root / "serve"
         script.unlink()
-        script.write_text('/bin/sleep 30 &\nchild=$!\n'
+        hold = self.root / "descendant-hold"
+        hold.unlink(missing_ok=True)
+        os.mkfifo(hold, 0o600)
+        script.write_text('/bin/cat descendant-hold </dev/null >/dev/null 2>&1 &\nchild=$!\n'
                           + ('trap \'kill "$child"; wait "$child"; exit 0\' TERM\n' if stops_child else '')
                           + 'printf "%s\\n" "$child"\nwait "$child"\n')
         self.child = subprocess.Popen([str(self.binary), "serve"], cwd=self.root,
@@ -2324,21 +2352,29 @@ class NativeProcessTests(unittest.TestCase):
         scripts = self.root / "scripts"
         scripts.mkdir()
         os.mkfifo(scripts / "home-ready", 0o600)
-        (scripts / "home").write_text('/bin/sleep 30 &\nchild=$!\ntrap \'kill "$child"; exit 0\' TERM\nprintf "ready\\n" > home-ready\nwait "$child"\n')
+        os.mkfifo(scripts / "home-hold", 0o600)
+        (scripts / "home").write_text(
+            '/bin/cat home-hold </dev/null >/dev/null 2>&1 &\nchild=$!\n'
+            'trap \'kill "$child"; wait "$child"; exit 0\' TERM\n'
+            'printf "%s\\n" "$child" > home-ready\nwait "$child"\n')
         (scripts / "__update-controller").write_text(
-            '"$HOST" home --browser &\nhost=$!\nread -r ready < home-ready\nprintf "%s\\n" "$host"\n'
-            'trap \'kill "$host"; wait "$host"; exit 0\' TERM\nwait "$host"\n')
+            '"$HOST" home --browser &\nhost=$!\n'
+            'trap \'kill "$host"; wait "$host"; exit 0\' TERM\n'
+            'read -r child < home-ready\nprintf "%s %s\\n" "$host" "$child"\nwait "$host"\n')
         host_binary = os.path.realpath(self.binary) if linked else str(self.binary)
         controller = subprocess.Popen(
             [str(directory / "runtime"), "__update-controller", "--receipt", str(directory / "receipt.json")],
             cwd=scripts, env=dict(os.environ, HOST=host_binary),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self.extra_children.append(controller)
-        host = int(controller.stdout.readline())
+        host, home_child = map(int, controller.stdout.readline().split())
         controller.stdout.close()
         host_snapshot = PROCESSES["process_snapshot"](host)
         self.assertTrue(PROCESSES["matches_command"](host_snapshot, host_binary, ("home --browser",)))
         self.fixture_descendants.append((host, host_snapshot))
+        child_snapshot = PROCESSES["process_snapshot"](home_child)
+        self.assertIsNotNone(child_snapshot)
+        self.fixture_descendants.append((home_child, child_snapshot))
         gateway = self.data / "gateway-runtime-coords.json"
         self.write_coords(gateway, host)
         start = SOURCE.index('info "Stopping verified Runtime processes')
@@ -2369,8 +2405,7 @@ class NativeProcessTests(unittest.TestCase):
         self.assertEqual((self.data / "identity/device.key").read_bytes(), b"device identity\n")
 
     def test_uninstall_with_a_foreign_record_stops_and_removes_nothing(self):
-        foreign = subprocess.Popen(["/bin/sleep", "20"])
-        self.extra_children.append(foreign)
+        foreign = self.start_foreign_process()
         self.write_coords(self.data / "home-runtime-coords.json", foreign.pid)
         result = self.uninstall("true")
         self.assertNotEqual(result.returncode, 0)
@@ -2418,8 +2453,7 @@ HOME_DIR="$2" DATA_DIR="$3" RUN_BIN="$4"
         self.assertTrue(self.coords.exists())
 
     def test_foreign_record_preserves_all_processes_and_state(self):
-        foreign = subprocess.Popen(["/bin/sleep", "20"])
-        self.extra_children.append(foreign)
+        foreign = self.start_foreign_process()
         other = self.data / "home-runtime-coords.json"
         self.write_coords(other, foreign.pid)
         original = {path: path.read_bytes() for path in [self.coords, other]}
@@ -2593,8 +2627,7 @@ cleanup_elastos_runtime_home "$2/override-home" "$3" "$4"
         self.assertEqual({path: path.read_bytes() for path in original}, original)
 
     def test_public_wrapper_cleanup_preserves_home_when_owner_is_ambiguous(self):
-        foreign = subprocess.Popen(["/bin/sleep", "20"])
-        self.extra_children.append(foreign)
+        foreign = self.start_foreign_process()
         self.write_coords(self.coords, foreign.pid)
         original = self.coords.read_bytes()
         for name in ["public-install-identity-smoke.sh", "public-install-home-frontdoor-smoke.sh"]:
