@@ -64,7 +64,7 @@ export function paintFrame(root, frame, readImage, press, enter) {
   for (let i = 0; i < nodes.length; i += 1) {
     const block = nodes[i];
     const key = JSON.stringify(block) +
-      (block.kind === "entry" ? "\n" + revision + "\n" + savesTo : "");
+      (block && block.kind === "entry" ? "\n" + revision + "\n" + savesTo : "");
     const oldItem = canReuse && i < last.items.length ? last.items[i] : null;
     if (oldItem && oldItem.key === key && target.children[i] === oldItem.el) {
       reused.add(oldItem);

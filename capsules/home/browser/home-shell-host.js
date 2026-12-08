@@ -3284,8 +3284,8 @@ async function enterHomeV2Frame({ app, revision, action, text }) {
     headers,
     body: JSON.stringify({ app, revision, action, text }),
   });
-  const text = response.status === 204 ? "" : await response.text().catch(() => "");
-  return { ok: response.ok, status: response.status, text };
+  const body = response.status === 204 ? "" : await response.text().catch(() => "");
+  return { ok: response.ok, status: response.status, text: body };
 }
 
 if (homeV2Frame) {
