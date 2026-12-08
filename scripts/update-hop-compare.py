@@ -1381,80 +1381,113 @@ CLI_SETUP_COMPONENTS = ("home", "ipfs-provider", "kubo", "localhost-provider", "
 CLI_SETUP_ARTIFACTS = tuple(name + ".tar.gz" if name in CLI_WEB_CAPSULES else name for name in CLI_SETUP_COMPONENTS)
 CLI_HOME_CACHE = (".elastos-cid", ".elastos-artifact-sha256")
 CLI_LOCALHOST_METADATA = "localhost-provider-capsule-metadata.tar.gz"
+CLI_DID_METADATA = "did-provider-capsule-metadata.tar.gz"
+CLI_PROVIDER_METADATA = (("localhost-provider", "localhost_metadata"), ("did-provider", "did_metadata"))
 CLI_RELEASE_SUPPORT = (*("bin/" + name for name in CLI_NATIVE_SETUP),
                        *("capsules/" + name + "/" for name in (*CLI_WEB_CAPSULES, "localhost-provider", *CLI_DID_SETUP)))
 
 
-def cli_localhost_metadata_info(descriptor, platform_name):
+def cli_provider_metadata_info(name, descriptor, platform_name):
+    label = name.removesuffix("-provider")
+    archive_name = name + "-capsule-metadata.tar.gz"
     metadata = descriptor.get("capsule_metadata")
     if metadata is None:
         return None
     need(isinstance(metadata, dict) and isinstance(metadata.get("platforms"), dict),
-         "localhost metadata descriptor is invalid")
+         f"{label} metadata descriptor is invalid")
     keys = (platform_name, *CLI_PLATFORM_ALIASES.get(platform_name, ()), "*")
     selected = next((metadata["platforms"][key] for key in keys
                      if key in metadata["platforms"]), None)
     need(isinstance(selected, dict)
-         and selected.get("install_path", metadata.get("install_path")) == "capsules/localhost-provider"
-         and selected.get("extract_path") == "localhost-provider"
-         and selected.get("release_path") == CLI_LOCALHOST_METADATA
+         and selected.get("install_path", metadata.get("install_path")) == f"capsules/{name}"
+         and selected.get("extract_path") == name
+         and selected.get("release_path") == archive_name
          and re.fullmatch(r"sha256:[0-9a-f]{64}", selected.get("checksum", ""))
          and isinstance(selected.get("size"), int) and 0 < selected["size"] <= 16 * 1024**2
          and not any(selected.get(key) for key in ("url", "source", "strategy", "binary_path")),
-         "localhost metadata archive binding differs")
+         f"{label} metadata archive binding differs")
     return selected
 
 
-def cli_localhost_metadata_files(raw, selected):
+def cli_provider_metadata_files(name, raw, selected):
+    label = name.removesuffix("-provider")
     need(len(raw) == selected["size"] and "sha256:" + hashlib.sha256(raw).hexdigest() == selected["checksum"],
-         "qualified localhost metadata archive checksum or size differs")
+         f"qualified {label} metadata archive checksum or size differs")
     files, seen, total = {}, set(), 0
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as compressed:
             tar_bytes = compressed.read(16 * 1024**2 + 1)
-        need(len(tar_bytes) <= 16 * 1024**2, "localhost metadata archive expansion exceeds bound")
+        need(len(tar_bytes) <= 16 * 1024**2, f"{label} metadata archive expansion exceeds bound")
         with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as archive:
             for member in archive:
-                name = member.name.removeprefix("./").rstrip("/")
-                path = Path(name)
-                need(len(seen) < 1024 and name and not path.is_absolute() and path.as_posix() == name and ".." not in path.parts
-                     and (name == "localhost-provider" or name.startswith("localhost-provider/"))
-                     and name not in seen and (member.isdir() or member.isfile())
-                     and member.mode in (0o600, 0o644, 0o700, 0o755), "unsafe localhost metadata archive member")
-                seen.add(name)
+                member_name = member.name.removeprefix("./").rstrip("/")
+                path = Path(member_name)
+                need(len(seen) < 1024 and member_name and not path.is_absolute() and path.as_posix() == member_name and ".." not in path.parts
+                     and (member_name == name or member_name.startswith(f"{name}/"))
+                     and member_name not in seen and (member.isdir() or member.isfile())
+                     and member.mode in (0o600, 0o644, 0o700, 0o755), f"unsafe {label} metadata archive member")
+                seen.add(member_name)
                 if member.isdir():
                     continue
-                relative = path.relative_to("localhost-provider").as_posix()
+                relative = path.relative_to(name).as_posix()
                 need(relative != "." and not set(path.parts) & {"identity", ".git", "target", "node_modules"}
                      and path.name not in CLI_HOME_CACHE and path.suffix not in (".key", ".pem", ".p12"),
-                     "unsafe localhost metadata archive file")
+                     f"unsafe {label} metadata archive file")
                 total += member.size
                 need(0 <= member.size <= 16 * 1024**2 and total <= 16 * 1024**2,
-                     "localhost metadata archive expansion exceeds bound")
+                     f"{label} metadata archive expansion exceeds bound")
                 data = archive.extractfile(member).read()
-                need(len(data) == member.size, "localhost metadata archive member is truncated")
+                need(len(data) == member.size, f"{label} metadata archive member is truncated")
                 # Runtime's tar xzf inherits main's owner-only umask; fs::copy keeps that mode.
-                files["capsules/localhost-provider/" + relative] = (data, member.mode & ~0o077)
+                files[f"capsules/{name}/" + relative] = (data, member.mode & ~0o077)
     except (tarfile.TarError, OSError, EOFError) as error:
-        raise ValueError("qualified localhost metadata archive is invalid") from error
-    file_names = {"localhost-provider/" + target.removeprefix("capsules/localhost-provider/") for target in files}
+        raise ValueError(f"qualified {label} metadata archive is invalid") from error
+    file_names = {f"{name}/" + target.removeprefix(f"capsules/{name}/") for target in files}
     need(not any(parent.as_posix() in file_names for name in seen for parent in Path(name).parents),
-         "localhost metadata archive file is used as a directory")
-    capsule = files.get("capsules/localhost-provider/capsule.json")
-    need(capsule is not None, "localhost metadata archive capsule manifest is absent")
+         f"{label} metadata archive file is used as a directory")
+    capsule = files.get(f"capsules/{name}/capsule.json")
+    need(capsule is not None, f"{label} metadata archive capsule manifest is absent")
     document = json.loads(capsule[0])
-    need(isinstance(document, dict), "localhost metadata archive capsule manifest is invalid")
+    need(isinstance(document, dict), f"{label} metadata archive capsule manifest is invalid")
     icon = document.get("icon", "")
     need(isinstance(icon, str) and icon and not Path(icon).is_absolute()
          and Path(icon).as_posix() == icon and ".." not in Path(icon).parts
-         and all("capsules/localhost-provider/" + icon + "/icon-" + str(size) + ".png" in files
-                 for size in (32, 64, 128, 256)), "localhost metadata archive icon closure is incomplete")
+         and all(f"capsules/{name}/" + icon + "/icon-" + str(size) + ".png" in files
+                 for size in (32, 64, 128, 256)), f"{label} metadata archive icon closure is incomplete")
     return files
 
 
+def cli_localhost_metadata_info(descriptor, platform_name):
+    return cli_provider_metadata_info("localhost-provider", descriptor, platform_name)
+
+
+def cli_localhost_metadata_files(raw, selected):
+    return cli_provider_metadata_files("localhost-provider", raw, selected)
+
+
+def cli_source_did_metadata():
+    """Use the same manifest and four icons as release provider metadata."""
+    source = Path(__file__).resolve().parents[1] / "capsules/did-provider"
+    output = io.BytesIO()
+    with gzip.GzipFile(fileobj=output, mode="wb", filename="", mtime=0) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            for name in ("did-provider", "did-provider/icons"):
+                member = tarfile.TarInfo(name)
+                member.type, member.mode, member.mtime = tarfile.DIRTYPE, 0o755, 0
+                archive.addfile(member)
+            for name in ("capsule.json", *("icons/icon-" + str(size) + ".png" for size in (32, 64, 128, 256))):
+                raw = (source / name).read_bytes()
+                member = tarfile.TarInfo("did-provider/" + name)
+                member.size, member.mode, member.mtime = len(raw), 0o644, 0
+                archive.addfile(member, io.BytesIO(raw))
+    return output.getvalue()
+
+
 def cli_setup_files(manifest):
+    providers = ("localhost-provider", *(CLI_DID_SETUP if "did_metadata" in manifest.get("setup", {}) else ()))
+    prefixes = tuple("capsules/" + name + "/" for name in (*CLI_WEB_CAPSULES, *providers))
     return {target: relative for target, relative in manifest["consumer"]["files"].items()
-            if target.startswith(tuple("capsules/" + name + "/" for name in (*CLI_WEB_CAPSULES, "localhost-provider"))) or target in
+            if target.startswith(prefixes) or target in
             tuple("bin/" + name for name in CLI_NATIVE_SETUP)}
 
 
@@ -1476,7 +1509,7 @@ def cli_support_view(manifest, release):
     did_files = {"capsules/did-provider/capsule.json"} if CLI_DID_SETUP else set()
     if release == "old":
         shared = {target: relative for target, relative in manifest["consumer"]["files"].items()
-                  if target not in setup_files and target not in did_files}
+                  if target not in setup_files and not target.startswith("capsules/did-provider/")}
         return {**manifest, "support_of": "old", "setup": previous["setup"], "consumer": {"files": {**shared, **previous["support"]}},
                 "qualified_capsules": previous["qualified_capsules"], "publications": {"old": manifest["publications"]["old"]}}
     return {**manifest, "support_of": "new", "initial_home": {**manifest["initial_home"], "files": sorted({*setup_files, *did_files, CLI_OPENER})},
@@ -1538,6 +1571,13 @@ def cli_admit_previous(root, manifest, env):
              "old native support differs from the published release")
         if name in CLI_DID_SETUP:
             need(name in previous["setup"]["artifacts"], "old DID helper is absent from setup")
+        if name in ("localhost-provider", "did-provider"):
+            metadata = cli_provider_metadata_info(name, published["external"][name], platform_name)
+            if metadata is not None:
+                relative = previous["setup"]["artifacts"][name + "-capsule-metadata.tar.gz"]
+                raw = cli_path(root, relative).read_bytes()
+                cli_provider_metadata_files(name, raw, metadata)
+                cli_metadata_cid(metadata["cid"], raw)
 
 
 def cli_home_archive(root, manifest, mapping, name="home"):
@@ -1563,11 +1603,11 @@ def cli_admit_setup(root, manifest):
         need(manifest["proof_kind"] == "harness-self-test",
              "real Runtime fixture requires signed setup artifacts")
         return {}
-    has_metadata = "localhost_metadata" in setup
+    metadata_keys = {key for _, key in CLI_PROVIDER_METADATA if key in setup}
     setup_components = cli_view_setup_components(manifest)
     setup_artifacts = tuple(name + ".tar.gz" if name in CLI_WEB_CAPSULES else name for name in setup_components)
-    need(set(setup) == ({"artifacts", "localhost_metadata"} if has_metadata else {"artifacts"})
-         and set(setup["artifacts"]) == set(setup_artifacts) | ({CLI_LOCALHOST_METADATA} if has_metadata else set()),
+    need(set(setup) == {"artifacts"} | metadata_keys
+         and set(setup["artifacts"]) == set(setup_artifacts) | {name + "-capsule-metadata.tar.gz" for name, key in CLI_PROVIDER_METADATA if key in metadata_keys},
          "fixed setup artifact closure required")
     mapping = cli_setup_files(manifest)
     need(all("bin/" + name in mapping for name in setup_components if name not in CLI_WEB_CAPSULES)
@@ -1588,7 +1628,7 @@ def cli_admit_setup(root, manifest):
             need(relative in manifest["files"], "setup artifact missing from inventory")
             binding = manifest["files"][relative]
             component = components["external"][name]
-            need(name == "localhost-provider" or "capsule_metadata" not in component,
+            need(name in ("localhost-provider", "did-provider") or "capsule_metadata" not in component,
                  "setup component has unmodeled capsule metadata")
             selected = component["platforms"][platform_name]
             target = "capsules/" + name if name in CLI_WEB_CAPSULES else "bin/" + name
@@ -1609,28 +1649,34 @@ def cli_admit_setup(root, manifest):
             else:
                 need(relative == mapping[target] and binding["mode"] & 0o111
                      and not selected.get("extract_path"), "native setup artifact differs from output inventory")
-        selected = cli_localhost_metadata_info(components["external"]["localhost-provider"], platform_name)
-        need((selected is not None) == has_metadata, "localhost metadata setup closure differs")
-        metadata_targets = {target for target in mapping if target.startswith("capsules/localhost-provider/")}
-        if has_metadata:
-            closure = setup["localhost_metadata"]
-            need(set(closure) == {"artifact", "files"} and closure["artifact"] == CLI_LOCALHOST_METADATA,
-                 "localhost metadata setup declaration differs")
-            relative = setup["artifacts"][CLI_LOCALHOST_METADATA]
-            binding = manifest["files"][relative]
-            need(selected.get("cid") == binding.get("cid") and binding["sha256"] == selected["checksum"].removeprefix("sha256:")
-                 and binding["bytes"] == selected["size"]
-                 and manifest["files"].get(manifest["holder"]["content"].get(binding["cid"]), {}).get("sha256") == binding["sha256"],
-                 "signed localhost metadata artifact differs")
-            expected = cli_localhost_metadata_files(cli_path(root, relative).read_bytes(), selected)
-            need(closure["files"] == sorted(expected) and metadata_targets == set(expected),
-                 "localhost metadata output inventory is incomplete")
-            for target, (raw, mode) in expected.items():
-                output = manifest["files"][mapping[target]]
-                need(output["bytes"] == len(raw) and output["sha256"] == hashlib.sha256(raw).hexdigest()
-                     and output["mode"] == mode, "localhost metadata output binding differs")
-        else:
-            need(not metadata_targets, "localhost metadata output has no signed archive")
+        for name, key in CLI_PROVIDER_METADATA:
+            label = name.removesuffix("-provider")
+            archive_name = name + "-capsule-metadata.tar.gz"
+            selected = cli_provider_metadata_info(name, components["external"].get(name, {}), platform_name)
+            need((selected is not None) == (key in metadata_keys), f"{label} metadata setup closure differs")
+            metadata_targets = {target for target in mapping if target.startswith(f"capsules/{name}/")}
+            if key in metadata_keys:
+                closure = setup[key]
+                need(set(closure) == {"artifact", "files"} and closure["artifact"] == archive_name,
+                     f"{label} metadata setup declaration differs")
+                relative = setup["artifacts"][archive_name]
+                binding = manifest["files"][relative]
+                need(selected.get("cid") == binding.get("cid") and binding["sha256"] == selected["checksum"].removeprefix("sha256:")
+                     and binding["bytes"] == selected["size"]
+                     and manifest["files"].get(manifest["holder"]["content"].get(binding["cid"]), {}).get("sha256") == binding["sha256"],
+                     f"signed {label} metadata artifact differs")
+                expected = cli_provider_metadata_files(name, cli_path(root, relative).read_bytes(), selected)
+                if name == "did-provider" and manifest.get("support_of") != "old":
+                    need(json.loads(expected["capsules/did-provider/capsule.json"][0]).get("authority", {}).get("rights"),
+                         "provider start is refused: did-provider declares no rights, and the Runtime grants only declared rights")
+                need(closure["files"] == sorted(expected) and metadata_targets == set(expected),
+                     f"{label} metadata output inventory is incomplete")
+                for target, (raw, mode) in expected.items():
+                    output = manifest["files"][mapping[target]]
+                    need(output["bytes"] == len(raw) and output["sha256"] == hashlib.sha256(raw).hexdigest()
+                         and output["mode"] == mode, f"{label} metadata output binding differs")
+            else:
+                need(not metadata_targets, f"{label} metadata output has no signed archive")
     return mapping
 
 
@@ -1658,14 +1704,16 @@ def cli_verify_setup_support(root, manifest, home_path):
         selected = cli_platform_entry(components["external"][name], platform_name)
         return selected["cid"], selected["checksum"]
     caches = [("capsules/" + name, cache_identity(name)) for name in CLI_WEB_CAPSULES]
-    if "localhost_metadata" in manifest["setup"]:
-        selected = cli_localhost_metadata_info(components["external"]["localhost-provider"], platform_name)
-        caches.append(("capsules/localhost-provider", (selected["cid"], selected["checksum"])))
-        folder = directory / "capsules/localhost-provider"
+    for name, key in CLI_PROVIDER_METADATA:
+        if key not in manifest["setup"]:
+            continue
+        selected = cli_provider_metadata_info(name, components["external"][name], platform_name)
+        caches.append(("capsules/" + name, (selected["cid"], selected["checksum"])))
+        folder = directory / "capsules" / name
         actual = {path.relative_to(directory).as_posix() for path in folder.rglob("*") if not path.is_dir()}
-        expected = {target for target in cli_setup_files(manifest) if target.startswith("capsules/localhost-provider/")}
-        need(actual == expected | {"capsules/localhost-provider/" + name for name in CLI_HOME_CACHE},
-             "installed localhost metadata output closure differs")
+        expected = {target for target in cli_setup_files(manifest) if target.startswith("capsules/" + name + "/")}
+        need(actual == expected | {"capsules/" + name + "/" + receipt for receipt in CLI_HOME_CACHE},
+             "installed " + name + " metadata output closure differs")
     for folder, values in caches:
         for name, expected in zip(CLI_HOME_CACHE, values):
             path = cli_path(directory, folder + "/" + name)
@@ -2032,14 +2080,21 @@ def cli_previous_layout(output, release, component_platform, artifact, executabl
             shutil.copyfile(artifact(selected), support / "bin" / name)
             (support / "bin" / name).chmod(0o755)
         metadata = descriptor.get("capsule_metadata")
-        if name == "localhost-provider" and metadata is not None:
+        if name in ("localhost-provider", "did-provider") and metadata is not None:
             selected = cli_platform_entry(metadata, component_platform)
-            need(selected["release_path"] == CLI_LOCALHOST_METADATA, "previous localhost metadata archive differs")
-            os.replace(artifact(selected), output / CLI_LOCALHOST_METADATA)
+            archive_name = name + "-capsule-metadata.tar.gz"
+            need(selected["release_path"] == archive_name, "previous provider metadata archive differs")
+            os.replace(artifact(selected), output / archive_name)
     if "did-provider" in previous_components:
-        # The published binary's capsule manifest comes from its signed source tree.
-        previous_manifest = subprocess.check_output(
-            ["git", "show", source["commit"] + ":capsules/did-provider/capsule.json"], cwd=repository)
+        if (output / CLI_DID_METADATA).exists():
+            descriptor = published["external"]["did-provider"]
+            selected = cli_provider_metadata_info("did-provider", descriptor, component_platform)
+            files = cli_provider_metadata_files("did-provider", (output / CLI_DID_METADATA).read_bytes(), selected)
+            previous_manifest = files["capsules/did-provider/capsule.json"][0]
+        else:
+            # Pre-metadata releases bind their helper manifest through the signed source.
+            previous_manifest = subprocess.check_output(
+                ["git", "show", source["commit"] + ":capsules/did-provider/capsule.json"], cwd=repository)
         manifest_path = support / "capsules/did-provider/capsule.json"
         manifest_path.parent.mkdir(mode=0o700, parents=True)
         manifest_path.write_bytes(previous_manifest)
@@ -2244,13 +2299,34 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             need(did_manifest is not None and did_manifest.is_file() and not did_manifest.is_symlink(),
                  "qualified DID helper manifest is unavailable")
             did_manifest_bytes = did_manifest.read_bytes()
+        did_raw, did_info, did_files = None, None, {}
+        if "did-provider" in native_names:
+            if old:
+                did_info = cli_provider_metadata_info("did-provider", qualified["external"]["did-provider"], component_platform)
+                if did_info is not None:
+                    did_raw = (previous / CLI_DID_METADATA).read_bytes()
+            else:
+                did_raw = cli_source_did_metadata()
+                did_info = {"install_path": "capsules/did-provider", "extract_path": "did-provider",
+                            "release_path": CLI_DID_METADATA, "size": len(did_raw),
+                            "checksum": "sha256:" + hashlib.sha256(did_raw).hexdigest()}
+            if did_info is not None:
+                did_files = cli_provider_metadata_files("did-provider", did_raw, did_info)
+                did_manifest_bytes = did_files["capsules/did-provider/capsule.json"][0]
+                if did_info.get("cid"):
+                    cli_metadata_cid(did_info["cid"], did_raw)
             did = json.loads(did_manifest_bytes)
             need(did.get("name") == "did-provider" and did.get("authority")
                  and did.get("provides") == qualified["external"]["did-provider"]["provider_runtime"]["provides"],
                  "qualified DID helper manifest differs from its runtime row")
+            if not old:
+                need(json.loads(did_manifest_bytes).get("authority", {}).get("rights"),
+                     "provider start is refused: did-provider declares no rights, and the Runtime grants only declared rights")
         size = (sum((support / "bin" / name).stat().st_size for name in native_names) + sum(path.stat().st_size for path in paths)
-                + sum(len(data) for data, _ in files_.values()) + len(raw or b"") + len(did_manifest_bytes or b""))
+                + sum(len(data) for data, _ in files_.values()) + len(raw or b"") + len(did_manifest_bytes or b"") + len(did_raw or b"")
+                + sum(len(data) for data, _ in did_files.values()))
         return {"support": support, "qualified": qualified, "capsules": capsules, "paths": paths,
+                "did_raw": did_raw, "did_info": did_info, "did_files": did_files,
                 "did_manifest": did_manifest_bytes, "native_names": native_names, "setup_components": setup_components,
                 "localhost": localhost_descriptor, "metadata_info": info, "metadata_raw": raw, "metadata_files": files_, "bytes": size}
 
@@ -2345,7 +2421,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             relative = add(prefix + "home-support/" + target, path)
             content(relative, raw=True)
             mapping[target] = relative
-        if current["did_manifest"] is not None:
+        if current["did_manifest"] is not None and current["did_info"] is None:
             target = "capsules/did-provider/capsule.json"
             relative = add(prefix + "home-support/" + target, current["did_manifest"])
             content(relative, raw=True)
@@ -2383,18 +2459,25 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             "install_path": "bin/localhost-provider", "checksum": "sha256:" + localhost["sha256"],
             "size": localhost["bytes"], "cid": localhost["cid"], "release_path": "localhost-provider"}}}
         setup = {"artifacts": {**archives, **native}}
-        if current["metadata_info"] is not None:
-            metadata_relative = add(prefix + CLI_LOCALHOST_METADATA, current["metadata_raw"])
-            metadata_cid = content(metadata_relative)
-            cli_metadata_cid(metadata_cid, current["metadata_raw"])
-            external["localhost-provider"]["capsule_metadata"] = json.loads(json.dumps(current["localhost"]["capsule_metadata"]))
-            cli_localhost_metadata_info(external["localhost-provider"], component_platform)["cid"] = metadata_cid
-            for target, (raw, mode) in sorted(current["metadata_files"].items()):
-                relative = add(prefix + "localhost-metadata/" + target, raw, mode)
+        metadata = (("localhost-provider", "localhost_metadata", current["metadata_info"], current["metadata_raw"],
+                     current["metadata_files"], current["localhost"].get("capsule_metadata")),
+                    ("did-provider", "did_metadata", current["did_info"], current["did_raw"], current["did_files"],
+                     {"install_path": "capsules/did-provider", "platforms": {component_platform: current["did_info"]}}))
+        for name, key, info, raw, files, descriptor in metadata:
+            if info is None:
+                continue
+            archive_name = name + "-capsule-metadata.tar.gz"
+            relative = add(prefix + archive_name, raw)
+            cid = content(relative)
+            cli_metadata_cid(cid, raw)
+            external[name]["capsule_metadata"] = json.loads(json.dumps(descriptor))
+            cli_provider_metadata_info(name, external[name], component_platform)["cid"] = cid
+            setup["artifacts"][archive_name] = relative
+            setup[key] = {"artifact": archive_name, "files": sorted(files)}
+            for target, (data, mode) in sorted(files.items()):
+                relative = add(prefix + key + "/" + target, data, mode)
                 content(relative, raw=True)
                 mapping[target] = relative
-            setup["artifacts"][CLI_LOCALHOST_METADATA] = metadata_relative
-            setup["localhost_metadata"] = {"artifact": CLI_LOCALHOST_METADATA, "files": sorted(current["metadata_files"])}
         # Like the release, list custody-provider outside the Home profile. Its
         # bytes are pinned but never served or installed: Home must start without it (#238).
         custody = support / "bin/custody-provider"
