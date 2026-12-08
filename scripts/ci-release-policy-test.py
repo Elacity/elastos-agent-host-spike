@@ -70,6 +70,16 @@ def jobs(source):
 
 
 JOBS = jobs(SOURCE)
+# The Studio runner's job-started hook (ops/studio-runner/README.md; the live host copy must match it).
+STUDIO_HOOK = WORKFLOW.parents[2] / "ops/studio-runner/mq-only.sh"
+STUDIO_QUEUE_PREFIX = "refs/heads/gh-readonly-queue/spike/agent-host/pr-"
+# Merge-group refs that are not this fork's spike/agent-host queue: another base, a base that
+# shares the prefix, a base nested under spike/agent-host/, and the branch itself.
+STUDIO_REFUSED_QUEUE_REFS = ("refs/heads/gh-readonly-queue/main/pr-1-abc",
+                             "refs/heads/gh-readonly-queue/spike/agent-host-other/pr-1-abc",
+                             "refs/heads/gh-readonly-queue/spike/agent-host/other/pr-1-abc",
+                             "refs/heads/spike/agent-host")
+TEST_ELASTOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) && fromJSON(\'["self-hosted","linux","arm64","elastos-mq"]\') || \'ubuntu-24.04\''
 CACHE_RE = re.compile(
     r"uses: (?:Swatinem/rust-cache|actions/cache(?:/restore|/save)?)@"
     r"|uses: \./\.github/actions/rust-compile-cache\b"
@@ -108,7 +118,7 @@ def evaluate(expression, context):
     expression = re.sub(r"(?:github|inputs|env|steps|matrix|needs)\.[\w.-]+",
                         lambda match: repr(context[match[0]]), expression)
     return eval(expression, {"__builtins__": {}},
-                {"startsWith": str.startswith, "true": True, "false": False})
+                {"startsWith": str.startswith, "fromJSON": json.loads, "true": True, "false": False})
 
 
 def event_context(event, ref, ref_type="", override="", head_ref=None, **extra):
@@ -2328,6 +2338,179 @@ class ReleasePolicyTests(unittest.TestCase):
             with self.subTest(mutation=name), self.assertRaises(AssertionError):
                 validate_restores_are_verified(changed)
 
+    def test_only_the_fork_merge_queue_uses_the_studio_runner(self):
+        """Evaluate test-elastos runs-on: only this fork's spike/agent-host merge queue gets the Studio runner."""
+        runs_on = field(JOBS["test-elastos"], "runs-on")
+        self.assertEqual(runs_on, "${{ " + TEST_ELASTOS_RUNS_ON + " }}")
+        studio = ["self-hosted", "linux", "arm64", "elastos-mq"]
+        fork, upstream = "Elacity/elastos-agent-host-spike", "elastos/elastos-runtime"
+        queue = "refs/heads/gh-readonly-queue/spike/agent-host/pr-1-abc"
+
+        def pick(event, repo, ref):
+            return evaluate(runs_on, event_context(event, ref, **{"github.repository": repo}))
+
+        self.assertIn("startsWith(github.ref, '" + STUDIO_QUEUE_PREFIX + "')", runs_on)
+        self.assertEqual(pick("merge_group", fork, queue), studio)
+        for event in ("pull_request", "pull_request_target", "push", "schedule", "workflow_dispatch", "workflow_run"):
+            for ref in (queue, "refs/heads/spike/agent-host", "refs/pull/1/merge"):
+                self.assertEqual(pick(event, fork, ref), "ubuntu-24.04", (event, ref))
+        self.assertEqual(pick("merge_group", upstream, queue), "ubuntu-24.04")
+        for ref in STUDIO_REFUSED_QUEUE_REFS:
+            self.assertEqual(pick("merge_group", fork, ref), "ubuntu-24.04", ref)
+        # The workflow's triggers are exactly these; a new one needs this test changed on purpose.
+        triggers = SOURCE.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"(?m)^  ([\w-]+):", triggers),
+                         ["workflow_dispatch", "push", "schedule", "pull_request", "merge_group"])
+        # No other job in any workflow may ask for a self-hosted runner.
+        for path in WORKFLOWS:
+            for job, text in jobs(path.read_text()).items():
+                if path == WORKFLOW and job == "test-elastos":
+                    continue
+                self.assertNotIn("elastos-mq", text, (path.name, job))
+                self.assertNotIn("self-hosted", text, (path.name, job))
+
+    def test_studio_hook_accepts_only_the_fork_merge_queue(self):
+        """Run the committed job-started hook: it admits only this fork's spike/agent-host queue ref."""
+        fork, queue = "Elacity/elastos-agent-host-spike", STUDIO_QUEUE_PREFIX + "1-abc"
+
+        def hook(event, repo, ref):
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                   "GITHUB_EVENT_NAME": event, "GITHUB_REPOSITORY": repo, "GITHUB_REF": ref}
+            return subprocess.run(["bash", str(STUDIO_HOOK)], env=env, capture_output=True, text=True, timeout=30)
+
+        accepted = hook("merge_group", fork, queue)
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        self.assertEqual(accepted.stdout, "")
+        refused = [(event, fork, ref)
+                   for event in ("pull_request", "pull_request_target", "push", "schedule",
+                                 "workflow_dispatch", "workflow_run", "")
+                   for ref in (queue, "refs/heads/spike/agent-host", "refs/pull/1/merge")]
+        refused += [("merge_group", repo, queue)
+                    for repo in ("elastos/elastos-runtime", "Elacity/elastos-agent-host-spike-other",
+                                 "other/Elacity/elastos-agent-host-spike", "")]
+        refused += [("merge_group", fork, ref) for ref in STUDIO_REFUSED_QUEUE_REFS + ("", "x" + queue)]
+        for event, repo, ref in refused:
+            with self.subTest(event=event, repo=repo, ref=ref):
+                result = hook(event, repo, ref)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("::error::This runner takes only spike/agent-host merge-queue jobs", result.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "the shim hands root callers to the real sudo; check it as a normal user")
+    def test_studio_sudo_shim_runs_nothing(self):
+        """The runner's /usr/local/bin/sudo answers only Playwright's dependency request, and only when every
+        package is already installed; it never runs anything it is handed."""
+        shim = STUDIO_HOOK.parent / "sudo-shim.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "dpkg-query"
+            fake.write_text('#!/bin/bash\ncase "${@: -1}" in libnss3|libgtk-3-0) printf "install ok installed";; '
+                            '*) exit 1;; esac\n')
+            fake.chmod(0o755)
+            marker = Path(tmp) / "ran"
+            env = {"PATH": tmp + ":" + os.environ.get("PATH", "/usr/bin:/bin")}
+
+            def sudo(*args):
+                return subprocess.run(["bash", str(shim), *args], env=env, capture_output=True, text=True, timeout=30)
+
+            apt = "apt-get update && apt-get install -y --no-install-recommends "
+            ok = sudo("--", "sh", "-c", apt + "libnss3 libgtk-3-0")
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            refused = [("--", "sh", "-c", apt + "libnss3 missing-package"),
+                       ("--", "sh", "-c", apt + f"libnss3; touch {marker}"),
+                       ("--", "sh", "-c", f"touch {marker}"),
+                       ("sh", "-c", apt + "libnss3"),
+                       ("--", "sh", "-c", apt + "libnss3", "extra"),
+                       ("touch", str(marker)), ("-n", "true"), ("iptables", "-F"), ()]
+            for args in refused:
+                with self.subTest(args=args):
+                    self.assertEqual(sudo(*args).returncode, 1)
+            self.assertFalse(marker.exists(), "the sudo shim ran a command it was handed")
+
+    def test_studio_recipe_loop_and_files_agree(self):
+        """ci-runner.yaml embeds fence.sh and sudo-shim.sh verbatim, forwards no VM port to the Studio, and
+        slot-loop.sh pins the committed hook and shim by SHA-256."""
+        here = STUDIO_HOOK.parent
+        recipe = (here / "ci-runner.yaml").read_text()
+
+        def indent(text):
+            return "".join("    " + line if line.strip() else line for line in text.splitlines(True))
+
+        fence = indent((here / "fence.sh").read_text())
+        self.assertIn("  script: |\n" + fence, recipe)
+        self.assertTrue(recipe.endswith(fence), "the fence must be the last provision step")
+        self.assertIn("<<'SHIM'\n" + indent((here / "sudo-shim.sh").read_text()) + "    SHIM\n", recipe)
+        # Exactly these rules, nothing before or after them: no VM port reaches the Studio, no host folder is shared.
+        forwards = recipe[recipe.index("\nportForwards:\n") + 1:recipe.index("\nprovision:\n") + 1]
+        rule = '- guestIP: "{}"\n  guestPortRange: [1, 65535]\n  proto: any\n  ignore: true\n'
+        self.assertEqual(forwards, "portForwards:\n" + rule.format("0.0.0.0") + rule.format("127.0.0.1"))
+        self.assertEqual(re.findall(r"(?m)^mounts:.*$", recipe), ["mounts: []"])
+        loop = (here / "slot-loop.sh").read_text()
+        for name, path in (("HOOK_SHA", STUDIO_HOOK), ("SHIM_SHA", here / "sudo-shim.sh")):
+            with self.subTest(pin=name):
+                self.assertIn(f"\n{name}={hashlib.sha256(path.read_bytes()).hexdigest()}\n", loop)
+        self.assertIn('< "$M/lockcheck.sh"', loop)
+        self.assertIn('want="$HOOK_SHA $SHIM_SHA $FENCE_SHA hooks=1/1 left=0 denied=1 groups=kvm,runner"', loop)
+        self.assertIn('[ "$found" = 0 ] && bad=', loop)
+
+    def test_studio_lockcheck_reports_each_lock(self):
+        """Run the committed lockcheck.sh against a fake clone: a good clone gives the pinned line, and each broken
+        lock changes it."""
+        lockcheck = STUDIO_HOOK.parent / "lockcheck.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root, bin_dir = Path(tmp) / "root", Path(tmp) / "bin"
+            slot = root / "home/runner/slot1"
+            slot.mkdir(parents=True)
+            (root / "usr/local/bin").mkdir(parents=True)
+            bin_dir.mkdir()
+            (root / "home/runner/mq-only.sh").write_bytes(STUDIO_HOOK.read_bytes())
+            (root / "usr/local/bin/sudo").write_text("shim\n")
+
+            def tool(name, body):
+                (bin_dir / name).write_text("#!/bin/bash\n" + body + "\n")
+                (bin_dir / name).chmod(0o755)
+
+            # Stock macOS has no sha256sum; this stand-in reads stdin like the real one.
+            tool("sha256sum", 'python3 -c "import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), \'-\')"')
+            tool("iptables", '[ -n "${IPT_FAIL:-}" ] && exit 1; echo "-P OUTPUT ACCEPT"; echo "-A OUTPUT -j REJECT"')
+            tool("ip6tables", 'echo "-P OUTPUT ACCEPT"; echo "-A OUTPUT -j REJECT6"')
+            tool("id", 'echo "${ID_GROUPS:-runner kvm}"')
+            tool("fake-sudo", 'echo "${SUDO_SAYS:-User runner is not allowed to run sudo on vm.}"')
+
+            def check(env_extra=None, env_file="ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh\n"):
+                (slot / ".env").write_text(env_file)
+                env = {"PATH": f"{bin_dir}:" + os.environ.get("PATH", "/usr/bin:/bin"), "LOCKCHECK_ROOT": str(root),
+                       "LOCKCHECK_SUDO": str(bin_dir / "fake-sudo"), **(env_extra or {})}
+                done = subprocess.run(["bash", str(lockcheck)], env=env, capture_output=True, text=True, timeout=30)
+                return done.returncode, done.stdout.split() if done.returncode == 0 else done.stderr
+
+            digest = lambda data: hashlib.sha256(data).hexdigest()
+            rules = b"-P OUTPUT ACCEPT\n-A OUTPUT -j REJECT\n-P OUTPUT ACCEPT\n-A OUTPUT -j REJECT6\n"
+            good = [digest(STUDIO_HOOK.read_bytes()), digest(b"shim\n"), digest(rules),
+                    "hooks=1/1", "left=0", "denied=1", "groups=kvm,runner"]
+            self.assertEqual(check(), (0, good))
+            cases = {
+                "second hook line": ({}, "ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh\n"
+                                         "ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/x\n", "hooks=2/1"),
+                "other hook": ({}, "ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/x\n", "hooks=1/0"),
+                "sudo rule": ({"SUDO_SAYS": "User runner may run the following commands on vm:"}, None, "denied=0"),
+                "sudo error": ({"SUDO_SAYS": "sudo: unable to read sudoers"}, None, "denied=0"),
+                "extra group": ({"ID_GROUPS": "runner kvm sudo"}, None, "groups=kvm,runner,sudo"),
+            }
+            for name, (extra, env_file, expect) in cases.items():
+                with self.subTest(case=name):
+                    rc, out = check(extra, env_file) if env_file else check(extra)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn(expect, out)
+                    self.assertNotEqual(out, good)
+            (slot / ".credentials").write_text("x")
+            self.assertIn("left=1", check()[1])
+            (slot / ".credentials").unlink()
+            (root / "home/runner/mq-only.sh").write_text("exit 0\n")
+            self.assertNotEqual(check()[1][0], good[0], "an altered hook must change the hook digest")
+            (root / "home/runner/mq-only.sh").write_bytes(STUDIO_HOOK.read_bytes())
+            self.assertNotEqual(check({"IPT_FAIL": "1"})[0], 0, "a failed rule read must stop the check")
+            (root / "usr/local/bin/sudo").unlink()
+            self.assertNotEqual(check()[0], 0, "a missing shim must stop the check, not print a line")
+
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {
             "source-gate": ("source-gate", "ubuntu-24.04"),
@@ -2337,7 +2520,8 @@ class ReleasePolicyTests(unittest.TestCase):
             "engine-llama-arm64": ("engine-llama-arm64", "ubuntu-24.04-arm"),
             "engine-llama-amd64": ("engine-llama-amd64", "ubuntu-24.04"),
             "lint": ("lint", "ubuntu-24.04"),
-            "test-elastos": ("test-elastos", "ubuntu-24.04"),
+            # Only this fork's spike/agent-host merge queue uses the Studio runner (Sash, 7 Dec 2026).
+            "test-elastos": ("test-elastos", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
             "test-behaviour": ("test-behaviour", "ubuntu-24.04"),
             "test-capsules": ("test-capsules", "ubuntu-24.04"),
             "custody-harness-smoke": ("custody-harness-smoke", "ubuntu-24.04"),

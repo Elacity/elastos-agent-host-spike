@@ -1315,6 +1315,7 @@ fn available_space(path: &Path) -> anyhow::Result<u64> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::test_support::wait_for_later_ctime;
     use sha2::Digest;
 
     fn sha(bytes: &[u8]) -> String {
@@ -2057,6 +2058,11 @@ JSON
         for (name, role) in [("vmlinux", "kernel"), ("initrd", "initrd")] {
             let path = installed.join(name);
             let original_file = fs::read(&path).unwrap();
+            wait_for_later_ctime(&[
+                path.clone(),
+                installed.join(RECEIPT),
+                installed.join(RECEIPT_HASH),
+            ]);
             let replacement = installed.join(format!("{name}.replacement"));
             fs::write(&replacement, b"forged").unwrap();
             fs::rename(&replacement, &path).unwrap();
@@ -2082,6 +2088,11 @@ JSON
             assert!(
                 verified_seed_identity(&installed.join("rootfs.ext4"), "darwin-arm64").is_err()
             );
+            wait_for_later_ctime(&[
+                path.clone(),
+                installed.join(RECEIPT),
+                installed.join(RECEIPT_HASH),
+            ]);
             fs::write(&replacement, original_file).unwrap();
             fs::rename(&replacement, &path).unwrap();
             fs::write(installed.join(RECEIPT), &original_receipt).unwrap();
@@ -2165,6 +2176,7 @@ JSON
             for path in &paths {
                 // Even identical bytes rewritten after admission change the
                 // file identity; receipt and sibling mutations also revoke it.
+                wait_for_later_ctime(std::slice::from_ref(path));
                 fs::write(path, fs::read(path).unwrap()).unwrap();
                 assert!(verified_seed_identity(&rootfs, platform).is_err());
                 verify_installed(data, &info, platform).unwrap();
@@ -3067,7 +3079,11 @@ JSON
         for (name, bytes) in arm64_fixture(b"working-image") {
             fs::write(path.join(name), bytes).unwrap();
         }
-        FILES.map(|name| path.join(name))
+        let paths = FILES.map(|name| path.join(name));
+        // The image identity detects a same-size, mtime-restored rewrite by
+        // ctime; each test mutation must land in a later ctime tick.
+        wait_for_later_ctime(&paths);
+        paths
     }
 
     #[test]
@@ -3582,6 +3598,7 @@ JSON
             .unwrap();
             let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
             identity.check(&alias).unwrap();
+            wait_for_later_ctime(std::slice::from_ref(&alias));
             fs::remove_file(&alias).unwrap();
             symlink(&paths[1], &alias).unwrap();
             assert!(identity

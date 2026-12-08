@@ -715,8 +715,17 @@ jobs:
 
   test-elastos:
     name: test-elastos
-    runs-on: ubuntu-24.04
-    # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
+    # Merge-queue runs of this fork's spike/agent-host go to our own Mac Studio: a fresh Linux ARM64
+    # VM (16 CPUs, 96 GB) cloned for each job and deleted after it, with no host folders and no
+    # route to private address ranges. The 16 GB hosted runner kept losing this job while one rustc
+    # peaked near 14.5 GB. The runner refuses any job that is not such a merge-queue run (its
+    # job-started hook checks event, ref and repository), and outside pull requests need a
+    # maintainer's approval before any of their CI runs. ops/studio-runner/ holds the hook, the
+    # per-job loop and the VM recipe; the live host copies must match them. Every other event stays on hosted
+    # ubuntu-24.04 (x86-64): ordinary and batch pull requests, and post-merge pushes (a burst of
+    # merges runs only the newest), so x86-64 test-elastos runs on each pull request's own head;
+    # in the queue, lint, musl-check-linux and source-home-linux stay x86-64.
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","linux","arm64","elastos-mq"]') || 'ubuntu-24.04' }}
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
     timeout-minutes: 90  # main runs take 45-55 min; 60 cancelled good runs (29 Nov)
     needs: fork-gate
