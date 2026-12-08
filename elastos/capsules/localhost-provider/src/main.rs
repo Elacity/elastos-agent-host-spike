@@ -885,6 +885,20 @@ fn offered_v2_root(path: &str) -> Result<(), String> {
 static REVISION_GAP: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> =
     std::sync::Mutex::new(None);
 
+#[cfg(test)]
+thread_local! {
+    static READ_PREFLIGHT_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_read_preflight() {
+    READ_PREFLIGHT_GAP.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
 fn between_revision_reads() {
     #[cfg(test)]
     if let Some(hook) = REVISION_GAP.lock().expect("revision gap").as_mut() {
@@ -909,13 +923,20 @@ fn plain_root_path(path: &str) -> bool {
         .is_some_and(|(root, _)| is_plaintext_root(root))
 }
 
-fn window_of(bytes: &[u8], start: u64, window: u64) -> Vec<u8> {
+const WHOLE_OBJECT_RANGED_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const WHOLE_OBJECT_RANGED_LIMIT_MSG: &str =
+    "ranged read of a whole-object store is limited to 16 MiB until a chunked format exists";
+
+fn window_of(mut bytes: Vec<u8>, start: u64, window: u64) -> Vec<u8> {
     let start = usize::try_from(start)
         .unwrap_or(usize::MAX)
         .min(bytes.len());
-    let room = usize::try_from(window).unwrap_or(usize::MAX);
-    let end = start.saturating_add(room).min(bytes.len());
-    bytes[start..end].to_vec()
+    let end = start
+        .saturating_add(usize::try_from(window).unwrap_or(usize::MAX))
+        .min(bytes.len());
+    bytes.truncate(end);
+    bytes.drain(..start);
+    bytes
 }
 
 /// A v2 read. A plain file whose length exceeds the window is refused before
@@ -935,6 +956,9 @@ fn read_v2_window(
     ranged: bool,
     if_revision: Option<&str>,
 ) -> io::Result<serde_json::Value> {
+    if if_revision == Some("") {
+        return Err(v2_fail("invalid", "if_revision must be a non-empty string"));
+    }
     if let Err(root) = offered_v2_root(path) {
         return Err(v2_fail(
             "root_not_offered",
@@ -975,25 +999,88 @@ fn read_v2_window(
         {
             return plain_revision_window(&full_path, start, window);
         }
+        if ranged
+            && encrypted_plaintext_lower_bound(fs::metadata(&full_path)?.len())
+                > WHOLE_OBJECT_RANGED_MAX_BYTES
+        {
+            return Err(v2_fail("invalid", WHOLE_OBJECT_RANGED_LIMIT_MSG));
+        }
         if by_bytes {
-            let raw = fs::read(&full_path)?;
+            // Bound the read as well as metadata: the file can grow after preflight.
+            let limit = 2 * (WHOLE_OBJECT_RANGED_MAX_BYTES + 16) + 96;
+            let mut raw = Vec::new();
+            fs::File::open(&full_path)?
+                .take(limit + 1)
+                .read_to_end(&mut raw)?;
+            if raw.len() as u64 > limit {
+                return Err(v2_fail(
+                    "invalid",
+                    if ranged {
+                        WHOLE_OBJECT_RANGED_LIMIT_MSG
+                    } else {
+                        "object is over the read cap"
+                    },
+                ));
+            }
             let key = provider.encryption_key.as_ref().expect("plain root key");
             let body = decrypt_bytes(key, &raw).unwrap_or(raw);
+            if ranged && body.len() as u64 > WHOLE_OBJECT_RANGED_MAX_BYTES {
+                return Err(v2_fail("invalid", WHOLE_OBJECT_RANGED_LIMIT_MSG));
+            }
             if !ranged && (body.len() as u64).saturating_sub(start) > window {
                 return Err(v2_fail("invalid", "object is over the read cap"));
             }
-            return Ok((window_of(&body, start, window), fnv_hex(&body)));
+            let revision = fnv_hex(&body);
+            return Ok((window_of(body, start, window), revision));
         }
         if !encrypted {
             let bytes = provider.read_file(path, token, offset, length)?;
             let revision = fnv_hex(&bytes);
             return Ok((bytes, revision));
         }
-        let plain = provider.read_file(path, token, None, None)?;
+        #[cfg(test)]
+        after_read_preflight();
+        let limit = if ranged {
+            2 * (WHOLE_OBJECT_RANGED_MAX_BYTES + 16) + 96
+        } else if length.is_some() {
+            start
+                .saturating_add(window)
+                .saturating_add(16)
+                .saturating_mul(2)
+                .saturating_add(96)
+                .min(localhost_provider::SEALED_READ_HARD_LIMIT)
+        } else {
+            localhost_provider::SEALED_READ_HARD_LIMIT
+        };
+        provider.validate_token(token, "read", path)?;
+        let key = provider
+            .encryption_key
+            .as_ref()
+            .expect("encrypted root key");
+        let plain =
+            localhost_provider::read_sealed_localhost_file_bounded(key, &full_path, path, limit)
+                .map_err(|err| {
+                    if err.kind() == io::ErrorKind::FileTooLarge {
+                        v2_fail(
+                            "invalid",
+                            if ranged {
+                                WHOLE_OBJECT_RANGED_LIMIT_MSG
+                            } else {
+                                "object is over the read cap"
+                            },
+                        )
+                    } else {
+                        err
+                    }
+                })?;
+        if ranged && plain.len() as u64 > WHOLE_OBJECT_RANGED_MAX_BYTES {
+            return Err(v2_fail("invalid", WHOLE_OBJECT_RANGED_LIMIT_MSG));
+        }
         if !ranged && (plain.len() as u64).saturating_sub(start) > window {
             return Err(v2_fail("invalid", "object is over the read cap"));
         }
-        Ok((window_of(&plain, start, window), fnv_hex(&plain)))
+        let revision = fnv_hex(&plain);
+        Ok((window_of(plain, start, window), revision))
     };
     let before_len = metadata.len();
     let before_modified = metadata.modified().ok();
@@ -2519,6 +2606,72 @@ mod tests {
     }
 
     #[test]
+    fn ranged_whole_object_limit_before_body() {
+        let dir = setup_test_dir();
+        let provider = make_encrypted_provider(&dir);
+        let sealed = localhost_provider::encrypt_file_key_bytes(
+            &test_key(),
+            &vec![b'x'; 16 * 1024 * 1024 + 17],
+        )
+        .unwrap();
+        for root in ["Local", "Users", "Public"] {
+            fs::create_dir_all(dir.path().join(root)).unwrap();
+            let path = format!("{root}/range.bin");
+            fs::write(dir.path().join(&path), &sealed).unwrap();
+            let _ = localhost_provider::take_sealed_read_bytes();
+            let error = read_v2_window(&provider, &path, "token", Some(4), Some(3), true, None)
+                .unwrap_err();
+            assert_eq!(v2_read_code(&error), "invalid");
+            assert_eq!(error.to_string(), "ranged read of a whole-object store is limited to 16 MiB until a chunked format exists");
+            assert!(localhost_provider::take_sealed_read_bytes() <= 64);
+            fs::write(
+                dir.path().join(&path),
+                localhost_provider::encrypt_file_key_bytes(&test_key(), b"0123456789abcdef")
+                    .unwrap(),
+            )
+            .unwrap();
+            let read =
+                read_v2_window(&provider, &path, "token", Some(4), Some(3), true, None).unwrap();
+            assert_eq!(read["content"]["b64"], encode_b64(b"456"));
+            assert_eq!(read["revision"], fnv_hex(b"0123456789abcdef"));
+        }
+    }
+
+    #[test]
+    fn ranged_whole_object_post_decrypt_limit() {
+        let dir = setup_test_dir();
+        let provider = make_encrypted_provider(&dir);
+        let sealed = localhost_provider::encrypt_file_key_bytes(
+            &test_key(),
+            &vec![b'x'; 16 * 1024 * 1024 + 1],
+        )
+        .unwrap();
+        assert!(encrypted_plaintext_lower_bound(sealed.len() as u64) <= 16 * 1024 * 1024);
+        for root in ["Local", "Users", "Public"] {
+            fs::create_dir_all(dir.path().join(root)).unwrap();
+            let path = format!("{root}/range.bin");
+            fs::write(dir.path().join(&path), &sealed).unwrap();
+            let error = read_v2_window(&provider, &path, "token", Some(4), Some(3), true, None)
+                .unwrap_err();
+            assert!(error.to_string().contains("ranged read of a whole-object store is limited to 16 MiB until a chunked format exists"));
+        }
+        let mut json = vec![b' '; 16 * 1024 * 1024 + 1];
+        json[..2].copy_from_slice(b"{}");
+        fs::write(dir.path().join("Public/plain.json"), json).unwrap();
+        let error = read_v2_window(
+            &provider,
+            "Public/plain.json",
+            "token",
+            Some(0),
+            Some(3),
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("ranged read of a whole-object store is limited to 16 MiB until a chunked format exists"));
+    }
+
+    #[test]
     fn ranged_large_plain_file_with_a_key_has_one_revision() {
         use std::io::{Seek, SeekFrom};
         let dir = setup_test_dir();
@@ -2630,27 +2783,29 @@ mod tests {
             }
             other => panic!("oversized object was read: {other:?}"),
         }
-        *REVISION_GAP.lock().expect("gap") = Some(Box::new({
-            let path = dir.path().join("Local/note.txt");
-            move || {
-                fs::write(&path, b"changed").unwrap();
+        for ranged in [false, true] {
+            *REVISION_GAP.lock().expect("gap") = Some(Box::new({
+                let path = dir.path().join("Local/note.txt");
+                move || {
+                    fs::write(&path, b"changed").unwrap();
+                }
+            }));
+            let gap: ProviderRequest = serde_json::from_value(serde_json::json!({
+                "op": "read",
+                "path": "Local/note.txt",
+                "offset": if ranged { 4 } else { 0 },
+                "length": if ranged { 3 } else { 64 },
+                "ranged": ranged,
+                "check_revision": true
+            }))
+            .unwrap();
+            match provider.handle_request(gap) {
+                ProviderResponse::Error { code, message } => {
+                    assert_eq!(code, "revision_conflict");
+                    assert!(message.contains("revision_conflict"), "{message}");
+                }
+                other => panic!("a changed file was accepted: {other:?}"),
             }
-        }));
-        let gap: ProviderRequest = serde_json::from_value(serde_json::json!({
-            "op": "read",
-            "path": "Local/note.txt",
-            "offset": 4,
-            "length": 3,
-            "ranged": true,
-            "check_revision": true
-        }))
-        .unwrap();
-        match provider.handle_request(gap) {
-            ProviderResponse::Error { code, message } => {
-                assert_eq!(code, "revision_conflict");
-                assert!(message.contains("revision_conflict"), "{message}");
-            }
-            other => panic!("a changed file was accepted: {other:?}"),
         }
         *REVISION_GAP.lock().expect("gap") = None;
         for root in [
@@ -2734,6 +2889,79 @@ mod tests {
             }
             other => panic!("the encrypted body was read: {other:?}"),
         }
+    }
+
+    #[test]
+    fn encrypted_growth_after_preflight_is_bounded() {
+        for ranged in [false, true] {
+            let dir = setup_test_dir();
+            fs::create_dir_all(dir.path().join("Local")).unwrap();
+            let provider = make_encrypted_provider(&dir);
+            provider
+                .write_file("Local/grow", "token", b"small", false)
+                .unwrap();
+            let path = dir.path().join("Local/grow");
+            let key = *provider.encryption_key.as_ref().unwrap();
+            let max_plain = if ranged {
+                WHOLE_OBJECT_RANGED_MAX_BYTES
+            } else {
+                64
+            };
+            let limit = 2 * (max_plain + 16) + 96;
+            let grown =
+                localhost_provider::encrypt_bytes(&key, &vec![b'x'; max_plain as usize + 4096])
+                    .unwrap();
+            READ_PREFLIGHT_GAP.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || fs::write(path, grown).unwrap()))
+            });
+            localhost_provider::take_sealed_read_bytes();
+            let err = read_v2_window(
+                &provider,
+                "Local/grow",
+                "token",
+                Some(0),
+                Some(64),
+                ranged,
+                None,
+            )
+            .unwrap_err();
+            let bytes = localhost_provider::take_sealed_read_bytes();
+            assert!(bytes <= limit + 1, "read {bytes} bytes with cap {limit}");
+            assert!(
+                err.to_string().contains(if ranged {
+                    WHOLE_OBJECT_RANGED_LIMIT_MSG
+                } else {
+                    "object is over the read cap"
+                }),
+                "{err}"
+            );
+            assert_eq!(v2_read_code(&err), "invalid", "{err}");
+        }
+    }
+
+    #[test]
+    fn empty_read_revision_is_invalid() {
+        let dir = setup_test_dir();
+        fs::create_dir_all(dir.path().join("Local")).unwrap();
+        let provider = plain_provider(&dir);
+        provider
+            .write_file("Local/note", "token", b"hello", false)
+            .unwrap();
+        let err = read_v2_window(
+            &provider,
+            "Local/note",
+            "token",
+            None,
+            Some(64),
+            true,
+            Some(""),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("if_revision must be a non-empty string"),
+            "{err}"
+        );
     }
 
     #[test]

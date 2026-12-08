@@ -153,3 +153,58 @@ impl ui::HostWithStore<HostState> for HasSelf<HostState> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::Digest;
+
+    #[tokio::test]
+    async fn ranged_invoke_status_reaches_the_guest() {
+        let engine = crate::engine().unwrap();
+        let mut state = HostState::default();
+        let uri = "localhost://Users/self/range.bin";
+        state.policy.push((uri.into(), vec!["read".into()]));
+        state.objects.insert(
+            uri.into(),
+            objects::StubObject::new(b"0123456789abcdef".to_vec()),
+        );
+        let grant = objects::request_grant(&mut state, uri.into(), vec!["read".into()]).unwrap();
+        let mut store = wasmtime::Store::new(&engine, state);
+        store
+            .run_concurrent(async move |accessor| {
+                for (params, expected) in [
+                    (
+                        br#"{"offset":4,"length":3}"#.as_slice(),
+                        format!(
+                            "ok;revision={:x}",
+                            sha2::Sha256::digest(b"0123456789abcdef")
+                        ),
+                    ),
+                    (br#"{"max_bytes":16}"#.as_slice(), "ok".into()),
+                ] {
+                    let request = types::InvokeRequest {
+                        resource: uri.into(),
+                        operation: "read".into(),
+                        grant: Some(grant.id.clone()),
+                        params: params.to_vec(),
+                    };
+                    let (status, mut stream, mut trailer) =
+                        <HasSelf<HostState> as providers::HostWithStore<HostState>>::invoke(
+                            accessor, request, None,
+                        )
+                        .await
+                        .unwrap();
+                    accessor.with(|mut access| {
+                        stream.close(&mut access).unwrap();
+                        trailer.close(&mut access).unwrap();
+                    });
+                    assert_eq!(status.status, expected);
+                }
+                Ok::<_, wasmtime::Error>(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
