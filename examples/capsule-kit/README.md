@@ -117,3 +117,29 @@ network isolation available. Acceptance builds a committed path dependency from 
 Cargo home, then checks that a build script cannot reach a live host TCP listener. These
 real checks fail when their prerequisites are absent. Linux selection and probe refusal
 paths also have unit tests; real namespace acceptance requires running the suite on Linux.
+
+
+`scripts/release.py` builds a pinned component, packs it, signs its CID with the given
+key file, and verifies the detached claim before publishing a new output directory:
+
+```sh
+python3 -I -B examples/capsule-kit/scripts/release.py spec.json /path/to/repo /path/to/fresh-work wasm32-unknown-unknown /path/to/capsule --key /path/to/key --out /path/to/new-release
+```
+
+The capsule folder supplies `capsule.json` with a relative `.wasm` entrypoint. The command
+stages that manifest and the built Wasm in a private temporary directory; the source
+capsule folder stays unchanged. It checks the Wasm digest and checks that pack and verify
+return the same CID. The bundle tool runs through Cargo with `--locked --offline` and an
+explicit manifest path. The signing tool reads the key at the supplied path.
+
+Success prints the bundle path, CID, and detached claim path on three lines. The output
+folder contains `bundle/` and `claim.json`. An existing output is refused. Each failed
+stage exits 1 with `refused: <stage>_failed: <code>` and removes staged output; usage
+errors exit 2. The caller owns the build work directory and removes it after use.
+
+Run `python3 -I -B examples/capsule-kit/scripts/release_test.py` with Python 3.11+.
+Integration tests use the real offline bundle CLI and a fixture build result. The full
+CLI test also uses the network-isolated build; it skips only when OS isolation reports
+`network_isolation_unavailable`, as on a Mac inside a nested sandbox. The CTO reruns
+that test on the host Mac. Linux host acceptance runs the same test with network
+namespaces available. Fixture keys and all test directories are removed after each test.
