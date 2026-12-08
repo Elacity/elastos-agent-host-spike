@@ -94,8 +94,9 @@ python3 -I -B examples/capsule-kit/scripts/build_run.py spec.json /path/to/repo 
 ```
 
 The CLI prints `<sha256>  <artifact_path>`. The caller owns removal of the work directory
-on success and refusal. The runner probes OS isolation before observing the compiler or
-exporting source. macOS uses `/usr/bin/sandbox-exec` with `(deny network*)`; Linux uses
+on success and refusal. The runner validates the spec fields and compiler pin, then probes
+OS isolation before observing the compiler or exporting source. macOS uses
+`/usr/bin/sandbox-exec` with `(deny network*)`; Linux uses
 an absolute system `unshare` with a new network namespace and user mapping (root may use
 a network namespace alone). The wrapper isolates compiler observation and the full Cargo
 process tree. This is a network boundary; the build keeps the operator's filesystem access.
@@ -104,16 +105,23 @@ Installed compiler and target inputs must already exist. Path dependencies need 
 Cargo home and the committed lockfile; the runner downloads nothing.
 
 Isolation absence or probe failure receives `network_isolation_unavailable`. Compiler
-observation errors receive `unpinned_compiler`; Cargo errors and timeout receive `build_failed`.
+pin parsing and observation errors receive `unpinned_compiler`. Cargo errors and timeout
+receive `build_failed`, with a UTF-8-safe stderr tail of at most 4096 bytes when available.
+A concurrent reader drains stderr into a bounded buffer.
 The runner terminates the owned process group on timeout. Exactly one direct `.wasm` file
 in the target profile directory is required: zero receives `missing_artifact`, several receive
 `multiple_artifacts`, and a symlink or irregular artifact receives `invalid_artifact`.
 Input refusals from `build_input.py` retain their codes. The CLI exits 1 with `refused: <code>`;
-bad JSON or an oversized spec receives `invalid_spec`, and bad argument count exits 2.
+bad JSON (including excessive nesting) or an oversized spec receives `invalid_spec`.
+An invalid input path, including a symlink loop, receives `invalid_input`; bad argument count exits 2.
 
 Run `python3 -I -B examples/capsule-kit/scripts/build_run_test.py` with Python 3.11+.
-The tests require installed Rust 1.95.0 and the `wasm32-unknown-unknown` target, with host
-network isolation available. Acceptance builds a committed path dependency from an empty
-Cargo home, then checks that a build script cannot reach a live host TCP listener. These
-real checks fail when their prerequisites are absent. Linux selection and probe refusal
-paths also have unit tests; real namespace acceptance requires running the suite on Linux.
+The real tests require installed Rust 1.95.0 and the `wasm32-unknown-unknown` target.
+Acceptance builds a committed path dependency from an empty
+Cargo home, then requires a build-script marker before checking that the script cannot
+reach a live host TCP listener. The real tests skip with a stated reason only when an
+independent host probe finds OS isolation unavailable. Where that probe succeeds, runner
+isolation failures and missing Rust or target inputs fail the tests. The runner itself
+refuses with `network_isolation_unavailable` when isolation is unavailable; unit tests
+cover this refusal. Linux selection and probe refusal paths also have unit tests; real
+namespace acceptance requires running the suite on Linux.

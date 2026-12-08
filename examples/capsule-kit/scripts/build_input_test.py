@@ -389,6 +389,14 @@ class BuildInputTests(unittest.TestCase):
         with self.assertRaisesRegex(kit.Refusal, '^invalid_repository$'):
             kit.prepare(self.spec, self.root / 'src', self.work, RUSTC, TARGET)
 
+    def test_symlink_loop(self):
+        loop = self.base / 'loop'
+        loop.symlink_to(loop)
+        for path in (loop, loop / 'child'):
+            for repo, work in ((path, self.work), (self.root, path)):
+                with self.subTest(repo=repo, work=work), self.assertRaisesRegex(kit.Refusal, '^invalid_input$'):
+                    kit.prepare(self.spec, repo, work, RUSTC, TARGET)
+
     def test_refusal_plants(self):
         source = MODULE.read_text()
         for code, row in (('dirty_source', 'test_dirty_acceptance'), ('unpinned_compiler', 'test_compiler_acceptance')):

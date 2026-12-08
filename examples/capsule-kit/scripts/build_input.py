@@ -76,6 +76,12 @@ def cargo_inputs(src, files, release, target):
     lock = tomllib.loads((src / 'Cargo.lock').read_text(encoding='utf-8'))
     require(isinstance(lock.get('package'), list) and all(isinstance(p, dict) for p in lock['package']), 'malformed_toml')
     return lock['package'], local
+def parse_compiler(verbose, observed=None):
+    require(isinstance(verbose, str), 'unpinned_compiler')
+    lines = verbose.strip().splitlines(); require(bool(lines), 'unpinned_compiler'); pairs = [s.split(': ', 1) for s in lines[1:]]
+    require(all(len(p) == 2 for p in pairs), 'unpinned_compiler'); compiler = dict(pairs)
+    require(len(compiler) == len(pairs) and compiler.get('binary') == 'rustc' and all(compiler.get(k) for k in ('release', 'commit-hash', 'host', 'LLVM version')) and lines[0].startswith('rustc ') and matches(r'\d+\.\d+\.\d+', compiler['release']) and matches(r'[0-9a-f]{40}', compiler['commit-hash']) and matches(TRIPLE, compiler['host']) and matches(r'\d+\.\d+\.\d+', compiler['LLVM version']) and (observed is None or verbose.strip() == observed.strip()), 'unpinned_compiler')
+    return compiler
 def prepare(spec, repo, work_dir, rustc_verbose, target, sysroot=None):
     """Return (src_dir, cleared environment, cargo argv); run argv with cwd=src_dir."""
     if not isinstance(rustc_verbose, str) or not isinstance(target, str): raise TypeError('rustc_verbose and target must be strings')
@@ -83,13 +89,10 @@ def prepare(spec, repo, work_dir, rustc_verbose, target, sysroot=None):
     repo, work_dir = Path(repo), Path(work_dir)
     try: return _prepare(spec, repo.resolve(strict=True), work_dir.absolute(), rustc_verbose, target, sysroot)
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error: raise Refusal('malformed_toml') from error
-    except OSError as error: raise Refusal('invalid_input') from error
+    except (OSError, RuntimeError) as error: raise Refusal('invalid_input') from error
 def _prepare(spec, repo, work, observed, target, sysroot=None):
     fields(spec, ('revision', 'rustc_verbose', 'target', 'source_closure', 'dependencies'))
-    require(isinstance(spec['rustc_verbose'], str), 'unpinned_compiler')
-    lines = spec['rustc_verbose'].strip().splitlines(); require(bool(lines), 'unpinned_compiler'); pairs = [s.split(': ', 1) for s in lines[1:]]
-    require(all(len(p) == 2 for p in pairs), 'unpinned_compiler'); compiler = dict(pairs)
-    require(len(compiler) == len(pairs) and compiler.get('binary') == 'rustc' and all(compiler.get(k) for k in ('release', 'commit-hash', 'host', 'LLVM version')) and lines[0].startswith('rustc ') and matches(r'\d+\.\d+\.\d+', compiler['release']) and matches(r'[0-9a-f]{40}', compiler['commit-hash']) and matches(TRIPLE, compiler['host']) and matches(r'\d+\.\d+\.\d+', compiler['LLVM version']) and spec['rustc_verbose'].strip() == observed.strip(), 'unpinned_compiler')
+    compiler = parse_compiler(spec['rustc_verbose'], observed)
     require(isinstance(spec['target'], str) and spec['target'] in TARGETS and spec['target'] == target, 'unpinned_target')
     for option, expected in (('--is-inside-work-tree', b'true\n'), ('--is-bare-repository', b'false\n'), ('--show-prefix', b'\n'), ('--show-toplevel', os.fsencode(repo) + b'\n')): require(git(repo, 'rev-parse', option) == expected, 'invalid_repository')
     for setting in git(repo, 'config', '--list', '-z').split(b'\0'):
@@ -103,6 +106,7 @@ def _prepare(spec, repo, work, observed, target, sysroot=None):
     require(isinstance(spec['source_closure'], list) and isinstance(deps['packages'], list), 'invalid_spec')
     for entry in spec['source_closure']: fields(entry, ('path', 'sha256'))
     for package in deps['packages']: fields(package, ('name', 'version'), ('source', 'checksum', 'dependencies', 'replace'))
+    work.resolve()  # Resolve loops before the existing-output refusal.
     require(not work.exists() and not work.is_symlink(), 'work_dir_exists')
     for parent in work.resolve().parents:
         require(not any(p.name.casefold() in ('cargo.toml', 'rust-toolchain', 'rust-toolchain.toml') or (p.name.casefold() == '.cargo' and any(c.name.casefold() in ('config', 'config.toml') for c in p.iterdir())) for p in parent.iterdir()), 'ancestor_build_config')
