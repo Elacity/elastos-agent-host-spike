@@ -7618,3 +7618,80 @@ async fn live_listener_stop_failure(mismatch: bool) {
         .any(|row| row.result == "failed" && row.reason.contains(&agent)));
     gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn stop_post_dispatch_already_stopped_fails_closed() {
+    post_dispatch_already_stopped(false).await;
+}
+
+#[tokio::test]
+async fn retire_post_dispatch_already_stopped_keeps_agent() {
+    post_dispatch_already_stopped(true).await;
+}
+
+async fn post_dispatch_already_stopped(retire: bool) {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Already", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-post-dispatch-already-stopped";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    let ask = plant_pending(&home, session, &agent).await;
+    super::seams::arm_grant_kind(&home.data, "drop-stop-before-settle");
+    let gap = super::super::gateway_agents::arm_route_pause(&home.data, "stop-send-error");
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let stopping_agent = agent.clone();
+    let stop = tokio::spawn(async move {
+        let route = if retire {
+            "/api/apps/system/agents/retire"
+        } else {
+            "/api/apps/system/agents/stop"
+        };
+        post_json(
+            &addr,
+            &token,
+            route,
+            &json!({ "agent_id": stopping_agent }).to_string(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), gap.entered.notified())
+        .await
+        .unwrap();
+    assert!(crate::api::agent_plane::end_live_listener_and_wait_for_test(&home.data).await);
+    let first = runtime.arm_stop_before_rows(&agent);
+    gap.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), first.entered.notified())
+        .await
+        .unwrap();
+    let second = runtime.arm_stop_before_rows(&agent);
+    first.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), second.entered.notified())
+        .await
+        .unwrap();
+    // The retiring stop has collected the live ID. End it before ready is read,
+    // forcing 200 already: stopped rather than the earlier no-session 404.
+    runtime.end_planted_session_for_test(session).await;
+    second.release.notify_one();
+    let (status, body) = stop.await.unwrap();
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    let denied = store.get_request(&ask).await.unwrap().is_denied();
+    let kept = if retire {
+        crate::auth::stored_principal_record(&home.data, &agent)
+            .unwrap()
+            .unwrap()
+            .retired_at
+            .is_none()
+    } else {
+        stopped_rows(&home.data)
+            .iter()
+            .any(|row| row.result == "failed" && row.reason.contains(&agent))
+    };
+    gateway.shutdown().await;
+    assert_eq!(status, 500, "{body}");
+    assert!(denied, "the waiting ask is denied");
+    assert!(kept, "the failed stop is recorded or retirement stays open");
+}

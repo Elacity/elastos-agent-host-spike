@@ -1591,7 +1591,13 @@ async fn read_live(
         return None;
     }
     let healthy = if expected_url.is_some() {
-        health_probes(&coords.api_url, 5, || listener_is_listening(data_dir)).await
+        health_probes(&coords.api_url, 5, || {
+            matches!(
+                live_plane(data_dir),
+                LivePlane::Listening(url) if url == coords.api_url
+            )
+        })
+        .await
     } else {
         health_probes(&coords.api_url, 1, || false).await
     };
@@ -1691,6 +1697,93 @@ mod tests {
         let count = hits.load(Ordering::SeqCst);
         assert_eq!(healthy, recover && count > 1);
         count
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_live_stops_probing_when_plane_rebinds_to_new_url() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            None,
+        ));
+        let make_plane = move |data_dir: std::path::PathBuf, api_url: String| {
+            let watcher = tokio::spawn(std::future::pending::<()>());
+            super::AgentPlane {
+                instance: 0,
+                api_url,
+                server: watcher.abort_handle(),
+                watcher,
+                coords_path: super::coords_path(&data_dir),
+                data_dir,
+                runtime: runtime.clone(),
+            }
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let requests = hits.clone();
+        let path = dir.path().to_path_buf();
+        let rebound = make_plane(path.clone(), "http://127.0.0.1:1".to_string());
+        let replacement = Arc::new(std::sync::Mutex::new(Some(rebound)));
+        let router = axum::Router::new().route(
+            "/api/health",
+            axum::routing::get(move || {
+                let hit = requests.fetch_add(1, Ordering::SeqCst);
+                if hit == 0 {
+                    let next = replacement.lock().unwrap().take().unwrap();
+                    let old = super::homes_lock()
+                        .get_mut(&path)
+                        .unwrap()
+                        .live
+                        .replace(next);
+                    // Drop owns other locks and task cleanup; release HOMES first.
+                    drop(old);
+                }
+                async move {
+                    if hit == 0 {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        axum::http::StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        super::write_coords(&super::coords_path(dir.path()), &url, "fixture-secret").unwrap();
+        let old = super::homes_lock().insert(
+            dir.path().to_path_buf(),
+            super::HomeSlot {
+                live: Some(make_plane(dir.path().to_path_buf(), url)),
+                ..super::HomeSlot::default()
+            },
+        );
+        drop(old);
+        let coords = super::live_coords(dir.path()).await;
+        let slot = super::homes_lock().remove(dir.path()).unwrap();
+        let plane = slot.live.unwrap();
+        plane.server.abort();
+        plane.watcher.abort();
+        while !plane.watcher.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        drop(plane);
+        server.abort();
+        let _ = server.await;
+        let count = hits.load(Ordering::SeqCst);
+        assert!(
+            coords.is_none(),
+            "old coordinates survived the rebind; hits={count}"
+        );
+        assert_eq!(count, 1);
     }
 
     #[cfg(unix)]

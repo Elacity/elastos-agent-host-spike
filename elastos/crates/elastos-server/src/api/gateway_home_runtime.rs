@@ -1051,7 +1051,18 @@ async fn stop_held_plane(
             ..RuntimeAgentStop::default()
         });
     }
-    stop_answer(answer.ok_or(gone)?).await
+    let Some(response) = answer else {
+        return Err(gone);
+    };
+    let outcome = stop_answer(response).await?;
+    if post_dispatch
+        && outcome.stopped.is_empty()
+        && outcome.stopping.is_empty()
+        && outcome.unknown.is_empty()
+    {
+        return Err(gone);
+    }
+    Ok(outcome)
 }
 
 async fn panic_ended_for(
