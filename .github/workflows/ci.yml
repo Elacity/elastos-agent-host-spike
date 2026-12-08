@@ -1396,11 +1396,11 @@ jobs:
   # packages every candidate for the Jetson compatibility gate. Signed
   # releases come from release-package.yml and reach users over Carrier.
   source-home-linux:
-    name: source-home-linux (${{ matrix.os }})
+    name: source-home-linux (${{ matrix.os }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
     # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
     if: (needs.installed-app-paths.outputs.run != 'false') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))
-    # The mixed-version steps add a second Runtime build and four arrangements.
+    # The mixed-version shard adds a second Runtime build and four arrangements.
     timeout-minutes: 180
     needs: [installed-app-paths, engine-llama-amd64]
     env:
@@ -1410,6 +1410,21 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04]
+        # Each shard is its own runner. Every shard repeats the shared setup
+        # (toolchain, prerequisites, engine input, source-home into isolated
+        # HOME, installed Home browser), then runs one journey group:
+        #   core: local-carrier smoke, signed SmolLM2 fixture, Marketplace Get
+        #     and Assistant reply, model Stop/switch/interrupted Get recovery;
+        #   two-home: the two-Home network matrix, which builds its own
+        #     fixture Runtime and reads no journey state;
+        #   mixed-version: the released Runtime beside the candidate and the
+        #     four mixed-version arrangements.
+        # No group reads state another group leaves, so each journey step runs
+        # in exactly one shard. The mixed-version shard exists only on the
+        # events whose released-tag step runs (merge queue, manual run,
+        # develop push, tag). scripts/ci-release-policy-test.py checks the
+        # union. The ARM job shares these steps as one shard named all.
+        shard: ${{ fromJSON((github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag'))) && '["core", "two-home", "mixed-version"]' || '["core", "two-home"]') }}
     steps: &source_home_linux_steps
       - name: set job build directories
         run: |
@@ -1464,6 +1479,10 @@ jobs:
           # Cache Cargo inputs; journey artifacts start fresh.
           cache-targets: false
           cache-directories: ${{ env.SCCACHE_DIR }}
+          # The nightly runs the core and two-home shards; both may offer
+          # this one key. The first save wins and the other is told the
+          # entry exists, a warning that fails nothing. Each shard compiles
+          # the same shared setup build, which is what later runs reuse.
           save-if: ${{ (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') && github.job == 'source-home-linux' }}
       - name: free runner disk
         if: runner.os == 'Linux'
@@ -1621,6 +1640,7 @@ jobs:
         with:
           node-version: '26'
       - name: local-carrier setup smoke
+        if: matrix.shard == 'all' || matrix.shard == 'core'
         env:
           ELASTOS_LLAMA_AMD64_BUNDLE: ${{ runner.temp }}/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz
           ELASTOS_LLAMA_ARM64_BUNDLE: ${{ runner.temp }}/llama-arm64-bundle/llama-b10516-bin-ubuntu22.04-arm64-cpu.tar.gz
@@ -1629,6 +1649,7 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/source-home-logs"
           scripts/local-carrier-setup-smoke.sh 2>&1 | tee "${RUNNER_TEMP}/source-home-logs/local-carrier-setup-smoke.log"
       - name: prepare signed SmolLM2 fixture
+        if: matrix.shard == 'all' || matrix.shard == 'core'
         timeout-minutes: 20
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
@@ -1636,6 +1657,7 @@ jobs:
         run: scripts/ci-installed-journeys.sh prepare
       # Only the x86-64 job proves one reply Get from a separate holder Home over Carrier.
       - name: installed Marketplace Get and Assistant reply
+        if: matrix.shard == 'all' || matrix.shard == 'core'
         timeout-minutes: 30
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
@@ -1643,13 +1665,14 @@ jobs:
           CI_FINITE_MEMORY: ${{ matrix.os == 'ubuntu-24.04' }}
         run: scripts/ci-installed-journeys.sh home
       - name: installed model Stop, switch and interrupted Get recovery
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-24.04' && matrix.shard == 'core'
         timeout-minutes: 30
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
           CI_MODEL_REPAIR_JOURNEY: 'true'
         run: scripts/ci-installed-journeys.sh model-repair
       - name: installed two-Home Community and direct messages
+        if: matrix.shard == 'all' || matrix.shard == 'two-home'
         timeout-minutes: 40
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
@@ -1661,11 +1684,12 @@ jobs:
           scripts/ci-installed-journeys.sh two-home-messages
       # Homes and the Community node update at different times, so a release
       # must hold for every pairing of this candidate and the last released
-      # Runtime. Merges and releases pay for the second build; a pull-request
-      # push runs the same-version journey above and skips these three steps.
+      # Runtime. Merges and releases pay for the second build in their own
+      # mixed-version shard; a pull-request push has no such shard, runs the
+      # same-version journey above and skips these three steps.
       - name: check out the released tag beside the candidate
         id: released-tag
-        if: matrix.os == 'ubuntu-24.04' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag')))
+        if: matrix.os == 'ubuntu-24.04' && matrix.shard == 'mixed-version' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag')))
         run: |
           set -euo pipefail
           # Fork adaptation: this fork never carries v* tags (a v* push would
@@ -1699,20 +1723,25 @@ jobs:
             --evidence "$RUNNER_TEMP/source-home-journeys/mixed-version" \
             --fixture-root "$RUNNER_TEMP/mixed-version-fixture" \
             | tee -a "$GITHUB_STEP_SUMMARY"
+      # Each shard requires the results of the journeys it ran: core requires
+      # the Home, carrier Get, finite-memory, engine-absent and model-repair
+      # results; two-home requires the two-Home results; the unsharded ARM job
+      # requires both. The mixed-version step fails on its own receipt.
       - name: summarize installed model journey
-        if: always()
+        if: always() && matrix.shard != 'mixed-version'
         env:
-          CI_TWO_HOME_MESSAGES: 'true'
+          CI_CORE_JOURNEYS: ${{ matrix.shard != 'two-home' }}
+          CI_TWO_HOME_MESSAGES: ${{ matrix.shard != 'core' }}
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
-          CI_CARRIER_GET: ${{ matrix.os == 'ubuntu-24.04' }}
-          CI_FINITE_MEMORY: ${{ matrix.os == 'ubuntu-24.04' }}
-          CI_MODEL_REPAIR_JOURNEY: ${{ matrix.os == 'ubuntu-24.04' }}
+          CI_CARRIER_GET: ${{ matrix.os == 'ubuntu-24.04' && matrix.shard == 'core' }}
+          CI_FINITE_MEMORY: ${{ matrix.os == 'ubuntu-24.04' && matrix.shard == 'core' }}
+          CI_MODEL_REPAIR_JOURNEY: ${{ matrix.os == 'ubuntu-24.04' && matrix.shard == 'core' }}
         run: scripts/ci-installed-journeys.sh summary
       - name: upload installed model journey
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
-          name: source-home-journeys-${{ matrix.os }}
+          name: source-home-journeys-${{ matrix.os }}${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}
           path: |
             ${{ runner.temp }}/source-home-journeys/**/*.json
             ${{ runner.temp }}/source-home-journeys/**/*.png
@@ -1771,7 +1800,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
-          name: source-home-linux-${{ matrix.os }}-logs
+          name: source-home-linux-${{ matrix.os }}${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}-logs
           path: ${{ runner.temp }}/source-home-logs/
           retention-days: 7
           if-no-files-found: ignore
@@ -1797,8 +1826,10 @@ jobs:
         os: [ubuntu-22.04-arm]
         include:
           # Keep the established check name; os controls the build and artifact.
+          # shard all runs every journey group of the shared steps, unsharded.
           - os: ubuntu-22.04-arm
             check_name: ubuntu-24.04-arm
+            shard: all
     steps: *source_home_linux_steps
 
   source-home-macos:
