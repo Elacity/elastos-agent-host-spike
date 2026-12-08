@@ -637,6 +637,7 @@ async fn s4_refused_namespace_runs_no_engine_payload() {
         bind.path(),
         engine_plan::Netns {
             deny_for_test: true,
+            ..Default::default()
         },
     );
     // Reap even an incorrectly accepted child before checking its output.
@@ -666,6 +667,7 @@ async fn s4_refused_namespace_runs_no_engine_payload() {
             authority(),
             engine_plan::Netns {
                 deny_for_test: true,
+                ..Default::default()
             },
         )
         .await;
@@ -683,9 +685,75 @@ async fn s4_refused_namespace_runs_no_engine_payload() {
     );
 }
 
+// Skipping unshare keeps a live child in the parent's namespace. The parent
+// must reject it after exec and reap it before returning the named refusal.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn s4_unconfirmed_namespace_refuses_and_reaps_engine() {
+    let fixture = Fixture::with_cold_hold();
+    let policy = engine_plan::Netns {
+        skip_unshare_for_test: true,
+        ..Default::default()
+    };
+    let owner = fixture.owner_with(authority(), policy).await;
+    let offer = owner.assigned("slot-a").await.unwrap();
+    let bind = tempfile::tempdir_in(&offer.base).unwrap();
+    let (started, observer) = start_witness_child(&offer, bind.path(), policy);
+    let refusal = match started {
+        Ok(mut child) => {
+            child.request_stop();
+            let reaped = child.process.status_mut().await;
+            child.process.mark_reaped();
+            reaped.unwrap();
+            panic!("engine unexpectedly started in the parent's namespace");
+        }
+        Err(refusal) => refusal,
+    };
+    assert!(
+        refusal.contains("the private network namespace is unconfirmed"),
+        "{refusal}"
+    );
+    let pid: libc::pid_t = refusal
+        .split("(child pid ")
+        .nth(1)
+        .and_then(|tail| tail.split(')').next())
+        .expect("refusal names the child pid")
+        .parse()
+        .unwrap();
+    let waited = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    if waited == 0 {
+        // A missing parent reap must fail without leaving the held child alive.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+    }
+    assert_eq!(waited, -1, "parent must have reaped the refused child");
+    assert_eq!(errno, Some(libc::ECHILD));
+    assert_eq!(local_model_broker::process_birth(pid as u32), None);
+    assert!(!bind.path().join("engine.sock").exists());
+    assert!(engine_dirs(&fixture).is_empty());
+    // COLD_HOLD runs before bind and writes no stdout; EOF proves it is gone.
+    assert!(read_start_witness(observer, true).unwrap().is_empty());
+
+    let result = owner.ensure("slot-a").await;
+    let isolation = owner.network_isolation().await;
+    owner.release(None).await.unwrap();
+    assert_eq!(isolation, None);
+    assert!(engine_dirs(&fixture).is_empty());
+    let refusal = result.unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("the private network namespace is unconfirmed"),
+        "{refusal}"
+    );
+}
+
 #[test]
 fn s4_default_namespace_policy() {
-    assert!(!engine_plan::Netns::default().denied_for_test());
+    assert!(engine_plan::Netns::default().test_override().is_none());
 }
 
 const ENGINE_COPIES: usize = if cfg!(target_os = "macos") { 2 } else { 1 };

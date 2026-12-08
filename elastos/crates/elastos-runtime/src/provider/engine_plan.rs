@@ -24,6 +24,8 @@ pub struct Netns {
     /// Tests only: the child takes the host's EPERM answer without asking
     /// the kernel. Production builds carry no such switch.
     pub deny_for_test: NetnsTestHook,
+    #[cfg(test)]
+    pub skip_unshare_for_test: bool,
 }
 
 #[cfg(test)]
@@ -33,12 +35,18 @@ pub type NetnsTestHook = ();
 
 impl Netns {
     #[cfg(test)]
-    pub fn denied_for_test(self) -> bool {
-        self.deny_for_test
+    pub fn test_override(self) -> Option<i32> {
+        if self.deny_for_test {
+            Some(libc::EPERM)
+        } else if self.skip_unshare_for_test {
+            Some(0)
+        } else {
+            None
+        }
     }
     #[cfg(not(test))]
-    pub fn denied_for_test(self) -> bool {
-        false
+    pub fn test_override(self) -> Option<i32> {
+        None
     }
 }
 

@@ -670,7 +670,7 @@ fn launch(
         // clear that signal, and nothing after this step changes credentials.
         if let Some(policy) = netns {
             match enter_private_netns(
-                policy.denied_for_test(),
+                policy.test_override(),
                 &uid_map.0[..uid_map.1],
                 &gid_map.0[..gid_map.1],
             ) {
@@ -1012,12 +1012,12 @@ fn write_record_and_exit(fd: i32, record: &[u8; RECORD_LEN]) -> ! {
 /// `Ok(Some(errno))`: the host refused the namespaces and nothing changed.
 /// `Err`: any other failure, including a half-entered namespace.
 fn enter_private_netns(
-    denied_for_test: bool,
+    test_override: Option<i32>,
     uid_map: &[u8],
     gid_map: &[u8],
 ) -> Result<Option<i32>, (u32, i32)> {
-    if denied_for_test {
-        return Ok(Some(libc::EPERM));
+    if let Some(code) = test_override {
+        return Ok((code != 0).then_some(code));
     }
     if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
         let errno = unsafe { *libc::__errno_location() };
@@ -1895,6 +1895,13 @@ mod tests {
     #[test]
     fn s4_parent_refuses_its_own_network_namespace() {
         assert_eq!(engine_network(unsafe { libc::getpid() }), None);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+        assert_eq!(engine_network(pid), None);
     }
 
     #[test]
@@ -1913,7 +1920,11 @@ mod tests {
         assert_eq!(&line[..length], b"1000 1000 1\n");
         assert_eq!(id_map_line(u32::MAX).1, 24);
         // A host refusal leaves the child unchanged; the launcher refuses it.
-        assert_eq!(enter_private_netns(true, b"", b""), Ok(Some(libc::EPERM)));
+        assert_eq!(
+            enter_private_netns(Some(libc::EPERM), b"", b""),
+            Ok(Some(libc::EPERM))
+        );
+        assert_eq!(enter_private_netns(Some(0), b"", b""), Ok(None));
         let body = include_str!("failure_record.rs");
         let child = body.split("if pid == 0 {").nth(1).unwrap();
         let child = child.split("drop(stderr_null);").next().unwrap();
