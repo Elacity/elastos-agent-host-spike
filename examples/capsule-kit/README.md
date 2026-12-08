@@ -40,8 +40,15 @@ used directly, so nothing moved.
 `scripts/build_input.py` provides the offline input verifier for the next kit builder (Python 3.11+).
 Import `verify(spec, root, rustc_verbose, target)` with the selected compiler's verbose output and target;
 it returns `None` or raises `Refusal` with a stable reason. Keep the spec outside the clean source repo.
-The strict spec has `compiler: {release, commit_hash}`, `target`, `platform` (compiler host),
+The strict spec has `compiler: {release, commit_hash, llvm_version}`, `target`, `platform` (compiler host),
 `source_closure: [{path, sha256}]` (sorted, unique, every tracked file), and
 `dependencies: {lockfile, sha256, packages}`. `packages` contains the exact Cargo.lock package tables,
 including transitive dependencies. Files are regular, symlink-free and limited to 16 MiB each.
-Run its tests with `python3 -I -B -m unittest discover -s examples/capsule-kit/scripts -p build_input_test.py`.
+The verifier refuses ignored files (`dirty_source`), redirected or sparse worktrees and Git filters
+(`invalid_repository`), and external Cargo build paths or sourceless packages without an in-root
+manifest (`external_path_dependency`). Cargo manifests, config files and the lockfile are bound to
+the closure bytes used for validation. Root paths are resolved before symlink checks inside the root.
+Supported hosts provide POSIX no-follow and directory-relative file operations; other hosts receive
+`unsupported_platform`. The compiler pin includes the exact LLVM version.
+Run its tests with `python3 -I -B examples/capsule-kit/scripts/build_input_test.py`.
+`examples/capsule-kit/guest/verify.sh` runs these tests as part of the shared viewer gate.

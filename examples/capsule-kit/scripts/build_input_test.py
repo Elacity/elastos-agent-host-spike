@@ -40,7 +40,7 @@ class BuildInputTests(unittest.TestCase):
         (self.root / 'Cargo.toml').write_text('[package]\nname="app"\nversion="0.1.0"\n')
         (self.root / 'Cargo.lock').write_text(LOCK)
         self.commit()
-        self.spec = dict(compiler=dict(release='1.95.0', commit_hash='59807616e1fa2540724bfbac14d7976d7e4a3860'),
+        self.spec = dict(compiler=dict(release='1.95.0', llvm_version='22.1.2', commit_hash='59807616e1fa2540724bfbac14d7976d7e4a3860'),
                          target=TARGET, platform='aarch64-apple-darwin',
                          source_closure=self.closure(),
                          dependencies=dict(lockfile='Cargo.lock', sha256=self.digest('Cargo.lock'),
@@ -193,8 +193,10 @@ class BuildInputTests(unittest.TestCase):
         # Explicitly read through a symlinked parent, before closure comparison.
         with self.assertRaisesRegex(kit.Refusal, '^symlink_in_source$'):
             kit.read_file(self.root, 'src/Cargo.toml')
+        (self.root / 'sub').mkdir()
+        (self.root / 'sub/link').symlink_to('..')
         with self.assertRaisesRegex(kit.Refusal, '^symlink_in_source$'):
-            kit.read_file(self.root / 'src', 'Cargo.toml')
+            kit.read_file(self.root, 'sub/link/Cargo.toml')
 
     def test_bounded_regular_inputs(self):
         with patch.object(kit, 'MAX_BYTES', 4):
@@ -219,6 +221,181 @@ class BuildInputTests(unittest.TestCase):
             (self.root / 'untracked').write_text('dirty')
             self.refuses('dirty_source')
         self.assertEqual(before, {p: p.read_bytes() for p in before})
+
+    def refresh(self):
+        self.commit()
+        self.spec['source_closure'] = self.closure()
+        self.spec['dependencies'].update(sha256=self.digest('Cargo.lock'),
+            packages=kit.tomllib.loads((self.root / 'Cargo.lock').read_text())['package'])
+
+    def test_ignored_files(self):
+        for rule in ('.gitignore', '.git/info/exclude'):
+            with self.subTest(rule=rule):
+                (self.root / rule).write_text('.cargo/\n')
+                if rule == '.gitignore':
+                    self.refresh()
+                    self.assertIsNone(self.verify())
+                (self.root / '.cargo').mkdir(exist_ok=True)
+                hidden = self.root / '.cargo/config.toml'
+                hidden.write_text('[build]\nrustflags=["--cfg", "hidden"]\n')
+                self.refuses('dirty_source')
+                hidden.unlink()
+                (self.root / '.cargo').rmdir()
+
+    def test_external_paths(self):
+        original = (self.root / 'Cargo.toml').read_text()
+        sections = ['dependencies', 'dev-dependencies', 'build-dependencies',
+                    'workspace.dependencies', 'target."cfg(unix)".dependencies',
+                    'target."cfg(unix)".dev-dependencies',
+                    'target."cfg(unix)".build-dependencies',
+                    'patch.crates-io', 'replace']
+        for section in sections:
+            with self.subTest(section=section):
+                (self.root / 'Cargo.toml').write_text(original +
+                    '\n[' + section + ']\next={path="../ext"}\n')
+                self.refresh()
+                self.refuses('external_path_dependency')
+
+    def test_other_external_build_paths(self):
+        original = (self.root / 'Cargo.toml').read_text()
+        for extra in ('[workspace]\nmembers=["../ext"]',
+                      '[lib]\npath="../ext/lib.rs"',
+                      '[[bin]]\nname="ext"\npath="../ext/main.rs"'):
+            with self.subTest(extra=extra):
+                (self.root / 'Cargo.toml').write_text(original + '\n' + extra + '\n')
+                self.refresh()
+                self.refuses('external_path_dependency')
+        (self.root / 'Cargo.toml').write_text(original.replace('[package]', '[package]\nbuild="../ext/build.rs"'))
+        self.refresh()
+        self.refuses('external_path_dependency')
+
+    def test_cargo_config_paths(self):
+        (self.root / '.cargo').mkdir()
+        for filename in ('config', 'config.toml'):
+            for text in ('paths=["../ext"]', '[patch.crates-io]\next={path="../../ext"}',
+                         '[source.vendored]\ndirectory="../../ext"',
+                         '[source.local]\nlocal-registry="../../ext"'):
+                with self.subTest(filename=filename, text=text):
+                    (self.root / '.cargo' / filename).write_text(text + '\n')
+                    self.refresh()
+                    self.refuses('external_path_dependency')
+            (self.root / '.cargo' / filename).unlink()
+
+    def test_sourceless_lock_requires_manifest(self):
+        (self.root / 'Cargo.lock').write_text(LOCK + '\n[[package]]\nname="outside"\nversion="0.1.0"\n')
+        self.refresh()
+        self.refuses('external_path_dependency')
+
+    def test_empty_source_is_unpinned(self):
+        (self.root / 'Cargo.lock').write_text(LOCK.replace('dependencies =', 'source = ""\ndependencies =', 1))
+        self.refresh()
+        self.refuses('unpinned_dependency')
+
+    def test_internal_parent_path_and_workspace_version(self):
+        (self.root / 'child').mkdir()
+        (self.root / 'sibling').mkdir()
+        (self.root / 'Cargo.toml').write_text('[workspace]\nmembers=["child", "sibling"]\n[workspace.package]\nversion="0.1.0"\n')
+        (self.root / 'child/Cargo.toml').write_text('[package]\nname="app"\nversion.workspace=true\n[dependencies]\nsibling={path="../sibling"}\n')
+        (self.root / 'sibling/Cargo.toml').write_text('[package]\nname="sibling"\nversion="0.1.0"\n')
+        self.refresh()
+        self.assertIsNone(self.verify())
+        # A dependency named 'path' remains a valid Cargo dependency.
+        manifest = self.root / 'child/Cargo.toml'
+        manifest.write_text(manifest.read_text().replace('sibling={', 'path={package="sibling", '))
+        self.refresh()
+        self.assertIsNone(self.verify())
+        # An in-root manifest with the right name cannot mask an escaping path.
+        (self.root / 'child/Cargo.toml').write_text('[package]\nname="app"\nversion.workspace=true\n[dependencies]\nsibling={path="../../ext"}\n')
+        self.refresh()
+        self.refuses('external_path_dependency')
+
+    def test_invalid_repository(self):
+        for root in (self.root / 'src', Path(self.temp.name)):
+            with self.subTest(root=root), self.assertRaisesRegex(kit.Refusal, '^invalid_repository$'):
+                kit.verify(self.spec, root, RUSTC, TARGET)
+        bare = Path(self.temp.name) / 'bare'
+        subprocess.run(['git', 'init', '--bare', '-q', str(bare)], env=self.env, check=True)
+        with self.assertRaisesRegex(kit.Refusal, '^invalid_repository$'):
+            kit.verify(self.spec, bare, RUSTC, TARGET)
+
+    def test_repository_settings(self):
+        for key, value in (('core.worktree', str(self.root)), ('core.sparseCheckout', 'true'),
+                           ('extensions.worktreeConfig', 'true'), ('filter.hostile.clean', 'false')):
+            with self.subTest(key=key):
+                self.git('config', key, value)
+                with patch.object(kit, 'git', wraps=kit.git) as calls:
+                    self.refuses('invalid_repository')
+                self.assertFalse(any(call.args[1] == 'status' for call in calls.call_args_list))
+                self.git('config', '--unset', key)
+
+    def test_resolved_roots(self):
+        alias = Path(self.temp.name) / 'alias'
+        alias.symlink_to(Path(self.temp.name), target_is_directory=True)
+        for root in (alias / 'source', self.root / '../source'):
+            with self.subTest(root=root):
+                self.assertEqual(kit.read_file(root, 'Cargo.lock'), LOCK.encode())
+                self.assertIsNone(kit.verify(self.spec, root, RUSTC, TARGET))
+        with tempfile.TemporaryDirectory(prefix='kit-s13-tmp-', dir='/tmp') as directory:
+            tmp_root = Path(directory) / 'source'
+            subprocess.run(['git', 'clone', '-q', str(self.root), str(tmp_root)],
+                           env=self.env, check=True, capture_output=True)
+            self.assertEqual(kit.read_file(tmp_root, 'Cargo.lock'), LOCK.encode())
+            self.assertIsNone(kit.verify(self.spec, tmp_root, RUSTC, TARGET))
+        old = Path.cwd()
+        try:
+            os.chdir(self.root / 'src')
+            self.assertIsNone(kit.verify(self.spec, Path('../'), RUSTC, TARGET))
+        finally:
+            os.chdir(old)
+
+    def test_llvm_pin(self):
+        self.spec['compiler']['llvm_version'] = '22.1.2'
+        self.assertIsNone(self.verify())
+        for value in ('22.1.3', 'latest'):
+            self.spec['compiler']['llvm_version'] = value
+            self.refuses('unpinned_compiler')
+        self.spec['compiler']['llvm_version'] = '22.1.2'
+        for observed in (RUSTC.replace('LLVM version: 22.1.2\n', ''),
+                         RUSTC.replace('LLVM version: 22.1.2', 'LLVM version: 22.1.3')):
+            with self.assertRaisesRegex(kit.Refusal, '^unpinned_compiler$'):
+                kit.verify(self.spec, self.root, observed, TARGET)
+        del self.spec['compiler']['llvm_version']
+        self.refuses('unpinned_compiler')
+
+    def test_duplicate_compiler_keys(self):
+        with self.assertRaisesRegex(kit.Refusal, '^unpinned_compiler$'):
+            kit.verify(self.spec, self.root, RUSTC + 'release: 1.95.0\n', TARGET)
+
+    def test_unsupported_platform(self):
+        for attr, value in (('supports_dir_fd', set()), ('supports_follow_symlinks', set()),
+                            ('O_NOFOLLOW', None), ('O_DIRECTORY', None), ('O_NONBLOCK', None)):
+            with self.subTest(attr=attr), patch.object(kit.os, attr, value):
+                self.refuses('unsupported_platform')
+
+    def test_parsed_inputs_are_bound_to_closure(self):
+        (self.root / '.cargo').mkdir()
+        (self.root / '.cargo/config.toml').write_text('[build]\njobs=1\n')
+        self.refresh()
+        original = kit.read_file
+        for path in ('Cargo.toml', '.cargo/config.toml', 'Cargo.lock'):
+            with self.subTest(path=path):
+                count = 0
+                def changed_read(root, name):
+                    nonlocal count
+                    data = original(root, name)
+                    if name == path:
+                        count += 1
+                        if count == 1:
+                            return data + b'\n# concurrent change\n'
+                    return data
+                # Let the first read match the spec, but not the closure read.
+                old = copy.deepcopy(self.spec)
+                if path == 'Cargo.lock':
+                    self.spec['dependencies']['sha256'] = hashlib.sha256(
+                        original(self.root, path) + b'\n# concurrent change\n').hexdigest()
+                with patch.object(kit, 'read_file', changed_read):
+                    self.refuses('source_closure_mismatch')
+                self.spec = old
 
     def test_malformed_schema(self):
         for value in (None, [], {'target': TARGET}):
