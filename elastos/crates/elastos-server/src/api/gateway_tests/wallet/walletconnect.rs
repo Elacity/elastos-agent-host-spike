@@ -97,6 +97,38 @@ impl Fixture {
             .unwrap();
         Self::with_data(data).await
     }
+    // Storage and consent tests use the Router directly and need no sockets.
+    async fn routes_only() -> Self {
+        let data = Arc::new(tempfile::tempdir().unwrap());
+        let owner = passkey_authority(data.path());
+        seed_walletconnect_connector_config(data.path());
+        let connector = projection_launch_token_for_authority_context(
+            data.path(),
+            WALLET_WALLETCONNECT_CAPSULE_ID,
+            &owner,
+        );
+        let inbox = app_token_for_authority(data.path(), INBOX_CAPSULE_ID, &owner);
+        let mut state = test_state(data.path());
+        state.browser_internet = persistent_internet(data.path()).await;
+        let addr = "127.0.0.1:19191".to_string();
+        let app = gateway_router_with_api_url(state.clone(), format!("http://{addr}"));
+        Self {
+            data,
+            state,
+            app,
+            connector,
+            inbox,
+            home: owner.home_token,
+            addr,
+            calls: Arc::new(AtomicUsize::new(0)),
+            pings: Arc::new(AtomicUsize::new(0)),
+            pause_tls: Arc::new(AtomicBool::new(false)),
+            handshake: Arc::new(tokio::sync::Notify::new()),
+            resume: Arc::new(tokio::sync::Notify::new()),
+            gateway: tokio::spawn(async {}),
+            relay: tokio::spawn(async {}),
+        }
+    }
     async fn with_data(data: tempfile::TempDir) -> Self {
         let data = Arc::new(data);
         let owner = passkey_authority(data.path());
@@ -1995,9 +2027,60 @@ async fn walletconnect_invalid_launch_precedes_stale_revision() {
     }
 }
 
+/// A storage request waits for the session files lock off the executor.
+/// Another thread holds that lock until a sibling task on this one-thread
+/// runtime runs. The request does not yield before its lock wait, so the
+/// sibling first runs when the request waits off the executor. A request that
+/// waited on the runtime's only thread would keep the sibling out until the
+/// watchdog, shorter than the three-second lock wait, let the lock go.
+#[tokio::test(flavor = "current_thread")]
+async fn walletconnect_storage_waits_for_its_file_lock_off_the_executor() {
+    let f = Fixture::routes_only().await;
+    f.allow().await;
+    let context = runtime_wallet_authority_for_app_token(
+        f.data.path(),
+        WALLET_WALLETCONNECT_CAPSULE_ID,
+        &f.connector,
+    )
+    .home_launch_context();
+    let revision =
+        gateway_walletconnect::storage_revision(f.data.path(), context.principal_id()).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(HOST, f.addr.parse().unwrap());
+    headers.insert("origin", "null".parse().unwrap());
+    headers.insert("x-elastos-home-token", f.connector.parse().unwrap());
+    headers.insert("if-match", revision.parse().unwrap());
+    let held = gateway_walletconnect::hold_session_files_lock_for_test(f.data.path());
+    let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let sibling_ran = ran_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        drop(held);
+        sibling_ran
+    });
+    let sibling = tokio::spawn(async move {
+        let _ = ran_tx.send(());
+    });
+    let response = gateway_walletconnect::storage(
+        State(f.state.clone()),
+        axum::http::Method::GET,
+        headers,
+        Ok(Json(
+            serde_json::from_value(json!({"key":"unused","value":null})).unwrap(),
+        )),
+    )
+    .await;
+    let sibling_ran = holder.join().unwrap();
+    sibling.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        sibling_ran,
+        "the storage request's lock wait kept the sibling task from running"
+    );
+}
+
 #[tokio::test]
 async fn walletconnect_revision_recheck_under_storage_lock_returns_conflict() {
-    let f = Fixture::new().await;
+    let f = Fixture::routes_only().await;
     f.allow().await;
     let context = runtime_wallet_authority_for_app_token(
         f.data.path(),
@@ -2033,6 +2116,56 @@ async fn walletconnect_revision_recheck_under_storage_lock_returns_conflict() {
     let response = request.await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    assert_eq!(f.route(&f.connector, STORAGE, None).await.1, json!({}));
+}
+
+/// A storage write is pinned to the consent its owner check passed. The
+/// test holds the session files lock, polls the write to its wait for that
+/// lock, then replaces the consent as a Turn Off and a new grant would. The
+/// write finds its consent gone and writes nothing.
+#[tokio::test]
+async fn walletconnect_storage_write_refuses_a_replaced_consent() {
+    let f = Fixture::routes_only().await;
+    f.allow().await;
+    let context = runtime_wallet_authority_for_app_token(
+        f.data.path(),
+        WALLET_WALLETCONNECT_CAPSULE_ID,
+        &f.connector,
+    )
+    .home_launch_context();
+    let revision =
+        gateway_walletconnect::storage_revision(f.data.path(), context.principal_id()).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(HOST, f.addr.parse().unwrap());
+    headers.insert("origin", "null".parse().unwrap());
+    headers.insert("x-elastos-home-token", f.connector.parse().unwrap());
+    headers.insert("if-match", revision.parse().unwrap());
+    let held = gateway_walletconnect::hold_session_files_lock_for_test(f.data.path());
+    let mut request = Box::pin(gateway_walletconnect::storage(
+        State(f.state.clone()),
+        axum::http::Method::POST,
+        headers,
+        Ok(Json(
+            serde_json::from_value(json!({"key":"late","value":"old-sdk"})).unwrap(),
+        )),
+    ));
+    // The owner check does not yield: the first wait is for the file lock.
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(request.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    let path = f
+        .data
+        .path()
+        .join("ElastOS/SystemServices/WalletConnect/internet.json");
+    let mut consent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(consent["status"], "granted");
+    consent["id"] = json!("a-later-consent");
+    std::fs::write(&path, serde_json::to_vec(&consent).unwrap()).unwrap();
+    drop(held);
+    let response = request.await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(f.route(&f.connector, STORAGE, None).await.1, json!({}));
 }
 
@@ -2114,4 +2247,56 @@ async fn walletconnect_one_grant_turn_off_closes_real_signin_relay() {
         Some(Ok(Message::Close(_))) | None
     ));
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+}
+
+/// Turn Off releases inner before it waits for the session files lock.
+/// Another thread holds that lock until a sibling task takes inner, so the
+/// sibling can only succeed while Turn Off is still waiting for the files.
+/// A bounded watchdog frees the lock if the sibling never signals.
+#[tokio::test(flavor = "current_thread")]
+async fn walletconnect_turn_off_releases_inner_before_its_file_lock_wait() {
+    let f = Fixture::routes_only().await;
+    f.allow().await;
+    let (_, granted) = f.route(&f.inbox, INTERNET, None).await;
+    let held = gateway_walletconnect::hold_session_files_lock_for_test(f.data.path());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        drop(held);
+    });
+    let sibling = async {
+        let path = f
+            .data
+            .path()
+            .join("ElastOS/SystemServices/WalletConnect/internet.json");
+        // Turn Off persists cleanup_pending while it owns inner.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let consent: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                if consent["cleanup_pending"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Turn Off persisted cleanup_pending");
+        // Shorter than the three-second file lock wait, so a Turn Off that
+        // kept inner still completes after the release below.
+        let took_inner = tokio::time::timeout(
+            Duration::from_secs(2),
+            gateway_walletconnect::hold_storage_lock_for_test(&f.state),
+        )
+        .await
+        .is_ok();
+        let _ = release_tx.send(());
+        took_inner
+    };
+    let ((), took_inner) = tokio::join!(f.answer(&granted, true), sibling);
+    holder.join().unwrap();
+    assert!(
+        took_inner,
+        "Turn Off held inner while waiting for session files"
+    );
 }

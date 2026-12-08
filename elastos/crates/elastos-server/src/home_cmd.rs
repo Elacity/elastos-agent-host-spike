@@ -757,13 +757,20 @@ fn gateway_owned_home_terminal() -> bool {
         == Some(std::ffi::OsStr::new("1"))
 }
 
-fn issue_capsule_launch_token(data_dir: &Path, app: &str) -> anyhow::Result<String> {
-    if let Some(token) =
-        elastos_server::api::gateway::issue_gateway_owned_home_cli_launch_token(data_dir, app)?
-    {
-        return Ok(token);
-    }
-    elastos_server::api::gateway::issue_local_runtime_home_launch_token(data_dir, app)
+async fn issue_capsule_launch_token(data_dir: &Path, app: &str) -> anyhow::Result<String> {
+    let data_dir = data_dir.to_path_buf();
+    let app = app.to_string();
+    tokio::task::spawn_blocking(move || {
+        if let Some(token) =
+            elastos_server::api::gateway::issue_gateway_owned_home_cli_launch_token(
+                &data_dir, &app,
+            )?
+        {
+            return Ok(token);
+        }
+        elastos_server::api::gateway::issue_local_runtime_home_launch_token(&data_dir, &app)
+    })
+    .await?
 }
 
 fn gateway_home_cli_api_url() -> Option<String> {
@@ -967,7 +974,7 @@ async fn dispatch_home_cli_invoke_intent(
     if invoke.resource.trim().is_empty() {
         anyhow::bail!("invoke intent is missing its Runtime resource binding");
     }
-    let token = issue_capsule_launch_token(data_dir, &invoke.capsule)?;
+    let token = issue_capsule_launch_token(data_dir, &invoke.capsule).await?;
     let request_id = home_cli_invoke_request_id();
     let principal = home_cli_invoke_principal(data_dir)?;
     let expected_binding = elastos_server::esp_binding::esp_request_binding(
@@ -1952,7 +1959,7 @@ async fn people_api_post(
     body: serde_json::Value,
 ) -> anyhow::Result<serde_json::Value> {
     let data_dir = default_data_dir();
-    let token = issue_capsule_launch_token(&data_dir, PEOPLE_CAPSULE_NAME)?;
+    let token = issue_capsule_launch_token(&data_dir, PEOPLE_CAPSULE_NAME).await?;
     let api_url = gateway_home_cli_api_url().unwrap_or_else(|| coords.api_url.clone());
     let client = elastos_server::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(5))
@@ -2593,7 +2600,7 @@ async fn gather_home_summary_projection(
         };
         api_url
     };
-    let token = match issue_capsule_launch_token(data_dir, HOME_CLI_CAPSULE_NAME) {
+    let token = match issue_capsule_launch_token(data_dir, HOME_CLI_CAPSULE_NAME).await {
         Ok(token) => token,
         Err(err) if gateway_owned => {
             return Err(err).context("gateway-owned Home CLI summary unavailable: launch token");
@@ -2662,7 +2669,7 @@ async fn gather_capsule_interface_snapshot(
         };
         api_url
     };
-    let token = match issue_capsule_launch_token(data_dir, HOME_CLI_CAPSULE_NAME) {
+    let token = match issue_capsule_launch_token(data_dir, HOME_CLI_CAPSULE_NAME).await {
         Ok(token) => token,
         Err(err) if gateway_owned => {
             return Err(err)
@@ -3447,6 +3454,39 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) static HOME_CMD_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The CLI creates its device grant on a blocking thread. Another thread
+    /// holds the grant's file lock until a sibling task on this one-thread
+    /// runtime runs. The sibling first runs when this task yields, so a create
+    /// that waited on the worker would keep it out until the watchdog, which
+    /// is shorter than the five-second grant lock wait, let the lock go.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn device_grant_file_work_leaves_the_executor_running() {
+        let _env = HOME_CMD_ENV_LOCK.lock().await;
+        let home = tempfile::tempdir().unwrap();
+        let parent = home.path().join("ElastOS/System");
+        std::fs::create_dir_all(&parent).unwrap();
+        let lock = std::fs::File::create(parent.join("device-launch-grant.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let sibling_ran = ran_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            drop(lock);
+            sibling_ran
+        });
+        let sibling = tokio::spawn(async move {
+            let _ = ran_tx.send(());
+        });
+        let token = issue_capsule_launch_token(home.path(), HOME_CLI_CAPSULE_NAME).await;
+        let sibling_ran = holder.join().unwrap();
+        sibling.await.unwrap();
+        token.expect("the device grant still issues a launch token");
+        assert!(
+            sibling_ran,
+            "the device grant lock wait kept the sibling task from running"
+        );
+    }
 
     /// Route 19 fence: `home_cmd.rs:1575-1592 create_session` builds the
     /// session root itself from a fresh id

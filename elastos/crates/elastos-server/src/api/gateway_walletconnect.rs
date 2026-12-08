@@ -197,15 +197,17 @@ impl std::fmt::Display for InternetOff {
 }
 impl std::error::Error for InternetOff {}
 
+/// Checks the granted consent's owner and capability, and returns the id of
+/// the consent it checked.
 pub(in crate::api) async fn check_owner(
     state: &GatewayState,
     audit_success: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     check_owner_inner(state, audit_success)
         .await
         .map_err(|_| InternetOff.into())
 }
-async fn check_owner_inner(state: &GatewayState, audit_success: bool) -> anyhow::Result<()> {
+async fn check_owner_inner(state: &GatewayState, audit_success: bool) -> anyhow::Result<String> {
     let data = &state.data_dir;
     let c = load(data)?
         .ok_or_else(|| anyhow::anyhow!("Review WalletConnect internet access in Inbox"))?;
@@ -236,7 +238,7 @@ async fn check_owner_inner(state: &GatewayState, audit_success: bool) -> anyhow:
             audit_success,
         )
         .await?;
-    Ok(())
+    Ok(c.id)
 }
 pub(super) async fn step_up_request(
     state: &GatewayState,
@@ -348,9 +350,13 @@ pub(super) async fn answer(
                     .await??;
                 }
                 inner.sockets.clear();
-                clear_all_storage(&state.data_dir)?;
-                c.cleanup_pending = false;
-                save(&state.data_dir, &c)?;
+                // The persisted cleanup flag keeps new consent requests out.
+                // Release the service mutex before waiting for the file lock.
+                drop(inner);
+                let data = state.data_dir.clone();
+                let consent_id = c.id;
+                tokio::task::spawn_blocking(move || clear_all_storage(&data, &consent_id))
+                    .await??;
                 return Ok("WalletConnect is off on this Home.".into());
             }
         }
@@ -660,48 +666,69 @@ pub(super) async fn storage(
         } else {
             connector_authority(&state, &headers)?
         };
-        let _guard = state.walletconnect.inner.lock().await;
-        let path = storage_path(
-            &state.data_dir,
-            authority.home_launch_context().principal_id(),
-        );
+        let principal = authority.home_launch_context().principal_id().to_string();
+        // Turn Off and storage meet on `inner`. It is held for the owner
+        // check only, never across the file lock wait below: that wait and
+        // the file work run on a blocking thread.
+        let guard = state.walletconnect.inner.lock().await;
         if method == axum::http::Method::DELETE {
-            clear_principal_storage(
-                &state.data_dir,
-                authority.home_launch_context().principal_id(),
-            )?;
+            drop(guard);
+            let data = state.data_dir.clone();
+            tokio::task::spawn_blocking(move || clear_principal_storage(&data, &principal))
+                .await??;
             return Ok(BTreeMap::new());
         }
-        if method == axum::http::Method::POST {
-            check_owner(&state, false).await?;
-        }
-        let _files = session_files_lock(&state.data_dir)?;
-        // Removal and storage commits share this lock. Revalidate after acquiring
-        // it so a write admitted before principal removal cannot recreate keys.
-        connector_authority(&state, &headers)?;
-        let mut values: BTreeMap<String, serde_json::Value> =
-            read(&path, MAX_BYTES)?.unwrap_or_default();
-        if method == axum::http::Method::POST {
-            let Json(input) = input.map_err(|_| {
-                anyhow::anyhow!("WalletConnect request body is invalid or exceeds its limit")
-            })?;
-            anyhow::ensure!(
-                !input.key.is_empty() && input.key.len() <= 256,
-                "Invalid WalletConnect storage key"
-            );
-            if let Some(value) = input.value {
-                values.insert(input.key, value);
-            } else {
-                values.remove(&input.key);
+        // A write is pinned to the consent its owner check passed.
+        let consent_id = if method == axum::http::Method::POST {
+            Some(check_owner(&state, false).await?)
+        } else {
+            None
+        };
+        drop(guard);
+        let (state, headers, method) = (state.clone(), headers.clone(), method.clone());
+        tokio::task::spawn_blocking(move || {
+            let path = storage_path(&state.data_dir, &principal);
+            let _files = session_files_lock(&state.data_dir)?;
+            // Removal and storage commits share this lock. Revalidate after acquiring
+            // it so a write admitted before principal removal cannot recreate keys.
+            connector_authority(&state, &headers)?;
+            // `inner` is no longer held, so a Turn Off, and even a new grant,
+            // may have run since the owner check. Turn Off records the refusal
+            // before it clears storage under this lock: a write that finds its
+            // consent refused or replaced here writes nothing.
+            if consent_id.as_ref().is_some_and(|consent_id| {
+                load(&state.data_dir)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|c| c.id != *consent_id || c.status != "granted")
+            }) {
+                return Err(InternetOff.into());
             }
-            let bytes = serde_json::to_vec(&values)?;
-            anyhow::ensure!(
-                values.len() <= 256 && bytes.len() <= MAX_BYTES,
-                "WalletConnect session storage quota exceeded"
-            );
-            crate::auth::atomic_write(&path, &bytes)?;
-        }
-        Ok::<_, anyhow::Error>(values)
+            let mut values: BTreeMap<String, serde_json::Value> =
+                read(&path, MAX_BYTES)?.unwrap_or_default();
+            if method == axum::http::Method::POST {
+                let Json(input) = input.map_err(|_| {
+                    anyhow::anyhow!("WalletConnect request body is invalid or exceeds its limit")
+                })?;
+                anyhow::ensure!(
+                    !input.key.is_empty() && input.key.len() <= 256,
+                    "Invalid WalletConnect storage key"
+                );
+                if let Some(value) = input.value {
+                    values.insert(input.key, value);
+                } else {
+                    values.remove(&input.key);
+                }
+                let bytes = serde_json::to_vec(&values)?;
+                anyhow::ensure!(
+                    values.len() <= 256 && bytes.len() <= MAX_BYTES,
+                    "WalletConnect session storage quota exceeded"
+                );
+                crate::auth::atomic_write(&path, &bytes)?;
+            }
+            Ok::<_, anyhow::Error>(values)
+        })
+        .await?
     }
     .await;
     private_response(result)
@@ -1097,8 +1124,24 @@ pub(crate) fn clear_principal_storage(data: &FsPath, principal: &str) -> anyhow:
     }
     Ok(())
 }
-fn clear_all_storage(data: &FsPath) -> anyhow::Result<()> {
+fn clear_all_storage(data: &FsPath, consent_id: &str) -> anyhow::Result<()> {
     let _files = session_files_lock(data)?;
+    // A repeated Turn Off can reach this lock after another one finished.
+    // Recheck before deleting so it cannot clear a later consent's sessions.
+    let mut consent = load(data)?.ok_or(ConsentConflict)?;
+    if consent.id != consent_id || consent.status != "revoked" {
+        return Err(ConsentConflict.into());
+    }
+    if !consent.cleanup_pending {
+        return Ok(());
+    }
+    clear_session_files(data)?;
+    consent.cleanup_pending = false;
+    save(data, &consent)
+}
+
+// The caller owns session_files_lock through deletion and cleanup completion.
+fn clear_session_files(data: &FsPath) -> anyhow::Result<()> {
     let dir = root(data).join("sessions");
     if !dir.try_exists()? {
         return Ok(());
@@ -1214,6 +1257,13 @@ fn bump_storage_revision(data: &FsPath, name: &std::ffi::OsStr) -> anyhow::Resul
     crate::auth::atomic_write(&path, &serde_json::to_vec(&next)?)
 }
 
+// Route tests hold the session files lock, as another process could, to show
+// that a storage request waits for it off the executor.
+#[cfg(all(test, unix))]
+pub(super) fn hold_session_files_lock_for_test(data: &FsPath) -> crate::host_lock::FileLock {
+    session_files_lock(data).unwrap()
+}
+
 // A live relay retains attempt authority while the SDK updates its storage.
 #[cfg(test)]
 pub(super) async fn relay_owner_live_for_test(state: &GatewayState, headers: &HeaderMap) -> bool {
@@ -1222,7 +1272,7 @@ pub(super) async fn relay_owner_live_for_test(state: &GatewayState, headers: &He
 
 // Keep the production lock private. Route tests hold it to exercise the
 // revision recheck deterministically, without an OS-thread timing race.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) async fn hold_storage_lock_for_test(state: &GatewayState) -> impl Sized + '_ {
     state.walletconnect.inner.lock().await
 }

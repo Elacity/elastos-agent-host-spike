@@ -289,6 +289,7 @@ pub(super) async fn start_gateway_server_with_shutdown(
     let managed_shutdown_result =
         crate::runtime_control::gateway_children::shutdown(managed_owner).await;
     drop(ownership_lock);
+    crate::resource_bridge::flush_component_invoke_audit_writers().await;
     serve_result?;
     reconciliation_result.map_err(anyhow::Error::msg)?;
     local_control_result?;

@@ -103,6 +103,8 @@ pub(crate) mod object_store;
 pub mod operator_control;
 pub mod ownership;
 pub(crate) mod page_launch;
+#[cfg(all(test, unix))]
+mod progress_gate;
 pub mod protected_content_config;
 pub(crate) mod protected_content_elacity_metadata;
 pub(crate) mod protected_content_market;

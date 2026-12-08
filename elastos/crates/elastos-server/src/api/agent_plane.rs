@@ -295,6 +295,7 @@ impl AgentPlane {
         pause_off_window(&self.data_dir).await;
         self.server.abort();
         let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.watcher).await;
+        crate::resource_bridge::flush_component_invoke_audit(&self.data_dir).await;
         ended
     }
 }
