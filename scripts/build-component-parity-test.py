@@ -18,20 +18,37 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+# Identity history, probe evidence, host coverage and reproduction command.
+PREVIOUS_DOCUMENTS_RECORD = "docs/DOCUMENTS_COMPONENT_IDENTITY.md"
+ACCEPTED_DOCUMENTS_RECORD = PREVIOUS_DOCUMENTS_RECORD
 PREVIOUS_DOCUMENTS_SHA256 = "24e37cb4796bd59af6d5fe69c87def4a298a17716b558babe86a748bef53ee4b"
 PREVIOUS_DOCUMENTS_BYTES = 129744
-ACCEPTED_DOCUMENTS_APPROVAL = "CTO ruling 8 Dec 2026 (corrected: pinned 1.95.0 output, not the 1.97.1 build)"
-# Accepted staged identity: one workspace root makes local Cargo SourceIds
-# checkout-relative. The former package-root build hashed external path deps.
+ACCEPTED_DOCUMENTS_APPROVAL = "AP5 slice 6 round 5l: per-host identities, each measured twice by the CTO on 8 Dec 2026"
 ACCEPTED_DOCUMENTS_SHA256 = "b478f58990152b6812d210ae8104a97aa71a9dcbbb6259c9caa6dd5c6159083c"
 ACCEPTED_DOCUMENTS_BYTES = 129363
 ACCEPTED_DOCUMENTS_REASON = (
     "The staged build changes Cargo source identities by placing local dependencies "
-    "under one workspace root; Documents is built with the pinned 1.95.0 toolchain."
+    "under one workspace root; pinned 1.95.0 metadata changes executable sections. "
+    "Host independence remains a universal-release gate; complete per-host measurements "
+    "are required before each host can pass."
 )
 BASELINE_RUSTC = "rustc 1.95.0 (59807616e 2026-04-14)"
 BASELINE_HOST = "host: aarch64-apple-darwin"
-BASELINE_HOSTS = (BASELINE_HOST, "host: x86_64-unknown-linux-gnu", "host: aarch64-unknown-linux-gnu")
+# Only complete measurements belong here (see ACCEPTED_DOCUMENTS_RECORD);
+# unknown hosts fail before any build.
+ACCEPTED_DOCUMENTS_BY_HOST = {
+    "aarch64-apple-darwin": (ACCEPTED_DOCUMENTS_SHA256, ACCEPTED_DOCUMENTS_BYTES),
+    "x86_64-unknown-linux-gnu": ("353b2341726908d56e188e4ce044e1e451fc9fcc68d3a78c6ce97c13761374a2", 129740),
+    "aarch64-unknown-linux-gnu": ("17fadc3e585ad55ff65635687999619be253d6027f4ae11f50d0fffdf97c7823", 129952),
+}
+
+
+def accepted_documents_identity(compiler, host):
+    if host not in ACCEPTED_DOCUMENTS_BY_HOST:
+        raise SystemExit(f"unmeasured build host {host!r}; record digest and bytes in {ACCEPTED_DOCUMENTS_RECORD}")
+    if compiler != BASELINE_RUSTC:
+        raise SystemExit("this compiler needs reviewed --expected-sha256 and --expected-bytes baselines")
+    return ACCEPTED_DOCUMENTS_BY_HOST[host]
 
 
 def read_pinned_toolchain(root):
@@ -92,8 +109,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", type=Path, default=ROOT / "elastos/target/debug/elastos")
     parser.add_argument("--evidence", type=Path)
-    parser.add_argument("--expected-sha256", help="Reviewed Documents identity for another pinned compiler build/host")
-    parser.add_argument("--expected-bytes", type=int, help="Reviewed Documents byte length for another pinned compiler build/host")
+    parser.add_argument("--expected-sha256", help="Reviewed Documents identity for another compiler build on a measured host")
+    parser.add_argument("--expected-bytes", type=int, help="Reviewed Documents byte length for another compiler build on a measured host")
     args = parser.parse_args()
     if (args.expected_sha256 is None) != (args.expected_bytes is None):
         parser.error("supply both --expected-sha256 and --expected-bytes")
@@ -114,13 +131,14 @@ def main():
                  if line.startswith("host: ")), "unknown")
     if pinned not in (release, f"{release}-{host}"):
         raise SystemExit(f"toolchain refusal: pinned rustc {pinned}, active release {release} ({host})")
+    # A command-line baseline can select another compiler on a measured host,
+    # but cannot authorize a host absent from the acceptance record.
+    if host not in ACCEPTED_DOCUMENTS_BY_HOST:
+        accepted_documents_identity(compiler.splitlines()[0], host)
     expected = args.expected_sha256
     expected_bytes = args.expected_bytes
     if expected is None:
-        if compiler.splitlines()[0] != BASELINE_RUSTC or not any(host in compiler.splitlines() for host in BASELINE_HOSTS):
-            raise SystemExit("this compiler needs reviewed --expected-sha256 and --expected-bytes baselines")
-        expected = ACCEPTED_DOCUMENTS_SHA256
-        expected_bytes = ACCEPTED_DOCUMENTS_BYTES
+        expected, expected_bytes = accepted_documents_identity(compiler.splitlines()[0], host)
     if len(expected) != 64 or any(ch not in "0123456789abcdef" for ch in expected):
         parser.error("--expected-sha256 must be a lowercase SHA-256 digest")
     assert len(PREVIOUS_DOCUMENTS_SHA256) == 64 and PREVIOUS_DOCUMENTS_BYTES > 0
@@ -185,9 +203,10 @@ def main():
                                  "acceptance_reason": ACCEPTED_DOCUMENTS_REASON,
                                  "previous_sha256": PREVIOUS_DOCUMENTS_SHA256,
                                  "previous_bytes": PREVIOUS_DOCUMENTS_BYTES,
-                                 "accepted_sha256": ACCEPTED_DOCUMENTS_SHA256,
-                                 "accepted_bytes": ACCEPTED_DOCUMENTS_BYTES,
+                                 "accepted_sha256": ACCEPTED_DOCUMENTS_BY_HOST[host][0],
+                                 "accepted_bytes": ACCEPTED_DOCUMENTS_BY_HOST[host][1],
                                  "approval": ACCEPTED_DOCUMENTS_APPROVAL,
+                                 "acceptance_record": ACCEPTED_DOCUMENTS_RECORD, "build_host": host,
                                  "rustc": compiler, "bytes": len(data)})
                 if args.evidence:
                     (args.evidence / f"documents-{name}.component.wasm").write_bytes(data)

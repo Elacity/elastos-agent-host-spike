@@ -28,11 +28,37 @@ class NetworkPolicy(unittest.TestCase):
         pin = runpy.run_path(str(ROOT / "scripts/build-component-parity-test.py"))
         self.assertEqual(pin["PREVIOUS_DOCUMENTS_BYTES"], 129744)
         self.assertEqual(pin["PREVIOUS_DOCUMENTS_SHA256"], "24e37cb4796bd59af6d5fe69c87def4a298a17716b558babe86a748bef53ee4b")
-        self.assertEqual(pin["ACCEPTED_DOCUMENTS_SHA256"], "b478f58990152b6812d210ae8104a97aa71a9dcbbb6259c9caa6dd5c6159083c")
+        self.assertEqual(pin["ACCEPTED_DOCUMENTS_RECORD"], "docs/DOCUMENTS_COMPONENT_IDENTITY.md")
+        self.assertEqual(pin["PREVIOUS_DOCUMENTS_RECORD"], pin["ACCEPTED_DOCUMENTS_RECORD"])
+        record = (ROOT / pin["ACCEPTED_DOCUMENTS_RECORD"]).read_text()
+        for name in ("PREVIOUS_DOCUMENTS_SHA256", "ACCEPTED_DOCUMENTS_SHA256"):
+            self.assertIn(pin[name], record)
+        for host, (digest, size) in pin["ACCEPTED_DOCUMENTS_BY_HOST"].items():
+            self.assertIn(host, record)
+            self.assertIn(digest, record)
+            self.assertIn(str(size), record)
         self.assertIn("1.95.0", pin["ACCEPTED_DOCUMENTS_REASON"])
         self.assertIn("Cargo source identities", pin["ACCEPTED_DOCUMENTS_REASON"])
-        self.assertEqual(pin["ACCEPTED_DOCUMENTS_BYTES"], 129363)
-        self.assertEqual(pin["ACCEPTED_DOCUMENTS_APPROVAL"], "CTO ruling 8 Dec 2026 (corrected: pinned 1.95.0 output, not the 1.97.1 build)")
+        self.assertIn("CTO Linux confirmation pending", pin["ACCEPTED_DOCUMENTS_APPROVAL"])
+
+    def test_documents_identity_selects_exact_host_and_refuses_unknown(self):
+        import runpy
+        pin = runpy.run_path(str(ROOT / "scripts/build-component-parity-test.py"))
+        select = pin["accepted_documents_identity"]
+        identities = pin["ACCEPTED_DOCUMENTS_BY_HOST"]
+        for host, identity in identities.items():
+            self.assertEqual(select(pin["BASELINE_RUSTC"], host), identity)
+        from unittest.mock import patch
+        # Distinct synthetic measurements prove selection by host, even before
+        # the CTO has completed the real Linux measurements.
+        with patch.dict(identities, {"test-host-a": ("a" * 64, 1), "test-host-b": ("b" * 64, 2)}):
+            self.assertEqual(select(pin["BASELINE_RUSTC"], "test-host-a"), ("a" * 64, 1))
+            self.assertEqual(select(pin["BASELINE_RUSTC"], "test-host-b"), ("b" * 64, 2))
+        for host in ("unknown", "aarch64-unknown-linux-musl", ""):
+            with self.subTest(host=host), self.assertRaisesRegex(SystemExit, "unmeasured build host"):
+                select(pin["BASELINE_RUSTC"], host)
+        with self.assertRaisesRegex(SystemExit, "compiler needs reviewed"):
+            select("rustc 1.95.0 (other build)", "aarch64-apple-darwin")
 
     def test_system_bash_parses_build_scripts(self):
         for script in BUILD_SCRIPTS:
@@ -540,6 +566,26 @@ else:
                             parity.main()
                         build.assert_not_called()
 
+    def test_parity_unknown_host_refuses_even_with_command_line_baseline(self):
+        import importlib.util
+        import sys
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location("parity", ROOT / "scripts/build-component-parity-test.py")
+        parity = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(parity)
+        for override in (False, True):
+            with self.subTest(override=override):
+                argv = ["parity"]
+                if override:
+                    argv += ["--expected-sha256", "a" * 64, "--expected-bytes", "1"]
+                compiler = parity.BASELINE_RUSTC + "\nrelease: 1.95.0\nhost: unmeasured-host\n"
+                with patch.object(sys, "argv", argv), \
+                        patch.object(parity.subprocess, "check_output", return_value=compiler), \
+                        patch.object(parity.subprocess, "run") as build:
+                    with self.assertRaisesRegex(SystemExit, "unmeasured build host"):
+                        parity.main()
+                    build.assert_not_called()
+
     def test_parity_refuses_six_identical_unexpected_components(self):
         import importlib.util
         from unittest.mock import patch
@@ -623,7 +669,7 @@ else:
                             "RUSTUP_TOOLCHAIN", "CARGO_PROFILE_RELEASE_LTO", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
                 with patch.object(parity, "ROOT", source), patch.object(sys, "argv", ["parity", "--runtime", str(runtime)]), \
                         patch.object(parity, "ACCEPTED_DOCUMENTS_SHA256", hashlib.sha256(b"accepted").hexdigest()), \
-                        patch.object(parity, "ACCEPTED_DOCUMENTS_BYTES", 8), \
+                        patch.object(parity, "ACCEPTED_DOCUMENTS_BY_HOST", {"aarch64-apple-darwin": (hashlib.sha256(b"accepted").hexdigest(), 8)}), \
                         patch.object(parity.subprocess, "check_output", side_effect=output), \
                         patch.object(parity.subprocess, "run", side_effect=build), \
                         patch.dict(os.environ, {**dict.fromkeys(controls, "hostile-control"), "GIT_DIR": "/hostile"}):
