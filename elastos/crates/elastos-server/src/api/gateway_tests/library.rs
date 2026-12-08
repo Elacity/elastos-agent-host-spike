@@ -14695,14 +14695,6 @@ mod route_17_two_person_purchases {
         (answer, crate::test_clock::reads())
     }
 
-    /// One P open whose own readings are the wall clock when it starts, so a
-    /// row with several opens never reuses a reading taken before an earlier
-    /// open.
-    async fn route_17_open_at_wall(fixture: &Route17Fixture) -> serde_json::Value {
-        let wall = crate::auth::now_ts();
-        route_17_open_on(fixture, &[wall, wall]).await.0
-    }
-
     /// The approval a pending open waits on. Upstream v2.0.2 carries it as
     /// data in the typed `open_progress` (the cause chain, which used to hold
     /// `approval_request_id=`, no longer reaches the caller), so it is read
@@ -14879,7 +14871,14 @@ mod route_17_two_person_purchases {
         let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
-        let pending = route_17_open_at_wall(&fixture).await;
+        route_17_fresh_availability_receipt();
+        let pending = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         route_17_approval_id(&pending);
         crate::protected_content_runtime::tests::plant_undecodable_pending_wallet_request(
             fixture.dir.path(),
@@ -14888,7 +14887,14 @@ mod route_17_two_person_purchases {
         );
         fixture.wallet.clear_requests().await;
 
-        let refused = route_17_open_at_wall(&fixture).await;
+        route_17_fresh_availability_receipt();
+        let refused = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         assert_eq!(
             refused["message"],
             crate::protected_content_runtime::RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE,
@@ -14897,7 +14903,14 @@ mod route_17_two_person_purchases {
         assert_eq!(route_17_rights_requests(&fixture).await, 0);
 
         fixture.wallet.release_rights_signatures();
-        let opened = route_17_open_at_wall(&fixture).await;
+        route_17_fresh_availability_receipt();
+        let opened = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         assert_eq!(opened["status"], "ok", "{opened}");
         assert_eq!(route_17_rights_requests(&fixture).await, 1);
     }
