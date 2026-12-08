@@ -62,19 +62,28 @@ def private_json(path, value=None):
     return json.loads(encoded)
 
 
+class NoPrivateJson:
+    """No control file is waiting at this path."""
+
+
+NO_PRIVATE_JSON = NoPrivateJson()
+
+
 def take_private_json(path):
-    """Consume a validated request before its writer can submit the next one."""
+    """Consume a validated request object before its writer can submit the next one."""
     try:
         value = private_json(path)
     except FileNotFoundError:
-        return None
+        return NO_PRIVATE_JSON
+    if not isinstance(value, dict):
+        raise RuntimeError("finite journey control must be an object")
     os.unlink(path)
     return value
 
 
 def handle_two_home_request(control, last, actions, entered, prove):
     value = take_private_json(control / "request.json")
-    if value is None:
+    if value is NO_PRIVATE_JSON:
         return last
     assert (isinstance(value, dict) and set(value) == {"id", "action"}
             and type(value["id"]) is int and value["id"] == last + 1
@@ -195,6 +204,7 @@ FINITE_OBSERVER_MESSAGES = frozenset({
     'finite journey child executable is outside installed artifacts',
     'finite journey control exceeds its bound',
     'finite journey control ownership differs',
+    'finite journey control must be an object',
     'finite journey engine group exit is unconfirmed',
     'finite journey engine stage deadline',
     'finite journey engine stage interrupted',
@@ -835,7 +845,7 @@ class FiniteRuntime:
                 self.observe_once()
                 phase = "stage_request"
                 request = take_private_json(self.control / "request.json")
-                if request is not None:
+                if request is not NO_PRIVATE_JSON:
                     if isinstance(request, dict) and request.get("action") in ("engine_running", "engine_stopped", "idle_stopped", "crash_engine"):
                         phase = "stage_" + request["action"]
                     self.action(request)
@@ -1485,7 +1495,7 @@ class RepairRuntime:
         try:
             while not self.stop.wait(.05):
                 request = take_private_json(self.control / "request.json")
-                if request is None:
+                if request is NO_PRIVATE_JSON:
                     continue
                 if (not isinstance(request, dict) or set(request) != {"id", "action"}
                         or type(request["id"]) is not int or request["id"] != previous + 1

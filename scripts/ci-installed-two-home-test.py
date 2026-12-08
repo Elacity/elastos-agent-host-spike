@@ -86,7 +86,7 @@ class TwoHomeHandoffTests(unittest.TestCase):
     def test_two_home_rejects_replayed_or_malformed_requests(self):
         handle = JOURNEY["handle_two_home_request"]
         for value in ({"id": 1, "action": "stop_b"}, {"id": True, "action": "stop_b"},
-                      {"id": 3, "action": "stop_b"}, [], {"id": 2, "action": "unknown"},
+                      {"id": 3, "action": "stop_b"}, {"id": 2, "action": "unknown"},
                       {"id": 2, "action": "stop_b", "extra": True}):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary:
                 control = Path(temporary)
@@ -94,6 +94,23 @@ class TwoHomeHandoffTests(unittest.TestCase):
                 action = mock.Mock()
                 with self.assertRaises(AssertionError):
                     handle(control, 1, {"stop_b": action}, {}, mock.Mock())
+                action.assert_not_called()
+                self.assertFalse((control / "response.json").exists())
+
+    def test_two_home_preserves_and_refuses_non_object_requests(self):
+        handle = JOURNEY["handle_two_home_request"]
+        for value in (None, [], 1, "x", True):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary:
+                control = Path(temporary)
+                path = control / "request.json"
+                path.write_text(json.dumps(value))
+                path.chmod(0o600)
+                before = path.lstat()
+                action = mock.Mock()
+                with self.assertRaisesRegex(RuntimeError, "^finite journey control must be an object$"):
+                    handle(control, 0, {"stop_b": action}, {}, mock.Mock())
+                self.assertEqual(path.lstat(), before)
+                self.assertEqual(path.read_text(), json.dumps(value))
                 action.assert_not_called()
                 self.assertFalse((control / "response.json").exists())
 
