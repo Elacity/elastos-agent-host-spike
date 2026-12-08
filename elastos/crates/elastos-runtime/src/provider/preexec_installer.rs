@@ -328,10 +328,13 @@ pub(super) fn prepare_path_allow(
     // Each helper's filter comes from the admitted grant. Did's list is not reused.
     if !matches!(
         provider,
-        RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain
+        RuntimeProviderId::Localhost
+            | RuntimeProviderId::Object
+            | RuntimeProviderId::Chain
+            | RuntimeProviderId::Webspace
     ) {
         return Err(
-            "provider start is refused: the path allow-list filter is only for localhost, object, and chain"
+            "provider start is refused: the path allow-list filter is only for localhost, object, chain, and webspace"
                 .into(),
         );
     }
@@ -650,6 +653,57 @@ mod tests {
         )
         .unwrap();
         let prepared = prepare_path_allow(RuntimeProviderId::Chain, &admitted, plan).unwrap();
+        for (file, code) in expected {
+            let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+            assert_eq!(
+                install_then_open(&prepared, &name),
+                code,
+                "{}",
+                file.display()
+            );
+        }
+    }
+
+    /// The Linux arm of SEC-CON slice 9: Landlock and the filter from the
+    /// Webspace plan open its state table and refuse each undeclared sibling
+    /// and the device key.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_lets_webspace_reach_its_state_and_denies_its_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(tmp.path()).unwrap().join("data");
+        let mut expected = Vec::new();
+        for (relative, code) in [
+            ("ElastOS/SystemServices/WebSpaces", 0),
+            ("ElastOS/SystemServices/Library", libc::EACCES),
+            ("ElastOS/SystemServices/Wallet", libc::EACCES),
+            ("ElastOS/System", libc::EACCES),
+            ("Users", libc::EACCES),
+            ("identity", libc::EACCES),
+        ] {
+            std::fs::create_dir_all(data.join(relative)).unwrap();
+            std::fs::write(data.join(relative).join("mounts.json"), b"{}").unwrap();
+            expected.push((data.join(relative).join("mounts.json"), code));
+        }
+        std::fs::write(data.join("identity/device.key"), b"device-key").unwrap();
+        expected.push((data.join("identity/device.key"), libc::EACCES));
+        let executable = data.join("webspace-provider");
+        std::fs::write(&executable, b"helper").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let abi = landlock_plan::kernel_abi().expect("this kernel has no Landlock");
+        let webspace = RuntimeProviderId::Webspace;
+        let admitted = helper_grant(webspace);
+        let declared = path_allow::declared_roots(webspace, &data).unwrap();
+        let (_confinement, plan) = path_allow::render_declared_with_plan(
+            webspace,
+            &admitted,
+            &data,
+            &declared,
+            &executable,
+            abi,
+        )
+        .unwrap();
+        let prepared = prepare_path_allow(webspace, &admitted, plan).unwrap();
         for (file, code) in expected {
             let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
             assert_eq!(

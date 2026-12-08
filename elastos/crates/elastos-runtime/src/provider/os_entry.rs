@@ -192,7 +192,7 @@ pub(super) fn start_generic_child(
     }
 }
 
-/// The signed-authority gate for localhost, object, and chain. Both OS arms
+/// The signed-authority gate for localhost, object, chain, and webspace. Both OS arms
 /// start from this result. Linux does not admit a second grant.
 pub(crate) fn admit_path_allow(
     component_key: &str,
@@ -243,12 +243,14 @@ fn start_path_allow_os(
     {
         let verified = executable.verify_at_spawn()?;
         let abi = super::landlock_plan::kernel_abi()?;
+        let declared = super::path_allow::declared_roots(provider, data_dir)?;
         let (_confinement, plan) =
             super::landlock_plan::with_interpreter_fd(verified.fd(), || {
-                super::path_allow::render_with_plan(
+                super::path_allow::render_declared_with_plan(
                     provider,
                     admitted,
                     data_dir,
+                    &declared,
                     executable.path(),
                     abi,
                 )
@@ -287,10 +289,12 @@ fn start_path_allow_os(
     }
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
     {
-        let (confinement, plan) = super::path_allow::render_with_plan(
+        let declared = super::path_allow::declared_roots(provider, data_dir)?;
+        let (confinement, plan) = super::path_allow::render_declared_with_plan(
             provider,
             admitted,
             data_dir,
+            &declared,
             executable.path(),
             5,
         )?;
@@ -1298,7 +1302,12 @@ mod tests {
             );
             assert!(RuntimeProviderId::from_component_key(key).is_some());
         }
-        for key in ["localhost-provider", "object-provider", "chain-provider"] {
+        for key in [
+            "localhost-provider",
+            "object-provider",
+            "chain-provider",
+            "webspace-provider",
+        ] {
             assert!(RuntimeProviderId::from_component_key(key).is_none());
             assert!(RuntimeProviderId::path_allow(key).is_some());
         }
@@ -1312,6 +1321,19 @@ mod tests {
             .0;
         assert!(!start.contains("render_with_plan"));
         assert!(start.contains("check_rights_against_runtime_templates"));
+    }
+
+    /// SEC-CON slice 9: both OS arms of the path allow-list entry render the
+    /// provider's declared roots, so the Webspace plan the tests prove is the
+    /// plan this entry would start it under.
+    #[test]
+    fn both_path_allow_arms_render_the_declared_roots() {
+        let production = production_source();
+        let declared = "path_allow::declared_roots(provider, data_dir)?";
+        assert_eq!(production.matches(declared).count(), 2);
+        let render = "path_allow::render_declared_with_plan(";
+        assert_eq!(production.matches(render).count(), 2);
+        assert!(!production.contains("render_with_plan("));
     }
 
     #[test]
@@ -1377,6 +1399,10 @@ mod tests {
             (
                 "chain-provider",
                 include_str!("../../../../../capsules/chain-provider/capsule.json"),
+            ),
+            (
+                "webspace-provider",
+                include_str!("../../../../../capsules/webspace-provider/capsule.json"),
             ),
         ];
         for (key, raw) in manifests {

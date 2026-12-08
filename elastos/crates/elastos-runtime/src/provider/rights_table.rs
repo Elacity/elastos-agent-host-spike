@@ -62,6 +62,8 @@ pub(super) enum RuntimeProviderId {
     Localhost,
     Object,
     Chain,
+    /// SEC-CON slice 9: declared and planned; no caller starts it confined yet.
+    Webspace,
 }
 
 impl RuntimeProviderId {
@@ -73,18 +75,19 @@ impl RuntimeProviderId {
             "bundle-provider" => Some(Self::BundleProvider),
             "wallet-provider" => Some(Self::Wallet),
             "model-provider" => Some(Self::Model),
-            // These three use the path allow-list, not the single storage root.
+            // The path allow-list providers do not use the single storage root.
             _ => None,
         }
     }
 
-    /// Localhost, object, and chain. `from_component_key` stays empty for them
+    /// Localhost, object, chain, and webspace. `from_component_key` stays empty for them
     /// so `spawn_confined` cannot start them on one storage root.
     pub(super) fn path_allow(key: &str) -> Option<Self> {
         match key {
             "localhost-provider" => Some(Self::Localhost),
             "object-provider" => Some(Self::Object),
             "chain-provider" => Some(Self::Chain),
+            "webspace-provider" => Some(Self::Webspace),
             _ => None,
         }
     }
@@ -94,7 +97,7 @@ impl RuntimeProviderId {
             Self::Did | Self::BundleProvider => DID_RIGHT_IDS,
             Self::Wallet => WALLET_RIGHT_IDS,
             Self::Model => MODEL_RIGHT_IDS,
-            Self::Localhost | Self::Object | Self::Chain => HELPER_RIGHT_IDS,
+            Self::Localhost | Self::Object | Self::Chain | Self::Webspace => HELPER_RIGHT_IDS,
         }
     }
 
@@ -141,6 +144,10 @@ impl RuntimeProviderId {
             Self::Localhost => "munmap readlink rmdir set_tid_address stat lstat",
             Self::Object => "flock getpid munmap readlink rename renameat rmdir set_tid_address stat lstat",
             Self::Chain => "connect recvfrom sendmmsg epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit munmap rseq rt_sigprocmask rename renameat set_tid_address stat lstat",
+            // Webspace replaces each table by rename. The rest is the musl
+            // runtime set above. Not yet measured on Linux: slice 10 runs the
+            // real binary under this filter before any caller starts it.
+            Self::Webspace => "munmap rename renameat set_tid_address stat lstat",
             Self::Did | Self::BundleProvider | Self::Wallet | Self::Model => "",
         }
     }

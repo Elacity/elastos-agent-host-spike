@@ -77,11 +77,35 @@ fn root_specs(provider: RuntimeProviderId) -> Vec<(&'static str, &'static str, b
             .iter()
             .map(|name| (*name, *name, true))
             .collect(),
+        // Webspace has no fixed root; `declared_roots` names its one folder.
         RuntimeProviderId::Did
         | RuntimeProviderId::BundleProvider
         | RuntimeProviderId::Wallet
-        | RuntimeProviderId::Model => Vec::new(),
+        | RuntimeProviderId::Model
+        | RuntimeProviderId::Webspace => Vec::new(),
     }
+}
+
+/// Webspace's resolver reads and its state writes go to one folder: the
+/// mount, head, index, object and adapter tables, each replaced by a rename
+/// beside itself. It reads and writes nothing else under the data directory.
+const WEBSPACE_STATE: &str = "ElastOS/SystemServices/WebSpaces";
+
+/// The roots `provider` declares beyond its fixed roots. A missing Webspace
+/// state folder is created private first, so its parent is never granted.
+pub(super) fn declared_roots(
+    provider: RuntimeProviderId,
+    data_dir: &Path,
+) -> Result<Vec<DeclaredRoot>, String> {
+    if !matches!(provider, RuntimeProviderId::Webspace) {
+        return Ok(Vec::new());
+    }
+    ensure_nested_directory(data_dir, WEBSPACE_STATE)?;
+    Ok(vec![DeclaredRoot {
+        param: "WebSpaces",
+        path: data_dir.join(WEBSPACE_STATE),
+        write: true,
+    }])
 }
 
 /// The wallet directory localhost's macOS profile denies. Linux does not use
@@ -338,6 +362,7 @@ pub(super) struct DeclaredRoot {
     pub write: bool,
 }
 
+#[cfg(test)]
 pub(super) fn render_with_plan(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
@@ -1481,27 +1506,7 @@ mod tests {
         let home = declared_home();
         let (confinement, plan) = render_declared(&home, &declared_roots(&home)).unwrap();
         let run = |executable: &str, target: &Path| {
-            let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
-            command.arg("-p").arg(&confinement.seatbelt);
-            for rule in plan.rules.iter().take(plan.root_dev.len()) {
-                command
-                    .arg("-D")
-                    .arg(format!("{}={}", rule.0, rule.1.display()));
-            }
-            for (index, path) in confinement.metadata.iter().enumerate() {
-                command
-                    .arg("-D")
-                    .arg(format!("META_{index}={}", path.display()));
-            }
-            command
-                .arg("-D")
-                .arg(format!("PROVIDER_EXECUTABLE={executable}"))
-                .arg(executable)
-                .arg(target)
-                .output()
-                .expect("sandbox-exec")
-                .status
-                .success()
+            seatbelt_runs(&confinement, &plan, executable, target)
         };
         assert!(run("/bin/cat", &home.repo.join("file.txt")));
         assert!(run("/bin/cat", &home.site.join("file.txt")));
@@ -1519,5 +1524,185 @@ mod tests {
         assert!(run("/usr/bin/touch", &home.repo.join("new.txt")));
         assert!(!run("/usr/bin/touch", &home.site.join("new.txt")));
         assert!(!home.site.join("new.txt").exists(), "SiteRoot is read-only");
+    }
+
+    /// Run `executable target` under real `sandbox-exec` with the rendered
+    /// profile, binding each root, metadata literal and the executable.
+    #[cfg(target_os = "macos")]
+    fn seatbelt_runs(
+        confinement: &super::HelperConfinement,
+        plan: &super::super::landlock_plan::Plan,
+        executable: &str,
+        target: &Path,
+    ) -> bool {
+        let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
+        command.arg("-p").arg(&confinement.seatbelt);
+        for rule in plan.rules.iter().take(plan.root_dev.len()) {
+            command
+                .arg("-D")
+                .arg(format!("{}={}", rule.0, rule.1.display()));
+        }
+        for (index, path) in confinement.metadata.iter().enumerate() {
+            command
+                .arg("-D")
+                .arg(format!("META_{index}={}", path.display()));
+        }
+        command
+            .arg("-D")
+            .arg(format!("PROVIDER_EXECUTABLE={executable}"))
+            .arg(executable)
+            .arg(target)
+            .output()
+            .expect("sandbox-exec")
+            .status
+            .success()
+    }
+
+    /// A data directory with the Webspace state folder and undeclared
+    /// siblings beside it, each holding a table file, plus the device key.
+    struct WebspaceHome {
+        _held: tempfile::TempDir,
+        data: PathBuf,
+        state: PathBuf,
+        siblings: Vec<PathBuf>,
+    }
+
+    fn webspace_home() -> WebspaceHome {
+        let held = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(held.path()).unwrap().join("data");
+        let state = data.join("ElastOS/SystemServices/WebSpaces");
+        let siblings = vec![
+            data.join("ElastOS/SystemServices/Library"),
+            data.join("ElastOS/SystemServices/Wallet"),
+            data.join("ElastOS/System"),
+            data.join("Users"),
+        ];
+        for dir in std::iter::once(&state).chain(&siblings) {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("mounts.json"), b"{}").unwrap();
+        }
+        std::fs::create_dir_all(data.join("identity")).unwrap();
+        std::fs::write(data.join("identity/device.key"), b"device-key").unwrap();
+        WebspaceHome {
+            _held: held,
+            data,
+            state,
+            siblings,
+        }
+    }
+
+    /// The plan the Webspace provider starts under: its shipped manifest's
+    /// rights through the Runtime gate, and its declared roots.
+    fn webspace_plan(
+        home: &WebspaceHome,
+    ) -> Result<(super::HelperConfinement, super::super::landlock_plan::Plan), String> {
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../../../capsules/webspace-provider/capsule.json"
+        ))
+        .unwrap();
+        let authority = manifest.authority.expect("authority");
+        let (provider, admitted) =
+            super::super::os_entry::admit_path_allow("webspace-provider", &authority)?;
+        let declared = super::declared_roots(provider, &home.data)?;
+        super::render_declared_with_plan(
+            provider,
+            &admitted,
+            &home.data,
+            &declared,
+            Path::new(EXE),
+            5,
+        )
+    }
+
+    /// SEC-CON slice 9 acceptance. The Webspace plan names exactly one root:
+    /// the WebSpaces folder that holds its resolver tables and state,
+    /// writable, bound to the device and inode checked. No rule reaches an
+    /// undeclared sibling, the data directory or identity/device.key, and
+    /// the profile has no network rule.
+    #[test]
+    fn webspace_plan_names_only_its_resolver_state_root() {
+        use std::os::unix::fs::MetadataExt;
+        let home = webspace_home();
+        let (confinement, plan) = webspace_plan(&home).unwrap();
+        let roots: Vec<_> = plan
+            .rules
+            .iter()
+            .take(plan.root_dev.len())
+            .map(|rule| (rule.0, rule.1.clone(), rule.2))
+            .collect();
+        // 0x41be is the Landlock storage mask a writable root gets.
+        assert_eq!(roots, [("WebSpaces", home.state.clone(), 0x41be)]);
+        let meta = std::fs::metadata(&home.state).unwrap();
+        assert_eq!(
+            (plan.root_dev[0], plan.root_ino[0]),
+            (meta.dev(), meta.ino())
+        );
+        let subpaths: Vec<&str> = confinement
+            .seatbelt
+            .lines()
+            .filter(|line| line.contains("(subpath (param"))
+            .filter_map(|line| quoted(line, "(param \""))
+            .collect();
+        assert_eq!(subpaths, ["WebSpaces"]);
+        assert!(confinement
+            .seatbelt
+            .contains("(allow file-read* file-write* (subpath (param \"WebSpaces\")))"));
+        assert!(!confinement.seatbelt.contains("(allow network"));
+        let key = home.data.join("identity/device.key");
+        let outside = home.siblings.iter().chain([&home.data, &key]);
+        for denied in outside {
+            for rule in &plan.rules {
+                assert!(
+                    !reaches(&rule.1, denied),
+                    "{} at {} reaches {}",
+                    rule.0,
+                    rule.1.display(),
+                    denied.display()
+                );
+            }
+        }
+    }
+
+    /// A fresh data directory has no WebSpaces folder yet. The plan creates
+    /// it, private to this user, rather than granting its parent.
+    #[test]
+    fn webspace_plan_creates_a_missing_state_folder_privately() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = webspace_home();
+        std::fs::remove_file(home.state.join("mounts.json")).unwrap();
+        std::fs::remove_dir(&home.state).unwrap();
+        let (_confinement, plan) = webspace_plan(&home).unwrap();
+        assert_eq!(plan.rules[0].1, home.state);
+        let mode = std::fs::metadata(&home.state).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    /// The macOS arm of slice 9: real Seatbelt from the Webspace plan reads
+    /// and writes its state folder and denies every sibling and the key.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_lets_webspace_reach_its_state_and_denies_its_siblings() {
+        let home = webspace_home();
+        let (confinement, plan) = webspace_plan(&home).unwrap();
+        let run = |executable: &str, target: &Path| {
+            seatbelt_runs(&confinement, &plan, executable, target)
+        };
+        assert!(run("/bin/cat", &home.state.join("mounts.json")));
+        assert!(run("/usr/bin/touch", &home.state.join("heads.json")));
+        assert!(home.state.join("heads.json").exists());
+        for sibling in &home.siblings {
+            assert!(
+                !run("/bin/cat", &sibling.join("mounts.json")),
+                "{} was readable",
+                sibling.display()
+            );
+            assert!(!run("/usr/bin/touch", &sibling.join("heads.json")));
+            assert!(
+                !sibling.join("heads.json").exists(),
+                "{}",
+                sibling.display()
+            );
+        }
+        assert!(!run("/bin/cat", &home.data.join("identity/device.key")));
     }
 }
