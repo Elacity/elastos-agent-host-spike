@@ -6,6 +6,7 @@
 //! sent. An object that grows past the cap while it is read ends with an error
 //! on the trailing future; the stream is never ended short with `ok`.
 
+use sha2::Digest;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -88,24 +89,43 @@ pub fn request_grant(
     Ok(grant)
 }
 
-/// The guest's `params` for a read: `{"max_bytes": N}`, nothing else.
-fn guest_cap(params: &[u8]) -> Result<usize, BusError> {
-    let bad =
-        |why: &str| BusError::Invalid(format!("read params {why}; expected {{\"max_bytes\": N}}"));
+/// Reads retain the legacy cap or select a revision-checked window.
+fn guest_cap(params: &[u8]) -> Result<(usize, u64, bool, Option<String>), BusError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Params {
+        max_bytes: Option<u64>,
+        offset: Option<u64>,
+        length: Option<u64>,
+        if_revision: Option<String>,
+    }
+    let bad = |why: &str| BusError::Invalid(format!("read params {why}"));
     let value: serde_json::Value =
         serde_json::from_slice(params).map_err(|_| bad("are not JSON"))?;
-    let object = value.as_object().ok_or_else(|| bad("are not an object"))?;
-    if object.len() != 1 {
-        return Err(bad("have other keys"));
+    if value.get("if_revision").is_some_and(|v| v.is_null()) {
+        return Err(bad("invalid if_revision"));
     }
-    let cap = object
-        .get("max_bytes")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| bad("have no whole max_bytes"))?;
-    if cap == 0 {
-        return Err(bad("ask for 0 bytes"));
+    let fields: Params = serde_json::from_value(value).map_err(|_| bad("have invalid fields"))?;
+    let ranged = fields.offset.is_some();
+    let (offset, cap) = match (fields.max_bytes, fields.offset, fields.length) {
+        (Some(cap), None, None) if fields.if_revision.is_none() => (0, cap),
+        (None, Some(offset), Some(length)) => (offset, length),
+        _ => return Err(bad("have invalid fields")),
+    };
+    let revision = fields.if_revision;
+    if cap == 0 || (ranged && (cap > HOST_MAX_READ_BYTES as u64 || params.len() > 256)) {
+        return Err(bad("length is outside the cap"));
     }
-    Ok(usize::try_from(cap).unwrap_or(usize::MAX))
+    offset
+        .checked_add(cap)
+        .ok_or_else(|| bad("offset + length overflow"))?;
+    if revision.as_ref().is_some_and(|s| {
+        s.is_empty() || s.len() > 128 || !s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    }) {
+        return Err(bad("invalid if_revision"));
+    }
+    let cap = cap.try_into().unwrap_or(usize::MAX);
+    Ok((cap, offset, ranged, revision))
 }
 
 /// A read that passed every check, ready to stream.
@@ -115,6 +135,7 @@ pub struct Read {
     pub object: StubObject,
     pub cap: usize,
     pub audit: String,
+    pub revision: Option<String>,
 }
 
 /// Checks a `read` and returns what to stream, or the refusal.
@@ -165,17 +186,34 @@ pub fn start_read(
     if !grant.actions.iter().any(|action| action == "read") {
         return Err(BusError::Denied(format!("{grant_id} does not allow read")));
     }
-    let guest_cap = guest_cap(&request.params)?;
+    let (guest_cap, offset, ranged, if_revision) = guest_cap(&request.params)?;
     let cap = if state.ignore_guest_cap {
         state.max_read_bytes
     } else {
         guest_cap.min(state.max_read_bytes)
     };
-    let object = state
+    let mut object = state
         .objects
         .get(&request.resource)
         .cloned()
         .ok_or_else(|| BusError::NotFound(format!("no object {}", request.resource)))?;
+    let revision = ranged.then(|| format!("{:x}", sha2::Sha256::digest(&object.bytes)));
+    if if_revision
+        .as_ref()
+        .is_some_and(|rev| Some(rev) != revision.as_ref())
+    {
+        return Err(BusError::Conflict("stale_revision".into()));
+    }
+    if ranged {
+        if object.grows_by > 0 {
+            return Err(BusError::Conflict("revision_conflict".into()));
+        }
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(object.bytes.len());
+        object.bytes =
+            object.bytes[start..start.saturating_add(cap).min(object.bytes.len())].to_vec();
+    }
     if object.bytes.len() > cap {
         return Err(BusError::Invalid(format!(
             "object is {} bytes, over the cap of {cap}",
@@ -187,6 +225,7 @@ pub fn start_read(
         resource: request.resource,
         grant_id,
         object,
+        revision,
         cap,
         audit: format!("read:{}", state.next_id),
     })
@@ -211,7 +250,7 @@ impl ObjectStream {
     }
 
     fn finish(&mut self, state: &mut HostState, result: Result<(), BusError>) {
-        if result.is_ok() {
+        if result.is_ok() && self.read.revision.is_none() {
             crate::ui::note_read(state, &self.read.grant_id, &self.read.object.bytes);
         }
         state.reads.push(ReadRecord {
@@ -287,6 +326,63 @@ impl Drop for ObjectStream {
 mod tests {
     use super::*;
     use crate::HostState;
+
+    #[test]
+    fn ranged_window_revision_acceptance() {
+        let mut state = HostState::default();
+        let uri = "localhost://Users/self/range.bin";
+        state.policy.push((uri.into(), vec!["read".into()]));
+        state
+            .objects
+            .insert(uri.into(), StubObject::new(b"0123456789abcdef".to_vec()));
+        let grant = request_grant(&mut state, uri.into(), vec!["read".into()]).unwrap();
+        let request = |params: &[u8]| InvokeRequest {
+            resource: uri.into(),
+            operation: "read".into(),
+            grant: Some(grant.id.clone()),
+            params: params.to_vec(),
+        };
+        let read = start_read(&mut state, request(br#"{"offset":4,"length":3}"#), false)
+            .expect("bounded window");
+        assert_eq!(read.object.bytes, b"456");
+        let revision = read.revision.clone().expect("current revision");
+        assert_eq!(
+            revision,
+            format!("{:x}", sha2::Sha256::digest(b"0123456789abcdef"))
+        );
+        for (offset, expected) in [(14, &b"ef"[..]), (16, b"")] {
+            let params =
+                serde_json::json!({"offset":offset,"length":3,"if_revision":revision}).to_string();
+            let next = start_read(&mut state, request(params.as_bytes()), false).unwrap();
+            assert_eq!(next.object.bytes, expected);
+            assert_eq!(next.revision.as_deref(), Some(revision.as_str()));
+        }
+        state.objects.insert(
+            uri.into(),
+            StubObject::new(b"junk\x89PNG\r\n\x1a\n".to_vec()),
+        );
+        let image = start_read(&mut state, request(br#"{"offset":4,"length":8}"#), false).unwrap();
+        let (tx, _rx) = oneshot::channel();
+        ObjectStream::new(image, tx).finish(&mut state, Ok(()));
+        assert!(!state.seen_image.contains_key(&grant.id));
+        for params in [
+            br#"{"offset":0,"length":0}"#.as_slice(),
+            br#"{"offset":0,"length":16777217}"#,
+            br#"{"offset":1,"length":1,"max_bytes":1}"#,
+        ] {
+            assert!(matches!(
+                start_read(&mut state, request(params), false),
+                Err(BusError::Invalid(_))
+            ));
+        }
+        assert!(
+            matches!(start_read(&mut state, request(br#"{"offset":18446744073709551615,"length":1}"#), false), Err(BusError::Invalid(message)) if message.contains("offset + length overflow"))
+        );
+
+        assert!(
+            matches!(start_read(&mut state, request(br#"{"offset":4,"length":3,"if_revision":"old"}"#), false), Err(BusError::Conflict(message)) if message.contains("stale_revision"))
+        );
+    }
 
     #[test]
     fn image_ness_is_marked_when_the_read_completes() {

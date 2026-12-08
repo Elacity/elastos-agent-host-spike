@@ -106,6 +106,10 @@ impl providers::HostWithStore<HostState> for HasSelf<HostState> {
         let read =
             accessor.with(|mut access| objects::start_read(access.get(), request, has_body))?;
         let audit = read.audit.clone();
+        let status = read
+            .revision
+            .as_ref()
+            .map_or_else(|| "ok".into(), |rev| format!("ok;revision={rev}"));
         let (done, result) = oneshot::channel();
         accessor
             .with(|mut access| {
@@ -122,7 +126,7 @@ impl providers::HostWithStore<HostState> for HasSelf<HostState> {
             })
             .map(|(stream, trailer)| {
                 let status = types::InvokeStatus {
-                    status: "ok".into(),
+                    status,
                     audit: Some(audit),
                 };
                 (status, stream, trailer)
