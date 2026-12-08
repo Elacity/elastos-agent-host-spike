@@ -201,3 +201,9 @@ for (const connection of [undefined, {}, {session:{}}]) test(`already-linked req
 test('empty addresses cannot establish a linked session',()=>{
  assert.notEqual(windowPresentation({permission:'granted',connection:{session:{chain:session.chain}},accounts:[{chain_namespace:session.chain}],outcome:'linked',proofAccount:{chain:session.chain}},now).input.stage,'linked');
 });
+
+
+test('already-linked outcome yields to a changed unlinked wallet account',()=>{
+ const view=walletConnectView(windowPresentation({...initial,connection:{session:{...session,address:'0x'+'34'.repeat(20)}},walletChanged:true,outcome:'account-already-linked'},now));
+ assert.equal(view.stage,'account-changed');
+});

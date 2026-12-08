@@ -1,9 +1,10 @@
 import {installWalletConnectStorage} from './walletconnect-storage.mjs';
 import {createWalletConnectClient} from './walletconnect-client.mjs';
 import {connectionView,reduceSummary,mountConnection, captureConnectionPresentation, connectionKey} from './wallet-connection-view.mjs';
-import {windowPresentation, walletConnectView, errorStage, baseActions, signableRequest, connectorId, sameAccount} from './walletconnect-window-state.mjs';
+import {windowPresentation, walletConnectView, errorStage, baseActions, signableRequest, connectorId, sameAccount, sessionLinked} from './walletconnect-window-state.mjs';
 import {createHomeClipboardClient} from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 
+const addressLinked = (session, accounts) => Boolean(session?.address && accounts.some(account => (account.chain_namespace === 'eip155' || account.chain_namespace?.startsWith('eip155:')) && sameAccount(account.address, session.address)));
 const CONNECTOR_ID = connectorId;
 const root = document.querySelector('#wallet-window');
 const frameHomeToken = readText(new URLSearchParams(location.hash.slice(1)).get('home_token'));
@@ -220,6 +221,7 @@ async function checkConnection() {
     if (permissionStatus === 'granted') ownerConsentNeeded=false;
     if (current.permissionFresh !== false && saved && pendingEffect === saved && (!saved.requestId || !Number.isFinite(saved.expiresAt) || saved.expiresAt <= Date.now() || current.permission.request?.id !== saved.requestId || !['requested','granted'].includes(permissionStatus))) pendingEffect=undefined;
     connectionState=current;
+    if (outcome === 'linked' && !sessionLinked(connectionState?.session, linkedAccounts)) outcome=undefined;
     if (previousPermission !== permissionStatus && !activeRequest) outcome=undefined;
     if (previousPermission !== permissionStatus && permissionStatus === 'granted' && activeRequest?.request_id !== dispatchedRequestId && !hostEffectInFlight) {outcome=undefined;activeRequest=undefined;}
     if(!hostEffectInFlight)await refreshWalletState();draw();
@@ -251,6 +253,7 @@ async function refreshWalletState() {
       ]);
       if (revision !== walletStateRevision) return walletStatePromise;
       linkedAccounts=Array.isArray(accountSummary?.accounts) ? accountSummary.accounts : [];
+      if (outcome === 'linked' && !sessionLinked(connectionState?.session, linkedAccounts)) outcome=undefined;
       requests=(Array.isArray(requestSummary?.approval_requests) ? requestSummary.approval_requests : []).filter(signableRequest).map(row=>({...row,capsule_id:readText(row.capsule_id)}));
       if (selectedId && !requests.some(row=>row.request_id===selectedId)) selectedId=undefined;
       if(activeRequest&&!hostEffectInFlight&&!outcome&&activeRequest.request_id!==dispatchedRequestId&&!requests.some(row=>row.request_id===activeRequest.request_id))activeRequest=undefined;
@@ -275,7 +278,7 @@ async function onConnect({fresh=true}={}) {
     const result=await requestCapsuleWalletEffect({kind:'link',fresh,addAccount:addingAccount});
     if (epoch !== actionEpoch) return;
     notifyHomeSummaryChanged();
-    if(result.status === 'linked' && connectionState?.session?.address && linkedAccounts.some(account=>account.chain_namespace===connectionState?.session?.chain && sameAccount(account.address,connectionState?.session?.address))){outcome=undefined;addingAccount=false;connectionPage=undefined;}
+    if(result.status === 'linked' || outcome !== 'account-already-linked'){outcome=undefined;addingAccount=false;connectionPage=undefined;}
   } catch (error) {if (epoch === actionEpoch && !outcome && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,recoveryAction,effectPhase);}}
   finally {if (epoch === actionEpoch) draw();}
 }
@@ -338,7 +341,7 @@ async function requestCapsuleWalletEffect(action) {
         // the identity shown by the completed connection screen.
         await refreshEffectState(true);
         if (epoch !== actionEpoch) return result;
-        if (!homeReadFailed && !launchExpired && permissionStatus === 'granted' && !connectionState?.removed && !connectionState?.expired && connectionState?.session?.address) outcome=result.status === 'already-linked' ? 'account-already-linked' : walletChanged ? undefined : 'linked';
+        if (!homeReadFailed && !launchExpired && permissionStatus === 'granted' && !connectionState?.removed && !connectionState?.expired && connectionState?.session?.address) outcome=walletChanged ? undefined : result.status === 'already-linked' ? (addressLinked(connectionState.session, linkedAccounts) ? 'account-already-linked' : undefined) : sessionLinked(connectionState.session, linkedAccounts) ? 'linked' : undefined;
       }
       else if (action.kind === 'approve') {outcome=result.effect === 'transaction' ? 'transaction-done' : 'request-done';activeRequest.status='completed';}
       else outcome='disconnected';

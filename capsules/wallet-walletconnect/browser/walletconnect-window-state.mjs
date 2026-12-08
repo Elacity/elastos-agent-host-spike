@@ -45,7 +45,7 @@ export function windowPresentation(state, nowSeconds) {
   else if (qrData) stage = 'qr-shown';
   else if (busy) {stage = state.checking ? 'checking-response' : phase === 'ownership' ? 'link-wait' : phase === 'signature' ? 'request-phone' : phase === 'transaction' ? 'transaction-phone' : phase === 'disconnecting' ? 'disconnecting' : state.action?.kind === 'approve' ? 'preparing-request' : phase === 'confirming' || state.action?.fresh === false ? 'preparing-connection' : 'preparing-qr';}
   else if (!sent && request?.status === 'pending' && request.expires_at <= nowSeconds) stage='request-expired';
-  else if (state.walletChanged && session && !linked && !sent && ['linked','link-error','request-wallet-error','request-unsendable','request-unavailable'].includes(outcome)) stage = 'account-changed';
+  else if (state.walletChanged && session && !linked && !sent && ['linked','account-already-linked','link-error','request-wallet-error','request-unsendable','request-unavailable'].includes(outcome)) stage = 'account-changed';
   else if (connection?.removed && outcome !== 'disconnected') stage = request ? sent ? request.intent === 'transaction_intent' ? 'transaction-wallet-removed' : 'request-sent-wallet-removed' : 'request-wallet-removed' : 'wallet-removed';
   else if (connection?.expired && outcome !== 'disconnected') stage = request ? sent ? request.intent === 'transaction_intent' ? 'transaction-wallet-error' : 'request-unavailable' : 'request-connection-expired' : 'connection-expired';
   else if (state.walletChanged && sent && request?.intent !== 'transaction_intent' && outcome === 'request-unavailable') stage='request-busy';

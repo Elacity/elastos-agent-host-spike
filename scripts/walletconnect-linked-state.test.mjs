@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
-import {windowPresentation,walletConnectView,sameAccount,signableRequest,errorStage} from '../capsules/wallet-walletconnect/browser/walletconnect-window-state.mjs';
+import {windowPresentation,walletConnectView,sameAccount,signableRequest,errorStage,sessionLinked} from '../capsules/wallet-walletconnect/browser/walletconnect-window-state.mjs';
 import {windowResources,windowTestOptions} from './lib/walletconnect-window-resources.mjs';
 
 const source=await readFile(new URL('../capsules/wallet-walletconnect/browser/wallet-walletconnect.js',import.meta.url),'utf8');
@@ -11,27 +11,28 @@ const account={address,chain_namespace:session.chain};
 const gate=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
 // Execute the production controller functions with explicit effect/read gates.
 // Every draw still uses the production presenter and view contract.
-function controller({consent=async()=>({status:'granted'}),effect=async()=>({status:'linked'}),status=async()=>({session,permission:{status:'granted'}}),read=async()=>({accounts:[account]})}={}) {
+function controller({consent=async()=>({status:'granted'}),effect=async()=>({status:'linked'}),status=async()=>({session,permission:{status:'granted'}}),read=async()=>({accounts:[account]}),approvals=async()=>({approval_requests:[]})}={}) {
  const paints=[];
- const context=vm.createContext({windowPresentation,walletConnectView,sameAccount,signableRequest,errorStage,paints,status,read,effect,consent,console});
- const functions=['refreshWalletState','requestCapsuleWalletEffect','onConnect'].map(name=>{
+ const context=vm.createContext({windowPresentation,walletConnectView,sameAccount,signableRequest,errorStage,sessionLinked,paints,status,read,effect,consent,approvals,console});
+ const functions=['checkConnection','refreshWalletState','requestCapsuleWalletEffect','onConnect'].map(name=>{
   const start=source.indexOf(`async function ${name}(`),end=source.indexOf('\n}',start)+2;
   assert.ok(start>=0&&end>start);return source.slice(start,end);
  }).join('\n');
  vm.runInContext(`
- let hostEffectInFlight=false,walletStateRevision=0,walletStatePromise,actionEpoch=0;
+ let hostEffectInFlight=false,walletStateRevision=0,walletStatePromise,actionEpoch=0,connectionCheckInFlight=false,connectionReturnPending=false;
  let connectionState={},linkedAccounts=[],requests=[],accountsLoaded=true,selectedId,activeRequest,dispatchedRequestId,outcome;
  let homeReadFailed=false,launchExpired=false,ownerConsentNeeded=false,connectionNeedsReplacement=false;
  let recoveryAction,pendingEffect,permissionStatus='granted',currentPhase='checking',effectPhase='ownership',deadline;
  let addingAccount=false,connectionPage,walletChanged=false,proofAccount=${JSON.stringify(session)};
+ ${source.match(/^const addressLinked = .*$/m)?.[0] || ''}
  const CONNECTOR_ID='wallet-walletconnect',frameHomeToken='fixture',requestOutcomes=new Map();
  const readText=value=>value;
  const shellHeaders=()=>({});
- const fetchJson=path=>path.endsWith('/accounts')?read():Promise.resolve({approval_requests:[]});
+ const fetchJson=path=>path.endsWith('/accounts')?read():approvals();
  const api=consent;
  const connector={effect:async action=>action.kind==='status'?status():effect(action)};
- function draw(){paints.push(walletConnectView(windowPresentation({permission:permissionStatus,pending:pendingEffect,ownerNeeded:ownerConsentNeeded,connection:connectionState,accounts:linkedAccounts,busy:hostEffectInFlight&&!outcome,phase:currentPhase,checking:currentPhase==='checking',effectPhase,activeRequest,outcome:homeReadFailed&&!hostEffectInFlight?'home-read-unavailable':outcome,proofAccount,expired:launchExpired,action:recoveryAction},1800000000)));}
- function watchConnection(){} function checkConnection(){} function notifyHomeSummaryChanged(){} function showInternetRequest(){}
+ function draw(){paints.push(walletConnectView(windowPresentation({permission:permissionStatus,pending:pendingEffect,ownerNeeded:ownerConsentNeeded,connection:connectionState,accounts:linkedAccounts,requests:connectionPage?[]:requests,walletChanged,busy:hostEffectInFlight&&!outcome,phase:currentPhase,checking:currentPhase==='checking',effectPhase,activeRequest,outcome:homeReadFailed&&!hostEffectInFlight?'home-read-unavailable':outcome,proofAccount,expired:launchExpired,action:recoveryAction},1800000000)));}
+ function watchConnection(){} function notifyHomeSummaryChanged(){} function showInternetRequest(){}
  function awaitingAccess(){return permissionStatus!=='granted';} function unresolvedPayment(){return false;}
  function resetFeedback(){outcome=undefined;}
  ${functions}
@@ -42,7 +43,10 @@ function controller({consent=async()=>({status:'granted'}),effect=async()=>({sta
  globalThis.remove=()=>{connectionState={removed:true};};
  globalThis.setRequest=()=>{activeRequest={request_id:'fixture',status:'pending',address:'${address}',chain_namespace:'eip155:8453',intent:'browser_personal_sign',proof_type:'siwe',connector_id:'wallet-walletconnect',capsule_id:'browser',requesting_origin:'https://example.test',reason:'Test message',expires_at:1800000900};};
  globalThis.refresh=refreshWalletState;
- globalThis.snapshot=()=>({connectionState,linkedAccounts,outcome,hostEffectInFlight,homeReadFailed});
+ globalThis.check=checkConnection;
+ globalThis.setup=state=>{if(state.session)connectionState={session:state.session};if(state.accounts)linkedAccounts=state.accounts;if(state.proofAccount)proofAccount=state.proofAccount;if('outcome' in state)outcome=state.outcome;if('addingAccount' in state)addingAccount=state.addingAccount;if(state.walletChanged)walletChanged=true;if('hostEffectInFlight' in state)hostEffectInFlight=state.hostEffectInFlight;};
+ globalThis.paint=draw;
+ globalThis.snapshot=()=>({connectionState,linkedAccounts,outcome,hostEffectInFlight,homeReadFailed,addingAccount,connectionPage});
  globalThis.stop=()=>{++actionEpoch;connectionState={removed:true};outcome='link-cancelled';hostEffectInFlight=false;};
  globalThis.seed=()=>{connectionState={session:${JSON.stringify({...session,address:'0x'+'34'.repeat(20)})}};};
  `,context);
@@ -178,6 +182,51 @@ test('presenter keeps a matching proven account while Home list is pending',()=>
  assert.equal(view.stage,'linked');assert.equal(view.account.accounts[0].address,address);
 });
 
+
+const sessionB={...session,address:'0x'+'34'.repeat(20)};
+
+test('presenter replaces already-linked with a changed unlinked account',()=>{
+ const view=walletConnectView(windowPresentation({permission:'granted',connection:{session:sessionB},accounts:[account],walletChanged:true,outcome:'account-already-linked'},1800000000));
+ assert.equal(view.stage,'account-changed');
+});
+const waitingRequest={request_id:'waiting-A',status:'pending',address,chain_namespace:session.chain,intent:'browser_personal_sign',proof_type:'siwe',connector_id:'wallet-walletconnect',capsule_id:'browser',requesting_origin:'https://example.test',reason:'Test message',expires_at:1800000900};
+
+test('concurrent removal after verify releases adding-account and pending requests',async()=>{
+ let c;
+ c=controller({effect:async()=>{c.setup({proofAccount:sessionB});return {status:'linked'};},status:async()=>({session:sessionB,permission:{status:'granted'}}),approvals:async()=>({approval_requests:[waitingRequest]})});
+ c.setup({session,accounts:[account],addingAccount:true});await c.connect();
+ assert.ok(c.paints.every(view=>view.stage!=='linked'));
+ assert.equal(c.paints.at(-1).stage,'saved-unlinked');
+ assert.equal(c.snapshot().outcome,undefined);assert.equal(c.snapshot().addingAccount,false);assert.equal(c.snapshot().connectionPage,undefined);
+ c.setup({session});c.paint();assert.equal(c.paints.at(-1).stage,'request-waiting');
+});
+
+for(const poll of ['refresh','check','check-during-effect'])test(`${poll} clears a linked outcome after account removal`,async()=>{
+ const c=controller({status:async()=>({session:sessionB,permission:{status:'granted'}})});
+ c.setup({session:sessionB,proofAccount:sessionB,accounts:[account,{address:sessionB.address,chain_namespace:sessionB.chain}],outcome:'linked'});
+ if(poll==='check-during-effect')c.setup({session,accounts:[account],hostEffectInFlight:true});
+ await c[poll==='check-during-effect'?'check':poll]();assert.equal(c.snapshot().outcome,undefined);if(poll!=='check-during-effect')assert.equal(c.paints.at(-1).stage,'saved-unlinked');
+});
+
+for(const change of ['selection','removal'])test(`already-linked rechecks ${change} after the connector result`,async()=>{
+ const entered=gate(),release=gate();
+ const c=controller({effect:async()=>({status:'already-linked'}),read:async()=>{entered.resolve();await release.promise;return {accounts:change==='selection'?[account]:[]};}});
+ c.setup({session,accounts:[account],addingAccount:true});const run=c.connect();await entered.promise;
+ if(change==='selection')c.setup({session:sessionB,walletChanged:true});release.resolve();await run;
+ assert.equal(c.paints.at(-1).stage,change==='selection'?'account-changed':'saved-unlinked');
+ assert.equal(c.snapshot().outcome,undefined);assert.equal(c.snapshot().addingAccount,false);assert.equal(c.snapshot().connectionPage,undefined);
+});
+
+for(const chain_namespace of ['eip155','eip155:1'])test(`already-linked retains cross-chain address matching for ${chain_namespace}`,async()=>{
+ const c=controller({effect:async()=>({status:'already-linked'}),read:async()=>({accounts:[{...account,address:address.toUpperCase(),chain_namespace}]})});
+ c.setup({addingAccount:true});await c.connect();assert.equal(c.paints.at(-1).stage,'account-already-linked');
+});
+
+for(const [failure,overrides] of Object.entries(failedReads))test(`adding-account is released after failed ${failure} post-link read`,async()=>{
+ const c=controller(overrides);c.setup({addingAccount:true});await c.connect();
+ assert.equal(c.snapshot().addingAccount,false);assert.equal(c.snapshot().connectionPage,undefined);assert.equal(c.paints.at(-1).stage,'home-read-unavailable');
+});
+
 for(const engine of ['chromium','webkit'])for(const resource of ['internet','wallet/accounts'])for(const add of [false,true]) {
  test(`linked paints own account after delayed ${resource}, add=${add} in ${engine}`,windowTestOptions(engine,90000),async t=>{
   const {observeWindowErrors,walletWindowLifetime}=await import('./lib/walletconnect-phone-window-fixture.mjs');
@@ -234,3 +283,53 @@ for(const engine of ['chromium','webkit'])for(const resource of ['internet','wal
   assert.equal(fixture.state.accounts.length,add?2:1);
  });
 }
+
+
+for(const engine of ['chromium','webkit'])for(const race of ['removal','selection'])test(`post-link ${race} releases adding-account in ${engine}`,windowTestOptions(engine,90000),async t=>{
+ const {observeWindowErrors,walletWindowLifetime}=await import('./lib/walletconnect-phone-window-fixture.mjs');
+ const {fixture,peer,browser,defer}=await windowResources(t,engine);
+ const page=await browser.newPage({viewport:{width:480,height:560}}),{errors}=observeWindowErrors(page,fixture);
+ await page.route('**/*',route=>new URL(route.request().url()).origin===fixture.origin?route.continue():route.abort());
+ const settle=await walletWindowLifetime(page,fixture);let frame;defer(()=>settle(frame));
+ t.after(()=>assert.deepEqual(errors,[]));
+ await page.goto(fixture.origin);frame=page.frames().find(f=>f.url().includes('/apps/wallet-walletconnect/'));
+ const state=name=>frame.locator(`main[data-state="${name}"]`).waitFor();
+ const click=action=>frame.locator(`[data-action="${action}"]`).click();
+ const pair=async()=>{await state('qr-shown');await click('copy-link');await page.waitForFunction(()=>window.copied.startsWith('wc:'));await peer.pair(await page.evaluate(()=>window.copied));};
+ await state('internet-ready');await click('connect');await pair();await state('linked');
+ const accountA={...fixture.state.accounts[0]};
+ await click('add-account');await state('add-account');
+ fixture.state.approvals=[{...waitingRequest,address:accountA.address,expires_at:Math.floor(Date.now()/1000)+900}];
+ if(race==='removal')peer.selectAccount(1);
+ await page.waitForLoadState('networkidle');
+ let verified=false,accountReads=0;
+ const entered=gate(),release=gate();t.after(()=>release.resolve());
+ await page.route('**/api/auth/evm/verify',async route=>{
+  const response=await route.fetch();assert.equal(response.ok(),true);verified=true;
+  // Account A keeps the pairing alive when Wallet removes the newly proven B.
+  fixture.state.accounts=[accountA];await route.fulfill({response});
+ });
+ await page.route('**/wallet/accounts',async route=>{
+  // For already-linked, the first read belongs to the client's precheck.
+  // The second read follows status and is where the selection race occurs.
+  if(race==='removal'?verified:++accountReads>=2){entered.resolve();await release.promise;}
+  await route.continue();
+ });
+ await frame.evaluate(()=>{
+  window.racePaints=[];
+  const capture=()=>{const main=document.querySelector('main[data-state]');if(main)window.racePaints.push(main.dataset.state);};
+  new MutationObserver(capture).observe(document.querySelector('#wallet-window'),{subtree:true,childList:true,attributes:true});
+ });
+ await click('connect');await pair();await entered.promise;
+ if(race==='selection'){
+  await peer.changeAccount(1);
+  await frame.getByText(peer.address.slice(0,6)+'…'+peer.address.slice(-4),{exact:true}).first().waitFor();
+ }
+ release.resolve();await state(race==='removal'?'saved-unlinked':'account-changed');
+ await page.waitForLoadState('networkidle');
+ const paints=await frame.evaluate(()=>window.racePaints);
+ assert.ok(paints.every(stage=>!['linked','account-already-linked'].includes(stage)),JSON.stringify(paints));
+ assert.equal(fixture.state.accounts.length,1);
+ await peer.changeAccount(0);await state('request-waiting');
+ assert.equal(await frame.locator('[data-action="send-request"]').count(),1);
+});
