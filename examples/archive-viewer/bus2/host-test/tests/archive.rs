@@ -16,6 +16,7 @@ use bus2_host::{
     run_resident, BusError, Ending, Event, HostState, Limits, ListItem, Node, Outcome, StubObject,
     Ticker,
 };
+use wasmparser::{Encoding, Parser, Payload};
 use wasmtime::component::Component;
 
 const ZIP_URI: &str = "localhost://Users/self/Documents/trip.zip";
@@ -206,6 +207,173 @@ fn build_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
+/// Host interfaces in the sealed `product-capsule-v2` world (no `credentials`,
+/// no `wasi:*`, no Bus v1 `@1.0.0`).
+const ALLOWED_BUS_V2_IMPORTS: &[&str] = &[
+    "elastos:bus/types@2.0.0",
+    "elastos:bus/runtime@2.0.0",
+    "elastos:bus/identity@2.0.0",
+    "elastos:bus/capabilities@2.0.0",
+    "elastos:bus/providers@2.0.0",
+    "elastos:bus/clock@2.0.0",
+    "elastos:bus/random@2.0.0",
+    "elastos:bus/ui@2.0.0",
+];
+
+/// Exact Component Model async core builtins emitted by `wit-bindgen 0.60` /
+/// `wit-component 0.254.2` for `product-capsule-v2` (mirrors
+/// `elastos/crates/elastos-server/src/component.rs`).
+const ALLOWED_V2_CORE_BUILTINS: &[(&str, &str)] = &[
+    ("$root", "[backpressure-inc]"),
+    ("$root", "[backpressure-dec]"),
+    ("$root", "[waitable-set-new]"),
+    ("$root", "[waitable-set-wait]"),
+    ("$root", "[waitable-set-poll]"),
+    ("$root", "[waitable-set-drop]"),
+    ("$root", "[waitable-join]"),
+    ("$root", "[thread-yield]"),
+    ("$root", "[subtask-drop]"),
+    ("$root", "[subtask-cancel]"),
+    ("$root", "[context-get-0]"),
+    ("$root", "[context-set-0]"),
+    ("[export]$root", "[task-cancel]"),
+    ("[export]elastos:bus/lifecycle@2.0.0", "[task-return]run"),
+    ("[export]elastos:bus/lifecycle@2.0.0", "[stream-new-0]run"),
+    (
+        "[export]elastos:bus/lifecycle@2.0.0",
+        "[stream-cancel-read-0]run",
+    ),
+    (
+        "[export]elastos:bus/lifecycle@2.0.0",
+        "[stream-cancel-write-0]run",
+    ),
+    (
+        "[export]elastos:bus/lifecycle@2.0.0",
+        "[stream-drop-readable-0]run",
+    ),
+    (
+        "[export]elastos:bus/lifecycle@2.0.0",
+        "[stream-drop-writable-0]run",
+    ),
+    (
+        "[export]elastos:bus/lifecycle@2.0.0",
+        "[async-lower][stream-read-0]run",
+    ),
+    (
+        "[export]elastos:bus/lifecycle@2.0.0",
+        "[async-lower][stream-write-0]run",
+    ),
+];
+
+fn check_core_import(module: &str, name: &str, allow_component_shims: bool) -> Result<(), String> {
+    if ALLOWED_BUS_V2_IMPORTS.contains(&module) {
+        return Ok(());
+    }
+    if ALLOWED_V2_CORE_BUILTINS
+        .iter()
+        .any(|(m, n)| *m == module && *n == name)
+    {
+        return Ok(());
+    }
+    if allow_component_shims
+        && module.is_empty()
+        && (name == "$imports" || name.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Ok(());
+    }
+    let why = format!("core import {module:?}::{name:?} is outside the sealed Bus v2 world");
+    Err(why)
+}
+
+fn check_sealed_core_module(core: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let mut saw_header = false;
+    let mut imports = Vec::new();
+    for payload in Parser::new(0).parse_all(core) {
+        let payload = payload.map_err(|err| format!("parse core wasm: {err}"))?;
+        match payload {
+            Payload::Version { encoding, .. } if !saw_header => {
+                saw_header = true;
+                if encoding != Encoding::Module {
+                    return Err("expected a core WebAssembly module".to_string());
+                }
+            }
+            Payload::ImportSection(section) => {
+                for import in section.into_imports() {
+                    let import = import.map_err(|err| format!("parse import: {err}"))?;
+                    check_core_import(import.module, import.name, false)?;
+                    let module = import.module.to_string();
+                    let name = import.name.to_string();
+                    imports.push((module, name));
+                }
+            }
+            Payload::ExportSection(section) => {
+                for export in section {
+                    let export = export.map_err(|err| format!("parse export: {err}"))?;
+                    if export.name.contains("@1.")
+                        || (export.name.starts_with("elastos:bus/")
+                            && !export.name.starts_with("elastos:bus/lifecycle@2.0.0"))
+                    {
+                        let name = export.name;
+                        return Err(format!("core export {name:?} is outside Bus v2"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_header {
+        return Err("core WebAssembly module is empty".to_string());
+    }
+    Ok(imports)
+}
+
+#[test]
+fn the_guest_core_module_has_no_bus_v1_or_foreign_imports() {
+    // Prove the checker itself refuses Bus v1 and WASI core imports.
+    let v1_wat = r#"(module (import "elastos:bus/providers@1.0.0" "invoke" (func)))"#;
+    let v1_core = wat::parse_str(v1_wat).unwrap();
+    assert!(check_sealed_core_module(&v1_core).is_err());
+
+    let wasi_wat = r#"(module (import "wasi:io/streams@0.2.0" "read" (func)))"#;
+    let wasi_core = wat::parse_str(wasi_wat).unwrap();
+    assert!(check_sealed_core_module(&wasi_core).is_err());
+
+    let core_path = common::root()
+        .join("target/wasm32-unknown-unknown/release")
+        .join("archive_bus2_guest.wasm");
+    let core = std::fs::read(&core_path)
+        .unwrap_or_else(|err| panic!("{}: {err}", core_path.display()));
+    let core_imports = check_sealed_core_module(&core)
+        .unwrap_or_else(|err| panic!("{}: {err}", core_path.display()));
+    for used in ["capabilities", "providers", "ui"] {
+        let module = format!("elastos:bus/{used}@2.0.0");
+        assert!(
+            core_imports.iter().any(|(m, _)| *m == module),
+            "missing core import {module}: {core_imports:?}"
+        );
+    }
+
+    // Also check the componentized guest's top-level and embedded core imports.
+    let component = bus2_host::componentize(&core).unwrap();
+    let component_imports = bus2_host::admission::check_imports(&component).unwrap();
+    assert!(
+        component_imports
+            .iter()
+            .all(|name| ALLOWED_BUS_V2_IMPORTS.contains(&name.as_str())),
+        "unexpected component import: {component_imports:?}"
+    );
+    for payload in Parser::new(0).parse_all(&component) {
+        let payload = payload.unwrap();
+        if let Payload::ImportSection(section) = payload {
+            for import in section.into_imports() {
+                let import = import.unwrap();
+                let (module, name) = (import.module, import.name);
+                check_core_import(module, name, true).unwrap();
+            }
+        }
+    }
+}
+
 #[test]
 fn the_guest_imports_only_the_bus_v2_interfaces_it_uses() {
     let bytes = common::guest("archive_bus2_guest");
@@ -257,7 +425,14 @@ fn the_capsule_manifest_passes_bus_v2_checks() {
     );
 
     // No agent, no access, no network, no provider authority.
-    for forbidden in ["agent", "access", "provides", "authority", "permissions", "microvm"] {
+    for forbidden in [
+        "agent",
+        "access",
+        "provides",
+        "authority",
+        "permissions",
+        "microvm",
+    ] {
         assert!(
             !object.contains_key(forbidden),
             "manifest must not declare {forbidden}"
@@ -568,6 +743,47 @@ fn appdata_and_control_character_uris_are_refused_without_a_grant() {
     assert!(bad_text.contains("control character"), "{bad_text}");
     assert!(!bad_text.contains('\u{0001}'), "{bad_text}");
     assert!(list_items(&outcome.state.frames[2].nodes)[0].contains("kept.txt"));
+    assert_eq!(outcome.state.grants.len(), 1);
+    assert_eq!(outcome.state.grants[0].resource, ZIP_URI);
+}
+
+#[test]
+fn malformed_object_uris_are_refused_without_a_grant() {
+    let bad_uris = [
+        "localhost://Users/other/Documents/trip.zip",
+        "localhost://Users/self/",
+        "localhost://Users/self/Documents/",
+        "localhost://Users/self/Documents/../trip.zip",
+        "localhost://Users/self/./trip.zip",
+        "localhost://Users/self//trip.zip",
+        "localhost://Users/self/Documents/trip.zip?x=1",
+        "localhost://Users/self/Documents/trip.zip#frag",
+        "localhost://Users/self/Documents\\trip.zip",
+    ];
+    let zip = build_zip(&[("kept.txt", b"ok", 0)]);
+    let mut state = state_with(&[(ZIP_URI, zip)]);
+    for uri in bad_uris {
+        state
+            .policy
+            .push((uri.to_string(), vec!["read".to_string()]));
+    }
+    let mut uris = bad_uris.to_vec();
+    uris.push(ZIP_URI);
+
+    let outcome = run_guest(state, uris, Duration::from_millis(150));
+    assert_eq!(outcome.ending, Ending::Stopped);
+    assert_eq!(outcome.state.frames.len(), bad_uris.len() + 1);
+    for (index, uri) in bad_uris.iter().enumerate() {
+        let nodes = &outcome.state.frames[index].nodes;
+        assert!(list_items(nodes).is_empty(), "bad URI {uri:?}: {nodes:?}");
+        let text = all_text(nodes).join("\n");
+        assert!(
+            text.contains("is not a valid archive URI"),
+            "bad URI {uri:?}: {text}"
+        );
+    }
+    let last = &outcome.state.frames[bad_uris.len()].nodes;
+    assert!(list_items(last)[0].contains("kept.txt"));
     assert_eq!(outcome.state.grants.len(), 1);
     assert_eq!(outcome.state.grants[0].resource, ZIP_URI);
 }

@@ -2,7 +2,8 @@
 //! ustar tar archive per `message` event, until its events stream closes.
 //!
 //! For each archive URI received as a `message` event, the guest:
-//! - refuses control characters and `.AppData/` URIs before asking for a grant;
+//! - refuses control characters, `.AppData/` URIs, and malformed object URIs
+//!   before asking for a grant;
 //! - requests a read grant on exactly that URI and streams the archive through
 //!   `providers.invoke` under `MAX_ARCHIVE_READ_BYTES`, refusing more even if
 //!   more arrives and using no byte until the trailing future says `ok`;
@@ -22,7 +23,8 @@ wit_bindgen::generate!({
 });
 
 use archive_viewer::{
-    list_archive, Bus, BusFailure, Entry, InvokeReply, Listing, Refusal, Status, USERS_PREFIX,
+    check_object_uri, list_archive, Bus, BusFailure, Entry, InvokeReply, Listing, Refusal, Status,
+    USERS_PREFIX,
 };
 use elastos::bus::types::{BusError, Event, InvokeRequest};
 use elastos::bus::ui::{Block as UiBlock, Item, Span as UiSpan};
@@ -480,6 +482,10 @@ async fn nodes_for(uri: &str) -> Result<Vec<UiBlock>, BusError> {
     if is_app_data(uri) {
         return Ok(not_shown(uri, "is under .AppData and cannot be opened"));
     }
+    if let Err(why) = check_object_uri(uri, USERS_PREFIX) {
+        let why = format!("is not a valid archive URI: {why}");
+        return Ok(not_shown(uri, &why));
+    }
     let (grant_id, bytes) = match read_archive(uri).await? {
         Ok(read) => read,
         Err(why) => return Ok(not_shown(uri, &why)),
@@ -656,6 +662,25 @@ mod tests {
         ));
         assert!(is_app_data("localhost://Users/self/.appdata/other.zip"));
         assert!(!is_app_data("localhost://Users/self/Documents/trip.zip"));
+    }
+
+    #[test]
+    fn malformed_archive_uris_are_refused() {
+        let good = "localhost://Users/self/Documents/trip.zip";
+        assert!(check_object_uri(good, USERS_PREFIX).is_ok());
+        for bad in [
+            "localhost://Users/other/Documents/trip.zip",
+            "localhost://Users/self/",
+            "localhost://Users/self/Documents/",
+            "localhost://Users/self/Documents/../trip.zip",
+            "localhost://Users/self/./trip.zip",
+            "localhost://Users/self//trip.zip",
+            "localhost://Users/self/Documents/trip.zip?x=1",
+            "localhost://Users/self/Documents/trip.zip#frag",
+            "localhost://Users/self/Documents\\trip.zip",
+        ] {
+            assert!(check_object_uri(bad, USERS_PREFIX).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

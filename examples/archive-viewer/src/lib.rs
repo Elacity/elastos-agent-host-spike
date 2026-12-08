@@ -40,6 +40,7 @@ use capsule_kit_guest::App;
 #[cfg(feature = "preview")]
 use capsule_kit_guest::{bus, grant, read_bounded};
 
+pub use capsule_kit_guest::uri::check_object_uri;
 pub use capsule_kit_guest::{Bus, BusFailure, CallError, InvokeReply, Refusal};
 pub use listing::{Entry, Kind, Listing, Reason, Refused, Status};
 #[cfg(feature = "preview")]
@@ -175,11 +176,7 @@ fn list_with_format(
 
 /// Detects ZIP or ustar tar and lists its entries through the counted
 /// offset/length read window, within [`MAX_READ_BYTES`].
-pub fn list_archive(
-    bus: &mut dyn Bus,
-    uri: &str,
-    archive_grant: &str,
-) -> Result<Listing, Refusal> {
+pub fn list_archive(bus: &mut dyn Bus, uri: &str, archive_grant: &str) -> Result<Listing, Refusal> {
     let mut left = MAX_READ_BYTES;
     let (_, listing) = list_with_format(bus, uri, archive_grant, &mut left)?;
     Ok(listing)
