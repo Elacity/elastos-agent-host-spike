@@ -1036,6 +1036,11 @@ async fn stop_held_plane(
     let missed = answer
         .as_ref()
         .is_none_or(|response| response.status() == StatusCode::NOT_FOUND);
+    // A dispatched Stop can end the guest before losing its reply. Keep the
+    // transport error when a second lookup finds that session already gone.
+    if post_dispatch && missed {
+        return Err(gone);
+    }
     if task_ended && missed {
         let remembered = panic_ended_for(data_dir, agent_id, session_id).await;
         if !remembered.stopped.is_empty() || !remembered.stopping.is_empty() {
@@ -1045,11 +1050,6 @@ async fn stop_held_plane(
             already: Some("ended".to_string()),
             ..RuntimeAgentStop::default()
         });
-    }
-    // A dispatched Stop can end the guest before losing its reply. Keep the
-    // transport error when a second lookup finds that session already gone.
-    if post_dispatch && missed {
-        return Err(gone);
     }
     stop_answer(answer.ok_or(gone)?).await
 }
@@ -2511,6 +2511,27 @@ async fn home_list_runtime_capsules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_plane_post_dispatch_task_ended_keeps_transport_error() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::api::agent_plane::arm_task_fault(dir.path(), crate::api::agent_plane::TASK_ENDED);
+        let result = stop_held_plane(
+            dir.path(),
+            "agent-lost-reply",
+            None,
+            None,
+            anyhow::anyhow!("lost Stop reply"),
+            true,
+        )
+        .await;
+        crate::api::agent_plane::clear_task_fault(dir.path());
+        let Err(error) = result else {
+            panic!("an ended task cannot settle a lost dispatched reply");
+        };
+        assert_eq!(error.to_string(), "lost Stop reply");
+    }
 
     #[test]
     fn a_launch_conflict_passes_only_the_known_sentences() {

@@ -2242,10 +2242,9 @@ async fn stop_agent(
             let data = data.clone();
             let agent = agent.clone();
             async move {
-                match stop_runtime_agent(&data, &agent).await {
-                    Ok(outcome) => Ok((live_end(&agent, outcome), None)),
-                    Err(error) => Err(error),
-                }
+                stop_runtime_agent(&data, &agent)
+                    .await
+                    .map(|outcome| (live_end(&agent, outcome), None))
             }
         },
     )

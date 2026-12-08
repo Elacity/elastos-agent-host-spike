@@ -293,6 +293,12 @@ impl AgentPlane {
             });
         }
         pause_off_window(&self.data_dir).await;
+        {
+            let set = dirs().lock().unwrap_or_else(|err| err.into_inner());
+            if set.get(&self.data_dir).copied() == Some(self.instance) {
+                let _ = std::fs::remove_file(&self.coords_path);
+            }
+        }
         self.server.abort();
         let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.watcher).await;
         ended
@@ -301,22 +307,22 @@ impl AgentPlane {
 
 impl Drop for AgentPlane {
     fn drop(&mut self) {
-        self.server.abort();
-        self.watcher.abort();
-        // This url died with this plane. A newer plane has a different url.
-        crate::api::gateway::forget_plane_shell(&self.api_url);
         let mut set = dirs().lock().unwrap_or_else(|err| err.into_inner());
         let owns = if set.get(&self.data_dir).copied() == Some(self.instance) {
+            let _ = std::fs::remove_file(&self.coords_path);
             set.remove(&self.data_dir);
             true
         } else {
             false
         };
         drop(set);
+        self.server.abort();
+        self.watcher.abort();
+        // This url died with this plane. A newer plane has a different url.
+        crate::api::gateway::forget_plane_shell(&self.api_url);
         if !owns {
             return;
         }
-        let _ = std::fs::remove_file(&self.coords_path);
         clear_fault(&self.data_dir);
         clear_ended_guests(&self.data_dir);
         #[cfg(all(test, unix))]
@@ -328,6 +334,9 @@ impl Drop for AgentPlane {
     }
 }
 
+// listen() completes its health retry before publishing coordinates. Lookups
+// probe once: a transient failure refuses Start and hides Inbox asks until the
+// next lookup, while Stop promptly settles through the held plane.
 pub(crate) async fn live_coords(data_dir: &Path) -> Option<crate::runtime_control::RuntimeCoords> {
     #[cfg(unix)]
     {
@@ -355,9 +364,13 @@ enum LivePlane {
 #[cfg(unix)]
 fn live_plane(data_dir: &Path) -> LivePlane {
     let homes = homes_lock();
-    match homes.get(data_dir).and_then(|slot| slot.live.as_ref()) {
-        Some(plane) if plane.server.is_finished() => LivePlane::Ended,
-        Some(plane) => LivePlane::Listening(plane.api_url.clone()),
+    match homes.get(data_dir) {
+        Some(slot) => match slot.live.as_ref() {
+            Some(plane) if !plane.server.is_finished() => {
+                LivePlane::Listening(plane.api_url.clone())
+            }
+            _ => LivePlane::Ended,
+        },
         None => LivePlane::Absent,
     }
 }
@@ -1070,6 +1083,12 @@ async fn stop_and_settle(
     Extension(data_dir): Extension<Option<PathBuf>>,
     body: axum::body::Bytes,
 ) -> Response {
+    #[cfg(test)]
+    if data_dir.as_deref().is_some_and(|dir| {
+        crate::api::gateway::seams::take_grant_kind(dir, "drop-stop-before-settle")
+    }) {
+        panic!("planted stop drop before settle");
+    }
     // The same fields Stop accepts. `cause` names why an ask is denied and is
     // not a Stop field, so the body Stop reads has no cause.
     let forward = if let Ok(request) = serde_json::from_slice::<PlaneStopBody>(&body) {
@@ -1631,6 +1650,24 @@ mod tests {
     use elastos_runtime::primitives::audit::AuditLog;
     use elastos_runtime::session::{Session, SessionId, SessionType};
     use std::sync::Arc;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_home_without_a_live_plane_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            super::live_plane(dir.path()),
+            super::LivePlane::Absent
+        ));
+        super::homes_lock().insert(dir.path().to_path_buf(), super::HomeSlot::default());
+        let ended = matches!(super::live_plane(dir.path()), super::LivePlane::Ended);
+        super::homes_lock().remove(dir.path());
+        assert!(ended, "a held Home slot owns its coordinate lookup");
+        assert!(matches!(
+            super::live_plane(dir.path()),
+            super::LivePlane::Absent
+        ));
+    }
 
     #[cfg(unix)]
     #[test]

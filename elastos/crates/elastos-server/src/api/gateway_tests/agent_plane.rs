@@ -607,6 +607,36 @@ fn agent_coordinates_are_created_owner_only_and_not_followed() {
     assert!(!read.contains("std::fs::read"), "{read}");
 }
 
+/// The secret is removed before either shutdown path releases its TCP port.
+#[test]
+fn owned_coordinates_are_removed_before_listener_abort() {
+    let source = include_str!("../agent_plane.rs");
+    for (start, end) in [
+        ("async fn shutdown_held(", "impl Drop for AgentPlane"),
+        (
+            "impl Drop for AgentPlane",
+            "pub(crate) async fn live_coords(",
+        ),
+    ] {
+        let body = source
+            .split_once(start)
+            .unwrap()
+            .1
+            .split_once(end)
+            .unwrap()
+            .0;
+        let unlink = body
+            .find("std::fs::remove_file(&self.coords_path)")
+            .expect("owned coordinates removed");
+        let abort = body.find("self.server.abort()").expect("listener aborted");
+        assert!(unlink < abort, "coordinates outlive listener in {start}");
+        assert!(
+            body[..unlink].contains("Some(self.instance)"),
+            "coordinate removal checks ownership in {start}"
+        );
+    }
+}
+
 #[test]
 fn the_agent_runtime_keeps_the_listener_it_bound() {
     let source = include_str!("../agent_plane.rs");
@@ -5332,7 +5362,7 @@ async fn listener_gone_stop_reports_a_failed_stop() {
     failed_stop_denies_ask(false).await;
 }
 
-/// A different HTTP server on the old port cannot take ownership of Stop.
+/// Coordinates for a different HTTP server cannot take ownership of Stop.
 #[tokio::test]
 async fn listener_gone_stop_reports_a_failed_stop_with_reused_port() {
     failed_stop_denies_ask(true).await;
@@ -5360,9 +5390,12 @@ async fn failed_stop_denies_ask(reuse_port: bool) {
     assert!(crate::api::agent_plane::end_live_listener_and_wait_for_test(&home.data).await);
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let replacement = if reuse_port {
-        let listener = tokio::net::TcpListener::bind(socket(&gateway.agent_url))
-            .await
-            .expect("bind the freed agent port");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = crate::api::agent_plane::coords_path(&home.data);
+        let mut coords: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        coords["api_url"] = json!(format!("http://{}", listener.local_addr().unwrap()));
+        std::fs::write(&path, serde_json::to_vec(&coords).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let counted = hits.clone();
         let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
             let counted = counted.clone();
@@ -7126,6 +7159,54 @@ async fn listening_plane_rejects_mismatched_coords_without_http() {
     gateway.shutdown().await;
 }
 
+/// A retiring plane owns its lookup even while its coordinates remain on disk.
+#[tokio::test]
+async fn retiring_plane_refuses_live_coords_without_http() {
+    let (home, _dir) = live_home();
+    let gateway = Gateway::start(&home.data).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let counted = counted.clone();
+        async move {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::Json(json!({ "status": "ok" }))
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let path = crate::api::agent_plane::coords_path(&home.data);
+    let original = std::fs::read(&path).unwrap();
+    let mut coords: Value = serde_json::from_slice(&original).unwrap();
+    coords["api_url"] = json!(url);
+    std::fs::write(&path, serde_json::to_vec(&coords).unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let gap = crate::api::agent_plane::arm_off_window(&home.data);
+    let data = home.data.clone();
+    let stopping = tokio::spawn(async move { crate::api::agent_plane::stop_running(&data).await });
+    tokio::time::timeout(Duration::from_secs(20), gap.entered.notified())
+        .await
+        .unwrap();
+    assert!(
+        path.exists(),
+        "the test exercises coordinates held during shutdown"
+    );
+    let found = crate::api::agent_plane::live_coords(&home.data).await;
+    std::fs::write(&path, original).unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(
+        found.is_none(),
+        "accepted coordinates for a different listener"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    gap.release.notify_one();
+    stopping.await.unwrap().1.unwrap();
+    assert!(!path.exists(), "shutdown removes owned coordinates");
+    gateway.shutdown().await;
+}
+
 #[tokio::test]
 async fn stop_listener_exits_before_attach() {
     stop_listener_exits_at("stop-before-attach", false).await;
@@ -7245,25 +7326,35 @@ async fn stop_does_not_bypass_live_attach_refusal() {
 
 #[tokio::test]
 async fn stop_dropped_reply_is_failed_on_a_live_listener() {
-    dropped_stop_reply(false, false).await;
+    dropped_stop_reply(false, false, false).await;
 }
 
 #[tokio::test]
 async fn retire_dropped_reply_keeps_the_agent_on_a_live_listener() {
-    dropped_stop_reply(true, false).await;
+    dropped_stop_reply(true, false, false).await;
 }
 
 #[tokio::test]
 async fn stop_dropped_reply_is_failed_after_listener_exit() {
-    dropped_stop_reply(false, true).await;
+    dropped_stop_reply(false, true, false).await;
 }
 
 #[tokio::test]
 async fn retire_dropped_reply_keeps_the_agent_after_listener_exit() {
-    dropped_stop_reply(true, true).await;
+    dropped_stop_reply(true, true, false).await;
 }
 
-async fn dropped_stop_reply(retire: bool, end_listener: bool) {
+#[tokio::test]
+async fn stop_dropped_reply_with_task_ended_is_failed() {
+    dropped_stop_reply(false, true, true).await;
+}
+
+#[tokio::test]
+async fn retire_dropped_reply_with_task_ended_keeps_agent() {
+    dropped_stop_reply(true, true, true).await;
+}
+
+async fn dropped_stop_reply(retire: bool, end_listener: bool, task_ended: bool) {
     let (home, dir) = live_home();
     let agent = home.create_agent("Reply", &sign_probe(&dir));
     let gateway = Gateway::start(&home.data).await;
@@ -7298,9 +7389,18 @@ async fn dropped_stop_reply(retire: bool, end_listener: bool) {
             .await
             .unwrap();
         assert!(crate::api::agent_plane::end_live_listener_and_wait_for_test(&home.data).await);
+        if task_ended {
+            crate::api::agent_plane::arm_task_fault(
+                &home.data,
+                crate::api::agent_plane::TASK_ENDED,
+            );
+        }
         gap.release.notify_one();
     }
     let (status, body) = stop.await.unwrap();
+    if task_ended {
+        crate::api::agent_plane::clear_task_fault(&home.data);
+    }
     assert_eq!(status, 500, "{body}");
     assert_eq!(
         crate::api::agent_plane::listener_is_listening(&home.data),
@@ -7372,5 +7472,93 @@ async fn deny_agent_asks_keeps_other_sessions_pending() {
     let (store, _, _) = runtime.instance_authority_plane().unwrap();
     assert!(store.get_request(&ask_a).await.unwrap().is_denied());
     assert!(store.get_request(&ask_b).await.unwrap().is_pending());
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_stop_connect_error_after_listener_exit_returns_no_session() {
+    stop_send_error_after_listener_exit(false).await;
+}
+
+#[tokio::test]
+async fn stop_non_connect_error_after_listener_exit_settles_live_guest() {
+    stop_send_error_after_listener_exit(true).await;
+}
+
+async fn stop_send_error_after_listener_exit(live: bool) {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Send", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-before-stop-settle";
+    let ask = if live {
+        runtime
+            .register_capsule(planted_capsule(session, &agent, false))
+            .await;
+        Some(plant_pending(&home, session, &agent).await)
+    } else {
+        None
+    };
+    let point = if live {
+        super::seams::arm_grant_kind(&home.data, "drop-stop-before-settle");
+        "stop-send-error"
+    } else {
+        super::seams::arm_grant_kind(&home.data, "stop-new-connection");
+        "stop-before-send"
+    };
+    let gap = super::super::gateway_agents::arm_route_pause(&home.data, point);
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let stopping_agent = agent.clone();
+    let stop = tokio::spawn(async move {
+        post_json(
+            &addr,
+            &token,
+            "/api/apps/system/agents/stop",
+            &json!({ "agent_id": stopping_agent }).to_string(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), gap.entered.notified())
+        .await
+        .unwrap();
+    if live {
+        assert!(runtime
+            .get_capsule(session)
+            .await
+            .unwrap()
+            .ended_at
+            .is_none());
+    }
+    assert!(crate::api::agent_plane::end_live_listener_and_wait_for_test(&home.data).await);
+    gap.release.notify_one();
+    let (status, body) = stop.await.unwrap();
+    if let Some(ask) = ask {
+        assert_eq!(status, 200, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            answer["stopped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["session_id"] == session),
+            "{body}"
+        );
+        assert!(runtime
+            .get_capsule(session)
+            .await
+            .is_none_or(|guest| guest.ended_at.is_some()));
+        let (store, _, _) = runtime.instance_authority_plane().unwrap();
+        assert!(store.get_request(&ask).await.unwrap().is_denied());
+        assert!(stopped_rows(&home.data)
+            .iter()
+            .any(|row| row.session_id.as_deref() == Some(session) && row.result == "ok"));
+    } else {
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("agent_no_session"), "{body}");
+        assert!(stopped_rows(&home.data)
+            .iter()
+            .all(|row| row.result != "failed"));
+    }
     gateway.shutdown().await;
 }
