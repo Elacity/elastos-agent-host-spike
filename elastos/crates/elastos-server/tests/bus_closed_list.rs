@@ -777,6 +777,8 @@ fn bus_v2_doc_lists_no_open_addressing_decision() {
         "grants no authority",
         "checked against that key",
         "endpoint_matches_peer",
+        "Routing addresses never reach the guest",
+        "The capsule keeps the DID; grants and audit record it",
         "Agent ids are not Bus addresses",
         "Home's DID",
     ] {

@@ -27,7 +27,7 @@ This closes the two former OPEN items on short numbers and on typed DID invoke.
 
 - A Bus call is addressed to a DID in the general sense: any issuer. Runtime
   checks the DID's shape only (`did:`, a lowercase method, `:`, an id, at most
-  240 characters), never its issuer.
+  240 bytes), never its issuer.
 - One built-in carrier resolves the DID through a resolver chosen by the DID method.
 - v3 routes `did:key` only. Any other method is refused as unavailable before
   any provider effect.
@@ -39,8 +39,13 @@ This closes the two former OPEN items on short numbers and on typed DID invoke.
   peer reached is checked against that key before the call proceeds (today's
   check: `Route::endpoint_matches_peer` in
   `elastos/crates/elastos-server/src/carrier_peer_route.rs`).
+- Routing addresses never reach the guest.
+  The capsule keeps the DID; grants and audit record it.
 - Agent ids are not Bus addresses in v3. An agent is reached through its
   Home's DID.
+
+The WIT details (`type did = string`, `identity-context.principal-did`, and the
+refusing stubs for P2-8 and P2-12) are decided in the later slices P3-d and P3-f.
 
 ## Closed inventory
 
