@@ -128,14 +128,9 @@ static long send_message(long fd, long bytes, long count, long flags, long dest,
 #endif
 }
 __attribute__((noreturn)) void probe(long *stack) {
-#ifdef ENGINE_START_BEACON
-    /* First payload effect: a queued connection survives parent-side reaping. */
-    struct address beacon={0}; beacon.family=1;
-    const char *name=ENGINE_START_BEACON;
-    for(int i=0;name[i];i++) beacon.path[i+1]=name[i];
-    long witness=raw(SOCKET,1,1,0,0);
-    raw(CONNECT,witness,(long)&beacon,3+length(name),0);
-    raw(CLOSE,witness,0,0,0);
+#ifdef ENGINE_START_WITNESS
+    const char *witness = ENGINE_START_WITNESS;
+    raw(WRITE, 1, (long)witness, length(witness), 0);
 #endif
     int argc=stack[0]; char **argv=(char **)(stack+1);
     if(argc==2 && equal(argv[1],"--creation")) {

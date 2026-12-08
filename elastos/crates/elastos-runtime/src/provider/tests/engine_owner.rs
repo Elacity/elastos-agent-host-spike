@@ -80,15 +80,25 @@ impl Fixture {
         Self::with_bundle(dynamic, false)
     }
     fn with_bundle(dynamic: bool, bundled: bool) -> Self {
-        Self::build(dynamic, bundled, 0, false)
+        Self::build(dynamic, bundled, 0, false, false)
     }
     fn with_cold_delay(ms: u64) -> Self {
-        Self::build(false, false, ms, false)
+        Self::build(false, false, ms, false, false)
     }
     fn with_cold_hold() -> Self {
-        Self::build(false, false, 0, true)
+        Self::build(false, false, 0, true, false)
     }
-    fn build(dynamic: bool, bundled: bool, cold_delay_ms: u64, cold_hold: bool) -> Self {
+    #[cfg(target_os = "linux")]
+    fn with_startup_witness() -> Self {
+        Self::build(false, false, 0, false, true)
+    }
+    fn build(
+        dynamic: bool,
+        bundled: bool,
+        cold_delay_ms: u64,
+        cold_hold: bool,
+        start_witness: bool,
+    ) -> Self {
         let root = match std::env::var_os("ELASTOS_S3_OWNER_RECEIPT") {
             Some(receipt) => {
                 tempfile::tempdir_in(std::path::Path::new(&receipt).parent().unwrap()).unwrap()
@@ -167,10 +177,9 @@ impl Fixture {
         }
         let mut compiler = compiler();
         #[cfg(target_os = "linux")]
-        compiler.arg(format!(
-            "-DENGINE_START_BEACON={}",
-            serde_json::to_string(&startup_beacon(base.to_str().unwrap())).unwrap()
-        ));
+        if start_witness {
+            compiler.arg(r#"-DENGINE_START_WITNESS="ENGINE_STARTED\n""#);
+        }
         if cold_hold {
             compiler.arg("-DCOLD_HOLD");
         }
@@ -199,7 +208,7 @@ impl Fixture {
             compiler.args(["-pthread", "-Wl,--no-as-needed", "-lstdc++"]);
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = dynamic;
+        let _ = (dynamic, start_witness);
         let output = compiler
             .args(["-D_GNU_SOURCE", "-O2"])
             .arg(format!(
@@ -510,26 +519,148 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
     assert_eq!(owner.network_isolation().await, None);
 }
 
+// Start through the same engine fence as the owner, retaining stdout before
+// child::start consumes the spec. No output drainer competes with the witness.
+#[cfg(target_os = "linux")]
+fn start_witness_child(
+    offer: &Offer,
+    bind: &std::path::Path,
+    netns: engine_plan::Netns,
+) -> (Result<child::Child, String>, OwnedFd) {
+    let authority = authority();
+    let inputs = engine_plan::EngineInputs {
+        copy: offer.engine.path.clone(),
+        lib_dir: PathBuf::new(),
+        weight: offer.weight.path.clone(),
+        bind_dir: bind.to_path_buf(),
+        netns,
+    };
+    let staged = engine_plan::StagedLibraries {
+        files: Vec::new(),
+        entries: Vec::new(),
+    };
+    let meta = fs::metadata(bind).unwrap();
+    let (stdin, to_child) = pipe().unwrap();
+    let (from_child, stdout) = pipe().unwrap();
+    let observer = from_child.try_clone().unwrap();
+    let result = child::start(child::ChildSpec {
+        model: None,
+        engine: Some((&authority, &inputs, &staged)),
+        root: os_entry::CheckedDirectory {
+            path: bind,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+        provider: RuntimeProviderId::Model,
+        admitted: rights::admit_engine(&authority).unwrap(),
+        executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)
+            .unwrap()
+            .with_home_data_dir(&offer.base),
+        args: engine_args(offer, &engine_plan::socket_path(bind).unwrap()).unwrap(),
+        stdio: os_entry::ChildStdio {
+            stdin,
+            stdout,
+            to_child,
+            from_child,
+        },
+    });
+    (result, observer)
+}
+
+#[cfg(target_os = "linux")]
+fn read_start_witness(observer: OwnedFd, to_eof: bool) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut reader = fs::File::from(observer);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut bytes = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("startup witness timed out: {bytes:?}"));
+        }
+        let mut poll = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll, 1, remaining.as_millis().max(1) as i32) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.to_string());
+        }
+        let mut buffer = [0; 256];
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(bytes),
+            Ok(count) => {
+                bytes.extend_from_slice(&buffer[..count]);
+                if !to_eof {
+                    return Ok(bytes);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
 // The child receives the host's EPERM answer before any engine instruction.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn s4_refused_namespace_runs_no_engine_payload() {
-    use std::os::linux::net::SocketAddrExt;
-    let fixture = Fixture::new();
-    let name = startup_beacon(&fixture.config.base_path);
-    let address = std::os::unix::net::SocketAddr::from_abstract_name(name).unwrap();
-    let listener = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    // Calibrate the witness using the same payload before the checked start.
-    // With no arguments it signals execution, then exits before serving.
-    let engine = fixture.config.extra["offers"][0]["adapter"]["engine"]["path"]
-        .as_str()
+    let fixture = Fixture::with_startup_witness();
+    let owner = fixture.owner(authority()).await;
+    let offer = owner.assigned("slot-a").await.unwrap();
+    let bind = tempfile::Builder::new()
+        .prefix("s4-witness-")
+        .tempdir_in("/tmp")
         .unwrap();
-    assert_eq!(
-        std::process::Command::new(engine).status().unwrap().code(),
-        Some(81)
+    fs::set_permissions(bind.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    // Positive control runs under engine seccomp + Landlock + private netns.
+    let (started, observer) = start_witness_child(&offer, bind.path(), Default::default());
+    let mut child = started.unwrap();
+    let isolation = child.network;
+    let witness = read_start_witness(observer, false);
+    child.request_stop();
+    let reaped = child.process.status_mut().await;
+    child.process.mark_reaped();
+    reaped.unwrap();
+    assert_eq!(isolation, engine_plan::NetworkIsolation::Private);
+    assert_eq!(witness.unwrap(), b"ENGINE_STARTED\n");
+    let (started, observer) = start_witness_child(
+        &offer,
+        bind.path(),
+        engine_plan::Netns {
+            deny_for_test: true,
+        },
     );
-    assert!(listener.accept().is_ok(), "startup witness did not fire");
+    // Reap even an incorrectly accepted child before checking its output.
+    let refusal = match started {
+        Ok(mut child) => {
+            child.request_stop();
+            let reaped = child.process.status_mut().await;
+            child.process.mark_reaped();
+            reaped.unwrap();
+            "engine unexpectedly started".to_string()
+        }
+        Err(error) => error,
+    };
+    let bytes = read_start_witness(observer, true).unwrap();
+    assert!(
+        bytes.is_empty(),
+        "engine payload ran after namespace refusal: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        refusal.contains(engine_plan::NETWORK_ISOLATION_UNAVAILABLE),
+        "{refusal}"
+    );
+    owner.release(None).await.unwrap();
     let owner = fixture
         .owner_with(
             authority(),
@@ -539,17 +670,10 @@ async fn s4_refused_namespace_runs_no_engine_payload() {
         )
         .await;
     let result = owner.ensure("slot-a").await;
-    // A connection stays in the host queue even if the parent kills the
-    // payload after exec. Test this independently of the returned error.
-    let payload = listener.accept();
     let isolation = owner.network_isolation().await;
     owner.release(None).await.unwrap();
-    assert_eq!(
-        payload.unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock,
-        "engine payload ran after namespace refusal"
-    );
     assert_eq!(isolation, None);
+    assert!(engine_dirs(&fixture).is_empty());
     let refusal = result.unwrap_err();
     assert!(
         refusal
@@ -562,11 +686,6 @@ async fn s4_refused_namespace_runs_no_engine_payload() {
 #[test]
 fn s4_default_namespace_policy() {
     assert!(!engine_plan::Netns::default().denied_for_test());
-}
-
-#[cfg(target_os = "linux")]
-fn startup_beacon(base: &str) -> String {
-    format!("s4-{:x}", Sha256::digest(base.as_bytes()))
 }
 
 const ENGINE_COPIES: usize = if cfg!(target_os = "macos") { 2 } else { 1 };
