@@ -1211,6 +1211,7 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
         "resources".into(),
         serde_json::json!({"memory_mb": 64, "cpu_shares": 2}),
     );
+    paid_v2(keys);
     // A pinned requirement is no authority: it adds nothing to the ceiling.
     keys.insert(
         "requires".into(),
@@ -1273,6 +1274,35 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
     fs::write(folder.join(ENTRYPOINT), quiet_component()).unwrap();
     let refusal = walk(&folder, BUNDLE_WALK_BUDGET).unwrap_err();
     assert!(refusal.to_string().contains("asks_conflict"), "{refusal}");
+    // `access` on the base manifest, a Bus v1 component, is refused by the
+    // manifest type in the walk.
+    let v1 = manifest_with("paid-v1", "access", paid_access());
+    let folder = dir.path().join("paid-v1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("capsule.json"), v1).unwrap();
+    fs::write(folder.join(ENTRYPOINT), quiet_component()).unwrap();
+    let refusal = walk(&folder, BUNDLE_WALK_BUDGET).unwrap_err();
+    let refusal = refusal.to_string();
+    assert!(
+        refusal.contains("access_policy_not_allowed_for_role"),
+        "{refusal}"
+    );
+}
+
+/// Makes a manifest's keys a Bus v2 component's and gives it an `access`
+/// policy, which the manifest type allows on a Bus v2 component only.
+fn paid_v2(keys: &mut serde_json::Map<String, serde_json::Value>) {
+    let v2 = elastos_common::ELASTOS_BUS_V2_CONTRACT;
+    keys.insert("bus_contract".into(), serde_json::json!(v2));
+    let wit = elastos_common::elastos_bus_v2_wit_sha256();
+    keys.insert("wit_world_sha256".into(), serde_json::json!(wit));
+    keys.insert("access".into(), paid_access());
+}
+
+/// A valid `access` policy.
+fn paid_access() -> serde_json::Value {
+    let contract = format!("0x{}", "ab".repeat(20));
+    serde_json::json!({"chain": "base-mainnet", "contract": contract, "item_id": "7"})
 }
 
 /// The list holds every key the base manifest uses, and the two lists
@@ -2033,6 +2063,7 @@ fn the_pins_are_taken_off_a_manifest_at_one_place_and_kept_beside_it() {
     keys.insert("window_policy".into(), serde_json::json!("multiple"));
     keys.insert("icon".into(), serde_json::json!("icons"));
     keys.insert("resources".into(), serde_json::json!({"memory_mb": 64}));
+    paid_v2(keys);
     keys.insert(
         "requires".into(),
         serde_json::json!([

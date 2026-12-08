@@ -1011,7 +1011,7 @@ fn release_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
 /// The list holds for every kind of bundle. Two kinds are held to less of
 /// it: content may hold none of the keys that make a manifest not passive,
 /// `asks` among them, but for its one requirement; and a page may not ask.
-pub const BUNDLE_MANIFEST_KEYS: [&str; 18] = [
+pub const BUNDLE_MANIFEST_KEYS: [&str; 19] = [
     // What it is called.
     "schema",
     "name",
@@ -1049,6 +1049,13 @@ pub const BUNDLE_MANIFEST_KEYS: [&str; 18] = [
     // manifest type's own rules for asks hold here as everywhere. A capsule
     // whose manifest has none is started sealed and can ask for nothing.
     "asks",
+    // A paid item's policy: the chain item a holder must own. A condition
+    // on the start, never an authority: it adds nothing to the ceiling. The
+    // manifest type allows it on a Bus v2 component only, and it arrives
+    // only inside the signed bundle. The check that the holder owns the item
+    // before the entrypoint compiles is not built yet; until it is, nothing
+    // on this path reads it.
+    "access",
 ];
 
 /// Extra keys accepted only for a provider bundle.
