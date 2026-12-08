@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 /// One rendered helper confinement. `landlock` is the path-beneath plan.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct HelperConfinement {
+pub(super) struct HelperConfinement {
     pub seatbelt: String,
     pub landlock_abi: u32,
     pub landlock_handled: u64,
@@ -80,7 +80,8 @@ fn root_specs(provider: RuntimeProviderId) -> Vec<(&'static str, &'static str, b
         RuntimeProviderId::Did
         | RuntimeProviderId::BundleProvider
         | RuntimeProviderId::Wallet
-        | RuntimeProviderId::Model => Vec::new(),
+        | RuntimeProviderId::Model
+        | RuntimeProviderId::Media => Vec::new(),
     }
 }
 
@@ -337,10 +338,27 @@ fn ensure_nested_directory(data_dir: &Path, relative: &str) -> Result<(), String
 /// binds it to the device and inode checked; a sibling it does not name stays
 /// outside both the Seatbelt profile and the Landlock rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct DeclaredRoot {
+pub struct DeclaredRoot {
     pub param: &'static str,
     pub path: PathBuf,
     pub write: bool,
+}
+
+/// Media writes only its supplied staging directory. Runtime owns the parent.
+pub fn media_declared_roots(staging_root: &Path) -> Vec<DeclaredRoot> {
+    vec![DeclaredRoot {
+        param: "MediaStaging",
+        path: staging_root.to_path_buf(),
+        write: true,
+    }]
+}
+
+/// The supplied tools directory contributes exactly two executable files.
+pub fn media_declared_helpers(tools_root: &Path) -> super::child::Declared {
+    super::child::Declared {
+        helpers: vec![tools_root.join("ffmpeg"), tools_root.join("ffprobe")],
+        tcp_connect: Vec::new(),
+    }
 }
 
 pub(super) fn render_with_plan(
@@ -350,7 +368,104 @@ pub(super) fn render_with_plan(
     executable: &Path,
     landlock_abi: u32,
 ) -> Result<(HelperConfinement, super::landlock_plan::Plan), String> {
-    render_declared_with_plan(provider, admitted, data_dir, &[], executable, landlock_abi)
+    render_declared_with_helpers_and_plan(
+        provider,
+        admitted,
+        data_dir,
+        &[],
+        executable,
+        landlock_abi,
+        &super::child::Declared::default(),
+    )
+}
+
+/// Compose identity-bound roots and exact helper files before either OS installs them.
+pub(super) fn render_declared_with_helpers_and_plan(
+    provider: RuntimeProviderId,
+    admitted: &AdmittedRights,
+    data_dir: &Path,
+    declared: &[DeclaredRoot],
+    executable: &Path,
+    landlock_abi: u32,
+    bindings: &super::child::Declared,
+) -> Result<(HelperConfinement, super::landlock_plan::Plan), String> {
+    bindings.check(admitted)?;
+    if matches!(provider, RuntimeProviderId::Media) && !bindings.tcp_connect.is_empty() {
+        return Err("media plan refused: media uses no TCP ports".into());
+    }
+    let canonical_data = std::fs::canonicalize(data_dir).map_err(|e| e.to_string())?;
+    for helper in &bindings.helpers {
+        if reaches_device_key(&canonical_data, helper)
+            || helper.starts_with(canonical_data.join("identity"))
+        {
+            return Err("provider plan refused: helper reaches identity".into());
+        }
+    }
+    let (mut confinement, mut plan) = render_declared_with_plan(
+        provider,
+        admitted,
+        data_dir,
+        declared,
+        executable,
+        landlock_abi,
+    )?;
+    if !bindings.helpers.is_empty() {
+        confinement
+            .seatbelt
+            .push_str("(allow process-fork)\n(allow signal (target children))\n");
+    }
+    confinement
+        .seatbelt
+        .push_str(&super::macos_profile::render_declared(
+            &bindings.helpers,
+            &bindings.tcp_connect,
+        ));
+    for path in declared
+        .iter()
+        .map(|r| &r.path)
+        .chain(bindings.helpers.iter())
+    {
+        for ancestor in metadata_literals(path.parent().ok_or("provider path has no parent")?)? {
+            if !confinement.metadata.contains(&ancestor) {
+                let index = confinement.metadata.len();
+                confinement.seatbelt.push_str(&format!(
+                    "(allow file-read-metadata (literal (param \"META_{index}\")))\n"
+                ));
+                confinement.metadata.push(ancestor);
+            }
+        }
+    }
+    for helper in &bindings.helpers {
+        confinement.seatbelt.push_str(&format!(
+            "(allow file-read* (literal \"{}\"))\n",
+            helper.display()
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    super::landlock_plan::bind_helpers(&mut plan, &bindings.helpers)?;
+    #[cfg(target_os = "macos")]
+    for helper in &bindings.helpers {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(helper)
+            .map_err(|e| e.to_string())?;
+        let held = file.metadata().map_err(|e| e.to_string())?;
+        let named = std::fs::symlink_metadata(helper).map_err(|e| e.to_string())?;
+        if !held.is_file() || (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+            return Err("provider plan refused: helper changed during check".into());
+        }
+        plan.rules.push(super::landlock_plan::PathRule(
+            "HELPER_EXECUTABLE",
+            helper.clone(),
+            super::landlock_plan::BINARY,
+        ));
+        plan.file_pins.push(Some((held.dev(), held.ino())));
+        plan.held.push(Some(file.into()));
+    }
+    confinement.landlock = plan.rules.clone();
+    Ok((confinement, plan))
 }
 
 pub(super) fn render_declared_with_plan(
@@ -1552,5 +1667,306 @@ mod tests {
         assert!(run("/usr/bin/touch", &home.repo.join("new.txt")));
         assert!(!run("/usr/bin/touch", &home.site.join("new.txt")));
         assert!(!home.site.join("new.txt").exists(), "SiteRoot is read-only");
+    }
+    #[test]
+    fn media_manifest_and_plan_are_explicit() {
+        let provider = super::super::rights_table::RuntimeProviderId::path_allow("media-provider")
+            .expect("media has a declared plan identity");
+        assert!(
+            super::super::rights_table::RuntimeProviderId::from_component_key("media-provider")
+                .is_none()
+        );
+        let admitted = super::super::rights::admit_committed(provider);
+        assert!(admitted.admits("storage") && admitted.admits("bound-executable"));
+    }
+
+    #[test]
+    fn media_real_os_plan() {
+        media_probe(true);
+    }
+
+    #[test]
+    fn media_plan_contract() {
+        media_probe(false);
+    }
+
+    fn media_probe(enforce: bool) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let staging = data.join("media/session/staging");
+        let tools = data.join("media/session/tools");
+        let other = data.join("media/session/other");
+        for dir in [&staging, &tools, &other, &data.join("identity")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let source = data.join("probe.c");
+        let probe = data.join("probe");
+        std::fs::write(&source, r#"
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/wait.h>
+int main(int n, char **v) {
+ if(n==1) return 0;
+ if(v[1][0]=='x') { int p=fork(),s; if(p==0) { execl(v[2],v[2],(char*)0); _exit(111); } if(p<0) return 112; waitpid(p,&s,0); return WIFEXITED(s)?WEXITSTATUS(s):113; }
+ int f=open(v[2],v[1][0]=='w'?O_WRONLY|O_CREAT:O_RDONLY,0600);
+ if(f<0) return 114;
+ if(v[1][0]=='w' && write(f,"ok",2)!=2) return 115;
+ close(f); return 0;
+}
+"#).unwrap();
+        let mut cc = std::process::Command::new("cc");
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
+        cc.arg("-static");
+        assert!(cc
+            .arg(&source)
+            .arg("-o")
+            .arg(&probe)
+            .status()
+            .unwrap()
+            .success());
+        for name in ["ffmpeg", "ffprobe", "other"] {
+            std::fs::copy(&probe, tools.join(name)).unwrap();
+        }
+        for path in [
+            staging.join("input"),
+            other.join("input"),
+            data.join("media/session/config.json"),
+            data.join("identity/device.key"),
+        ] {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        let provider =
+            super::super::rights_table::RuntimeProviderId::path_allow("media-provider").unwrap();
+        let admitted = super::super::rights::admit_committed(provider);
+        let roots = super::media_declared_roots(&staging);
+        let mut declared = super::media_declared_helpers(&tools);
+        let build = |d: &super::super::child::Declared| {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let file = std::fs::File::open(&probe).unwrap();
+                super::super::landlock_plan::with_interpreter_fd(file.as_raw_fd(), || {
+                    super::render_declared_with_helpers_and_plan(
+                        provider, &admitted, &data, &roots, &probe, 3, d,
+                    )
+                })
+            }
+            #[cfg(target_os = "macos")]
+            super::render_declared_with_helpers_and_plan(
+                provider, &admitted, &data, &roots, &probe, 3, d,
+            )
+        };
+        let (confinement, plan) = build(&declared).unwrap();
+
+        assert_eq!(plan.root_dev.len(), 1, "media owns only staging");
+        assert_eq!(plan.rules[0].1, staging);
+        for denied in [
+            &other,
+            &data.join("media/session/config.json"),
+            &data.join("identity/device.key"),
+            &tools.join("other"),
+        ] {
+            assert!(
+                plan.rules.iter().all(|r| !denied.starts_with(&r.1)),
+                "{} is granted",
+                denied.display()
+            );
+        }
+        assert!(confinement.seatbelt.contains("(allow process-fork)"));
+        assert!(confinement
+            .seatbelt
+            .contains("(allow signal (target children))"));
+        for ancestor in [
+            data.join("media"),
+            data.join("media/session"),
+            tools.clone(),
+        ] {
+            assert!(confinement.metadata.contains(&ancestor));
+        }
+        for helper in &declared.helpers {
+            let index = plan
+                .rules
+                .iter()
+                .position(|r| r.0 == "HELPER_EXECUTABLE" && &r.1 == helper)
+                .unwrap();
+            let file = std::fs::File::from(
+                plan.held[index]
+                    .as_ref()
+                    .expect("held helper")
+                    .try_clone()
+                    .unwrap(),
+            );
+            let actual = file.metadata().unwrap();
+            let named = std::fs::metadata(helper).unwrap();
+            assert_eq!((actual.dev(), actual.ino()), (named.dev(), named.ino()));
+            assert_eq!(plan.rules[index].2, super::super::landlock_plan::BINARY);
+            assert!(!confinement
+                .seatbelt
+                .contains(&format!("(subpath \"{}\")", helper.display())));
+        }
+        let meta = std::fs::metadata(&staging).unwrap();
+        assert_eq!(
+            (plan.root_dev[0], plan.root_ino[0]),
+            (meta.dev(), meta.ino())
+        );
+        #[cfg(target_os = "macos")]
+        let run = |mode: &str, path: &Path| {
+            let mut cmd = std::process::Command::new("/usr/bin/sandbox-exec");
+            cmd.arg("-p").arg(&confinement.seatbelt);
+            for rule in plan.rules.iter().take(plan.root_dev.len()) {
+                cmd.arg("-D")
+                    .arg(format!("{}={}", rule.0, rule.1.display()));
+            }
+            for (i, path) in confinement.metadata.iter().enumerate() {
+                cmd.arg("-D").arg(format!("META_{i}={}", path.display()));
+            }
+            let output = cmd
+                .arg("-D")
+                .arg(format!("PROVIDER_EXECUTABLE={}", probe.display()))
+                .arg(&probe)
+                .arg(mode)
+                .arg(path)
+                .output()
+                .unwrap();
+            if !output.stderr.is_empty() {
+                eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+            }
+            output.status.success()
+        };
+        #[cfg(target_os = "linux")]
+        let run = |mode: &str, path: &Path| linux_media_probe(&plan, &probe, mode, path);
+        #[cfg(target_os = "linux")]
+        assert!(confinement.seatbelt.contains("process-fork"));
+        if enforce {
+            assert!(run("r", &staging.join("input")));
+            assert!(run("w", &staging.join("output")));
+            for name in ["ffmpeg", "ffprobe"] {
+                assert!(run("x", &tools.join(name)));
+            }
+            for denied in [
+                other.join("input"),
+                data.join("media/session/config.json"),
+                data.join("identity/device.key"),
+            ] {
+                assert!(!run("r", &denied), "{} readable", denied.display());
+                assert!(!run("w", &denied), "{} writable", denied.display());
+            }
+            assert!(!run("x", &tools.join("other")));
+        }
+        declared.tcp_connect.push(12345);
+        assert!(build(&declared).is_err());
+        declared.tcp_connect.clear();
+        std::fs::set_permissions(
+            data.join("identity/device.key"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let link = data.join("staging-link");
+        std::os::unix::fs::symlink(&staging, &link).unwrap();
+        let bad_root = [super::DeclaredRoot {
+            path: link,
+            ..roots[0].clone()
+        }];
+        assert!(super::render_declared_with_helpers_and_plan(
+            provider, &admitted, &data, &bad_root, &probe, 3, &declared
+        )
+        .is_err());
+
+        for bad in [
+            data.join("identity/device.key"),
+            tools.join("link"),
+            tools.join("plain"),
+        ] {
+            if bad.ends_with("link") {
+                std::os::unix::fs::symlink(tools.join("ffmpeg"), &bad).unwrap();
+            }
+            if bad.ends_with("plain") {
+                std::fs::write(&bad, b"plain").unwrap();
+                std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            declared.helpers = vec![bad];
+            assert!(build(&declared).is_err());
+        }
+        let name = std::ffi::CString::new(staging.to_str().unwrap()).unwrap();
+        std::fs::rename(&staging, data.join("old-staging")).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        assert!(super::super::root_pin::open_pinned_directory(
+            &name,
+            super::super::root_pin::DIRECTORY_OPEN_FLAGS,
+            meta.dev(),
+            meta.ino()
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_media_probe(
+        plan: &super::super::landlock_plan::Plan,
+        probe: &Path,
+        mode: &str,
+        path: &Path,
+    ) -> bool {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        // The same path-beneath ABI as the installer, with the plan's held descriptors.
+        let mut cmd = std::process::Command::new(probe);
+        cmd.arg(mode).arg(path);
+        let handled = plan.handled;
+        let rules: Vec<_> = plan
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                (
+                    r.2,
+                    plan.held[i]
+                        .as_ref()
+                        .expect("held plan rule")
+                        .try_clone()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        unsafe {
+            cmd.pre_exec(move || {
+                #[repr(C)]
+                struct Rules {
+                    fs: u64,
+                }
+                #[repr(C, packed)]
+                struct Rule {
+                    access: u64,
+                    fd: i32,
+                }
+                let attr = Rules { fs: handled };
+                let fd = libc::syscall(
+                    libc::SYS_landlock_create_ruleset,
+                    &attr,
+                    std::mem::size_of::<Rules>(),
+                    0,
+                ) as i32;
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for (access, held) in &rules {
+                    let attr = Rule {
+                        access: *access,
+                        fd: held.as_raw_fd(),
+                    };
+                    if libc::syscall(libc::SYS_landlock_add_rule, fd, 1, &attr, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::syscall(libc::SYS_landlock_restrict_self, fd, 0) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::close(fd);
+                Ok(())
+            });
+        }
+        cmd.status().expect("Landlock attached").success()
     }
 }

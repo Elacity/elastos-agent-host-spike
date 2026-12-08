@@ -51,7 +51,7 @@ mod os_entry;
         )
     )
 ))]
-mod path_allow;
+pub mod path_allow;
 mod registry;
 #[cfg(unix)]
 mod rights;

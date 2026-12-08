@@ -91,7 +91,8 @@ pub(super) fn render_macos_profile(
         | RuntimeProviderId::Wallet
         | RuntimeProviderId::Localhost
         | RuntimeProviderId::Object
-        | RuntimeProviderId::Chain => "(allow file-read* (literal \"/\"))",
+        | RuntimeProviderId::Chain
+        | RuntimeProviderId::Media => "(allow file-read* (literal \"/\"))",
     });
     forms.push("(allow sysctl-read)");
     for row in admitted
@@ -112,7 +113,16 @@ pub(super) fn render_macos_profile(
 
 /// A child's declared helpers, each one exact `literal`, and TCP ports, `localhost`
 /// only. `(deny default)` and `(deny network*)` refuse the rest.
-#[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 pub(super) fn render_declared(helpers: &[std::path::PathBuf], tcp_connect: &[u16]) -> String {
     let mut forms = String::new();
     for helper in helpers {
