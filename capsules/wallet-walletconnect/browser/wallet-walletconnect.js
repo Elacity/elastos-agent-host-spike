@@ -336,7 +336,7 @@ async function requestCapsuleWalletEffect(action) {
       if (action.kind === 'link') {
         // The result confirms the effect. Status and Home's account read own
         // the identity shown by the completed connection screen.
-        await refreshEffectState();
+        await refreshEffectState(true);
         if (epoch !== actionEpoch) return result;
         if (!homeReadFailed && !launchExpired && permissionStatus === 'granted' && !connectionState?.removed && !connectionState?.expired && connectionState?.session?.address) outcome=result.status === 'already-linked' ? 'account-already-linked' : walletChanged ? undefined : 'linked';
       }
@@ -356,7 +356,7 @@ async function requestCapsuleWalletEffect(action) {
       deadline=undefined;draw();watchConnection();
     }
   }
-  async function refreshEffectState() {
+  async function refreshEffectState(requireRead=false) {
     statusRefreshed=true;
     let readFailed=false;
     try {
@@ -372,7 +372,7 @@ async function requestCapsuleWalletEffect(action) {
     }
     await refreshWalletState().catch(()=>{readFailed=true;});
     if (epoch !== actionEpoch) return;
-    if (readFailed && action.kind === 'link' && !launchExpired) homeReadFailed=true;
+    if (requireRead && readFailed && !launchExpired) homeReadFailed=true;
   }
 }
 function showInternetRequest() {window.top.postMessage({type:'home:open-target',target:'inbox',query:{notification_id:'walletconnect-internet:permission'},homeToken:frameHomeToken},homeOrigin);}

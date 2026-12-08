@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 import {windowPresentation,walletConnectView,sameAccount,signableRequest,errorStage} from '../capsules/wallet-walletconnect/browser/walletconnect-window-state.mjs';
+import {windowResources,windowTestOptions} from './lib/walletconnect-window-resources.mjs';
 
 const source=await readFile(new URL('../capsules/wallet-walletconnect/browser/wallet-walletconnect.js',import.meta.url),'utf8');
 const address='0x'+'12'.repeat(20),session={address,chain:'eip155:8453',name:'Scripted wallet'};
@@ -10,9 +11,9 @@ const account={address,chain_namespace:session.chain};
 const gate=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
 // Execute the production controller functions with explicit effect/read gates.
 // Every draw still uses the production presenter and view contract.
-function controller({effect=async()=>({status:'linked'}),status=async()=>({session,permission:{status:'granted'}}),read=async()=>({accounts:[account]})}={}) {
+function controller({consent=async()=>({status:'granted'}),effect=async()=>({status:'linked'}),status=async()=>({session,permission:{status:'granted'}}),read=async()=>({accounts:[account]})}={}) {
  const paints=[];
- const context=vm.createContext({windowPresentation,walletConnectView,sameAccount,signableRequest,errorStage,paints,status,read,effect,console});
+ const context=vm.createContext({windowPresentation,walletConnectView,sameAccount,signableRequest,errorStage,paints,status,read,effect,consent,console});
  const functions=['refreshWalletState','requestCapsuleWalletEffect','onConnect'].map(name=>{
   const start=source.indexOf(`async function ${name}(`),end=source.indexOf('\n}',start)+2;
   assert.ok(start>=0&&end>start);return source.slice(start,end);
@@ -27,9 +28,9 @@ function controller({effect=async()=>({status:'linked'}),status=async()=>({sessi
  const readText=value=>value;
  const shellHeaders=()=>({});
  const fetchJson=path=>path.endsWith('/accounts')?read():Promise.resolve({approval_requests:[]});
- const api=async()=>({status:'granted'});
+ const api=consent;
  const connector={effect:async action=>action.kind==='status'?status():effect(action)};
- function draw(){paints.push(walletConnectView(windowPresentation({permission:permissionStatus,connection:connectionState,accounts:linkedAccounts,busy:hostEffectInFlight&&!outcome,phase:currentPhase,checking:currentPhase==='checking',effectPhase,activeRequest,outcome:homeReadFailed&&!hostEffectInFlight?'home-read-unavailable':outcome,proofAccount,expired:launchExpired,action:recoveryAction},1800000000)));}
+ function draw(){paints.push(walletConnectView(windowPresentation({permission:permissionStatus,pending:pendingEffect,ownerNeeded:ownerConsentNeeded,connection:connectionState,accounts:linkedAccounts,busy:hostEffectInFlight&&!outcome,phase:currentPhase,checking:currentPhase==='checking',effectPhase,activeRequest,outcome:homeReadFailed&&!hostEffectInFlight?'home-read-unavailable':outcome,proofAccount,expired:launchExpired,action:recoveryAction},1800000000)));}
  function watchConnection(){} function checkConnection(){} function notifyHomeSummaryChanged(){} function showInternetRequest(){}
  function awaitingAccess(){return permissionStatus!=='granted';} function unresolvedPayment(){return false;}
  function resetFeedback(){outcome=undefined;}
@@ -41,7 +42,7 @@ function controller({effect=async()=>({status:'linked'}),status=async()=>({sessi
  globalThis.remove=()=>{connectionState={removed:true};};
  globalThis.setRequest=()=>{activeRequest={request_id:'fixture',status:'pending',address:'${address}',chain_namespace:'eip155:8453',intent:'browser_personal_sign',proof_type:'siwe',connector_id:'wallet-walletconnect',capsule_id:'browser',requesting_origin:'https://example.test',reason:'Test message',expires_at:1800000900};};
  globalThis.refresh=refreshWalletState;
- globalThis.snapshot=()=>({connectionState,linkedAccounts,outcome,hostEffectInFlight});
+ globalThis.snapshot=()=>({connectionState,linkedAccounts,outcome,hostEffectInFlight,homeReadFailed});
  globalThis.stop=()=>{++actionEpoch;connectionState={removed:true};outcome='link-cancelled';hostEffectInFlight=false;};
  globalThis.seed=()=>{connectionState={session:${JSON.stringify({...session,address:'0x'+'34'.repeat(20)})}};};
  `,context);
@@ -112,9 +113,14 @@ test('fresh link retires the old session before the connector runs',async()=>{
  c.seed();await c.run();assert.equal(c.paints.at(-1).account.accounts[0].address,address);
 });
 
-for(const result of ['linked','already-linked'])test(`failed status never publishes ${result}`,async()=>{
- const c=controller({effect:async()=>({status:result}),status:async()=>{throw new Error('Home unavailable');}});
- await c.run();assert.equal(c.paints.at(-1).stage,'home-read-unavailable');
+const failedReads={
+ status:{status:async()=>{throw new Error('Home unavailable');}},
+ stalePermission:{status:async()=>({session,permission:{status:'granted'},permissionFresh:false})},
+ accounts:{read:async()=>{throw new Error('Home unavailable');}},
+};
+for(const result of ['linked','already-linked'])for(const [failure,overrides] of Object.entries(failedReads))test(`failed ${failure} never publishes ${result}`,async()=>{
+ const c=controller({effect:async()=>({status:result}),...overrides});
+ await c.run();assert.equal(c.snapshot().homeReadFailed,true);assert.equal(c.paints.at(-1).stage,'home-read-unavailable');
  assert.ok(c.paints.every(view=>!['linked','account-already-linked'].includes(view.stage)));
 });
 
@@ -137,6 +143,30 @@ for(const message of ['Your wallet declined the ownership signature. Select Conn
  assert.ok(c.paints.at(-1).actions.some(action=>action.id===(message.includes('declined')?'finish':'check-access')));
 });
 
+for(const [message,expectedStage,recovery] of [
+ ['Your wallet declined the ownership signature. Select Connect wallet to try again.','link-declined','finish'],
+ ['Your wallet did not answer in time. Select Connect wallet to try again.','link-timeout','check-access'],
+])for(const [failure,overrides] of Object.entries(failedReads))test(`${expectedStage} survives failed ${failure} recovery read`,async()=>{
+ const c=controller({effect:async()=>{throw new Error(message);},...overrides});
+ await assert.rejects(c.run(),{message});
+ assert.equal(c.paints.at(-1).stage,expectedStage);
+ assert.equal(c.snapshot().homeReadFailed,false);
+ assert.ok(c.paints.every(view=>view.stage!=='home-read-unavailable'));
+ if(failure==='accounts'){
+  assert.equal(c.snapshot().connectionState.session.address,address);
+  assert.ok(c.paints.at(-1).actions.some(action=>action.id===recovery));
+ }
+});
+
+for(const [failure,overrides] of Object.entries(failedReads))test(`pending access survives failed ${failure} recovery read`,async()=>{
+ const c=controller({consent:async()=>({status:'requested',request:{id:'fixture',issued_at:1800000000}}),status:async()=>({permission:{status:'requested'}}),...overrides});
+ await assert.rejects(c.run(),/WalletConnect needs internet access/);
+ assert.equal(c.snapshot().outcome,undefined);
+ assert.equal(c.snapshot().homeReadFailed,false);
+ assert.equal(c.paints.at(-1).stage,'internet-pending');
+ assert.ok(c.paints.every(view=>view.stage!=='home-read-unavailable'));
+});
+
 for(const kind of ['approve','disconnect'])test(`${kind} keeps its completed result with refreshed state`,async()=>{
  const c=controller({effect:async()=>({effect:'signature'})});c.setRequest();await c.run({kind});
  assert.equal(c.snapshot().outcome,kind==='approve'?'request-done':'disconnected');
@@ -149,8 +179,7 @@ test('presenter keeps a matching proven account while Home list is pending',()=>
 });
 
 for(const engine of ['chromium','webkit'])for(const resource of ['internet','wallet/accounts'])for(const add of [false,true]) {
- test(`linked paints own account after delayed ${resource}, add=${add} in ${engine}`,{timeout:90000},async t=>{
-  const {windowResources}=await import('./lib/walletconnect-window-resources.mjs');
+ test(`linked paints own account after delayed ${resource}, add=${add} in ${engine}`,windowTestOptions(engine,90000),async t=>{
   const {observeWindowErrors,walletWindowLifetime}=await import('./lib/walletconnect-phone-window-fixture.mjs');
   const {fixture,peer,browser,defer}=await windowResources(t,engine);
   const page=await browser.newPage({viewport:{width:480,height:560}}),{errors}=observeWindowErrors(page,fixture);
