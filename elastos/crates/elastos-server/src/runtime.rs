@@ -82,6 +82,12 @@ pub const CAPSULE_FAILED: &str = "failed";
 pub const CAUSE_COMPLETED: &str = "completed";
 pub const BOUNDED_V2_REFUSAL: &str =
     "elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules";
+/// A capsule whose signed manifest names a paid item (`access`) does not
+/// start: nothing yet checks that the holder owns the item before the
+/// entrypoint compiles (P2-8 slice P8-c). Until that check exists the start
+/// fails closed.
+pub(crate) const ACCESS_NOT_ENFORCED: &str =
+    "access_policy_not_enforced: this Runtime does not yet check that the holder owns the paid item, so a capsule that declares `access` does not start";
 
 /// How long an ended activation stays listed, so its session, status and cause
 /// can still be read after the response that started it has long gone. The end
@@ -4317,6 +4323,15 @@ impl Runtime {
         if !admitted_launch && manifest.agent.is_some() {
             return Err(ElastosError::InvalidManifest(
                 crate::agent_admission::NO_LAUNCHER.to_string(),
+            ));
+        }
+
+        // A paid capsule does not start until the holder's ownership of its
+        // item is checked here, before the entrypoint compiles (P8-c). Until
+        // that check exists, every start that names `access` fails closed.
+        if manifest.access.is_some() {
+            return Err(ElastosError::InvalidManifest(
+                ACCESS_NOT_ENFORCED.to_string(),
             ));
         }
 
@@ -10253,6 +10268,59 @@ pub(crate) mod tests {
             _ => source.to_string(),
         };
         wat::parse_str(source).expect("v2 home guest")
+    }
+
+    /// P2-8: a paid Bus v2 component, signed by a trusted publisher and
+    /// installed, does not start on the launch route while nothing checks
+    /// that the holder owns its item. It is refused by name before any load.
+    #[tokio::test]
+    async fn a_paid_v2_component_is_refused_before_load_until_access_is_enforced() {
+        let (runtime, temp) = component_runtime().await;
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[73; 32]);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let bytes = wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-context.wat"
+        ))
+        .unwrap();
+        let folder = temp.path().join("paid");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("paid")).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        manifest.access = Some(elastos_common::AccessPolicy {
+            chain: "base-mainnet".to_string(),
+            contract: format!("0x{}", "ab".repeat(20)),
+            item_id: "7".to_string(),
+        });
+        manifest.validate().expect("a valid signed access policy");
+        elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(&bytes))
+            .unwrap();
+        std::fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(folder.join(&manifest.entrypoint), &bytes).unwrap();
+        crate::setup::record_install_cid(temp.path(), &folder, &folder);
+
+        let error = runtime
+            .start_local_with_signer(&folder, Vec::new(), None, None, None)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid manifest: {ACCESS_NOT_ENFORCED}")
+        );
+        assert!(runtime.list_capsules().await.is_empty(), "nothing started");
     }
 
     /// The guest returns both context records through Wasmtime's task result.
