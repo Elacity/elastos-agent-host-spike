@@ -881,9 +881,12 @@ fn offered_v2_root(path: &str) -> Result<(), String> {
     }
 }
 
+// Per test thread, so tests running in parallel never fire each other's hook.
 #[cfg(test)]
-static REVISION_GAP: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> =
-    std::sync::Mutex::new(None);
+thread_local! {
+    static REVISION_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[cfg(test)]
 thread_local! {
@@ -901,9 +904,11 @@ fn after_read_preflight() {
 
 fn between_revision_reads() {
     #[cfg(test)]
-    if let Some(hook) = REVISION_GAP.lock().expect("revision gap").as_mut() {
-        hook();
-    }
+    REVISION_GAP.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
 }
 
 /// Smallest plaintext a hex-JSON envelope of `file_len` bytes can hold.
@@ -2783,13 +2788,29 @@ mod tests {
             }
             other => panic!("oversized object was read: {other:?}"),
         }
+        // Clears the hook even if an assertion below panics.
+        struct ClearGap;
+        impl Drop for ClearGap {
+            fn drop(&mut self) {
+                REVISION_GAP.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _clear = ClearGap;
         for ranged in [false, true] {
-            *REVISION_GAP.lock().expect("gap") = Some(Box::new({
-                let path = dir.path().join("Local/note.txt");
-                move || {
-                    fs::write(&path, b"changed").unwrap();
-                }
-            }));
+            // A different length each pass, so the change shows even inside one coarse mtime tick.
+            let changed: &'static [u8] = if ranged {
+                b"changed-ranged"
+            } else {
+                b"changed"
+            };
+            REVISION_GAP.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new({
+                    let path = dir.path().join("Local/note.txt");
+                    move || {
+                        fs::write(&path, changed).unwrap();
+                    }
+                }));
+            });
             let gap: ProviderRequest = serde_json::from_value(serde_json::json!({
                 "op": "read",
                 "path": "Local/note.txt",
@@ -2807,7 +2828,7 @@ mod tests {
                 other => panic!("a changed file was accepted: {other:?}"),
             }
         }
-        *REVISION_GAP.lock().expect("gap") = None;
+        REVISION_GAP.with(|slot| *slot.borrow_mut() = None);
         for root in [
             "ElastOS",
             "AppCapsules",
