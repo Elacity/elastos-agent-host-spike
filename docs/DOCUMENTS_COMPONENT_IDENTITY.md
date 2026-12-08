@@ -66,6 +66,8 @@ artifact or a separately approved packaging change.
 Use the repository's heavy-build lease. With the pinned compiler installed:
 
 ```sh
+cargo fetch --locked --manifest-path capsules/documents/Cargo.toml
+cargo fetch --locked --manifest-path elastos/tools/componentize/Cargo.toml
 (cd elastos && cargo build --locked -p elastos-server --bin elastos)
 python3 scripts/build-component-parity-test.py --runtime elastos/target/debug/elastos
 ```

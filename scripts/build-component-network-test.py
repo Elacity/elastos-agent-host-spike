@@ -39,7 +39,9 @@ class NetworkPolicy(unittest.TestCase):
             self.assertIn(str(size), record)
         self.assertIn("1.95.0", pin["ACCEPTED_DOCUMENTS_REASON"])
         self.assertIn("Cargo source identities", pin["ACCEPTED_DOCUMENTS_REASON"])
-        self.assertIn("CTO Linux confirmation pending", pin["ACCEPTED_DOCUMENTS_APPROVAL"])
+        self.assertIn("per-host identities, each measured twice by the CTO", pin["ACCEPTED_DOCUMENTS_APPROVAL"])
+        self.assertEqual(set(pin["ACCEPTED_DOCUMENTS_BY_HOST"]),
+                         {"aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"})
 
     def test_documents_identity_selects_exact_host_and_refuses_unknown(self):
         import runpy
