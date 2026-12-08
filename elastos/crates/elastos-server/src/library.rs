@@ -235,10 +235,9 @@ struct LibraryEvent {
 /// caller wrote it, so the three protected viewer operations — whose session
 /// binding is keyed on it — are refused there instead of trusting it.
 ///
-/// This is deliberately NOT the same signal as the gateway Wallet authority:
-/// the proxy passes `gateway_authority: None` for `open_viewer`/`read_viewer`/
-/// `close_viewer` (it only builds a Wallet authority for protected `publish`
-/// and `buy`), so keying off that would reject the verified route itself.
+/// The route records launch-token verification for all three viewer operations.
+/// `open_viewer` also carries gateway Wallet authority to pin the verified
+/// player bundle; `read_viewer` and `close_viewer` use the stored session binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryRequestRoute {
     /// The gateway provider proxy, after home-launch-token verification.
@@ -1176,7 +1175,7 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
                 Ok(context) => context,
                 Err(err) => return provider_error_from("library_error", &err),
             };
-            library_publish_in_context(
+            Box::pin(library_publish_in_context(
                 &data_dir,
                 registry,
                 &context,
@@ -1184,7 +1183,7 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
                 if_revision.as_deref(),
                 protection.map(|protection| *protection),
                 gateway_authority,
-            )
+            ))
             .await
         }
         ObjectProviderRequest::PublishProgress { principal_id, uri } => {
@@ -1225,13 +1224,16 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
         | ObjectProviderRequest::CloseViewer { .. }) => {
-            handle_runtime_custody_library_request(
+            // Boxed: the runtime custody operations are large futures, and
+            // inlining them here would copy each one through every caller's
+            // stack frame on the way down.
+            Box::pin(handle_runtime_custody_library_request(
                 data_dir,
                 registry,
                 request,
                 gateway_authority,
                 route,
-            )
+            ))
             .await
         }
         request => handle_library_request_serialized(data_dir, request).await,
@@ -2151,9 +2153,9 @@ async fn handle_runtime_custody_library_request(
     // proxy verifies that field (it discards whatever the client sent and
     // re-inserts the value from the verified home launch token). Refuse the
     // three viewer operations on every other route rather than bind a session
-    // to a caller-chosen actor. Note this cannot key off `gateway_authority`:
-    // the proxy passes `None` there for viewer ops, since it only builds a
-    // Wallet authority for protected `publish`, `buy` and `buy_offer`.
+    // to a caller-chosen actor. The route proves launch-token verification for
+    // all three operations; `open_viewer` also uses `gateway_authority` to
+    // bind its installed player bundle.
     if matches!(
         request,
         ObjectProviderRequest::OpenViewer { .. }
@@ -2180,11 +2182,13 @@ async fn handle_runtime_custody_library_request(
             principal_id,
             listing_uri,
         } => {
-            crate::protected_content_runtime::import_runtime_custody_listing(
-                &data_dir,
-                registry,
-                &principal_id,
-                &listing_uri,
+            Box::pin(
+                crate::protected_content_runtime::import_runtime_custody_listing(
+                    &data_dir,
+                    registry,
+                    &principal_id,
+                    &listing_uri,
+                ),
             )
             .await
         }
@@ -2209,14 +2213,16 @@ async fn handle_runtime_custody_library_request(
                     crate::protected_content_runtime::RUNTIME_CUSTODY_DOWNLOAD_DENIED_MESSAGE
                 ),
             };
-            crate::api::gateway::runtime_custody_download_owned_copy_via_gateway(
-                state,
-                authority,
-                registry,
-                crate::protected_content_runtime::RuntimeCustodyDownloadInput {
-                    principal_id,
-                    copy,
-                },
+            Box::pin(
+                crate::api::gateway::runtime_custody_download_owned_copy_via_gateway(
+                    state,
+                    authority,
+                    registry,
+                    crate::protected_content_runtime::RuntimeCustodyDownloadInput {
+                        principal_id,
+                        copy,
+                    },
+                ),
             )
             .await
         }
@@ -2229,7 +2235,7 @@ async fn handle_runtime_custody_library_request(
                     crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE
                 );
             };
-            crate::api::gateway::runtime_custody_buy_via_gateway(
+            Box::pin(crate::api::gateway::runtime_custody_buy_via_gateway(
                 state,
                 authority,
                 registry,
@@ -2237,7 +2243,7 @@ async fn handle_runtime_custody_library_request(
                     principal_id,
                     mint_id,
                 },
-            )
+            ))
             .await
         }
         ObjectProviderRequest::BuyOffer {
@@ -2252,7 +2258,7 @@ async fn handle_runtime_custody_library_request(
                     crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE
                 );
             };
-            crate::api::gateway::runtime_custody_buy_offer_via_gateway(
+            Box::pin(crate::api::gateway::runtime_custody_buy_offer_via_gateway(
                 state,
                 authority,
                 registry,
@@ -2263,7 +2269,7 @@ async fn handle_runtime_custody_library_request(
                     seller,
                     agreed,
                 },
-            )
+            ))
             .await
         }
         ObjectProviderRequest::OpenViewer {
@@ -2275,18 +2281,28 @@ async fn handle_runtime_custody_library_request(
             session_id,
             grant_id,
         } => {
-            crate::protected_content_runtime::open_runtime_custody_viewer(
+            let (_, authority) =
+                gateway_authority.ok_or_else(|| anyhow::anyhow!("play_receipt_player_unbound"))?;
+            let player_pin = crate::protected_content_runtime::runtime_viewer_player_pin(
                 &data_dir,
-                registry,
-                crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
-                    principal_id,
-                    mint_id,
-                    executable_actor: executable_actor.unwrap_or_default(),
-                    launch_id,
-                    proof_binding_id,
-                    session_id,
-                    grant_id,
-                },
+                authority.verified_context().actor(),
+            )
+            .await?;
+            Box::pin(
+                crate::protected_content_runtime::open_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
+                        player_pin: Some(player_pin),
+                        principal_id,
+                        mint_id,
+                        executable_actor: executable_actor.unwrap_or_default(),
+                        launch_id,
+                        proof_binding_id,
+                        session_id,
+                        grant_id,
+                    },
+                ),
             )
             .await
         }
@@ -2302,19 +2318,21 @@ async fn handle_runtime_custody_library_request(
             segment_index,
             chunk_index,
         } => {
-            crate::protected_content_runtime::read_runtime_custody_viewer(
-                &data_dir,
-                registry,
-                &principal_id,
-                &mint_id,
-                &viewer_session_handle,
-                executable_actor.as_deref().unwrap_or_default(),
-                launch_id.as_deref(),
-                proof_binding_id.as_deref(),
-                session_id.as_deref(),
-                grant_id.as_deref(),
-                segment_index,
-                chunk_index,
+            Box::pin(
+                crate::protected_content_runtime::read_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    &principal_id,
+                    &mint_id,
+                    &viewer_session_handle,
+                    executable_actor.as_deref().unwrap_or_default(),
+                    launch_id.as_deref(),
+                    proof_binding_id.as_deref(),
+                    session_id.as_deref(),
+                    grant_id.as_deref(),
+                    segment_index,
+                    chunk_index,
+                ),
             )
             .await
         }
@@ -2328,17 +2346,19 @@ async fn handle_runtime_custody_library_request(
             session_id,
             grant_id,
         } => {
-            crate::protected_content_runtime::close_runtime_custody_viewer(
-                &data_dir,
-                registry,
-                &principal_id,
-                &mint_id,
-                &viewer_session_handle,
-                executable_actor.as_deref().unwrap_or_default(),
-                launch_id.as_deref(),
-                proof_binding_id.as_deref(),
-                session_id.as_deref(),
-                grant_id.as_deref(),
+            Box::pin(
+                crate::protected_content_runtime::close_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    &principal_id,
+                    &mint_id,
+                    &viewer_session_handle,
+                    executable_actor.as_deref().unwrap_or_default(),
+                    launch_id.as_deref(),
+                    proof_binding_id.as_deref(),
+                    session_id.as_deref(),
+                    grant_id.as_deref(),
+                ),
             )
             .await
         }
