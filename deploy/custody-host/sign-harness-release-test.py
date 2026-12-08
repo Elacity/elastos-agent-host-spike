@@ -17,15 +17,36 @@ SCRIPT = Path(__file__).with_name('sign-harness-release.py')
 PROVIDERS = ('custody-provider', 'ipfs-provider', 'chain-provider')
 CANONICAL = ('custody-provider', 'media-provider', 'protected-content-protect-provider',
              'protected-content-decrypt-provider')
-PLATFORM = {('Darwin', 'arm64'): ('aarch64-darwin', 'darwin-arm64'),
-            ('Darwin', 'x86_64'): ('x86_64-darwin', 'darwin-amd64'),
+
+
+def default_platform(system, machine):
+    return {('Darwin', 'arm64'): ('aarch64-darwin', 'darwin-arm64'),
             ('Linux', 'x86_64'): ('x86_64-linux', 'linux-amd64'),
-            ('Linux', 'aarch64'): ('aarch64-linux', 'linux-arm64')}[(platform.system(), platform.machine())]
+            ('Linux', 'aarch64'): ('aarch64-linux', 'linux-arm64'),
+            ('Linux', 'arm64'): ('aarch64-linux', 'linux-arm64')}.get(
+                (system, machine), ('x86_64-linux', 'linux-amd64'))
+
+
+PLATFORM = default_platform(platform.system(), platform.machine())
 
 
 spec = importlib.util.spec_from_file_location('harness', SCRIPT)
 harness = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(harness)
+
+
+class PlatformSelection(unittest.TestCase):
+    def test_supported_hosts_and_portable_fallback(self):
+        for host, expected in (
+            (('Darwin', 'arm64'), ('aarch64-darwin', 'darwin-arm64')),
+            (('Linux', 'x86_64'), ('x86_64-linux', 'linux-amd64')),
+            (('Linux', 'aarch64'), ('aarch64-linux', 'linux-arm64')),
+            (('Linux', 'arm64'), ('aarch64-linux', 'linux-arm64')),
+            (('Darwin', 'x86_64'), ('x86_64-linux', 'linux-amd64')),
+            (('FreeBSD', 'amd64'), ('x86_64-linux', 'linux-amd64')),
+        ):
+            with self.subTest(host=host):
+                self.assertEqual(default_platform(*host), expected)
 
 
 class OpenSSLResolution(unittest.TestCase):
@@ -41,11 +62,13 @@ class OpenSSLResolution(unittest.TestCase):
             second = shim('intel', 'OpenSSL 3.6.0')
             link = base / 'homebrew-link'
             link.symlink_to(first)
-            for version in ('LibreSSL 3.3.6', 'OpenSSL 1.1.1', 'OpenSSL 3.1.0'):
+            for version in ('LibreSSL 3.3.6', 'LibreSSL 4.0.0', 'OpenSSL 1.1.1',
+                            'OpenSSL 2.0.0', 'OpenSSL 3.1.0', 'OpenSSL 4.0.0', 'OpenSSL 10.0.0'):
                 path = shim('openssl', version)
                 with self.subTest(version=version), mock.patch.object(harness.shutil, 'which', return_value=path), \
                      mock.patch.object(harness, 'OPENSSL_FALLBACKS', (str(link), second)):
-                    self.assertEqual(harness.resolve_openssl(), path if version.startswith('OpenSSL 3.') else str(link))
+                    accepted = version in ('OpenSSL 3.1.0', 'OpenSSL 4.0.0', 'OpenSSL 10.0.0')
+                    self.assertEqual(harness.resolve_openssl(), path if accepted else str(link))
             Path(first).unlink()
             with mock.patch.object(harness.shutil, 'which', return_value=None), \
                  mock.patch.object(harness, 'OPENSSL_FALLBACKS', (str(link), second)):
@@ -144,6 +167,62 @@ class HarnessRelease(unittest.TestCase):
                                 '--manifest', str(components), '--platform', PLATFORM[1],
                                 '--profile', 'custody-host'], capture_output=True, text=True)
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assert_clean()
+
+    def test_resign_after_removing_provider_drops_stale_row_and_record(self):
+        result = self.sign()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        components = self.data / 'components.json'
+        manifest = json.loads(components.read_bytes())
+        # Pre-populated metadata must also leave the native-only release.
+        manifest['external']['custody-provider']['capsule_metadata'] = {
+            'install_path': 'capsules/custody-provider',
+            'platforms': {PLATFORM[1]: dict(manifest['external']['chain-provider']['platforms'][PLATFORM[1]])}}
+        components.write_text(json.dumps(manifest))
+        (self.data / 'bin/chain-provider').unlink()
+        result = self.sign()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(components.read_bytes())
+        self.assertEqual(manifest['external']['chain-provider']['platforms'], {})
+        self.assertEqual(manifest['external']['custody-provider']['capsule_metadata']['platforms'], {})
+        for name in CANONICAL:
+            self.assertEqual(manifest['external'][name]['provider_runtime'],
+                             self.original['external'][name]['provider_runtime'])
+        release = json.loads((self.data / 'ElastOS/SystemServices/Publisher/release.json').read_bytes())
+        records = release['payload']['capsule_records']
+        self.assertEqual({record['payload']['name'] for record in records}, set(PROVIDERS) - {'chain-provider'})
+        self.assertEqual(len(records), len(PROVIDERS) - 1)
+        for record in records:
+            payload = record['payload']
+            row = manifest['external'][payload['name']]['platforms'][PLATFORM[1]]
+            self.assertNotEqual(row['bundle_cid'], row['cid'])
+            self.assertEqual(payload['bundle_cid'], row['bundle_cid'])
+        check = subprocess.run([sys.executable, '-I', str(ROOT / 'scripts/components-release-integrity-check.py'),
+                                '--manifest', str(components), '--platform', PLATFORM[1],
+                                '--profile', 'custody-host'], capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assert_clean()
+
+    def test_resign_without_providers_is_refused_without_writes(self):
+        result = self.sign('--bundle-cid-bin', self.helper(2))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in PROVIDERS:
+            (self.data / 'bin' / name).unlink()
+        before = self.snapshot()
+        result = self.sign('--bundle-cid-bin', self.helper(2))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('installed providers require signed capsule records', result.stderr)
+        self.assertEqual(self.snapshot(), before)
+        self.assert_clean()
+
+    def test_non_regular_provider_is_refused_without_writes(self):
+        path = self.data / 'bin/chain-provider'
+        path.unlink()
+        path.mkdir()
+        before = self.snapshot()
+        result = self.sign('--bundle-cid-bin', self.helper(2))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.snapshot(), before)
         self.assert_clean()
 
     def helper(self, status):

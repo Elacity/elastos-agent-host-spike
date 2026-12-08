@@ -53,7 +53,8 @@ def resolve_openssl():
                                     stdin=subprocess.DEVNULL, timeout=10, check=False)
         except (OSError, subprocess.SubprocessError):
             continue
-        if result.returncode == 0 and re.match(r"OpenSSL 3\.[0-9]+\.", result.stdout):
+        match = re.match(r"OpenSSL ([0-9]+)\.[0-9]+\.", result.stdout)
+        if result.returncode == 0 and match and int(match.group(1)) >= 3:
             return path
     raise SystemExit("FAIL: OpenSSL >= 3.0 is required (checked openssl on PATH, "
                      "/opt/homebrew/opt/openssl@3/bin/openssl, "
@@ -162,11 +163,20 @@ def main():
                   if args.bundle_cid_bin else fixture.bundle_helper(cleanup=cleanup.callback))
         manifest = fixture.installed(data_root, platforms[args.platform], helper, write_manifest=False)
         installed = {path.name: path for path in (data_root / "bin").iterdir() if path.name != "elastos"}
+        for name, component in manifest["external"].items():
+            if not isinstance(component, dict):
+                continue
+            if name not in installed and isinstance(component.get("platforms"), dict):
+                component["platforms"] = {}
+            metadata = component.get("capsule_metadata")
+            if isinstance(metadata, dict) and isinstance(metadata.get("platforms"), dict):
+                metadata["platforms"] = {}
         signer = fixture.signer()
         for name, path in installed.items():
             component = manifest["external"].get(name, {})
             row = component.get("platforms", {}).get(platforms[args.platform], {})
-            if not (row.get("release_path") and row.get("cid") and row.get("bundle_cid")):
+            if not path.is_file() or row.get("extract_path") or not (
+                    row.get("release_path") and row.get("cid") and row.get("bundle_cid")):
                 raise ValueError(f"installed provider lacks a signed release row: {name}")
             if row["bundle_cid"] == row["cid"]:
                 # Only the helper's explicit walk-budget result permits raw identity.
@@ -178,7 +188,7 @@ def main():
         publisher = Publisher(Path(workdir))
         capsule_records = fixture.records(manifest, args.version, publisher.envelope_object)
         recorded = {record["payload"]["name"] for record in capsule_records}
-        if not capsule_records or not installed.keys() <= recorded:
+        if not capsule_records or recorded != installed.keys() or len(capsule_records) != len(installed):
             raise ValueError("installed providers require signed capsule records")
         components = (json.dumps(manifest, sort_keys=True) + "\n").encode("utf-8")
         release = publisher.envelope({
