@@ -154,36 +154,37 @@ pub(crate) fn parse_read_params(params: &[u8]) -> Result<ReadParams, String> {
     // A depth cap before serde_json parses.
     // Every scan error is a refusal, including a duplicate or a broken key.
     if let Err(err) = reject_guest_json(params) {
-        return Err(bad(&err));
+        return Err(format!("read params {err}"));
     }
     let value: serde_json::Value =
         serde_json::from_slice(params).map_err(|_| bad("are not JSON"))?;
     let object = value.as_object().ok_or_else(|| bad("are not an object"))?;
+    let bad_range = |why: &str| format!("read params {why}");
     if object.contains_key("offset") || object.contains_key("length") {
         if object.get("if_revision").is_some_and(|v| {
             !v.as_str().is_some_and(|s| {
                 !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
             })
         }) {
-            return Err(bad("invalid if_revision"));
+            return Err(bad_range("invalid if_revision"));
         }
         if object.len() != 2 + usize::from(object.contains_key("if_revision")) {
-            return Err(bad("invalid range fields"));
+            return Err(bad_range("invalid range fields"));
         }
         let number = |key| {
             object
                 .get(key)
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| bad("invalid range fields"))
+                .ok_or_else(|| bad_range("invalid range fields"))
         };
         let offset = number("offset")?;
         let length = number("length")?;
         if length == 0 || length > HOST_MAX_READ_BYTES as u64 {
-            return Err(bad("length is outside 1..=16 MiB"));
+            return Err(bad_range("length is outside 1..=16 MiB"));
         }
         offset
             .checked_add(length)
-            .ok_or_else(|| bad("offset + length overflow"))?;
+            .ok_or_else(|| bad_range("offset + length overflow"))?;
         let if_revision = object
             .get("if_revision")
             .and_then(|v| v.as_str())
@@ -577,6 +578,7 @@ mod range_tests {
         ] {
             let error = parse_read_params(params.as_bytes()).expect_err("refused");
             assert!(error.contains(name), "{params}: {error}");
+            assert!(!error.contains("max_bytes"), "{error}");
         }
         let long = serde_json::json!({"offset":0,"length":1,"if_revision":"x".repeat(129)});
         assert!(parse_read_params(long.to_string().as_bytes()).is_err());
