@@ -17,7 +17,16 @@ start a series. A checkpoint copies the model bytes before a step. Cancel
 after that copy does not dispatch, and a crash keeps its settlement word.
 A skill of at most 4000 bytes appends after the head. Over budget leaves the
 journal unchanged. Compaction keeps that skill. It does not add an
-icon to Home, call a model, or call a provider.
+icon to Home, and it calls no provider directly. It does call a model,
+through Runtime grants. In its Runtime run, after its journal is stored,
+it asks for the plan submit grant, reads the model offers list, and runs
+one model turn on a listed offer (`src/lib.rs:4243` `model_document_plan`,
+called from the guest's run at `src/lib.rs:8885`). Each model ask is a
+Runtime grant on an `elastos://model/...` resource. The Runtime, not the
+guest, reaches the model provider. If the offers read is refused or the
+offer is not listed, no run is created and the fixed planner's step is the
+plan (`src/lib.rs:8906`). A failure after a run was created is named and
+submits no plan.
 
 The journal rules under test: appending keeps the same series, and the first
 system node stays byte-for-byte the same. A head rewrite starts a new series.
@@ -208,13 +217,28 @@ stays the same record.
 
 ## Declared asks
 
-The manifest `asks` are this guest's maximum: `write` and `read` on
-`localhost://Users/self/.AppData/Agents/agent-host/*`. The Runtime reads that
-row. Approval and policy decide each request. The row names the launching
-principal, `Users/self`, and names no URL, no host route and no other
-`Users/` path. The scenarios observe every proposal kind. An observed
-resource is the resource that scenario passed. Upstream still confirms
-whether this row is the sole declared maximum.
+`capsule.json` is the one declaration. Its `asks` are this guest's maximum
+(`capsule.json:16-49`; the tests read the same file at `src/lib.rs:8990`).
+It declares 8 asks:
+
+| Resource | Actions | Used for |
+|---|---|---|
+| `localhost://UsersAI/self/.AppData/Agents/agent-host/*` | write, read | the task journal |
+| `elastos://inspect/submit_agent_plan` | write | submitting the plan and reading the owner's decision (`src/lib.rs:4452`, `:4469`, `:4508`) |
+| `localhost://UsersAI/self/Documents/*` | write | the document step the plan proposes; the owner approves it |
+| `localhost://UsersAI/self/Documents/task.txt` | read | the booking task text |
+| `elastos://model/offers` | read | the model offers list |
+| `elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs` | execute | a run on `model:openrouter` (this hash is the sha256 of that offer id, `src/lib.rs:4071`) |
+| `elastos://model/runs/sha256/*` | read | polling a run |
+| `elastos://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs` | execute | a run on the booking offer `model:hosted-f574ed93bde0d6ba918744f8261a6d28` (`src/lib.rs:4074-4077`) |
+
+The helper `manifest_journal_ask` (`src/lib.rs:22496`), used by the row
+`the_two_journal_requests_fit_the_manifest_asks` (`:22612`), fails unless
+there are exactly these 8. The Runtime reads these rows. Approval and policy
+decide each request. Each `localhost://` row names the launched agent's own
+root, `UsersAI/self`, and no host route and no `Users/` path. The scenarios
+observe every proposal kind. An observed resource is the resource that
+scenario passed.
 
 ## Build and test
 
@@ -226,8 +250,17 @@ rustup target add wasm32-unknown-unknown
 ```
 
 `cargo test` proves the fold. The `.wasm` file is the guest Runtime can load.
-Both are local. This directory stays outside `capsules/`, the Cargo workspace,
-and CI.
+This directory stays outside `capsules/` and the `elastos/` Cargo workspace,
+and has its own `Cargo.lock`. CI does run it:
+
+- The `test-elastos` job in `.github/workflows/ci.yml` runs
+  `./examples/agent-host/run-e2e.sh` in its step "Agent Host real guest and
+  joined planner rows" (`ci.yml:857-860`).
+- The nightly `agent-host` row in `.github/workflows/examples-nightly.yml:65`
+  runs `verify.sh`: fmt, the host tests, clippy and the component build.
+- The `lab-gates` job fetches this directory's dependencies (`ci.yml:563-564`)
+  for the red-team probes in `lab/redteam/py/`, for example
+  `test_agent_host_falsifier_dynamic.py`. No workflow runs `falsify.py` itself.
 
 ## Run in Wasmtime, still on this machine
 

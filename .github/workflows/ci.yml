@@ -583,11 +583,17 @@ jobs:
           targets: wasm32-unknown-unknown
       - name: gba-viewer gate
         run: bash examples/gba-viewer/verify.sh
+      # Every lab/agent-conformance/tests/standin_*.rs file runs in this step. The
+      # S1 regrade (8 Dec) found standin_grants, standin_plan and standin_residents
+      # in no workflow; scripts/ci-release-policy-test.py now fails when one is missing.
       - name: stand-in contract journeys
         working-directory: lab/agent-conformance
         run: |
           cargo test --locked --lib
           cargo test --locked --test standin_contract
+          cargo test --locked --test standin_grants
+          cargo test --locked --test standin_plan
+          cargo test --locked --test standin_residents
       # A14's receipt contract. demo.sh itself needs an installed Runtime binary
       # and data folder, then runs run.sh against them; that path stays out of
       # this job. tests/demo-gates.sh is the dry run that needs no installed

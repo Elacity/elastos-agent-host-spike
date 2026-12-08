@@ -1834,6 +1834,20 @@ class ReleasePolicyTests(unittest.TestCase):
                     self.assertEqual(refused.returncode, 19)
                     self.assertEqual(refused.stdout, "")
 
+    def test_lab_standin_runs_every_standin_test_file(self):
+        # S1 regrade (8 Dec): standin_grants, standin_plan and standin_residents ran
+        # in no workflow. Every tests/standin_*.rs file must run in lab-standin's
+        # contract step, by its exact --test name.
+        step, = [step for step in steps("lab-standin")
+                 if step.startswith("name: stand-in contract journeys\n")]
+        self.assertIn("working-directory: lab/agent-conformance\n", step)
+        tests_dir = WORKFLOW.parents[2] / "lab/agent-conformance/tests"
+        names = sorted(path.stem for path in tests_dir.glob("standin_*.rs"))
+        self.assertTrue({"standin_contract", "standin_grants", "standin_plan", "standin_residents"} <= set(names),
+                        names)
+        for name in names:
+            self.assertRegex(step, rf"(?m)^\s+cargo test --locked --test {re.escape(name)}$", name)
+
     def test_lab_standin_runs_componentize_unit_tests_and_formatting(self):
         step, = [step for step in steps("lab-standin")
                  if step.startswith("name: componentize unit tests and formatting\n")]
