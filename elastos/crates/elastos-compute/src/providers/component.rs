@@ -637,6 +637,17 @@ impl ComponentProvider {
         caller: Option<&str>,
         id: &str,
     ) -> Option<crate::providers::bus2_ui::Frame> {
+        self.read_v2_frame_with_save_name(caller, id)
+            .await
+            .map(|(frame, _)| frame)
+    }
+
+    /// Read the frame and Runtime's launch filename under the same live-instance locks.
+    pub async fn read_v2_frame_with_save_name(
+        &self,
+        caller: Option<&str>,
+        id: &str,
+    ) -> Option<(crate::providers::bus2_ui::Frame, Option<String>)> {
         let bound = {
             #[cfg(test)]
             {
@@ -650,14 +661,11 @@ impl ComponentProvider {
                 V2_FRAME_ROUTE_DEADLINE
             }
         };
-        let book = tokio::time::timeout(bound, self.instances.read())
+        let instances = tokio::time::timeout(bound, self.instances.read())
             .await
-            .ok()
-            .and_then(|instances| {
-                instances
-                    .get(&elastos_common::CapsuleId::new(id))
-                    .map(|instance| instance.grants.clone())
-            })?;
+            .ok()?;
+        let instance = instances.get(&elastos_common::CapsuleId::new(id))?;
+        let book = &instance.grants;
         // Book, then frames: the same order as stop, forget, and the exit task.
         let book = book.lock().expect("grant book");
         if book.closed {
@@ -684,7 +692,15 @@ impl ComponentProvider {
                 crate::providers::bus2_ui::blank_grant(&mut frame, &grant);
             }
         }
-        Some(frame)
+        let saves_to = instance
+            .launch
+            .document_uri
+            .as_deref()
+            .or(instance.launch.spent_document.as_deref())
+            .and_then(|uri| uri.rsplit('/').next())
+            .filter(|name| crate::providers::bus2_ui::valid_save_name(name))
+            .map(str::to_string);
+        Some((frame, saves_to))
     }
 
     /// Consumes one declared action in the caller's current frame and sends
@@ -6786,6 +6802,53 @@ mod tests {
             }])
             .unwrap();
         (provider, state, rx)
+    }
+
+    #[tokio::test]
+    async fn frame_save_name_is_principal_bound_and_survives_the_launch_read() {
+        let (provider, state, mut rx) = entry_fixture().await;
+        let id = CapsuleId::new(&state.capsule_id);
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .launch
+            .document_uri = Some("localhost://home/Documents/note.md".into());
+        for spent in [false, true] {
+            if spent {
+                assert_eq!(
+                    provider
+                        .claim_launch_read(&id, "localhost://home/Documents/note.md")
+                        .await,
+                    LaunchRead::Granted
+                );
+            }
+            assert!(provider
+                .read_v2_frame_with_save_name(Some("person:b"), &id.0)
+                .await
+                .is_none());
+            let (frame, name) = provider
+                .read_v2_frame_with_save_name(Some("person:a"), &id.0)
+                .await
+                .unwrap();
+            assert_eq!(name.as_deref(), Some("note.md"));
+            if spent {
+                provider
+                    .enter_v2_frame(Some("person:a"), &id.0, frame.revision, "edit", "once")
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(rx.try_recv(), Ok(v2::elastos::bus::types::Event::UserInput(bytes)) if bytes == b"once")
+                );
+                assert!(provider
+                    .enter_v2_frame(Some("person:a"), &id.0, frame.revision, "edit", "twice")
+                    .await
+                    .is_err());
+                assert!(rx.try_recv().is_err());
+            }
+        }
     }
 
     #[tokio::test]

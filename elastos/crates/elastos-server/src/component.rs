@@ -158,14 +158,23 @@ pub async fn v2_frame_answer(
     principal: &str,
     app: &str,
 ) -> std::result::Result<Vec<u8>, &'static str> {
-    let frame = provider
-        .read_v2_frame(Some(principal), app)
+    let (frame, saves_to) = provider
+        .read_v2_frame_with_save_name(Some(principal), app)
         .await
-        .unwrap_or(elastos_compute::providers::bus2_ui::Frame {
-            revision: 0,
-            nodes: Vec::new(),
-        });
-    let bytes = elastos_compute::providers::bus2_ui::encode_frame(&frame);
+        .unwrap_or((
+            elastos_compute::providers::bus2_ui::Frame {
+                revision: 0,
+                nodes: Vec::new(),
+            },
+            None,
+        ));
+    let mut bytes = elastos_compute::providers::bus2_ui::encode_frame(&frame);
+    if let Some(name) = saves_to {
+        let mut answer: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid stored frame")?;
+        answer["saves_to"] = serde_json::Value::String(name);
+        bytes = serde_json::to_vec(&answer).map_err(|_| "invalid stored frame")?;
+    }
     if bytes.len() > V2_FRAME_ANSWER_MAX {
         return Err("frame answer is over the bound");
     }

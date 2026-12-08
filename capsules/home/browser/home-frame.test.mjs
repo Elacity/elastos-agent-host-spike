@@ -830,3 +830,143 @@ test("a later paint leaves focus on an action or outside the frame", () => {
   });
   assert.equal(panel.ownerDocument.activeElement, outside);
 });
+
+function descendants(node, tag) {
+  return (node.tag === tag ? [node] : []).concat(node.children.flatMap((child) => descendants(child, tag)));
+}
+
+test("entry is labelled, saves to Home's file, keeps same-revision drafts and never focuses", () => {
+  const panel = root();
+  panel.dataset.app = "documents";
+  const entry = { kind: "entry", action: "edit", label: "Document text", value: "first" };
+  const sent = [];
+  const enter = (payload) => sent.push(payload);
+  const frame = { revision: 1, saves_to: "trip.md", nodes: [entry] };
+  paintFrame(panel, frame, undefined, undefined, enter);
+  const textarea = descendants(panel, "textarea")[0];
+  assert.ok(textarea);
+  assert.ok(descendants(panel, "label")[0].contains(textarea));
+  assert.ok(texts(panel).includes("Document text"));
+  const submit = descendants(panel, "button")[0];
+  assert.equal(submit.textContent, "Save to trip.md");
+  textarea.value = "draft";
+  paintFrame(panel, { ...frame, nodes: [{ kind: "paragraph", spans: [] }, { ...entry, value: "changed" }] }, undefined, undefined, enter);
+  assert.equal(descendants(panel, "textarea")[0], textarea);
+  assert.equal(textarea.value, "draft");
+  descendants(panel, "button")[0].click();
+  assert.deepEqual(sent, [{ app: "documents", revision: 1, action: "edit", text: "draft" }]);
+  for (const node of descendants(panel, "textarea").concat(descendants(panel, "button"))) assert.equal(node.focusCalls.length, 0);
+  paintFrame(panel, { ...frame, revision: 2 }, undefined, undefined, enter);
+  assert.equal(descendants(panel, "textarea")[0].value, "first");
+  paintFrame(panel, { ...frame, saves_to: undefined }, undefined, undefined, enter);
+  assert.equal(descendants(panel, "button")[0].disabled, true);
+});
+
+test("entry inside a list is refused", () => {
+  const panel = root();
+  paintFrame(panel, { revision: 1, nodes: [{ kind: "list", items: [{ blocks: [{ kind: "entry", action: "edit", label: "Nested", value: "x" }] }] }] });
+  assert.equal(descendants(panel, "textarea").length, 0);
+});
+
+test("entry reports stale and repeated submissions and repolls after success", async () => {
+  const panel = root();
+  panel.dataset.app = "docs-v2";
+  panel.id = "home-v2-frame";
+  panel.setAttribute("aria-describedby", "home-v2-frame-status");
+  // Give the status line its id before registering it, as the fake document indexes by id.
+  const status = element("p", panel.ownerDocument);
+  status.id = "home-v2-frame-status";
+  panel.ownerDocument.registerElement(status);
+
+  let reads = 0;
+  let revision = 7;
+  const entries = [];
+  const answers = [
+    { ok: false, status: 409, text: "the frame revision is stale" },
+    { ok: false, status: 409, text: "the entry was already entered" },
+    { ok: true, status: 204, text: "" },
+  ];
+  const timer = startHomeFrame(
+    panel,
+    async () => {
+      reads += 1;
+      return {
+        revision,
+        saves_to: "note.md",
+        nodes: [
+          {
+            kind: "entry", action: "edit", label: "Text", value: "draft",
+          },
+        ],
+      };
+    },
+    60_000,
+    {
+      enter: async (payload) => {
+        entries.push(payload);
+        const next = answers.shift();
+        if (next.status === 409 && next.text.includes("revision")) {
+          revision = 8;
+        }
+        return next;
+      },
+    },
+  );
+  const until = async (done) => {
+    const start = Date.now();
+    while (!done()) {
+      if (Date.now() - start > 1000) throw new Error("timed out waiting for frame condition");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  try {
+    await until(() => reads >= 1 && panel.children.length === 2);
+    let button = descendants(panel, "button")[0];
+    button.click();
+    await until(() => status.textContent === "This document changed; it will refresh." && reads >= 2);
+    assert.deepEqual(entries, [{ app: "docs-v2", revision: 7, action: "edit", text: "draft" }]);
+
+    button = descendants(panel, "button")[0];
+    button.click();
+    await until(() => status.textContent === "That text was already submitted.");
+    assert.deepEqual(entries[1], { app: "docs-v2", revision: 8, action: "edit", text: "draft" });
+
+    // A 204 clears status and triggers an immediate repoll.
+    const readsBeforeOk = reads;
+    button.click();
+    await until(() => status.textContent === "" && reads > readsBeforeOk);
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+test("an old entry control cannot send its draft to a different app or revision", () => {
+  const panel = root();
+  panel.dataset.app = "app-a";
+  const frame = { revision: 1, saves_to: "a.md", nodes: [{ kind: "entry", action: "edit", label: "Text", value: "private a" }] };
+  const sent = [];
+  const enter = (payload) => sent.push(payload);
+  paintFrame(panel, frame, undefined, undefined, enter);
+  const old = descendants(panel, "button")[0];
+  panel.dataset.app = "app-b";
+  paintFrame(panel, frame, undefined, undefined, enter);
+  old.click();
+  assert.deepEqual(sent, []);
+  const previous = descendants(panel, "button")[0];
+  paintFrame(panel, { ...frame, revision: 2 }, undefined, undefined, enter);
+  previous.click();
+  assert.deepEqual(sent, []);
+});
+
+test("a changed Home save target repaints the submit control and keeps the current draft", () => {
+  const panel = root();
+  panel.dataset.app = "documents";
+  const frame = { revision: 1, saves_to: "first.md", nodes: [{ kind: "entry", action: "edit", label: "Text", value: "original" }] };
+  paintFrame(panel, frame);
+  descendants(panel, "textarea")[0].value = "draft";
+  paintFrame(panel, { ...frame, saves_to: "second.md" });
+  assert.equal(descendants(panel, "button")[0].textContent, "Save to second.md");
+  assert.equal(descendants(panel, "textarea")[0].value, "draft");
+  paintFrame(panel, { ...frame, saves_to: undefined });
+  assert.equal(descendants(panel, "button")[0].disabled, true);
+});

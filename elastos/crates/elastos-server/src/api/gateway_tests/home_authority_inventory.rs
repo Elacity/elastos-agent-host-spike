@@ -422,6 +422,13 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             HOME_SYSTEM,
+            "home_v2_enter",
+            "require_home_token_context",
+            1,
+            "home-own: /api/apps/home/enter admits the signed-in caller's Home token, including a Guest, before reading the body; /api/residents/enter uses the bound attach-shell principal on the managed Runtime",
+        ),
+        row(
+            HOME_SYSTEM,
             "home_runtime_ensure",
             "require_home_token",
             1,

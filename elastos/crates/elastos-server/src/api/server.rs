@@ -551,6 +551,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     let frame_routes = Router::new()
         .route("/api/residents/frame", get(routes::resident_frame))
         .route("/api/residents/press", post(routes::resident_press))
+        .route("/api/residents/enter", post(routes::resident_enter))
         .layer(Extension(runtime))
         .layer(Extension(session_registry.clone()))
         .layer(Extension(attach_shells));

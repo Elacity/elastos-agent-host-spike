@@ -1389,7 +1389,16 @@ async fn assert_press_refuses_before_body(
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), expected, "{route} {content_type}");
+        let status = response.status();
+        let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            expected,
+            "{route} {content_type}: {}",
+            String::from_utf8_lossy(&answer)
+        );
     }
     let read = Arc::new(AtomicBool::new(false));
     let body = Body::from_stream(futures_lite::stream::unfold(
@@ -1420,6 +1429,87 @@ async fn assert_press_refuses_before_body(
     );
 }
 
+/// A refusal owns the response even when the body cannot be read or decoded.
+#[cfg(unix)]
+async fn assert_press_refuses_before_body_with(
+    app: &axum::Router,
+    route: &str,
+    token: Option<&str>,
+    origin: Option<&str>,
+    expected: StatusCode,
+    expected_text: &str,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for (body, content_type) in [
+        ("{}".to_string(), "application/json"),
+        ("{".to_string(), "application/json"),
+        (" ".repeat(2 * 1024 * 1024 + 1), "application/json"),
+        ("{}".to_string(), "text/plain"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                press_request(route, token, origin)
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            expected,
+            "{route} {content_type}: {}",
+            String::from_utf8_lossy(&answer)
+        );
+        assert!(
+            String::from_utf8_lossy(&answer).contains(expected_text),
+            "{route} {content_type}: expected {expected_text:?}, got {}",
+            String::from_utf8_lossy(&answer)
+        );
+    }
+    let read = Arc::new(AtomicBool::new(false));
+    let body = Body::from_stream(futures_lite::stream::unfold(
+        Some(read.clone()),
+        |state| async move {
+            let read = state?;
+            read.store(true, Ordering::SeqCst);
+            Some((
+                Err::<Bytes, _>(std::io::Error::other("unreadable body")),
+                None,
+            ))
+        },
+    ));
+    let response = app
+        .clone()
+        .oneshot(
+            press_request(route, token, origin)
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected, "{route}");
+    let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&answer).contains(expected_text),
+        "{route} unreadable stream: expected {expected_text:?}, got {}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert!(
+        !read.load(Ordering::SeqCst),
+        "{route} polled a refused body"
+    );
+}
+
 #[cfg(unix)]
 fn press_request(
     route: &str,
@@ -1434,7 +1524,7 @@ fn press_request(
         request = request.header("origin", origin);
     }
     if let Some(token) = token {
-        request = if route == "/api/apps/home/press" {
+        request = if route.starts_with("/api/apps/home/") {
             request.header("x-elastos-home-token", token)
         } else {
             request.header("authorization", format!("Bearer {token}"))
@@ -1555,6 +1645,10 @@ async fn spawn_frame_runtime(
                 .route(
                     "/api/residents/press",
                     post(crate::api::routes::resident_press),
+                )
+                .route(
+                    "/api/residents/enter",
+                    post(crate::api::routes::resident_enter),
                 )
                 .layer(Extension(runtime))
                 .layer(Extension(sessions.clone()))
@@ -19621,4 +19715,623 @@ async fn child_runtime_home_v2_frame_admits_parent_passkey() {
         .await;
     assert_child_frame_refuses_proof_binding(&app, &guest.home_token, "mismatched proof binding")
         .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_refuses_app_guest_and_null_origin_tokens_before_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app_token = app_token_for_authority(dir.path(), "documents", &owner);
+    let other_app = app_token_for_authority(dir.path(), "home-gui", &owner);
+    let route_refusal = "home launch token is not authorized for this provider";
+    let frontdoor_refusal = "Gateway request requires an admitted host and caller";
+    let origin_refusal = "Home browser request has an invalid origin";
+    for (app, refusals) in [
+        (
+            gateway_router(test_state(dir.path())),
+            vec![
+                (other_app.as_str(), route_refusal),
+                (owner.system_token.as_str(), route_refusal),
+                (app_token.as_str(), frontdoor_refusal),
+                (owner.home_token.as_str(), frontdoor_refusal),
+            ],
+        ),
+        (
+            Router::new()
+                .route(
+                    "/api/apps/home/enter",
+                    post(gateway_home_system::home_v2_enter),
+                )
+                .with_state(test_state(dir.path())),
+            vec![
+                (app_token.as_str(), route_refusal),
+                (other_app.as_str(), route_refusal),
+                (owner.home_token.as_str(), origin_refusal),
+            ],
+        ),
+    ] {
+        for (token, reason) in refusals {
+            assert_press_refuses_before_body_with(
+                &app,
+                "/api/apps/home/enter",
+                Some(token),
+                Some("null"),
+                StatusCode::FORBIDDEN,
+                reason,
+            )
+            .await;
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                press_request(
+                    "/api/apps/home/enter",
+                    Some(&owner.home_token),
+                    Some("http://localhost:61180"),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(" ".repeat(17 * 1024 + 1)))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    save_auth_principals(dir.path(), |state| {
+        state
+            .principals
+            .iter_mut()
+            .find(|principal| principal.principal_id == owner.principal_id)
+            .unwrap()
+            .proof_binding_id = "proof:passkey:missing".into();
+    });
+    let app = Router::new()
+        .route(
+            "/api/apps/home/enter",
+            post(gateway_home_system::home_v2_enter),
+        )
+        .with_state(test_state(dir.path()));
+    assert_press_refuses_before_body_with(
+        &app,
+        "/api/apps/home/enter",
+        Some(&owner.home_token),
+        Some("http://localhost:61180"),
+        StatusCode::FORBIDDEN,
+        "unreadable proof binding",
+    )
+    .await;
+}
+
+// Keep each router independently selectable for the allowlist mutation check.
+#[cfg(unix)]
+async fn home_enter_route_allowlist_refuses_before_body(through_gateway: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = if through_gateway {
+        gateway_router(test_state(dir.path()))
+    } else {
+        Router::new()
+            .route(
+                "/api/apps/home/enter",
+                post(gateway_home_system::home_v2_enter),
+            )
+            .with_state(test_state(dir.path()))
+    };
+    let actors = if through_gateway {
+        ["home-gui", "system"]
+    } else {
+        ["home-gui", "documents"]
+    };
+    for actor in actors {
+        let token = app_token_for_authority(dir.path(), actor, &owner);
+        assert_press_refuses_before_body_with(
+            &app,
+            "/api/apps/home/enter",
+            Some(&token),
+            Some("null"),
+            StatusCode::FORBIDDEN,
+            "home launch token is not authorized for this provider",
+        )
+        .await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_gateway_route_allowlist_refuses_before_body() {
+    home_enter_route_allowlist_refuses_before_body(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_bare_route_allowlist_refuses_before_body() {
+    home_enter_route_allowlist_refuses_before_body(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_runtime_uses_shell_principal_and_refuses_stale_second_and_stopped() {
+    use elastos_compute::ComputeProvider;
+    use elastos_runtime::session::{SessionRegistry, SessionType};
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app_token = app_token_for_authority(dir.path(), "documents", &owner);
+    let PressFixture {
+        runtime,
+        provider,
+        handle,
+        old,
+        current,
+    } = enter_fixture(dir.path(), &owner.principal_id).await;
+    let sessions = Arc::new(SessionRegistry::new(Arc::new(
+        elastos_runtime::primitives::audit::AuditLog::new(),
+    )));
+    let shells = crate::api::handlers::attach::AttachShells::default();
+    let shell = sessions.create_session(SessionType::Shell, None).await;
+    shells.note_frame(&shell.token, &owner.principal_id);
+    let other = sessions.create_session(SessionType::Shell, None).await;
+    shells.note_frame(&other.token, "another-person");
+    let ordinary = sessions.create_session(SessionType::Shell, None).await;
+    let guest = sessions.create_session(SessionType::Capsule, None).await;
+    let app = Router::new()
+        .route(
+            "/api/residents/enter",
+            post(crate::api::routes::resident_enter),
+        )
+        .layer(Extension(runtime))
+        .layer(Extension(sessions))
+        .layer(Extension(shells));
+    let body = json!({ "app": handle.id.0, "revision": current, "action": "edit", "text": "typed text",
+        "principal": owner.principal_id });
+    for (token, expected, reason) in [
+        (None, StatusCode::UNAUTHORIZED, "no session"),
+        (
+            Some(guest.token.as_str()),
+            StatusCode::FORBIDDEN,
+            "guest session",
+        ),
+        (
+            Some(app_token.as_str()),
+            StatusCode::FORBIDDEN,
+            "Home app session",
+        ),
+        (
+            Some(ordinary.token.as_str()),
+            StatusCode::FORBIDDEN,
+            "shell has no frame principal",
+        ),
+        (
+            Some(other.token.as_str()),
+            StatusCode::CONFLICT,
+            "another principal",
+        ),
+    ] {
+        if expected != StatusCode::CONFLICT {
+            assert_press_refuses_before_body(&app, "/api/residents/enter", token, None, expected)
+                .await;
+        }
+        let (status, answer) = runtime_enter_body(&app, token, &body).await;
+        assert_eq!(status, expected, "{answer}");
+        assert!(answer.contains(reason), "{answer}");
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/residents/enter")
+                .header("authorization", format!("Bearer {}", shell.token))
+                .header("content-type", "application/json")
+                .body(Body::from(" ".repeat(17 * 1024 + 1)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let mut stale = body.clone();
+    stale["revision"] = json!(old);
+    let (status, answer) = runtime_enter_body(&app, Some(&shell.token), &stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer, "the frame revision is stale");
+    let mut forged = body;
+    forged["principal"] = json!("another-person");
+    let (status, answer) = runtime_enter_body(&app, Some(&shell.token), &forged).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    let (status, answer) = runtime_enter_body(&app, Some(&shell.token), &forged).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer, "the entry was already entered");
+    ComputeProvider::stop(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    let (status, _) = runtime_enter_body(&app, Some(&shell.token), &forged).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[cfg(unix)]
+async fn runtime_enter_body(
+    app: &axum::Router,
+    token: Option<&str>,
+    body: &serde_json::Value,
+) -> (StatusCode, String) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/residents/enter")
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[cfg(unix)]
+async fn enter_fixture(dir: &std::path::Path, principal: &str) -> PressFixture {
+    use elastos_compute::providers::bus2_ui::Block;
+    use elastos_compute::ComputeProvider;
+
+    let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
+    let bytes = wat::parse_str(include_str!(
+        "../../../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/components/bus-v1/capsule.json");
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    let handle = provider.load_admitted(bytes, manifest).await.unwrap();
+    provider
+        .set_launch_document(&handle.id, "localhost://home/Documents/note.md".into())
+        .await
+        .unwrap();
+    ComputeProvider::start(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    let button = Block::Entry {
+        action: "edit".into(),
+        label: "Text".into(),
+        value: "old".into(),
+    };
+    provider.testing_store_v2_frame(&handle.id.0, Some(principal), vec![button.clone()]);
+    let old = provider
+        .read_v2_frame(Some(principal), &handle.id.0)
+        .await
+        .unwrap()
+        .revision;
+    provider.testing_store_v2_frame(&handle.id.0, Some(principal), vec![button]);
+    let current = provider
+        .read_v2_frame(Some(principal), &handle.id.0)
+        .await
+        .unwrap()
+        .revision;
+    assert!(current > old);
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir.join("storage"));
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage.await.unwrap()),
+        Vec::new(),
+        Some(provider.clone()),
+    ));
+    PressFixture {
+        runtime,
+        provider,
+        handle,
+        old,
+        current,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_reaches_guest_once_and_frame_names_the_spent_document() {
+    use elastos_compute::ComputeProvider;
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let PressFixture {
+        runtime,
+        provider,
+        handle,
+        current,
+        ..
+    } = enter_fixture(dir.path(), &owner.principal_id).await;
+    let (api_url, task, _, _, _) = spawn_frame_runtime(runtime, "entry-attach").await;
+    write_frame_coords(dir.path(), &api_url, "entry-attach");
+    let app = gateway_router(test_state(dir.path()));
+    assert!(matches!(
+        provider
+            .claim_launch_read(&handle.id, "localhost://home/Documents/note.md")
+            .await,
+        elastos_compute::providers::LaunchRead::Granted
+    ));
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .uri(format!("/api/apps/home/frame?app={}", handle.id.0))
+                .header("x-elastos-home-token", &owner.home_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(frame["saves_to"], "note.md");
+    let body =
+        json!({"app": handle.id.0, "revision": current, "action": "edit", "text": "typed once"});
+    for expected in [StatusCode::NO_CONTENT, StatusCode::CONFLICT] {
+        let response = app
+            .clone()
+            .oneshot(
+                press_request(
+                    "/api/apps/home/enter",
+                    Some(&owner.home_token),
+                    Some("http://localhost:61180"),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    ComputeProvider::stop(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    task.abort();
+    let _ = task.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_frame_answer_names_only_its_principals_spent_document() {
+    use elastos_compute::ComputeProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let PressFixture {
+        provider, handle, ..
+    } = enter_fixture(dir.path(), "owner").await;
+    for spent in [false, true] {
+        if spent {
+            assert_eq!(
+                provider
+                    .claim_launch_read(&handle.id, "localhost://home/Documents/note.md")
+                    .await,
+                elastos_compute::providers::LaunchRead::Granted
+            );
+        }
+        let bytes = crate::component::v2_frame_answer(&provider, "owner", &handle.id.0)
+            .await
+            .unwrap();
+        let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(frame["saves_to"], "note.md");
+        let accepted = elastos_compute::providers::bus2_ui::accept_frame(
+            &bytes,
+            crate::component::V2_FRAME_ANSWER_MAX,
+        )
+        .unwrap();
+        assert_eq!(accepted.saves_to.as_deref(), Some("note.md"));
+        let bytes = crate::component::v2_frame_answer(&provider, "other", &handle.id.0)
+            .await
+            .unwrap();
+        let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(frame.get("saves_to").is_none());
+        assert_eq!(frame["nodes"], json!([]));
+    }
+    ComputeProvider::stop(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+async fn home_enter_refusal_case(case: &str) {
+    use elastos_compute::ComputeProvider;
+    use elastos_runtime::session::{SessionRegistry, SessionType};
+    let dir = tempfile::tempdir().unwrap();
+    let PressFixture {
+        runtime,
+        provider,
+        handle,
+        current,
+        ..
+    } = enter_fixture(dir.path(), "owner").await;
+    let sessions = Arc::new(SessionRegistry::new(Arc::new(
+        elastos_runtime::primitives::audit::AuditLog::new(),
+    )));
+    let shells = crate::api::handlers::attach::AttachShells::default();
+    let shell = sessions.create_session(SessionType::Shell, None).await;
+    shells.note_frame(
+        &shell.token,
+        if case == "foreign frame" {
+            "other"
+        } else {
+            "owner"
+        },
+    );
+    let app = Router::new()
+        .route(
+            "/api/residents/enter",
+            post(crate::api::routes::resident_enter),
+        )
+        .layer(Extension(runtime))
+        .layer(Extension(sessions))
+        .layer(Extension(shells));
+    let mut body = json!({"app": handle.id.0, "revision": current, "action": "edit", "text": "typed", "principal": "owner"});
+    let reason = match case {
+        "foreign frame" => "the frame belongs to another principal",
+        "other app" => {
+            body["app"] = json!("another-app");
+            "the app has stopped"
+        }
+        "stale" => {
+            body["revision"] = json!(current - 1);
+            "the frame revision is stale"
+        }
+        "second" => {
+            let (status, answer) = runtime_enter_body(&app, Some(&shell.token), &body).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+            "the entry was already entered"
+        }
+        "stopped" => {
+            ComputeProvider::stop(provider.as_ref(), &handle)
+                .await
+                .unwrap();
+            "the app has stopped"
+        }
+        _ => panic!("unknown refusal case"),
+    };
+    let (status, answer) = runtime_enter_body(&app, Some(&shell.token), &body).await;
+    if case != "stopped" {
+        ComputeProvider::stop(provider.as_ref(), &handle)
+            .await
+            .unwrap();
+    }
+    assert_eq!(status, StatusCode::CONFLICT, "{case}: {answer}");
+    assert_eq!(answer, reason, "{case}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_refuses_a_foreign_frame() {
+    home_enter_refusal_case("foreign frame").await;
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_refuses_another_app() {
+    home_enter_refusal_case("other app").await;
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_refuses_a_stale_revision() {
+    home_enter_refusal_case("stale").await;
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_refuses_a_second_entry() {
+    home_enter_refusal_case("second").await;
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_refuses_a_stopped_app() {
+    home_enter_refusal_case("stopped").await;
+}
+
+#[cfg(unix)]
+async fn home_enter_token_refusal_case(case: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app_token = app_token_for_authority(dir.path(), "documents", &owner);
+    let app = Router::new()
+        .route(
+            "/api/apps/home/enter",
+            post(gateway_home_system::home_v2_enter),
+        )
+        .with_state(test_state(dir.path()));
+    let (token, reason) = if case == "null origin" {
+        (
+            owner.home_token.as_str(),
+            "Home browser request has an invalid origin",
+        )
+    } else {
+        (
+            app_token.as_str(),
+            "home launch token is not authorized for this provider",
+        )
+    };
+    assert_press_refuses_before_body_with(
+        &app,
+        "/api/apps/home/enter",
+        Some(token),
+        Some("null"),
+        StatusCode::FORBIDDEN,
+        reason,
+    )
+    .await;
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_refuses_an_app_guest_token() {
+    home_enter_token_refusal_case("app guest").await;
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_refuses_a_null_origin_token() {
+    home_enter_token_refusal_case("null origin").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_refuses_oversized_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = Router::new()
+        .route(
+            "/api/apps/home/enter",
+            post(gateway_home_system::home_v2_enter),
+        )
+        .with_state(test_state(dir.path()));
+    let response = app
+        .oneshot(
+            press_request(
+                "/api/apps/home/enter",
+                Some(&owner.home_token),
+                Some("http://localhost:61180"),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(" ".repeat(17 * 1024 + 1)))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        answer.is_empty(),
+        "the body cap returns an empty 413 response"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_refuses_an_unreadable_frame_binding_before_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    save_auth_principals(dir.path(), |state| {
+        state
+            .principals
+            .iter_mut()
+            .find(|principal| principal.principal_id == owner.principal_id)
+            .unwrap()
+            .proof_binding_id = "proof:passkey:missing".into();
+    });
+    let app = Router::new()
+        .route(
+            "/api/apps/home/enter",
+            post(gateway_home_system::home_v2_enter),
+        )
+        .with_state(test_state(dir.path()));
+    assert_press_refuses_before_body_with(
+        &app,
+        "/api/apps/home/enter",
+        Some(&owner.home_token),
+        Some("http://localhost:61180"),
+        StatusCode::FORBIDDEN,
+        "unreadable proof binding",
+    )
+    .await;
 }

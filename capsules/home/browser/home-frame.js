@@ -6,7 +6,7 @@
 // What each panel last painted, its press revision, and its picture URLs.
 const painted = new WeakMap();
 
-export function paintFrame(root, frame, readImage, press) {
+export function paintFrame(root, frame, readImage, press, enter) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
@@ -17,11 +17,13 @@ export function paintFrame(root, frame, readImage, press) {
   // The same document from the same app is not painted again, so focus and
   // a screen reader's place stay where they were. Keep revision and press
   // current so a button press never sends a stale revision.
-  const seen = app + "\n" + JSON.stringify(nodes);
+  const savesTo = frame && typeof frame.saves_to === "string" ? frame.saves_to : "";
+  const seen = app + "\n" + revision + "\n" + savesTo + "\n" + JSON.stringify(nodes);
   const last = painted.get(root);
   if (last && last.seen === seen) {
     last.revision = revision;
     last.press = press;
+    last.enter = enter;
     if (nodes.length === 0) root.setAttribute("hidden", "");
     else root.removeAttribute("hidden");
     return;
@@ -53,6 +55,7 @@ export function paintFrame(root, frame, readImage, press) {
       last.readImage === readImage &&
       Array.isArray(last.items),
   );
+  const draft = last && last.app === app && last.revision === revision ? last.draft : {};
   const reused = new Set();
   const nextItems = [];
   const urls = [];
@@ -60,7 +63,8 @@ export function paintFrame(root, frame, readImage, press) {
   const shift = app === "" ? 0 : 2;
   for (let i = 0; i < nodes.length; i += 1) {
     const block = nodes[i];
-    const key = JSON.stringify(block);
+    const key = JSON.stringify(block) +
+      (block.kind === "entry" ? "\n" + revision + "\n" + savesTo : "");
     const oldItem = canReuse && i < last.items.length ? last.items[i] : null;
     if (oldItem && oldItem.key === key && target.children[i] === oldItem.el) {
       reused.add(oldItem);
@@ -68,7 +72,7 @@ export function paintFrame(root, frame, readImage, press) {
       for (const url of oldItem.urls) urls.push(url);
     } else {
       const blockUrls = [];
-      const read = { readImage, app, urls: blockUrls, shift, root };
+      const read = { readImage, app, urls: blockUrls, shift, root, depth: 1, savesTo, draft };
       const el = paintBlock(doc, block, read);
       nextItems.push({ key, el, urls: blockUrls });
       for (const url of blockUrls) urls.push(url);
@@ -90,6 +94,9 @@ export function paintFrame(root, frame, readImage, press) {
     app,
     revision,
     press,
+    enter,
+    draft,
+    savesTo,
     readImage,
     target,
     items: nextItems,
@@ -292,7 +299,9 @@ function paintBlock(doc, block, read) {
     for (const item of items) {
       const line = box(doc.createElement("li"));
       if (item && Array.isArray(item.blocks)) {
-        for (const nested of item.blocks) line.appendChild(paintBlock(doc, nested, read));
+        for (const nested of item.blocks) {
+          line.appendChild(paintBlock(doc, nested, { ...read, depth: read.depth + 1 }));
+        }
       } else {
         spans(line, item && item.spans, doc);
       }
@@ -302,6 +311,36 @@ function paintBlock(doc, block, read) {
   }
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
+  if (kind === "entry" && read.depth === 1) {
+    const group = box(doc.createElement("div"));
+    const label = box(doc.createElement("label"));
+    const name = box(doc.createElement("span"));
+    name.textContent = String(block.label == null ? "" : block.label);
+    const textarea = read.draft.textarea || box(doc.createElement("textarea"));
+    if (!read.draft.textarea) textarea.value = String(block.value == null ? "" : block.value);
+    read.draft.textarea = textarea;
+    label.appendChild(name);
+    label.appendChild(textarea);
+    group.appendChild(label);
+    const submit = box(doc.createElement("button"));
+    submit.type = "button";
+    submit.setAttribute("type", "button");
+    submit.textContent = "Save to " + read.savesTo;
+    submit.disabled = !read.savesTo;
+    submit.addEventListener("click", () => {
+      const state = painted.get(read.root);
+      if (
+        submit.disabled || !state || state.app !== read.app ||
+        state.draft !== read.draft || state.savesTo !== read.savesTo ||
+        typeof state.enter !== "function"
+      ) return;
+      state.enter({
+        app: state.app, revision: state.revision, action: block.action, text: textarea.value,
+      });
+    });
+    group.appendChild(submit);
+    return group;
+  }
   if (kind === "button") {
     const button = spans(doc.createElement("button"), block.spans, doc);
     button.type = "button";
@@ -392,14 +431,14 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     }
     tick();
   };
-  const handlePress =
-    typeof options.press === "function"
+  const handleAction = (send, entered) =>
+    typeof send === "function"
       ? async (payload) => {
           const currentApp = () =>
             root.dataset && root.dataset.app ? String(root.dataset.app) : "";
           if (!payload || !payload.app || currentApp() !== payload.app) return;
           try {
-            const answer = await Promise.resolve(options.press(payload));
+            const answer = await Promise.resolve(send(payload));
             if (currentApp() !== payload.app) return;
             const status =
               answer && typeof answer.status === "number"
@@ -426,8 +465,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
                 repoll();
                 return;
               }
-              if (lower.includes("already pressed")) {
-                setStatus("That button was already pressed.");
+              if (lower.includes(entered ? "already entered" : "already pressed")) {
+                setStatus(entered ? "That text was already submitted." : "That button was already pressed.");
                 return;
               }
             }
@@ -438,6 +477,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
           }
         }
       : undefined;
+  const handlePress = handleAction(options.press, false);
+  const handleEnter = handleAction(options.enter, true);
   const tick = async () => {
     if (hidden() || busy) return;
     busy = true;
@@ -464,11 +505,11 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
       if (current !== app) return;
-      paintFrame(root, frame, options.readImage, handlePress);
+      paintFrame(root, frame, options.readImage, handlePress, handleEnter);
     } catch {
       failures += 1;
       if (failures >= 2) {
-        paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress);
+        paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress, handleEnter);
       }
     } finally {
       clearDeadline(timer);

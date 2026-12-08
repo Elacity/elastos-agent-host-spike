@@ -25,11 +25,13 @@ const DOCS_APP_ID = "docs-v2-fixture";
 const errors = [];
 const streams = new Set();
 const pressRequests = [];
+const enterRequests = [];
 let frameReads = 0;
 let documentsLaunches = 0;
 
 function makeFrameNodes(note) {
   return [
+    { kind: "entry", action: "edit", label: "Document text", value: "Original text" },
     {
       kind: "heading",
       level: 1,
@@ -335,9 +337,17 @@ async function api(req, res, url) {
     const app = url.searchParams.get("app") || "";
     if (app === DOCS_APP_ID) {
       frameReads += 1;
-      return json(res, { revision: frameState.revision, nodes: frameState.nodes });
+      return json(res, { revision: frameState.revision, nodes: frameState.nodes, saves_to: "notes.md" });
     }
     return json(res, { revision: 0, nodes: [] });
+  }
+  if (route === "POST /api/apps/home/enter") {
+    assert.equal(req.headers["x-elastos-home-token"], HOME_TOKEN, "enter carries home token");
+    enterRequests.push(JSON.parse((await body(req)) || "{}"));
+    if (enterRequests.length > 1) return textResponse(res, "the entry was already entered", 409);
+    res.writeHead(204, HEADERS);
+    res.end();
+    return;
   }
   if (route === "POST /api/apps/home/press") {
     assert.equal(req.headers["x-elastos-home-token"], HOME_TOKEN, "press carries home token");
@@ -515,6 +525,18 @@ try {
   );
   assert.equal(await isSaveFocused(), true, "focus stayed on Save after already-pressed refusal");
 
+  const textarea = frame.getByLabel("Document text");
+  await textarea.fill("Typed draft\nSecond line");
+  // A changed block on the same revision preserves the textarea and its draft.
+  frameState.nodes = makeFrameNodes("Same revision repaint");
+  await frame.getByText("Same revision repaint", { exact: true }).waitFor();
+  assert.equal(await textarea.inputValue(), "Typed draft\nSecond line");
+  const submit = frame.getByRole("button", { name: "Save to notes.md", exact: true });
+  await submit.click();
+  await waitUntil(() => enterRequests.length === 1, "typed entry posted");
+  assert.deepEqual(enterRequests[0], { app: DOCS_APP_ID, revision: 8, action: "edit", text: "Typed draft\nSecond line" });
+  await submit.click();
+  await waitUntil(async () => (await status.textContent()).trim() === "That text was already submitted.", "already-entered status shown");
   assert.deepEqual(errors, [], "no page or fixture errors");
   console.log("PASS home-typed-frame-press-smoke");
 } finally {

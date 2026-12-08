@@ -3276,6 +3276,18 @@ async function pressHomeV2Frame({ app, revision, action }) {
   return { ok: response.ok, status: response.status, text };
 }
 
+async function enterHomeV2Frame({ app, revision, action, text }) {
+  const headers = { "content-type": "application/json" };
+  if (homeAuthorityToken) headers["x-elastos-home-token"] = homeAuthorityToken;
+  const response = await fetch("/api/apps/home/enter", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ app, revision, action, text }),
+  });
+  const text = response.status === 204 ? "" : await response.text().catch(() => "");
+  return { ok: response.ok, status: response.status, text };
+}
+
 if (homeV2Frame) {
   startHomeFrame(homeV2Frame, (signal) => {
     const app = homeV2Frame.dataset.app || "";
@@ -3283,6 +3295,7 @@ if (homeV2Frame) {
     return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
   }, 2000, {
     press: pressHomeV2Frame,
+    enter: enterHomeV2Frame,
     status: homeV2FrameStatus,
     onRefresh: (repoll) => {
       refreshV2Frame = repoll;

@@ -215,18 +215,84 @@ pub(crate) async fn resident_press(
     }
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ResidentEnterRequest {
+    pub(super) app: String,
+    pub(super) revision: u64,
+    pub(super) action: String,
+    pub(super) text: String,
+}
+
+/// The attach shell owns the principal. Extra body fields confer no authority.
+pub(crate) async fn resident_enter(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
+    Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    let principal = match frame_shell_principal(&sessions, &shells, &headers).await {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let request = match read_enter_request(request).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if request.app.is_empty() || request.app.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "invalid app").into_response();
+    }
+    let Some(provider) = runtime.component_guests() else {
+        return (StatusCode::CONFLICT, "the app has stopped").into_response();
+    };
+    let Some(app) = resident_app_id(&runtime, &request.app, &principal).await else {
+        return (
+            StatusCode::CONFLICT,
+            "the app has stopped or has multiple activations",
+        )
+            .into_response();
+    };
+    match provider
+        .enter_v2_frame(
+            Some(&principal),
+            &app,
+            request.revision,
+            &request.action,
+            &request.text,
+        )
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(reason) => (StatusCode::CONFLICT, reason).into_response(),
+    }
+}
+
+/// Called only after the route has established the entry authority.
+pub(super) async fn read_enter_request(
+    request: axum::extract::Request,
+) -> Result<ResidentEnterRequest, axum::response::Response> {
+    read_bounded_json(request, 17 * 1024).await
+}
+
 /// Called only after the route has established the press authority.
 pub(super) async fn read_press_request(
     request: axum::extract::Request,
 ) -> Result<ResidentPressRequest, axum::response::Response> {
+    read_bounded_json(request, 1024).await
+}
+
+async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    request: axum::extract::Request,
+    max_bytes: usize,
+) -> Result<T, axum::response::Response> {
     use axum::extract::FromRequest;
 
     let (parts, body) = request.into_parts();
-    let bytes = axum::body::to_bytes(body, 1024)
+    let bytes = axum::body::to_bytes(body, max_bytes)
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())?;
     let request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
-    Json::<ResidentPressRequest>::from_request(request, &())
+    Json::<T>::from_request(request, &())
         .await
         .map(|Json(request)| request)
         .map_err(IntoResponse::into_response)

@@ -1442,12 +1442,16 @@ pub(super) async fn home_v2_frame(
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
     let app = query.app.unwrap_or_default();
-    let (revision, nodes) = if app.is_empty() || app.len() > 128 {
-        (0, Vec::new())
+    let (revision, nodes, saves_to) = if app.is_empty() || app.len() > 128 {
+        (0, Vec::new(), None)
     } else {
         managed_frame_nodes(&state.data_dir, &context, &app).await
     };
-    Json(serde_json::json!({ "revision": revision, "nodes": nodes })).into_response()
+    let mut answer = serde_json::json!({ "revision": revision, "nodes": nodes });
+    if let Some(name) = saves_to {
+        answer["saves_to"] = serde_json::Value::String(name);
+    }
+    Json(answer).into_response()
 }
 
 /// Home submits a press as its verified principal through an attach shell.
@@ -1474,18 +1478,51 @@ pub(super) async fn home_v2_press(
     if request.app.is_empty() || request.app.len() > 128 {
         return (StatusCode::BAD_REQUEST, "invalid app").into_response();
     }
-    let Some(coords) = frame_coords(&state.data_dir) else {
+    forward_resident_post(&state.data_dir, &context, "press", &request).await
+}
+
+pub(super) async fn home_v2_enter(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    let context = match require_home_token_context(&state.data_dir, &headers) {
+        Ok(context) => context,
+        Err(err) => return home_error_response(err),
+    };
+    // A loaded Guest enters text for their own frame. An unreadable proof binding
+    // is refused before the body, as a missing token is.
+    if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
+        return (StatusCode::FORBIDDEN, reason).into_response();
+    }
+    let request = match crate::api::routes::read_enter_request(request).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if request.app.is_empty() || request.app.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "invalid app").into_response();
+    }
+    forward_resident_post(&state.data_dir, &context, "enter", &request).await
+}
+
+async fn forward_resident_post(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    operation: &str,
+    request: &impl serde::Serialize,
+) -> Response {
+    let Some(coords) = frame_coords(data_dir) else {
         return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
     };
     for attempt in 0..2 {
         let Some((client, shell)) =
-            frame_shell(&coords.api_url, &coords.attach_secret, &context).await
+            frame_shell(&coords.api_url, &coords.attach_secret, context).await
         else {
             return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
         };
         let Ok(response) = client
             .post(format!(
-                "{}/api/residents/press",
+                "{}/api/residents/{operation}",
                 coords.api_url.trim_end_matches('/')
             ))
             .header(AUTHORIZATION, format!("Bearer {shell}"))
@@ -1915,7 +1952,7 @@ fn frame_coords(data_dir: &std::path::Path) -> Option<crate::runtime_control::Ru
 }
 
 enum FrameAnswer {
-    Frame(u64, Vec<serde_json::Value>),
+    Frame(u64, Vec<serde_json::Value>, Option<String>),
     Unauthorized,
     Other,
 }
@@ -1945,8 +1982,8 @@ async fn ask_resident_frame(
     if !response.status().is_success() {
         return FrameAnswer::Other;
     }
-    let (revision, nodes) = accepted_frame_nodes(&frame_bytes(response).await);
-    FrameAnswer::Frame(revision, nodes)
+    let (revision, nodes, saves_to) = accepted_frame_nodes(&frame_bytes(response).await);
+    FrameAnswer::Frame(revision, nodes, saves_to)
 }
 
 /// The managed Runtime's stored revision and nodes for this session's
@@ -1958,40 +1995,40 @@ async fn managed_frame_nodes(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     app: &str,
-) -> (u64, Vec<serde_json::Value>) {
+) -> (u64, Vec<serde_json::Value>, Option<String>) {
     let Some(coords) = frame_coords(data_dir) else {
-        return (0, Vec::new());
+        return (0, Vec::new(), None);
     };
     let principal = context.principal_id();
     let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, context).await
     else {
-        return (0, Vec::new());
+        return (0, Vec::new(), None);
     };
     match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
-        FrameAnswer::Frame(revision, nodes) => (revision, nodes),
-        FrameAnswer::Other => (0, Vec::new()),
+        FrameAnswer::Frame(revision, nodes, saves_to) => (revision, nodes, saves_to),
+        FrameAnswer::Other => (0, Vec::new(), None),
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
             let Some((client, shell)) =
                 frame_shell(&coords.api_url, &coords.attach_secret, context).await
             else {
-                return (0, Vec::new());
+                return (0, Vec::new(), None);
             };
             match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
-                FrameAnswer::Frame(revision, nodes) => (revision, nodes),
+                FrameAnswer::Frame(revision, nodes, saves_to) => (revision, nodes, saves_to),
                 FrameAnswer::Unauthorized => {
                     drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
-                    (0, Vec::new())
+                    (0, Vec::new(), None)
                 }
-                FrameAnswer::Other => (0, Vec::new()),
+                FrameAnswer::Other => (0, Vec::new(), None),
             }
         }
     }
 }
 
-fn accepted_frame_nodes(bytes: &[u8]) -> (u64, Vec<serde_json::Value>) {
+fn accepted_frame_nodes(bytes: &[u8]) -> (u64, Vec<serde_json::Value>, Option<String>) {
     elastos_compute::providers::bus2_ui::accept_frame(bytes, crate::component::V2_FRAME_ANSWER_MAX)
-        .map(|frame| (frame.revision, frame.nodes))
+        .map(|frame| (frame.revision, frame.nodes, frame.saves_to))
         .unwrap_or_default()
 }
 

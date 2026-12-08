@@ -867,6 +867,7 @@ fn take_text(text: &str, caps: &mut Caps) -> bool {
 pub struct AcceptedFrame {
     pub revision: u64,
     pub nodes: Vec<Value>,
+    pub saves_to: Option<String>,
 }
 
 /// A Home answer. One bad node, or a count past the document caps, refuses the
@@ -877,9 +878,19 @@ pub fn accept_frame(bytes: &[u8], max: usize) -> Option<AcceptedFrame> {
     }
     let value = serde_json::from_slice::<Value>(bytes).ok()?;
     let object = value.as_object()?;
-    if object.len() != 2 {
+    if object.len() != 2 && object.len() != 3 {
         return None;
     }
+    let saves_to = match object.get("saves_to") {
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|name| valid_save_name(name))?
+                .to_string(),
+        ),
+        None if object.len() == 2 => None,
+        None => return None,
+    };
     let revision = object.get("revision")?.as_u64()?;
     let nodes = object.get("nodes")?.as_array()?;
     let mut caps = Caps {
@@ -899,7 +910,12 @@ pub fn accept_frame(bytes: &[u8], max: usize) -> Option<AcceptedFrame> {
     Some(AcceptedFrame {
         revision,
         nodes: out,
+        saves_to,
     })
+}
+
+pub(crate) fn valid_save_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 256 && !name.bytes().any(|byte| byte < 0x20)
 }
 
 fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
@@ -1058,6 +1074,35 @@ mod tests {
         accept_frame(bytes, max)
             .map(|frame| frame.nodes)
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn home_frame_accepts_only_a_safe_optional_save_name() {
+        for name in ["note.md".to_string(), "é".repeat(128)] {
+            let bytes =
+                serde_json::to_vec(&json!({"revision": 1, "nodes": [], "saves_to": name})).unwrap();
+            assert!(accept_frame(&bytes, MAX_ANSWER_BYTES).is_some());
+        }
+        assert!(accept_frame(br#"{"revision":1,"nodes":[]}"#, MAX_ANSWER_BYTES).is_some());
+        for name in [
+            json!(""),
+            json!("x".repeat(257)),
+            json!("bad\nname"),
+            json!("bad\tname"),
+            json!("bad\rname"),
+            json!("bad\u{0000}name"),
+            json!(null),
+            json!(3),
+        ] {
+            let bytes =
+                serde_json::to_vec(&json!({"revision": 1, "nodes": [], "saves_to": name})).unwrap();
+            assert!(accept_frame(&bytes, MAX_ANSWER_BYTES).is_none(), "{name}");
+        }
+        assert!(accept_frame(
+            br#"{"revision":1,"nodes":[],"other":"name"}"#,
+            MAX_ANSWER_BYTES
+        )
+        .is_none());
     }
 
     fn book_with_photo() -> (GrantBook, &'static str) {
