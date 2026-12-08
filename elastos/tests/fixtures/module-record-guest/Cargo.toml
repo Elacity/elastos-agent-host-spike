@@ -1,0 +1,12 @@
+[package]
+name = "elastos-module-record-guest"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+elastos-module-record = { path = "../../../crates/elastos-module-record" }

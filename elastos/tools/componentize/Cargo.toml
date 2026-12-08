@@ -6,6 +6,13 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+elastos-module-record = { path = "../../crates/elastos-module-record" }
+wasm-encoder = "0.247.0"
 wit-component = "0.247.0"
+zeroize = "1"
+
+[dev-dependencies]
+serde_json = "1.0"
 
 [workspace]

@@ -22,7 +22,9 @@ members = [
     "crates/elastos-runtime",
     "crates/elastos-provider-fence",
     "crates/elastos-server",
+    "crates/elastos-module-record",
     "crates/elastos-guest",
+    "tests/fixtures/module-record-guest",
     "capsules/shell",
     "capsules/localhost-provider",
 ]
