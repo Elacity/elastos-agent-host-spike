@@ -555,7 +555,7 @@ mod tests {
         use crate::resource_bridge::{handle_component_resource_request, BridgeContext};
         use elastos_common::AuthorityBound;
         use elastos_compute::providers::{ActivationOutcome, ComponentProvider};
-        use elastos_compute::ComputeProvider;
+        use elastos_compute::{ComputeProvider, ResidentLifecycle};
         use elastos_runtime::capability::pending::PendingRequestStore;
         use elastos_runtime::capability::{
             Action, CapabilityManager, CapabilityStore, GrantDuration, RequestStatus, Settler,
@@ -849,7 +849,7 @@ mod tests {
         use elastos_common::AuthorityBound;
         use elastos_compute::providers::bus2_ui::Block;
         use elastos_compute::providers::{ActivationOutcome, ComponentProvider};
-        use elastos_compute::ComputeProvider;
+        use elastos_compute::{ComputeProvider, ResidentLifecycle};
         use elastos_runtime::capability::pending::PendingRequestStore;
         use elastos_runtime::capability::{
             Action, CapabilityManager, CapabilityStore, GrantDuration, RequestStatus,
@@ -1633,7 +1633,7 @@ mod tests {
     #[tokio::test]
     async fn the_built_bus_v2_fixture_passes_import_check_and_loads_on_v2_engine() {
         use elastos_compute::providers::{ActivationOutcome, ComponentProvider};
-        use elastos_compute::ComputeProvider;
+        use elastos_compute::{ComputeProvider, ResidentLifecycle};
         use std::time::Duration;
 
         let bytes = include_bytes!(

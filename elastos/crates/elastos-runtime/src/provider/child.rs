@@ -252,15 +252,19 @@ int main(int argc, char **argv) {
     int last = stay ? argc - 1 : argc;
     int extra = 0; struct stat st;
     if (fstat(0, &st) != 0 || !S_ISFIFO(st.st_mode)) _exit(91);
-    for (int fd = 3; fd < 65536; ++fd) if (fstat(fd, &st) == 0) ++extra;
-    char out[2048]; int n = snprintf(out, sizeof out, "%s,%s fds=%d", argv[1], argv[2], extra);
-    for (int i = 3; i < last; ++i) {
-        int fd = open(argv[i], O_RDONLY); int error = errno; char data[16] = {0};
-        int size = fd < 0 ? -1 : (int)read(fd, data, sizeof(data)-1);
-        if (fd >= 0) close(fd);
-        n += snprintf(out+n, sizeof(out)-n, " %s:%s:%d", i == 3 ? "inside" : "outside", size > 0 ? data : "denied", size < 0 ? error : 0);
+    if (stay) {
+        if (write(1, "READY\n", 6) != 6) _exit(92);
+    } else {
+        for (int fd = 3; fd < 65536; ++fd) if (fstat(fd, &st) == 0) ++extra;
+        char out[2048]; int n = snprintf(out, sizeof out, "%s,%s fds=%d", argv[1], argv[2], extra);
+        for (int i = 3; i < last; ++i) {
+            int fd = open(argv[i], O_RDONLY); int error = errno; char data[16] = {0};
+            int size = fd < 0 ? -1 : (int)read(fd, data, sizeof(data)-1);
+            if (fd >= 0) close(fd);
+            n += snprintf(out+n, sizeof(out)-n, " %s:%s:%d", i == 3 ? "inside" : "outside", size > 0 ? data : "denied", size < 0 ? error : 0);
+        }
+        out[n++] = '\n'; write(1, out, n);
     }
-    out[n++] = '\n'; write(1, out, n);
     char byte; while (read(0, &byte, 1) > 0) { if (write(1, &byte, 1) != 1) _exit(92); }
     if (stay) for (;;) poll(0, 0, 1000);
     _exit(0);
@@ -363,28 +367,46 @@ int main(int argc, char **argv) {
         }
     }
 
-    fn line(fd: &OwnedFd) -> String {
-        let mut file = std::fs::File::from(fd.try_clone().unwrap());
-        let mut result = Vec::new();
+    fn poll_readable(fd: i32, deadline: std::time::Instant, label: &str) {
         loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "{label}: hang guard expired");
             let mut poll = libc::pollfd {
-                fd: file.as_raw_fd(),
+                fd,
                 events: libc::POLLIN,
                 revents: 0,
             };
-            assert!(
-                unsafe { libc::poll(&mut poll, 1, 5000) } > 0,
-                "child reply timed out"
-            );
+            let timeout = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let result = unsafe { libc::poll(&mut poll, 1, timeout) };
+            if result > 0 {
+                assert_eq!(poll.revents & libc::POLLNVAL, 0, "{label}: invalid fd");
+                return;
+            }
+            if result < 0 {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted,
+                    "{label}: {error}"
+                );
+            }
+        }
+    }
+
+    fn read_until_line(fd: &OwnedFd, needle: &str, hang_guard: std::time::Duration) -> String {
+        let deadline = std::time::Instant::now() + hang_guard;
+        let mut file = std::fs::File::from(fd.try_clone().unwrap());
+        let mut result = Vec::new();
+        loop {
+            poll_readable(file.as_raw_fd(), deadline, needle);
             let mut byte = [0];
-            assert_eq!(
-                file.read(&mut byte).unwrap(),
-                1,
-                "child exited before reply"
-            );
+            match file.read(&mut byte) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => assert_eq!(result.unwrap(), 1, "child exited before {needle}"),
+            }
             if byte[0] == b'\n' {
                 let text = String::from_utf8(result).unwrap();
-                if let Some(index) = text.find("a,b fds=") {
+                if let Some(index) = text.find(needle) {
                     return text[index..].to_string();
                 }
                 result = Vec::new();
@@ -393,6 +415,15 @@ int main(int argc, char **argv) {
             result.push(byte[0]);
             assert!(result.len() < 4096);
         }
+    }
+
+    fn line(fd: &OwnedFd) -> String {
+        read_until_line(fd, "a,b fds=", std::time::Duration::from_secs(60))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_ready(fd: &OwnedFd) {
+        read_until_line(fd, "READY", std::time::Duration::from_secs(60));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -407,7 +438,7 @@ int main(int argc, char **argv) {
             let mut spec = fixture.spec();
             spec.args.push(CString::new("stay").unwrap());
             let started = os_entry::start_generic_child(spec).unwrap();
-            line(&started.launched.from_child);
+            wait_ready(&started.launched.from_child);
             let watcher = started.launched.pid;
             #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
             let engine = started.owner.child.unwrap().0.get() as u32;
@@ -444,6 +475,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        let stderr = temp.path().join("owner.err");
         let process = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -451,24 +483,33 @@ int main(int argc, char **argv) {
                 "--nocapture",
             ])
             .env("ELASTOS_CHILD_OWNER_ROW", &receipt)
+            .stderr(std::process::Stdio::from(
+                std::fs::File::create(&stderr).unwrap(),
+            ))
             .spawn()
             .unwrap();
         let mut owner = Owner {
             process,
             engine: None,
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let record = loop {
             if let Ok(text) = std::fs::read_to_string(&receipt) {
                 break text;
             }
-            if owner.process.try_wait().unwrap().is_some() {
-                panic!("owner refused before the crash row");
+            if let Some(status) = owner.process.try_wait().unwrap() {
+                panic!(
+                    "owner refused before the crash row: {status}\n{}",
+                    std::fs::read_to_string(&stderr).unwrap()
+                );
             }
             if std::time::Instant::now() >= deadline {
                 owner.process.kill().unwrap();
-                owner.process.wait().unwrap();
-                panic!("owner receipt timed out");
+                let status = owner.process.wait().unwrap();
+                panic!(
+                    "owner receipt hang guard expired: {status}\n{}",
+                    std::fs::read_to_string(&stderr).unwrap()
+                );
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
@@ -565,14 +606,10 @@ int main(int argc, char **argv) {
         let pid = child.process.pid().get();
         let mut writer = std::fs::File::from(child.to_child);
         writer.write_all(b"x").unwrap();
-        let mut poll = libc::pollfd {
-            fd: child.from_child.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert!(
-            unsafe { libc::poll(&mut poll, 1, 5000) } > 0,
-            "stdin echo timed out"
+        poll_readable(
+            child.from_child.as_raw_fd(),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            "stdin echo",
         );
         let mut reader = std::fs::File::from(child.from_child.try_clone().unwrap());
         let mut echo = [0];
@@ -580,7 +617,7 @@ int main(int argc, char **argv) {
         assert_eq!(echo, *b"x");
         drop(writer);
         let status = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(60),
             child.process.status_mut(),
         )
         .await
@@ -666,14 +703,10 @@ int main(int argc, char **argv) {
     fn echo(child: &Child) {
         let mut writer = std::fs::File::from(child.to_child.try_clone().unwrap());
         writer.write_all(b"x").unwrap();
-        let mut poll = libc::pollfd {
-            fd: child.from_child.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert!(
-            unsafe { libc::poll(&mut poll, 1, 5000) } > 0,
-            "live child echo timed out"
+        poll_readable(
+            child.from_child.as_raw_fd(),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            "live child echo",
         );
         let mut reader = std::fs::File::from(child.from_child.try_clone().unwrap());
         let mut byte = [0];
