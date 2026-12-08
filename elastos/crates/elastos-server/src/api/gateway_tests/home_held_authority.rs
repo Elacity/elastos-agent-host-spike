@@ -1329,6 +1329,13 @@ fn rows() -> Vec<HeldRow> {
         mark("dkm", "decrypt call", "viewer", "The viewer prepares a recipient through the decrypt provider"),
     ),
     row(
+        "elastos-server/src/protected_content_runtime/viewer.rs",
+        "persist_runtime_play_receipt_at",
+        "load_existing_did",
+        1,
+        mark("home-own", "content receipt", "Home", "Home reads this device signer to verify a stored play receipt"),
+    ),
+    row(
         "elastos-server/src/protected_content_runtime/library_publish.rs",
         "publish_runtime_custody_library_object",
         "load_existing_device_signing_key",

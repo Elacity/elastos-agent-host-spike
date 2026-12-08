@@ -581,11 +581,12 @@ fn validate_runtime_portable_listing_origin(
     Ok(())
 }
 
+#[derive(Clone)]
 pub(super) struct DecodedRuntimePortableAsset {
     pub(super) content_identity: RuntimeContentIdentityV1,
-    content_access_id: ContentAccessIdV1,
+    pub(super) content_access_id: ContentAccessIdV1,
     key_envelope: elastos_protected_content_contracts::KeyEnvelopeIdentityV1,
-    rights_policy: RightsPolicyIdentityV1,
+    pub(super) rights_policy: RightsPolicyIdentityV1,
     content_key_commitment: Digest32,
     /// POOL-MINT: minted through a pool its minter uses (signed share statement).
     pool_minted: bool,

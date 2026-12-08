@@ -7221,6 +7221,29 @@ pub(super) async fn dash_viewer(components: MediaDashComponents, label: &str) ->
         opaque_handle(0x21),
         crate::auth::now_ts() + 60,
     );
+    let data_dir = &harness.base.data_dir;
+    install_play_receipt_player_for_test(data_dir);
+    let mut record = super::super::load_runtime_custody_viewer_record(
+        data_dir,
+        &principal_id,
+        harness.base.mint_id,
+    )
+    .unwrap()
+    .unwrap();
+    record.play_binding.player_pin = Some(
+        super::super::runtime_viewer_player_pin(data_dir, TEST_VIEWER_EXECUTABLE_ACTOR)
+            .await
+            .unwrap(),
+    );
+    record.play_binding.play_receipt_issuer =
+        Some(elastos_identity::load_existing_did(data_dir).unwrap().1);
+    super::super::persist_runtime_custody_viewer_record(
+        data_dir,
+        &principal_id,
+        harness.base.mint_id,
+        &record,
+    )
+    .unwrap();
     make_runtime_custody_listing_imported_without_creator_mint(
         &harness.base.data_dir,
         mint.draft().mint_id(),
@@ -8448,4 +8471,23 @@ async fn availability_test_receipts_stamp_fixed_or_at_issue() {
         stamped >= before && stamped <= crate::auth::now_ts(),
         "{stamped} is not the issue time"
     );
+}
+
+/// An installed player fixture whose bundle can be pinned by the Runtime.
+pub(super) fn install_play_receipt_player_for_test(data_dir: &Path) {
+    let player = data_dir.join("capsules/elacity-player");
+    fs::create_dir_all(&player).unwrap();
+    fs::write(
+        player.join("capsule.json"),
+        include_bytes!("../../../../../../capsules/elacity-player/capsule.json"),
+    )
+    .unwrap();
+    let path = data_dir.join("components.json");
+    let mut components: Value = fs::read(&path)
+        .ok()
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+        .unwrap_or_else(|| json!({"external": {}, "profiles": {}}));
+    components["external"]["elacity-player"] =
+        json!({"install_path": "capsules/elacity-player", "platforms": {}});
+    fs::write(path, serde_json::to_vec(&components).unwrap()).unwrap();
 }

@@ -187,6 +187,7 @@ async fn audit_j3_f9_a_second_launch_during_a_live_viewer_is_not_final() {
             viewer.data_dir(),
             viewer.harness.base.registry.clone(),
             super::super::RuntimeCustodyViewerOpenInput {
+                player_pin: None,
                 principal_id: viewer.principal_id.clone(),
                 mint_id: hex::encode(viewer.mint_id().as_bytes()),
                 executable_actor: TEST_VIEWER_EXECUTABLE_ACTOR.to_string(),
@@ -206,6 +207,7 @@ async fn audit_j3_f9_a_second_launch_during_a_live_viewer_is_not_final() {
         viewer.data_dir(),
         viewer.harness.base.registry.clone(),
         super::super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: viewer.principal_id.clone(),
             mint_id: hex::encode(viewer.mint_id().as_bytes()),
             executable_actor: TEST_VIEWER_EXECUTABLE_ACTOR.to_string(),
@@ -269,6 +271,7 @@ async fn audit_j3_f5_a_fresh_availability_failure_keeps_the_open_resumable() {
         &harness.data_dir,
         registry,
         super::super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: principal_id.to_string(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             executable_actor: TEST_VIEWER_EXECUTABLE_ACTOR.to_string(),

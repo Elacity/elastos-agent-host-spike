@@ -548,6 +548,7 @@ async fn runtime_custody_viewer_open_rejects_missing_or_tampered_listing_before_
             &harness.data_dir,
             harness.registry.clone(),
             super::super::RuntimeCustodyViewerOpenInput {
+                player_pin: None,
                 principal_id: principal_id.to_string(),
                 mint_id: hex::encode(harness.mint_id.as_bytes()),
                 executable_actor: TEST_VIEWER_EXECUTABLE_ACTOR.to_string(),

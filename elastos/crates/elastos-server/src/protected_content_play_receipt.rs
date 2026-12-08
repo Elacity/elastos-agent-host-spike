@@ -52,7 +52,10 @@ impl PlayReceipt {
             ("schema", p.schema == SCHEMA),
             ("event", p.event == EVENT),
             ("play_counter", p.play_counter == 1),
-            ("first_segment_index", p.first_segment_index == 0),
+            (
+                "first_segment_index",
+                p.first_segment_index <= u64::from(u32::MAX),
+            ),
             ("window_start", (1..=MAX_INTEGER).contains(&p.window_start)),
             ("window_end", window),
             ("content_cid", cid(&p.content_cid).is_ok()),
@@ -197,7 +200,11 @@ mod tests {
             let mut changed = serde_json::to_value(&signed).unwrap();
             changed["payload"][name] = match value {
                 Value::String(s) => json!(format!("{s}x")),
-                Value::Number(_) => json!(u64::from(name == "first_segment_index")),
+                Value::Number(_) => json!(if name == "first_segment_index" {
+                    u64::from(u32::MAX) + 1
+                } else {
+                    0
+                }),
                 _ => panic!("unexpected field {name}"),
             };
             refuse(canonical_bytes(&changed).unwrap(), name);
@@ -318,6 +325,10 @@ mod tests {
             ("window_start", edit(&base, |p| p.window_start = 2)),
             ("window_end", edit(&base, |p| p.window_end = 4)),
             ("nonce", edit(&base, |p| p.nonce = "ee".repeat(16))),
+            (
+                "first_segment_index",
+                edit(&base, |p| p.first_segment_index = 1),
+            ),
         ] {
             let signed = sign_with_seed([31; 32], altered.clone());
             let wire = canonical_bytes(&signed).unwrap();
@@ -353,7 +364,7 @@ mod tests {
             ("play_counter", edit(p0, |p| p.play_counter = 2)),
             (
                 "first_segment_index",
-                edit(p0, |p| p.first_segment_index = 1),
+                edit(p0, |p| p.first_segment_index = u64::from(u32::MAX) + 1),
             ),
             ("window_start", edit(p0, |p| p.window_start = 0)),
             ("window_end", edit(p0, |p| p.window_end = 1)),
