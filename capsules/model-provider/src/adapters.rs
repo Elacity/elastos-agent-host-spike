@@ -3844,6 +3844,9 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const FAKE_ENGINE_HANG_GUARD: Duration = Duration::from_secs(60);
+
+    #[cfg(unix)]
     fn fake_engine(
         label: &str,
         mode: &str,
@@ -3892,14 +3895,14 @@ mod tests {
                     threads: 1,
                     batch_threads: 1,
                     gpu_layers: 0,
-                    health_timeout_ms: 30_000,
-                    shutdown_timeout_ms: 5_000,
+                    health_timeout_ms: FAKE_ENGINE_HANG_GUARD.as_millis() as u64,
+                    shutdown_timeout_ms: 15_000,
                     enable_thinking: false,
                 },
                 requested_output_tokens: None,
             },
             offer: offer(),
-            deadline_ms: now_ms().saturating_add(30_000),
+            deadline_ms: now_ms().saturating_add(90_000),
             messages: vec![json!({"role": "user", "content": prompt})],
             cancel_rx,
             updates: update_tx,
@@ -3929,7 +3932,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn fake_engine_event(events: &std::path::Path, event: &str) {
-        let deadline = Instant::now() + crate::test_support::FIXTURE_EVENT_TIMEOUT;
+        let deadline = Instant::now() + FAKE_ENGINE_HANG_GUARD;
         while !std::fs::read_to_string(events)
             .unwrap_or_default()
             .lines()
@@ -3937,10 +3940,33 @@ mod tests {
         {
             assert!(
                 Instant::now() < deadline,
-                "missing fake engine event {event}"
+                "missing fake engine event {event}; recorded events: {}",
+                std::fs::read_to_string(events).unwrap_or_default()
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[cfg(unix)]
+    async fn run_until_event_then(
+        task: &mut LocalTextWorkerTask,
+        updates: &mut mpsc::Receiver<WorkerUpdate>,
+        events: &std::path::Path,
+        event: &str,
+        action: impl FnOnce(),
+    ) -> std::result::Result<ReconcileResult, AdapterFault> {
+        let mut run = std::pin::pin!(run_applied(task, updates));
+        tokio::select! {
+            result = &mut run => panic!(
+                "run finished before fake engine event {event}: {result:?}; recorded events: {}",
+                std::fs::read_to_string(events).unwrap_or_default(),
+            ),
+            () = fake_engine_event(events, event) => {},
+        }
+        action();
+        tokio::time::timeout(FAKE_ENGINE_HANG_GUARD, run)
+            .await
+            .expect("run did not stop within hang guard")
     }
 
     #[cfg(unix)]
@@ -3969,17 +3995,19 @@ mod tests {
                 MemoryPressure::Warning
             }
         }
+        CRITICAL.store(false, Ordering::SeqCst);
         let (engine, model, events) = fake_engine("generation", "healthy");
         let engines =
             LocalLlamaEngines::default().with_memory_pressure(pressure, Duration::from_millis(10));
         // The engine keeps streaming for "stall" until its client goes away.
         let (mut task, _cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
-        let (result, ()) = tokio::join!(run_applied(&mut task, &mut updates), async {
-            // Warning pressure let it load and start generating.
-            fake_engine_event(&events, "request:stall").await;
-            CRITICAL.store(true, Ordering::SeqCst);
-        });
+        // Warning pressure lets it load and enter generation before pressure rises.
+        let result =
+            run_until_event_then(&mut task, &mut updates, &events, "request:stall", || {
+                CRITICAL.store(true, Ordering::SeqCst);
+            })
+            .await;
         let error = result.unwrap_err().error;
         assert_eq!(error.class, ErrorClass::BackendFailed);
         assert_eq!(error.code, "model_memory_critical");
@@ -4007,6 +4035,7 @@ mod tests {
                 MemoryPressure::Warning
             }
         }
+        CRITICAL.store(false, Ordering::SeqCst);
         let completed = |result: std::result::Result<ReconcileResult, AdapterFault>| {
             matches!(
                 result,
@@ -4051,11 +4080,12 @@ mod tests {
         // settles as an exact local cancellation.
         let (mut task, cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
-        let (result, ()) = tokio::join!(run_applied(&mut task, &mut updates), async {
-            fake_engine_event(&events, "request:stall").await;
-            CRITICAL.store(true, Ordering::SeqCst);
-            cancel_tx.send(true).unwrap();
-        });
+        let result =
+            run_until_event_then(&mut task, &mut updates, &events, "request:stall", || {
+                CRITICAL.store(true, Ordering::SeqCst);
+                cancel_tx.send(true).unwrap();
+            })
+            .await;
         let result = result.unwrap();
         assert!(pure_local_stop_result(&result));
         assert!(matches!(
@@ -4099,7 +4129,7 @@ mod tests {
             }
             std::future::pending().await
         };
-        tokio::time::timeout(crate::test_support::FIXTURE_EVENT_TIMEOUT, async {
+        tokio::time::timeout(FAKE_ENGINE_HANG_GUARD, async {
             tokio::select! {
                 result = run_local_text_worker_inner(task) => result,
                 never = hold => never,
