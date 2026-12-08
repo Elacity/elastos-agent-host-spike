@@ -10,6 +10,10 @@ import {requireProductSmokePlaywright,productSmokeLaunchOptions} from './product
 import {fixtureView,states,fixtureArguments} from './wallet-connection-view-fixtures.mjs';
 import {windowTestOptions} from './lib/walletconnect-window-resources.mjs';
 const pictures=process.env.WALLET_ROUND3_PICTURES;
+// System marks Add busy (aria-busy) from the press until its account list is
+// redrawn, and renderAccounts moves the button into the wallets list. A click
+// before then can land on a button being moved and never reach Home.
+const ADD_READY='#account-list .system-signin-wallets #wallet-signin-add:not([aria-busy])';
 async function shot(page,name){if(pictures){await mkdir(pictures,{recursive:true});await page.evaluate(async()=>{await document.fonts.ready;await new Promise(requestAnimationFrame);});const bytes=await page.screenshot({path:join(pictures,name+'.png'),animations:'disabled'});await writeFile(join(pictures,name+'.json'),JSON.stringify({head:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),tree:execFileSync('git',['rev-parse','HEAD^{tree}'],{encoding:'utf8'}).trim(),clean:!execFileSync('git',['status','--porcelain'],{encoding:'utf8'}).trim(),viewport:page.viewportSize(),sha256:createHash('sha256').update(bytes).digest('hex')},null,2));}}
 for(const width of [1280,390])test(`round3 pointer Choose survives a focus refresh at ${width}`,{timeout:30000},async()=>{
  const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});
@@ -17,7 +21,7 @@ for(const width of [1280,390])test(`round3 pointer Choose survives a focus refre
  const page=await context.newPage();page.setDefaultTimeout(5000);f.state.methods=[];
  try {
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
-  const system=page.frameLocator('iframe[title=system]');await system.getByRole('button',{name:'Add wallet',exact:true}).click();
+  const system=page.frameLocator('iframe[title=system]');await system.locator(ADD_READY).waitFor();await system.getByRole('button',{name:'Add wallet',exact:true}).click();
   const choose=page.locator('.signin-dialog .connection-option').filter({hasText:'MetaMask'});await choose.waitFor();await choose.evaluate(node=>window.round3Choose=node);
   await page.bringToFront();await page.evaluate(()=>document.fonts.ready);const box=await choose.boundingBox();await page.mouse.move(box.x+box.width/2,box.y+box.height/2);await page.mouse.down();
   await system.locator('body').evaluate(()=>window.dispatchEvent(new Event('focus')));
@@ -114,7 +118,7 @@ for(const width of [1280,390])for(const status of [403,409])test(`round3 ${statu
  await page.route('**/api/auth/wallet-methods/complete',route=>refuse?route.fulfill({status,json:{error:'wallet_signin_refused'}}):route.continue());
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());const system=page.frameLocator('iframe[title=system]'),wallet=page;
-  await system.getByRole('button',{name:'Add wallet',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();await wallet.locator('.connection-option').filter({hasText:'MetaMask'}).click();await wallet.getByRole('button',{name:'Sign message',exact:true}).click();await wallet.getByRole('button',{name:'Approve with passkey',exact:true}).click();
+  await system.locator(ADD_READY).waitFor();await system.getByRole('button',{name:'Add wallet',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();await wallet.locator('.connection-option').filter({hasText:'MetaMask'}).click();await wallet.getByRole('button',{name:'Sign message',exact:true}).click();await wallet.getByRole('button',{name:'Approve with passkey',exact:true}).click();
   await wallet.locator('.signin-dialog[data-state=error]').waitFor();const text=await wallet.locator('.signin-dialog').innerText();assert.match(text,/Home could not/);assert.doesNotMatch(text,/Check again/);assert(f.state.calls.some(c=>c.path.endsWith('/cancel')));await shot(page,`refusal-${status}-${width}`);
   refuse=false;await wallet.getByRole('button',{name:'Try again',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();await wallet.locator('.connection-option').filter({hasText:'MetaMask'}).click();await wallet.getByRole('button',{name:'Sign message',exact:true}).click();await wallet.getByRole('button',{name:'Approve with passkey',exact:true}).click();await system.locator('[data-wallet-method]').filter({hasText:'MetaMask'}).waitFor();assert.equal(f.state.methods.length,1);
  }finally{await context.close();await browser.close();await f.close();}
@@ -125,7 +129,7 @@ for(const width of [1280,390])test(`round3 a second Add brings the unknown chang
  await page.route('**/api/auth/wallet-methods/complete',route=>route.abort('failed'));
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());const system=page.frameLocator('iframe[title=system]'),wallet=page;
-  await system.getByRole('button',{name:'Add wallet',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();await wallet.locator('.connection-option').filter({hasText:'MetaMask'}).click();await wallet.getByRole('button',{name:'Sign message',exact:true}).click();await wallet.getByRole('button',{name:'Approve with passkey',exact:true}).click();await wallet.locator('.signin-dialog[data-state=unknown]').waitFor();
+  await system.locator(ADD_READY).waitFor();await system.getByRole('button',{name:'Add wallet',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();await wallet.locator('.connection-option').filter({hasText:'MetaMask'}).click();await wallet.getByRole('button',{name:'Sign message',exact:true}).click();await wallet.getByRole('button',{name:'Approve with passkey',exact:true}).click();await wallet.locator('.signin-dialog[data-state=unknown]').waitFor();
   await page.locator('#show-system').evaluate(el=>el.click());await system.getByRole('button',{name:'Add wallet',exact:true}).evaluate(el=>el.click());await wallet.getByRole('button',{name:'Check again',exact:true}).waitFor();assert.equal(await page.locator('.signin-dialog').isVisible(),true);assert.equal(f.state.calls.filter(c=>c.path.endsWith('/wallet-methods/complete')).length,0,'lost transport sends no replacement proof');await shot(page,`unknown-second-add-${width}`);
  }finally{await context.close();await browser.close();await f.close();}
 });

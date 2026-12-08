@@ -145,6 +145,7 @@ import ctypes
 import fcntl
 import gzip
 import hashlib
+import http.client
 import http.server
 import io
 import json
@@ -1683,6 +1684,7 @@ def cli_verify_setup_support(root, manifest, home_path):
 # its maintainer-signed release by CID and SHA-256; pin-previous-release moves it.
 CLI_PREVIOUS_PIN = Path(__file__).with_name("update-hop-previous-release.json")
 CLI_PREVIOUS_ORIGIN = "https://elastos.elacitylabs.com"
+CLI_PREVIOUS_ASSETS_ORIGIN = "https://github.com/elastos/elastos-runtime/releases/download"
 # The Home profile the journey installs, plus custody, which a release lists outside it (#238).
 CLI_PREVIOUS_COMPONENTS = (*CLI_SETUP_COMPONENTS, "custody-provider")
 
@@ -1767,11 +1769,58 @@ def cli_previous_release(path, pin):
     return payload
 
 
+def cli_url_bytes(url, limit, item=None):
+    """Read bounded bytes through at most five redirects, preserving HTTPS."""
+    label = item or url
+    bound = f"previous release download {label} exceeds its {limit}-byte bound"
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    previous_scheme = None
+    for hop in range(6):
+        parsed = urllib.parse.urlsplit(url)
+        loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+        need(parsed.hostname and parsed.username is None and parsed.password is None
+             and (parsed.scheme == "https" or (parsed.scheme == "http" and loopback))
+             and not (previous_scheme == "https" and parsed.scheme != "https"),
+             "previous release download requires HTTPS or loopback HTTP without a downgrade")
+        handlers = [NoRedirect()]
+        if loopback:
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        request = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+        try:
+            try:
+                response = opener.open(request, timeout=300)
+            except urllib.error.HTTPError as error:
+                error.close()
+                if error.code not in (301, 302, 303, 307, 308):
+                    raise
+                need(hop < 5, "previous release download exceeds five redirects")
+                location = error.headers.get("Location")
+                need(location, "previous release redirect lacks a target")
+                previous_scheme = parsed.scheme
+                url = urllib.parse.urljoin(url, location)
+                continue
+            with response:
+                need(response.status == 200 and response.headers.get("Content-Encoding", "identity") == "identity",
+                     "previous release download requires unencoded HTTP 200")
+                length = response.headers.get("Content-Length")
+                if length is not None:
+                    need(re.fullmatch(r"[0-9]+", length), "previous release download has invalid Content-Length")
+                    need(int(length) <= limit, bound)
+                raw = response.read(limit + 1)
+                need(len(raw) <= limit, bound)
+                need(length is None or len(raw) == int(length), "previous release download " + label + " is truncated")
+            return raw
+        except http.client.HTTPException as error:
+            raise ValueError("previous release download " + label + " failed: " + str(error)) from error
+
+
 def cli_origin_bytes(path, limit):
-    with urllib.request.urlopen(CLI_PREVIOUS_ORIGIN + path, timeout=300) as response:
-        raw = response.read(limit + 1)
-    need(len(raw) <= limit, "previous release download exceeds its bound")
-    return raw
+    return cli_url_bytes(CLI_PREVIOUS_ORIGIN + path, limit, item=path)
 
 
 def cli_pin_previous_release(path=None):
@@ -2013,7 +2062,7 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
     release_platform = cli_host_platform()
     receipt = {"schema": "elastos.update-hop.previous-release-fetch/v1", "pin": pin, "downloaded": [], "cached": []}
 
-    def fetch(cid, sha256, size, name, fallback_path=None):
+    def fetch(cid, sha256, size, name, asset_name=None, fallback_path=None):
         # The release metadata is bound by its pinned hash; signed artifacts also by size.
         cached = cache / sha256
         if cached.is_file() and not cached.is_symlink() and digest(cached) == sha256:
@@ -2022,14 +2071,26 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
             try:
                 raw = cli_origin_bytes("/ipfs/" + cid, size or 1024 * 1024)
             except urllib.error.HTTPError as error:
-                # /ipfs/ enforces MAX_GATEWAY_FILE_SIZE (100 MiB); binaries above that are served at /artifacts/.
-                if error.code != 404 or not fallback_path:
+                error.close()
+                # The seed's IPFS gateway caps files at 100 MiB. GitHub binds the URL to the pinned version.
+                if error.code != 404 or not asset_name:
                     raise
-                raw = cli_origin_bytes(fallback_path, size or 1024 * 1024)
+                try:
+                    raw = cli_url_bytes(f"{CLI_PREVIOUS_ASSETS_ORIGIN}/v{release['version']}/{asset_name}",
+                                        size or 1024 * 1024, item=asset_name)
+                except urllib.error.HTTPError as asset_error:
+                    asset_error.close()
+                    # Canary releases can lack a GitHub tag. The seed bytes still need the signed size and hash.
+                    if asset_error.code != 404 or not fallback_path:
+                        raise
+                    raw = cli_origin_bytes(fallback_path, size or 1024 * 1024)
             need(size in (None, len(raw)) and hashlib.sha256(raw).hexdigest() == sha256, name + " differs from its signed hash")
             partial = cache / (sha256 + ".partial")
-            partial.write_bytes(raw)
-            os.replace(partial, cached)
+            try:
+                partial.write_bytes(raw)
+                os.replace(partial, cached)
+            finally:
+                partial.unlink(missing_ok=True)
             receipt["downloaded"].append(name)
         target = cli_path(output, name)
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2048,7 +2109,7 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
     need(release_platform in release["platforms"], "previous release has no build for this host")
     artifacts = release["platforms"][release_platform]
     fetch(artifacts["binary"]["cid"], artifacts["binary"]["sha256"], artifacts["binary"]["size"],
-          "elastos", fallback_path="/artifacts/elastos-" + release_platform)
+          "elastos", asset_name="elastos-" + release_platform, fallback_path="/artifacts/elastos-" + release_platform)
     fetch(artifacts["components"]["cid"], artifacts["components"]["sha256"], artifacts["components"]["size"],
           "components.json")
     return cli_previous_layout(output, release, cli_component_platform(release_platform), artifact, executable, receipt,

@@ -677,7 +677,7 @@ fn cargo(dir: &Path) -> anyhow::Result<Command> {
 /// joined the way Cargo reads `CARGO_ENCODED_RUSTFLAGS`.
 #[cfg(test)]
 fn remap_rustflags() -> anyhow::Result<(String, RemapPaths)> {
-    remap_rustflags_at(&std::env::current_dir()?)
+    remap_rustflags_at(Path::new(env!("CARGO_MANIFEST_DIR")))
 }
 
 fn remap_rustflags_at(dir: &Path) -> anyhow::Result<(String, RemapPaths)> {
@@ -1032,13 +1032,14 @@ fn lexical_normal(path: &Path) -> PathBuf {
 
 /// The compiler sysroot at capsule-build time.
 fn rustc_sysroot(dir: &Path) -> anyhow::Result<String> {
+    let dir = dir.canonicalize()?;
     let home = home_folder()?;
-    let pinned = prepare::find_toolchain_file(dir)?;
+    let pinned = prepare::find_toolchain_file(&dir)?;
     let run = |args: &[&str]| -> anyhow::Result<std::process::Output> {
         let mut command = std::process::Command::new("rustc");
         command
             .args(args)
-            .current_dir(dir)
+            .current_dir(&dir)
             .env("HOME", &home)
             .env("RUSTUP_AUTO_INSTALL", "0")
             .env_remove("RUSTC")
@@ -1603,6 +1604,37 @@ else:
     }
 
     #[test]
+    #[cfg(unix)]
+    fn compiler_probe_survives_deleted_process_cwd() {
+        const CHILD: &str = "AP5_DELETED_CWD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "build_cmd::tests::compiler_probe_survives_deleted_process_cwd",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let original = std::env::current_dir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(cwd.path()).unwrap();
+        drop(cwd);
+        let result = super::remap_rustflags();
+        std::env::set_current_dir(original).unwrap();
+        result.expect("the compiler probe owns an existing working directory");
+    }
+
+    #[test]
     fn cargo_clears_ambient_compiler_controls() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1616,7 +1648,7 @@ else:
             .any(|(name, value)| name == "RUSTUP_TOOLCHAIN"
                 && value == Some(std::ffi::OsStr::new("1.95.0"))));
 
-        let command = super::cargo(Path::new(".")).unwrap();
+        let command = super::cargo(root.path()).unwrap();
         assert!(command.get_envs().any(|(name, value)| name == "HOME"
             && value.is_some_and(|value| Path::new(value).is_absolute())));
         for key in [
@@ -1645,7 +1677,7 @@ else:
         std::fs::create_dir_all(checkout.join("dep")).unwrap();
         let alias = root.path().join("alias");
         std::os::unix::fs::symlink(&checkout, &alias).unwrap();
-        let (initial, paths) = super::remap_rustflags().unwrap();
+        let (initial, paths) = super::remap_rustflags_at(&checkout).unwrap();
         let (flags, paths) =
             super::remap_local_roots(initial, paths, &[alias.join("app"), checkout.join("dep")])
                 .unwrap();
@@ -2321,10 +2353,12 @@ fail("unexpected cargo command " + command)
 
     #[test]
     fn remap_rustflags_refuses_by_name_when_home_and_account_home_are_missing() {
-        let err =
-            super::remap_rustflags_with(|| super::home_folder_with(None, || None), Path::new("."))
-                .unwrap_err()
-                .to_string();
+        let err = super::remap_rustflags_with(
+            || super::home_folder_with(None, || None),
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(
             err,
             "HOME is unset; refusing to build a capsule that could embed a home path"

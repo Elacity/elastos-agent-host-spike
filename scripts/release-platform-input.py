@@ -761,6 +761,183 @@ def source_identity(commit, tree, env=None):
             "lockfiles": {p: digest(SOURCE_ROOT / p) for p in locks}}
 
 
+UNIVERSAL_SCHEMA = "elastos.release-universal-components/v1"
+COMPONENT_HEADER = b"\x00asm\x0d\x00\x01\x00"
+
+
+def universal_path(value):
+    if (not isinstance(value, str) or "\\" in value
+            or any(part in {"", ".", ".."} for part in value.split("/"))):
+        raise ValueError("unsafe universal component path")
+    return value
+
+
+def discover_universal_components():
+    external = json.loads((SOURCE_ROOT / "components.json").read_bytes())["external"]
+    result = {}
+    for name, item in sorted(external.items()):
+        if "*" not in item.get("platforms", {}):
+            continue
+        universal_path(name)
+        path = SOURCE_ROOT / "capsules" / name / "capsule.json"
+        if not path.exists():
+            continue
+        manifest = json.loads(path.read_bytes())
+        if manifest.get("runtime_abi") != "elastos.component/v1":
+            continue
+        result[name] = {key: manifest[key] for key in ("entrypoint", "bus_contract", "wit_world_sha256")}
+        universal_path(result[name]["entrypoint"])
+    if not result:
+        raise ValueError("no compiled universal components in source")
+    return result
+
+
+def open_universal_directory(root, path=None):
+    """Open the bundle root and each directory inside it down to path without following links.
+
+    Only the root's existing parent is resolved, once, so system ancestor links such as
+    macOS /tmp and /var work while the bundle directory and its interior stay link-free."""
+    root = Path(os.path.abspath(root))
+    relative = Path(os.path.abspath(root if path is None else path)).relative_to(root).parts
+    if not root.name:
+        raise ValueError("universal component root must be a named directory")
+    fd = os.open(os.path.realpath(root.parent), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in (root.name, *relative):
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def read_universal_file(path, ceiling, root):
+    """Open each directory below root's parent and the file without following links, even on swaps."""
+    fd = open_universal_directory(root, path.parent)
+    try:
+        child = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(child, "rb") as reader:
+            info = os.fstat(reader.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= ceiling:
+                raise ValueError("universal component file size or type refused")
+            data = reader.read(ceiling + 1)
+            if len(data) != info.st_size:
+                raise ValueError("universal component changed during read")
+            return data
+    finally:
+        os.close(fd)
+
+
+def universal_file_inventory(root, expected):
+    directories = {str(parent) for name in expected for parent in PurePosixPath(name).parents
+                   if str(parent) != "."}
+    actual = set()
+    def visit(fd, prefix=""):
+        for name in os.listdir(fd):
+            relative = prefix + name
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode) and relative in directories:
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    visit(child, relative + "/")
+                finally:
+                    os.close(child)
+            elif stat.S_ISREG(info.st_mode) and relative in expected:
+                actual.add(relative)
+            else:
+                raise ValueError("universal component input contains an unexpected path or symlink")
+    fd = open_universal_directory(root)
+    try:
+        visit(fd)
+    finally:
+        os.close(fd)
+    return actual
+
+
+def check_universal_component(data, record):
+    if (type(record.get("size")) is not int or not 0 < record["size"] <= WHOLE_CONTENT_CEILING
+            or len(data) != record["size"] or not data.startswith(COMPONENT_HEADER)
+            or hashlib.sha256(data).hexdigest() != record.get("sha256")):
+        raise ValueError("universal component bytes refused")
+
+
+def build_universal_components(args):
+    source = source_identity(args.source_commit, args.source_tree)
+    components = discover_universal_components()
+    args.output.mkdir(mode=0o700)
+    try:
+        records = {}
+        for name, contract in components.items():
+            capsule = SOURCE_ROOT / "capsules" / name
+            binary = capsule / contract["entrypoint"]
+            if binary.exists() or binary.is_symlink():
+                raise ValueError("universal build requires an absent component output")
+            try:
+                if contract["bus_contract"] == "elastos:bus@2.0.0":
+                    run(str(args.runtime.resolve()), "build-capsule", str(capsule))
+                elif contract["bus_contract"] == "elastos:bus@v1":
+                    run(str(SCRIPT_ROOT / "build-component-capsule.sh"), str(capsule))
+                else:
+                    raise ValueError("unsupported universal bus contract")
+                data = read_universal_file(binary, WHOLE_CONTENT_CEILING, capsule)
+            finally:
+                binary.unlink(missing_ok=True)
+            record = {**contract, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            check_universal_component(data, record)
+            dest = args.output / name / contract["entrypoint"]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("xb") as writer:
+                writer.write(data)
+            records[name] = record
+        if source_identity(args.source_commit, args.source_tree) != source:
+            raise ValueError("universal build source changed")
+        manifest = {"schema": UNIVERSAL_SCHEMA, "source": source, "rustc": run("rustc", "--version"),
+                    "host": host_platform.system() + "/" + host_platform.machine(), "components": records}
+        data = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        with (args.output / "universal-components.json").open("xb") as writer:
+            writer.write(data)
+        print(hashlib.sha256(data).hexdigest())
+    except Exception:
+        shutil.rmtree(args.output)
+        raise
+
+
+def stage_universal_components(args):
+    source = source_identity(args.source_commit, args.source_tree)
+    components = discover_universal_components()
+    data = read_universal_file(args.input / "universal-components.json", 1024 * 1024, args.input)
+    if not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or hashlib.sha256(data).hexdigest() != args.sha256:
+        raise ValueError("universal manifest SHA-256 differs from job output")
+    manifest = json.loads(data)
+    if (type(manifest) is not dict or type(manifest.get("components")) is not dict
+            or manifest.get("schema") != UNIVERSAL_SCHEMA or manifest.get("source") != source
+            or manifest.get("rustc") != run("rustc", "--version")
+            or set(manifest.get("components", {})) != set(components)):
+        raise ValueError("universal manifest identity refused")
+    expected = {"universal-components.json"} | {
+        name + "/" + contract["entrypoint"] for name, contract in components.items()}
+    if universal_file_inventory(args.input, expected) != expected:
+        raise ValueError("universal component file inventory differs from manifest")
+    args.output.mkdir(mode=0o700)
+    try:
+        for name, contract in components.items():
+            record = manifest["components"][name]
+            if type(record) is not dict or any(record.get(key) != value for key, value in contract.items()):
+                raise ValueError("universal component contract differs from source")
+            data = read_universal_file(args.input / name / contract["entrypoint"], WHOLE_CONTENT_CEILING, args.input)
+            check_universal_component(data, record)
+            dest = args.output / name / contract["entrypoint"]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("xb") as writer:
+                writer.write(data)
+            check_universal_component(read_universal_file(dest, WHOLE_CONTENT_CEILING, args.output), record)
+    except Exception:
+        shutil.rmtree(args.output)
+        raise
+
+
 def relay_identity(origin, pins):
     if (not isinstance(origin, str) or not isinstance(pins, list) or not 1 <= len(pins) <= 2
             or any(not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", pin) for pin in pins)):
@@ -1439,6 +1616,16 @@ def signing_input(stage, cids_path, stamps_path, channel, output,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("build-universal-components", "stage-universal-components"):
+        universal = commands.add_parser(name)
+        for field in ("source-commit", "source-tree"):
+            universal.add_argument("--" + field, required=True)
+        universal.add_argument("--output", type=Path, required=True)
+        if name == "build-universal-components":
+            universal.add_argument("--runtime", type=Path, required=True)
+        else:
+            universal.add_argument("--input", type=Path, required=True)
+            universal.add_argument("--sha256", required=True)
     browser = commands.add_parser("stage-browser-image", help="admit an operator-built, hash-pinned local image package")
     browser.add_argument("--root", type=Path, required=True)
     browser.add_argument("--platform", choices=PLATFORMS, required=True)
@@ -1487,7 +1674,11 @@ def main():
                              help="admit exactly this one native input instead of all release platforms")
     args = parser.parse_args()
     try:
-        if args.command == "stage-browser-image":
+        if args.command == "build-universal-components":
+            build_universal_components(args)
+        elif args.command == "stage-universal-components":
+            stage_universal_components(args)
+        elif args.command == "stage-browser-image":
             stage_browser_image(args)
         elif args.command == "record":
             record(args)

@@ -63,7 +63,14 @@ for (const summaryFails of [false, true]) {
     await page.goto(`${server.baseUrl}/fixture?settings=security`);
     const frame = page.frameLocator('#system-frame');
     await frame.locator('#recovery-profile-setup').waitFor({ state: 'visible' });
+    // refreshRecoveryStatus() sets this status and label, then moves focus to
+    // the Profile name in the same task (focusRequestedSettingsAction). A fill
+    // before that lost its text to the Profile name under load, so the export
+    // carried no password and the fixture refused it: no download.
+    await frame.locator('[data-field="recovery-status"]', { hasText: 'Finish setup' }).waitFor();
+    await frame.locator('#recovery-download', { hasText: 'Create Profile and save kit' }).waitFor();
     await frame.locator('#recovery-password').fill('fixture password');
+    assert.equal(await frame.locator('#recovery-password').inputValue(), 'fixture password');
     const download = page.waitForEvent('download');
     await frame.locator('#recovery-download').click();
     await download;
@@ -81,6 +88,10 @@ for (const summaryFails of [false, true]) {
       await note.scrollIntoViewIfNeeded();
       await page.screenshot({ path: `${process.env.PRODUCT_FAULT_PICTURES}/99-recovery-phone-${summaryFails ? 'summary-unavailable' : 'ready'}.png` });
     }
+    assert.deepEqual(server.requestFailures, [], 'the fixture accepted every request');
+  } catch (error) {
+    if (server.requestFailures.length) error.message += `\nfixture request failures: ${JSON.stringify(server.requestFailures)}`;
+    throw error;
   } finally { await browser.close(); await server.close(); }
 });
 }
