@@ -1269,7 +1269,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_linux",
-            "verify_at_spawn()",
+            "verify_at_spawn_blocking()",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1284,7 +1284,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_with_engine_bundle",
-            "verify_at_spawn()",
+            "verify_at_spawn_blocking()",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1299,7 +1299,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_owned_helpers",
-            "verify_at_spawn()",
+            "verify_at_spawn_blocking()",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1314,7 +1314,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_timeouts",
-            "verify_at_spawn()",
+            "verify_at_spawn_blocking()",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1404,6 +1404,16 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "elastos-server/src/server_infra.rs",
             "spawn_browser_local_exit",
             "prepared.configure_command(&mut command)",
+        ),
+        (
+            "elastos-runtime/src/provider/checked_executable.rs",
+            "verify_at_spawn_blocking",
+            ".verify_at_spawn()",
+        ),
+        (
+            "elastos-runtime/src/provider/checked_executable.rs",
+            "verify_at_spawn_blocking",
+            "tokio::task::spawn_blocking(",
         ),
     ] {
         let text = &sources[file];

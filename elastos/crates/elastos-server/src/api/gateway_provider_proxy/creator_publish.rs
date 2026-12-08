@@ -756,6 +756,7 @@ pub(super) async fn gateway_provider_proxy_inner(
             || op == "unfinished_protections"
             || op == "discard_protection"
             || op == "buy"
+            || op == "open_viewer"
             || op == "buy_offer"
             || op == "download_owned_copy"
         {
@@ -2955,10 +2956,10 @@ fn runtime_custody_portable_package_digest(
 /// question asked fresh is the one that must be: whether the chain says this
 /// wallet has access now.
 ///
-/// Authority-free on purpose. The proxy denies protected viewer operations a
-/// Wallet authority, and this respects that: it reads the principal's own
-/// durable state and asks one read-only chain question. It signs nothing, opens
-/// no approval and moves no funds.
+/// This repair reads the principal's own durable state and asks one read-only
+/// chain question. `open_viewer` carries verified launch Wallet authority for
+/// bundle pinning; `read_viewer` and `close_viewer` carry their session binding.
+/// The repair completes through these read-only inputs.
 ///
 /// Silent and best effort. A creator opening their asset should not be shown
 /// the repair, and a mint whose copy cannot be restored yet is simply not

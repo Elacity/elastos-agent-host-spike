@@ -57,6 +57,8 @@ use crate::protected_content_runtime::{
 // Unix only, like the composition journal fixture the tests use.
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, unix))]
+pub(crate) use tests::play_receipt_pool_fixture;
 
 /// A viewer's handle, as the viewer record keeps it.
 pub(crate) type PoolViewerHandle = [u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1];
