@@ -1001,16 +1001,19 @@ fn build_for_arch(
 }
 
 /// Each declared helper executable is one exact file rule, added from a
-/// descriptor held at this check. A name swapped later is not the rule.
-#[cfg(target_os = "linux")]
+/// descriptor held at this check. A name swapped later is not the rule. A
+/// helper is static or uses the provider's planned loader; a static provider,
+/// such as the static-musl release, plans none.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn bind_helpers(plan: &mut Plan, helpers: &[PathBuf]) -> Result<(), String> {
     for helper in helpers {
-        let flags = libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-        let lost = format!(
-            "child start refused: {} could not be held",
-            helper.display()
-        );
-        let held = hold_if(helper, flags, false).ok_or(lost)?;
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        let named = |why: &str| format!("child start refused: {} {why}", helper.display());
+        let held = hold_if(helper, flags, false).ok_or_else(|| named("could not be held"))?;
+        let loader = interpreter_of(held.as_raw_fd()).map_err(|error| named(&error))?;
+        if loader != Interpreter::Static && loader != planned_interpreter()? {
+            return Err(named(&format!("needs a {loader:?} loader the plan lacks")));
+        }
         plan.rules
             .push(PathRule("HELPER_EXECUTABLE", helper.clone(), BINARY));
         plan.file_pins.push(None);
@@ -2238,6 +2241,68 @@ mod tests {
             err.contains("provider start is refused: interpreter"),
             "{err}"
         );
+    }
+
+    /// SEC-CON slice 6: a declared helper is static or uses the provider's own
+    /// planned loader. A static provider (the static-musl release) plans no
+    /// loader, so a dynamically linked helper refuses by name before fork.
+    #[cfg(unix)]
+    #[test]
+    fn a_declared_helper_needing_a_loader_the_plan_lacks_refuses_by_name() {
+        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let arch = LoaderArch::host();
+        let (glibc, musl) = (
+            format!("/lib/{}", loader_name(arch)),
+            format!("/lib/{}", musl_loader_name(arch)),
+        );
+        let write = |name: &str, interp: Option<&str>| {
+            let mut elf = elf_file(interp);
+            elf.seek(SeekFrom::Start(0)).unwrap();
+            let path = dir.path().join(name);
+            std::io::copy(&mut elf, &mut std::fs::File::create(&path).unwrap()).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let static_helper = write("static", None);
+        let glibc_helper = write("glibc", Some(&glibc));
+        let musl_helper = write("musl", Some(&musl));
+        let static_provider = elf_file(None);
+        let glibc_provider = elf_file(Some(&glibc));
+        let bindings = Bindings {
+            storage_root: PathBuf::from("/provider/static"),
+            provider_executable: PathBuf::from("/bin/static-helper"),
+            storage_dev: 1,
+            storage_ino: 2,
+        };
+        let admitted = super::super::rights::admit_runtime_grant(RuntimeProviderId::Did);
+        let mut plan = with_interpreter_fd(static_provider.as_raw_fd(), || {
+            build(RuntimeProviderId::Did, &admitted, &bindings, 5).unwrap()
+        });
+        for (provider, helper, fits) in [
+            (&static_provider, &static_helper, true),
+            (&static_provider, &glibc_helper, false),
+            (&static_provider, &musl_helper, false),
+            (&glibc_provider, &static_helper, true),
+            (&glibc_provider, &glibc_helper, true),
+            (&glibc_provider, &musl_helper, false),
+        ] {
+            let rules = plan.rules.len();
+            let result = with_interpreter_fd(provider.as_raw_fd(), || {
+                bind_helpers(&mut plan, std::slice::from_ref(helper))
+            });
+            let name = helper.display().to_string();
+            if fits {
+                result.unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert_eq!(plan.rules.len(), rules + 1);
+                assert_eq!(&plan.rules[rules].1, helper);
+            } else {
+                let error = result.expect_err(&name);
+                assert!(error.contains(&name) && error.contains("loader"), "{error}");
+                assert_eq!(plan.rules.len(), rules, "{name}");
+            }
+        }
     }
 
     /// A soname is required only when the executable names it in `DT_NEEDED`.

@@ -10,7 +10,9 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 
 /// Helper executables and TCP ports a child may use beyond its admitted rows,
-/// from the provider's declaration. Both OS arms refuse every other one.
+/// from the provider's declaration. Both OS arms refuse every other one. A
+/// TCP port is macOS only (Seatbelt `localhost`): Linux Landlock binds a port,
+/// not an address, so Linux refuses one until a loopback-only network namespace.
 #[derive(Default)]
 pub struct Declared {
     pub(super) helpers: Vec<PathBuf>,
@@ -26,6 +28,9 @@ impl Declared {
         let bounded = self.helpers.len() <= 8 && self.tcp_connect.len() <= 8;
         if (!exec && !self.helpers.is_empty()) || !bounded || self.tcp_connect.contains(&0) {
             return Err("child start refused: at most 8 helpers under bound-executable and 8 nonzero TCP ports".into());
+        }
+        if !cfg!(target_os = "macos") && !self.tcp_connect.is_empty() {
+            return Err("child start refused: a declared TCP port needs a loopback-only network namespace on Linux".into());
         }
         for helper in &self.helpers {
             let exact = helper.is_absolute()
@@ -783,8 +788,8 @@ int main(int argc, char **argv) {
     }
 
     /// The bindings probe, an exact helper and its sibling in one directory,
-    /// and two listening loopback ports. Only the helper and the first port
-    /// are declared.
+    /// and two listening loopback ports. Only the helper and, on macOS, the
+    /// first port are declared.
     fn declared_spec(fixture: &Fixture) -> (ChildSpec<'_>, Vec<std::net::TcpListener>) {
         use std::os::unix::ffi::OsStrExt;
         let base = fixture.root.parent().unwrap();
@@ -834,9 +839,16 @@ int main(int argc, char **argv) {
         .iter()
         .map(|arg| CString::new(arg.as_os_str().as_bytes()).unwrap())
         .collect();
+        // Linux refuses any TCP declaration until a loopback-only network
+        // namespace exists, so there the probe's two ports are both refused.
+        let tcp_connect = if cfg!(target_os = "macos") {
+            vec![ports[0]]
+        } else {
+            Vec::new()
+        };
         spec.declared = Declared {
             helpers: vec![helper],
-            tcp_connect: vec![ports[0]],
+            tcp_connect,
         };
         (spec, listeners)
     }
@@ -874,21 +886,21 @@ int main(int argc, char **argv) {
     }
 
     /// SEC-CON slice 6 acceptance. The declared helper runs and its sibling
-    /// in the same directory does not; the declared TCP port connects and
-    /// another loopback port is refused. Seatbelt refuses with EPERM;
-    /// Landlock and seccomp refuse with EACCES.
+    /// in the same directory does not. On macOS the declared TCP port
+    /// connects and another loopback port is refused (Seatbelt, EPERM); on
+    /// Linux no port is declared and seccomp refuses both (EACCES).
     #[tokio::test]
     async fn only_the_declared_helper_and_tcp_port_work() {
         let fixture = Fixture::new();
         let (spec, _listeners) = declared_spec(&fixture);
         let mut child = start(spec).unwrap();
         #[cfg(target_os = "macos")]
-        let refused = libc::EPERM;
+        let (refused, declared) = (libc::EPERM, 0);
         #[cfg(not(target_os = "macos"))]
-        let refused = libc::EACCES;
+        let (refused, declared) = (libc::EACCES, libc::EACCES);
         assert_eq!(
             probe_line(&child.from_child),
-            format!("declared:0 other:{refused}")
+            format!("declared:{declared} other:{refused}")
         );
         std::fs::File::from(child.to_child.try_clone().unwrap())
             .write_all(b"x")
@@ -910,23 +922,59 @@ int main(int argc, char **argv) {
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     }
 
-    /// A declaration that is not exact refuses before any process exists:
-    /// every stdio end is closed and no payload holds one.
+    /// A declaration that is not exact refuses before any process exists,
+    /// by the guard named for that case: every stdio end is closed and no
+    /// payload holds one.
     #[tokio::test]
     async fn an_inexact_declaration_starts_no_payload() {
         type Change = fn(&mut ChildSpec<'_>, &Path);
-        let cases: [(&str, Change); 5] = [
-            ("symlink helper", |spec, bin| {
+        const INEXACT: &str = "is not one exact executable file";
+        const BOUNDS: &str = "at most 8 helpers under bound-executable";
+        fn copy(bin: &Path, name: &str) -> PathBuf {
+            std::fs::copy(bin.join("helper"), bin.join(name)).unwrap();
+            bin.join(name)
+        }
+        let cases: [(&str, &str, Change); 13] = [
+            ("symlink helper", INEXACT, |spec, bin| {
                 std::os::unix::fs::symlink(bin.join("helper"), bin.join("link")).unwrap();
                 spec.declared.helpers = vec![bin.join("link")];
             }),
-            ("directory helper", |spec, bin| {
+            ("symlinked parent", INEXACT, |spec, bin| {
+                let link = bin.with_file_name("binlink");
+                std::os::unix::fs::symlink(bin, &link).unwrap();
+                spec.declared.helpers = vec![link.join("helper")];
+            }),
+            ("dot-dot helper", INEXACT, |spec, bin| {
+                spec.declared.helpers = vec![bin.join("..").join("bin").join("helper")];
+            }),
+            ("directory helper", INEXACT, |spec, bin| {
                 spec.declared.helpers = vec![bin.to_path_buf()];
             }),
-            ("relative helper", |spec, _| {
+            ("relative helper", INEXACT, |spec, _| {
                 spec.declared.helpers = vec![PathBuf::from("bin/helper")];
             }),
-            ("helper without the exec row", |spec, _| {
+            ("quote in a helper name", INEXACT, |spec, bin| {
+                spec.declared.helpers = vec![copy(bin, "he\"lper")];
+            }),
+            ("backslash in a helper name", INEXACT, |spec, bin| {
+                spec.declared.helpers = vec![copy(bin, "he\\lper")];
+            }),
+            ("newline in a helper name", INEXACT, |spec, bin| {
+                spec.declared.helpers = vec![copy(bin, "he\nlper")];
+            }),
+            ("helper without an execute bit", INEXACT, |spec, bin| {
+                use std::os::unix::fs::PermissionsExt;
+                let plain = copy(bin, "plain");
+                std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+                spec.declared.helpers = vec![plain];
+            }),
+            ("nine helpers", BOUNDS, |spec, bin| {
+                spec.declared.helpers = vec![bin.join("helper"); 9];
+            }),
+            ("nine ports", BOUNDS, |spec, _| {
+                spec.declared.tcp_connect = vec![1; 9];
+            }),
+            ("helper without the exec row", BOUNDS, |spec, _| {
                 let mut authority =
                     super::super::rights::explicit_runtime_grant(RuntimeProviderId::Did);
                 authority.rights.retain(|right| right.id == "storage");
@@ -937,11 +985,11 @@ int main(int argc, char **argv) {
                 )
                 .unwrap();
             }),
-            ("port zero", |spec, _| {
+            ("port zero", BOUNDS, |spec, _| {
                 spec.declared.tcp_connect = vec![0];
             }),
         ];
-        for (case, change) in cases {
+        for (case, reason, change) in cases {
             let fixture = Fixture::new();
             let (mut spec, _listeners) = declared_spec(&fixture);
             let (stdio, peers) = stdio_with_closure_peers();
@@ -951,24 +999,25 @@ int main(int argc, char **argv) {
                 .err()
                 .unwrap_or_else(|| panic!("{case} started"));
             assert!(error.contains("child start refused"), "{case}: {error}");
+            assert!(error.contains(reason), "{case}: {error}");
             peers.assert_closed();
         }
     }
 
-    /// Linux binds a declared port with a Landlock network rule. A kernel
-    /// below Landlock ABI 4 has none, so the start refuses before launch.
+    /// Linux Landlock binds a TCP port, not an address, so a declared port
+    /// would reach any host. Until a loopback-only network namespace exists,
+    /// any TCP declaration refuses before launch and stdio closes.
     #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
     #[tokio::test]
-    async fn declared_tcp_without_landlock_network_refuses_before_launch() {
+    async fn a_declared_tcp_port_on_linux_refuses_before_launch() {
         let fixture = Fixture::new();
-        let (spec, _listeners) = declared_spec(&fixture);
+        let (mut spec, _listeners) = declared_spec(&fixture);
         let (stdio, peers) = stdio_with_closure_peers();
-        let mut spec = spec;
         spec.stdio = stdio;
-        let error = super::super::landlock_plan::with_kernel_abi_for_test(Ok(3), || start(spec))
-            .err()
-            .expect("declared TCP on ABI 3 refuses");
-        assert!(error.contains("Landlock ABI 3"), "{error}");
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        spec.declared.tcp_connect = vec![port.local_addr().unwrap().port()];
+        let error = start(spec).err().expect("declared TCP on Linux refuses");
+        assert!(error.contains("loopback-only"), "{error}");
         peers.assert_closed();
     }
 }

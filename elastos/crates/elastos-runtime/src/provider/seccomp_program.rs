@@ -111,40 +111,6 @@ pub(super) fn program(
     code
 }
 
-/// Declared TCP: `connect`, and `socket` for AF_INET or AF_INET6 streams only,
-/// before the final deny where the allow-list falls through with the call number
-/// loaded. Landlock binds connect to the ports. Model and chain tails refuse.
-#[cfg(any(test, target_os = "linux"))]
-pub(super) fn admit_tcp_connect(
-    provider: RuntimeProviderId,
-    code: &mut Vec<Instruction>,
-    arch: AuditArch,
-) -> Result<(), String> {
-    use RuntimeProviderId as Id;
-    let plain = matches!(provider, Id::Did | Id::BundleProvider | Id::Wallet);
-    if !plain || code.last() != Some(&stmt(6, DENY)) {
-        return Err("child start refused: declared TCP needs a plain filter tail".into());
-    }
-    let nr = |name| number(name, arch).expect("declared TCP needs an architecture number");
-    let at = code.len() - 1;
-    code.splice(
-        at..at,
-        [
-            jump(0x15, nr("connect"), 0, 1),
-            stmt(6, ALLOW),
-            jump(0x15, nr("socket"), 0, 7),
-            stmt(0x20, 0x10),     // args[0]: the domain
-            jump(0x15, 2, 1, 0),  // AF_INET
-            jump(0x15, 10, 0, 4), // AF_INET6, else the deny
-            stmt(0x20, 0x18),     // args[1]: the type
-            stmt(0x54, 0xf),      // without SOCK_NONBLOCK and SOCK_CLOEXEC
-            jump(0x15, 1, 0, 1),  // SOCK_STREAM, else the deny
-            stmt(6, ALLOW),
-        ],
-    );
-    Ok(())
-}
-
 /// `fcntl` commands glibc `fdopendir` uses for Rust `remove_dir_all`.
 ///
 /// On x86_64 and aarch64, glibc 2.35 and 2.39 and musl 1.2.5 `fdopendir` call
@@ -337,43 +303,6 @@ mod tests {
             }).collect();
             fields.try_into().unwrap_or_else(|_| panic!("invalid golden: {line}"))
         }).collect()
-    }
-
-    /// SEC-CON slice 6. A declared TCP port adds `connect` and an AF_INET or
-    /// AF_INET6 stream `socket` to the plain Did filter. UDP, AF_UNIX,
-    /// netlink, `bind` and `sendto` stay denied, the rest of the filter is
-    /// unchanged, and model and chain refuse.
-    #[test]
-    fn declared_tcp_admits_inet_stream_socket_and_connect_only() {
-        use RuntimeProviderId::*;
-        let flags = 0x800 | 0x80000; // SOCK_NONBLOCK | SOCK_CLOEXEC
-        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e_u32), (AuditArch::Aarch64, 0xc000_00b7)] {
-            let plain = program(Did, &admit_committed(Did), arch);
-            let mut tcp = plain.clone();
-            admit_tcp_connect(Did, &mut tcp, arch).unwrap();
-            assert_eq!(tcp.len(), plain.len() + 10);
-            for (case, name, args, before, after) in [
-                ("connect", "connect", [3, 0, 16, 0, 0, 0], DENY, ALLOW),
-                ("inet stream", "socket", [2, 1, 0, 0, 0, 0], DENY, ALLOW),
-                ("inet6 stream with flags", "socket", [10, 1 | flags, 0, 0, 0, 0], DENY, ALLOW),
-                ("inet datagram", "socket", [2, 2, 0, 0, 0, 0], DENY, DENY),
-                ("inet raw", "socket", [2, 3, 0, 0, 0, 0], DENY, DENY),
-                ("unix stream", "socket", [1, 1, 0, 0, 0, 0], DENY, DENY),
-                ("netlink", "socket", [16, 3, 0, 0, 0, 0], DENY, DENY),
-                ("bind", "bind", [3, 0, 16, 0, 0, 0], DENY, DENY),
-                ("sendto", "sendto", [3, 0, 1, 0, 0, 0], DENY, DENY),
-                ("read", "read", [0, 0, 1, 0, 0, 0], ALLOW, ALLOW),
-                ("execve", "execve", [0, 0, 0, 0, 0, 0], ALLOW, ALLOW),
-            ] {
-                let nr = number(name, arch).unwrap();
-                assert_eq!(interpret(&plain, nr, args, audit), before, "{case} without TCP");
-                assert_eq!(interpret(&tcp, nr, args, audit), after, "{case} with TCP");
-            }
-            for provider in [Model, Chain] {
-                let mut code = program(provider, &admit_committed(provider), arch);
-                assert!(admit_tcp_connect(provider, &mut code, arch).is_err(), "{provider:?}");
-            }
-        }
     }
 
     #[test]

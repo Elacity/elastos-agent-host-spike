@@ -474,4 +474,25 @@ mod tests {
         assert!(!other.contains("/var"));
         assert!(other.contains("META_0"));
     }
+
+    /// SEC-CON slice 6: one exact `literal` per helper and one `localhost`
+    /// port per TCP declaration, nothing wider; an empty declaration adds nothing.
+    #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
+    #[test]
+    fn render_declared_is_one_literal_per_helper_and_localhost_per_port() {
+        use std::path::PathBuf;
+        assert_eq!(render_declared(&[], &[]), "");
+        let helpers = [
+            PathBuf::from("/opt/k/bin/ipfs"),
+            PathBuf::from("/opt/k/bin/x"),
+        ];
+        assert_eq!(
+            render_declared(&helpers, &[5001, 8080]),
+            "(allow process-exec (literal \"/opt/k/bin/ipfs\"))
+(allow process-exec (literal \"/opt/k/bin/x\"))
+(allow network-outbound (remote tcp \"localhost:5001\"))
+(allow network-outbound (remote tcp \"localhost:8080\"))
+"
+        );
+    }
 }
