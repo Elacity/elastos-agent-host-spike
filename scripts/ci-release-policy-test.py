@@ -2530,7 +2530,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "installed-app-paths": ("installed-app-paths", "ubuntu-24.04"),
             "archive-viewer-paths": ("archive-viewer-paths", "ubuntu-24.04"),
             "archive-viewer-parser": ("archive-viewer-parser", "ubuntu-24.04"),
-            "source-home-linux": ("source-home-linux (${{ matrix.os }})", "${{ matrix.os }}"),
+            "source-home-linux": ("source-home-linux (${{ matrix.os }}, ${{ matrix.shard }})", "${{ matrix.os }}"),
             "source-home-linux-arm64": ("source-home-linux (${{ matrix.check_name || matrix.os }})", "${{ matrix.os }}"),
             "source-home-macos": ("source-home-macos", "macos-15"),
             "cancel-on-failure": ("cancel-on-failure", "ubuntu-24.04"),
@@ -4199,12 +4199,15 @@ class ModelRepairJourneyTests(unittest.TestCase):
         self.assertEqual(field(before_browser, "node-version"), "'24'")
         self.assertEqual(field(after_browser, "node-version"), "'26'")
         self.assertEqual(field(prepare, "CI_MODEL_REPAIR_JOURNEY"), "${{ matrix.os == 'ubuntu-24.04' }}")
-        self.assertEqual(field(repair, "if"), "matrix.os == 'ubuntu-24.04'")
+        # The x86 job is sharded; model repair runs in, and is required by, the core shard.
+        self.assertEqual(field(repair, "if"), "matrix.os == 'ubuntu-24.04' && matrix.shard == 'core'")
+        self.assertEqual(field(prepare, "if"), "matrix.shard == 'all' || matrix.shard == 'core'")
         self.assertEqual(field(repair, "CI_MODEL_REPAIR_JOURNEY"), "'true'")
         self.assertEqual(field(repair, "CI_SOURCE_HOME"), field(prepare, "CI_SOURCE_HOME"))
         self.assertEqual(field(summary, "CI_SOURCE_HOME"), field(repair, "CI_SOURCE_HOME"))
-        self.assertEqual(field(summary, "CI_MODEL_REPAIR_JOURNEY"), field(prepare, "CI_MODEL_REPAIR_JOURNEY"))
-        self.assertEqual(field(summary, "if"), "always()")
+        self.assertEqual(field(summary, "CI_MODEL_REPAIR_JOURNEY"),
+                         "${{ matrix.os == 'ubuntu-24.04' && matrix.shard == 'core' }}")
+        self.assertEqual(field(summary, "if"), "always() && matrix.shard != 'mixed-version'")
         for step in (prepare, repair, summary):
             self.assertNotIn("continue-on-error:", step)
         self.assertLess(workflow.index(browser), workflow.index(prepare))
@@ -6099,8 +6102,10 @@ class InstalledModelTimingTests(unittest.TestCase):
             for name in ("installed Marketplace Get and Assistant reply", "summarize installed model journey"):
                 step, = [step for step in steps(job) if step.startswith(f"name: {name}\n")]
                 if job == "source-home-linux":
-                    self.assertEqual(field(step, "CI_CARRIER_GET"), "${{ matrix.os == 'ubuntu-24.04' }}")
-                    self.assertEqual(field(step, "CI_FINITE_MEMORY"), "${{ matrix.os == 'ubuntu-24.04' }}")
+                    # The summary of the sharded x86 job requires them in the core shard that runs them.
+                    shard = " && matrix.shard == 'core'" if name.startswith("summarize") else ""
+                    self.assertEqual(field(step, "CI_CARRIER_GET"), "${{ matrix.os == 'ubuntu-24.04'" + shard + " }}")
+                    self.assertEqual(field(step, "CI_FINITE_MEMORY"), "${{ matrix.os == 'ubuntu-24.04'" + shard + " }}")
                 else:
                     self.assertNotIn("CI_CARRIER_GET", step)
                     self.assertNotIn("CI_FINITE_MEMORY", step)
@@ -6178,6 +6183,214 @@ class PinnedModelProofLicenseTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertRegex(result.stdout, r"vendored license (sha256|size) .* differs from pinned")
                 self.assertFalse(copied.exists() or copied.is_symlink())
+
+
+# Every journey step of the unsharded x86 source-home-linux job (main at 6773ef49c),
+# with the shard of the sharded job that now runs it. The shared setup steps repeat in
+# every shard; each of these runs in exactly one.
+SOURCE_HOME_JOURNEY_SHARDS = {
+    "local-carrier setup smoke": "core",
+    "prepare signed SmolLM2 fixture": "core",
+    "installed Marketplace Get and Assistant reply": "core",
+    "installed model Stop, switch and interrupted Get recovery": "core",
+    "installed two-Home Community and direct messages": "two-home",
+    "check out the released tag beside the candidate": "mixed-version",
+    "install the released Runtime beside the candidate": "mixed-version",
+    "mixed-version Community and direct messages": "mixed-version",
+}
+SOURCE_HOME_SUMMARY = "summarize installed model journey"
+# The released-tag step's event guard from before sharding: the events that pair the
+# candidate with the released Runtime. The mixed-version steps ran only on these.
+MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || "
+                        "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag'))")
+# The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
+ARM_JOURNEY_STEPS = {"local-carrier setup smoke", "prepare signed SmolLM2 fixture",
+                     "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}
+SHARD_SUFFIX = "${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}"
+QUEUE = ("merge_group", "refs/heads/gh-readonly-queue/spike/agent-host/pr-2-abc", "branch", "")
+SHARD_EVENTS = [case[:4] for case in [*CASES, *NON_WRITER_CASES]]
+
+
+def step_name(step):
+    return step.split("\n", 1)[0].removeprefix("name: ")
+
+
+def step_guard(step):
+    return field(step, "if") if re.search(r"(?m)^        if:", step) else ""
+
+
+def source_home_runs(source, job, event, ref, ref_type="", override=""):
+    """{shard: journey and summary steps that run} for one event, as Actions expands the
+    matrix and evaluates each step guard on a run where every earlier step passed."""
+    block = jobs(source)[job]
+    runner = "ubuntu-24.04" if job == "source-home-linux" else "ubuntu-22.04-arm"
+    if job == "source-home-linux":
+        shards = evaluate(field(block, "shard"), event_context(event, ref, ref_type, override))
+    else:
+        shards = re.findall(r"(?m)^            shard: (\S+)$", block)
+    runs = {}
+    for shard in shards:
+        context = event_context(event, ref, ref_type, override, **{
+            "matrix.os": runner, "matrix.shard": shard, "steps.released-tag.outcome": "skipped"})
+        ran = []
+        for step in steps(job, jobs(source)):
+            name = step_name(step)
+            if name not in SOURCE_HOME_JOURNEY_SHARDS and name != SOURCE_HOME_SUMMARY:
+                continue
+            if evaluate((step_guard(step) or "true").replace("always()", "true"), context):
+                ran.append(name)
+                if "id: released-tag" in step:
+                    context["steps.released-tag.outcome"] = "success"
+        runs[shard] = ran
+    return runs
+
+
+def validate_source_home_shards(source):
+    """Each x86 journey step runs exactly once across the shards, in its own shard, on every
+    event where it ran before sharding; no shard repeats the setup without a journey."""
+    for event, ref, ref_type, override in SHARD_EVENTS:
+        mixed = evaluate(MIXED_VERSION_EVENTS, event_context(event, ref, ref_type, override))
+        runs = source_home_runs(source, "source-home-linux", event, ref, ref_type, override)
+        expected_shards = {"core", "two-home", *(["mixed-version"] if mixed else [])}
+        if set(runs) != expected_shards or len(runs) != len(expected_shards):
+            raise AssertionError(f"source-home-linux shards on {event} {ref}: {sorted(runs)}")
+        for name, shard in SOURCE_HOME_JOURNEY_SHARDS.items():
+            expected = 0 if shard == "mixed-version" and not mixed else 1
+            count = sum(name in ran for ran in runs.values())
+            if count != expected or (expected and name not in runs[shard]):
+                raise AssertionError(f"{name} runs {count} times on {event} {ref}, expected {expected} in {shard}")
+        for shard, ran in runs.items():
+            if not set(ran) & set(SOURCE_HOME_JOURNEY_SHARDS):
+                raise AssertionError(f"shard {shard} runs no journey on {event} {ref}")
+
+
+def run_installed_summary(environment):
+    """Run the summary over an empty evidence root; return (status, required result names, stderr)."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        env = {name: value for name, value in os.environ.items() if not name.startswith("CI_")}
+        env.update(environment, RUNNER_TEMP=str(root), CI_SOURCE_HOME=str(root / "home"),
+                   GITHUB_STEP_SUMMARY=str(root / "summary.md"))
+        result = subprocess.run(["bash", "scripts/ci-installed-journeys.sh", "summary"], cwd=WORKFLOW.parents[2],
+                                env=env, capture_output=True, text=True, timeout=60)
+        written = root / "source-home-journeys/core-summary.json"
+        names = set(json.loads(written.read_text())["results"]) if written.exists() else None
+        return result.returncode, names, result.stderr
+
+
+class SourceHomeShardTests(unittest.TestCase):
+    """The x86 source-home journeys run as parallel shards; their union is the unsharded job."""
+
+    def test_each_x86_journey_step_runs_in_exactly_one_shard(self):
+        validate_source_home_shards(SOURCE)
+        runs = source_home_runs(SOURCE, "source-home-linux", *QUEUE)
+        self.assertEqual(sorted(name for ran in runs.values() for name in ran if name != SOURCE_HOME_SUMMARY),
+                         sorted(SOURCE_HOME_JOURNEY_SHARDS))
+        # The mixed-version step fails on its own receipt; the other shards summarize.
+        self.assertEqual({shard for shard, ran in runs.items() if SOURCE_HOME_SUMMARY in ran}, {"core", "two-home"})
+        for old, new in (("if: matrix.shard == 'all' || matrix.shard == 'two-home'",
+                          "if: matrix.shard == 'all' || matrix.shard == 'core'"),
+                         ("matrix.os == 'ubuntu-24.04' && matrix.shard == 'core'",
+                          "matrix.os == 'ubuntu-24.04' && matrix.shard == 'two-home'"),
+                         ("name: local-carrier setup smoke\n        if: matrix.shard == 'all' || matrix.shard == 'core'\n",
+                          "name: local-carrier setup smoke\n"),
+                         ("&& matrix.shard == 'mixed-version' &&", "&& matrix.shard == 'released' &&"),
+                         ("&& '[\"core\", \"two-home\", \"mixed-version\"]' ||", "&& '[\"core\", \"two-home\"]' ||"),
+                         ("|| '[\"core\", \"two-home\"]') }}", "|| '[\"core\", \"two-home\", \"mixed-version\"]') }}")):
+            with self.subTest(new=new):
+                self.assertIn(old, SOURCE)
+                with self.assertRaises(AssertionError):
+                    validate_source_home_shards(SOURCE.replace(old, new, 1))
+
+    def test_arm_row_runs_every_journey_group_unsharded(self):
+        block = JOBS["source-home-linux-arm64"]
+        self.assertEqual(field(block, "name"), "source-home-linux (${{ matrix.check_name || matrix.os }})")
+        self.assertIn("- os: ubuntu-22.04-arm\n            check_name: ubuntu-24.04-arm\n            shard: all\n", block)
+        for event, ref, ref_type, override in SHARD_EVENTS:
+            runs = source_home_runs(SOURCE, "source-home-linux-arm64", event, ref, ref_type, override)
+            with self.subTest(event=event, ref=ref, override=override):
+                self.assertEqual(list(runs), ["all"])
+                self.assertEqual(set(runs["all"]), ARM_JOURNEY_STEPS | {SOURCE_HOME_SUMMARY})
+
+    def test_no_step_gains_a_skip_or_continue_on_error(self):
+        workflow = steps("source-home-linux")
+        named = [step_name(step) for step in workflow if step.startswith("name: ")]
+        self.assertEqual(len(named), len(set(named)))
+        self.assertLessEqual(set(SOURCE_HOME_JOURNEY_SHARDS) | {SOURCE_HOME_SUMMARY}, set(named))
+        for step in workflow:
+            self.assertNotIn("continue-on-error", step, step_name(step))
+            # Only journey steps and the summary choose a shard; every setup step runs in each.
+            if "matrix.shard" in step_guard(step):
+                self.assertIn(step_name(step), {*SOURCE_HOME_JOURNEY_SHARDS, SOURCE_HOME_SUMMARY})
+        self.assertNotRegex(JOBS["source-home-linux"], r"(?m)^    continue-on-error:")
+        # Shard artifacts get distinct names; the ARM row (all) keeps its established names.
+        for name in ("source-home-journeys-${{ matrix.os }}" + SHARD_SUFFIX,
+                     "source-home-linux-${{ matrix.os }}" + SHARD_SUFFIX + "-logs"):
+            self.assertIn("name: " + name + "\n", JOBS["source-home-linux"])
+        self.assertEqual(field(JOBS["source-home-linux"], "fail-fast"), "false")
+
+    def test_shard_summaries_require_exactly_the_unsharded_results(self):
+        summary, = [step for step in steps("source-home-linux") if step_name(step) == SOURCE_HOME_SUMMARY]
+        flags = ("CI_CORE_JOURNEYS", "CI_TWO_HOME_MESSAGES", "CI_CARRIER_GET", "CI_FINITE_MEMORY", "CI_MODEL_REPAIR_JOURNEY")
+
+        def shard_environment(job, runner, shard):
+            context = event_context(*QUEUE, **{"matrix.os": runner, "matrix.shard": shard})
+            env = {name: str(evaluate(field(summary, name), context)).lower() for name in flags}
+            env["CI_TWO_HOME_NETWORK_MATRIX"] = field(JOBS[job], "CI_TWO_HOME_NETWORK_MATRIX").strip("'")
+            return env
+
+        # The summaries before sharding: the x86 job required every group, the ARM job the same
+        # without the x86-only carrier Get, finite memory and model repair.
+        unsharded_x86 = {"CI_TWO_HOME_MESSAGES": "true", "CI_CARRIER_GET": "true", "CI_FINITE_MEMORY": "true",
+                         "CI_MODEL_REPAIR_JOURNEY": "true", "CI_TWO_HOME_NETWORK_MATRIX": "true"}
+        unsharded_arm = {"CI_TWO_HOME_MESSAGES": "true", "CI_CARRIER_GET": "false", "CI_FINITE_MEMORY": "false",
+                         "CI_MODEL_REPAIR_JOURNEY": "false", "CI_TWO_HOME_NETWORK_MATRIX": "false"}
+        status, before, _ = run_installed_summary(unsharded_x86)
+        self.assertEqual(status, 1)
+        self.assertLessEqual({"two_home_community_post", "model_stop_get_different", "carrier_get",
+                              "finite_1gib_refusal", "engine_absent_home"}, before)
+        shards = {}
+        for shard in ("core", "two-home"):
+            status, names, stderr = run_installed_summary(shard_environment("source-home-linux", "ubuntu-24.04", shard))
+            # Empty evidence: every shard fails rather than passing vacuously.
+            self.assertEqual(status, 1, stderr)
+            self.assertIn("installed journey acceptance is incomplete", stderr)
+            shards[shard] = names
+        self.assertEqual(shards["core"] | shards["two-home"], before)
+        self.assertFalse(shards["core"] & shards["two-home"])
+        self.assertEqual(shards["two-home"], {name for name in before if name.startswith("two_home_")})
+        status, arm, _ = run_installed_summary(shard_environment("source-home-linux-arm64", "ubuntu-22.04-arm", "all"))
+        self.assertEqual(status, 1)
+        self.assertEqual(arm, run_installed_summary(unsharded_arm)[1])
+
+    def test_summary_refuses_a_shard_that_requires_nothing_or_misplaces_core_results(self):
+        for environment, message in (
+                ({"CI_CORE_JOURNEYS": "false", "CI_TWO_HOME_MESSAGES": "false"}, "no journey to require"),
+                ({"CI_CORE_JOURNEYS": "false", "CI_TWO_HOME_MESSAGES": "true", "CI_CARRIER_GET": "true"}, "belong to the core"),
+                ({"CI_CORE_JOURNEYS": "false", "CI_TWO_HOME_MESSAGES": "true", "CI_FINITE_MEMORY": "true"}, "belong to the core"),
+                ({"CI_CORE_JOURNEYS": "false", "CI_TWO_HOME_MESSAGES": "true", "CI_MODEL_REPAIR_JOURNEY": "true"}, "belong to the core")):
+            with self.subTest(environment=environment):
+                status, names, stderr = run_installed_summary(environment)
+                self.assertEqual(status, 1)
+                self.assertIn(message, stderr)
+                self.assertIsNone(names)
+        # Any value but the exact word false keeps the core journeys required.
+        for value in ("", "False", "0", "no"):
+            with self.subTest(value=value):
+                status, names, _ = run_installed_summary({"CI_CORE_JOURNEYS": value})
+                self.assertEqual(status, 1)
+                self.assertIn("engine_absent_home", names)
+
+    def test_required_fails_when_any_shard_fails_or_the_job_is_skipped(self):
+        # needs.<job>.result of a matrix job is failure when any row fails, cancelled when one
+        # is cancelled, and success only when every row succeeded.
+        self.assertIn("source-home-linux", field(JOBS["required"], "needs").strip("[]").split(", "))
+        checker = ReleasePolicyTests("test_every_job_is_in_required")
+        queue = event_context(*QUEUE)
+        self.assertEqual(checker.run_required(queue, {}), 0)
+        for result in ("failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                self.assertEqual(checker.run_required(queue, {"source-home-linux": result}), 1)
 
 
 if __name__ == "__main__":
