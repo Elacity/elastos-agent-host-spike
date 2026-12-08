@@ -188,3 +188,16 @@ test('a network-only change uses the supported shared account-confirmation scree
  assert.equal(view.stage,'saved-unlinked');
  assert.equal(view.connectionNotice.map(part=>part.text).join(''),'Your wallet is using a different network.');
 });
+
+for (const connection of [undefined, {}, {session:{}}, {session:{address:undefined,chain:session.chain}}, {session:{...session,address:'0x'+'34'.repeat(20)}}]) {
+ test(`linked outcome requires its current account: ${JSON.stringify(connection)}`,()=>{
+  const view=walletConnectView(windowPresentation({...initial,connection,outcome:'linked',proofAccount:session},now));
+  assert.notEqual(view.stage,'linked');
+ });
+}
+for (const connection of [undefined, {}, {session:{}}]) test(`already-linked requires an account: ${JSON.stringify(connection)}`,()=>{
+ assert.notEqual(windowPresentation({permission:'granted',connection,outcome:'account-already-linked'},now).input.stage,'account-already-linked');
+});
+test('empty addresses cannot establish a linked session',()=>{
+ assert.notEqual(windowPresentation({permission:'granted',connection:{session:{chain:session.chain}},accounts:[{chain_namespace:session.chain}],outcome:'linked',proofAccount:{chain:session.chain}},now).input.stage,'linked');
+});
