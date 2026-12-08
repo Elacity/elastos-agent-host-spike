@@ -237,3 +237,82 @@ fn the_provider_refuses_a_read_without_the_right_grant_or_params() {
         BusError::NotFound(_)
     ));
 }
+
+fn range_show(state: HostState, messages: Vec<String>) -> Outcome {
+    common::within(Duration::from_secs(30), async move {
+        let engine = bus2_host::engine().unwrap();
+        let _ticker = Ticker::start(&engine, Duration::from_millis(10));
+        let component = Component::new(&engine, common::guest("bus2_resident_guest")).unwrap();
+        run_resident(
+            &engine,
+            &component,
+            state,
+            Limits::default(),
+            async |events| {
+                for message in messages {
+                    events.send(Event::Message(message.into_bytes()));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            },
+        )
+        .await
+        .unwrap()
+    })
+}
+fn range_state() -> HostState {
+    photo_state(StubObject::new(b"0123456789".to_vec()))
+}
+fn range_text(outcome: &Outcome, frame: usize) -> &str {
+    match &outcome.state.frames[frame].nodes[0] {
+        bus2_host::Node::Paragraph { spans } => &spans[0].text,
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+#[test]
+fn range_nonzero_offset_returns_exact_window_and_revision() {
+    use sha2::{Digest, Sha256};
+    let revision = format!("{:x}", Sha256::digest(b"0123456789"));
+    let outcome = range_show(
+        range_state(),
+        vec![
+            format!("range 3 4 8 {PHOTO}"),
+            format!("range 7 4 8 {PHOTO} {revision}"),
+        ],
+    );
+    assert_eq!(outcome.ending, Ending::Stopped);
+    assert_eq!(outcome.state.frames.len(), 2);
+    assert_eq!(range_text(&outcome, 0), format!("range:{revision}:3456"));
+    assert_eq!(range_text(&outcome, 1), format!("range:{revision}:789"));
+    assert_eq!(outcome.state.reads.len(), 2);
+    assert_eq!(outcome.state.reads[0].bytes, 4);
+    assert_eq!(outcome.state.reads[1].bytes, 3);
+    assert!(outcome.state.seen_image.is_empty());
+}
+#[test]
+fn range_stale_revision_and_guest_cap_refuse_without_reads_or_frames() {
+    for (message, stale) in [
+        (format!("range 3 4 8 {PHOTO} old"), true),
+        (format!("range 3 4 3 {PHOTO}"), false),
+    ] {
+        let outcome = range_show(range_state(), vec![message]);
+        let error = refused_with(&outcome);
+        assert!(if stale {
+            matches!(error, BusError::Conflict(reason) if reason.starts_with("stale_revision"))
+        } else {
+            matches!(error, BusError::Invalid(_))
+        });
+        assert!(outcome.state.frames.is_empty());
+        assert!(outcome.state.reads.is_empty());
+    }
+}
+#[test]
+fn range_guest_refuses_host_overflow_past_length_even_below_cap() {
+    let mut state = range_state();
+    state.ignore_guest_cap = true;
+    let outcome = range_show(state, vec![format!("range 3 4 8 {PHOTO}")]);
+    assert_eq!(
+        refused_with(&outcome),
+        BusError::Invalid("more than the 4 bytes asked for arrived; none are used".into())
+    );
+    assert!(outcome.state.frames.is_empty());
+}

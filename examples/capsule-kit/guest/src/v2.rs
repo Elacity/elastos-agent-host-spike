@@ -74,6 +74,124 @@ pub async fn read_bounded<S: ByteStream>(
     Ok(bytes)
 }
 
+/// Limits shared with the Bus v2 storage range contract.
+pub const MAX_RANGE_READ_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_RANGE_PARAMS_BYTES: usize = 256;
+pub const MAX_REVISION_BYTES: usize = 128;
+
+/// A storage window, clipped at EOF, under the caller's existing grant.
+pub struct RangeRequest<'a> {
+    pub resource: &'a str,
+    pub grant: &'a str,
+    pub offset: u64,
+    pub length: usize,
+    pub if_revision: Option<&'a str>,
+}
+
+/// The binding adapter sends these fields through providers.invoke without a body.
+pub struct RangeInvoke {
+    pub resource: String,
+    pub operation: &'static str,
+    pub grant: String,
+    pub params: Vec<u8>,
+}
+
+/// The adapter preserves InvokeStatus.status and both read resources.
+pub struct OpenedRead<S, F> {
+    pub status: String,
+    pub stream: S,
+    pub trailer: F,
+}
+
+/// Bytes become usable only after the revision, stream and trailer pass.
+#[derive(Debug)]
+pub struct RangeRead {
+    pub bytes: Vec<u8>,
+    pub revision: String,
+}
+
+fn valid_revision(revision: &str) -> bool {
+    !revision.is_empty()
+        && revision.len() <= MAX_REVISION_BYTES
+        && revision.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+/// Read [offset, offset + length), checking bounds before calling the transport.
+/// A revision mismatch is refused before reading any bytes. Every later error
+/// drops the partial window; the stream limit is length even when cap is wider.
+pub async fn read_range<T, S, F, E>(
+    transport: &mut T,
+    request: RangeRequest<'_>,
+    cap: usize,
+    chunk: usize,
+) -> Result<RangeRead, BusError>
+where
+    T: Transport<Request = RangeInvoke, Response = OpenedRead<S, F>>,
+    S: ByteStream,
+    F: std::future::IntoFuture<Output = Result<(), E>>,
+    E: Into<BusError>,
+{
+    if request.resource.is_empty() {
+        return Err(BusError::Invalid("a range read needs a resource".into()));
+    }
+    if request.grant.is_empty() {
+        return Err(BusError::Denied("a range read needs a grant".into()));
+    }
+    if request.length == 0 || request.length > cap.min(MAX_RANGE_READ_BYTES) {
+        return Err(BusError::Invalid("range length is outside the cap".into()));
+    }
+    request
+        .offset
+        .checked_add(request.length as u64)
+        .ok_or_else(|| BusError::Invalid("offset + length overflow".into()))?;
+    if request.if_revision.is_some_and(|rev| !valid_revision(rev)) {
+        return Err(BusError::Invalid("invalid if_revision".into()));
+    }
+    let mut params = serde_json::json!({
+        "offset": request.offset,
+        "length": request.length,
+    });
+    if let Some(revision) = request.if_revision {
+        params["if_revision"] = revision.into();
+    }
+    let params = params.to_string().into_bytes();
+    if params.len() > MAX_RANGE_PARAMS_BYTES {
+        return Err(BusError::Invalid("range params exceed 256 bytes".into()));
+    }
+    let opened = transport
+        .call(RangeInvoke {
+            resource: request.resource.into(),
+            operation: "read",
+            grant: request.grant.into(),
+            params,
+        })
+        .await?;
+    let revision = opened
+        .status
+        .strip_prefix("ok;revision=")
+        .filter(|rev| valid_revision(rev))
+        .ok_or_else(|| BusError::Invalid("ranged read needs a valid revision status".into()))?;
+    if request
+        .if_revision
+        .is_some_and(|expected| expected != revision)
+    {
+        return Err(BusError::Conflict(
+            "stale_revision: returned revision differs".into(),
+        ));
+    }
+    let bytes = read_bounded(
+        opened.stream,
+        async { opened.trailer.await.map_err(Into::into) },
+        request.length,
+        chunk,
+    )
+    .await?;
+    Ok(RangeRead {
+        bytes,
+        revision: revision.into(),
+    })
+}
+
 /// Implement lossless conversions for a guest's local generated BusError type.
 /// Both matches are exhaustive so a contract change requires an adapter update.
 #[macro_export]

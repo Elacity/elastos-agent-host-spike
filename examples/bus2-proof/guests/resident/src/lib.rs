@@ -10,11 +10,13 @@
 
 wit_bindgen::generate!({ path: "../../wit", world: "product-capsule-v2" });
 
-use capsule_kit_guest::v2::Transport;
+use capsule_kit_guest::v2::{
+    self, ByteStream, OpenedRead, RangeInvoke, RangeRequest, StreamEnd, Transport,
+};
 
 use elastos::bus::types::{BusError, Event};
 use elastos::bus::ui::{Block, Span};
-use elastos::bus::{clock, ui};
+use elastos::bus::{capabilities, clock, providers, ui};
 
 capsule_kit_guest::v2_error_conversions!(BusError);
 
@@ -36,11 +38,83 @@ async fn draw(text: &str) -> Result<(), BusError> {
         .map_err(Into::into)
 }
 
+struct Stream(wit_bindgen::StreamReader<u8>);
+impl ByteStream for Stream {
+    async fn read(&mut self, limit: usize) -> (StreamEnd, Vec<u8>) {
+        let (result, bytes) = self.0.read(Vec::with_capacity(limit)).await;
+        let end = match result {
+            wit_bindgen::StreamResult::Complete(_) => StreamEnd::More,
+            wit_bindgen::StreamResult::Dropped => StreamEnd::Closed,
+            wit_bindgen::StreamResult::Cancelled => StreamEnd::Cancelled,
+        };
+        (end, bytes)
+    }
+}
+struct StorageTransport;
+impl Transport for StorageTransport {
+    type Request = RangeInvoke;
+    type Response = OpenedRead<Stream, wit_bindgen::FutureReader<Result<(), BusError>>>;
+    async fn call(&mut self, request: RangeInvoke) -> Result<Self::Response, v2::BusError> {
+        let (status, stream, trailer) = providers::invoke(
+            elastos::bus::types::InvokeRequest {
+                resource: request.resource,
+                operation: request.operation.into(),
+                grant: Some(request.grant),
+                params: request.params,
+            },
+            None,
+        )
+        .await?;
+        Ok(OpenedRead {
+            status: status.status,
+            stream: Stream(stream),
+            trailer,
+        })
+    }
+}
+
+// Test control: range <offset> <length> <cap> <uri> [if_revision].
+async fn draw_range(message: &[u8]) -> Result<(), BusError> {
+    let invalid =
+        || BusError::Invalid("expected range <offset> <length> <cap> <uri> [if_revision]".into());
+    let text = std::str::from_utf8(message).map_err(|_| invalid())?;
+    let fields: Vec<_> = text.split_whitespace().collect();
+    if !(5..=6).contains(&fields.len()) {
+        return Err(invalid());
+    }
+    let offset = fields[1].parse().map_err(|_| invalid())?;
+    let length = fields[2].parse().map_err(|_| invalid())?;
+    let cap = fields[3].parse().map_err(|_| invalid())?;
+    let grant = capabilities::request(
+        fields[4].into(),
+        vec!["read".into()],
+        "read a bounded window".into(),
+    )
+    .await?;
+    let read = v2::read_range(
+        &mut StorageTransport,
+        RangeRequest {
+            resource: fields[4],
+            grant: &grant.id,
+            offset,
+            length,
+            if_revision: fields.get(5).copied(),
+        },
+        cap,
+        64 * 1024,
+    )
+    .await?;
+    let text = std::str::from_utf8(&read.bytes)
+        .map_err(|_| BusError::Invalid("range text must be UTF-8".into()))?;
+    draw(&format!("range:{}:{text}", read.revision)).await
+}
+
 impl exports::elastos::bus::lifecycle::Guest for Resident {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         let (mut seen, mut linger, mut fail) = (0u32, false, false);
         while let Some(event) = events.next().await {
             match event {
+                Event::Message(bytes) if bytes.starts_with(b"range ") => draw_range(&bytes).await?,
                 Event::Message(bytes) if bytes == b"linger" => linger = true,
                 Event::Message(bytes) if bytes == b"fail-on-stop" => fail = true,
                 Event::Message(bytes) if bytes == b"return-now" => return Ok(()),
