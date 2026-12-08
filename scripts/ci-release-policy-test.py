@@ -1003,22 +1003,26 @@ class PlaywrightDependenciesTests(unittest.TestCase):
                 self.assertIn('core/node_modules/playwright-core/cli.js" chromium', parity)
 
     def test_installed_home_hosted_dependencies(self):
-        for job in ('source-home-linux', 'update-hop-linux'):
+        for job in ('source-home-linux', 'source-home-linux-arm64', 'update-hop-linux'):
             with self.subTest(job=job):
                 job_steps = steps(job)
-                guard = "runner.environment == 'github-hosted'" + (" && matrix.os == 'ubuntu-24.04'" if job == 'source-home-linux' else '')
+                guard = "runner.environment == 'github-hosted'"
                 install, = [s for s in job_steps if s.startswith('name: install Playwright system libraries\n')]
                 parity, = [s for s in job_steps if s.startswith('name: verify Playwright system library parity\n')]
                 browser, = [s for s in job_steps if s.startswith('name: prepare installed Home browser\n')]
                 self.assertEqual(field(install, 'if'), guard)
                 self.assertEqual(field(parity, 'if'), guard)
                 self.assertIn('bash scripts/ci-apt-prerequisites.sh', install)
-                self.assertIn('CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}', install)
+                if job == 'update-hop-linux':
+                    self.assertIn('CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}', install)
+                else:
+                    self.assertEqual(field(install, 'timeout-minutes'), '13')
+                    self.assertIn('MATRIX_OS: ${{ matrix.os }}', install)
+                    self.assertIn('${CI_PLAYWRIGHT_APT_PACKAGES:?}', install)
+                    self.assertIn('${CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04:?}', install)
                 self.assertIn('RUNNER_ENVIRONMENT: ${{ runner.environment }}', browser)
                 condition = 'if [ "$RUNNER_ENVIRONMENT" = github-hosted ]'
-                if job == 'source-home-linux':
-                    self.assertIn('MATRIX_OS: ${{ matrix.os }}', browser)
-                    condition += ' && [ "$MATRIX_OS" = ubuntu-24.04 ]'
+                self.assertNotIn('MATRIX_OS', browser)
                 hosted, other = browser.split(condition + '; then', 1)[1].split('else', 1)
                 self.assertIn('playwright install chromium --only-shell', hosted)
                 self.assertNotIn('--with-deps', hosted)
@@ -1030,12 +1034,64 @@ class PlaywrightDependenciesTests(unittest.TestCase):
         self.assertIn('steps: *source_home_linux_steps', JOBS['source-home-linux-arm64'])
         self.assertIn('ubuntu-22.04-arm', JOBS['source-home-linux-arm64'])
         two_home, = [s for s in steps('source-home-linux') if s.startswith('name: installed two-Home Community and direct messages\n')]
-        self.assertIn("PLAYWRIGHT_SYSTEM_DEPS: ${{ runner.environment == 'github-hosted' && matrix.os == 'ubuntu-24.04' && 'installed' || '' }}", two_home)
+        self.assertIn("PLAYWRIGHT_SYSTEM_DEPS: ${{ runner.environment == 'github-hosted' && 'installed' || '' }}", two_home)
         journey = (WORKFLOW.parents[2] / 'scripts/ci-installed-journeys.sh').read_text()
         parity = journey.split('scripts/test-behaviour.sh inputs', 1)[1].split('export NODE_PATH', 1)[0]
         self.assertIn('if [[ "${PLAYWRIGHT_SYSTEM_DEPS:-}" == installed ]]; then', parity)
         self.assertIn('python3 -I scripts/ci-playwright-deps-check.py "$inputs/browser/node_modules/.bin/playwright" chromium', parity)
         self.assertIn('python3 -I scripts/ci-playwright-deps-check.py --node "$inputs/core/node_modules/node/bin/node" "$inputs/core/node_modules/playwright-core/cli.js" chromium', parity)
+
+    def test_installed_home_hosted_os_dispatch(self):
+        def package_list(name):
+            match = re.search(rf"(?m)^  {name}: >-\n((?:    [^\n]+\n)+)", SOURCE)
+            self.assertIsNotNone(match, name)
+            tokens = match[1].split()
+            self.assertEqual(len(tokens), len(set(tokens)))
+            for token in tokens:
+                self.assertRegex(token, r"^[a-z0-9][a-z0-9+.-]*$")
+            return tokens
+
+        current = package_list('CI_PLAYWRIGHT_APT_PACKAGES')
+        jammy = package_list('CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04')
+        # Playwright 1.59.1 ubuntu22.04-arm64 tools + chromium, extracted offline.
+        expected = """
+            fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji
+            fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei libasound2
+            libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 libdbus-1-3
+            libdrm2 libfontconfig1 libfreetype6 libgbm1 libglib2.0-0 libnspr4 libnss3
+            libpango-1.0-0 libwayland-client0 libx11-6 libxcb1 libxcomposite1 libxdamage1
+            libxext6 libxfixes3 libxkbcommon0 libxrandr2 xfonts-cyrillic xfonts-scalable xvfb
+        """.split()
+        self.assertEqual(set(jammy), set(expected))
+        self.assertFalse(any('t64' in package for package in jammy))
+        for job in ('source-home-linux', 'source-home-linux-arm64'):
+            install, = [s for s in steps(job) if s.startswith('name: install Playwright system libraries\n')]
+            shell = textwrap.dedent(install.split('        run: |\n', 1)[1])
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'scripts').mkdir()
+                receipt = root / 'packages'
+                (root / 'scripts/ci-apt-prerequisites.sh').write_text(
+                    '#!/bin/bash\nset -euo pipefail\nprintf "%s\\n" "${CI_APT_PACKAGES:?}" > packages\n')
+                env = {**os.environ,
+                       'CI_PLAYWRIGHT_APT_PACKAGES': ' '.join(current),
+                       'CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04': ' '.join(jammy),
+                       'CI_APT_PACKAGES': 'inherited-job-packages'}
+                for matrix_os, packages in (('ubuntu-24.04', current),
+                                             ('ubuntu-22.04-arm', jammy),
+                                             ('ubuntu-future', None)):
+                    with self.subTest(job=job, matrix_os=matrix_os):
+                        receipt.unlink(missing_ok=True)
+                        result = subprocess.run(['bash', '-euo', 'pipefail', '-c', shell],
+                                                cwd=root, env={**env, 'MATRIX_OS': matrix_os},
+                                                capture_output=True, text=True, timeout=10)
+                        if packages is None:
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn('::error::', result.stdout + result.stderr)
+                            self.assertFalse(receipt.exists())
+                        else:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(receipt.read_text().split(), packages)
 
     def test_report_parity(self):
         checker = WORKFLOW.parents[2] / 'scripts/ci-playwright-deps-check.py'
