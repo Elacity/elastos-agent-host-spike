@@ -714,7 +714,11 @@ stage_wasm_capsule() {
         die "${capsule_name} type contradicts its execution ABI"
     fi
 
-    if [[ "$runtime_abi" == "elastos.component/v1" ]]; then
+    if [[ "$runtime_abi" == "elastos.component/v1" && -n "${ELASTOS_PREBUILT_UNIVERSAL_COMPONENTS_DIR:-}" ]]; then
+        candidate="${ELASTOS_PREBUILT_UNIVERSAL_COMPONENTS_DIR}/${capsule_name}/${entrypoint}"
+        [[ -f "$candidate" && ! -L "$candidate" && ! -L "$ELASTOS_PREBUILT_UNIVERSAL_COMPONENTS_DIR" && ! -L "${ELASTOS_PREBUILT_UNIVERSAL_COMPONENTS_DIR}/${capsule_name}" ]] \
+            || die "${capsule_name} prebuilt universal component missing or symlink"
+    elif [[ "$runtime_abi" == "elastos.component/v1" ]]; then
         ensure_rust_target_installed "wasm32-unknown-unknown" || return
         info "  Building ${capsule_name} Component..." >&2
         local bus_contract builder
@@ -750,6 +754,9 @@ stage_wasm_capsule() {
     fi
 
     candidates=("${capsule_dir}/${entrypoint}")
+    if [[ "$runtime_abi" == "elastos.component/v1" && -n "${ELASTOS_PREBUILT_UNIVERSAL_COMPONENTS_DIR:-}" ]]; then
+        candidates=("${ELASTOS_PREBUILT_UNIVERSAL_COMPONENTS_DIR}/${capsule_name}/${entrypoint}")
+    fi
     built_wasm=""
     for candidate in "${candidates[@]}"; do
         if [[ -f "$candidate" ]]; then

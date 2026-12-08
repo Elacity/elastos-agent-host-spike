@@ -403,6 +403,37 @@ output=$(stage_wasm_capsule example "$TEST_SOURCE" "$TEST_DEST") || exit $?
                         if builder in ("missing", "directory", "nonexecutable") or builder is None:
                             self.assertIn("Bus v2 build requires an executable RUNTIME or ELASTOS", result.stderr)
 
+    def test_prebuilt_component_is_used_without_runtime_and_fails_closed(self):
+        source = PUBLISHER.read_text()
+        functions = "\n".join(name + "() {" + source.split(name + "() {", 1)[1].split(
+            "\n}\n", 1)[0] + "\n}\n" for name in ("capsule_manifest_field", "stage_wasm_capsule"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            capsule = root / "capsule"; capsule.mkdir()
+            (capsule / "capsule.json").write_text(json.dumps({"type": "wasm", "execution": "component",
+                "runtime_abi": "elastos.component/v1", "entrypoint": "test.component.wasm"}))
+            prebuilt = root / "prebuilt/example"; prebuilt.mkdir(parents=True)
+            entry = prebuilt / "test.component.wasm"
+            entry.write_bytes(b"canonical component")
+            shell = functions + """
+die() { echo "$*" >&2; exit 1; }
+ensure_rust_target_installed() { exit 91; }
+resolve_capsule_dir() { echo "$TEST_SOURCE"; }
+copy_release_source_file() { cp "$1" "$2"; }
+stage_wasm_capsule example "$TEST_SOURCE" "$TEST_DEST"
+"""
+            env = {k: v for k, v in os.environ.items() if k not in ("RUNTIME", "ELASTOS")}
+            env.update(TEST_SOURCE=str(capsule), TEST_DEST=str(root / "dest"),
+                       ELASTOS_PREBUILT_UNIVERSAL_COMPONENTS_DIR=str(prebuilt.parent))
+            for case in ("valid", "missing", "symlink"):
+                if case == "missing": entry.unlink()
+                if case == "symlink": entry.symlink_to(root / "dest/test.component.wasm")
+                result = subprocess.run(["bash", "-euc", shell], cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, case == "valid", result.stderr)
+                if case == "valid": self.assertEqual((root / "dest/test.component.wasm").read_bytes(), entry.read_bytes())
+                else: self.assertIn("prebuilt universal component missing or symlink", result.stderr)
+                self.assertFalse((capsule / "test.component.wasm").exists())
+
     def test_capsule_archive_is_portable_and_reproducible(self):
         source = PUBLISHER.read_text()
         function = "create_capsule_tar() {" + source.split(

@@ -947,6 +947,9 @@ def validate_release_builds_are_hermetic(source):
         raise AssertionError("release profile retains its owner")
     if re.search(r"uses: actions/cache(?:/save)?@|uses: Swatinem/rust-cache|cache-targets: true|restore-keys:", source):
         raise AssertionError("release workflow permits only exact engine input restore")
+    universal_build, = [step for step in steps("universal-components", workflow_jobs) if "id: build\n" in step]
+    if '[[ ! -e "$CARGO_TARGET_DIR" && ! -L "$CARGO_TARGET_DIR" && ! -e "$CARGO_BUILD_BUILD_DIR" && ! -L "$CARGO_BUILD_BUILD_DIR" ]]' not in universal_build:
+        raise AssertionError("universal components retain fresh outputs")
     for job in ("mac", "linux"):
         build, = [step for step in steps(job, workflow_jobs)
                   if step.startswith("name: build N, then N+1 with N's support, each in fresh Cargo directories\n")]
@@ -1348,6 +1351,38 @@ class ReleasePolicyTests(unittest.TestCase):
                     if step.startswith("name: hash native payloads and seal original-input receipts"))
         self.assertRegex(seal, r"\n        env:\n(?:          [^\n]+\n)+        run:")
 
+    def test_release_universal_components_bind_every_native_worker(self):
+        source = (WORKFLOW.parent / "release-package.yml").read_text()
+        workflow_jobs = jobs(source)
+        universal = workflow_jobs["universal-components"]
+        self.assertEqual(field(universal, "runs-on"), "ubuntu-24.04")
+        self.assertEqual(field(universal, "needs"), "admit")
+        self.assertIn("contents: read", universal)
+        self.assertIn("artifact_name: ${{ steps.build.outputs.artifact_name }}", universal)
+        self.assertIn("manifest_sha256: ${{ steps.build.outputs.manifest_sha256 }}", universal)
+        self.assertNotIn("cache", universal)
+        build, = [step for step in steps("universal-components", workflow_jobs) if "id: build\n" in step]
+        for token in ('cargo build --locked --release -p elastos-server --bin elastos',
+                      'build-universal-components', '--source-commit "$SOURCE_COMMIT"', '--source-tree "$SOURCE_TREE"',
+                      'CARGO_TARGET_DIR="$RUNNER_TEMP/universal-cargo-target"',
+                      'CARGO_BUILD_BUILD_DIR="$RUNNER_TEMP/universal-cargo-build"',
+                      '[[ ! -e "$CARGO_TARGET_DIR" && ! -L "$CARGO_TARGET_DIR" && ! -e "$CARGO_BUILD_BUILD_DIR" && ! -L "$CARGO_BUILD_BUILD_DIR" ]]',
+                      'trap \'rm -rf "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"\' EXIT',
+                      'echo "manifest_sha256=$manifest_sha256" >> "$GITHUB_OUTPUT"',
+                      'echo "artifact_name=universal-components-$SOURCE_COMMIT-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"'):
+            self.assertIn(token, build)
+        upload, = [step for step in steps("universal-components", workflow_jobs) if "actions/upload-artifact@" in step]
+        self.assertEqual(field(upload, "name"), "${{ steps.build.outputs.artifact_name }}")
+        self.assertEqual(field(upload, "if-no-files-found"), "error")
+        for job in ("mac", "linux"):
+            self.assertIn("universal-components", field(workflow_jobs[job], "needs"))
+            self.assertIn("UNIVERSAL_COMPONENTS_SHA256: ${{ needs.universal-components.outputs.manifest_sha256 }}", workflow_jobs[job])
+            download, = [step for step in steps(job, workflow_jobs) if step.startswith("name: download canonical universal components\n")]
+            self.assertEqual(field(download, "name"), "download canonical universal components")
+            self.assertIn("name: ${{ needs.universal-components.outputs.artifact_name }}", download)
+            self.assertNotIn("github.run_attempt", download)
+            self.assertIn("actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0", download)
+
     def test_release_builds_are_hermetic_with_fresh_outputs(self):
         source = (WORKFLOW.parent / "release-package.yml").read_text()
         validate_release_builds_are_hermetic(source)
@@ -1397,7 +1432,8 @@ class ReleasePolicyTests(unittest.TestCase):
                            "INSTALL_VERSION": "1.2.3", "UPDATE_VERSION": "1.2.4", "BUILD_CALLS": str(calls),
                            "BROWSER_IMAGE_CID": "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                            "BROWSER_IMAGE_SHA256": "ab" * 32, "BROWSER_IMAGE_SIZE": "1024",
-                           "RELEASE_PLATFORM": platform}
+                           "RELEASE_PLATFORM": platform,
+                           "UNIVERSAL_COMPONENTS_SHA256": hashlib.sha256(b"canonical manifest").hexdigest()}
                     result = subprocess.run(["bash", "-c", script], cwd=root, env=env,
                                             capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode == 0, existing is None, result.stderr)
@@ -1414,7 +1450,9 @@ class ReleasePolicyTests(unittest.TestCase):
                                   '--browser-vm-image-size', env['BROWSER_IMAGE_SIZE']] if platform != "x86_64-linux" else [])
                         self.assertEqual({item['target'] for item in built}, {str(target)})
                         self.assertEqual({item['build'] for item in built}, {str(build_dir)})
-                        self.assertEqual(built[0]['args'], ['--version', '1.2.3', '--output', str(release / 'inputs/N'), *image])
+                        self.assertEqual(built[0]['args'], ['--version', '1.2.3', '--output', str(release / 'inputs/N'), *image,
+                            '--universal-components', str(root / 'universal-components'),
+                            '--universal-components-sha256', env['UNIVERSAL_COMPONENTS_SHA256']])
                         self.assertEqual(built[1]['args'], ['--version', '1.2.4', '--output', str(release / 'inputs/N1'),
                                                           '--reuse-support', str(release / 'inputs/N')])
                         self.assertFalse(target.exists() or target.is_symlink())

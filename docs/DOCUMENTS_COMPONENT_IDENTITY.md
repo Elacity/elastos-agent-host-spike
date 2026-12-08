@@ -57,9 +57,15 @@ they do not establish the full cause of every cross-host difference. The
 builder keeps its encoding, section contents, and Cargo lockfiles unchanged.
 
 Documents has a universal (`"*"`) asset in `components.json`. Release archive
-merging requires identical universal assets from all workers. Per-host parity
-pins alone leave that release gate open. Release acceptance requires a common
-artifact or a separately approved packaging change.
+merging requires identical universal assets from all workers. The Linux x86_64
+`universal-components` release job builds all compiled universal components once.
+It publishes a source-bound manifest and exposes its SHA-256 and artifact name
+as job outputs. Mac and both Linux workers verify that independent digest,
+source identity, compiler and capsule contracts before packaging the same bytes
+for N. N+1 retains N's support archives. The merge gate continues to require
+byte-identical universal assets. Local and CI builds retain the per-host parity
+pins above. Release acceptance includes the real workflow's `validate-inputs`
+result for all three platforms.
 
 ## Reproduction
 

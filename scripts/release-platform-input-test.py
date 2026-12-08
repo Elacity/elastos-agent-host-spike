@@ -78,6 +78,145 @@ _GUEST_SPEC = importlib.util.spec_from_file_location("guest_inputs", Path(__file
 guest_inputs = importlib.util.module_from_spec(_GUEST_SPEC)
 _GUEST_SPEC.loader.exec_module(guest_inputs)
 
+class UniversalComponentsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.source = self.root / "source"
+        capsule = self.source / "capsules/documents"
+        capsule.mkdir(parents=True)
+        self.contract = {"runtime_abi": "elastos.component/v1", "entrypoint": "documents.component.wasm",
+                         "bus_contract": "elastos:bus@2.0.0",
+                         "wit_world_sha256": hashlib.sha256(b"world").hexdigest()}
+        (capsule / "capsule.json").write_text(json.dumps(self.contract))
+        (self.source / "components.json").write_text(json.dumps({"external": {
+            "documents": {"platforms": {"*": {}}}}}))
+        self.identity = {"commit": "a" * 40, "tree": "b" * 40, "clean": True, "lockfiles": {}}
+        self.payload = b"\x00asm\x0d\x00\x01\x00canonical"
+        for context in (patch.object(inputs, "SOURCE_ROOT", self.source),
+                        patch.object(inputs, "source_identity", return_value=self.identity),
+                        patch.object(inputs, "run", side_effect=self.run_tool)):
+            context.start()
+            self.addCleanup(context.stop)
+        self.args = SimpleNamespace(runtime=self.root / "runtime", source_commit=self.identity["commit"],
+                                    source_tree=self.identity["tree"], output=self.root / "canonical")
+
+    def run_tool(self, *args, **kwargs):
+        if args == ("rustc", "--version"):
+            return "rustc fixture"
+        if len(args) == 3 and args[1] == "build-capsule":
+            (Path(args[2]) / self.contract["entrypoint"]).write_bytes(self.payload)
+            return ""
+        raise AssertionError(args)
+
+    def build(self):
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            inputs.build_universal_components(self.args)
+        self.assertFalse((self.source / "capsules/documents" / self.contract["entrypoint"]).exists())
+        return SimpleNamespace(input=self.args.output, sha256=inputs.digest(self.args.output / "universal-components.json"),
+                               source_commit=self.args.source_commit, source_tree=self.args.source_tree,
+                               output=self.root / "staged")
+
+    def test_build_and_stage_canonical_bytes(self):
+        args = self.build()
+        inputs.stage_universal_components(args)
+        self.assertEqual((args.output / "documents" / self.contract["entrypoint"]).read_bytes(), self.payload)
+
+    def test_build_failure_cleans_generated_component_and_owned_output(self):
+        def fail(*args, **kwargs):
+            (self.source / "capsules/documents" / self.contract["entrypoint"]).write_bytes(self.payload)
+            raise subprocess.CalledProcessError(19, args)
+        with patch.object(inputs, "run", side_effect=fail), self.assertRaises(subprocess.CalledProcessError):
+            inputs.build_universal_components(self.args)
+        self.assertFalse(self.args.output.exists())
+        self.assertFalse((self.source / "capsules/documents" / self.contract["entrypoint"]).exists())
+
+    def test_directory_swap_between_inventory_stat_and_open_is_refused(self):
+        args = self.build()
+        original_open = os.open
+        swapped = []
+        def swap(path, *positional, **keywords):
+            if path == "documents" and "dir_fd" in keywords and not swapped:
+                directory = args.input / "documents"
+                saved = args.input / "swapped"
+                directory.rename(saved)
+                directory.symlink_to(saved, target_is_directory=True)
+                swapped.append(True)
+            return original_open(path, *positional, **keywords)
+        with patch.object(inputs.os, "open", side_effect=swap), self.assertRaises(OSError):
+            inputs.stage_universal_components(args)
+        self.assertTrue(swapped)
+        self.assertFalse(args.output.exists())
+
+    def test_late_corrupt_component_removes_previously_staged_bytes(self):
+        second = self.source / "capsules/zz-second"
+        second.mkdir()
+        (second / "capsule.json").write_text(json.dumps(self.contract))
+        (self.source / "components.json").write_text(json.dumps({"external": {
+            name: {"platforms": {"*": {}}} for name in ("documents", "zz-second")}}))
+        args = self.build()
+        (args.input / "zz-second" / self.contract["entrypoint"]).write_bytes(b"corrupt")
+        with self.assertRaises(ValueError):
+            inputs.stage_universal_components(args)
+        self.assertFalse(args.output.exists())
+        self.assertFalse((second / self.contract["entrypoint"]).exists())
+
+    def test_actual_oversize_file_and_mutated_read_are_refused(self):
+        args = self.build()
+        with patch.object(inputs, "WHOLE_CONTENT_CEILING", 8), self.assertRaises(ValueError):
+            inputs.stage_universal_components(args)
+        self.assertFalse(args.output.exists())
+        original = inputs.read_universal_file
+        def mutated(path, ceiling):
+            data = original(path, ceiling)
+            return data + b"tamper" if path.name.endswith(".wasm") else data
+        with patch.object(inputs, "read_universal_file", side_effect=mutated), self.assertRaises(ValueError):
+            inputs.stage_universal_components(args)
+        self.assertFalse(args.output.exists())
+
+    def test_tampering_refuses_and_removes_partial_output(self):
+        for mutation in ("digest", "commit", "tree", "missing", "symlink", "parent-symlink", "wasm", "oversize",
+                         "entrypoint", "contract", "world", "extra", "rustc", "traversal", "missing-set", "manifest-symlink", "manifest-oversize", "unused-symlink", "extra-file"):
+            with self.subTest(mutation=mutation):
+                args = self.build()
+                manifest = args.input / "universal-components.json"
+                data = json.loads(manifest.read_bytes())
+                binary = args.input / "documents" / self.contract["entrypoint"]
+                if mutation == "digest": args.sha256 = hashlib.sha256(b"wrong").hexdigest()
+                elif mutation in ("commit", "tree"): data["source"][mutation] = "c" * 40
+                elif mutation == "missing": binary.unlink()
+                elif mutation == "symlink":
+                    saved = self.root / "saved"; saved.write_bytes(binary.read_bytes())
+                    binary.unlink(); binary.symlink_to(saved)
+                elif mutation == "parent-symlink":
+                    directory = args.input / "documents"
+                    directory.rename(args.input / "saved")
+                    directory.symlink_to(args.input / "saved", target_is_directory=True)
+                elif mutation == "wasm":
+                    binary.write_bytes(b"not a component")
+                    data["components"]["documents"].update(size=binary.stat().st_size, sha256=inputs.digest(binary))
+                elif mutation == "oversize": data["components"]["documents"]["size"] = inputs.WHOLE_CONTENT_CEILING + 1
+                elif mutation in ("entrypoint", "contract", "world", "traversal"):
+                    key = {"contract": "bus_contract", "world": "wit_world_sha256"}.get(mutation, "entrypoint")
+                    data["components"]["documents"][key] = "../escaped" if mutation == "traversal" else "wrong"
+                elif mutation == "unused-symlink": (args.input / "unused").symlink_to(binary)
+                elif mutation == "extra-file": (args.input / "unused").write_bytes(b"extra")
+                elif mutation == "missing-set": data["components"] = {}
+                elif mutation == "manifest-symlink":
+                    saved = args.input / "saved-manifest"; saved.write_bytes(manifest.read_bytes())
+                    manifest.unlink(); manifest.symlink_to(saved)
+                elif mutation == "extra": data["components"]["extra"] = data["components"]["documents"]
+                elif mutation == "rustc": data["rustc"] = "other compiler"
+                if mutation == "manifest-oversize": data["padding"] = "x" * (1024 * 1024)
+                if mutation not in ("digest", "manifest-symlink"):
+                    manifest.write_text(json.dumps(data)); args.sha256 = inputs.digest(manifest)
+                with self.assertRaises((ValueError, OSError)):
+                    inputs.stage_universal_components(args)
+                self.assertFalse(args.output.exists())
+                shutil.rmtree(args.input)
+
+
 class PlatformInputTest(unittest.TestCase):
     def test_meeting_point_build_identity_is_complete_and_retained(self):
         self.assertIsNone(inputs.relay_build_identity({}))
@@ -1278,6 +1417,34 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
         self.write_json(root / "platform-input.json", {**original, "tools": {}})
         with self.assertRaisesRegex(ValueError, "build tool"):
             inputs.verify(root)
+
+    def test_canonical_documents_merge_and_rebuilt_host_refusal(self):
+        self.template["external"]["documents"] = {"platforms": {"*": {
+            "install_path": "capsules/documents", "extract_path": "documents", "release_path": "documents.tar.gz"}}}
+        self.write_json(inputs.SOURCE_ROOT / "components.json", self.template)
+        canonical = archive_bytes([("documents/documents.component.wasm", inputs.COMPONENT_HEADER + b"canonical", None)])
+        def supply(root, payload):
+            path = root / "artifacts/documents.tar.gz"
+            path.write_bytes(payload)
+            manifest = json.loads((root / "components.json").read_bytes())
+            manifest["external"]["documents"] = {"platforms": {"*": {
+                "install_path": "capsules/documents", "extract_path": "documents", "release_path": "documents.tar.gz",
+                "checksum": "sha256:" + inputs.digest(path), "size": len(payload)}}}
+            self.write_json(root / "components.json", manifest)
+            self.write_json(root / "components-template.json", self.template)
+            self.refresh(root)
+        for root in self.bundles.values():
+            supply(root, canonical)
+        self.assertEqual(set(inputs.validate_inputs(self.values())), set(inputs.PLATFORMS))
+        staged = self.root / "canonical-publication"
+        inputs.stage_inputs(self.values(), "0.7.1", staged)
+        self.assertEqual((staged / "artifacts/documents.tar.gz").read_bytes(), canonical)
+        supply(self.bundles["aarch64-darwin"], archive_bytes([
+            ("documents/documents.component.wasm", inputs.COMPONENT_HEADER + b"host-rebuilt", None)]))
+        with self.assertRaisesRegex(ValueError, "conflicting universal asset: artifacts/documents.tar.gz"):
+            inputs.validate_inputs(self.values())
+        with self.assertRaisesRegex(ValueError, "conflicting universal asset: artifacts/documents.tar.gz"):
+            inputs.stage_inputs(self.values(), "0.7.1", self.root / "refused-publication")
 
     def test_rehashed_universal_conflict_rejects(self):
         root = self.bundles["aarch64-darwin"]
