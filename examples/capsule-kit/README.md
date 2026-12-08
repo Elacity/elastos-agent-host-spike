@@ -37,18 +37,44 @@ the same gate to refuse it. The full viewer gate calls that same hash command be
 A6 and A7 stay where their one source already is: the bundle tool and the Bus v2 proof are each the only copy,
 used directly, so nothing moved.
 
-`scripts/build_input.py` provides the offline input verifier for the next kit builder (Python 3.11+).
-Import `verify(spec, root, rustc_verbose, target)` with the selected compiler's verbose output and target;
-it returns `None` or raises `Refusal` with a stable reason. Keep the spec outside the clean source repo.
-The strict spec has `compiler: {release, commit_hash, llvm_version}`, `target`, `platform` (compiler host),
-`source_closure: [{path, sha256}]` (sorted, unique, every tracked file), and
-`dependencies: {lockfile, sha256, packages}`. `packages` contains the exact Cargo.lock package tables,
-including transitive dependencies. Files are regular, symlink-free and limited to 16 MiB each.
-The verifier refuses ignored files (`dirty_source`), redirected or sparse worktrees and Git filters
-(`invalid_repository`), and external Cargo build paths or sourceless packages without an in-root
-manifest (`external_path_dependency`). Cargo manifests, config files and the lockfile are bound to
-the closure bytes used for validation. Root paths are resolved before symlink checks inside the root.
-Supported hosts provide POSIX no-follow and directory-relative file operations; other hosts receive
-`unsupported_platform`. The compiler pin includes the exact LLVM version.
-Run its tests with `python3 -I -B examples/capsule-kit/scripts/build_input_test.py`.
-`examples/capsule-kit/guest/verify.sh` runs these tests as part of the shared viewer gate.
+`scripts/build_input.py` constructs offline Cargo inputs for the next kit builder (Python 3.11+, POSIX).
+Call `prepare(spec, repo, work_dir, rustc_verbose, target)` with the selected compiler's full
+`rustc -vV` output and target. It returns `(src_dir, env, cargo_cmd)` or raises `Refusal(code)`.
+Run `cargo_cmd` with `cwd=src_dir` and the returned environment. The caller owns `work_dir` and
+removes it after use, including after a refusal. Keep the spec outside the source repository.
+
+The strict spec has `revision` (the full 40-hex HEAD commit), `rustc_verbose` (the full output,
+including LLVM and host), `target`, `source_closure: [{path, sha256}]` (sorted, unique, every
+committed file), and `dependencies: {sha256, packages, vendor_dir}`. `sha256` binds the root
+`Cargo.lock`; `packages` contains its exact package tables, including transitive dependencies.
+`vendor_dir` names an existing Cargo vendor directory. Cargo validates registry checksums.
+The builder copies that directory into a fresh Cargo home and maps every locked registry to it.
+Git dependencies receive `unpinned_dependency`; this builder accepts vendored registry dependencies
+and in-tree packages. The lockfile belongs at `<src_dir>/Cargo.lock`.
+
+The export uses Git tree objects and blob bytes, so Git export attributes and ignored files have
+no effect on the build. It accepts regular files up to 16 MiB each, 4096 files and 128 MiB total.
+It refuses symbolic links and submodules (`unsupported_tree_entry`), case-folded file or directory
+collisions (`case_collision`), Cargo configuration anywhere in the tree (`forbidden_cargo_config`),
+and toolchain overrides that differ from the pin (`unpinned_compiler`). Ancestor Cargo manifests,
+Cargo configuration and toolchain files receive `ancestor_build_config`. Each build needs a fresh
+output directory (`work_dir_exists`). Git worktree redirection, sparse settings and filters receive
+`invalid_repository`; modified, staged, untracked or index-hidden source receives `dirty_source`.
+A different HEAD receives `unpinned_revision`. Ignored files stay outside the export.
+
+Cargo paths resolve within the export (`external_path_dependency`). Paths with globs and `..`
+receive the same refusal, including globs that can match zero directories. TOML syntax, encoding
+and table type errors receive `malformed_toml`. Schema errors receive `invalid_spec` or
+`unknown_field`; closure, lock and package drift receive `source_closure_mismatch`,
+`dependency_lock_mismatch` and `unlisted_dependency`. Invalid vendor paths receive `invalid_vendor`;
+filesystem failures receive `invalid_input`. Invalid exported paths receive `invalid_path`, export
+limits receive `export_limit`, and target drift receives `unpinned_target`.
+
+The environment allows only the operator's `PATH` and optional `RUSTUP_HOME`, then supplies private
+Home, temporary, Cargo and target directories, the pinned `RUSTUP_TOOLCHAIN`, fixed locale and
+epoch, and disabled incremental compilation. The operator selects the observed compiler through
+`PATH` and supplies its installed toolchain store through `RUSTUP_HOME` when using rustup.
+Cargo runs with `--locked --offline`; the generated configuration also sets offline mode.
+Run tests with `python3 -I -B examples/capsule-kit/scripts/build_input_test.py`.
+The tests include dirty-source and compiler refusal plants plus real offline Cargo metadata.
+`examples/capsule-kit/guest/verify.sh` runs them as part of the shared viewer gate.

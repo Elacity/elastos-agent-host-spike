@@ -1,242 +1,138 @@
-"""Pinned kit inputs (Python >=3.11). Pure verifier; no build or download.
-
-verify(spec, root, rustc_verbose, target) returns None or raises Refusal(code).
-The caller supplies observations from its selected compiler and build target.
-Source closure covers ALL tracked files in a clean repository rooted at root.
-Keep the specification outside that closure to avoid a self-referential hash.
-"""
-import errno
-import hashlib
-import os
+"""Construct offline Cargo inputs from a pinned Git tree (Python 3.11+, POSIX)."""
+import hashlib, json, os, re, shutil, subprocess, tomllib
 from pathlib import Path
-import posixpath
-import re
-import stat
-import subprocess
-import tomllib
-
-MAX_BYTES = 16 * 1024 * 1024
-HEX = r'[0-9a-f]{64}'
-TRIPLE = r'(?:wasm32|wasm64|aarch64|x86_64|i686|armv7|riscv64gc)-[a-z0-9_]+-[a-z0-9_-]+'
-
-
+MAX_BYTES, MAX_FILES, MAX_TOTAL = 16 * 1024**2, 4096, 128 * 1024**2
+HEX, TRIPLE = r'[0-9a-f]{64}', r'(?:wasm32|wasm64|aarch64|x86_64|i686|armv7|riscv64gc)-[a-z0-9_]+-[a-z0-9_-]+'
 class Refusal(ValueError):
-    """Stable machine-readable reason, also available as str(exception)."""
-
-
+    """Stable refusal code; caller owns removal of work_dir, including on failure."""
 def require(ok, reason):
-    if not ok:
-        raise Refusal(reason)
-
-
+    if not ok: raise Refusal(reason)
+def matches(pattern, value): return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 def fields(obj, required, optional=()):
-    require(isinstance(obj, dict), 'invalid_spec')
+    require(isinstance(obj, dict) and set(required) <= obj.keys(), 'invalid_spec')
     require(not (obj.keys() - set(required) - set(optional)), 'unknown_field')
-    require(set(required) <= obj.keys(), 'invalid_spec')
-
-
-def matches(pattern, value):
-    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
-
-
-def safe_path(path):
-    require(isinstance(path, str) and path and '\x00' not in path and '\\' not in path
-            and all(p not in ('', '.', '..') for p in path.split('/'))
-            and not any(0xD800 <= ord(c) <= 0xDFFF for c in path), 'invalid_path')
-    return path
-
-
-def check_os():
-    require(all(isinstance(getattr(os, flag, None), int) for flag in
-                ('O_NOFOLLOW', 'O_DIRECTORY', 'O_NONBLOCK'))
-            and {os.open, os.stat} <= os.supports_dir_fd
-            and os.stat in os.supports_follow_symlinks, 'unsupported_platform')
-
-
-def read_file(root, path):
-    check_os()
-    root = Path(root).resolve(strict=True)
-    parts = safe_path(path).split('/')
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for i, part in enumerate(parts):
-            require(part not in ('', '.', '..'), 'invalid_path')
-            info = os.stat(part, dir_fd=fd, follow_symlinks=False)
-            require(not stat.S_ISLNK(info.st_mode), 'symlink_in_source')
-            child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                            | (os.O_DIRECTORY if i < len(parts) - 1 else 0), dir_fd=fd)
-            os.close(fd)
-            fd = child
-        require(stat.S_ISREG(os.fstat(fd).st_mode), 'source_closure_mismatch')
-        require(os.fstat(fd).st_size <= MAX_BYTES, 'file_too_large')
-        with os.fdopen(os.dup(fd), 'rb') as stream:
-            data = stream.read(MAX_BYTES + 1)
-        require(len(data) <= MAX_BYTES, 'file_too_large')
-        return data
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise Refusal('symlink_in_source') from error
-        raise
-    finally:
-        os.close(fd)
-
-
-def git(root, *args):
-    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
-    env.update(GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_NOSYSTEM='1',
-               GIT_CONFIG_GLOBAL=os.devnull, GIT_CEILING_DIRECTORIES=str(root.parent))
-    result = subprocess.run(['git', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.excludesFile=', '-C', str(root), *args], env=env, capture_output=True)
-    require(result.returncode == 0, 'invalid_repository')
-    return result.stdout
-
-
-def verify(spec, root, rustc_verbose, target):
-    """Order: schema, toolchain, dirt, dependencies, closure; filesystem failures close."""
-    try:
-        check_os()
-        _verify(spec, Path(root).resolve(strict=True), rustc_verbose, target)
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError, TypeError, KeyError) as error:
-        raise Refusal('invalid_input') from error
-
-
-def cargo_inputs(root, tracked, digests):
-    """Bind parsed Cargo inputs to the closure; external build paths fail closed."""
+def git(root, *args, stream=False):
+    env = {k: os.environ[k] for k in ('PATH', 'TMPDIR') if k in os.environ}
+    env.update(GIT_OPTIONAL_LOCKS='0', GIT_NO_REPLACE_OBJECTS='1', GIT_NO_LAZY_FETCH='1', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_CEILING_DIRECTORIES=str(root.parent))
+    cmd = ['git', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.excludesFile=', '-C', str(root), *args]
+    if stream: return subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    result = subprocess.run(cmd, env=env, capture_output=True)
+    require(result.returncode == 0, 'invalid_repository'); return result.stdout
+def cargo_inputs(src, files, release, target):
+    def table(value):
+        require(isinstance(value, dict), 'malformed_toml'); return value
+    def path(base, value):
+        require(isinstance(value, str), 'malformed_toml')
+        require(value and not value.startswith('/') and not re.search(r'[\\\x00]|^[A-Za-z]:', value), 'external_path_dependency')
+        require(not ('..' in value.split('/') and any(c in value for c in '*?[')) and all('**' not in p or p == '**' for p in value.split('/')), 'external_path_dependency')
+        require((base / value).resolve().is_relative_to(src) and all(p.resolve().is_relative_to(src) for p in base.glob(value)), 'external_path_dependency')
+    def deps(base, value):
+        for dep in table(value).values():
+            require(isinstance(dep, (dict, str)), 'malformed_toml')
+            if isinstance(dep, dict) and 'path' in dep: path(base, dep['path'])
     manifests = {}
-
-    def build_path(base, value, dependency=False):
-        require(isinstance(value, str) and value and not value.startswith('/')
-                and '\\' not in value and not re.match(r'[A-Za-z]:', value)
-                and '\x00' not in value, 'external_path_dependency')
-        path = posixpath.normpath(posixpath.join(base, value))
-        require(path != '..' and not path.startswith('../'), 'external_path_dependency')
-        if dependency:
-            require(posixpath.normpath(posixpath.join(path, 'Cargo.toml')) in tracked,
-                    'external_path_dependency')
-
-    def dependency_paths(base, table):
-        for dependency in table.values():
-            if isinstance(dependency, dict) and 'path' in dependency:
-                build_path(base, dependency['path'], dependency=True)
-
-    for path in tracked:
-        if posixpath.basename(path) != 'Cargo.toml' and not (
-                path == '.cargo/config' or path == '.cargo/config.toml'
-                or path.endswith(('/.cargo/config', '/.cargo/config.toml'))):
-            continue
-        data = read_file(root, path)
-        digests[path] = hashlib.sha256(data).hexdigest()
-        document = tomllib.loads(data.decode('utf-8'))
-        base = posixpath.dirname(path)
-        if posixpath.basename(path) != 'Cargo.toml':
-            # Cargo config paths are relative to the directory containing .cargo.
-            base = posixpath.dirname(base)
-            for override in document.get('paths', []):
-                build_path(base, override, dependency=True)
-            for table in document.get('patch', {}).values():
-                dependency_paths(base, table)
-            for source in document.get('source', {}).values():
-                for key in ('directory', 'local-registry'):
-                    if key in source:
-                        build_path(base, source[key])
-            continue
-        manifests[base] = document
-        dependency_sections = ('dependencies', 'dev-dependencies', 'build-dependencies')
-        for table in (document, *document.get('target', {}).values()):
-            for section in dependency_sections:
-                dependency_paths(base, table.get(section, {}))
-        for table in document.get('patch', {}).values():
-            dependency_paths(base, table)
-        dependency_paths(base, document.get('replace', {}))
-        workspace = document.get('workspace', {})
-        dependency_paths(base, workspace.get('dependencies', {}))
-        for member in workspace.get('members', []):
-            build_path(base, member)
-        package = document.get('package', {})
-        for key in ('build', 'workspace'):
-            if isinstance(package.get(key), str):
-                build_path(base, package[key])
-        for section in ('lib', 'bin', 'example', 'test', 'bench'):
-            targets = document.get(section, [])
-            for target in ([targets] if isinstance(targets, dict) else targets):
-                if 'path' in target:
-                    build_path(base, target['path'])
-    packages = set()
-    for base, document in manifests.items():
-        package = document.get('package', {})
-        version = package.get('version')
+    for name in files:
+        lower, base = name.casefold(), (src / name).parent
+        require(tuple(Path(lower).parts[-2:]) not in (('.cargo', 'config'), ('.cargo', 'config.toml')), 'forbidden_cargo_config')
+        if Path(lower).name not in ('cargo.toml', 'cargo.lock', 'rust-toolchain', 'rust-toolchain.toml'): continue
+        data = (src / name).read_text(encoding='utf-8'); doc = tomllib.loads(data) if Path(lower).name != 'rust-toolchain' else {'toolchain': {'channel': data.strip()}}
+        if Path(lower).name.startswith('rust-toolchain'):
+            tc = table(doc.get('toolchain')); require(isinstance(tc.get('targets', []), list), 'malformed_toml')
+            require(tc.get('channel') == release and 'path' not in tc and ('targets' not in tc or target in tc['targets']), 'unpinned_compiler')
+        if Path(lower).name != 'cargo.toml': continue
+        manifests[base] = doc; ws, pkg = table(doc.get('workspace', {})), table(doc.get('package', {}))
+        for group in (doc, ws, *table(doc.get('target', {})).values()):
+            for key in ('dependencies', 'dev-dependencies', 'build-dependencies', 'dev_dependencies', 'build_dependencies'): deps(base, table(group).get(key, {}))
+        for group in table(doc.get('patch', {})).values(): deps(base, group)
+        deps(base, doc.get('replace', {}))
+        for key in ('members', 'default-members', 'exclude'):
+            require(isinstance(ws.get(key, []), list), 'malformed_toml')
+            for value in ws.get(key, []): path(base, value)
+        for value in (pkg[k] for k in ('build', 'workspace') if k in pkg and not (k == 'build' and isinstance(pkg[k], bool))): path(base, value)
+        for key in ('lib', 'bin', 'example', 'test', 'bench'):
+            targets = [table(doc[key])] if key == 'lib' and key in doc else doc.get(key, [])
+            require(isinstance(targets, list), 'malformed_toml')
+            for item in targets:
+                if 'path' in table(item): path(base, item['path'])
+    local = set()
+    for base, doc in manifests.items():
+        pkg = doc.get('package', {}); version = pkg.get('version')
         if version == {'workspace': True}:
-            ancestor = base
-            while True:
-                workspace = manifests.get(ancestor, {}).get('workspace')
-                if workspace is not None:
-                    version = workspace.get('package', {}).get('version')
-                    break
-                if not ancestor:
-                    break
-                ancestor = posixpath.dirname(ancestor)
-        if isinstance(package.get('name'), str) and isinstance(version, str):
-            packages.add((package['name'], version))
-    return packages
-
-
-def _verify(spec, root, rustc_verbose, target):
-    fields(spec, ('compiler', 'target', 'platform', 'source_closure', 'dependencies'))
-    compiler = spec['compiler']
-    require(isinstance(compiler, dict) and {'release', 'commit_hash', 'llvm_version'} <= compiler.keys(), 'unpinned_compiler')
-    fields(compiler, ('release', 'commit_hash', 'llvm_version'))
-    require(isinstance(rustc_verbose, str), 'unpinned_compiler')
-    pairs = [line.split(': ', 1) for line in rustc_verbose.splitlines() if ': ' in line]
-    observed = dict(pairs)
-    require(len(observed) == len(pairs), 'unpinned_compiler')
-    require(matches(r'\d+\.\d+\.\d+', compiler['release'])
-            and matches(r'[0-9a-f]{40}', compiler['commit_hash'])
-            and compiler['release'] == observed.get('release')
-            and compiler['commit_hash'] == observed.get('commit-hash')
-            and matches(r'\d+\.\d+\.\d+', compiler['llvm_version'])
-            and compiler['llvm_version'] == observed.get('LLVM version'), 'unpinned_compiler')
+            owner = (base / pkg['workspace']).resolve() if 'workspace' in pkg else next((p for p in (base, *base.parents) if 'workspace' in manifests.get(p, {})), base)
+            version = table(table(manifests.get(owner, {}).get('workspace', {})).get('package', {})).get('version')
+        if isinstance(pkg.get('name'), str) and isinstance(version, str): local.add((pkg['name'], version))
+    lock = tomllib.loads((src / 'Cargo.lock').read_text(encoding='utf-8'))
+    require(isinstance(lock.get('package'), list) and all(isinstance(p, dict) for p in lock['package']), 'malformed_toml')
+    return lock['package'], local
+def prepare(spec, repo, work_dir, rustc_verbose, target):
+    """Return (src_dir, cleared environment, cargo argv); run argv with cwd=src_dir."""
+    try: return _prepare(spec, Path(repo).resolve(strict=True), Path(work_dir).absolute(), rustc_verbose, target)
+    except (tomllib.TOMLDecodeError, UnicodeError, AttributeError, TypeError, KeyError) as error: raise Refusal('malformed_toml') from error
+    except OSError as error: raise Refusal('invalid_input') from error
+def _prepare(spec, repo, work, observed, target):
+    fields(spec, ('revision', 'rustc_verbose', 'target', 'source_closure', 'dependencies'))
+    require(isinstance(observed, str) and isinstance(spec['rustc_verbose'], str), 'unpinned_compiler')
+    lines = spec['rustc_verbose'].strip().splitlines(); require(bool(lines), 'unpinned_compiler')
+    pairs = [s.split(': ', 1) for s in lines[1:]]
+    require(all(len(p) == 2 for p in pairs), 'unpinned_compiler')
+    compiler = dict(pairs)
+    require(len(compiler) == len(pairs) and compiler.get('binary') == 'rustc' and all(compiler.get(k) for k in ('release', 'commit-hash', 'host', 'LLVM version')) and lines[0].startswith('rustc ') and matches(r'\d+\.\d+\.\d+', compiler['release']) and matches(r'[0-9a-f]{40}', compiler['commit-hash']) and matches(TRIPLE, compiler['host']) and matches(r'\d+\.\d+\.\d+', compiler['LLVM version']) and spec['rustc_verbose'].strip() == observed.strip(), 'unpinned_compiler')
     require(matches(TRIPLE, spec['target']) and spec['target'] == target, 'unpinned_target')
-    require(matches(TRIPLE, spec['platform']) and spec['platform'] == observed.get('host'), 'unpinned_platform')
-    for option, expected in (('--is-inside-work-tree', b'true\n'),
-                             ('--is-bare-repository', b'false\n'),
-                             ('--show-prefix', b'\n'),
-                             ('--show-toplevel', os.fsencode(root) + b'\n')):
-        require(git(root, 'rev-parse', option) == expected, 'invalid_repository')
-    for setting in git(root, 'config', '--list', '-z').split(b'\0'):
+    for option, expected in (('--is-inside-work-tree', b'true\n'), ('--is-bare-repository', b'false\n'), ('--show-prefix', b'\n'), ('--show-toplevel', os.fsencode(repo) + b'\n')): require(git(repo, 'rev-parse', option) == expected, 'invalid_repository')
+    for setting in git(repo, 'config', '--list', '-z').split(b'\0'):
         key, _, value = setting.partition(b'\n')
-        require(key != b'core.worktree' and not key.startswith(b'filter.')
-                and not (key in (b'core.sparsecheckout', b'extensions.worktreeconfig')
-                         and value.lower() not in (b'false', b'no', b'off', b'0')), 'invalid_repository')
-    dirty = git(root, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none')
-    flagged = any(e[:1] == b'S' or e[:1].islower() for e in git(root, 'ls-files', '-v', '-z').split(b'\0') if e)
+        require(key != b'core.worktree' and not key.startswith(b'filter.') and not (key in (b'core.sparsecheckout', b'extensions.worktreeconfig') and value.lower() not in (b'false', b'no', b'off', b'0')), 'invalid_repository')
+    dirty = git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none')
+    flagged = any(e[:1] == b'S' or e[:1].islower() for e in git(repo, 'ls-files', '-v', '-z').split(b'\0') if e)
     require(not dirty and not flagged, 'dirty_source')
-    deps = spec['dependencies']
-    fields(deps, ('lockfile', 'sha256', 'packages'))
-    lock = read_file(root, deps['lockfile'])
-    require(matches(HEX, deps['sha256']) and hashlib.sha256(lock).hexdigest() == deps['sha256'], 'dependency_lock_mismatch')
-    require(isinstance(deps['packages'], list), 'invalid_spec')
-    tracked = git(root, 'ls-files', '-z').decode('utf-8').rstrip('\0').split('\0')
-    digests = {deps['lockfile']: hashlib.sha256(lock).hexdigest()}
-    local_packages = cargo_inputs(root, tracked, digests)
-    for package in deps['packages']:
-        fields(package, ('name', 'version'), ('source', 'checksum', 'dependencies', 'replace'))
-        source = package.get('source', '')
-        require(isinstance(source, str) and ('source' not in package or source), 'unpinned_dependency')
-        require(matches(r'[A-Za-z0-9_-]+', package['name'])
-                and matches(r'\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?', package['version'])
-                and (not source or (source.startswith('registry+') and matches(HEX, package.get('checksum')))
-                     or matches(r'git\+[^\s]+#[0-9a-f]{40}', source)), 'unpinned_dependency')
-        if 'source' not in package:
-            require((package['name'], package['version']) in local_packages, 'external_path_dependency')
-    require(tomllib.loads(lock.decode('utf-8')).get('package') == deps['packages'], 'unlisted_dependency')
-    closure = spec['source_closure']
-    require(isinstance(closure, list), 'invalid_spec')
-    for entry in closure:
-        fields(entry, ('path', 'sha256'))
-        safe_path(entry['path'])
-        require(matches(HEX, entry['sha256']), 'source_closure_mismatch')
-    paths = [entry['path'] for entry in closure]
-    require(paths == sorted(set(paths)) and paths == sorted(tracked)
-            and deps['lockfile'] in paths, 'source_closure_mismatch')
-    for entry in closure:
-        digest = hashlib.sha256(read_file(root, entry['path'])).hexdigest()
-        require(digest == entry['sha256'] and digest == digests.get(entry['path'], digest), 'source_closure_mismatch')
+    require(matches(r'[0-9a-f]{40}', spec['revision']) and git(repo, 'rev-parse', 'HEAD').decode().strip() == spec['revision'], 'unpinned_revision')
+    deps = spec['dependencies']; fields(deps, ('sha256', 'packages', 'vendor_dir'))
+    require(isinstance(spec['source_closure'], list) and isinstance(deps['packages'], list), 'invalid_spec')
+    for entry in spec['source_closure']: fields(entry, ('path', 'sha256'))
+    for package in deps['packages']: fields(package, ('name', 'version'), ('source', 'checksum', 'dependencies', 'replace'))
+    require(not work.exists() and not work.is_symlink(), 'work_dir_exists')
+    for parent in work.resolve().parents:
+        require(not any(p.name.casefold() in ('cargo.toml', 'rust-toolchain', 'rust-toolchain.toml') or (p.name.casefold() == '.cargo' and any(c.name.casefold() in ('config', 'config.toml') for c in p.iterdir())) for p in parent.iterdir()), 'ancestor_build_config')
+    entries, folded, total = [], {}, 0
+    for record in git(repo, 'ls-tree', '-r', '-z', '-l', spec['revision']).split(b'\0')[:-1]:
+        meta, raw = record.split(b'\t', 1); mode, kind, oid, size = meta.split()
+        require(mode in (b'100644', b'100755') and kind == b'blob', 'unsupported_tree_entry')
+        name = raw.decode('utf-8')
+        require(name and not re.search(r'[\\\x00]', name) and all(p.casefold() not in ('', '.', '..', '.git') for p in name.split('/')), 'invalid_path')
+        for i in range(1, len(name.split('/')) + 1):
+            prefix = '/'.join(name.split('/')[:i])
+            require(folded.setdefault(prefix.casefold(), prefix) == prefix, 'case_collision')
+        total += int(size); entries.append((name, oid, int(size), mode))
+        require(int(size) <= MAX_BYTES and len(entries) <= MAX_FILES and total <= MAX_TOTAL, 'export_limit')
+    work = work.resolve(); work.mkdir(mode=0o700)
+    src, cargo = work / 'src', work / 'cargo-home'
+    for directory in (src, cargo, work / 'home', work / 'tmp'): directory.mkdir(mode=0o700)
+    closure = []
+    with git(repo, 'cat-file', '--batch', stream=True) as process:
+        for name, oid, size, mode in entries:
+            process.stdin.write(oid + b'\n'); process.stdin.flush()
+            require(process.stdout.readline().split() == [oid, b'blob', str(size).encode()], 'invalid_repository')
+            data = process.stdout.read(size)
+            require(len(data) == size and process.stdout.read(1) == b'\n', 'invalid_repository')
+            dest = src / name; dest.parent.mkdir(parents=True, exist_ok=True)
+            with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755 if mode == b'100755' else 0o644), 'wb') as output: output.write(data)
+            closure.append(dict(path=name, sha256=hashlib.sha256(data).hexdigest()))
+        process.stdin.close(); require(process.wait() == 0, 'invalid_repository')
+    require(sorted(closure, key=lambda e: e['path']) == spec['source_closure'], 'source_closure_mismatch')
+    packages, local = cargo_inputs(src, [e[0] for e in entries], compiler['release'], target)
+    require(hashlib.sha256((src / 'Cargo.lock').read_bytes()).hexdigest() == deps['sha256'], 'dependency_lock_mismatch')
+    require(packages == deps['packages'], 'unlisted_dependency')
+    for p in packages:
+        source = p.get('source', '')
+        require(matches(r'[A-Za-z0-9_-]+', p.get('name')) and matches(r'\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?', p.get('version')) and ('source' not in p or isinstance(source, str) and source.startswith('registry+') and matches(HEX, p.get('checksum'))), 'unpinned_dependency')
+        require('source' in p or (p['name'], p['version']) in local, 'external_path_dependency')
+    require(isinstance(deps['vendor_dir'], str) and not any(c in deps['vendor_dir'] for c in '\r\n\0'), 'invalid_vendor')
+    vendor = Path(deps['vendor_dir']).resolve(strict=True)
+    require(vendor.is_dir() and not (cargo / 'vendor').is_relative_to(vendor) and all(not p.is_symlink() and (p.is_dir() or p.is_file()) for p in vendor.rglob('*')), 'invalid_vendor')
+    shutil.copytree(vendor, cargo / 'vendor')
+    sources = {'crates-io': {'replace-with': 'vendor'}, 'vendor': {'directory': str(cargo / 'vendor')}}
+    sources.update({p['source'][9:]: {'registry': p['source'][9:], 'replace-with': 'vendor'} for p in packages if p.get('source', '').startswith('registry+')})
+    (cargo / 'config.toml').write_text('[net]\noffline = true\n' + ''.join('\n[source.' + json.dumps(k, ensure_ascii=False) + ']\n' + ''.join(key + ' = ' + json.dumps(value, ensure_ascii=False) + '\n' for key, value in v.items()) for k, v in sources.items()))
+    env = {k: os.environ[k] for k in ('PATH', 'RUSTUP_HOME') if k in os.environ}
+    env.update(HOME=str(work / 'home'), TMPDIR=str(work / 'tmp'), CARGO_HOME=str(cargo), CARGO_TARGET_DIR=str(work / 'target'), RUSTUP_TOOLCHAIN=compiler['release'] + '-' + compiler['host'], CARGO_INCREMENTAL='0', SOURCE_DATE_EPOCH='0', LC_ALL='C')
+    return src, env, ['cargo', 'build', '--locked', '--offline', '--target', target, '--manifest-path', str(src / 'Cargo.toml')]
