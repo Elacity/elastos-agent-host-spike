@@ -72,17 +72,24 @@ def main():
     args = parser.parse_args()
     command = ([args.node] if args.node else []) + [args.playwright_cli, "install-deps", "--dry-run", *args.browsers]
     try:
-        dry_run = subprocess.run(command, capture_output=True, text=True, check=True)
+        dry_run = subprocess.run(command, capture_output=True, text=True, check=False, timeout=60)
+        if dry_run.returncode != 0:
+            detail = (dry_run.stdout + "\n" + dry_run.stderr).strip()[:4096]
+            raise ValueError(f"dependency check exited {dry_run.returncode}: {detail}")
+        lines = [line.strip() for line in dry_run.stdout.splitlines() if line.strip()]
+        if lines == ["All system dependencies are installed."]:
+            print("Playwright system library parity: all system dependencies installed")
+            return 0
         packages = packages_from_dry_run(dry_run.stdout)
         missing = []
         for package in sorted(packages):
             status = subprocess.run(["dpkg-query", "-W", "-f=${Status}\n", "--", package],
-                                    capture_output=True, text=True)
+                                    capture_output=True, text=True, timeout=30)
             if status.returncode != 0 or "install ok installed" not in status.stdout.splitlines():
                 missing.append(package)
         if missing:
             raise ValueError("missing installed packages: " + " ".join(missing))
-    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
         print(f"Playwright system library parity: {error}", file=sys.stderr)
         return 1
     print(f"Playwright system library parity: {len(packages)} packages installed")
