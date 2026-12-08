@@ -7584,10 +7584,17 @@ mod tests {
                 }
                 _ => {}
             }
-            assert!(
-                state.begin_write(&request, bytes).is_err(),
-                "refusal row {row}"
-            );
+            let refusal = match state.begin_write(&request, bytes) {
+                Ok(_) => panic!("refusal row {row} was admitted"),
+                Err(err) => format!("{err:?}"),
+            };
+            // The digest check would also refuse these two, so name the entry-state refusal.
+            if matches!(row, "no_entry" | "used_entry") {
+                assert!(
+                    refusal.contains("has no entered text"),
+                    "refusal row {row}: {refusal}"
+                );
+            }
         }
     }
 
