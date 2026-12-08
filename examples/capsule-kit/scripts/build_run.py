@@ -8,6 +8,9 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
+
+MAX_STDERR = 4096
 
 MODULE = Path(__file__).resolve()
 loader = importlib.util.spec_from_file_location('build_input', MODULE.with_name('build_input.py'))
@@ -43,17 +46,14 @@ def run(spec, repo, work_dir, target):
     """Return (Wasm Path, SHA-256 hex). Caller removes work_dir after use."""
     if not isinstance(target, str): raise TypeError('target must be a string')
     repo, work_path = Path(repo), Path(work_dir)
-    try: work = work_path.absolute().resolve()
-    except OSError as error: raise Refusal('invalid_input') from error
+    try: work = build_input.resolve(work_path.absolute())
+    except (OSError, RuntimeError) as error: raise Refusal('invalid_input') from error
+    build_input.fields(spec, ('revision', 'rustc_verbose', 'target', 'source_closure', 'dependencies'))
+    compiler = build_input.parse_compiler(spec['rustc_verbose'])
+    env = build_input.toolchain_env()  # Before HOME moves into work_dir; nothing is created on refusal.
     prefix = isolation_prefix()
-    verbose = spec.get('rustc_verbose') if isinstance(spec, dict) else None
-    pairs = dict(line.split(': ', 1) for line in verbose.splitlines()[1:] if ': ' in line) if isinstance(verbose, str) else {}
-    if not (build_input.matches(r'\d+\.\d+\.\d+', pairs.get('release')) and
-            build_input.matches(build_input.TRIPLE, pairs.get('host'))):
-        return build_input.prepare(spec, repo, work_dir, '', target)
-    env = {k: os.environ[k] for k in ('PATH', 'RUSTUP_HOME') if k in os.environ}
     env.update(HOME=str(work / 'home'), TMPDIR=str(work / 'tmp'), CARGO_HOME=str(work / 'cargo-home'),
-               CARGO_TARGET_DIR=str(work / 'target'), RUSTUP_TOOLCHAIN=pairs['release'] + '-' + pairs['host'],
+               CARGO_TARGET_DIR=str(work / 'target'), RUSTUP_TOOLCHAIN=compiler['release'] + '-' + compiler['host'],
                CARGO_INCREMENTAL='0', SOURCE_DATE_EPOCH='0', LC_ALL='C', TZ='UTC')
     def observe(args):
         try:
@@ -65,10 +65,25 @@ def run(spec, repo, work_dir, target):
     observed = observe(['rustc', '-vV'])
     sysroot = build_input.check_sysroot(observe(['rustc', '--print', 'sysroot']).rstrip('\r\n'))
     src, env, command = build_input.prepare(spec, repo, work_dir, observed, target, sysroot=sysroot)
+    tail = bytearray()
+    def drain(stream):
+        try:
+            while chunk := stream.read(4096):
+                tail.extend(chunk)
+                del tail[:-MAX_STDERR]
+        except (OSError, ValueError):
+            pass
+    def build_failure():
+        encoded = bytes(tail).decode('utf-8', 'replace').strip().encode('utf-8')[-MAX_STDERR:]
+        while encoded and 0x80 <= encoded[0] <= 0xBF: encoded = encoded[1:]
+        detail = encoded.decode('utf-8')
+        return Refusal('build_failed: ' + detail if detail else 'build_failed')
     try:
         # A session lets timeout cleanup terminate Cargo's owned descendants too.
         with subprocess.Popen(wrap(prefix, command), cwd=src, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True) as process:
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True) as process:
+            reader = threading.Thread(target=drain, args=(process.stderr,), daemon=True)
+            reader.start()
             try:
                 process.wait(timeout=600)
             except BaseException:
@@ -76,9 +91,11 @@ def run(spec, repo, work_dir, target):
                 except ProcessLookupError: pass
                 process.wait()
                 raise
-            if process.returncode: raise Refusal('build_failed')
+            finally:
+                reader.join(timeout=2)
+            if process.returncode: raise build_failure()
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise Refusal('build_failed') from error
+        raise build_failure() from error
     directory = Path(env['CARGO_TARGET_DIR']) / target / ('release' if '--release' in command else 'debug')
     try:
         artifacts = [p for p in directory.iterdir() if p.name.endswith('.wasm')] if directory.exists() else []
@@ -102,7 +119,7 @@ def main(args):
         with open(args[0], 'rb') as source: data = source.read(build_input.MAX_BYTES + 1)
         if len(data) > build_input.MAX_BYTES: raise Refusal('invalid_spec')
         try: spec = json.loads(data)
-        except (ValueError, UnicodeDecodeError) as error: raise Refusal('invalid_spec') from error
+        except (ValueError, UnicodeDecodeError, RecursionError) as error: raise Refusal('invalid_spec') from error
         artifact, digest = run(spec, *args[1:])
         print(f'{digest}  {artifact}')
         return 0
