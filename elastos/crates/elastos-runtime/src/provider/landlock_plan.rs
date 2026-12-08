@@ -1008,6 +1008,8 @@ pub(super) struct AllowRoot {
     pub ino: u64,
     /// Opened at the check and held until the rule is added.
     pub held: Option<OwnedFd>,
+    /// False grants read only.
+    pub write: bool,
 }
 
 pub(super) fn build_path_allow_plan(
@@ -1036,8 +1038,9 @@ pub(super) fn build_path_allow_plan(
                     root.name
                 ));
             }
-            // ElastOS/System is read-only. Landlock cannot carve Auth out of it.
-            let access = [STORAGE, READ_FILE | 8][usize::from(root.name == "ElastOS_System")];
+            // A read-only root reads files and lists directories. Landlock
+            // cannot carve Auth out of the read-only ElastOS/System.
+            let access = if root.write { STORAGE } else { READ_FILE | 8 };
             rules.push(PathRule(root.name, root.path.clone(), access));
             file_pins.push(None);
             held.push(root.held.take());
@@ -1258,6 +1261,7 @@ mod tests {
             dev: 1,
             ino: 2,
             held: None,
+            write: true,
         };
         for abi in [1, 2] {
             let mut roots = [root()];
@@ -1463,6 +1467,7 @@ mod tests {
             dev: 1,
             ino: 2,
             held: None,
+            write: true,
         }];
         let plan = build_path_allow_plan(
             Chain,
@@ -1494,6 +1499,7 @@ mod tests {
             dev: 1,
             ino: 2,
             held: None,
+            write: true,
         }];
         let local_plan = build_path_allow_plan(
             Localhost,
@@ -2023,6 +2029,7 @@ mod tests {
             dev: 1,
             ino: 2,
             held: None,
+            write: true,
         }];
         let allow = build_path_allow_plan(
             Localhost,

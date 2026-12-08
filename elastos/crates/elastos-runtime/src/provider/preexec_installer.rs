@@ -603,6 +603,64 @@ mod tests {
         (prepared, root_index)
     }
 
+    /// The Linux arm of SEC-CON slice 5: Landlock from the generated plan
+    /// opens a file in each declared root and refuses each undeclared sibling.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_reaches_declared_roots_and_denies_their_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(tmp.path()).unwrap();
+        let data = top.join("data");
+        std::fs::create_dir_all(data.join("chain-provider")).unwrap();
+        let mut expected = Vec::new();
+        for (dir, code) in [
+            (data.join("repo"), 0),
+            (data.join("repo-other"), libc::EACCES),
+            (top.join("site"), 0),
+            (top.join("site-other"), libc::EACCES),
+        ] {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("file.txt"), b"declared-test").unwrap();
+            expected.push((dir.join("file.txt"), code));
+        }
+        let executable = data.join("helper-provider");
+        std::fs::write(&executable, b"helper").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let abi = landlock_plan::kernel_abi().expect("this kernel has no Landlock");
+        let admitted = helper_grant(RuntimeProviderId::Chain);
+        let declared = [
+            path_allow::DeclaredRoot {
+                param: "Repo",
+                path: data.join("repo"),
+                write: true,
+            },
+            path_allow::DeclaredRoot {
+                param: "Site",
+                path: top.join("site"),
+                write: false,
+            },
+        ];
+        let (_confinement, plan) = path_allow::render_declared_with_plan(
+            RuntimeProviderId::Chain,
+            &admitted,
+            &data,
+            &declared,
+            &executable,
+            abi,
+        )
+        .unwrap();
+        let prepared = prepare_path_allow(RuntimeProviderId::Chain, &admitted, plan).unwrap();
+        for (file, code) in expected {
+            let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+            assert_eq!(
+                install_then_open(&prepared, &name),
+                code,
+                "{}",
+                file.display()
+            );
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_root_swapped_for_a_symlink_between_render_and_install_is_refused_by_the_installer() {
