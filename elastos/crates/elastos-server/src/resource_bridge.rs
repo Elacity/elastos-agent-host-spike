@@ -2958,8 +2958,10 @@ async fn authorize_and_dispatch_resource_invoke(
             resource_error_response("capability_denied", "Capability validation failed"),
         );
     }
-    dispatch.use_spent = dispatch.operation == "read";
-    let response = if dispatch.use_spent && dispatch.request["use_grant"].as_bool() == Some(true) {
+    dispatch.use_spent = matches!(dispatch.operation.as_str(), "read" | "write");
+    let response = if dispatch.operation == "read"
+        && dispatch.request["use_grant"].as_bool() == Some(true)
+    {
         let ok = serde_json::json!({"type": "resource_result", "result": {"status": "ok"}});
         finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "ok", ok)
     } else {
@@ -4280,18 +4282,18 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                     }
                 }
 
-                // The authenticated launch authorizes one read of this document.
-                // The first request consumes it. A later request for that URI
-                // is refused here, before a shell poll.
-                if action == elastos_runtime::capability::Action::Read {
+                // The authenticated launch owns one read and one entered-text save.
+                // Runtime refuses an unready or spent launch use here,
+                // before a shell poll.
+                if matches!(action, Action::Read | Action::Write) {
                     if let Some(component) = &ctx.v2_guests {
-                        match component
-                            .claim_launch_read(
-                                &elastos_common::CapsuleId(ctx.capsule_id.clone()),
-                                resource,
-                            )
-                            .await
-                        {
+                        let capsule = elastos_common::CapsuleId(ctx.capsule_id.clone());
+                        let claim = if action == Action::Write {
+                            component.claim_launch_write(&capsule, resource).await
+                        } else {
+                            component.claim_launch_read(&capsule, resource).await
+                        };
+                        match claim {
                             elastos_compute::providers::LaunchRead::Granted => {
                                 let token = ctx.capability_manager.grant(
                                     &ctx.capsule_id,
@@ -4312,12 +4314,13 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                                     ),
                                 }));
                             }
-                            elastos_compute::providers::LaunchRead::Spent => {
+                            elastos_compute::providers::LaunchRead::Spent
+                            | elastos_compute::providers::LaunchRead::NotReady => {
                                 return Ok(serde_json::json!({
                                     "id": id,
                                     "response": resource_error_response(
-                                        "document_read_spent",
-                                        "this document was already read",
+                                        if action == Action::Read { "document_read_spent" } else { "document_write_refused" },
+                                        "the launch document use is unavailable",
                                     ),
                                 }));
                             }
@@ -11076,6 +11079,179 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(next["response"]["result"]["status"], "ok");
+    }
+
+    /// The real bridge protects the launch revision and spends each save once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launched_document_save_uses_the_runtime_read_revision() {
+        use elastos_compute::{
+            providers::{bus2_ui::Block, ComponentProvider},
+            ComputeProvider,
+        };
+        async fn refused_ask(ctx: &BridgeContext, uri: &str) {
+            let line = serde_json::json!({"id":1,"request":{"type":"request_capability","resource":uri,"action":"write","reason":"save"}}).to_string();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                handle_component_resource_request(&line, ctx.clone()),
+            )
+            .await
+            .expect("a launch save never waits for a shell poll")
+            .unwrap();
+            assert_eq!(
+                result["response"]["code"], "document_write_refused",
+                "{result}"
+            );
+            assert!(ctx.pending_store.list_pending().await.is_empty());
+        }
+        for changed in [false, true] {
+            let (_temp, mut ctx, _) = journal_context("person:local:journal-owner");
+            let root = crate::auth::principal_localhost_root("person:local:journal-owner");
+            let uri = format!("{root}/Documents/note.md");
+            ctx.manifest_capabilities = any_action(vec![format!("{root}/Documents/*")]);
+            let initial = journal_write(
+                &ctx,
+                &uri,
+                &uri,
+                b"old",
+                serde_json::json!({"create_only":true}),
+            )
+            .await;
+            assert_eq!(initial["response"]["result"]["status"], "ok");
+            let component = Arc::new(ComponentProvider::new());
+            let bytes = wat::parse_str(include_str!(
+                "../../../tests/fixtures/components/v2-resident.wat"
+            ))
+            .unwrap();
+            let mut manifest: elastos_common::CapsuleManifest =
+                serde_json::from_str(include_str!("../../../../capsules/documents/capsule.json"))
+                    .unwrap();
+            manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+            let handle = component.load_admitted(bytes, manifest).await.unwrap();
+            component
+                .set_launch_document(&handle.id, uri.clone())
+                .await
+                .unwrap();
+            let writer = ctx.clone();
+            ctx.capsule_id = handle.id.0.clone();
+            ctx.session_id = handle.id.0.clone();
+            ctx.v2_guests = Some(component.clone());
+            refused_ask(&ctx, &uri).await;
+            let replay_line = Arc::new(std::sync::Mutex::new(None));
+            let captured = replay_line.clone();
+            let bridge = ctx.clone();
+            component.set_bus_hostcall_async(Arc::new(move |line, _, _| {
+                let request: serde_json::Value = serde_json::from_str(line).unwrap();
+                if request["request"]["type"] == "resource_invoke"
+                    && request["request"]["operation"] == "write"
+                {
+                    *captured.lock().unwrap() = Some(line.to_string());
+                }
+                let line = line.to_string();
+                let bridge = bridge.clone();
+                Box::pin(async move {
+                    handle_component_resource_request(&line, bridge)
+                        .await
+                        .map(|v| v.to_string())
+                        .map_err(|e| e.to_string())
+                })
+            }));
+            component
+                .testing_launch_io(&handle.id, "person:local:journal-owner", &uri, None)
+                .await
+                .unwrap();
+            refused_ask(&ctx, &uri).await;
+            refused_ask(&ctx, &uri.replace("/note.md", "/other.md")).await;
+            // A frame owned by the other principal cannot authorize this save.
+            component.testing_store_v2_frame(
+                &handle.id.0,
+                Some("person:other"),
+                vec![Block::Entry {
+                    action: "edit".into(),
+                    label: "Text".into(),
+                    value: "old".into(),
+                }],
+            );
+            assert!(
+                component.claim_launch_write(&handle.id, &uri).await
+                    != elastos_compute::providers::LaunchRead::Granted
+            );
+            component.testing_store_v2_frame(
+                &handle.id.0,
+                Some("person:local:journal-owner"),
+                vec![Block::Entry {
+                    action: "edit".into(),
+                    label: "Text".into(),
+                    value: "old".into(),
+                }],
+            );
+            // Start the inline-WAT resident to receive Runtime's real entry event.
+            component.start(&handle).await.unwrap();
+            let frame = component
+                .read_v2_frame(Some("person:local:journal-owner"), &handle.id.0)
+                .await
+                .unwrap();
+            component
+                .enter_v2_frame(
+                    Some("person:local:journal-owner"),
+                    &handle.id.0,
+                    frame.revision,
+                    "edit",
+                    "saved",
+                )
+                .await
+                .unwrap();
+            if changed {
+                let other =
+                    journal_write(&writer, &uri, &uri, b"changed", serde_json::json!({})).await;
+                assert_eq!(other["response"]["result"]["status"], "ok", "{other}");
+            }
+            let result = component
+                .testing_launch_io(
+                    &handle.id,
+                    "person:local:journal-owner",
+                    &uri,
+                    Some(b"saved"),
+                )
+                .await;
+            if changed {
+                assert!(result.unwrap_err().contains("Conflict"));
+            } else {
+                result.unwrap();
+            }
+            assert!(component
+                .testing_launch_io(
+                    &handle.id,
+                    "person:local:journal-owner",
+                    &uri,
+                    Some(b"saved")
+                )
+                .await
+                .is_err());
+            let replay = replay_line.lock().unwrap().clone().unwrap();
+            let replay = handle_component_resource_request(&replay, ctx.clone())
+                .await
+                .unwrap();
+            assert_eq!(replay["response"]["code"], "capability_denied", "{replay}");
+            assert!(ctx.pending_store.list_pending().await.is_empty());
+            let read = handle_request(
+                &journal_read_line(99, &uri, bridge_token(&writer, &uri, Action::Read)),
+                &Some(writer.clone()),
+            )
+            .await
+            .unwrap();
+            let content = &read["response"]["result"]["data"]["content"];
+            assert_eq!(
+                content,
+                &serde_json::json!(if changed {
+                    b"changed".to_vec()
+                } else {
+                    b"saved".to_vec()
+                })
+            );
+            component.stop(&handle).await.unwrap();
+            refused_ask(&ctx, &uri).await;
+        }
     }
 
     /// A read that asks for the check reads the object twice. A change

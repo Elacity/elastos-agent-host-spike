@@ -269,6 +269,17 @@ impl GrantBook {
     /// A revoked, forgotten, or closed grant cannot back a read. An id that
     /// is not one of the grants this guest holds cannot either, including an
     /// id that has fallen out of the dropped ring.
+    /// Only a live write grant for this resource can authorize a save.
+    pub fn blocks_write(&self, id: &str, resource: &str) -> bool {
+        self.closed
+            || self.refusal(id).is_some()
+            || !self.grants.iter().any(|held| {
+                held.id == id
+                    && held.resource == resource
+                    && held.actions.iter().any(|action| action == "write")
+            })
+    }
+
     pub fn blocks_read(&self, id: &str) -> bool {
         self.closed || self.refusal(id).is_some()
     }

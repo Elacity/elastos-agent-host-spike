@@ -14,7 +14,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, RwLock, Semaphore};
 use wasmtime::component::{
-    bindgen, Component, Destination, HasSelf, Linker, StreamProducer, StreamReader, StreamResult,
+    bindgen, Component, Destination, HasSelf, Linker, Source, StreamConsumer, StreamProducer,
+    StreamReader, StreamResult,
 };
 use wasmtime::{
     Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline,
@@ -159,6 +160,7 @@ impl TestGate {
 pub enum LaunchRead {
     Granted,
     Spent,
+    NotReady,
     Absent,
 }
 
@@ -167,8 +169,15 @@ struct LaunchContext {
     cid: Option<String>,
     session: String,
     device: Option<String>,
+    document: Arc<Mutex<LaunchDocument>>,
+}
+
+#[derive(Default)]
+struct LaunchDocument {
     document_uri: Option<String>,
     spent_document: Option<String>,
+    launch_revision: Option<String>,
+    write_claimed: bool,
 }
 
 struct ComponentActivation {
@@ -692,11 +701,11 @@ impl ComponentProvider {
                 crate::providers::bus2_ui::blank_grant(&mut frame, &grant);
             }
         }
-        let saves_to = instance
-            .launch
+        let document = instance.launch.document.lock().expect("launch document");
+        let saves_to = document
             .document_uri
             .as_deref()
-            .or(instance.launch.spent_document.as_deref())
+            .or(document.spent_document.as_deref())
             .and_then(|uri| uri.rsplit('/').next())
             .filter(|name| crate::providers::bus2_ui::valid_save_name(name))
             .map(str::to_string);
@@ -855,6 +864,79 @@ impl ComponentProvider {
         );
     }
 
+    /// Exercise the same launch grant and invoke phases with a test bridge.
+    /// The production guest supplies these calls through its WIT imports.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn testing_launch_io(
+        &self,
+        id: &CapsuleId,
+        principal: &str,
+        resource: &str,
+        bytes: Option<&[u8]>,
+    ) -> std::result::Result<(), String> {
+        let mut state = {
+            let entries = self.instances.read().await;
+            let instance = entries.get(id).ok_or("missing activation")?;
+            let mut state = ComponentState::new(None, id.0.clone(), Some(principal.into()));
+            state.launch = instance.launch.clone();
+            state.grants = instance.grants.clone();
+            state.frames = self.frames.clone();
+            state.stop_requested = instance.stop_requested.clone();
+            state.cancel_requested = instance.cancel_requested.clone();
+            state.async_hostcall = self.bus_hostcall_async.read().unwrap().clone();
+            state
+        };
+        let action = if bytes.is_some() { "write" } else { "read" };
+        let pending = state
+            .begin_grant(elastos::bus::types::CapabilityRequest {
+                resource: resource.into(),
+                actions: vec![action.into()],
+                reason: "launch test".into(),
+            })
+            .map_err(|err| format!("{err:?}"))?;
+        let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
+        let grant = state
+            .finish_grant(pending, raw)
+            .map_err(|err| format!("{err:?}"))?;
+        let request = v2::elastos::bus::types::InvokeRequest {
+            resource: resource.into(),
+            operation: action.into(),
+            grant: Some(grant.id),
+            params: if bytes.is_some() {
+                vec![]
+            } else {
+                br#"{"max_bytes":16384}"#.to_vec()
+            },
+        };
+        if let Some(bytes) = bytes {
+            let pending = state
+                .begin_write(&request, bytes)
+                .map_err(|err| format!("{err:?}"))?;
+            let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
+            let finished = state.finish_write(pending, raw);
+            if finished.is_ok() || matches!(&finished, Err(V2BusError::Conflict(_))) {
+                assert!(
+                    state
+                        .grants
+                        .lock()
+                        .expect("grant book")
+                        .blocks_write(request.grant.as_deref().expect("test grant"), resource),
+                    "the bridge save must spend the guest's grant, including a conflict"
+                );
+            }
+            finished.map_err(|err| format!("{err:?}"))?;
+        } else {
+            let pending = state
+                .begin_read(&request, false)
+                .map_err(|err| format!("{err:?}"))?;
+            let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
+            state
+                .finish_read(pending, raw)
+                .map_err(|err| format!("{err:?}"))?;
+        }
+        Ok(())
+    }
+
     #[cfg(any(test, feature = "test-fixtures"))]
     pub async fn testing_open_read(
         &self,
@@ -960,8 +1042,7 @@ impl ComponentProvider {
             cid,
             session: id.0.clone(),
             device,
-            document_uri: None,
-            spent_document: None,
+            document: Arc::default(),
         };
         Ok(())
     }
@@ -977,8 +1058,10 @@ impl ComponentProvider {
                 "launch context is already in use".into(),
             ));
         }
-        instance.launch.document_uri = Some(uri);
-        instance.launch.spent_document = None;
+        *instance.launch.document.lock().expect("launch document") = LaunchDocument {
+            document_uri: Some(uri),
+            ..LaunchDocument::default()
+        };
         Ok(())
     }
 
@@ -989,14 +1072,50 @@ impl ComponentProvider {
         let Some(instance) = entries.get_mut(id) else {
             return LaunchRead::Absent;
         };
-        if instance.launch.document_uri.as_deref() == Some(resource) {
-            instance.launch.spent_document = instance.launch.document_uri.take();
+        let mut document = instance.launch.document.lock().expect("launch document");
+        if document.document_uri.as_deref() == Some(resource) {
+            document.spent_document = document.document_uri.take();
             return LaunchRead::Granted;
         }
-        if instance.launch.spent_document.as_deref() == Some(resource) {
+        if document.spent_document.as_deref() == Some(resource) {
             return LaunchRead::Spent;
         }
         LaunchRead::Absent
+    }
+
+    /// Claim one save after the launch read and Runtime text entry.
+    pub async fn claim_launch_write(&self, id: &CapsuleId, resource: &str) -> LaunchRead {
+        let entries = self.instances.read().await;
+        let Some(instance) = entries.get(id) else {
+            return LaunchRead::NotReady;
+        };
+        if instance.manifest.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT) {
+            return LaunchRead::Absent;
+        }
+        let book = instance.grants.lock().expect("grant book");
+        let frames = self.frames.lock().expect("frames");
+        let mut document = instance.launch.document.lock().expect("launch document");
+        if document.spent_document.as_deref() != Some(resource)
+            && document.document_uri.as_deref() != Some(resource)
+        {
+            // v2 writes are confined to the selected document, before shell polling.
+            return LaunchRead::NotReady;
+        }
+        if document.write_claimed {
+            return LaunchRead::Spent;
+        }
+        if book.closed
+            || instance.stop_requested.load(Ordering::Acquire)
+            || instance.cancel_requested.load(Ordering::Acquire)
+            || document.launch_revision.is_none()
+            || frames
+                .get(&id.0)
+                .is_none_or(|stored| stored.entered.is_none())
+        {
+            return LaunchRead::NotReady;
+        }
+        document.write_claimed = true;
+        LaunchRead::Granted
     }
 
     /// The exact document selected by Runtime's verified launch, for this activation.
@@ -1006,6 +1125,9 @@ impl ComponentProvider {
             .await
             .get(id)?
             .launch
+            .document
+            .lock()
+            .expect("launch document")
             .document_uri
             .clone()
     }
@@ -1377,7 +1499,13 @@ impl ComponentProvider {
             ));
         }
         // Queue the launch before the worker or any app event producer exists.
-        if let Some(uri) = &instance.launch.document_uri {
+        if let Some(uri) = &instance
+            .launch
+            .document
+            .lock()
+            .expect("launch document")
+            .document_uri
+        {
             sender
                 .send(v2::elastos::bus::types::Event::Message(
                     uri.as_bytes().to_vec(),
@@ -2983,8 +3111,86 @@ struct OpenBridge {
 struct PendingRead {
     bridge: OpenBridge,
     cap: usize,
+    resource: String,
     grant: String,
     hold: super::bus2_stream::ReadHold,
+}
+
+struct PendingWrite {
+    bridge: OpenBridge,
+    resource: String,
+    grant: String,
+}
+
+/// Close on a cancelled host future too. A completed pipe can already have
+/// closed its reader, so a repeated close is harmless.
+struct EnteredBodyClose<'a> {
+    accessor: &'a wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+    stream: wasmtime::component::StreamAny,
+}
+
+impl Drop for EnteredBodyClose<'_> {
+    fn drop(&mut self) {
+        let accessor = self.accessor;
+        accessor.with(|mut access| {
+            let _ = self.stream.close(&mut access);
+        });
+    }
+}
+
+/// The input pipe buffers at most the document cap plus one refusal byte.
+struct EnteredBody {
+    bytes: Vec<u8>,
+    result: Option<tokio::sync::oneshot::Sender<V2Result<Vec<u8>>>>,
+}
+
+impl wasmtime::component::ReadBuffer<u8> for EnteredBody {
+    fn extend<I: IntoIterator<Item = u8>>(&mut self, bytes: I) {
+        Extend::extend(&mut self.bytes, bytes);
+    }
+    fn remaining_capacity(&self) -> usize {
+        (elastos_frame_rules::MAX_DOCUMENT_BYTES + 1).saturating_sub(self.bytes.len())
+    }
+    fn move_from(&mut self, input: &mut dyn wasmtime::component::WriteBuffer<u8>, count: usize) {
+        assert!(count <= self.remaining_capacity());
+        wasmtime::component::ReadBuffer::move_from(&mut self.bytes, input, count);
+    }
+}
+
+impl Drop for EnteredBody {
+    fn drop(&mut self) {
+        if let Some(result) = self.result.take() {
+            let _ = result.send(Ok(std::mem::take(&mut self.bytes)));
+        }
+    }
+}
+
+impl StreamConsumer<ComponentState> for EnteredBody {
+    type Item = u8;
+    fn poll_consume(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        mut store: StoreContextMut<ComponentState>,
+        mut source: Source<'_, u8>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        if finish {
+            if let Some(result) = self.result.take() {
+                let _ = result.send(Err(V2BusError::Denied("the body was cancelled".into())));
+            }
+            return Poll::Ready(Ok(StreamResult::Cancelled));
+        }
+        source.read(&mut store, self.as_mut().get_mut())?;
+        if self.bytes.len() > elastos_frame_rules::MAX_DOCUMENT_BYTES {
+            if let Some(result) = self.result.take() {
+                let _ = result.send(Err(V2BusError::Invalid(
+                    "the document is over the cap".into(),
+                )));
+            }
+            return Poll::Ready(Ok(StreamResult::Dropped));
+        }
+        Poll::Ready(Ok(StreamResult::Completed))
+    }
 }
 
 struct PendingGrant {
@@ -3148,9 +3354,124 @@ impl ComponentState {
         Ok(PendingRead {
             bridge: self.open_bridge(line),
             cap,
+            resource: request.resource.clone(),
             grant,
             hold,
         })
+    }
+
+    /// Authority is checked before attaching the body pipe, and again at use.
+    fn write_authority(
+        &self,
+        request: &v2::elastos::bus::types::InvokeRequest,
+    ) -> V2Result<(String, String)> {
+        if self.sealed || self.book_closed() {
+            return Err(V2BusError::Denied("the app cannot save".into()));
+        }
+        if request.operation != "write" || !request.params.is_empty() {
+            return Err(V2BusError::Invalid("a launch save takes no params".into()));
+        }
+        let grant = request
+            .grant
+            .as_deref()
+            .ok_or_else(|| V2BusError::Denied("a save needs a grant".into()))?;
+        let book = self.grants.lock().expect("grant book");
+        if book.blocks_write(grant, &request.resource) {
+            return Err(V2BusError::Denied("the write grant is closed".into()));
+        }
+        let frames = self.frames.lock().expect("frames");
+        let stored = frames
+            .get(&self.capsule_id)
+            .ok_or_else(|| V2BusError::Denied("the app has no entered frame".into()))?;
+        if stored.principal != self.principal_id || stored.entered.is_none() {
+            return Err(V2BusError::Denied(
+                "the app has no entered text for this principal".into(),
+            ));
+        }
+        let document = self.launch.document.lock().expect("launch document");
+        if document.spent_document.as_deref() != Some(&request.resource) || !document.write_claimed
+        {
+            return Err(V2BusError::Denied("the save is outside the launch".into()));
+        }
+        let revision = document
+            .launch_revision
+            .clone()
+            .ok_or_else(|| V2BusError::Denied("the launch read has no revision".into()))?;
+        Ok((grant.to_string(), revision))
+    }
+
+    fn begin_write(
+        &self,
+        request: &v2::elastos::bus::types::InvokeRequest,
+        bytes: &[u8],
+    ) -> V2Result<PendingWrite> {
+        let (grant, revision) = self.write_authority(request)?;
+        if bytes.len() > elastos_frame_rules::MAX_DOCUMENT_BYTES {
+            return Err(V2BusError::Invalid("the document is over the cap".into()));
+        }
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| V2BusError::Invalid("the document is not UTF-8".into()))?;
+        {
+            // Match and consume under one lock before the bridge is awaited.
+            let mut frames = self.frames.lock().expect("frames");
+            let stored = frames
+                .get_mut(&self.capsule_id)
+                .ok_or_else(|| V2BusError::Denied("the frame is closed".into()))?;
+            if stored.entered != Some(elastos_common::sha256_bytes(bytes)) {
+                return Err(V2BusError::Denied(
+                    "the bytes differ from the entered text".into(),
+                ));
+            }
+            stored.entered.take();
+        }
+        let line = guest_bus::bridge_envelope_json(1, guest_bus::invoke_request(guest_bus::InvokeRequest {
+            resource: request.resource.clone(), operation: "write".into(), grant: Some(grant.clone()),
+            body: serde_json::json!({"path": request.resource, "content": text, "append": false, "if_revision": revision}),
+        })).map_err(|err| V2BusError::Internal(err.to_string()))?;
+        Ok(PendingWrite {
+            bridge: self.open_bridge(line),
+            resource: request.resource.clone(),
+            grant,
+        })
+    }
+
+    fn finish_write(
+        &self,
+        pending: PendingWrite,
+        raw: std::result::Result<String, String>,
+    ) -> V2Result<Option<String>> {
+        let mut book = self.grants.lock().expect("grant book");
+        let closed = self.book_closed() || book.blocks_write(&pending.grant, &pending.resource);
+        let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
+        // Conflict and every admitted failed use spend the same token as success.
+        if spent {
+            book.spend(&pending.grant);
+        }
+        if closed {
+            return Err(V2BusError::Denied("the write grant is closed".into()));
+        }
+        let raw = raw.map_err(|err| v2_error(bridge_failure(err)))?;
+        let envelope: ResponseEnvelope =
+            serde_json::from_str(&raw).map_err(|err| V2BusError::Internal(err.to_string()))?;
+        let (result, audit) = match envelope.response {
+            RuntimeResponse::ResourceResult { result, audit } => (result, audit),
+            RuntimeResponse::Error { code, message } if code == "revision_conflict" => {
+                return Err(V2BusError::Conflict(message));
+            }
+            other => return Err(v2_error(response_error(&other))),
+        };
+        if result["status"].as_str() != Some("ok") {
+            let code = result["code"].as_str().unwrap_or("invalid");
+            let message = result["message"].as_str().unwrap_or("save failed");
+            if code == "revision_conflict" {
+                return Err(V2BusError::Conflict(message.into()));
+            }
+            return Err(v2_error(bus_error(code, message)));
+        }
+        if !spent {
+            book.spend(&pending.grant);
+        }
+        Ok(audit)
     }
 
     /// The host answer is refused when the grant or the stop arrived during the call.
@@ -3165,6 +3486,7 @@ impl ComponentState {
         let book = Arc::clone(&self.grants);
         let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
         let grant = pending.grant.clone();
+        let launch_document = self.launch.document.clone();
         let finished = (move || {
             let response = decode_bridge(raw).map_err(v2_error)?;
             let (result, audit) = match response {
@@ -3193,6 +3515,17 @@ impl ComponentState {
                     bytes.len(),
                     pending.cap
                 )));
+            }
+            {
+                let mut document = launch_document.lock().expect("launch document");
+                if document.spent_document.as_deref() == Some(&pending.resource)
+                    && document.launch_revision.is_none()
+                {
+                    document.launch_revision = data
+                        .get("revision")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                }
             }
             pending.hold.shrink(bytes.len());
             {
@@ -3852,6 +4185,75 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
         ),
         V2BusError,
     > {
+        if request.operation == "write" {
+            let (opened, bucket, checked, stop, cancel, wake) = accessor.with(|mut access| {
+                let opened = charge_access(&mut access);
+                let state = access.get();
+                (
+                    opened,
+                    state.fuel_bucket.clone(),
+                    state.write_authority(&request),
+                    state.stop_requested.clone(),
+                    state.cancel_requested.clone(),
+                    state.wake.clone(),
+                )
+            });
+            let _guard = arm_host_wait(opened, &bucket);
+            let Some(body) = body else {
+                return Err(V2BusError::Invalid("a save needs a body".into()));
+            };
+            let stream = accessor
+                .with(|mut access| body.try_into_stream_any(&mut access))
+                .map_err(|err| V2BusError::Internal(err.to_string()))?;
+            let body_close = EnteredBodyClose {
+                accessor,
+                stream: stream.clone(),
+            };
+            let result = async {
+                checked?;
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                accessor.with(|mut access| {
+                    stream.clone().try_into_stream_reader::<u8>()?.pipe(&mut access, EnteredBody {
+                        bytes: Vec::with_capacity(elastos_frame_rules::MAX_DOCUMENT_BYTES + 1), result: Some(tx),
+                    })
+                }).map_err(|err| V2BusError::Internal(err.to_string()))?;
+                let bytes = tokio::select! {
+                    biased;
+                    _ = async {
+                        loop {
+                            let notified = wake.notified();
+                            if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) { break; }
+                            notified.await;
+                        }
+                    } => return Err(V2BusError::Denied("the app has stopped".into())),
+                    bytes = tokio::time::timeout(V2_HOST_DEADLINE, rx) =>
+                        bytes.map_err(|_| V2BusError::Timeout("the body timed out".into()))?
+                            .map_err(|_| V2BusError::Invalid("the body closed".into()))??,
+                };
+                let pending = accessor.with(|mut access| access.get().begin_write(&request, &bytes))?;
+                let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
+                accessor.with(|mut access| access.get().finish_write(pending, raw))
+            }.await;
+            drop(body_close);
+            accessor.with(|mut access| release_access(&mut access));
+            let audit = result?;
+            return accessor
+                .with(|mut access| {
+                    let stream = StreamReader::new(&mut access, Vec::<u8>::new())?;
+                    let trailer = wasmtime::component::FutureReader::new(&mut access, async {
+                        Ok::<_, wasmtime::Error>(Ok::<(), V2BusError>(()))
+                    })?;
+                    Ok((
+                        v2::elastos::bus::types::InvokeStatus {
+                            status: "ok".into(),
+                            audit,
+                        },
+                        stream,
+                        trailer,
+                    ))
+                })
+                .map_err(|err: wasmtime::Error| V2BusError::Internal(err.to_string()));
+        }
         let had_body = body.is_some();
         if let Some(mut body) = body {
             let _ = accessor.with(|mut access| body.close(&mut access));
@@ -6815,6 +7217,9 @@ mod tests {
             .get_mut(&id)
             .unwrap()
             .launch
+            .document
+            .lock()
+            .unwrap()
             .document_uri = Some("localhost://home/Documents/note.md".into());
         for spent in [false, true] {
             if spent {
@@ -6848,6 +7253,446 @@ mod tests {
                     .is_err());
                 assert!(rx.try_recv().is_err());
             }
+        }
+    }
+
+    const SAVE_URI: &str = "localhost://home/Documents/note.md";
+
+    async fn save_fixture(
+        text: &str,
+    ) -> (
+        ComponentProvider,
+        ComponentState,
+        v2::elastos::bus::types::InvokeRequest,
+    ) {
+        let (provider, mut state, _rx) = entry_fixture().await;
+        let id = CapsuleId::new(&state.capsule_id);
+        {
+            let mut instances = provider.instances.write().await;
+            let instance = instances.get_mut(&id).unwrap();
+            instance.launch.document.lock().unwrap().document_uri = Some(SAVE_URI.into());
+            state.launch = instance.launch.clone();
+            state.stop_requested = instance.stop_requested.clone();
+        }
+        assert_eq!(
+            provider.claim_launch_read(&id, SAVE_URI).await,
+            LaunchRead::Granted
+        );
+        state
+            .grants
+            .lock()
+            .unwrap()
+            .hold_limited("open", SAVE_URI, "read", Some(1), None);
+        let read = v2::elastos::bus::types::InvokeRequest {
+            resource: SAVE_URI.into(),
+            operation: "read".into(),
+            grant: Some("open".into()),
+            params: br#"{"max_bytes":16384}"#.to_vec(),
+        };
+        let pending = state.begin_read(&read, false).unwrap();
+        let revision = format!(
+            "sha256:{}",
+            elastos_common::sha256_bytes(b"old")
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        state.finish_read(pending, Ok(serde_json::json!({"id":1,"response":{"type":"resource_result","result":{"status":"ok","data":{"content":"old","revision":revision}}}}).to_string())).unwrap();
+        // A Runtime entry is principal-bound. Keep the fixture event receiver live
+        // while entering, just as the guest keeps its event stream live.
+        if text.len() <= elastos_frame_rules::MAX_DOCUMENT_BYTES {
+            let revision = provider.frames.lock().unwrap()[&id.0].revision;
+            provider
+                .enter_v2_frame(Some("person:a"), &id.0, revision, "edit", text)
+                .await
+                .unwrap();
+        } else {
+            // Plant an oversized entry to isolate the write cap from the entry cap.
+            provider
+                .frames
+                .lock()
+                .unwrap()
+                .get_mut(&id.0)
+                .unwrap()
+                .entered = Some(elastos_common::sha256_bytes(text.as_bytes()));
+        }
+        assert_eq!(
+            provider.claim_launch_write(&id, SAVE_URI).await,
+            LaunchRead::Granted
+        );
+        state
+            .grants
+            .lock()
+            .unwrap()
+            .hold_limited("save", SAVE_URI, "write", Some(1), None);
+        let request = v2::elastos::bus::types::InvokeRequest {
+            resource: SAVE_URI.into(),
+            operation: "write".into(),
+            grant: Some("save".into()),
+            params: vec![],
+        };
+        (provider, state, request)
+    }
+
+    #[tokio::test]
+    async fn write_takes_only_the_entered_bytes_to_the_launched_document() {
+        let (provider, mut state, request) = save_fixture("new text").await;
+        let pending = state
+            .begin_write(&request, b"new text")
+            .expect("launch save");
+        let line: serde_json::Value = serde_json::from_str(&pending.bridge.line).unwrap();
+        assert_eq!(line["request"]["body"]["content"], "new text");
+        assert_eq!(
+            line["request"]["body"]["if_revision"],
+            format!(
+                "sha256:{}",
+                elastos_common::sha256_bytes(b"old")
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            )
+        );
+        assert_eq!(
+            provider.frames.lock().unwrap()[&state.capsule_id].entered,
+            None
+        );
+        state.finish_write(pending, Ok(serde_json::json!({"id":1,"response":{"type":"resource_result","use_spent":true,"result":{"status":"ok"}}}).to_string())).unwrap();
+        assert!(state.grants.lock().unwrap().blocks_write("save", SAVE_URI));
+        assert!(state.begin_write(&request, b"new text").is_err());
+        // A fresh, real Runtime entry isolates the one-save claim from the
+        // consumed digest. Even this entry cannot mint a second write token.
+        state
+            .present_document(vec![Block::Entry {
+                action: "edit".into(),
+                label: "Text".into(),
+                value: "new text".into(),
+            }])
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&CapsuleId::new(&state.capsule_id))
+            .unwrap()
+            .events = Some(tx);
+        let frame = provider
+            .read_v2_frame(Some("person:a"), &state.capsule_id)
+            .await
+            .unwrap();
+        provider
+            .enter_v2_frame(
+                Some("person:a"),
+                &state.capsule_id,
+                frame.revision,
+                "edit",
+                "newer entry",
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(rx.try_recv(), Ok(v2::elastos::bus::types::Event::UserInput(bytes)) if bytes == b"newer entry")
+        );
+        assert!(state.begin_write(&request, b"newer entry").is_err());
+        assert_eq!(
+            provider
+                .claim_launch_write(&CapsuleId::new(&state.capsule_id), SAVE_URI)
+                .await,
+            LaunchRead::Spent
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_save_refusal_rows() {
+        for row in [
+            "another_file",
+            "different_bytes",
+            "oversize",
+            "guest_revision",
+            "stopped",
+            "another_principal",
+            "spent_token",
+            "wrong_action",
+            "wrong_resource_token",
+            "no_revision",
+            "no_claim",
+            "no_entry",
+        ] {
+            let text = if row == "oversize" {
+                "x".repeat(elastos_frame_rules::MAX_DOCUMENT_BYTES + 1)
+            } else {
+                "entered".into()
+            };
+            let (provider, mut state, mut request) = save_fixture(&text).await;
+            let bytes = if row == "different_bytes" {
+                b"forged".as_slice()
+            } else {
+                text.as_bytes()
+            };
+            match row {
+                "another_file" => {
+                    request.resource = "localhost://home/Documents/other.md".into();
+                    request.grant = Some("other".into());
+                    state.grants.lock().unwrap().hold_limited(
+                        "other",
+                        &request.resource,
+                        "write",
+                        Some(1),
+                        None,
+                    );
+                }
+                "guest_revision" => request.params = br#"{"if_revision":"guest"}"#.to_vec(),
+                "stopped" => state.stop_requested.store(true, Ordering::Release),
+                "another_principal" => state.principal_id = Some("person:b".into()),
+                "spent_token" => state.grants.lock().unwrap().spend("save"),
+                "wrong_action" => {
+                    request.grant = Some("read-only".into());
+                    state
+                        .grants
+                        .lock()
+                        .unwrap()
+                        .hold("read-only", SAVE_URI, "read");
+                }
+                "wrong_resource_token" => {
+                    request.grant = Some("other-resource".into());
+                    state.grants.lock().unwrap().hold_limited(
+                        "other-resource",
+                        "localhost://home/Documents/other.md",
+                        "write",
+                        Some(1),
+                        None,
+                    );
+                }
+                "no_revision" => state.launch.document.lock().unwrap().launch_revision = None,
+                "no_claim" => state.launch.document.lock().unwrap().write_claimed = false,
+                "no_entry" => {
+                    provider
+                        .frames
+                        .lock()
+                        .unwrap()
+                        .get_mut(&state.capsule_id)
+                        .unwrap()
+                        .entered = None
+                }
+                _ => {}
+            }
+            assert!(
+                state.begin_write(&request, bytes).is_err(),
+                "refusal row {row}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_save_keeps_v1_grants_on_their_existing_path() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let handle = provider
+            .load_admitted(lifecycle_component_bytes(false, false), manifest)
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.claim_launch_write(&handle.id, SAVE_URI).await,
+            LaunchRead::Absent
+        );
+        provider.stop(&handle).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_save_keeps_each_apps_entered_text() {
+        let (left, left_state, _) = save_fixture("left secret").await;
+        let (right, mut right_state, request) = save_fixture("right text").await;
+        let right_id = CapsuleId::new(&right_state.capsule_id);
+        let activation = right.instances.write().await.remove(&right_id).unwrap();
+        left.instances.write().await.insert(right_id, activation);
+        let frame = right
+            .frames
+            .lock()
+            .unwrap()
+            .remove(&right_state.capsule_id)
+            .unwrap();
+        left.frames
+            .lock()
+            .unwrap()
+            .insert(right_state.capsule_id.clone(), frame);
+        right_state.frames = left.frames.clone();
+        assert_eq!(left.instances.read().await.len(), 2);
+        assert!(right_state.begin_write(&request, b"left secret").is_err());
+        assert_eq!(
+            left.frames.lock().unwrap()[&left_state.capsule_id].entered,
+            Some(elastos_common::sha256_bytes(b"left secret"))
+        );
+        assert_eq!(
+            left.frames.lock().unwrap()[&right_state.capsule_id].entered,
+            Some(elastos_common::sha256_bytes(b"right text"))
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_save_body_pipe_closes_and_bounds_the_input() {
+        for length in [
+            0,
+            12,
+            elastos_frame_rules::MAX_DOCUMENT_BYTES,
+            elastos_frame_rules::MAX_DOCUMENT_BYTES + 1,
+        ] {
+            let text = "x".repeat(length);
+            let (_provider, mut state, request) = save_fixture(&text).await;
+            state.async_hostcall = Some(Arc::new(|_, _, _| {
+                Box::pin(async {
+                    Ok(serde_json::json!({"id":1,"response":{"type":"resource_result","use_spent":true,"result":{"status":"ok"}}}).to_string())
+                })
+            }));
+            let mut store = Store::new(&ComponentProvider::v2_engine().unwrap(), state);
+            store.set_fuel(COMPONENT_FUEL).unwrap();
+            store.set_epoch_deadline(u64::MAX / 2);
+            let result = store
+                .run_concurrent(async move |accessor| {
+                    let body = accessor
+                        .with(|mut access| StreamReader::new(&mut access, text.into_bytes()))
+                        .unwrap();
+                    let result =
+                        <HasSelf<ComponentState> as v2::elastos::bus::providers::HostWithStore<
+                            ComponentState,
+                        >>::invoke(accessor, request, Some(body))
+                        .await;
+                    if let Ok((_, mut stream, mut trailer)) = result {
+                        accessor.with(|mut access| {
+                            stream.close(&mut access).unwrap();
+                            trailer.close(&mut access).unwrap();
+                        });
+                        Ok::<_, wasmtime::Error>(true)
+                    } else {
+                        Ok(false)
+                    }
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result,
+                length <= elastos_frame_rules::MAX_DOCUMENT_BYTES,
+                "length {length}"
+            );
+        }
+    }
+
+    struct WaitingSaveBody(Arc<AtomicUsize>, Arc<AtomicBool>);
+    impl Drop for WaitingSaveBody {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::Release);
+        }
+    }
+    impl StreamProducer<ComponentState> for WaitingSaveBody {
+        type Item = u8;
+        type Buffer = wasmtime::component::VecBuffer<u8>;
+        fn poll_produce(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: StoreContextMut<ComponentState>,
+            _: Destination<'_, u8, Self::Buffer>,
+            finish: bool,
+        ) -> Poll<wasmtime::Result<StreamResult>> {
+            if finish {
+                return Poll::Ready(Ok(StreamResult::Cancelled));
+            }
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_save_closes_a_refused_stopped_or_timed_out_body() {
+        for row in ["refused", "stopped", "timeout", "cancelled"] {
+            let (_provider, state, mut request) = save_fixture("entered").await;
+            let stop = state.stop_requested.clone();
+            let wake = state.wake.clone();
+            let polls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let producer = WaitingSaveBody(polls.clone(), dropped.clone());
+            if row == "refused" {
+                request.params = b"guest params".to_vec();
+            }
+            let mut store = Store::new(&ComponentProvider::v2_engine().unwrap(), state);
+            store.set_fuel(COMPONENT_FUEL).unwrap();
+            store.set_epoch_deadline(u64::MAX / 2);
+            let result = store
+                .run_concurrent(async move |accessor| {
+                    let body = accessor
+                        .with(|mut access| StreamReader::new(&mut access, producer))
+                        .unwrap();
+                    let mut handle = accessor
+                        .with(|mut access| body.try_into_stream_any(&mut access))
+                        .unwrap();
+                    let body = handle.clone().try_into_stream_reader::<u8>().unwrap();
+                    let stopper = if row == "stopped" {
+                        Some(tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            stop.store(true, Ordering::Release);
+                            wake.notify_waiters();
+                        }))
+                    } else {
+                        None
+                    };
+                    let invocation =
+                        <HasSelf<ComponentState> as v2::elastos::bus::providers::HostWithStore<
+                            ComponentState,
+                        >>::invoke(accessor, request, Some(body));
+                    let result = if row == "cancelled" {
+                        match tokio::time::timeout(Duration::from_millis(20), invocation).await {
+                            Err(_) => {
+                                Err(V2BusError::Timeout("caller cancelled the invoke".into()))
+                            }
+                            Ok(result) => result,
+                        }
+                    } else {
+                        invocation.await
+                    };
+                    if let Some(stopper) = stopper {
+                        stopper.await.unwrap();
+                    }
+                    // A second close proves the host closed this reader on every refusal.
+                    assert!(
+                        accessor
+                            .with(|mut access| handle.close(&mut access))
+                            .is_err(),
+                        "reader left open after {row}"
+                    );
+                    Ok::<_, wasmtime::Error>(result.expect_err("refuse body"))
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            if row == "timeout" {
+                assert!(matches!(result, V2BusError::Timeout(_)));
+            }
+            if row == "stopped" {
+                assert!(matches!(result, V2BusError::Denied(_)));
+            }
+            if row == "refused" {
+                assert_eq!(polls.load(Ordering::Relaxed), 0, "authority before bytes");
+            }
+            drop(store);
+            assert!(dropped.load(Ordering::Acquire), "body retained after {row}");
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_save_conflict_spends_the_token() {
+        for top_level in [false, true] {
+            let (_provider, state, request) = save_fixture("entered").await;
+            let pending = state.begin_write(&request, b"entered").unwrap();
+            let response = if top_level {
+                serde_json::json!({"type":"error","use_spent":true,"code":"revision_conflict","message":"changed"})
+            } else {
+                serde_json::json!({"type":"resource_result","use_spent":true,"result":{"status":"error","code":"revision_conflict","message":"changed"}})
+            };
+            let conflict = serde_json::json!({"id":1,"response":response}).to_string();
+            assert!(matches!(
+                state.finish_write(pending, Ok(conflict)),
+                Err(V2BusError::Conflict(_))
+            ));
+            assert!(state.grants.lock().unwrap().blocks_write("save", SAVE_URI));
         }
     }
 

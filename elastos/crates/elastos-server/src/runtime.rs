@@ -5365,11 +5365,17 @@ impl Runtime {
         let mut ceiling = handle.manifest.resource_authority_bounds();
         if let Some(component) = &self.component_provider {
             if let Some(uri) = component.launch_document(&handle.id).await {
-                // The verified launch owns exactly one read, independently of
-                // the package ceiling. It grants neither siblings nor writes.
+                // The verified launch owns one read of this exact document.
+                // Bus v2 also owns one Runtime-entered save of that document.
+                let mut actions = vec![elastos_common::AskAction::Read];
+                if handle.manifest.bus_contract.as_deref()
+                    == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+                {
+                    actions.push(elastos_common::AskAction::Write);
+                }
                 ceiling.push(AuthorityBound {
                     resource: uri,
-                    actions: Some(vec![elastos_common::AskAction::Read]),
+                    actions: Some(actions),
                 });
             }
         }
@@ -10793,6 +10799,67 @@ pub(crate) mod tests {
             (manifest.entrypoint, bytes)
         });
         std::fs::write(out_dir.join(entrypoint), bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_save_ceiling_names_only_the_selected_document() {
+        for v2 in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let storage = Arc::new(
+                LocalFSProvider::new(temp.path().join("storage"))
+                    .await
+                    .unwrap(),
+            );
+            let component = Arc::new(ComponentProvider::new());
+            let runtime =
+                Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
+            let (manifest, source) = if v2 {
+                (
+                    include_str!("../../../../capsules/documents/capsule.json"),
+                    include_str!("../../../tests/fixtures/components/v2-resident.wat"),
+                )
+            } else {
+                (
+                    include_str!(
+                        "../../../tests/fixtures/components/asks-nothing/bundle/capsule.json"
+                    ),
+                    include_str!(
+                        "../../../tests/fixtures/components/asks-nothing/asks-nothing.wat"
+                    ),
+                )
+            };
+            let mut manifest: CapsuleManifest = serde_json::from_str(manifest).unwrap();
+            manifest.wit_world_sha256 = Some(if v2 {
+                elastos_common::elastos_bus_v2_wit_sha256()
+            } else {
+                elastos_common::elastos_bus_v1_wit_sha256()
+            });
+            let handle = component
+                .load_admitted(wat::parse_str(source).unwrap(), manifest)
+                .await
+                .unwrap();
+            let uri = "localhost://Users/self/Documents/note.md";
+            component
+                .set_launch_document(&handle.id, uri.into())
+                .await
+                .unwrap();
+            runtime
+                .hold_launch_context(&handle, Some("person:save".into()), None)
+                .await;
+            {
+                let ceilings = runtime.bridge_manifest_capabilities.read().unwrap();
+                let bounds = &ceilings[&handle.id.0];
+                assert_eq!(bounds.len(), 1);
+                assert_eq!(bounds[0].resource, uri);
+                let mut expected = vec![elastos_common::AskAction::Read];
+                if v2 {
+                    expected.push(elastos_common::AskAction::Write);
+                }
+                assert_eq!(bounds[0].actions, Some(expected), "Bus v2: {v2}");
+            }
+            runtime.release_launch_context(&handle.id).await;
+            component.stop(&handle).await.unwrap();
+        }
     }
 
     #[cfg(unix)]
