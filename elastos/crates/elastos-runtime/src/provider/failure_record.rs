@@ -637,12 +637,22 @@ fn launch(
                 {
                     let proc_status =
                         std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-                    if super::super::landlock_plan::child_confinement_refusal(&proc_status)
-                        .is_none()
-                    {
+                    let netns_refusal = if prepared.isolates_network() {
+                        let child = std::fs::read_link(format!("/proc/{pid}/ns/net"));
+                        let parent = std::fs::read_link("/proc/self/ns/net");
+                        (!matches!((child, parent), (Ok(c), Ok(p)) if c != p)).then_some(
+                            "child start refused: private network namespace verification failed",
+                        )
+                    } else {
+                        None
+                    };
+                    let refusal = netns_refusal.or_else(|| {
+                        super::super::landlock_plan::child_confinement_refusal(&proc_status)
+                    });
+                    if refusal.is_none() {
                         return Ok(pid);
                     }
-                    let reason = super::super::landlock_plan::child_confinement_refusal(&proc_status)
+                    let reason = refusal
                         .unwrap_or(
                             "provider start is refused: the child is not confined (NoNewPrivs and Seccomp)",
                         )
@@ -1307,6 +1317,61 @@ mod tests {
         assert!(reason.contains("NoNewPrivs"), "{reason}");
         assert!(reason.contains("Seccomp"), "{reason}");
         assert!(!text.contains("NoNewPrivs:\t1") || !text.contains("Seccomp:\t2"));
+    }
+
+    #[test]
+    fn namespace_refusal_reaps_child_closes_stdio_and_runs_no_payload() {
+        use super::super::super::child::tests::{stdio_with_closure_peers, Fixture};
+        let fixture = Fixture::new();
+        let spec = fixture.spec();
+        let socket = spec.root.path.parent().unwrap().join("s");
+        let _server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let declared = Declared {
+            unix_connect: vec![socket],
+            ..Default::default()
+        };
+        let (prepared, _verified) = landlock_plan::with_kernel_abi_for_test(Ok(9), || {
+            prepare(
+                spec.provider,
+                &spec.admitted,
+                spec.root,
+                &spec.executable,
+                &declared,
+            )
+        })
+        .unwrap();
+        let (stdio, peers) = stdio_with_closure_peers();
+        preexec_installer::NETNS_ERRNO.with(|v| v.set(libc::EPERM));
+        let result = launch(
+            &prepared,
+            &spec.executable,
+            &[],
+            TestReport::Normal,
+            Some(stdio.stdin.as_raw_fd()),
+            Some(stdio.stdout.as_raw_fd()),
+            None,
+        );
+        preexec_installer::NETNS_ERRNO.with(|v| v.set(0));
+        let (pid, reason) = match result {
+            Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
+            other => panic!("namespace refusal failed: {other:?}"),
+        };
+        assert!(
+            reason.contains("unshare(CLONE_NEWUSER|CLONE_NEWNET)"),
+            "{reason}"
+        );
+        assert!(reason.contains("errno 1"), "{reason}");
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        drop(stdio);
+        peers.assert_closed();
     }
 
     #[test]

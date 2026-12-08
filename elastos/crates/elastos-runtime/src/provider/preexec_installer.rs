@@ -10,6 +10,7 @@ use std::{ffi::CString, fmt};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     CloseRange,
+    NetNamespace,
     NoNewPrivileges,
     Create,
     Add(usize),
@@ -25,6 +26,7 @@ impl Failure {
     pub(super) fn record(&self) -> [u8; 12] {
         let (tag, index) = match self.0 {
             Step::CloseRange => (1u32, 0),
+            Step::NetNamespace => (12, 0),
             Step::Create => (2, 0),
             Step::Add(index) => (3, index as u32),
             Step::NoNewPrivileges => (4, 0),
@@ -40,6 +42,7 @@ impl Failure {
     pub(super) fn from_record(tag: u32, index: u32, errno: i32) -> Option<Self> {
         let step = match tag {
             1 => Step::CloseRange,
+            12 => Step::NetNamespace,
             2 => Step::Create,
             3 => Step::Add(index as usize),
             4 => Step::NoNewPrivileges,
@@ -55,6 +58,7 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self(step, errno) = self;
         match step {
+            Step::NetNamespace => write!(f, "child start refused: unshare(CLONE_NEWUSER|CLONE_NEWNET) failed with errno {errno}"),
             Step::CloseRange => write!(f, "the probe child could not close inherited descriptors: errno {errno}"),
             Step::NoNewPrivileges => write!(f, "landlock install refused: PR_SET_NO_NEW_PRIVS failed with errno {errno}"),
             Step::Create => write!(f, "landlock install refused: the ruleset could not be created with errno {errno}"),
@@ -65,9 +69,16 @@ impl fmt::Display for Failure {
     }
 }
 
-fn sequence(count: usize, mut run: impl FnMut(Step) -> Result<(), i32>) -> Result<(), Failure> {
+fn sequence(
+    count: usize,
+    isolate_network: bool,
+    mut run: impl FnMut(Step) -> Result<(), i32>,
+) -> Result<(), Failure> {
     let mut apply = |step| run(step).map_err(|errno| Failure(step, errno));
     apply(Step::CloseRange)?;
+    if isolate_network {
+        apply(Step::NetNamespace)?;
+    }
     apply(Step::Create)?;
     for index in 0..count {
         apply(Step::Add(index))?;
@@ -93,9 +104,13 @@ pub(super) struct Prepared {
     filters: Vec<libc::sock_filter>,
     /// The held rule descriptors, sorted before fork.
     fds: Vec<i32>,
+    isolate_network: bool,
 }
 
 impl Prepared {
+    pub(super) fn isolates_network(&self) -> bool {
+        self.isolate_network
+    }
     pub(super) fn added_rule(&self, index: usize) -> Option<(&'static str, &std::path::Path)> {
         self.plan
             .rules
@@ -180,6 +195,7 @@ fn assemble(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
     plan: landlock_plan::Plan,
+    isolate_network: bool,
 ) -> Result<Prepared, String> {
     // Refuse a NUL path before fork. The child never reads these strings.
     let _paths = plan
@@ -191,14 +207,20 @@ fn assemble(
         })
         .collect::<Result<Vec<CString>, _>>()?;
     std::mem::drop(_paths);
-    let filters = to_sock_filters(seccomp_program::program(
+    let filters = to_sock_filters(seccomp_program::program_with_unix(
         provider,
         admitted,
         host_audit_arch(),
+        isolate_network,
     ))?;
     let mut fds: Vec<i32> = plan.held.iter().flatten().map(AsRawFd::as_raw_fd).collect();
     fds.sort_unstable();
-    Ok(Prepared { plan, filters, fds })
+    Ok(Prepared {
+        plan,
+        filters,
+        fds,
+        isolate_network,
+    })
 }
 
 pub(super) fn prepare(
@@ -213,7 +235,25 @@ pub(super) fn prepare(
     // Allow-list plans pin every root in `prepare_path_allow`. Each declared helper
     // is one exact file rule. `Declared::check` refuses a TCP port on Linux.
     landlock_plan::bind_helpers(&mut plan, &declared.helpers)?;
-    assemble(provider, admitted, plan)
+    landlock_plan::bind_unix_sockets(&mut plan, &declared.unix_connect)?;
+    assemble(provider, admitted, plan, !declared.unix_connect.is_empty())
+}
+
+fn unshare_network() -> Result<(), i32> {
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } < 0 {
+        Err(unsafe { *libc::__errno_location() })
+    } else {
+        Ok(())
+    }
+}
+#[cfg(not(test))]
+use unshare_network as network_namespace;
+#[cfg(test)]
+fn network_namespace() -> Result<(), i32> {
+    match NETNS_ERRNO.with(|v| v.get()) {
+        0 => unshare_network(),
+        errno => Err(errno),
+    }
 }
 
 /// Close every descriptor from 3 up except `held` and the two `extra`
@@ -244,8 +284,13 @@ pub(super) unsafe fn install(
     executable: i32,
 ) -> Result<(), Failure> {
     let mut ruleset = -1;
-    let result = sequence(prepared.plan.rules.len(), |step| {
+    let count = prepared.plan.rules.len();
+    let result = sequence(count, prepared.isolate_network, |step| {
         let answer = match step {
+            Step::NetNamespace => {
+                network_namespace()?;
+                0
+            }
             Step::CloseRange => {
                 if keep < 3 || (executable != -1 && (executable < 3 || executable == keep)) {
                     return Err(libc::EINVAL);
@@ -339,8 +384,11 @@ pub(super) fn prepare_path_allow(
                 .into(),
         );
     }
-    assemble(provider, admitted, plan)
+    assemble(provider, admitted, plan, false)
 }
+
+#[cfg(test)]
+thread_local! { pub(super) static NETNS_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
 mod tests {
@@ -369,6 +417,7 @@ mod tests {
     fn fixed_failure_record_preserves_step_index_and_errno() {
         for (step, errno) in [
             (Step::CloseRange, libc::EBADF),
+            (Step::NetNamespace, libc::EPERM),
             (Step::Create, libc::EINVAL),
             (Step::Add(3), libc::EACCES),
             (Step::NoNewPrivileges, libc::EPERM),
@@ -467,6 +516,150 @@ mod tests {
         );
     }
 
+    #[test]
+    fn network_namespace_precedes_all_policy_steps_and_refuses_by_name() {
+        let mut seen = Vec::new();
+        sequence(2, true, |step| {
+            seen.push(step);
+            Ok(())
+        })
+        .unwrap();
+        let mut expected = order().to_vec();
+        expected.insert(1, Step::NetNamespace);
+        assert_eq!(seen, expected);
+        seen.clear();
+        let failed = sequence(2, true, |step| {
+            seen.push(step);
+            if step == Step::NetNamespace {
+                Err(libc::EPERM)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(seen, [Step::CloseRange, Step::NetNamespace]);
+        assert_eq!(
+            failed.to_string(),
+            "child start refused: unshare(CLONE_NEWUSER|CLONE_NEWNET) failed with errno 1"
+        );
+        assert_eq!(Failure::from_record(12, 0, libc::EPERM), Some(failed));
+    }
+
+    #[test]
+    fn declared_unix_requires_abi_nine_and_binds_only_the_held_socket() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let admitted = super::super::super::rights::admit_committed(RuntimeProviderId::Did);
+        let bindings = bindings_for(dir.path(), Path::new("/bin/true"));
+        for abi in [3, 5, 6, 8] {
+            let mut plan =
+                landlock_plan::build(RuntimeProviderId::Did, &admitted, &bindings, abi).unwrap();
+            landlock_plan::bind_unix_sockets(&mut plan, &[]).unwrap();
+            let error = landlock_plan::bind_unix_sockets(&mut plan, std::slice::from_ref(&socket))
+                .unwrap_err();
+            assert!(error.contains("needs Landlock ABI 9"), "{error}");
+        }
+        let mut plan =
+            landlock_plan::build(RuntimeProviderId::Did, &admitted, &bindings, 9).unwrap();
+        landlock_plan::bind_unix_sockets(&mut plan, std::slice::from_ref(&socket)).unwrap();
+        let rule = plan.rules.last().unwrap();
+        assert_eq!(
+            (rule.0, &rule.1, rule.2),
+            ("UNIX_CONNECT", &socket, 1 << 16)
+        );
+        assert_ne!(plan.handled & (1 << 16), 0);
+        let held = plan.held.last().unwrap().as_ref().unwrap();
+        let original = std::fs::metadata(&socket).unwrap();
+        std::fs::remove_file(&socket).unwrap();
+        let _replacement = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        assert_eq!(
+            unsafe { libc::fstat(held.as_raw_fd(), stat.as_mut_ptr()) },
+            0
+        );
+        assert_eq!(unsafe { stat.assume_init() }.st_ino, original.ino());
+        assert_ne!(std::fs::metadata(&socket).unwrap().ino(), original.ino());
+        drop(server);
+    }
+
+    // Direct installer probe: parent launch verification and seccomp cannot
+    // mask a missing NetNamespace step. Run on the Linux lane with ABI 9+.
+    #[test]
+    fn chain_loopback_tcp_denial_depends_on_network_namespace() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let _unix = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let declared = super::super::super::child::Declared {
+            unix_connect: vec![socket],
+            ..Default::default()
+        };
+        let prepared = prepare(
+            RuntimeProviderId::Chain,
+            &super::super::super::rights::admit_committed(RuntimeProviderId::Chain),
+            &bindings_for(dir.path(), Path::new("/bin/true")),
+            &declared,
+        )
+        .unwrap();
+        assert!(prepared.isolates_network());
+        let mut fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let read = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+        let addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as _,
+            sin_port: tcp.local_addr().unwrap().port().to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            },
+            sin_zero: [0; 8],
+        };
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if unsafe { install(&prepared, write.as_raw_fd(), -1) }.is_err() {
+                unsafe { libc::_exit(90) };
+            }
+            let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            let result = if fd < 0 {
+                -1
+            } else {
+                unsafe {
+                    libc::connect(
+                        fd,
+                        (&addr as *const libc::sockaddr_in).cast(),
+                        std::mem::size_of_val(&addr) as _,
+                    )
+                }
+            };
+            let errno = if result == 0 {
+                0i32
+            } else {
+                unsafe { *libc::__errno_location() }
+            };
+            unsafe {
+                libc::write(write.as_raw_fd(), errno.to_ne_bytes().as_ptr().cast(), 4);
+                libc::_exit(0);
+            }
+        }
+        drop(write);
+        let mut bytes = [0; 4];
+        let result = std::fs::File::from(read).read_exact(&mut bytes);
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0, "namespace/install failure on Linux lane");
+        result.unwrap();
+        assert_eq!(
+            i32::from_ne_bytes(bytes),
+            libc::ENETUNREACH,
+            "skipping NetNamespace connects to the host listener"
+        );
+    }
+
     fn order() -> [Step; 7] {
         [
             Step::CloseRange,
@@ -482,7 +675,7 @@ mod tests {
     #[test]
     fn every_step_applies_in_order() {
         let mut seen = Vec::new();
-        sequence(2, |step| {
+        sequence(2, false, |step| {
             seen.push(step);
             Ok(())
         })
@@ -492,7 +685,7 @@ mod tests {
 
     fn refusal(failed: Step, expected: &str) {
         let mut seen = Vec::new();
-        let error = sequence(2, |step| {
+        let error = sequence(2, false, |step| {
             seen.push(step);
             if step == failed {
                 Err(22)
@@ -974,6 +1167,7 @@ mod tests {
             if let Err(Failure(step, _)) = unsafe { install(&prepared, report.as_raw_fd(), -1) } {
                 let tag = match step {
                     Step::CloseRange => 1,
+                    Step::NetNamespace => 12,
                     Step::Create => 2,
                     Step::Add(_) => 3,
                     Step::NoNewPrivileges => 4,

@@ -76,10 +76,46 @@ pub(super) fn program(
     admitted: &AdmittedRights,
     arch: AuditArch,
 ) -> Vec<Instruction> {
-    let audit: u32 = match arch { AuditArch::X86_64 => 0xc000_003e, AuditArch::Aarch64 => 0xc000_00b7 };
+    render_program(provider, admitted, arch, false)
+}
+
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn program_with_unix(
+    provider: RuntimeProviderId,
+    admitted: &AdmittedRights,
+    arch: AuditArch,
+    allow_unix: bool,
+) -> Vec<Instruction> {
+    if !allow_unix {
+        return program(provider, admitted, arch);
+    }
+    render_program(provider, admitted, arch, true)
+}
+
+fn render_program(
+    provider: RuntimeProviderId,
+    admitted: &AdmittedRights,
+    arch: AuditArch,
+    allow_unix: bool,
+) -> Vec<Instruction> {
+    let audit: u32 = match arch {
+        AuditArch::X86_64 => 0xc000_003e,
+        AuditArch::Aarch64 => 0xc000_00b7,
+    };
     let mut code = vec![
-        stmt(0x20, 4), jump(0x15, audit, 1, 0), stmt(6, DENY),
-        stmt(0x20, 0), jump(0x35, 0x4000_0000, 0, 1), stmt(6, DENY),
+        stmt(0x20, 4),
+        jump(0x15, audit, 1, 0),
+        stmt(6, DENY),
+        stmt(0x20, 0),
+        jump(0x35, 0x4000_0000, 0, 1),
+        stmt(6, DENY),
     ];
     for name in linux_seccomp_list(provider, admitted, arch) {
         let nr = number(name, arch).expect("listed syscall needs an architecture number");
@@ -92,6 +128,17 @@ pub(super) fn program(
         RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain
     ) {
         code.extend(musl_open_rule(arch));
+    }
+    if allow_unix {
+        code.extend([
+            jump(0x15, number("socket", arch).unwrap(), 0, 4),
+            stmt(0x20, 16),
+            jump(0x15, 1, 0, 1),
+            stmt(6, ALLOW),
+            stmt(0x20, 0),
+            jump(0x15, number("connect", arch).unwrap(), 0, 1),
+            stmt(6, ALLOW),
+        ]);
     }
     if matches!(provider, RuntimeProviderId::Model) {
         code.extend(measured_argument_rules(arch));
@@ -377,6 +424,27 @@ mod tests {
                 let got = interpret(&prog, nr, args, audit);
                 let want = if allow { super::ALLOW } else { super::DENY };
                 assert_eq!(got, want, "{arch:?} {label} returned {got:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn declared_unix_keeps_each_providers_inet_boundary() {
+        for arch in [AuditArch::X86_64, AuditArch::Aarch64] {
+            let audit = match arch { AuditArch::X86_64 => 0xc000_003e, AuditArch::Aarch64 => 0xc000_00b7 };
+            for provider in [RuntimeProviderId::Did, RuntimeProviderId::Chain] {
+                let rights = admit_committed(provider);
+                assert_eq!(program_with_unix(provider, &rights, arch, false), program(provider, &rights, arch));
+                let prog = program_with_unix(provider, &rights, arch, true);
+                assert!(prog.len() <= 256);
+                for domain in [1, 2, 10, 16] {
+                    let allowed = domain == 1 || (matches!(provider, RuntimeProviderId::Chain) && [2, 10].contains(&domain));
+                    assert_eq!(interpret(&prog, number("socket", arch).unwrap(), [domain, 1, 0, 0, 0, 0], audit), if allowed { ALLOW } else { DENY }, "{provider:?} {arch:?} domain {domain}");
+                }
+                assert_eq!(interpret(&prog, number("connect", arch).unwrap(), [0; 6], audit), ALLOW);
+                // sendmsg has no admitted row on either architecture.
+                let sendmsg = match arch { AuditArch::X86_64 => 46, AuditArch::Aarch64 => 211 };
+                assert_eq!(interpret(&prog, sendmsg, [0; 6], audit), DENY);
             }
         }
     }

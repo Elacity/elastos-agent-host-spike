@@ -1000,6 +1000,39 @@ fn build_for_arch(
     Ok(plan)
 }
 
+/// ABI 9 binds pathname Unix connections to the held socket inode. WRITE_FILE
+/// does not mediate connect. See Linux UAPI landlock.h, RESOLVE_UNIX (bit 16).
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn bind_unix_sockets(plan: &mut Plan, sockets: &[PathBuf]) -> Result<(), String> {
+    if sockets.is_empty() {
+        return Ok(());
+    }
+    if plan.abi < 9 {
+        return Err(format!("child start refused: unix_connect needs Landlock ABI 9 (RESOLVE_UNIX); kernel reports ABI {}", plan.abi));
+    }
+    const RESOLVE_UNIX: u64 = 1 << 16;
+    plan.handled |= RESOLVE_UNIX;
+    for path in sockets {
+        let (info, held) = open_stat(path, libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .map_err(|e| format!("child start refused: unix_connect {}: {e}", path.display()))?;
+        if info.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+            return Err(format!(
+                "child start refused: {} is not an exact Unix socket",
+                path.display()
+            ));
+        }
+        plan.rules
+            .push(PathRule("UNIX_CONNECT", path.clone(), RESOLVE_UNIX));
+        plan.file_pins.push(None);
+        plan.held.push(Some(held));
+    }
+    Ok(())
+}
+
 /// Each declared helper executable is one exact file rule, added from a
 /// descriptor held at this check. A name swapped later is not the rule. A
 /// helper is static or uses the provider's planned loader; a static provider,
