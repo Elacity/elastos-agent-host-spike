@@ -724,6 +724,88 @@ fn closed_list_rejects_bad_rows() {
     assert!(closed_list_row_error(&table_columns(dated), dated).is_none());
 }
 
+/// The lines of the `## {title}` section, up to the next `## ` heading.
+fn doc_section<'a>(doc: &'a str, title: &str) -> Vec<&'a str> {
+    let heading = format!("## {title}");
+    doc.lines()
+        .skip_while(|line| *line != heading)
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
+        .collect()
+}
+
+/// P2-3 (8 Dec 2026): the CEO and CTO decided Bus addressing, so the doc keeps
+/// it off the OPEN list, records the decision, and names `carrier` / `call`
+/// as planned: not shipped, so neither the WIT nor the resource map has it.
+#[test]
+fn bus_v2_doc_lists_no_open_addressing_decision() {
+    let doc = bus_v2_contract();
+    let open: Vec<&str> = doc
+        .lines()
+        .skip_while(|line| *line != "The following decisions remain OPEN:")
+        .skip(1)
+        .skip_while(|line| line.is_empty())
+        .take_while(|line| line.starts_with("- "))
+        .collect();
+    assert!(
+        open.iter()
+            .any(|item| item.contains("audio") && item.contains("streams")),
+        "audio and streams must stay OPEN: {open:?}"
+    );
+    assert!(
+        open.iter().any(|item| item.contains("edge-adapter")),
+        "the provider edge-adapter boundary must stay OPEN: {open:?}"
+    );
+    for item in &open {
+        let lower = item.to_ascii_lowercase();
+        let addressing = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "did" | "dids" | "number" | "numbers"))
+            || lower.contains("address");
+        assert!(!addressing, "addressing is decided, not OPEN: {item}");
+    }
+
+    let decision = doc_section(&doc, "Addressing decision (8 December 2026)").join("\n");
+    for needle in [
+        "CEO",
+        "CTO",
+        "any issuer",
+        "shape only",
+        "resolver chosen by the DID method",
+        "`did:key` only",
+        "Elastos Number",
+        "alias",
+    ] {
+        assert!(
+            decision.contains(needle),
+            "addressing decision does not say {needle:?}"
+        );
+    }
+
+    let planned = doc_section(&doc, "Planned operations");
+    assert!(
+        planned
+            .iter()
+            .any(|line| line.starts_with("- `carrier` / `call`") && line.contains("2026-12-08")),
+        "planned carrier call row is missing: {planned:?}"
+    );
+    assert!(
+        !planned.iter().any(|line| line.starts_with('|')),
+        "planned operations are bullets, not closed-inventory rows"
+    );
+    let wit = wit_operations(&bus_v2_wit()).expect("wit operations");
+    assert!(
+        !wit.get("carrier").is_some_and(|ops| ops.contains("call")),
+        "carrier call shipped in WIT: move it to the closed inventory"
+    );
+    assert!(
+        !mapped_pairs()
+            .get("carrier")
+            .is_some_and(|ops| ops.contains("call")),
+        "carrier call is mapped: move it to the closed inventory"
+    );
+}
+
 /// OPEN (P2-3 and P2-10): report both directions of manifest/action drift.
 /// The manifest scan walks the repository (see `manifests`); today it finds
 /// 15 first-party provider manifests (v2.0.2 deleted the four legacy
