@@ -51,12 +51,21 @@ def private_json(path, value=None):
             output.write(encoded)
         os.replace(temporary, path)
         return value
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    with os.fdopen(fd, "rb") as source:
-        metadata = os.fstat(source.fileno())
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_nlink != 1 or metadata.st_mode & 0o777 != 0o600:
-            raise RuntimeError("finite journey control ownership differs")
-        encoded = source.read(65537)
+    for _ in range(4):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as source:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o777 != 0o600:
+                raise RuntimeError("finite journey control ownership differs")
+            # Atomic replacement unlinks the opened inode; read the current file.
+            if metadata.st_nlink == 0:
+                continue
+            if metadata.st_nlink != 1:
+                raise RuntimeError("finite journey control ownership differs")
+            encoded = source.read(65537)
+            break
+    else:
+        raise RuntimeError("finite journey control ownership differs")
     if len(encoded) > 65536:
         raise RuntimeError("finite journey control exceeds its bound")
     return json.loads(encoded)

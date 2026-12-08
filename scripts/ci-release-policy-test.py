@@ -4237,6 +4237,120 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
             "pidfd_exited": lambda _, timeout=0: False,
         })
 
+    def test_finite_control_read_reopens_after_atomic_replacement(self):
+        private_json = self.journey["private_json"]
+        real_fstat = os.fstat
+        for replacements in (1, 2):
+            with self.subTest(replacements=replacements), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "control.json"
+                private_json(path, {"id": 0})
+                links, descriptors = [], []
+
+                def replace_before_fstat(fd):
+                    descriptors.append(fd)
+                    if len(links) < replacements:
+                        private_json(path, {"id": len(links) + 1})
+                    metadata = real_fstat(fd)
+                    links.append(metadata.st_nlink)
+                    return metadata
+
+                with mock.patch.object(os, "fstat", side_effect=replace_before_fstat) as checked:
+                    self.assertEqual(private_json(path), {"id": replacements})
+                self.assertEqual(links, [0] * replacements + [1])
+                self.assertEqual(checked.call_count, replacements + 1)
+                for fd in descriptors:
+                    with self.assertRaises(OSError) as closed:
+                        real_fstat(fd)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_finite_control_read_bounds_atomic_replacement_retries(self):
+        private_json = self.journey["private_json"]
+        real_fstat = os.fstat
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "control.json"
+            private_json(path, {"id": 0})
+            descriptors = []
+
+            def replace_before_fstat(fd):
+                descriptors.append(fd)
+                private_json(path, {"id": len(descriptors)})
+                metadata = real_fstat(fd)
+                self.assertEqual(metadata.st_nlink, 0)
+                return metadata
+
+            with mock.patch.object(os, "fstat", side_effect=replace_before_fstat) as checked, \
+                    self.assertRaisesRegex(RuntimeError, "^finite journey control ownership differs$"):
+                private_json(path)
+            self.assertEqual(checked.call_count, 4)
+            self.assertEqual(private_json(path), {"id": 4})
+            for fd in descriptors:
+                with self.assertRaises(OSError) as closed:
+                    real_fstat(fd)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_finite_control_read_unlink_without_replacement(self):
+        private_json = self.journey["private_json"]
+        real_fstat = os.fstat
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "control.json"
+            private_json(path, {"id": 0})
+
+            def unlink_before_fstat(fd):
+                path.unlink()
+                metadata = real_fstat(fd)
+                self.assertEqual(metadata.st_nlink, 0)
+                return metadata
+
+            with mock.patch.object(os, "fstat", side_effect=unlink_before_fstat) as checked, \
+                    self.assertRaises(FileNotFoundError):
+                private_json(path)
+            self.assertEqual(checked.call_count, 1)
+
+    def test_finite_control_read_refuses_unsafe_files_without_retry(self):
+        private_json = self.journey["private_json"]
+        real_fstat = os.fstat
+        for kind in ("hardlink", "mode", "owner", "unlinked_mode", "unlinked_owner", "fifo", "unlinked_fifo", "directory", "symlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                path = root / "control.json"
+                private_json(path, {"id": 0})
+                if kind == "hardlink":
+                    os.link(path, root / "hardlink.json")
+                elif kind in ("mode", "unlinked_mode"):
+                    path.chmod(0o644)
+                elif kind in ("fifo", "unlinked_fifo", "directory", "symlink"):
+                    path.unlink()
+                    if kind in ("fifo", "unlinked_fifo"):
+                        os.mkfifo(path, 0o600)
+                    elif kind == "directory":
+                        path.mkdir(mode=0o600)
+                    else:
+                        target = root / "target.json"
+                        private_json(target, {"id": 0})
+                        path.symlink_to(target)
+
+                def unsafe_fstat(fd):
+                    if kind.startswith("unlinked_"):
+                        private_json(path, {"id": 1})
+                    metadata = real_fstat(fd)
+                    if kind.startswith("unlinked_"):
+                        self.assertEqual(metadata.st_nlink, 0)
+                    if kind in ("owner", "unlinked_owner"):
+                        foreign = list(metadata)
+                        foreign[4] = os.getuid() + 1
+                        metadata = os.stat_result(foreign)
+                    return metadata
+
+                expected = OSError if kind in ("directory", "symlink") else RuntimeError
+                with mock.patch.object(os, "fstat", side_effect=unsafe_fstat) as checked, \
+                        self.assertRaises(expected) as refused:
+                    private_json(path)
+                self.assertEqual(checked.call_count, 0 if expected is OSError else 1)
+                if expected is RuntimeError:
+                    self.assertEqual(str(refused.exception), "finite journey control ownership differs")
+                if kind == "symlink":
+                    self.assertTrue(path.is_symlink())
+
     def test_finite_readers_bound_control_data_and_preserve_unsafe_paths(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
