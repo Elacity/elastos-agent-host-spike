@@ -35,7 +35,7 @@ def cargo_inputs(src, files, release, target):
         require(isinstance(value, str), 'malformed_toml')
         require(value and not value.startswith('/') and not re.search(r'[\\\x00]|^[A-Za-z]:', value), 'external_path_dependency')
         require(not ('..' in value.split('/') and any(c in value for c in '*?[')) and all('**' not in p or p == '**' for p in value.split('/')), 'external_path_dependency')
-        require((base / value).resolve().is_relative_to(src) and all(p.resolve().is_relative_to(src) for p in base.glob(value)), 'external_path_dependency')
+        require((base / value).resolve().is_relative_to(src) and all(p.resolve().is_relative_to(src) for p in (base.glob(value) if any(c in value for c in '*?[') else ())), 'external_path_dependency')
     def deps(base, value):
         for dep in table(value).values():
             require(isinstance(dep, (dict, str)), 'malformed_toml')
@@ -52,7 +52,7 @@ def cargo_inputs(src, files, release, target):
             require(tc.get('channel') == release and 'path' not in tc and ('targets' not in tc or target in tc['targets']), 'unpinned_compiler')
         if Path(lower).name != 'cargo.toml': continue
         manifests[base] = doc; ws, pkg = table(doc.get('workspace', {})), table(doc.get('package', {}))
-        require('workspace' not in pkg, 'workspace_redirect')
+        require('workspace' not in pkg, 'workspace_redirect'); require('project' not in doc, 'malformed_toml')
         for group in (doc, ws, *table(doc.get('target', {})).values()):
             for key in ('dependencies', 'dev-dependencies', 'build-dependencies', 'dev_dependencies', 'build_dependencies'): deps(base, table(group).get(key, {}))
         for group in table(doc.get('patch', {})).values(): deps(base, group)
@@ -114,7 +114,7 @@ def _prepare(spec, repo, work, observed, target, sysroot=None):
     for record in git(repo, 'ls-tree', '-r', '-z', '-l', spec['revision']).split(b'\0')[:-1]:
         meta, raw = record.split(b'\t', 1); mode, kind, oid, size = meta.split()
         require(mode in (b'100644', b'100755') and kind == b'blob', 'unsupported_tree_entry')
-        name = raw.decode('utf-8')
+        name = raw.decode('utf-8', 'replace'); require(name.encode('utf-8') == raw, 'invalid_path')
         require(name and not re.search(r'[\\\x00]', name) and all(p.casefold() not in ('', '.', '..', '.git') for p in name.split('/')), 'invalid_path')
         for i in range(1, len(name.split('/')) + 1):
             prefix = '/'.join(name.split('/')[:i])
@@ -144,6 +144,6 @@ def _prepare(spec, repo, work, observed, target, sysroot=None):
         require((p['name'], p['version']) in local, 'external_path_dependency')
     env = {k: os.environ[k] for k in ('PATH', 'RUSTUP_HOME') if k in os.environ}
     env.update(HOME=str(work / 'home'), TMPDIR=str(work / 'tmp'), CARGO_HOME=str(cargo), CARGO_TARGET_DIR=str(work / 'target'), RUSTUP_TOOLCHAIN=compiler['release'] + '-' + compiler['host'], CARGO_INCREMENTAL='0', SOURCE_DATE_EPOCH='0', LC_ALL='C', TZ='UTC')
-    sysroot = check_sysroot(sysroot) if sysroot is not None else rustc_sysroot(env); flags = ['--remap-path-prefix=' + str(path) + '=' + replacement for path, replacement in ((sysroot, '/rust'), (work / 'home', '/home'), (cargo, '/cargo'), (src, '/src'))]
+    sysroot = check_sysroot(sysroot) if sysroot is not None else rustc_sysroot(env); flags = ['--remap-path-prefix=' + str(path) + '=' + replacement for path, replacement in ((sysroot, '/rust'), (work / 'home', '/home'), (work / 'target', '/target'), (work / 'tmp', '/tmp'), (cargo, '/cargo'), (src, '/src'))]
     (cargo / 'config.toml').write_text('[net]\noffline = true\n[build]\nrustflags = ' + json.dumps(flags, ensure_ascii=False) + '\n', encoding='utf-8')
     return src, env, ['cargo', 'build', '--locked', '--offline', '--target', target, '--manifest-path', str(src / 'Cargo.toml')]
