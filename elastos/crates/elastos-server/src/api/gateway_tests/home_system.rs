@@ -3279,7 +3279,22 @@ async fn test_home_summary_reports_identity_and_launch_targets() {
         let browser = browser.expect("browser target");
         assert_eq!(browser["role"], "app");
         assert_eq!(browser["title"], "Browser");
-        assert_eq!(browser["description"], "Browse websites from this device.");
+        let platform = crate::setup::detect_platform();
+        // A Linux ARM64 Home shows its setup step until `elastos setup --browser`: the KVM
+        // step when this host has no /dev/kvm, otherwise the setup step. Pin the exact text.
+        let expected = if platform == "linux-arm64" {
+            use std::os::unix::fs::FileTypeExt;
+            let kvm = std::fs::metadata("/dev/kvm")
+                .is_ok_and(|metadata| metadata.file_type().is_char_device());
+            if kvm {
+                crate::setup::BROWSER_SETUP_MESSAGE
+            } else {
+                crate::setup::BROWSER_KVM_MESSAGE
+            }
+        } else {
+            "Browse websites from this device."
+        };
+        assert_eq!(browser["description"], expected);
         assert_eq!(browser["route"], "/apps/browser/");
         assert_eq!(browser["attach_kind"], "iframe");
         assert_eq!(browser["target_kind"], "app");
