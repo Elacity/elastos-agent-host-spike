@@ -245,6 +245,11 @@ fn launch_response(
             ),
         };
     }
+    if request.get("ranged").and_then(|v| v.as_bool()) == Some(true)
+        || request.get("if_revision").is_some_and(|v| !v.is_null())
+    {
+        return resource_error_response("invalid", "launch reads use max_bytes");
+    }
     let Some(bytes) = launch.read(name) else {
         return resource_error_response("not_found", NO_LAUNCH);
     };
@@ -3355,6 +3360,7 @@ fn protected_principal_root_resource_response(
         "read" => {
             let offset = request.get("offset").and_then(|value| value.as_u64());
             let length = request.get("length").and_then(|value| value.as_u64());
+            let ranged = request.get("ranged").and_then(|v| v.as_bool()) == Some(true);
             let check_revision = request
                 .get("check_revision")
                 .and_then(|value| value.as_bool())
@@ -3363,7 +3369,7 @@ fn protected_principal_root_resource_response(
             // guest's cap. A v1 window is `length` too, and a larger object
             // is still read and sliced. The bound comes from the object's
             // head and tail. Over that cap, the body stays unread.
-            if check_revision {
+            if check_revision && !ranged {
                 if let Some(length) = length {
                     let bound = match crate::auth::principal_root_object_content_bound(
                         data_dir,
@@ -3398,7 +3404,7 @@ fn protected_principal_root_resource_response(
             };
             // `length` is one past the guest's cap. The pre-check let the tag
             // and a byte of padding through. The plaintext stops at the cap.
-            if let Some(asked) = length.filter(|_| check_revision) {
+            if let Some(asked) = length.filter(|_| check_revision && !ranged) {
                 let cap = offset.unwrap_or(0).saturating_add(asked.saturating_sub(1));
                 if (bytes.len() as u64) > cap {
                     return Some(provider_error_result(
@@ -3434,6 +3440,13 @@ fn protected_principal_root_resource_response(
                         "the object changed during the read",
                     ));
                 }
+            }
+            if request
+                .get("if_revision")
+                .and_then(|v| v.as_str())
+                .is_some_and(|expected| expected != revision)
+            {
+                return Some(provider_error_result("stale_revision", "stale_revision"));
             }
             let bytes = apply_read_window(bytes, offset, length);
             Some(provider_ok_result(serde_json::json!({
@@ -3699,12 +3712,14 @@ fn read_content_value(bytes: &[u8], binary: bool) -> serde_json::Value {
 }
 
 fn apply_read_window(bytes: Vec<u8>, offset: Option<u64>, length: Option<u64>) -> Vec<u8> {
-    let start = offset.unwrap_or(0) as usize;
+    let start = usize::try_from(offset.unwrap_or(0)).unwrap_or(usize::MAX);
     if start >= bytes.len() {
         return Vec::new();
     }
     let end = match length {
-        Some(length) => start.saturating_add(length as usize).min(bytes.len()),
+        Some(length) => start
+            .saturating_add(usize::try_from(length).unwrap_or(usize::MAX))
+            .min(bytes.len()),
         None => bytes.len(),
     };
     bytes[start..end].to_vec()
@@ -11018,6 +11033,39 @@ pub(crate) mod tests {
         assert_eq!(next["response"]["result"]["status"], "ok");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ranged_window_revision_acceptance() {
+        let (_temp, ctx, uri) = journal_context("person:local:journal-owner");
+        let written = journal_write(
+            &ctx,
+            &uri,
+            JOURNAL_SELF_URI,
+            b"0123456789abcdef",
+            serde_json::json!({"create_only":true}),
+        )
+        .await;
+        let revision = written["response"]["result"]["data"]["revision"].clone();
+        for (offset, expected) in [(4, &b"456"[..]), (14, b"ef"), (16, b"")] {
+            let token = bridge_token(&ctx, &uri, Action::Read);
+            let mut line: serde_json::Value =
+                serde_json::from_str(&journal_read_line(90, JOURNAL_SELF_URI, token)).unwrap();
+            line["request"]["body"] = serde_json::json!({"offset":offset,"length":3,"ranged":true,"check_revision":true,"if_revision":revision});
+            let read = handle_request(&line.to_string(), &Some(ctx.clone()))
+                .await
+                .unwrap();
+            let data = &read["response"]["result"]["data"];
+            assert_eq!(data["revision"], revision, "{read}");
+            assert_eq!(data["content"], super::read_content_value(expected, true));
+            line["request"]["body"]["if_revision"] = serde_json::json!("old");
+            let stale = handle_request(&line.to_string(), &Some(ctx.clone()))
+                .await
+                .unwrap();
+            assert_eq!(stale["response"]["result"]["code"], "stale_revision");
+            assert!(stale["response"]["result"].get("data").is_none());
+        }
+    }
+
     /// A read that asks for the check reads the object twice. A change
     /// between those reads ends as `revision_conflict`.
     #[cfg(unix)]
@@ -11091,12 +11139,12 @@ pub(crate) mod tests {
                 .expect("the object changes between the two reads");
             }),
         )));
-        let changed = handle_request(
-            &journal_checked_read_line(72, JOURNAL_SELF_URI, token),
-            &Some(ctx),
-        )
-        .await
-        .unwrap();
+        let mut line: serde_json::Value =
+            serde_json::from_str(&journal_checked_read_line(72, JOURNAL_SELF_URI, token)).unwrap();
+        line["request"]["body"]["ranged"] = serde_json::json!(true);
+        line["request"]["body"]["offset"] = serde_json::json!(4);
+        line["request"]["body"]["length"] = serde_json::json!(3);
+        let changed = handle_request(&line.to_string(), &Some(ctx)).await.unwrap();
         assert_eq!(changed["response"]["result"]["status"], "error");
         assert_eq!(changed["response"]["result"]["code"], "revision_conflict");
         assert_eq!(

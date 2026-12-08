@@ -648,23 +648,75 @@ mod tests {
                 Ok(())
             });
         }
-        let mut watcher = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        struct Watcher(std::process::Child);
+        impl Drop for Watcher {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut watcher = Watcher(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         drop((report_write, input_read, input_write));
         let mut report = std::fs::File::from(report_read);
+        let fd = report.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
         let mut byte = [0];
-        wait_readable(report.as_raw_fd(), 5000).unwrap();
-        let reported = report.read(&mut byte).unwrap();
+        let mut read_report = || loop {
+            match report.read(&mut byte) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => break result,
+            }
+        };
+        // A refused fence exits without reporting. Another parallel child may
+        // inherit the raw pipe end before high_fd sets CLOEXEC, so EOF alone
+        // cannot prove this watcher has finished.
+        let (reported, status) = loop {
+            let mut poll = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut poll, 1, 20) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+            } else if ready > 0 {
+                match read_report() {
+                    Ok(n) => break (n, None),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("watcher report: {error}"),
+                }
+            }
+            if let Some(status) = watcher.0.try_wait().unwrap() {
+                // Drain a pre-exit report even if an inherited writer holds
+                // the pipe open. The read is nonblocking in either case.
+                let reported = match read_report() {
+                    Ok(n) => n,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => 0,
+                    Err(error) => panic!("exited watcher report: {error}"),
+                };
+                break (reported, Some(status));
+            }
+        };
         // A planted skipped install reports the pid. Release that row's gate
         // so its attempted unconfined execution is also observable.
         if reported > 0 {
-            watcher.stdin.as_mut().unwrap().write_all(b"1").unwrap();
+            watcher.0.stdin.as_mut().unwrap().write_all(b"1").unwrap();
         }
-        assert!(!watcher.wait().unwrap().success());
+        let status = status.unwrap_or_else(|| watcher.0.wait().unwrap());
+        assert!(!status.success());
         assert_eq!(reported, 0, "failed fence reported a runnable child");
         assert!(!marker.exists(), "failed fence released the child gate");
     }
