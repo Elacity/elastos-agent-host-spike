@@ -7,6 +7,44 @@ use super::{
 };
 use elastos_provider_fence::ForkChild;
 use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+
+/// Helper executables and TCP ports a child may use beyond its admitted rows,
+/// from the provider's declaration. Both OS arms refuse every other one.
+#[derive(Default)]
+pub struct Declared {
+    pub(super) helpers: Vec<PathBuf>,
+    pub(super) tcp_connect: Vec<u16>,
+}
+
+impl Declared {
+    /// Before any process: each helper is one absolute, Seatbelt-quotable executable
+    /// file at its canonical path under an admitted exec row; each port is nonzero.
+    pub(super) fn check(&self, admitted: &AdmittedRights) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let exec = admitted.rows().iter().any(|r| r.id == "bound-executable");
+        let bounded = self.helpers.len() <= 8 && self.tcp_connect.len() <= 8;
+        if (!exec && !self.helpers.is_empty()) || !bounded || self.tcp_connect.contains(&0) {
+            return Err("child start refused: at most 8 helpers under bound-executable and 8 nonzero TCP ports".into());
+        }
+        for helper in &self.helpers {
+            let exact = helper.is_absolute()
+                && helper
+                    .to_str()
+                    .is_some_and(|text| !text.contains(['"', '\\', '\n', '\r']))
+                && std::fs::symlink_metadata(helper)
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                && std::fs::canonicalize(helper).is_ok_and(|real| &real == helper);
+            if !exact {
+                return Err(format!(
+                    "child start refused: declared helper {} is not one exact executable file",
+                    helper.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Runtime constructs this only after admission and directory checks.
 /// This seam has no model or engine caller in this slice.
@@ -29,6 +67,7 @@ pub struct ChildSpec<'a> {
         )
     ))]
     pub(super) args: Vec<std::ffi::CString>,
+    pub(super) declared: Declared,
     pub(super) stdio: ChildStdio,
 }
 
@@ -358,6 +397,7 @@ int main(int argc, char **argv) {
                     CString::new(path.as_os_str().as_bytes()).unwrap()
                 })
                 .collect(),
+                declared: Declared::default(),
                 stdio: stdio(),
             }
         }
@@ -701,5 +741,234 @@ int main(int argc, char **argv) {
         }
         let _ = child.process.status_mut().await;
         child.process.mark_reaped();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn bindings_source() -> &'static str {
+        include_str!("tests/child_bindings_probe_linux.c")
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    fn bindings_source() -> &'static str {
+        r#"
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+static int tcp(int port) {
+    int s = socket(AF_INET, SOCK_STREAM, 0); if (s < 0) return errno;
+    struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET;
+    a.sin_port = htons(port); a.sin_addr.s_addr = htonl(0x7f000001);
+    int e = connect(s, (struct sockaddr *)&a, sizeof a) < 0 ? errno : 0; close(s); return e;
+}
+int main(int argc, char **argv) {
+    if (argc == 2) { printf("%s\n", argv[1]); return 0; }
+    if (argc != 5) return 90;
+    printf("declared:%d other:%d\n", tcp(atoi(argv[3])), tcp(atoi(argv[4]))); fflush(stdout);
+    char byte; if (read(0, &byte, 1) != 1) return 91;
+    char *sibling[] = {argv[2], "sibling", 0}; execv(argv[2], sibling);
+    printf("sibling:%d\n", errno); fflush(stdout);
+    char *helper[] = {argv[1], "helper", 0}; execv(argv[1], helper);
+    printf("helper:%d\n", errno); return 1;
+}
+"#
+    }
+
+    /// The bindings probe, an exact helper and its sibling in one directory,
+    /// and two listening loopback ports. Only the helper and the first port
+    /// are declared.
+    fn declared_spec(fixture: &Fixture) -> (ChildSpec<'_>, Vec<std::net::TcpListener>) {
+        use std::os::unix::ffi::OsStrExt;
+        let base = fixture.root.parent().unwrap();
+        let bin = base.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let source = base.join("bindings.c");
+        let probe = base.join("bindings");
+        std::fs::write(&source, bindings_source()).unwrap();
+        let mut compiler = std::process::Command::new("cc");
+        configure_probe_compiler(&mut compiler);
+        let output = compiler
+            .arg(&source)
+            .arg("-o")
+            .arg(&probe)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for name in ["helper", "sibling"] {
+            std::fs::copy(&probe, bin.join(name)).unwrap();
+        }
+        let listeners: Vec<_> = (0..2)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let ports: Vec<u16> = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap().port())
+            .collect();
+        let digest = format!(
+            "sha256:{:x}",
+            Sha256::digest(std::fs::read(&probe).unwrap())
+        );
+        let mut spec = fixture.spec();
+        spec.executable = CheckedExecutable::pinned(&probe, &digest)
+            .unwrap()
+            .with_home_data_dir(fixture.dir.path());
+        let helper = bin.join("helper");
+        spec.args = [
+            helper.clone(),
+            bin.join("sibling"),
+            PathBuf::from(ports[0].to_string()),
+            PathBuf::from(ports[1].to_string()),
+        ]
+        .iter()
+        .map(|arg| CString::new(arg.as_os_str().as_bytes()).unwrap())
+        .collect();
+        spec.declared = Declared {
+            helpers: vec![helper],
+            tcp_connect: vec![ports[0]],
+        };
+        (spec, listeners)
+    }
+
+    /// The next probe line. The macOS watcher is this test binary, so its
+    /// own harness lines on the same pipe are skipped.
+    fn probe_line(fd: &OwnedFd) -> String {
+        let mut file = std::fs::File::from(fd.try_clone().unwrap());
+        let mut text = Vec::new();
+        loop {
+            let mut poll = libc::pollfd {
+                fd: file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert!(
+                unsafe { libc::poll(&mut poll, 1, 5000) } > 0,
+                "probe line timed out"
+            );
+            let mut byte = [0];
+            assert_eq!(file.read(&mut byte).unwrap(), 1, "probe exited early");
+            if byte[0] != b'\n' {
+                text.push(byte[0]);
+                assert!(text.len() < 4096);
+                continue;
+            }
+            let line = String::from_utf8(std::mem::take(&mut text)).unwrap();
+            if ["declared:", "sibling", "helper"]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+            {
+                return line;
+            }
+        }
+    }
+
+    /// SEC-CON slice 6 acceptance. The declared helper runs and its sibling
+    /// in the same directory does not; the declared TCP port connects and
+    /// another loopback port is refused. Seatbelt refuses with EPERM;
+    /// Landlock and seccomp refuse with EACCES.
+    #[tokio::test]
+    async fn only_the_declared_helper_and_tcp_port_work() {
+        let fixture = Fixture::new();
+        let (spec, _listeners) = declared_spec(&fixture);
+        let mut child = start(spec).unwrap();
+        #[cfg(target_os = "macos")]
+        let refused = libc::EPERM;
+        #[cfg(not(target_os = "macos"))]
+        let refused = libc::EACCES;
+        assert_eq!(
+            probe_line(&child.from_child),
+            format!("declared:0 other:{refused}")
+        );
+        std::fs::File::from(child.to_child.try_clone().unwrap())
+            .write_all(b"x")
+            .unwrap();
+        assert_eq!(
+            probe_line(&child.from_child),
+            format!("sibling:{refused}"),
+            "an undeclared executable next to the helper must not run"
+        );
+        assert_eq!(probe_line(&child.from_child), "helper");
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            child.process.status_mut(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        child.process.mark_reaped();
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+
+    /// A declaration that is not exact refuses before any process exists:
+    /// every stdio end is closed and no payload holds one.
+    #[tokio::test]
+    async fn an_inexact_declaration_starts_no_payload() {
+        type Change = fn(&mut ChildSpec<'_>, &Path);
+        let cases: [(&str, Change); 5] = [
+            ("symlink helper", |spec, bin| {
+                std::os::unix::fs::symlink(bin.join("helper"), bin.join("link")).unwrap();
+                spec.declared.helpers = vec![bin.join("link")];
+            }),
+            ("directory helper", |spec, bin| {
+                spec.declared.helpers = vec![bin.to_path_buf()];
+            }),
+            ("relative helper", |spec, _| {
+                spec.declared.helpers = vec![PathBuf::from("bin/helper")];
+            }),
+            ("helper without the exec row", |spec, _| {
+                let mut authority =
+                    super::super::rights::explicit_runtime_grant(RuntimeProviderId::Did);
+                authority.rights.retain(|right| right.id == "storage");
+                spec.admitted = super::super::rights::check_rights_against_runtime_templates(
+                    RuntimeProviderId::Did,
+                    &authority,
+                    super::super::rights_table::RIGHTS,
+                )
+                .unwrap();
+            }),
+            ("port zero", |spec, _| {
+                spec.declared.tcp_connect = vec![0];
+            }),
+        ];
+        for (case, change) in cases {
+            let fixture = Fixture::new();
+            let (mut spec, _listeners) = declared_spec(&fixture);
+            let (stdio, peers) = stdio_with_closure_peers();
+            spec.stdio = stdio;
+            change(&mut spec, &fixture.root.parent().unwrap().join("bin"));
+            let error = start(spec)
+                .err()
+                .unwrap_or_else(|| panic!("{case} started"));
+            assert!(error.contains("child start refused"), "{case}: {error}");
+            peers.assert_closed();
+        }
+    }
+
+    /// Linux binds a declared port with a Landlock network rule. A kernel
+    /// below Landlock ABI 4 has none, so the start refuses before launch.
+    #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn declared_tcp_without_landlock_network_refuses_before_launch() {
+        let fixture = Fixture::new();
+        let (spec, _listeners) = declared_spec(&fixture);
+        let (stdio, peers) = stdio_with_closure_peers();
+        let mut spec = spec;
+        spec.stdio = stdio;
+        let error = super::super::landlock_plan::with_kernel_abi_for_test(Ok(3), || start(spec))
+            .err()
+            .expect("declared TCP on ABI 3 refuses");
+        assert!(error.contains("Landlock ABI 3"), "{error}");
+        peers.assert_closed();
     }
 }

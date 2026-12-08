@@ -135,6 +135,7 @@ pub(super) fn start_generic_child(
     spec: super::child::ChildSpec<'_>,
 ) -> Result<super::child::Started, String> {
     require_grant(&spec.admitted)?;
+    spec.declared.check(&spec.admitted)?;
     #[cfg(all(
         not(elastos_unsupported_os_check),
         target_os = "linux",
@@ -147,8 +148,8 @@ pub(super) fn start_generic_child(
             spec.root,
             spec.executable,
             spec.args,
-            spec.stdio.stdin,
-            spec.stdio.stdout,
+            &spec.declared,
+            (spec.stdio.stdin, spec.stdio.stdout),
         )
         .map_err(|error| match error {
             failure_record::LaunchError::BeforeFork(reason) => reason,

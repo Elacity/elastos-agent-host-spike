@@ -1000,6 +1000,25 @@ fn build_for_arch(
     Ok(plan)
 }
 
+/// Each declared helper executable is one exact file rule, added from a
+/// descriptor held at this check. A name swapped later is not the rule.
+#[cfg(target_os = "linux")]
+pub(super) fn bind_helpers(plan: &mut Plan, helpers: &[PathBuf]) -> Result<(), String> {
+    for helper in helpers {
+        let flags = libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        let lost = format!(
+            "child start refused: {} could not be held",
+            helper.display()
+        );
+        let held = hold_if(helper, flags, false).ok_or(lost)?;
+        plan.rules
+            .push(PathRule("HELPER_EXECUTABLE", helper.clone(), BINARY));
+        plan.file_pins.push(None);
+        plan.held.push(Some(held));
+    }
+    Ok(())
+}
+
 /// One helper directory, with the device and inode of that directory.
 pub(super) struct AllowRoot {
     pub name: &'static str,

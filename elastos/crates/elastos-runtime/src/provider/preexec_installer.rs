@@ -78,14 +78,24 @@ fn sequence(count: usize, mut run: impl FnMut(Step) -> Result<(), i32>) -> Resul
     apply(Step::Seccomp)
 }
 
+/// Landlock ABI 4 TCP bind (1) and connect (2), handled when a port is declared.
+const NET_TCP: u64 = 3;
+
 #[repr(C)]
 struct RulesetAttr {
     handled_access_fs: u64,
+    handled_access_net: u64,
 }
 #[repr(C)]
 struct PathAttr {
     allowed_access: u64,
     parent_fd: i32,
+}
+/// `landlock_net_port_attr`: two words, so `repr(C)` has no padding.
+#[repr(C)]
+struct NetPortAttr {
+    allowed_access: u64,
+    port: u64,
 }
 
 pub(super) struct Prepared {
@@ -93,6 +103,8 @@ pub(super) struct Prepared {
     filters: Vec<libc::sock_filter>,
     /// The held rule descriptors, sorted before fork.
     fds: Vec<i32>,
+    /// Declared TCP ports. Each is one Landlock network rule after the path rules.
+    tcp: Vec<u16>,
 }
 
 impl Prepared {
@@ -180,6 +192,7 @@ fn assemble(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
     plan: landlock_plan::Plan,
+    tcp: &[u16],
 ) -> Result<Prepared, String> {
     // Refuse a NUL path before fork. The child never reads these strings.
     let _paths = plan
@@ -191,25 +204,37 @@ fn assemble(
         })
         .collect::<Result<Vec<CString>, _>>()?;
     std::mem::drop(_paths);
-    let filters = to_sock_filters(seccomp_program::program(
-        provider,
-        admitted,
-        host_audit_arch(),
-    ))?;
+    let mut program = seccomp_program::program(provider, admitted, host_audit_arch());
+    if !tcp.is_empty() {
+        seccomp_program::admit_tcp_connect(provider, &mut program, host_audit_arch())?;
+    }
+    let filters = to_sock_filters(program)?;
     let mut fds: Vec<i32> = plan.held.iter().flatten().map(AsRawFd::as_raw_fd).collect();
     fds.sort_unstable();
-    Ok(Prepared { plan, filters, fds })
+    Ok(Prepared {
+        plan,
+        filters,
+        fds,
+        tcp: tcp.to_vec(),
+    })
 }
 
 pub(super) fn prepare(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
     bindings: &landlock_plan::Bindings,
+    declared: &super::super::child::Declared,
 ) -> Result<Prepared, String> {
-    let plan = landlock_plan::build(provider, admitted, bindings, landlock_plan::kernel_abi()?)?;
+    let mut plan =
+        landlock_plan::build(provider, admitted, bindings, landlock_plan::kernel_abi()?)?;
     // The single-root plan has one directory root, named STORAGE_ROOT.
-    // Allow-list plans pin every root in `prepare_path_allow`.
-    assemble(provider, admitted, plan)
+    // Allow-list plans pin every root in `prepare_path_allow`. Each declared helper
+    // is one exact file rule; a declared port needs Landlock ABI 4, refused before fork.
+    landlock_plan::bind_helpers(&mut plan, &declared.helpers)?;
+    if !declared.tcp_connect.is_empty() && plan.abi < 4 {
+        return Err(format!("linux confinement refused: this kernel reports Landlock ABI {}; a declared TCP port needs ABI 4", plan.abi));
+    }
+    assemble(provider, admitted, plan, &declared.tcp_connect)
 }
 
 /// Close every descriptor from 3 up except `held` and the two `extra`
@@ -240,7 +265,8 @@ pub(super) unsafe fn install(
     executable: i32,
 ) -> Result<(), Failure> {
     let mut ruleset = -1;
-    let result = sequence(prepared.plan.rules.len(), |step| {
+    let rules = prepared.plan.rules.len();
+    let result = sequence(rules + prepared.tcp.len(), |step| {
         let answer = match step {
             Step::CloseRange => {
                 if keep < 3 || (executable != -1 && (executable < 3 || executable == keep)) {
@@ -255,6 +281,7 @@ pub(super) unsafe fn install(
             Step::Create => {
                 let attr = RulesetAttr {
                     handled_access_fs: prepared.plan.handled,
+                    handled_access_net: if prepared.tcp.is_empty() { 0 } else { NET_TCP },
                 };
                 let fd = unsafe {
                     libc::syscall(
@@ -268,6 +295,17 @@ pub(super) unsafe fn install(
                     ruleset = fd as i32;
                 }
                 fd
+            }
+            // LANDLOCK_RULE_NET_PORT (2) granting connect (2) to one declared port.
+            Step::Add(index) if index >= rules => {
+                let Some(&port) = prepared.tcp.get(index - rules) else {
+                    return Err(libc::EINVAL);
+                };
+                let attr = NetPortAttr {
+                    allowed_access: 2,
+                    port: u64::from(port),
+                };
+                unsafe { libc::syscall(libc::SYS_landlock_add_rule, ruleset, 2u32, &attr, 0u32) }
             }
             Step::Add(index) => {
                 let Some(rule) = prepared.plan.rules.get(index) else {
@@ -335,7 +373,7 @@ pub(super) fn prepare_path_allow(
                 .into(),
         );
     }
-    assemble(provider, admitted, plan)
+    assemble(provider, admitted, plan, &[])
 }
 
 #[cfg(test)]
@@ -397,6 +435,7 @@ mod tests {
             RuntimeProviderId::Did,
             &admitted,
             &bindings_for(root.path(), Path::new("/bin/true")),
+            &Default::default(),
         )
         .unwrap();
         let pid = unsafe { libc::fork() };

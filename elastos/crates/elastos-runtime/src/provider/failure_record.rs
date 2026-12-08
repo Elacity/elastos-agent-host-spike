@@ -1,6 +1,6 @@
 //! Fixed child install report. All allocation and path preparation finish before fork.
 
-use super::super::{checked_executable::PreparedExecutable, CheckedExecutable};
+use super::super::{checked_executable::PreparedExecutable, child::Declared, CheckedExecutable};
 use super::super::{landlock_plan, rights::AdmittedRights, rights_table::RuntimeProviderId};
 use super::preexec_installer;
 use std::{
@@ -87,7 +87,8 @@ pub(super) fn start(
     stdin_read: Option<i32>,
     stdout_write: Option<i32>,
 ) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
-    let (prepared, verified) = prepare(provider, admitted, checked, executable)?;
+    let none = Declared::default();
+    let (prepared, verified) = prepare(provider, admitted, checked, executable, &none)?;
     let _hold_verified = verified;
     with_launch_fd(_hold_verified.fd(), || {
         launch(
@@ -108,6 +109,7 @@ fn prepare(
     admitted: &AdmittedRights,
     checked: super::CheckedDirectory<'_>,
     executable: &CheckedExecutable,
+    declared: &Declared,
 ) -> Result<(preexec_installer::Prepared, PreparedExecutable), LaunchError> {
     // The NUL check is the before-fork reason this row names. It runs before
     // the executable check, which refuses a path that cannot be opened.
@@ -145,6 +147,7 @@ fn prepare(
                 storage_dev: storage.dev,
                 storage_ino: storage.ino,
             },
+            declared,
         )
     })
     .map_err(LaunchError::BeforeFork)?;
@@ -214,11 +217,11 @@ pub(super) fn start_generic(
     checked: super::CheckedDirectory<'_>,
     executable: CheckedExecutable,
     args: Vec<CString>,
-    stdin: OwnedFd,
-    stdout: OwnedFd,
+    declared: &Declared,
+    (stdin, stdout): (OwnedFd, OwnedFd),
 ) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
     let executable = executable.require_private_copy();
-    let (prepared, verified) = prepare(provider, admitted, checked, &executable)?;
+    let (prepared, verified) = prepare(provider, admitted, checked, &executable, declared)?;
     let launcher = LAUNCHER
         .get_or_init(|| {
             let (sender, jobs) = std::sync::mpsc::channel();
@@ -935,8 +938,14 @@ mod tests {
         let fixture = super::super::super::child::tests::Fixture::new();
         let spec = fixture.spec();
         let executable = spec.executable.require_private_copy();
-        let (prepared, verified) =
-            prepare(spec.provider, &spec.admitted, spec.root, &executable).unwrap();
+        let (prepared, verified) = prepare(
+            spec.provider,
+            &spec.admitted,
+            spec.root,
+            &executable,
+            &spec.declared,
+        )
+        .unwrap();
         let (sender, jobs) = mpsc::channel();
         let (tid_sender, tid_receiver) = mpsc::sync_channel(1);
         let caller_tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
@@ -999,8 +1008,14 @@ mod tests {
         let spec = fixture.spec();
         let executable = spec.executable.require_private_copy();
         let expected = Sha256::digest(std::fs::read(executable.path()).unwrap());
-        let (prepared, verified) =
-            prepare(spec.provider, &spec.admitted, spec.root, &executable).unwrap();
+        let (prepared, verified) = prepare(
+            spec.provider,
+            &spec.admitted,
+            spec.root,
+            &executable,
+            &spec.declared,
+        )
+        .unwrap();
         std::fs::write(executable.path(), b"planted replacement").unwrap();
         let (sender, jobs) = std::sync::mpsc::channel();
         let launcher = std::thread::spawn(move || launcher_loop(jobs));
@@ -1050,8 +1065,8 @@ mod tests {
             spec.root,
             spec.executable,
             spec.args,
-            spec.stdio.stdin,
-            spec.stdio.stdout,
+            &spec.declared,
+            (spec.stdio.stdin, spec.stdio.stdout),
         ) {
             Err(LaunchError::BeforeFork(reason)) => {
                 assert!(
@@ -1083,8 +1098,8 @@ mod tests {
             spec.root,
             spec.executable,
             spec.args,
-            spec.stdio.stdin,
-            spec.stdio.stdout,
+            &spec.declared,
+            (spec.stdio.stdin, spec.stdio.stdout),
         );
         match result {
             Err(LaunchError::BeforeFork(reason)) => {
@@ -1110,8 +1125,14 @@ mod tests {
         let fixture = super::super::super::child::tests::Fixture::new();
         let spec = fixture.spec();
         let executable = spec.executable.require_private_copy();
-        let (mut prepared, verified) =
-            prepare(spec.provider, &spec.admitted, spec.root, &executable).unwrap();
+        let (mut prepared, verified) = prepare(
+            spec.provider,
+            &spec.admitted,
+            spec.root,
+            &executable,
+            &spec.declared,
+        )
+        .unwrap();
         prepared.drop_held_for_test(0);
         let (sender, jobs) = std::sync::mpsc::channel();
         let launcher = std::thread::spawn(move || launcher_loop(jobs));
@@ -1250,8 +1271,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let bindings = bindings_for(root.path(), Path::new("/bin/true"));
         let rows = did_rows();
-        let prepared =
-            preexec_installer::prepare(RuntimeProviderId::Did, &rows, &bindings).unwrap();
+        let prepared = preexec_installer::prepare(
+            RuntimeProviderId::Did,
+            &rows,
+            &bindings,
+            &Declared::default(),
+        )
+        .unwrap();
         let (name, path) = prepared.added_rule(0).expect("rule 0");
         let text = decode(&error_record(3, libc::EACCES), Some(&prepared));
         assert!(text.contains(name), "{text}");
@@ -1299,8 +1325,13 @@ mod tests {
         .iter()
         .position(|rule| rule.0 == "STORAGE_ROOT")
         .expect("storage rule");
-        let mut prepared =
-            preexec_installer::prepare(RuntimeProviderId::Did, &rows, &bindings).unwrap();
+        let mut prepared = preexec_installer::prepare(
+            RuntimeProviderId::Did,
+            &rows,
+            &bindings,
+            &Declared::default(),
+        )
+        .unwrap();
         // The child adds the descriptor held at prepare. Removing the
         // directory leaves that descriptor valid, so the add succeeds.
         // Dropping the held descriptor is the installer failure inside the
@@ -1399,6 +1430,7 @@ mod tests {
             RuntimeProviderId::Did,
             &rows,
             &bindings_for(root.path(), Path::new("/bin/true")),
+            &Declared::default(),
         )
         .unwrap();
         let checked = CheckedExecutable::pinned(
@@ -1427,6 +1459,7 @@ mod tests {
             RuntimeProviderId::Did,
             &rows,
             &bindings_for(root.path(), Path::new("/bin/true")),
+            &Declared::default(),
         )
         .unwrap();
         let (pid, reason) = match launch(
@@ -1470,6 +1503,7 @@ mod tests {
             RuntimeProviderId::Did,
             &rows,
             &bindings_for(root.path(), Path::new("/bin/true")),
+            &Declared::default(),
         )
         .unwrap();
         let (pid, reason) = match launch(
@@ -1512,6 +1546,7 @@ mod tests {
             RuntimeProviderId::Did,
             &rows,
             &bindings_for(root.path(), Path::new("/bin/cat")),
+            &Declared::default(),
         )
         .unwrap();
         let mut input = [-1; 2];
@@ -1604,6 +1639,7 @@ mod tests {
                 RuntimeProviderId::Did,
                 &rows,
                 &bindings_for(&root, Path::new("/bin/true")),
+                &Declared::default(),
             )
         })
         .expect("the single-root plan");

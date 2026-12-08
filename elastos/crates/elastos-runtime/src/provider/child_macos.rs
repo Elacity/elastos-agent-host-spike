@@ -91,7 +91,12 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         return Err("child start refused: held storage root path changed".into());
     }
     let parent = storage.parent().ok_or("child storage root has no parent")?;
-    let profile = super::super::macos_profile::render_macos_profile(spec.provider, &spec.admitted);
+    let mut profile =
+        super::super::macos_profile::render_macos_profile(spec.provider, &spec.admitted);
+    profile.push_str(&super::super::macos_profile::render_declared(
+        &spec.declared.helpers,
+        &spec.declared.tcp_connect,
+    ));
     let args: Vec<&CStr> = spec.args.iter().map(CString::as_c_str).collect();
     let engine = os_entry::macos_sandbox_command(
         Path::new("/usr/bin/sandbox-exec"),

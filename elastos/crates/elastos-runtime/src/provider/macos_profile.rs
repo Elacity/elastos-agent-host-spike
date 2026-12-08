@@ -110,6 +110,23 @@ pub(super) fn render_macos_profile(
     rendered
 }
 
+/// A child's declared helpers, each one exact `literal`, and TCP ports, `localhost`
+/// only. `(deny default)` and `(deny network*)` refuse the rest.
+#[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
+pub(super) fn render_declared(helpers: &[std::path::PathBuf], tcp_connect: &[u16]) -> String {
+    let mut forms = String::new();
+    for helper in helpers {
+        let exact = format!("(allow process-exec (literal \"{}\"))\n", helper.display());
+        forms.push_str(&exact);
+    }
+    for port in tcp_connect {
+        forms.push_str(&format!(
+            "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
+        ));
+    }
+    forms
+}
+
 /// Seatbelt text for a helper allow-list. Parameters are the file-root names
 /// and `META_n` metadata literals. There is no `STORAGE_ROOT` and no
 /// `STORAGE_PARENT`: those parents would be the data directory, which contains
