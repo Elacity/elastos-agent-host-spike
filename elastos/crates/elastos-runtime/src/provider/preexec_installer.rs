@@ -15,6 +15,7 @@ enum Step {
     Create,
     Add(usize),
     Restrict,
+    RelayFd,
     Seccomp,
 }
 
@@ -27,6 +28,7 @@ impl Failure {
         let (tag, index) = match self.0 {
             Step::CloseRange => (1u32, 0),
             Step::NetNamespace => (12, 0),
+            Step::RelayFd => (13, 0),
             Step::Create => (2, 0),
             Step::Add(index) => (3, index as u32),
             Step::NoNewPrivileges => (4, 0),
@@ -43,6 +45,7 @@ impl Failure {
         let step = match tag {
             1 => Step::CloseRange,
             12 => Step::NetNamespace,
+            13 => Step::RelayFd,
             2 => Step::Create,
             3 => Step::Add(index as usize),
             4 => Step::NoNewPrivileges,
@@ -58,6 +61,7 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self(step, errno) = self;
         match step {
+            Step::RelayFd => write!(f, "child start refused: relay fd hand-off failed with errno {errno}"),
             Step::NetNamespace => write!(f, "child start refused: unshare(CLONE_NEWUSER|CLONE_NEWNET) failed with errno {errno}"),
             Step::CloseRange => write!(f, "the probe child could not close inherited descriptors: errno {errno}"),
             Step::NoNewPrivileges => write!(f, "landlock install refused: PR_SET_NO_NEW_PRIVS failed with errno {errno}"),
@@ -86,6 +90,9 @@ fn sequence(
     // Match the lab's Landlock installer: confine.rs:9057-9062.
     apply(Step::NoNewPrivileges)?;
     apply(Step::Restrict)?;
+    if isolate_network {
+        apply(Step::RelayFd)?;
+    }
     apply(Step::Seccomp)
 }
 
@@ -212,11 +219,10 @@ fn assemble(
         })
         .collect::<Result<Vec<CString>, _>>()?;
     std::mem::drop(_paths);
-    let filters = to_sock_filters(seccomp_program::program_with_unix(
+    let filters = to_sock_filters(seccomp_program::program(
         provider,
         admitted,
         host_audit_arch(),
-        isolate_network,
     ))?;
     let mut fds: Vec<i32> = plan.held.iter().flatten().map(AsRawFd::as_raw_fd).collect();
     fds.sort_unstable();
@@ -238,10 +244,9 @@ pub(super) fn prepare(
         landlock_plan::build(provider, admitted, bindings, landlock_plan::kernel_abi()?)?;
     // The single-root plan has one directory root, named STORAGE_ROOT.
     // Allow-list plans pin every root in `prepare_path_allow`. Each declared helper
-    // is one exact file rule. `Declared::check` refuses a TCP port on Linux.
+    // is one exact file rule. Runtime owns the declared TCP connection.
     landlock_plan::bind_helpers(&mut plan, &declared.helpers)?;
-    landlock_plan::bind_unix_sockets(&mut plan, &declared.unix_connect)?;
-    assemble(provider, admitted, plan, !declared.unix_connect.is_empty())
+    assemble(provider, admitted, plan, !declared.tcp_connect.is_empty())
 }
 
 fn unshare_network() -> Result<(), i32> {
@@ -264,7 +269,7 @@ fn network_namespace() -> Result<(), i32> {
 
 /// Close every descriptor from 3 up except `held` and the two `extra`
 /// descriptors. Order does not matter. The child allocates nothing.
-fn close_except(held: &[i32], extra: [i32; 2]) -> Result<(), i32> {
+fn close_except(held: &[i32], extra: &[i32]) -> Result<(), i32> {
     let mut cursor = 3i32;
     loop {
         let (end, next) = super::close_step(held, extra, cursor);
@@ -288,6 +293,7 @@ pub(super) unsafe fn install(
     prepared: &Prepared,
     keep: i32,
     executable: i32,
+    relay_fd: i32,
 ) -> Result<(), Failure> {
     let mut ruleset = -1;
     let count = prepared.plan.rules.len();
@@ -301,7 +307,7 @@ pub(super) unsafe fn install(
                 if keep < 3 || (executable != -1 && (executable < 3 || executable == keep)) {
                     return Err(libc::EINVAL);
                 }
-                close_except(&prepared.fds, [keep, executable])?;
+                close_except(&prepared.fds, &[keep, executable, relay_fd])?;
                 0
             }
             Step::NoNewPrivileges => unsafe {
@@ -346,9 +352,25 @@ pub(super) unsafe fn install(
                 };
                 unsafe { libc::syscall(libc::SYS_landlock_add_rule, ruleset, 1u32, &attr, 0u32) }
             }
-            Step::Restrict => unsafe {
-                libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0u32)
-            },
+            Step::Restrict => {
+                let result =
+                    unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0u32) };
+                if result >= 0 {
+                    unsafe { libc::close(ruleset) };
+                    ruleset = -1;
+                }
+                result
+            }
+            Step::RelayFd => {
+                if keep == 3 || executable == 3 || relay_fd <= 3 {
+                    return Err(libc::EINVAL);
+                }
+                let result = unsafe { libc::dup2(relay_fd, 3) };
+                if result >= 0 {
+                    unsafe { libc::close(relay_fd) };
+                }
+                result as libc::c_long
+            }
             Step::Seccomp => {
                 let filter = libc::sock_fprog {
                     len: prepared.filters.len() as u16,
@@ -424,6 +446,7 @@ mod tests {
         for (step, errno) in [
             (Step::CloseRange, libc::EBADF),
             (Step::NetNamespace, libc::EPERM),
+            (Step::RelayFd, libc::EINVAL),
             (Step::Create, libc::EINVAL),
             (Step::Add(3), libc::EACCES),
             (Step::NoNewPrivileges, libc::EPERM),
@@ -465,7 +488,7 @@ mod tests {
             let report = report.into_raw_fd();
             let marker = marker.into_raw_fd();
             let upper_marker = upper_marker.into_raw_fd();
-            if unsafe { install(&prepared, report, -1) }.is_err() {
+            if unsafe { install(&prepared, report, -1, -1) }.is_err() {
                 unsafe { libc::_exit(80) };
             }
             let kept_open = unsafe { libc::close(report) } == 0;
@@ -532,6 +555,7 @@ mod tests {
         .unwrap();
         let mut expected = order().to_vec();
         expected.insert(1, Step::NetNamespace);
+        expected.insert(expected.len() - 1, Step::RelayFd);
         assert_eq!(seen, expected);
         seen.clear();
         let failed = sequence(2, true, |step| {
@@ -552,56 +576,75 @@ mod tests {
     }
 
     #[test]
-    fn declared_unix_requires_abi_nine_and_binds_only_the_held_socket() {
-        use std::os::unix::fs::MetadataExt;
+    fn relay_handoff_survives_ruleset_fd_three_reuse() {
+        use std::io::Read;
+        use std::os::fd::{FromRawFd, OwnedFd};
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("s");
-        let server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let admitted = super::super::super::rights::admit_committed(RuntimeProviderId::Did);
-        let bindings = bindings_for(dir.path(), Path::new("/bin/true"));
-        for abi in [3, 5, 6, 8] {
-            let mut plan =
-                landlock_plan::build(RuntimeProviderId::Did, &admitted, &bindings, abi).unwrap();
-            landlock_plan::bind_unix_sockets(&mut plan, &[]).unwrap();
-            let error = landlock_plan::bind_unix_sockets(&mut plan, std::slice::from_ref(&socket))
-                .unwrap_err();
-            assert!(error.contains("needs Landlock ABI 9"), "{error}");
+        let declared = super::super::super::child::Declared {
+            tcp_connect: vec![12345],
+            ..Default::default()
+        };
+        let mut prepared = prepare(
+            RuntimeProviderId::Chain,
+            &super::super::super::rights::admit_committed(RuntimeProviderId::Chain),
+            &bindings_for(dir.path(), Path::new("/bin/true")),
+            &declared,
+        )
+        .unwrap();
+        // Keep every rule above 3 so Create is forced to allocate fd 3.
+        for held in prepared.plan.held.iter_mut().flatten() {
+            if held.as_raw_fd() == 3 {
+                let fd = unsafe { libc::fcntl(3, libc::F_DUPFD_CLOEXEC, 4) };
+                assert!(fd > 3);
+                *held = unsafe { OwnedFd::from_raw_fd(fd) };
+            }
         }
-        let mut plan =
-            landlock_plan::build(RuntimeProviderId::Did, &admitted, &bindings, 9).unwrap();
-        landlock_plan::bind_unix_sockets(&mut plan, std::slice::from_ref(&socket)).unwrap();
-        let rule = plan.rules.last().unwrap();
-        assert_eq!(
-            (rule.0, &rule.1, rule.2),
-            ("UNIX_CONNECT", &socket, 1 << 16)
-        );
-        assert_ne!(plan.handled & (1 << 16), 0);
-        let held = plan.held.last().unwrap().as_ref().unwrap();
-        let original = std::fs::metadata(&socket).unwrap();
-        std::fs::remove_file(&socket).unwrap();
-        let _replacement = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        assert_eq!(
-            unsafe { libc::fstat(held.as_raw_fd(), stat.as_mut_ptr()) },
-            0
-        );
-        assert_eq!(unsafe { stat.assume_init() }.st_ino, original.ino());
-        assert_ne!(std::fs::metadata(&socket).unwrap().ino(), original.ino());
-        drop(server);
+        prepared.fds = prepared
+            .plan
+            .held
+            .iter()
+            .flatten()
+            .map(AsRawFd::as_raw_fd)
+            .collect();
+        let (mut peer, stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 4) };
+        assert!(fd > 3);
+        let relay = unsafe { OwnedFd::from_raw_fd(fd) };
+        let report = std::fs::File::open("/dev/null").unwrap();
+        let fd = unsafe { libc::fcntl(report.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 4) };
+        assert!(fd > 3);
+        let report = unsafe { OwnedFd::from_raw_fd(fd) };
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            NETNS_ERRNO.with(|v| v.set(-1));
+            let result = unsafe { install(&prepared, report.as_raw_fd(), -1, relay.as_raw_fd()) };
+            let byte = b'x';
+            let valid =
+                result.is_ok() && unsafe { libc::write(3, (&byte as *const u8).cast(), 1) } == 1;
+            unsafe { libc::_exit(if valid { 0 } else { 91 }) };
+        }
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut byte = [0];
+        let result = peer.read_exact(&mut byte);
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0, "ruleset closure clobbered the relay");
+        result.unwrap();
+        assert_eq!(byte, *b"x");
     }
 
     // Direct installer probe: parent launch verification and seccomp cannot
-    // mask a missing NetNamespace step. Run on the Linux lane with ABI 9+.
+    // mask a missing NetNamespace step. Run on the Linux kernel-6.8 lane.
     #[test]
     fn chain_loopback_tcp_denial_depends_on_network_namespace() {
         use std::io::Read;
         use std::os::fd::FromRawFd;
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("s");
-        let _unix = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let declared = super::super::super::child::Declared {
-            unix_connect: vec![socket],
+            tcp_connect: vec![tcp.local_addr().unwrap().port()],
             ..Default::default()
         };
         let prepared = prepare(
@@ -616,6 +659,10 @@ mod tests {
         assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
         let read = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
         let write = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+        let (_peer, relay) = std::os::unix::net::UnixStream::pair().unwrap();
+        let relay_fd = unsafe { libc::fcntl(relay.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 4) };
+        assert!(relay_fd >= 4);
+        let relay = unsafe { std::os::fd::OwnedFd::from_raw_fd(relay_fd) };
         let addr = libc::sockaddr_in {
             sin_family: libc::AF_INET as _,
             sin_port: tcp.local_addr().unwrap().port().to_be(),
@@ -627,7 +674,7 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
-            if unsafe { install(&prepared, write.as_raw_fd(), -1) }.is_err() {
+            if unsafe { install(&prepared, write.as_raw_fd(), -1, relay.as_raw_fd()) }.is_err() {
                 unsafe { libc::_exit(90) };
             }
             let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
@@ -757,7 +804,7 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
-            if unsafe { install(prepared, report.as_raw_fd(), -1) }.is_err() {
+            if unsafe { install(prepared, report.as_raw_fd(), -1, -1) }.is_err() {
                 unsafe { libc::_exit(91) };
             }
             let opened = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
@@ -1170,10 +1217,12 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
-            if let Err(Failure(step, _)) = unsafe { install(&prepared, report.as_raw_fd(), -1) } {
+            if let Err(Failure(step, _)) = unsafe { install(&prepared, report.as_raw_fd(), -1, -1) }
+            {
                 let tag = match step {
                     Step::CloseRange => 1,
                     Step::NetNamespace => 12,
+                    Step::RelayFd => 13,
                     Step::Create => 2,
                     Step::Add(_) => 3,
                     Step::NoNewPrivileges => 4,
@@ -1310,7 +1359,7 @@ mod tests {
         let kept_pid = unsafe { libc::fork() };
         assert!(kept_pid >= 0);
         if kept_pid == 0 {
-            if unsafe { install(&local, report.as_raw_fd(), -1) }.is_err() {
+            if unsafe { install(&local, report.as_raw_fd(), -1, -1) }.is_err() {
                 unsafe { libc::_exit(89) };
             }
             let opened = unsafe {
@@ -1369,7 +1418,7 @@ mod tests {
             if marker != 7 || high != 6 || low != 4 || keep != 3 {
                 unsafe { libc::_exit(75) };
             }
-            let code = match close_except(&[6, 4], [3, -1]) {
+            let code = match close_except(&[6, 4], &[3, -1]) {
                 Err(_) => 72,
                 Ok(()) => {
                     let kept_open = descriptor_open(3) && descriptor_open(4) && descriptor_open(6);
@@ -1468,7 +1517,7 @@ mod tests {
         assert!(pid >= 0);
         if pid == 0 {
             let report = report.into_raw_fd();
-            let code = match unsafe { install(&prepared, report, -1) } {
+            let code = match unsafe { install(&prepared, report, -1, -1) } {
                 Err(_) => 80,
                 Ok(()) => {
                     let report_open = unsafe { libc::close(report) } == 0;

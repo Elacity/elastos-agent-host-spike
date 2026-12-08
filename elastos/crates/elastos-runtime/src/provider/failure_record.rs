@@ -5,7 +5,7 @@ use super::super::{landlock_plan, rights::AdmittedRights, rights_table::RuntimeP
 use super::preexec_installer;
 use std::{
     ffi::{CStr, CString},
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::ffi::OsStrExt,
     os::unix::fs::MetadataExt,
     path::Path,
@@ -98,7 +98,7 @@ pub(super) fn start(
             NORMAL_TEST_HOOK,
             stdin_read,
             stdout_write,
-            None,
+            (None, -1),
         )
     })
     .map(|pid| (pid, _hold_verified))
@@ -204,6 +204,7 @@ struct Job {
     args: Vec<CString>,
     stdin: OwnedFd,
     stdout: OwnedFd,
+    relay_child: Option<OwnedFd>,
     reply: std::sync::mpsc::SyncSender<Result<(libc::pid_t, PreparedExecutable), LaunchError>>,
     probe: LaunchProbe,
 }
@@ -218,7 +219,7 @@ pub(super) fn start_generic(
     executable: CheckedExecutable,
     args: Vec<CString>,
     declared: &Declared,
-    (stdin, stdout): (OwnedFd, OwnedFd),
+    (stdin, stdout, relay_child): (OwnedFd, OwnedFd, Option<OwnedFd>),
 ) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
     let executable = executable.require_private_copy();
     let (prepared, verified) = prepare(provider, admitted, checked, &executable, declared)?;
@@ -242,6 +243,7 @@ pub(super) fn start_generic(
             args,
             stdin,
             stdout,
+            relay_child,
             reply,
             probe: LaunchProbe::default(),
         })
@@ -254,6 +256,7 @@ pub(super) fn start_generic(
 fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
     for job in jobs {
         job.probe.observe();
+        let relay_fd = job.relay_child.as_ref().map_or(-1, AsRawFd::as_raw_fd);
         let args: Vec<_> = job.args.iter().map(CString::as_c_str).collect();
         let result = with_launch_fd(job.verified.fd(), || {
             OWNER_DEATH.with(|armed| armed.set(true));
@@ -264,14 +267,17 @@ fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
                 NORMAL_TEST_HOOK,
                 Some(job.stdin.as_raw_fd()),
                 Some(job.stdout.as_raw_fd()),
-                None,
+                (
+                    (relay_fd >= 0).then_some(c"ELASTOS_LOCAL_SERVICE_FD=3"),
+                    relay_fd,
+                ),
             );
             OWNER_DEATH.with(|armed| armed.set(false));
             result
         })
         .map(|pid| (pid, job.verified));
         // Release both child ends before returning the pid. EOF belongs to the owner.
-        drop((job.stdin, job.stdout));
+        drop((job.stdin, job.stdout, job.relay_child));
         if let Err(std::sync::mpsc::SendError(Ok((pid, _verified)))) = job.reply.send(result) {
             reap_unconfined(pid);
         }
@@ -282,7 +288,7 @@ fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
 }
 
 /// Start a child whose Landlock plan and seccomp filter are already prepared.
-/// `data_dir` is one `ELASTOS_DATA_DIR=...` entry. The single-root launcher
+/// `data_dir` supplies one environment entry. The single-root launcher
 /// passes none. Stdio numbers borrow descriptors held by the caller until return.
 pub(super) fn start_prepared(
     prepared: &preexec_installer::Prepared,
@@ -298,7 +304,7 @@ pub(super) fn start_prepared(
         NORMAL_TEST_HOOK,
         stdin_read,
         stdout_write,
-        data_dir,
+        (data_dir, -1),
     )
 }
 
@@ -434,6 +440,15 @@ fn netns_refusal(
         .then_some("child start refused: private network namespace verification failed")
 }
 
+pub(in crate::provider) fn relocate_fd(fd: i32) -> Result<OwnedFd, String> {
+    let fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 4) };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(format!("child start refused: relay fd relocation: {error}"));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 fn launch(
     prepared: &preexec_installer::Prepared,
     executable: &CheckedExecutable,
@@ -441,7 +456,7 @@ fn launch(
     test_hook: TestHook,
     stdin_read: Option<i32>,
     stdout_write: Option<i32>,
-    data_dir: Option<&CStr>,
+    (data_dir, relay_fd): (Option<&CStr>, i32),
 ) -> Result<libc::pid_t, LaunchError> {
     prepared
         .confirm_storage_roots()
@@ -457,6 +472,12 @@ fn launch(
             .map_err(LaunchError::BeforeFork)?;
         held.fd()
     };
+    let relocated = if relay_fd >= 0 && executable_fd == 3 {
+        Some(relocate_fd(executable_fd).map_err(LaunchError::BeforeFork)?)
+    } else {
+        None
+    };
+    let executable_fd = relocated.as_ref().map_or(executable_fd, AsRawFd::as_raw_fd);
     let path = CString::new(executable.path().as_os_str().as_bytes())
         .map_err(|_| LaunchError::BeforeFork("provider executable path contains NUL".into()))?;
     let mut argv = Vec::with_capacity(args.len() + 2);
@@ -486,13 +507,16 @@ fn launch(
             std::io::Error::last_os_error()
         )));
     }
-    if pipe[0] < 3 || pipe[1] < 3 {
+    // pipe2 allocates the lowest two free fds in order. With stdio open the
+    // writer is above 3; refuse any exceptional collision before fork.
+    if pipe[0] < 3 || pipe[1] < 3 || (relay_fd >= 0 && pipe[1] == 3) {
         unsafe {
             libc::close(pipe[0]);
             libc::close(pipe[1]);
         }
         return Err(LaunchError::BeforeFork(
-            "provider start is refused: the report descriptor is below fd 3".into(),
+            "provider start is refused: the report descriptor conflicts with stdio or the relay"
+                .into(),
         ));
     }
     let flags = unsafe { libc::fcntl(pipe[1], libc::F_GETFD) };
@@ -583,7 +607,7 @@ fn launch(
         }
         child_test_hook(test_hook, pipe[1]);
         if let Err(failure) =
-            unsafe { preexec_installer::install(prepared, pipe[1], executable_fd) }
+            unsafe { preexec_installer::install(prepared, pipe[1], executable_fd, relay_fd) }
         {
             write_record_and_exit(pipe[1], &failure.record());
         }
@@ -946,6 +970,34 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn relay_relocates_fd_three_without_losing_cloexec_or_its_file() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if unsafe { libc::dup2(file.as_raw_fd(), 3) } != 3 {
+                unsafe { libc::_exit(91) };
+            }
+            let relocated = match relocate_fd(3) {
+                Ok(fd) => fd,
+                Err(_) => unsafe { libc::_exit(92) },
+            };
+            let flags = unsafe { libc::fcntl(relocated.as_raw_fd(), libc::F_GETFD) };
+            let mut old = std::mem::MaybeUninit::<libc::stat>::uninit();
+            let mut new = std::mem::MaybeUninit::<libc::stat>::uninit();
+            let valid = relocated.as_raw_fd() > 3
+                && flags == libc::FD_CLOEXEC
+                && unsafe { libc::fstat(3, old.as_mut_ptr()) } == 0
+                && unsafe { libc::fstat(relocated.as_raw_fd(), new.as_mut_ptr()) } == 0
+                && unsafe { old.assume_init().st_ino == new.assume_init().st_ino };
+            unsafe { libc::_exit(if valid { 0 } else { 93 }) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
+    }
+
+    #[test]
     fn generic_fork_runs_on_the_launcher_and_launcher_exit_kills_child() {
         use std::sync::{
             atomic::{AtomicI32, Ordering},
@@ -982,6 +1034,7 @@ mod tests {
                 args: spec.args,
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
+                relay_child: None,
                 reply,
                 probe: LaunchProbe {
                     stop_after_launch: true,
@@ -1044,6 +1097,7 @@ mod tests {
                 args: spec.args,
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
+                relay_child: None,
                 reply,
                 probe: LaunchProbe::default(),
             })
@@ -1082,7 +1136,7 @@ mod tests {
             spec.executable,
             spec.args,
             &spec.declared,
-            (spec.stdio.stdin, spec.stdio.stdout),
+            (spec.stdio.stdin, spec.stdio.stdout, None),
         ) {
             Err(LaunchError::BeforeFork(reason)) => {
                 assert!(
@@ -1115,7 +1169,7 @@ mod tests {
             spec.executable,
             spec.args,
             &spec.declared,
-            (spec.stdio.stdin, spec.stdio.stdout),
+            (spec.stdio.stdin, spec.stdio.stdout, None),
         );
         match result {
             Err(LaunchError::BeforeFork(reason)) => {
@@ -1161,6 +1215,7 @@ mod tests {
                 args: spec.args,
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
+                relay_child: None,
                 reply,
                 probe: LaunchProbe::default(),
             })
@@ -1368,6 +1423,8 @@ mod tests {
         prepared.set_isolate_network_for_test(true);
         let _restore = Restore(preexec_installer::NETNS_ERRNO.with(|v| v.replace(-1)));
         let args: Vec<_> = spec.args.iter().map(|arg| arg.as_c_str()).collect();
+        let (_peer, relay) = std::os::unix::net::UnixStream::pair().unwrap();
+        let relay = relocate_fd(relay.as_raw_fd()).unwrap();
         let result = launch(
             &prepared,
             &spec.executable,
@@ -1375,7 +1432,7 @@ mod tests {
             TestReport::Normal,
             Some(spec.stdio.stdin.as_raw_fd()),
             Some(spec.stdio.stdout.as_raw_fd()),
-            None,
+            (Some(c"ELASTOS_LOCAL_SERVICE_FD=3"), relay.as_raw_fd()),
         );
         // If the parent check is removed, clean up the escaped child before failing.
         if let Ok(pid) = result {
@@ -1405,13 +1462,11 @@ mod tests {
         use super::super::super::child::tests::{stdio_with_closure_peers, Fixture};
         let fixture = Fixture::new();
         let spec = fixture.spec();
-        let socket = spec.root.path.parent().unwrap().join("s");
-        let _server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let declared = Declared {
-            unix_connect: vec![socket],
+            tcp_connect: vec![12345],
             ..Default::default()
         };
-        let (prepared, _verified) = landlock_plan::with_kernel_abi_for_test(Ok(9), || {
+        let (prepared, _verified) = landlock_plan::with_kernel_abi_for_test(Ok(4), || {
             prepare(
                 spec.provider,
                 &spec.admitted,
@@ -1422,7 +1477,13 @@ mod tests {
         })
         .unwrap();
         let (stdio, peers) = stdio_with_closure_peers();
-        preexec_installer::NETNS_ERRNO.with(|v| v.set(libc::EPERM));
+        struct Restore(i32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                preexec_installer::NETNS_ERRNO.with(|v| v.set(self.0));
+            }
+        }
+        let _restore = Restore(preexec_installer::NETNS_ERRNO.with(|v| v.replace(libc::EPERM)));
         let result = launch(
             &prepared,
             &spec.executable,
@@ -1430,9 +1491,8 @@ mod tests {
             TestReport::Normal,
             Some(stdio.stdin.as_raw_fd()),
             Some(stdio.stdout.as_raw_fd()),
-            None,
+            (None, -1),
         );
-        preexec_installer::NETNS_ERRNO.with(|v| v.set(0));
         let (pid, reason) = match result {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
             other => panic!("namespace refusal failed: {other:?}"),
@@ -1490,7 +1550,7 @@ mod tests {
             TestReport::Normal,
             None,
             None,
-            None,
+            (None, -1),
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
             Ok(pid) => {
@@ -1591,7 +1651,7 @@ mod tests {
             TestReport::Normal,
             None,
             None,
-            None,
+            (None, -1),
         );
         assert!(matches!(result, Err(LaunchError::BeforeFork(reason))
             if reason == "provider executable differs from verified release checksum"));
@@ -1615,7 +1675,7 @@ mod tests {
             TestReport::NoRecordAfterDelay,
             None,
             None,
-            None,
+            (None, -1),
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
             Ok(pid) => {
@@ -1659,7 +1719,7 @@ mod tests {
             TestReport::ShortRecord,
             None,
             None,
-            None,
+            (None, -1),
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
             other => panic!("a short child record must refuse the launch: {other:?}"),
@@ -1712,7 +1772,7 @@ mod tests {
             TestReport::Normal,
             Some(input[0]),
             Some(output[1]),
-            None,
+            (None, -1),
         )
         .unwrap_or_else(|err| panic!("exec must succeed: {err:?}"));
         unsafe {
@@ -1803,7 +1863,12 @@ mod tests {
         assert!(pid >= 0);
         if pid == 0 {
             let code = if unsafe {
-                preexec_installer::install(&prepared, std::os::fd::AsRawFd::as_raw_fd(&report), -1)
+                preexec_installer::install(
+                    &prepared,
+                    std::os::fd::AsRawFd::as_raw_fd(&report),
+                    -1,
+                    -1,
+                )
             }
             .is_err()
             {

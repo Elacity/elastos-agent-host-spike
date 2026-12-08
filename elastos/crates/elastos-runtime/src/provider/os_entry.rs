@@ -71,7 +71,7 @@ pub(super) struct Launched {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[path = "failure_record.rs"]
-mod failure_record;
+pub(super) mod failure_record;
 
 #[cfg(all(
     test,
@@ -142,6 +142,8 @@ pub(super) fn start_generic_child(
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
+        let (relay, relay_child) =
+            super::child::relay::prepare(spec.declared.tcp_connect.first().copied())?;
         let (pid, prepared) = failure_record::start_generic(
             spec.provider,
             &spec.admitted,
@@ -149,7 +151,7 @@ pub(super) fn start_generic_child(
             spec.executable,
             spec.args,
             &spec.declared,
-            (spec.stdio.stdin, spec.stdio.stdout),
+            (spec.stdio.stdin, spec.stdio.stdout, relay_child),
         )
         .map_err(|error| match error {
             failure_record::LaunchError::BeforeFork(reason) => reason,
@@ -158,6 +160,7 @@ pub(super) fn start_generic_child(
             }
         })?;
         Ok(super::child::Started {
+            relay,
             launched: Launched {
                 pid,
                 prepared,
@@ -770,9 +773,9 @@ fn dispatch(
 #[cfg(any(test, target_os = "linux"))]
 #[cfg(any(test, not(elastos_unsupported_os_check)))]
 #[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
-fn close_step(held: &[i32], extra: [i32; 2], cursor: i32) -> (Option<u32>, Option<i32>) {
+fn close_step(held: &[i32], extra: &[i32], cursor: i32) -> (Option<u32>, Option<i32>) {
     let mut next = None;
-    for fd in held.iter().copied().chain(extra) {
+    for fd in held.iter().copied().chain(extra.iter().copied()) {
         if fd >= cursor && next.is_none_or(|kept| fd < kept) {
             next = Some(fd);
         }
@@ -799,12 +802,19 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
+    #[test]
+    fn close_ranges_preserve_report_executable_and_relay() {
+        assert_eq!(close_step(&[7], &[8, 9, 11], 8), (None, Some(8)));
+        assert_eq!(close_step(&[7], &[8, 9, 11], 10), (Some(10), Some(11)));
+        assert_eq!(close_step(&[7], &[8, 9, 11], 12), (Some(u32::MAX), None));
+    }
+
     fn kept_and_closed(held: &[i32], extra: [i32; 2]) -> (Vec<i32>, Vec<(u32, u32)>) {
         let mut cursor = 3;
         let mut kept = Vec::new();
         let mut closed = Vec::new();
         loop {
-            let (end, next) = close_step(held, extra, cursor);
+            let (end, next) = close_step(held, &extra, cursor);
             if let Some(last) = end {
                 closed.push((cursor as u32, last));
             }

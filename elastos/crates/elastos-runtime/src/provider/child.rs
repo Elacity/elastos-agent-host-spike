@@ -9,45 +9,39 @@ use elastos_provider_fence::ForkChild;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 
+/// The one local-service stream inherited by Linux helpers across exec.
+pub const LOCAL_SERVICE_FD: i32 = 3;
+pub const LOCAL_SERVICE_FD_ENV: &str = "ELASTOS_LOCAL_SERVICE_FD";
+#[cfg(all(
+    target_os = "linux",
+    not(elastos_unsupported_os_check),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "child_relay.rs"]
+pub(super) mod relay;
+
 /// Exact helper executables and local services a child may use beyond its admitted rows,
 /// from the provider's declaration. Both OS arms refuse every other one. A
-/// TCP port is macOS only (Seatbelt `localhost`): Linux Landlock binds a port,
-/// not an address. Linux Unix sockets require ABI 9 and a private network namespace.
-/// Plain TCP declarations still refuse on Linux.
+/// TCP port uses Seatbelt localhost rules on macOS. On Linux Runtime relays one
+/// connected stream into the child's empty network namespace.
 #[derive(Default)]
 pub struct Declared {
     pub(super) helpers: Vec<PathBuf>,
     pub(super) tcp_connect: Vec<u16>,
-    pub(super) unix_connect: Vec<PathBuf>,
 }
 
 impl Declared {
     /// Before any process: each helper is one absolute, Seatbelt-quotable executable
     /// file at its canonical path under an admitted exec row; each port is nonzero.
     pub(super) fn check(&self, admitted: &AdmittedRights) -> Result<(), String> {
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let exec = admitted.rows().iter().any(|r| r.id == "bound-executable");
-        let bounded =
-            self.helpers.len() <= 8 && self.tcp_connect.len() <= 8 && self.unix_connect.len() <= 8;
+        let bounded = self.helpers.len() <= 8 && self.tcp_connect.len() <= 8;
         if (!exec && !self.helpers.is_empty()) || !bounded || self.tcp_connect.contains(&0) {
-            return Err("child start refused: at most 8 helpers under bound-executable and 8 nonzero TCP ports and 8 Unix sockets".into());
+            return Err("child start refused: at most 8 helpers under bound-executable and 8 nonzero TCP ports".into());
         }
-        if !cfg!(target_os = "macos") && !self.tcp_connect.is_empty() {
-            return Err("child start refused: a declared TCP port needs a loopback-only network namespace on Linux".into());
-        }
-        for path in &self.unix_connect {
-            if !path.is_absolute()
-                || path
-                    .to_str()
-                    .is_none_or(|s| s.contains(['"', '\\', '\n', '\r', '\0']))
-                || !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
-                || !std::fs::canonicalize(path).is_ok_and(|real| &real == path)
-            {
-                return Err(format!(
-                    "child start refused: {} is not one exact Unix socket",
-                    path.display()
-                ));
-            }
+        if !cfg!(target_os = "macos") && self.tcp_connect.len() > 1 {
+            return Err("child start refused: Linux local-service relay supports at most 1 declared TCP port".into());
         }
         for helper in &self.helpers {
             let exact = helper.is_absolute()
@@ -95,6 +89,12 @@ pub struct ChildSpec<'a> {
 
 pub(super) struct Started {
     pub launched: Launched,
+    #[cfg(all(
+        target_os = "linux",
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub relay: Option<relay::Relay>,
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     pub owner: OwnerGuard,
 }
@@ -124,6 +124,14 @@ pub fn start(spec: ChildSpec<'_>) -> Result<Child, String> {
     let guard = (guard, started.owner);
     let process = ForkChild::start_with_guard(started.launched.pid, guard)
         .map_err(|error| error.to_string())?;
+    #[cfg(all(
+        target_os = "linux",
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(relay) = started.relay {
+        relay.start(process.exit_watch());
+    }
     Ok(Child {
         process,
         to_child: started.launched.to_child,
@@ -856,8 +864,8 @@ int main(int argc, char **argv) {
         .iter()
         .map(|arg| CString::new(arg.as_os_str().as_bytes()).unwrap())
         .collect();
-        // Linux refuses any TCP declaration until a loopback-only network
-        // namespace exists, so there the probe's two ports are both refused.
+        // This direct-connect probe exercises macOS Seatbelt ports. The Linux
+        // relay probe below separately exercises the inherited stream.
         let tcp_connect = if cfg!(target_os = "macos") {
             vec![ports[0]]
         } else {
@@ -866,7 +874,6 @@ int main(int argc, char **argv) {
         spec.declared = Declared {
             helpers: vec![helper],
             tcp_connect,
-            unix_connect: Vec::new(),
         };
         (spec, listeners)
     }
@@ -1057,92 +1064,44 @@ int main(int argc, char **argv) {
         }
     }
 
-    /// Linux Landlock binds a TCP port, not an address, so a declared port
-    /// would reach any host. Until a loopback-only network namespace exists,
-    /// any TCP declaration refuses before launch and stdio closes.
     #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
     #[tokio::test]
-    async fn a_declared_tcp_port_on_linux_refuses_before_launch() {
+    async fn multiple_ports_and_unreachable_service_refuse_before_launch() {
         let fixture = Fixture::new();
-        let (mut spec, _listeners) = declared_spec(&fixture);
+        let mut spec = fixture.spec();
+        spec.declared.tcp_connect = vec![1, 2];
+        assert!(start(spec)
+            .err()
+            .unwrap()
+            .contains("at most 1 declared TCP port"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
         let (stdio, peers) = stdio_with_closure_peers();
+        let mut spec = fixture.spec();
         spec.stdio = stdio;
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        spec.declared.tcp_connect = vec![port.local_addr().unwrap().port()];
-        let error = start(spec).err().expect("declared TCP on Linux refuses");
-        assert!(error.contains("loopback-only"), "{error}");
+        spec.declared.tcp_connect = vec![port];
+        assert!(start(spec).err().unwrap().contains("local-service relay"));
         peers.assert_closed();
     }
 
-    #[tokio::test]
-    async fn unix_declarations_are_exact_and_bounded_before_launch() {
-        use std::os::unix::net::UnixListener;
-        let fixture = Fixture::new();
-        let base = fixture.root.parent().unwrap();
-        let socket = base.join("s");
-        let _server = UnixListener::bind(&socket).unwrap();
-        let mut good = fixture.spec();
-        good.declared.unix_connect = vec![socket.clone()];
-        good.declared.check(&good.admitted).unwrap();
-        std::os::unix::fs::symlink(&socket, base.join("link")).unwrap();
-        std::os::unix::fs::symlink(base, base.join("parent")).unwrap();
-        let _unquotable: Vec<_> = ["s\"", "s\\", "s\n", "s\r"]
-            .iter()
-            .map(|name| UnixListener::bind(base.join(name)).unwrap())
-            .collect();
-        for path in [
-            base.join("link"),
-            base.join("parent/s"),
-            base.join("storage/../s"),
-            base.join("outside"),
-            base.to_path_buf(),
-            PathBuf::from("relative"),
-            base.join("s\""),
-            base.join("s\\"),
-            base.join("s\n"),
-            base.join("s\r"),
-            base.join("s\0"),
-        ] {
-            let (stdio, peers) = stdio_with_closure_peers();
-            let mut spec = fixture.spec();
-            spec.stdio = stdio;
-            spec.declared.unix_connect = vec![path.clone()];
-            let error = start(spec).err().expect("inexact socket started");
-            assert!(
-                error.contains("exact Unix socket"),
-                "{}: {error}",
-                path.display()
-            );
-            peers.assert_closed();
-        }
-        let (stdio, peers) = stdio_with_closure_peers();
-        good.stdio = stdio;
-        good.declared.unix_connect = vec![socket; 9];
-        assert!(start(good).err().unwrap().contains("at most 8"));
-        peers.assert_closed();
-    }
-
-    // Linux lane only: ABI 9+ and unprivileged user namespaces are required.
-    // An unavailable namespace is a failing acceptance result, never a skip.
+    // Acceptance requires the Linux kernel-6.8 lane with userns/netns enabled.
     #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
-    #[tokio::test]
-    async fn unix_service_has_no_host_network_or_sibling_socket() {
-        use std::os::linux::net::SocketAddrExt;
-        use std::os::unix::net::{SocketAddr, UnixListener};
-        for provider in [RuntimeProviderId::Chain, RuntimeProviderId::Did] {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inherited_relay_is_the_only_local_service_route() {
+        for (provider, exit_first) in [
+            (RuntimeProviderId::Chain, false),
+            (RuntimeProviderId::Did, false),
+            (RuntimeProviderId::Chain, true),
+        ] {
             let fixture = Fixture::new();
             let base = fixture.root.parent().unwrap();
-            let declared = base.join("service");
-            let sibling = base.join("sibling");
-            let server = UnixListener::bind(&declared).unwrap();
-            let _sibling = UnixListener::bind(&sibling).unwrap();
-            let name = format!("seccon-{}-{provider:?}", std::process::id());
-            let _abstract =
-                UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
-            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let source = base.join("unix.c");
-            // Resolve the shared C include from its source directory.
-            std::fs::write(&source, include_str!("tests/child_unix_linux.c")).unwrap();
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let sibling = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            let port2 = sibling.local_addr().unwrap().port();
+            let source = base.join("relay.c");
+            std::fs::write(&source, include_str!("tests/child_relay_linux.c")).unwrap();
             let mut compiler = std::process::Command::new("cc");
             configure_probe_compiler(&mut compiler);
             let output = compiler
@@ -1161,46 +1120,30 @@ int main(int argc, char **argv) {
             let mut spec = fixture.spec();
             spec.provider = provider;
             spec.admitted = super::super::rights::admit_runtime_grant(provider);
-            spec.declared.unix_connect = vec![declared.clone()];
-            spec.args = [
-                declared,
-                sibling,
-                PathBuf::from(tcp.local_addr().unwrap().port().to_string()),
-                PathBuf::from(name),
-            ]
-            .iter()
-            .map(|p| {
-                use std::os::unix::ffi::OsStrExt;
-                CString::new(p.as_os_str().as_bytes()).unwrap()
-            })
-            .collect();
-            let mut child = start(spec).expect("Linux lane requires ABI 9 and userns/netns");
+            spec.declared.tcp_connect = vec![port];
+            spec.args = [port, port2]
+                .iter()
+                .map(|p| CString::new(p.to_string()).unwrap())
+                .collect();
+            spec.args
+                .push(CString::new(if exit_first { "exit" } else { "close" }).unwrap());
+            let mut child = start(spec).expect("Linux kernel-6.8 lane requires userns/netns");
             let denied = if matches!(provider, RuntimeProviderId::Chain) {
                 libc::ENETUNREACH
             } else {
                 libc::EACCES
             };
             assert_eq!(raw_line(&child.from_child), format!("tcp:{denied}"));
+            assert_eq!(raw_line(&child.from_child), format!("sibling:{denied}"));
             assert_eq!(raw_line(&child.from_child), format!("outside:{denied}"));
-            assert_eq!(raw_line(&child.from_child), format!("dns:{denied}"));
             let wait = std::time::Duration::from_secs(5);
             server.set_nonblocking(true).unwrap();
-            let deadline = std::time::Instant::now() + wait;
-            let (mut stream, _) = loop {
-                probe_ready(server.as_raw_fd(), libc::POLLIN, deadline);
-                match server.accept() {
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue
-                    }
-                    result => break result.unwrap(),
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
+            probe_ready(
+                server.as_raw_fd(),
+                libc::POLLIN,
+                std::time::Instant::now() + wait,
+            );
+            let (mut stream, _) = server.accept().unwrap();
             stream.set_read_timeout(Some(wait)).unwrap();
             stream.set_write_timeout(Some(wait)).unwrap();
             let mut byte = [0];
@@ -1208,36 +1151,16 @@ int main(int argc, char **argv) {
             assert_eq!(byte, *b"x");
             stream.write_all(b"y").unwrap();
             assert_eq!(raw_line(&child.from_child), "declared:0");
-            assert_eq!(
-                raw_line(&child.from_child),
-                format!("sibling:{}", libc::EACCES)
-            );
-            assert_eq!(
-                raw_line(&child.from_child),
-                format!("abstract:{}", libc::ECONNREFUSED)
-            );
-            assert_eq!(
-                raw_line(&child.from_child),
-                format!("resolver:{}", libc::EACCES)
-            );
-            probe_ready(
-                child.to_child.as_raw_fd(),
-                libc::POLLOUT,
-                std::time::Instant::now() + wait,
-            );
-            std::fs::File::from(child.to_child).write_all(b"x").unwrap();
-            assert_eq!(
-                probe_read(&child.from_child, std::time::Instant::now() + wait),
-                None
-            );
-            drop(child.from_child);
-            let status = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                child.process.status_mut(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            assert_eq!(raw_line(&child.from_child), "extra:0");
+            // A full fd close or child exit must end the silent TCP connection.
+            assert_eq!(stream.read(&mut byte).unwrap(), 0);
+            if !exit_first {
+                std::fs::File::from(child.to_child).write_all(b"x").unwrap();
+            }
+            let status = tokio::time::timeout(wait, child.process.status_mut())
+                .await
+                .unwrap()
+                .unwrap();
             child.process.mark_reaped();
             assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
         }

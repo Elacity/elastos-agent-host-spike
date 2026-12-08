@@ -147,4 +147,5 @@
 # Merge of slices 5 and 6 (CTO 8 Dec 2026): 14,904 + 62 (slice 5) + 79 (slice 6) = 15,045, measured with scripts/core-size.py on the merged tree.
 # +149: SEC-CON slice 6b adds declared Unix sockets, ABI 9 exact-socket rules and verified Linux netns; measured with scripts/core-size.py on 8 Dec 2026.
 # +5: SEC-CON slice 6b round 2 extracts parent netns refusal for direct tests; measured 15,199 (slice total +154).
-15199
+# +26: SEC-CON 6b round 3 replaces ABI-9 paths with a bounded Runtime relay; measured 15,225 (slice total +180).
+15225
