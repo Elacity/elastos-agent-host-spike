@@ -17718,7 +17718,7 @@ fn region_matches(region: &str, token: &str, want: RegionReading) -> bool {
     }
 }
 
-/// One of the four facts the inline-profile section states about the bridge:
+/// One of the four facts the section states about bridge.rs and model_plan.rs:
 /// the forms the section quotes, and the tokens its production region must
 /// hold or must lack.
 struct InlineClaim {
@@ -17732,8 +17732,8 @@ struct InlineClaim {
     absent: &'static [&'static str],
 }
 
-/// The four facts `MODEL_INLINE_HEADING` states about the bridge's inline
-/// policy, as one table. The claims rule reads every row, and both named tests
+/// The four facts `MODEL_INLINE_HEADING` states about bridge.rs and
+/// model_plan.rs, as one table. The claims rule reads every row, and both named tests
 /// drive the same rows, so no claim has a second copy (P10).
 const INLINE_CLAIMS: [InlineClaim; 4] = [
     InlineClaim {
@@ -17776,7 +17776,7 @@ const INLINE_CLAIMS: [InlineClaim; 4] = [
 /// duplicated heading is the one section reader's own refusal.
 ///
 /// The one honesty limit: this compares text in a source with text in a
-/// document. It shows that the section and the bridge agree on these four
+/// document. It shows that the section, bridge.rs and model_plan.rs agree on these four
 /// forms and shows nothing about a loaded policy, a kernel or the Runtime
 /// starting anything. It takes values, starts no process and makes no kernel
 /// call, so it runs on every OS.

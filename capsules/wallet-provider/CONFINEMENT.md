@@ -1622,8 +1622,8 @@ Falsifier procedure (run against a temporary edit, then restore the profile):
   `CAUGHT falsifiers.` block, so the C0 part's `WP127` review line passes as B3
   evidence.
   `every_m1_summary_names_its_journey_and_its_falsifiers` checks this rule.
-- WP240: The claims rule accepts every token without reading the bridge's
-  production region, so a section claiming the Runtime binds a `(param ...)`
+- WP240: The claims rule accepts every token without reading the bridge.rs and
+  model_plan.rs production regions, so a section claiming the Runtime binds a `(param ...)`
   token passes.
   `model_inline_profile_sections_match_the_bridge` checks this rule.
 - WP241: The copies rule accepts two sections that differ, so a

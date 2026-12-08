@@ -3561,7 +3561,7 @@
     },
     {
       "id": "WP240",
-      "title": "the claims rule accepts every token without reading the bridge's production region, so a section claiming a param token passes",
+      "title": "the claims rule accepts every token without reading the bridge.rs and model_plan.rs production regions, so a section claiming a param token passes",
       "command": "wallet",
       "expect": "caught",
       "edits": [

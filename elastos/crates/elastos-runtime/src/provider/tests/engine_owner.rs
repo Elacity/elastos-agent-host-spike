@@ -486,20 +486,13 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
     );
     #[cfg(target_os = "linux")]
     {
-        if unprivileged_netns_available() {
-            assert_eq!(isolation, Some(engine_plan::NetworkIsolation::Private));
-            assert_eq!(
-                reached
-                    .expect_err("the host reached the engine's abstract socket")
-                    .kind(),
-                std::io::ErrorKind::ConnectionRefused
-            );
-        } else {
-            // This host forbids unprivileged namespaces. The engine still
-            // starts, and the downgrade is what the owner reports.
-            assert_eq!(isolation, Some(engine_plan::NetworkIsolation::Unavailable));
-            drop(reached);
-        }
+        assert_eq!(isolation, Some(engine_plan::NetworkIsolation::Private));
+        assert_eq!(
+            reached
+                .expect_err("the host reached the engine's abstract socket")
+                .kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
     }
     #[cfg(not(target_os = "linux"))]
     assert_eq!(
@@ -509,76 +502,52 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
     assert_eq!(owner.network_isolation().await, None);
 }
 
-/// Ask the kernel what the launcher asks: may this user take a user and a
-/// network namespace? The forked child only calls unshare and _exit.
-#[cfg(target_os = "linux")]
-fn unprivileged_netns_available() -> bool {
-    let pid = unsafe { libc::fork() };
-    assert!(pid >= 0);
-    if pid == 0 {
-        let entered = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } == 0;
-        unsafe { libc::_exit(if entered { 0 } else { 1 }) }
-    }
-    let mut status = 0;
-    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
-}
-
-// A host that forbids unprivileged namespaces answers unshare with EPERM. The
-// hook gives the child that answer on any host, so both policies run here.
+/// The injected kernel refusal exercises the same fail-closed launch path.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn r39_refused_namespace_is_a_recorded_downgrade_and_the_strict_switch_refuses() {
+async fn linux_refused_userns_fails_closed() {
     let fixture = Fixture::new();
-    let denied = engine_plan::Netns {
-        require: false,
-        deny_for_test: true,
-    };
-    let owner = fixture.owner_with(authority(), denied).await;
-    let (socket, generation) = owner.ensure("slot-a").await.unwrap();
-    assert!(socket.exists());
-    assert_eq!(
-        owner.network_isolation().await,
-        Some(engine_plan::NetworkIsolation::Unavailable),
-        "the downgrade is not visible in the engine status"
-    );
-    assert_eq!(
-        fs::read_link(format!("/proc/{}/ns/net", generation.0)).unwrap(),
-        fs::read_link("/proc/self/ns/net").unwrap(),
-        "the simulated refusal still left the host namespace"
-    );
-    owner.release(Some("slot-a")).await.unwrap();
-    assert_eq!(owner.network_isolation().await, None);
-    let strict = engine_plan::Netns {
-        require: true,
-        deny_for_test: true,
-    };
-    let owner = fixture.owner_with(authority(), strict).await;
+    let owner = fixture
+        .owner_with(
+            authority(),
+            engine_plan::Netns {
+                deny_for_test: true,
+            },
+        )
+        .await;
     let refusal = owner.ensure("slot-a").await.unwrap_err();
-    assert!(
-        refusal
-            .to_string()
-            .contains(engine_plan::NETWORK_ISOLATION_UNAVAILABLE),
-        "{refusal}"
-    );
+    let expected = if fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|value| value.trim() == "1")
+    {
+        engine_plan::APPARMOR_USERNS_REFUSAL
+    } else {
+        engine_plan::USERNS_REFUSAL
+    };
+    assert_eq!(refusal.refusal, expected);
     assert_eq!(owner.network_isolation().await, None);
+    assert!(engine_dirs(&fixture).is_empty());
     owner.release(None).await.unwrap();
 }
 
-#[test]
-fn r39_only_the_exact_operator_value_requires_the_namespace() {
-    let policy = |value: Option<&str>| {
-        engine_plan::Netns::from_operator(value.map(std::ffi::OsStr::new)).require
-    };
-    assert!(policy(Some("require")));
-    for other in [None, Some(""), Some("1"), Some("Require"), Some("required")] {
-        assert!(!policy(other), "{other:?}");
+/// CI runs this on stock Ubuntu before enabling namespace-needing tests.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stock_ubuntu_apparmor_refuses_engine_start() {
+    let restricted = fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|value| value.trim() == "1");
+    if !restricted {
+        // The injected-path decoder test covers classification on other hosts.
+        return;
     }
-    assert_eq!(
-        engine_plan::Netns::default(),
-        engine_plan::Netns::from_operator(None)
-    );
-    assert!(!engine_plan::Netns::default().denied_for_test());
+    let fixture = Fixture::new();
+    let owner = fixture
+        .owner_with(authority(), engine_plan::Netns::default())
+        .await;
+    let refusal = owner.ensure("slot-a").await.unwrap_err();
+    assert_eq!(refusal.refusal, engine_plan::APPARMOR_USERNS_REFUSAL);
+    assert_eq!(owner.network_isolation().await, None);
+    assert!(engine_dirs(&fixture).is_empty());
+    owner.release(None).await.unwrap();
 }
 
 const ENGINE_COPIES: usize = if cfg!(target_os = "macos") { 2 } else { 1 };

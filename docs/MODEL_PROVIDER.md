@@ -101,6 +101,21 @@ Runtime's host lock protects its Home data root. Distinct data roots use
 separate locks and providers, including under the same OS account. For
 supported Local AI operation, run one active Home per device.
 
+### Linux user namespaces
+
+Runtime starts the engine in private user and network namespaces. The network
+namespace keeps abstract Unix sockets separate from host sockets. Runtime
+refuses engine start if namespace creation or ID mapping fails.
+
+Ubuntu 23.10 and later, including stock Ubuntu 24.04, can restrict unprivileged
+user namespaces through AppArmor. After a permission failure, Runtime names this
+restriction and points here. The operator can allow namespaces for the current
+boot with `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, or
+install an AppArmor profile for the Runtime binary that permits `userns`.
+The profile keeps the system restriction enabled. Runtime always attempts the
+namespace operation, so an authorized profile works with the sysctl set to `1`.
+AppArmor profile distribution is follow-up work.
+
 The owning Runtime DID signs the service offer, which names the admitted
 provider capability and contains only bounded capability and policy facts. The
 provider identity remains an internal execution binding. Hosted URLs and

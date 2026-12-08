@@ -247,7 +247,7 @@ impl EngineOwner {
             authority,
             elastos_common::local_engine::host_memory,
             active.clone(),
-            engine_plan::Netns::from_operator(std::env::var_os("ELASTOS_ENGINE_NETNS").as_deref()),
+            engine_plan::Netns::default(),
         ));
         Self {
             slots,
@@ -425,7 +425,6 @@ impl EngineOwner {
         });
     }
     /// Engine status: the running generation's network isolation, if one runs.
-    /// `Unavailable` is the recorded downgrade on a host without namespaces.
     pub(super) async fn network_isolation(&self) -> Option<engine_plan::NetworkIsolation> {
         let (reply, receive) = oneshot::channel();
         self.requests.send(Request::Isolation(reply)).await.ok()?;
@@ -557,9 +556,6 @@ fn launch(
         return Err("engine ensure refused: launch cancelled".into());
     }
     let child = child::start(spec)?;
-    if child.network == engine_plan::NetworkIsolation::Unavailable {
-        tracing::warn!(target: "elastos::engine_isolation", offer = %offer.id, "{}", engine_plan::NETWORK_ISOLATION_UNAVAILABLE);
-    }
     drain_output(
         child
             .from_child
