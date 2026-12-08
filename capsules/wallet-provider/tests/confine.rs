@@ -8933,7 +8933,7 @@ const SECCOMP_ARG2_LOW: u32 = 32;
 const SECCOMP_ARG2_HIGH: u32 = 36;
 const SECCOMP_BPF_JSET_K: u16 = 0x45;
 /// The calls `seccomp_program_with_thread_rules` admits only with checked arguments.
-const THREAD_RULE_CALLS: [&str; 7] = [
+const THREAD_RULE_CALLS: [&str; 8] = [
     "clone3",
     "clone",
     "socketpair",
@@ -8941,6 +8941,7 @@ const THREAD_RULE_CALLS: [&str; 7] = [
     "prlimit64",
     "futex",
     "socket",
+    "open",
 ];
 const SECCOMP_BPF_AND_K: u16 = 0x54;
 /// Linux ABI values, written out because this builder compiles on macOS too, where
@@ -8954,6 +8955,8 @@ const LINUX_F_GETFD: u32 = 1;
 const LINUX_F_DUPFD_CLOEXEC: u32 = 1030;
 const LINUX_F_GETFL: u32 = 3;
 const LINUX_F_SETFL: u32 = 4;
+const LINUX_O_PATH: u32 = 0x0020_0000;
+const LINUX_O_TMPFILE_BIT: u32 = 0x0040_0000;
 /// The kernel's `FUTEX_CMD_MASK`: every bit except `FUTEX_PRIVATE_FLAG` (0x80) and
 /// `FUTEX_CLOCK_REALTIME` (0x100).
 const LINUX_FUTEX_CMD_MASK: u32 = 0xffff_fe7f;
@@ -9192,7 +9195,7 @@ fn seccomp_program(syscalls: &[&'static str], audit_arch: u32) -> Vec<SeccompIns
 ///   are refused.
 ///
 /// Each rule returns on both arms, so the number stays loaded for the next one.
-/// None of these five calls may also sit in the unconditional list, or its
+/// Each argument-checked call stays out of the unconditional list, or its
 /// `ALLOW` would come first; `thread_rule_calls_are_not_in_the_unconditional_list`
 /// pins that.
 fn seccomp_program_with_thread_rules(
@@ -9218,8 +9221,8 @@ fn seccomp_program_with_thread_rules(
         program.extend([
             SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, number("open"), 0, 5),
             SeccompInstruction::stmt(SECCOMP_BPF_LD_W_ABS, SECCOMP_ARG1_LOW),
-            SeccompInstruction::jump(SECCOMP_BPF_JSET_K, 0x0020_0000, 2, 0),
-            SeccompInstruction::jump(SECCOMP_BPF_JSET_K, 0x0040_0000, 1, 0),
+            SeccompInstruction::jump(SECCOMP_BPF_JSET_K, LINUX_O_PATH, 2, 0),
+            SeccompInstruction::jump(SECCOMP_BPF_JSET_K, LINUX_O_TMPFILE_BIT, 1, 0),
             allow,
             deny,
         ]);
@@ -16548,6 +16551,11 @@ fn linux_abi_constants_match_libc() {
     assert_eq!(LINUX_F_DUPFD_CLOEXEC, libc::F_DUPFD_CLOEXEC as u32);
     assert_eq!(LINUX_F_GETFL, libc::F_GETFL as u32);
     assert_eq!(LINUX_F_SETFL, libc::F_SETFL as u32);
+    assert_eq!(LINUX_O_PATH, libc::O_PATH as u32);
+    assert_eq!(
+        LINUX_O_TMPFILE_BIT,
+        (libc::O_TMPFILE & !libc::O_DIRECTORY) as u32
+    );
     assert_eq!(
         LINUX_FUTEX_CMD_MASK,
         !(libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME) as u32
@@ -16838,9 +16846,10 @@ const HOST_OS_HEADING: &str = "## Host-OS status";
 /// from the file-profile contract in `elastos/`.
 const MODEL_INLINE_HEADING: &str = "## The model provider's inline profile";
 
-/// The one bridge source the inline-profile section states facts about, as
-/// every refusal of its reader names it.
+/// The production sources the inline-profile section states facts about, as
+/// every refusal of its reader names them.
 const BRIDGE_SOURCE_PATH: &str = "elastos/crates/elastos-runtime/src/provider/bridge.rs";
+const MODEL_PLAN_SOURCE_PATH: &str = "elastos/crates/elastos-runtime/src/provider/model_plan.rs";
 
 /// The two lines that start the bridge's test module. Earlier test-only
 /// helpers also use the attribute, so the region is cut only at this pair.
@@ -17737,7 +17746,7 @@ const INLINE_CLAIMS: [InlineClaim; 4] = [
         name: "the storage-path rules",
         quoted: &["(regex ...)", "(param ...)"],
         held: &["(subpath {})"],
-        absent: &["(param \\\"", "(allow file-read* (regex \\\""],
+        absent: &["(regex {})", "(param \\\"", "(allow file-read* (regex \\\""],
     },
     InlineClaim {
         name: "the socket grant",
@@ -17813,7 +17822,7 @@ fn model_inline_profile_problems(document_name: &str, document: &str, region: &s
             };
             problems.push(format!(
                 "{document_name} CONFINEMENT.md: {MODEL_INLINE_HEADING} claim {} requires \
-                 {BRIDGE_SOURCE_PATH} {reading} {token}, and its production region reads \
+                 {BRIDGE_SOURCE_PATH} and {MODEL_PLAN_SOURCE_PATH} {reading} {token}, and its production region reads \
                  otherwise",
                 claim.name
             ));
@@ -25268,10 +25277,10 @@ impl ModelInlineProfile {
         let source = read_bridge_source().unwrap_or_else(|err| panic!("{err}"));
         let bridge = rust_production_region(BRIDGE_SOURCE_PATH, &source)
             .unwrap_or_else(|err| panic!("{err}"));
-        let plan_path = "elastos/crates/elastos-runtime/src/provider/model_plan.rs";
-        let plan = fs::read_to_string(repository_root().join(plan_path))
-            .unwrap_or_else(|err| panic!("{plan_path} must be readable: {err}"));
-        let plan = rust_production_region(plan_path, &plan).unwrap_or_else(|err| panic!("{err}"));
+        let plan = fs::read_to_string(repository_root().join(MODEL_PLAN_SOURCE_PATH))
+            .unwrap_or_else(|err| panic!("{MODEL_PLAN_SOURCE_PATH} must be readable: {err}"));
+        let plan = rust_production_region(MODEL_PLAN_SOURCE_PATH, &plan)
+            .unwrap_or_else(|err| panic!("{err}"));
         let region = format!("{bridge}\n{plan}");
         let did_section =
             section_under_one_heading(DID_PROVIDER, &did_document, MODEL_INLINE_HEADING)
@@ -25332,7 +25341,7 @@ impl ModelInlineProfile {
     fn region_mismatch(claim: &str, reading: &str) -> String {
         format!(
             "{WALLET_PROVIDER} CONFINEMENT.md: {MODEL_INLINE_HEADING} claim {claim} requires \
-             {BRIDGE_SOURCE_PATH} {reading}, and its production region reads otherwise"
+             {BRIDGE_SOURCE_PATH} and {MODEL_PLAN_SOURCE_PATH} {reading}, and its production region reads otherwise"
         )
     }
 
@@ -25461,6 +25470,15 @@ impl ModelInlineProfile {
                 vec![Self::region_mismatch(
                     storage_claim.name,
                     "to lack the token (allow file-read* (regex \\\"",
+                )],
+            ),
+            (
+                "a region that interpolates a formatted regex rule",
+                real_section.clone(),
+                format!("{real}\n(allow file-read* (regex {{}}))\n"),
+                vec![Self::region_mismatch(
+                    storage_claim.name,
+                    "to lack the token (regex {})",
                 )],
             ),
             (

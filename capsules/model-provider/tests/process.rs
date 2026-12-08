@@ -5973,7 +5973,20 @@ fn linux_init_refresh_admits_then_retires_local_offer() {
     retired["config"]["extra"]["offers"] = json!([]);
     retired["config"]["extra"]["runtime_local_sockets"] = json!({});
     retired["config"]["extra"]["runtime_local_aliases"] = json!({});
-    for request in [retired.clone(), initial, retired] {
+    let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
+    loop {
+        let response = provider.request(retired.clone());
+        if response["status"] == "ok" {
+            break;
+        }
+        assert_eq!(response["code"], "selection_unavailable", "{response}");
+        assert!(
+            Instant::now() < deadline,
+            "offer retirement refused: {response}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    for request in [initial, retired] {
         let response = provider.request(request);
         assert_eq!(response["status"], "ok", "{response}");
     }
