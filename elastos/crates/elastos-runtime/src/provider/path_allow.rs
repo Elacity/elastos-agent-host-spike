@@ -393,8 +393,8 @@ pub(super) fn render_declared_with_helpers_and_plan(
     if matches!(provider, RuntimeProviderId::Media) && !bindings.tcp_connect.is_empty() {
         return Err("media plan refused: media uses no TCP ports".into());
     }
-    let canonical_data = std::fs::canonicalize(data_dir).map_err(|e| e.to_string())?;
     for helper in &bindings.helpers {
+        let canonical_data = std::fs::canonicalize(data_dir).map_err(|e| e.to_string())?;
         if reaches_device_key(&canonical_data, helper)
             || helper.starts_with(canonical_data.join("identity"))
         {
@@ -422,6 +422,7 @@ pub(super) fn render_declared_with_helpers_and_plan(
         ));
     for path in declared
         .iter()
+        .filter(|_| admitted.admits("storage"))
         .map(|r| &r.path)
         .chain(bindings.helpers.iter())
     {
@@ -1668,6 +1669,49 @@ mod tests {
         assert!(!run("/usr/bin/touch", &home.site.join("new.txt")));
         assert!(!home.site.join("new.txt").exists(), "SiteRoot is read-only");
     }
+    #[test]
+    fn exec_only_declared_roots_have_no_storage_metadata() {
+        use super::super::{rights, rights_table};
+        let provider = rights_table::RuntimeProviderId::Localhost;
+        let row = rights_table::RIGHTS
+            .iter()
+            .find(|row| row.id == "bound-executable")
+            .unwrap();
+        let authority = serde_json::from_value(serde_json::json!({
+            "reason": "runtime grant",
+            "capabilities": [],
+            "audit_events": [],
+            "rights": [{ "id": row.id, "rules": row.rules }]
+        }))
+        .unwrap();
+        let admitted = rights::check_rights_against_runtime_templates(
+            provider,
+            &authority,
+            rights_table::RIGHTS,
+        )
+        .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let roots = [super::DeclaredRoot {
+            param: "Ungranted",
+            path: data.path().join("ungranted"),
+            write: true,
+        }];
+        let (confinement, plan) = super::render_declared_with_helpers_and_plan(
+            provider,
+            &admitted,
+            data.path(),
+            &roots,
+            Path::new(EXE),
+            5,
+            &super::super::child::Declared::default(),
+        )
+        .unwrap();
+        assert!(confinement.metadata.is_empty());
+        assert!(!confinement.seatbelt.contains("META_"));
+        assert!(!confinement.seatbelt.contains("subpath"));
+        assert!(plan.root_dev.is_empty());
+    }
+
     #[test]
     fn media_manifest_and_plan_are_explicit() {
         let provider = super::super::rights_table::RuntimeProviderId::path_allow("media-provider")
