@@ -4116,11 +4116,21 @@ pub(crate) async fn handle_component_resource_request(
     line: &str,
     ctx: BridgeContext,
 ) -> Result<serde_json::Value> {
-    handle_request(line, &Some(ctx)).await
+    handle_request_from(line, &Some(ctx), true).await
 }
 
 /// Handle a single request from the guest capsule.
 async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde_json::Value> {
+    handle_request_from(line, ctx, false).await
+}
+
+/// `component_guest` marks a component host call: only that activation can
+/// own a launch save. A microVM bridge keeps its shell-asked writes.
+async fn handle_request_from(
+    line: &str,
+    ctx: &Option<BridgeContext>,
+    component_guest: bool,
+) -> Result<serde_json::Value> {
     if line.len() > MAX_RESOURCE_FRAME_BYTES {
         return Ok(request_too_large_envelope());
     }
@@ -4285,11 +4295,13 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                 // The authenticated launch owns one read and one entered-text save.
                 // Runtime refuses an unready or spent launch use here,
                 // before a shell poll.
-                if matches!(action, Action::Read | Action::Write) {
+                if action == Action::Read || (action == Action::Write && component_guest) {
                     if let Some(component) = &ctx.v2_guests {
                         let capsule = elastos_common::CapsuleId(ctx.capsule_id.clone());
                         let claim = if action == Action::Write {
-                            component.claim_launch_write(&capsule, resource).await
+                            component
+                                .claim_launch_write(&capsule, ctx.principal_id.as_deref(), resource)
+                                .await
                         } else {
                             component.claim_launch_read(&capsule, resource).await
                         };
@@ -11162,7 +11174,7 @@ pub(crate) mod tests {
                 .unwrap();
             refused_ask(&ctx, &uri).await;
             refused_ask(&ctx, &uri.replace("/note.md", "/other.md")).await;
-            // A frame owned by the other principal cannot authorize this save.
+            // Start the inline-WAT resident to receive Runtime's real entry events.
             component.testing_store_v2_frame(
                 &handle.id.0,
                 Some("person:other"),
@@ -11172,10 +11184,23 @@ pub(crate) mod tests {
                     value: "old".into(),
                 }],
             );
-            assert!(
-                component.claim_launch_write(&handle.id, &uri).await
-                    != elastos_compute::providers::LaunchRead::Granted
-            );
+            component.start(&handle).await.unwrap();
+            // Text entered by another person cannot authorize this owner's save.
+            let frame = component
+                .read_v2_frame(Some("person:other"), &handle.id.0)
+                .await
+                .unwrap();
+            component
+                .enter_v2_frame(
+                    Some("person:other"),
+                    &handle.id.0,
+                    frame.revision,
+                    "edit",
+                    "saved",
+                )
+                .await
+                .unwrap();
+            refused_ask(&ctx, &uri).await;
             component.testing_store_v2_frame(
                 &handle.id.0,
                 Some("person:local:journal-owner"),
@@ -11185,8 +11210,6 @@ pub(crate) mod tests {
                     value: "old".into(),
                 }],
             );
-            // Start the inline-WAT resident to receive Runtime's real entry event.
-            component.start(&handle).await.unwrap();
             let frame = component
                 .read_v2_frame(Some("person:local:journal-owner"), &handle.id.0)
                 .await
@@ -11251,6 +11274,36 @@ pub(crate) mod tests {
             );
             component.stop(&handle).await.unwrap();
             refused_ask(&ctx, &uri).await;
+            // A microVM shares this v2 guests view. Its write ask still reaches
+            // the shell, as before the launch save.
+            let mut microvm = ctx.clone();
+            microvm.capsule_id = "vm-notes".into();
+            microvm.session_id = "vm-notes".into();
+            let line = serde_json::json!({"id":2,"request":{"type":"request_capability","resource":uri,"action":"write","reason":"save"}}).to_string();
+            let store = microvm.pending_store.clone();
+            let task = tokio::spawn(async move { handle_request(&line, &Some(microvm)).await });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let asked = loop {
+                if let Some(request) = store.list_pending().await.first() {
+                    break Some((request.id.to_string(), request.action));
+                }
+                if task.is_finished() || std::time::Instant::now() >= deadline {
+                    break None;
+                }
+                tokio::task::yield_now().await;
+            };
+            let (asked, action) = asked.expect("a microVM write ask reaches the shell");
+            assert_eq!(action, Action::Write);
+            store
+                .deny_request_by(
+                    &asked,
+                    "the shell says no",
+                    elastos_runtime::capability::pending::Settler::Shell,
+                )
+                .await
+                .unwrap();
+            let answer = task.await.unwrap().unwrap();
+            assert_eq!(answer["response"]["code"], "denied", "{answer}");
         }
     }
 

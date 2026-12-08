@@ -1083,8 +1083,13 @@ impl ComponentProvider {
         LaunchRead::Absent
     }
 
-    /// Claim one save after the launch read and Runtime text entry.
-    pub async fn claim_launch_write(&self, id: &CapsuleId, resource: &str) -> LaunchRead {
+    /// Claim one save after the launch read and the caller's own Runtime text entry.
+    pub async fn claim_launch_write(
+        &self,
+        id: &CapsuleId,
+        principal: Option<&str>,
+        resource: &str,
+    ) -> LaunchRead {
         let entries = self.instances.read().await;
         let Some(instance) = entries.get(id) else {
             return LaunchRead::NotReady;
@@ -1108,9 +1113,9 @@ impl ComponentProvider {
             || instance.stop_requested.load(Ordering::Acquire)
             || instance.cancel_requested.load(Ordering::Acquire)
             || document.launch_revision.is_none()
-            || frames
-                .get(&id.0)
-                .is_none_or(|stored| stored.entered.is_none())
+            || frames.get(&id.0).is_none_or(|stored| {
+                stored.entered.is_none() || stored.principal.as_deref() != principal
+            })
         {
             return LaunchRead::NotReady;
         }
@@ -7316,8 +7321,17 @@ mod tests {
                 .unwrap()
                 .entered = Some(elastos_common::sha256_bytes(text.as_bytes()));
         }
+        // Another person's claim cannot use this entry.
         assert_eq!(
-            provider.claim_launch_write(&id, SAVE_URI).await,
+            provider
+                .claim_launch_write(&id, Some("person:b"), SAVE_URI)
+                .await,
+            LaunchRead::NotReady
+        );
+        assert_eq!(
+            provider
+                .claim_launch_write(&id, Some("person:a"), SAVE_URI)
+                .await,
             LaunchRead::Granted
         );
         state
@@ -7396,7 +7410,11 @@ mod tests {
         assert!(state.begin_write(&request, b"newer entry").is_err());
         assert_eq!(
             provider
-                .claim_launch_write(&CapsuleId::new(&state.capsule_id), SAVE_URI)
+                .claim_launch_write(
+                    &CapsuleId::new(&state.capsule_id),
+                    Some("person:a"),
+                    SAVE_URI
+                )
                 .await,
             LaunchRead::Spent
         );
@@ -7492,7 +7510,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            provider.claim_launch_write(&handle.id, SAVE_URI).await,
+            provider
+                .claim_launch_write(&handle.id, None, SAVE_URI)
+                .await,
             LaunchRead::Absent
         );
         provider.stop(&handle).await.unwrap();
