@@ -122,6 +122,12 @@ CASES = [
         [("lifecycle", "stop_requested_adds_nothing_the_close_cannot_do")],
     ),
     (
+        "the kit loop never runs the cleanup",
+        "../capsule-kit/guest/src/v2/resident.rs",
+        [("        self.0.cleanup();\n", "")],
+        [("lifecycle", "closing_the_stream_runs_the_resident_cleanup_once_within_the_grace_period")],
+    ),
+    (
         "a trap during instantiation is returned as a bare error",
         "host/src/run.rs",
         [("                        Err(error) => ending_of_trap(error),\n",
@@ -322,7 +328,8 @@ CASES = [
 
 def build(relative):
     # kit.build stops the run unless Cargo compiled the crate of the mutant in place.
-    if relative.startswith("guests/"):
+    # The capsule kit's guest crate is built into the resident guest.
+    if relative.startswith(("guests/", "../capsule-kit/")):
         kit.build(["cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown", *GUESTS], ROOT)
     else:
         kit.build(["cargo", "test", "--locked", "-p", "bus2-host", "--no-run"], ROOT)

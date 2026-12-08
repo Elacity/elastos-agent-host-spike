@@ -4,10 +4,6 @@ use std::cell::Cell;
 use std::future::Future;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
-
-/// The proof host's default grace period after it closes the events stream.
-const GRACE: Duration = Duration::from_millis(300);
 
 /// Events the host sent, then the close; `then_wait` keeps the stream open.
 struct Fake {
@@ -60,17 +56,13 @@ fn poll<T>(future: std::pin::Pin<&mut impl Future<Output = T>>) -> Poll<T> {
 #[test]
 fn stream_close_runs_cleanup_exactly_once_and_returns_within_the_grace_period() {
     let mut resident = Counted::default();
-    let started = Instant::now();
-    let ended = {
-        let mut future = std::pin::pin!(run(fake(&["hi", "abc"]), &mut resident));
-        // Nothing is awaited after the close: the first poll already returns.
-        match poll(future.as_mut()) {
-            Poll::Ready(ended) => ended,
-            Poll::Pending => panic!("the loop must return once the stream closes"),
-        }
-    };
-    assert!(started.elapsed() < GRACE, "{:?}", started.elapsed());
-    assert_eq!(ended, Ok(Ended::Closed));
+    // Within the grace period, here: nothing is awaited after the close, so
+    // the same poll that sees the close returns. The wall-clock bound is the
+    // proof host's test
+    // closing_the_stream_runs_the_resident_cleanup_once_within_the_grace_period
+    // (Ending::Stopped, not cancelled-after-grace).
+    let ended = poll(std::pin::pin!(run(fake(&["hi", "abc"]), &mut resident)));
+    assert_eq!(ended, Poll::Ready(Ok(Ended::Closed)));
     assert_eq!(resident.handled, ["hi", "abc"]);
     assert_eq!(resident.cleanups.get(), 1);
     drop(resident);
@@ -103,7 +95,7 @@ fn an_early_return_runs_cleanup_once() {
 }
 
 #[test]
-fn a_cancelled_loop_runs_cleanup_once_whatever_it_was_waiting_for() {
+fn a_loop_dropped_by_the_guest_runs_cleanup_once_whatever_it_was_waiting_for() {
     for (events, then_wait) in [(&["hi"][..], true), (&["wait"][..], false)] {
         let mut resident = Counted::default();
         let cleanups = resident.cleanups.clone();
@@ -117,7 +109,8 @@ fn a_cancelled_loop_runs_cleanup_once_whatever_it_was_waiting_for() {
             ));
             assert!(poll(future).is_pending());
             assert_eq!(cleanups.get(), 0);
-            // The host cancels: the loop is dropped while it waits.
+            // The guest's own code drops the loop while it waits. (A host
+            // cancel drops the whole store instead: no cleanup is promised.)
         }
         assert_eq!(cleanups.get(), 1);
         assert_eq!(resident.handled, events);

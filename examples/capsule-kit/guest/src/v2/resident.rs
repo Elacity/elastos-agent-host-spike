@@ -1,11 +1,16 @@
 //! A resident guest's loop: it handles events until the host closes the
-//! events stream, then runs its cleanup exactly once and returns.
+//! events stream, then runs its cleanup once and returns.
 //!
-//! The cleanup runs however the loop ends: the close, an early return, an
-//! error from a handler, or the loop being dropped while it waits (the host
-//! cancelling it). It is synchronous, so nothing it does is awaited between
+//! The cleanup runs once when `run` returns (the close, an early return, or
+//! a handler's error) and once if the guest's own code drops the `run`
+//! future while it waits. It is synchronous, so nothing is awaited between
 //! the close and the return, and the grace period after the close is spent
 //! only on the guest's own code after `run`.
+//!
+//! Nothing is promised when the guest stops without either: a trap (a panic
+//! in a `panic = "abort"` guest) or the host cancelling the guest after its
+//! grace period. That cancel drops the guest's whole store; the proof host
+//! records the run as cancelled-after-grace.
 
 use super::BusError;
 use std::future::Future;
@@ -39,12 +44,14 @@ pub enum Ended {
 pub trait Resident {
     type Event;
     fn handle(&mut self, event: Self::Event) -> impl Future<Output = Result<Flow, BusError>>;
-    /// Releases what the session kept. `run` calls it exactly once.
+    /// Releases what the session kept. `run` calls it once when it returns,
+    /// or once if its future is dropped while it waits. Nothing is promised
+    /// on a trap or when the host cancels the guest after its grace period.
     fn cleanup(&mut self);
 }
 
-/// Calls the cleanup when dropped, which happens exactly once on every way
-/// out of `run`, including the loop itself being dropped.
+/// Calls the cleanup when dropped: once when `run` returns, or once when its
+/// future is dropped while it waits.
 struct Cleanup<'a, R: Resident>(&'a mut R);
 
 impl<R: Resident> Drop for Cleanup<'_, R> {
