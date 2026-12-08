@@ -234,6 +234,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     : null;
   // A repaint after a finality check is already on its way.
   let finalityRepaintQueued = false;
+  let sectionsRenderDeferred = false;
+  let deferredFlushQueued = false;
   // The listing the offer sheet is currently showing, so a click on one of
   // its rows knows which offer it is buying.
   let currentOfferListing = null;
@@ -421,7 +423,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   els.searchInput.addEventListener("input", (event) => {
       state.search = event.target.value.trim().toLowerCase();
-      renderSections();
+      renderSections({ force: true });
     });
     document.querySelectorAll("[data-destination]").forEach((node) => {
       if (node.closest("#category-list")) {
@@ -437,7 +439,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     bindAppActions(els.mediaToolbar);
     els.mediaSort.addEventListener("change", (event) => {
       state.exploreSort = String(event.target.value || "newest");
-      renderSections();
+      renderSections({ force: true });
     });
     els.detailModal.addEventListener("click", (event) => {
       if (event.target === els.detailModal) {
@@ -491,7 +493,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     });
     document.addEventListener("click", (event) => {
       if (!event.target.closest(".menu")) {
-        closeCardMenus();
+        closeCardMenus({ asyncFlush: true });
       }
     }, true);
     window.addEventListener("message", handleTrustedHomeMessage);
@@ -586,6 +588,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function handleHomeMenuCommand(command) {
     if (command === "refresh") {
+      closeCardMenus({ flush: false });
       // View > Refresh also reads an open model detail again, in place.
       void detailModels?.refresh();
       loadData()
@@ -1228,7 +1231,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (!options.silent) {
       const surfaceBlocked = renderSurfaceState();
       if (!surfaceBlocked) {
-        renderSections();
+        renderSections({ force: true });
       }
     }
   }
@@ -1245,7 +1248,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // would expect to leave that section.
       if (state.exploreGroup) {
         state.exploreGroup = "";
-        renderSections();
+        renderSections({ force: true });
       }
       return;
     }
@@ -1264,7 +1267,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     ensureMediaTabData();
     const surfaceBlocked = renderSurfaceState();
     if (!surfaceBlocked) {
-      renderSections();
+      renderSections({ force: true });
     }
   }
 
@@ -1439,8 +1442,63 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     };
   }
 
-  function renderSections() {
+  function hasOpenCardMenu() {
+    return state.destination === "media" && state.mediaTab !== "shops"
+      && !els.storeSections.classList.contains("hidden")
+      && Boolean(els.storeSections.querySelector(".menu-list:not([hidden])"));
+  }
+
+  // Preserve the exact action a person is about to use, including the gap
+  // between focusing the menu control and pressing Enter.
+  function storeSectionsFocusMark() {
+    const active = document.activeElement;
+    if (els.detailModal.classList.contains("active") || !els.storeSections.contains(active)) {
+      return null;
+    }
+    const cardId = active.closest(".card[data-id]")?.dataset.id;
+    const action = active.dataset.action;
+    return cardId && action ? { cardId, action } : null;
+  }
+
+  function restoreStoreSectionsFocus(mark) {
+    if (!mark || els.detailModal.classList.contains("active")) {
+      return;
+    }
+    const card = [...els.storeSections.querySelectorAll(".card[data-id]")]
+      .find((node) => node.dataset.id === mark.cardId);
+    const control = [...(card?.querySelectorAll("[data-action]") || [])]
+      .find((node) => node.dataset.action === mark.action
+        && !node.disabled && node.getAttribute("aria-disabled") !== "true");
+    control?.focus({ preventScroll: true });
+  }
+
+  function flushDeferredSectionsRender({ async = false } = {}) {
+    if (!sectionsRenderDeferred || hasOpenCardMenu()) {
+      return;
+    }
+    if (async) {
+      if (!deferredFlushQueued) {
+        deferredFlushQueued = true;
+        // Let the clicked control handle the event before replacing it.
+        window.setTimeout(() => {
+          deferredFlushQueued = false;
+          flushDeferredSectionsRender();
+        }, 0);
+      }
+      return;
+    }
+    renderSections();
+  }
+
+  function renderSections({ force = false } = {}) {
+    if (!force && hasOpenCardMenu()) {
+      sectionsRenderDeferred = true;
+      return;
+    }
+    sectionsRenderDeferred = false;
+    const focusMark = storeSectionsFocusMark();
     drawSections();
+    restoreStoreSectionsFocus(focusMark);
     // Every paint says which waiting items are on screen; only those keep a
     // re-check running.
     syncFinalityWatch();
@@ -4014,6 +4072,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // here decides ownership, and nothing here is a second way to get a copy.
   async function downloadOwnedCopy(mintId) {
     if (!RUNTIME_CUSTODY_MINT_ID.test(mintId) || pendingDownloads.has(mintId)) {
+      flushDeferredSectionsRender();
       return;
     }
     pendingDownloads.add(mintId);
@@ -4139,6 +4198,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             });
         }
         if (action === "refresh-media") {
+          closeCardMenus({ flush: false });
           refreshMediaSurface(target);
         }
         if (action === "retry-market") {
@@ -4146,7 +4206,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             return;
           }
           const reading = loadCatalogItems();
-          renderSections();
+          renderSections({ force: true });
           reading.then(() => {
             render();
             // The button that was pressed is gone; focus goes to the one that
@@ -4161,10 +4221,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           // in so a screen reader is told the same thing the arrow shows.
           const menu = target.parentElement?.querySelector(".menu-list");
           const open = target.getAttribute("aria-expanded") === "true";
-          closeCardMenus();
+          closeCardMenus({ flush: false });
           if (menu && !open) {
             menu.hidden = false;
             target.setAttribute("aria-expanded", "true");
+          } else {
+            flushDeferredSectionsRender();
           }
         }
         if (action === "open-creator") {
@@ -4173,15 +4235,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "explore-filter") {
           state.exploreFilter = String(target.dataset.filter || "all");
           state.exploreGroup = "";
-          renderSections();
+          renderSections({ force: true });
         }
         if (action === "explore-more") {
           state.exploreGroup = String(target.dataset.group || "");
-          renderSections();
+          renderSections({ force: true });
         }
         if (action === "explore-all") {
           state.exploreGroup = "";
-          renderSections();
+          renderSections({ force: true });
         }
         if (action === "retry-shops") {
           loadShopsData().then(render).catch((error) => {
@@ -4201,7 +4263,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             return;
           }
           state.shopsAwaitingApproval = true;
-          renderSections();
+          renderSections({ force: true });
         }
         if (action === "see-all") {
           selectDestination(target.dataset.destination);
@@ -4222,12 +4284,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           accessWatch.forget(target.dataset.accessKey);
         }
         if (action === "share-listing") {
+          closeCardMenus();
           showShareListing(target.dataset.mint);
         }
         if (action === "resume-buy") {
           buyMedia(target.dataset.mint);
         }
         if (action === "download-copy") {
+          closeCardMenus({ flush: false });
           downloadOwnedCopy(target.dataset.mint);
         }
         if (action === "download-market-copy") {
@@ -4296,13 +4360,21 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // A menu stays open only while it is being used. Anywhere else, Escape and
   // the next click close it -- including a click on the control that opened
   // it, which is what makes it a toggle.
-  function closeCardMenus() {
-    document.querySelectorAll(".menu-list:not([hidden])").forEach((menu) => {
+  function closeCardMenus({ flush = true, asyncFlush = false } = {}) {
+    const openMenus = [...document.querySelectorAll(".menu-list:not([hidden])")];
+    openMenus.forEach((menu) => {
+      const container = menu.closest(".menu");
+      if (!asyncFlush && container?.contains(document.activeElement)) {
+        container.querySelector('[data-action="card-menu"]')?.focus({ preventScroll: true });
+      }
       menu.hidden = true;
     });
     document.querySelectorAll('[data-action="card-menu"][aria-expanded="true"]').forEach((control) => {
       control.setAttribute("aria-expanded", "false");
     });
+    if (flush && openMenus.length) {
+      flushDeferredSectionsRender({ async: asyncFlush });
+    }
   }
 
   function bindRasterIconFallbacks(root) {

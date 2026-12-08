@@ -116,6 +116,9 @@ where
         collaboration_context,
         mut collaboration_service,
     } = setup_control_plane().await?;
+    let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
+        crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
+    });
     // Only the Home gateway owns the public IPFS store (Ruling R3).
     let public_ipfs = crate::public_ipfs_store::PublicIpfsSupervisor::spawn(
         provider_registry.clone(),
@@ -131,6 +134,9 @@ where
         on_ready,
     )
     .await;
+    if let Some(provider_updates) = provider_updates {
+        provider_updates.shutdown().await;
+    }
     if let Some(runtime) = &approved_provider_runtime {
         crate::provider_install::shutdown_approved_providers(runtime, &shutdown_registry).await;
     }
@@ -195,6 +201,9 @@ where
         collaboration_context,
         mut collaboration_service,
     } = setup_control_plane().await?;
+    let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
+        crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
+    });
     let run_result: anyhow::Result<()> = async {
         for external in ["ipfs-provider", "kubo"] {
             if registry.external.contains_key(external) {
@@ -394,6 +403,9 @@ where
         Ok(())
     }
     .await;
+    if let Some(provider_updates) = provider_updates {
+        provider_updates.shutdown().await;
+    }
     if let Some(runtime) = &approved_provider_runtime {
         crate::provider_install::shutdown_approved_providers(runtime, &provider_registry).await;
     }
