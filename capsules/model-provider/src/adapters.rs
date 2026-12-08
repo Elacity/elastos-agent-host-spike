@@ -2400,6 +2400,14 @@ fn map_local_llama_fault(fault: LocalLlamaFault) -> AdapterFault {
             "model backend timed out",
             "local llama engine health deadline expired",
         ),
+        LocalLlamaFault::UserNamespacesRestricted { apparmor } => AdapterFault::backend_failed(
+            if apparmor {
+                "Ubuntu 24.04 AppArmor restricts unprivileged user namespaces. Ask your operator to allow them for Runtime. See docs/MODEL_PROVIDER.md."
+            } else {
+                "Linux restricts unprivileged user namespaces. Ask your operator to allow them for Runtime. See docs/MODEL_PROVIDER.md."
+            },
+            "local llama engine host namespace policy refused isolation",
+        ),
         LocalLlamaFault::StartFailed => AdapterFault::backend_failed(
             "The local model engine could not start. Check its installation and try again.",
             "local llama engine could not start",
@@ -3822,9 +3830,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn user_namespace_refusals_round_trip_to_safe_recovery_text() {
+        use elastos_common::local_engine::StartRefusal;
+        for apparmor in [true, false] {
+            let fault = LocalLlamaFault::UserNamespacesRestricted { apparmor };
+            let mut refusal = StartRefusal::from(fault);
+            // Runtime logs retain the child identity; Assistant uses only the typed fault.
+            refusal.refusal.push_str(" (child pid 123)");
+            let json = serde_json::to_vec(&refusal).unwrap();
+            let decoded: StartRefusal = serde_json::from_slice(&json).unwrap();
+            assert_eq!(decoded.fault, Some(fault));
+            let error = map_local_llama_fault(decoded.fault.unwrap()).error;
+            assert_eq!(error.class, ErrorClass::BackendFailed);
+            assert!(error.message.contains("unprivileged user namespaces"));
+            assert_eq!(error.message.contains("Ubuntu 24.04 AppArmor"), apparmor);
+            assert!(error.message.contains("docs/MODEL_PROVIDER.md"));
+            assert!(!error.message.contains("child pid"));
+            assert!(!error.message.contains("Check its installation"));
+            assert_eq!(error.message.trim(), error.message);
+            assert!(error.message.len() <= 160);
+            crate::journal::validate_run_error(&error).unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn broker_memory_refusals_reach_run_errors_with_recovery_and_byte_counts() {
+    async fn broker_refusals_reach_run_errors_with_recovery_and_byte_counts() {
         use elastos_common::local_engine::StartRefusal;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for (fault, code) in [
@@ -3842,6 +3874,20 @@ mod tests {
             (
                 LocalLlamaFault::MemoryPressureCritical,
                 "model_memory_unavailable",
+            ),
+            (
+                serde_json::from_value(
+                    json!({"code": "user_namespaces_restricted", "apparmor": true}),
+                )
+                .unwrap(),
+                "backend_failed",
+            ),
+            (
+                serde_json::from_value(
+                    json!({"code": "user_namespaces_restricted", "apparmor": false}),
+                )
+                .unwrap(),
+                "backend_failed",
             ),
         ] {
             let root = tempfile::tempdir_in("/tmp").unwrap();
@@ -3935,7 +3981,20 @@ mod tests {
                 .unwrap_err()
                 .error;
             assert_eq!(error.code, code);
-            assert_eq!(error.class, ErrorClass::ContextRejected);
+            if code == "backend_failed" {
+                assert_eq!(error.class, ErrorClass::BackendFailed);
+                assert!(error.message.contains("user namespaces"));
+                assert!(error.message.contains("docs/MODEL_PROVIDER.md"));
+                let apparmor = serde_json::to_value(fault).unwrap()["apparmor"]
+                    .as_bool()
+                    .unwrap();
+                assert_eq!(error.message.contains("Ubuntu 24.04 AppArmor"), apparmor);
+                assert!(!error.message.contains("Check its installation"));
+                assert!(!error.message.contains("child pid"));
+                crate::journal::validate_run_error(&error).unwrap();
+            } else {
+                assert_eq!(error.class, ErrorClass::ContextRejected);
+            }
             if matches!(fault, LocalLlamaFault::MemoryUnavailable { .. }) {
                 assert!(
                     error.message.contains("5 GB") && error.message.contains("2 GB"),

@@ -6,6 +6,10 @@ pub enum LocalLlamaFault {
     Failed,
     /// The engine could not be spawned or exited before it became ready.
     StartFailed,
+    /// Linux host policy refused the namespaces required for engine isolation.
+    UserNamespacesRestricted {
+        apparmor: bool,
+    },
     Timeout,
     /// The host's room does not cover this model; nothing was started. The
     /// bytes of room the host had and the bytes the model needs.
@@ -46,6 +50,10 @@ impl From<LocalLlamaFault> for StartRefusal {
     fn from(fault: LocalLlamaFault) -> Self {
         Self {
             refusal: match fault {
+                LocalLlamaFault::UserNamespacesRestricted { apparmor: true } =>
+                    "engine start refused: AppArmor restricts unprivileged user namespaces; see docs/MODEL_PROVIDER.md",
+                LocalLlamaFault::UserNamespacesRestricted { apparmor: false } =>
+                    "engine start refused: Linux restricts unprivileged user namespaces; see docs/MODEL_PROVIDER.md",
                 LocalLlamaFault::Timeout => "engine ensure refused: health timeout",
                 _ => "engine admission refused",
             }

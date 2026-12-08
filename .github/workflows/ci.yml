@@ -490,7 +490,7 @@ jobs:
       - name: unsupported operating system arm
         working-directory: elastos
         run: |
-          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo check -p elastos-runtime --lib
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo check -p elastos-runtime --lib --tests
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported -- os_refusal 2>&1 | tee unsupported-os-refusal.log
           # The refusal tests live in the elastos binary (server_infra); a filter that matches nothing must fail.
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-refusal.log
@@ -828,9 +828,11 @@ jobs:
         if: runner.environment == 'github-hosted'
         working-directory: elastos
         run: |
+          set -euo pipefail
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
-          cargo test --locked -p elastos-runtime --lib provider::engine_owner::tests::stock_ubuntu_apparmor_refuses_engine_start -- --exact
+          cargo test --locked -p elastos-runtime --lib provider::engine_owner::tests::stock_ubuntu_apparmor_refuses_engine_start -- --exact 2>&1 | tee "${RUNNER_TEMP}/stock-ubuntu-apparmor-refusal.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' "${RUNNER_TEMP}/stock-ubuntu-apparmor-refusal.log"
           # Ubuntu's documented per-boot setting enables the full confined suite.
           # https://documentation.ubuntu.com/release-notes/24.04/
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0

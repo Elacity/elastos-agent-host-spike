@@ -285,8 +285,41 @@ impl Fixture {
         owner
     }
 }
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn s3_r_missing_and_changed_engine_row_refuse_before_payload() {
+    use tracing_subscriber::{layer::SubscriberExt, Layer};
+    #[derive(Clone)]
+    struct Refusals(Arc<std::sync::Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> Layer<S> for Refusals {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct RefusalVisitor(Option<String>);
+            impl tracing::field::Visit for RefusalVisitor {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "refusal" {
+                        self.0 = Some(format!("{value:?}"));
+                    }
+                }
+            }
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut visitor = RefusalVisitor(None);
+                event.record(&mut visitor);
+                if let Some(refusal) = visitor.0 {
+                    self.0.lock().unwrap().push(refusal);
+                }
+            }
+        }
+    }
+    let refusals = Refusals(Arc::default());
+    let subscriber = tracing_subscriber::registry().with(refusals.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
     let fixture = Fixture::new();
     for changed in [false, true] {
         let mut authority = authority();
@@ -305,6 +338,14 @@ async fn s3_r_missing_and_changed_engine_row_refuse_before_payload() {
             "{error}"
         );
         assert_eq!(engine_dirs(&fixture).len(), 0);
+        assert_eq!(
+            refusals.0.lock().unwrap().pop().as_deref(),
+            Some(error.as_str())
+        );
+        assert!(
+            refusals.0.lock().unwrap().is_empty(),
+            "one warning per launch"
+        );
         owner.release(Some("slot-a")).await.unwrap();
     }
 }
@@ -503,7 +544,7 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
 }
 
 /// The injected kernel refusal exercises the same fail-closed launch path.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
 #[tokio::test]
 async fn linux_refused_userns_fails_closed() {
     let fixture = Fixture::new();
@@ -523,14 +564,21 @@ async fn linux_refused_userns_fails_closed() {
     } else {
         engine_plan::USERNS_REFUSAL
     };
-    assert_eq!(refusal.refusal, expected);
+    let suffix = refusal.refusal.strip_prefix(expected).unwrap();
+    assert!(suffix.starts_with(" (child pid ") && suffix.ends_with(')'));
+    assert_eq!(
+        refusal.fault,
+        Some(LocalLlamaFault::UserNamespacesRestricted {
+            apparmor: expected == engine_plan::APPARMOR_USERNS_REFUSAL,
+        })
+    );
     assert_eq!(owner.network_isolation().await, None);
     assert!(engine_dirs(&fixture).is_empty());
     owner.release(None).await.unwrap();
 }
 
 /// CI runs this on stock Ubuntu before enabling namespace-needing tests.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
 #[tokio::test]
 async fn stock_ubuntu_apparmor_refuses_engine_start() {
     let restricted = fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
@@ -544,7 +592,15 @@ async fn stock_ubuntu_apparmor_refuses_engine_start() {
         .owner_with(authority(), engine_plan::Netns::default())
         .await;
     let refusal = owner.ensure("slot-a").await.unwrap_err();
-    assert_eq!(refusal.refusal, engine_plan::APPARMOR_USERNS_REFUSAL);
+    let suffix = refusal
+        .refusal
+        .strip_prefix(engine_plan::APPARMOR_USERNS_REFUSAL)
+        .unwrap();
+    assert!(suffix.starts_with(" (child pid ") && suffix.ends_with(')'));
+    assert_eq!(
+        refusal.fault,
+        Some(LocalLlamaFault::UserNamespacesRestricted { apparmor: true })
+    );
     assert_eq!(owner.network_isolation().await, None);
     assert!(engine_dirs(&fixture).is_empty());
     owner.release(None).await.unwrap();
