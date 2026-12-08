@@ -57,6 +57,8 @@ class BuildInputTests(unittest.TestCase):
         paths = sorted(self.git('ls-files', '-z').decode().strip('\0').split('\0'))
         self.spec['source_closure'] = [dict(path=p, sha256=hashlib.sha256(
             self.git('show', 'HEAD:' + p)).hexdigest()) for p in paths]
+        if not (self.root / 'Cargo.lock').exists():
+            return  # a stray-lockfile case on a case-sensitive host: refused before the lock is read
         lock = (self.root / 'Cargo.lock').read_bytes()
         self.spec['dependencies']['sha256'] = hashlib.sha256(lock).hexdigest()
         if parse_lock:
@@ -186,11 +188,18 @@ class BuildInputTests(unittest.TestCase):
         self.refresh()
         self.prepare()
 
+    def test_workspace_member_dot(self):
+        original = (self.root / 'Cargo.toml').read_text()
+        self.write('Cargo.toml', original + '\n[workspace]\nmembers=["."]\n')
+        self.refresh()
+        self.prepare()
+
     def test_malformed_toml(self):
         original = (self.root / 'Cargo.toml').read_text()
         for text in ('[broken', 'dependencies=[]', 'target=[]', 'workspace=[]',
                      'lib=[]', 'bin="bad"', 'package=[]', '[dependencies]\nx=[]',
-                     '[workspace]\nmembers="bad"', '[workspace]\ndependencies=[]'):
+                     '[workspace]\nmembers="bad"', '[workspace]\ndependencies=[]',
+                     '[project]\nname="app"\nversion="0.1.0"\nworkspace="ws"'):
             self.write('Cargo.toml', text + '\n')
             self.refresh()
             self.refuses('malformed_toml')
@@ -283,6 +292,17 @@ class BuildInputTests(unittest.TestCase):
         self.refresh()
         self.refuses('malformed_toml')
 
+    def test_non_utf8_tree_path(self):
+        real = kit.git
+        def fake(root, *args, **kw):
+            out = real(root, *args, **kw)
+            if args[:1] == ('ls-tree',):
+                meta = out.split(b'\0')[0].split(b'\t', 1)[0]
+                out += meta + b'\tsrc/bad\xff.rs\0'
+            return out
+        with patch.object(kit, 'git', side_effect=fake):
+            self.refuses('invalid_path')
+
     def test_sysroot_failure(self):
         env = {'PATH': os.environ['PATH']}
         for output, status in ((b'/absent', 0), (b'\xff', 0), (b'/tmp\n/injected', 0),
@@ -308,6 +328,7 @@ class BuildInputTests(unittest.TestCase):
         self.assertEqual(config['build']['rustflags'], [
             '--remap-path-prefix=' + str(path) + '=' + replacement for path, replacement in
             ((self.base, '/rust'), (self.work / 'home', '/home'),
+             (self.work / 'target', '/target'), (self.work / 'tmp', '/tmp'),
              (Path(env['CARGO_HOME']), '/cargo'), (src, '/src'))])
 
     def test_symlink_gitlink_case_collisions(self):
