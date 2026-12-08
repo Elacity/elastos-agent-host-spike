@@ -26,6 +26,8 @@ Needs python3 and the openssl CLI (Ed25519 with -rawin, OpenSSL >= 3.0).
 import argparse
 import base64
 import hashlib
+import importlib.util
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -75,7 +77,7 @@ class Publisher:
             raise SystemExit(f"FAIL: unexpected Ed25519 public key encoding ({len(der)} bytes)")
         self.did = did_key(der[-32:])
 
-    def envelope(self, payload, domain):
+    def envelope_object(self, payload, domain):
         # crypto::domain_separated_sign: Ed25519 over SHA-256(domain || 0 || payload).
         message = self.workdir / "message.bin"
         message.write_bytes(hashlib.sha256(domain.encode("utf-8") + b"\0" + canonical(payload)).digest())
@@ -84,7 +86,10 @@ class Publisher:
             check=True, capture_output=True).stdout
         if len(signature) != 64:
             raise SystemExit("FAIL: openssl did not return a 64-byte Ed25519 signature")
-        return canonical({"payload": payload, "signature": signature.hex(), "signer_did": self.did}) + b"\n"
+        return {"payload": payload, "signature": signature.hex(), "signer_did": self.did}
+
+    def envelope(self, payload, domain):
+        return canonical(self.envelope_object(payload, domain)) + b"\n"
 
 
 def write_private(path, data):
@@ -110,16 +115,48 @@ def main():
     parser.add_argument("--platform", required=True,
                         help="the Runtime's release platform key, e.g. x86_64-linux or aarch64-linux")
     parser.add_argument("--version", required=True, help="the Runtime's semver version")
+    parser.add_argument("--bundle-cid-bin", type=Path, help="built bundle CID helper")
     args = parser.parse_args()
+    platforms = {"x86_64-linux": "linux-amd64", "aarch64-linux": "linux-arm64",
+                 "x86_64-darwin": "darwin-amd64", "aarch64-darwin": "darwin-arm64"}
+    if args.platform not in platforms:
+        parser.error(f"unsupported release platform: {args.platform}")
 
     data_root = args.data_root.resolve()
     runtime = data_root / "bin" / "elastos"
-    components = (data_root / "components.json").read_bytes()
+    spec = importlib.util.spec_from_file_location(
+        "harness_fixture_records", Path(__file__).resolve().parents[2] / "scripts/release-fixture-records.py")
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
 
-    with tempfile.TemporaryDirectory(prefix="custody-harness-publisher-") as workdir:
+    with ExitStack() as cleanup:
+        helper = (fixture.stage_bundle_helper(args.bundle_cid_bin, cleanup=cleanup.callback)
+                  if args.bundle_cid_bin else fixture.bundle_helper(cleanup=cleanup.callback))
+        manifest = fixture.installed(data_root, platforms[args.platform], helper)
+        os.chmod(data_root / "components.json", 0o600)
+        installed = {path.name: path for path in (data_root / "bin").iterdir() if path.name != "elastos"}
+        signer = fixture.signer()
+        for name, path in installed.items():
+            component = manifest["external"].get(name, {})
+            row = component.get("platforms", {}).get(platforms[args.platform], {})
+            if not (row.get("release_path") and row.get("cid") and row.get("bundle_cid")):
+                raise ValueError(f"installed provider lacks a signed release row: {name}")
+            if row["bundle_cid"] == row["cid"]:
+                # Only the helper's explicit walk-budget result permits raw identity.
+                walked = signer.walk_installed_folder(
+                    helper, path.read_bytes(), row, f"bin/{name}", name, component, component, False)
+                if walked is not signer.PAST_WALK_BUDGET:
+                    raise ValueError(f"bundle CID helper failed for installed provider: {name}")
+        workdir = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="custody-harness-publisher-"))
         publisher = Publisher(Path(workdir))
+        capsule_records = fixture.records(manifest, args.version, publisher.envelope_object)
+        recorded = {record["payload"]["name"] for record in capsule_records}
+        if not capsule_records or not installed.keys() <= recorded:
+            raise ValueError("installed providers require signed capsule records")
+        components = (data_root / "components.json").read_bytes()
         release = publisher.envelope({
             "schema": "elastos.release/v1", "version": args.version, "channel": CHANNEL,
+            "capsule_records": capsule_records,
             "platforms": {args.platform: {"binary": descriptor(runtime.read_bytes()),
                                           "components": descriptor(components)}},
         }, "elastos.release.v1")
