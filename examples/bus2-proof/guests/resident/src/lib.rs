@@ -5,7 +5,9 @@
 //! - `linger`: after the close, wait instead of returning;
 //! - `fail-on-stop`: after the close, return an error;
 //! - `return-now`: return at once, before any close;
-//! - `report-cleanup`: after the close, draw how many times cleanup ran.
+//! - `report-cleanup`: after the close, draw how many times cleanup ran;
+//! - `panic`: take a grant on `stub:resident-session`, then panic. The release
+//!   build has panic = "abort", so this is a trap with no cleanup.
 //!
 //! `stop-requested` is ignored: closing the stream is the one way to stop.
 //! The loop and its cleanup are the capsule kit's (`v2::resident`).
@@ -17,7 +19,7 @@ use capsule_kit_guest::v2::Transport;
 
 use elastos::bus::types::{BusError, Event};
 use elastos::bus::ui::{Block, Span};
-use elastos::bus::{clock, ui};
+use elastos::bus::{capabilities, clock, ui};
 
 capsule_kit_guest::v2_error_conversions!(BusError);
 
@@ -67,6 +69,12 @@ impl resident::Resident for Session {
             Event::Message(bytes) if bytes == b"fail-on-stop" => self.fail = true,
             Event::Message(bytes) if bytes == b"report-cleanup" => self.report = true,
             Event::Message(bytes) if bytes == b"return-now" => return Ok(Flow::Return),
+            Event::Message(bytes) if bytes == b"panic" => {
+                let (resource, actions) = ("stub:resident-session", vec!["read".to_string()]);
+                capabilities::request(resource.into(), actions, "held across a panic".into())
+                    .await?;
+                panic!("asked to panic while holding a grant");
+            }
             Event::StopRequested | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}
             Event::UserInput(bytes) | Event::Message(bytes) => {
                 self.seen += 1;
