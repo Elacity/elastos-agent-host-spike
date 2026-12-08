@@ -600,7 +600,7 @@ fn agent_coordinates_are_created_owner_only_and_not_followed() {
         .split_once("fn read_owner_only(")
         .expect("read")
         .1
-        .split_once("\nasync fn health(")
+        .split_once("\nasync fn health_probes(")
         .expect("health")
         .0;
     assert!(read.contains("libc::O_NOFOLLOW"), "{read}");
@@ -5961,9 +5961,11 @@ async fn a_demote_after_agents_off_stops_the_guest_on_the_retiring_plane() {
     let agent = create_owned_agent(&home.data, &owner, &sign_probe(&dir));
     let gateway = Gateway::start(&home.data).await;
     let session = launch_owned(&home, &owner, &agent).await;
-    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
-    crate::api::agent_plane::plant_retiring_runtime(&home.data, Arc::clone(&runtime));
-    std::fs::remove_file(crate::api::agent_plane::coords_path(&home.data)).unwrap();
+    let runtime = crate::api::agent_plane::retire_live_plane_for_test(&home.data)
+        .await
+        .unwrap();
+    assert!(!crate::api::agent_plane::coords_path(&home.data).exists());
+    assert!(!crate::api::agent_plane::listener_is_listening(&home.data));
     assert!(crate::api::agent_plane::live_coords(&home.data)
         .await
         .is_none());
@@ -5983,6 +5985,7 @@ async fn a_demote_after_agents_off_stops_the_guest_on_the_retiring_plane() {
     let rows = stopped_rows(&home.data);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].result, "ok", "{rows:?}");
+    crate::api::agent_plane::release_idle_retiring(&home.data).await;
     gateway.shutdown().await;
 }
 
@@ -7560,5 +7563,58 @@ async fn stop_send_error_after_listener_exit(live: bool) {
             .iter()
             .all(|row| row.result != "failed"));
     }
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_before_settle_drop_on_live_listener_fails_closed() {
+    live_listener_stop_failure(false).await;
+}
+
+#[tokio::test]
+async fn stop_with_mismatched_live_coords_fails_closed() {
+    live_listener_stop_failure(true).await;
+}
+
+async fn live_listener_stop_failure(mismatch: bool) {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Unreachable", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-live-listener-failure";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    let ask = plant_pending(&home, session, &agent).await;
+    let path = crate::api::agent_plane::coords_path(&home.data);
+    let original = std::fs::read(&path).unwrap();
+    if mismatch {
+        let mut coords: Value = serde_json::from_slice(&original).unwrap();
+        coords["api_url"] = json!("http://127.0.0.1:0");
+        std::fs::write(&path, serde_json::to_vec(&coords).unwrap()).unwrap();
+    } else {
+        super::seams::arm_grant_kind(&home.data, "drop-stop-before-settle");
+    }
+    let (status, body) = post_json(
+        &gateway.addr,
+        &system_token(&home),
+        "/api/apps/system/agents/stop",
+        &json!({ "agent_id": agent }).to_string(),
+    )
+    .await;
+    std::fs::write(&path, original).unwrap();
+    assert_eq!(status, 500, "{body}");
+    assert!(crate::api::agent_plane::listener_is_listening(&home.data));
+    assert!(runtime
+        .get_capsule(session)
+        .await
+        .unwrap()
+        .ended_at
+        .is_none());
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    assert!(store.get_request(&ask).await.unwrap().is_denied());
+    assert!(stopped_rows(&home.data)
+        .iter()
+        .any(|row| row.result == "failed" && row.reason.contains(&agent)));
     gateway.shutdown().await;
 }

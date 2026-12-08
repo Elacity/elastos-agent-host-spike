@@ -334,9 +334,8 @@ impl Drop for AgentPlane {
     }
 }
 
-// listen() completes its health retry before publishing coordinates. Lookups
-// probe once: a transient failure refuses Start and hides Inbox asks until the
-// next lookup, while Stop promptly settles through the held plane.
+// Retry transient health failures while this Home owns a listening plane.
+// An ended plane returns immediately; an unknown Home gets one health probe.
 pub(crate) async fn live_coords(data_dir: &Path) -> Option<crate::runtime_control::RuntimeCoords> {
     #[cfg(unix)]
     {
@@ -345,7 +344,7 @@ pub(crate) async fn live_coords(data_dir: &Path) -> Option<crate::runtime_contro
             LivePlane::Listening(url) => Some(url),
             LivePlane::Absent => None,
         };
-        read_live(coords_path(data_dir), expected_url.as_deref()).await
+        read_live(coords_path(data_dir), expected_url.as_deref(), data_dir).await
     }
     #[cfg(not(unix))]
     {
@@ -647,6 +646,20 @@ pub(crate) fn plant_retiring_runtime(data_dir: &Path, runtime: Arc<crate::runtim
         .retiring = Some(runtime);
 }
 
+#[cfg(all(test, unix))]
+pub(crate) async fn retire_live_plane_for_test(
+    data_dir: &Path,
+) -> Option<Arc<crate::runtime::Runtime>> {
+    let gate = home_gate(data_dir);
+    let _hold = gate.lock().await;
+    let mut plane = take_live_for_stop(data_dir)?;
+    let runtime = Arc::clone(&plane.runtime);
+    plane.server.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(2), &mut plane.watcher).await;
+    drop(plane);
+    Some(runtime)
+}
+
 /// Data folders whose next Stop waits in the gap. Kept per folder so one
 /// test's gap never delays another test's Stop.
 #[cfg(all(test, unix))]
@@ -830,7 +843,7 @@ pub(crate) fn end_live_listener_for_test(data_dir: &Path) -> bool {
 }
 
 /// Wait for cancellation through the watcher, without polling the port.
-#[cfg(all(test, unix, feature = "prototype-agents"))]
+#[cfg(all(test, unix))]
 pub(crate) async fn end_live_listener_and_wait_for_test(data_dir: &Path) -> bool {
     let watcher = {
         let mut homes = homes_lock();
@@ -1345,7 +1358,7 @@ async fn listen(
             }
         })
         .await;
-        if ready.ok() == Some(true) && health(&format!("http://{addr}")).await {
+        if ready.ok() == Some(true) && health_probes(&format!("http://{addr}"), 50, || true).await {
             let api_url = format!("http://{addr}");
             if let Err(error) = write_coords(&coords_path(&data_dir), &api_url, &attach_secret) {
                 running.stop().await;
@@ -1565,6 +1578,7 @@ fn write_coords(path: &Path, api_url: &str, attach_secret: &str) -> anyhow::Resu
 async fn read_live(
     path: PathBuf,
     expected_url: Option<&str>,
+    data_dir: &Path,
 ) -> Option<crate::runtime_control::RuntimeCoords> {
     let coords: crate::runtime_control::RuntimeCoords =
         serde_json::from_slice(&read_owner_only(&path)?).ok()?;
@@ -1576,7 +1590,12 @@ async fn read_live(
     {
         return None;
     }
-    health_once(&coords.api_url).await.then_some(coords)
+    let healthy = if expected_url.is_some() {
+        health_probes(&coords.api_url, 5, || listener_is_listening(data_dir)).await
+    } else {
+        health_probes(&coords.api_url, 1, || false).await
+    };
+    healthy.then_some(coords)
 }
 
 #[cfg(unix)]
@@ -1604,14 +1623,17 @@ fn read_owner_only(path: &Path) -> Option<Vec<u8>> {
 }
 
 #[cfg(unix)]
-async fn health(url: &str) -> bool {
+async fn health_probes(url: &str, attempts: usize, mut keep_trying: impl FnMut() -> bool) -> bool {
     let Ok(client) = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(2))
         .build()
     else {
         return false;
     };
-    for _ in 0..50 {
+    for attempt in 0..attempts {
+        if attempt > 0 && !keep_trying() {
+            break;
+        }
         if client
             .get(format!("{url}/api/health"))
             .send()
@@ -1621,25 +1643,12 @@ async fn health(url: &str) -> bool {
         {
             return true;
         }
+        if attempt + 1 == attempts || !keep_trying() {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     false
-}
-
-#[cfg(unix)]
-async fn health_once(url: &str) -> bool {
-    let Ok(client) = crate::tls_provider::reqwest_client_builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-    else {
-        return false;
-    };
-    client
-        .get(format!("{url}/api/health"))
-        .send()
-        .await
-        .ok()
-        .is_some_and(|response| response.status().is_success())
 }
 
 #[cfg(test)]
@@ -1650,6 +1659,76 @@ mod tests {
     use elastos_runtime::primitives::audit::AuditLog;
     use elastos_runtime::session::{Session, SessionId, SessionType};
     use std::sync::Arc;
+
+    #[cfg(unix)]
+    async fn probe_fixture(
+        attempts: usize,
+        keep_trying: impl FnMut() -> bool,
+        recover: bool,
+    ) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let requests = hits.clone();
+        let router = axum::Router::new().route(
+            "/api/health",
+            axum::routing::get(move || {
+                let hit = requests.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if recover && hit > 0 {
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let healthy = super::health_probes(&url, attempts, keep_trying).await;
+        server.abort();
+        let _ = server.await;
+        let count = hits.load(Ordering::SeqCst);
+        assert_eq!(healthy, recover && count > 1);
+        count
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn health_probes_retry_a_transient_failure() {
+        assert_eq!(probe_fixture(5, || true, true).await, 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn health_probes_stop_when_the_listener_ends() {
+        assert_eq!(probe_fixture(5, || false, true).await, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn health_probes_recheck_the_listener_after_sleep() {
+        let mut checks = 0;
+        assert_eq!(
+            probe_fixture(
+                5,
+                || {
+                    checks += 1;
+                    checks == 1
+                },
+                true
+            )
+            .await,
+            1
+        );
+        assert_eq!(checks, 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn health_probes_bound_persistent_failure() {
+        assert_eq!(probe_fixture(5, || true, false).await, 5);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1670,10 +1749,14 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn ending_the_listener_of_an_unknown_home_does_nothing() {
+    #[tokio::test]
+    async fn ending_the_listener_of_an_unknown_home_does_nothing() {
         let dir = tempfile::tempdir().expect("temp dir");
         assert!(!super::end_live_listener_for_test(dir.path()));
+        assert!(!super::end_live_listener_and_wait_for_test(dir.path()).await);
+        assert!(super::retire_live_plane_for_test(dir.path())
+            .await
+            .is_none());
     }
 
     #[cfg(unix)]

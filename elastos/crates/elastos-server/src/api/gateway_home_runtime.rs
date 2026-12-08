@@ -1082,10 +1082,13 @@ async fn stop_runtime_agent_rows(
 ) -> anyhow::Result<RuntimeAgentStop> {
     let coords = match live_agent_coords(data_dir).await {
         Ok(coords) => coords,
-        Err(error)
-            if error.to_string() == crate::api::agent_plane::TASK_ENDED
-                || error.to_string() == "agent runtime is not running" =>
-        {
+        Err(error) if error.to_string() == "agent runtime is not running" => {
+            if crate::api::agent_plane::listener_is_listening(data_dir) {
+                anyhow::bail!("agent runtime is not reachable");
+            }
+            return stop_held_plane(data_dir, agent_id, session_id, cause, error, false).await;
+        }
+        Err(error) if error.to_string() == crate::api::agent_plane::TASK_ENDED => {
             return stop_held_plane(data_dir, agent_id, session_id, cause, error, false).await;
         }
         Err(error) => return Err(error),
@@ -1112,11 +1115,7 @@ async fn stop_runtime_agent_rows(
     {
         Ok(shell) => shell,
         Err(error) => {
-            if error
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(|error| error.is_connect())
-                || !crate::api::agent_plane::listener_is_listening(data_dir)
-            {
+            if !crate::api::agent_plane::listener_is_listening(data_dir) {
                 return stop_held_plane(data_dir, agent_id, session_id, cause, error, false).await;
             }
             return Err(error);
