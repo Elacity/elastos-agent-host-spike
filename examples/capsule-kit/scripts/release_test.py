@@ -292,6 +292,15 @@ class ReleaseTests(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn('refused: build_failed:', result.stderr)
+        # A deeply nested spec is a named refusal, not a traceback.
+        deep = self.base / 'deep.json'; deep.write_text('[' * 100000 + ']' * 100000)
+        result = subprocess.run([sys.executable, '-I', '-B', str(release.MODULE),
+                                 str(deep), str(self.base), str(self.work), 'target',
+                                 str(self.source), '--key', str(self.key), '--out', str(self.out)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('refused: build_failed:', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
         self.clean()
 
 

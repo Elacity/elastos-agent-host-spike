@@ -80,8 +80,8 @@ observed compiler through `PATH`. The toolchain home is `RUSTUP_HOME` when expor
 default `$HOME/.rustup`, read before Home is replaced; a missing or relative home receives
 `toolchain_home_missing` before anything is created in the work directory.
 Cargo runs with `--locked --offline`; the generated configuration also sets offline mode.
-Its `[build] rustflags` remap the source, Cargo home, Home and compiler sysroot paths to
-`/src`, `/cargo`, `/home` and `/rust` for reproducible output.
+Its `[build] rustflags` remap the source, Cargo home, Home, target, temporary and compiler sysroot paths to
+`/src`, `/cargo`, `/home`, `/target`, `/tmp` and `/rust` for reproducible output.
 Run tests with `python3 -I -B examples/capsule-kit/scripts/build_input_test.py`.
 The tests include dirty-source and compiler refusal plants plus real offline Cargo metadata and two-directory Wasm builds.
 The build test checks identical bytes and absence of work directory paths; it skips only when
@@ -152,7 +152,6 @@ errors exit 2. The caller owns the build work directory and removes it after use
 
 Run `python3 -I -B examples/capsule-kit/scripts/release_test.py` with Python 3.11+.
 Integration tests use the real offline bundle CLI and a fixture build result. The full
-CLI test also uses the network-isolated build; it fails when OS isolation reports
-`network_isolation_unavailable`, as on a Mac inside a nested sandbox. The CTO reruns
-that test on the host Mac. Linux host acceptance runs the same test with network
-namespaces available. Fixture keys and all test directories are removed after each test.
+CLI test also uses the network-isolated build; it skips with a stated reason only when
+an independent host probe finds OS isolation unavailable (as on a Mac inside a nested
+sandbox), and runs on a host Mac and on Linux with network namespaces available. Fixture keys and all test directories are removed after each test.

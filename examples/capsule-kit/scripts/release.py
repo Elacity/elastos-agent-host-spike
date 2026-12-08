@@ -92,7 +92,7 @@ def run(spec_path, repo, work_dir, target, capsule_dir, *, key, out, bundle_cmd=
         require(not os.path.lexists(out), 'out_exists')
         os.rename(result, out)
         return out / 'bundle', cid, out / 'claim.json'
-    except (Refusal, OSError, ValueError, subprocess.SubprocessError) as error:
+    except (Refusal, OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
         code = (str(error) if isinstance(error, Refusal) else 'timeout' if isinstance(error, subprocess.TimeoutExpired)
                 else 'io_error' if isinstance(error, OSError) else 'invalid_input')
         raise Refusal(stage + '_failed: ' + code) from None
