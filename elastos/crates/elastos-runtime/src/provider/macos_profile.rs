@@ -123,7 +123,11 @@ pub(super) fn render_macos_profile(
         )
     )
 ))]
-pub(super) fn render_declared(helpers: &[std::path::PathBuf], tcp_connect: &[u16]) -> String {
+pub(super) fn render_declared(
+    helpers: &[std::path::PathBuf],
+    tcp_connect: &[u16],
+    tcp_listen: &[u16],
+) -> String {
     let mut forms = String::new();
     if !helpers.is_empty() {
         forms.push_str("(allow process-fork)\n(allow signal (target children))\n(allow file-read* file-write-data (literal \"/dev/null\"))\n(allow file-read* (literal \"/dev/urandom\"))\n");
@@ -139,6 +143,11 @@ pub(super) fn render_declared(helpers: &[std::path::PathBuf], tcp_connect: &[u16
     for port in tcp_connect {
         forms.push_str(&format!(
             "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
+        ));
+    }
+    for port in tcp_listen {
+        forms.push_str(&format!(
+            "(allow network-bind (local tcp \"localhost:{port}\"))\n(allow network-inbound (local tcp \"localhost:{port}\"))\n"
         ));
     }
     forms
@@ -493,19 +502,26 @@ mod tests {
         assert!(other.contains("META_0"));
     }
 
+    #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
+    #[test]
+    fn render_declared_separates_listen_from_connect() {
+        let profile = render_declared(&[], &[49151], &[49151, 49152]);
+        assert_eq!(profile, "(allow network-outbound (remote tcp \"localhost:49151\"))\n(allow network-bind (local tcp \"localhost:49151\"))\n(allow network-inbound (local tcp \"localhost:49151\"))\n(allow network-bind (local tcp \"localhost:49152\"))\n(allow network-inbound (local tcp \"localhost:49152\"))\n");
+    }
+
     /// SEC-CON slice 6: one exact `literal` per helper and one `localhost`
     /// port per TCP declaration, nothing wider; an empty declaration adds nothing.
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
     #[test]
     fn render_declared_is_one_literal_per_helper_and_localhost_per_port() {
         use std::path::PathBuf;
-        assert_eq!(render_declared(&[], &[]), "");
+        assert_eq!(render_declared(&[], &[], &[]), "");
         let helpers = [
             PathBuf::from("/opt/k/bin/ipfs"),
             PathBuf::from("/opt/k/bin/x"),
         ];
         assert_eq!(
-            render_declared(&helpers, &[5001, 8080]),
+            render_declared(&helpers, &[5001, 8080], &[]),
             "(allow process-fork)
 (allow signal (target children))
 (allow file-read* file-write-data (literal \"/dev/null\"))

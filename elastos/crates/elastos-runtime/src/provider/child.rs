@@ -17,6 +17,7 @@ use std::path::PathBuf;
 pub struct Declared {
     pub(super) helpers: Vec<PathBuf>,
     pub(super) tcp_connect: Vec<u16>,
+    pub(super) tcp_listen: Vec<u16>,
 }
 
 impl Declared {
@@ -25,11 +26,18 @@ impl Declared {
     pub(super) fn check(&self, admitted: &AdmittedRights) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let exec = admitted.rows().iter().any(|r| r.id == "bound-executable");
-        let bounded = self.helpers.len() <= 8 && self.tcp_connect.len() <= 8;
-        if (!exec && !self.helpers.is_empty()) || !bounded || self.tcp_connect.contains(&0) {
+        let bounded =
+            self.helpers.len() <= 8 && self.tcp_connect.len() <= 8 && self.tcp_listen.len() <= 8;
+        if (!exec && !self.helpers.is_empty())
+            || !bounded
+            || self.tcp_connect.contains(&0)
+            || self.tcp_listen.contains(&0)
+        {
             return Err("child start refused: at most 8 helpers under bound-executable and 8 nonzero TCP ports".into());
         }
-        if !cfg!(target_os = "macos") && !self.tcp_connect.is_empty() {
+        if !cfg!(target_os = "macos")
+            && (!self.tcp_connect.is_empty() || !self.tcp_listen.is_empty())
+        {
             return Err("child start refused: a declared TCP port needs a loopback-only network namespace on Linux".into());
         }
         for helper in &self.helpers {
@@ -849,6 +857,7 @@ int main(int argc, char **argv) {
         spec.declared = Declared {
             helpers: vec![helper],
             tcp_connect,
+            tcp_listen: Vec::new(),
         };
         (spec, listeners)
     }

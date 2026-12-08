@@ -31,6 +31,7 @@ fn ipfs_declaration_admits_only_explicit_rights() {
 
 // Source-owned inputs: main.rs bind_free_port/kubo_daemon_args and public_store.rs
 // PUBLIC_REPO_DIR. Startup is deliberately outside this declaration-only slice.
+#[cfg(target_os = "macos")]
 #[test]
 fn ipfs_real_os_repository_and_kubo_boundary() {
     ipfs_probe(true);
@@ -38,10 +39,22 @@ fn ipfs_real_os_repository_and_kubo_boundary() {
 
 #[test]
 fn ipfs_plan_projection() {
-    ipfs_probe(false);
+    ipfs_probe(
+        false,
+        #[cfg(target_os = "linux")]
+        |_, _, _, _| unreachable!("projection only"),
+    );
 }
 
-fn ipfs_probe(enforce: bool) {
+pub(in crate::provider) fn ipfs_probe(
+    enforce: bool,
+    #[cfg(target_os = "linux")] linux_run: fn(
+        super::super::landlock_plan::Plan,
+        &Path,
+        &str,
+        &Path,
+    ) -> Option<i32>,
+) {
     use super::super::child::Declared;
     use std::path::Path;
     let temp = tempfile::tempdir().unwrap();
@@ -53,6 +66,12 @@ fn ipfs_probe(enforce: bool) {
         std::fs::create_dir_all(dir).unwrap();
     }
     for path in [
+        data.join("ipfs-public-coords.json"),
+        data.join("ipfs-public-coords.tmp"),
+        data.join("ipfs-public-startup.lock"),
+        own.join("config"),
+        own.join("repo.lock"),
+        own.join("config.elastos-tmp"),
         own.join("input"),
         sibling.join("input"),
         data.join("identity/device.key"),
@@ -69,9 +88,14 @@ fn ipfs_probe(enforce: bool) {
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <errno.h>
+#include <spawn.h>
+#include <signal.h>
+extern char **environ;
 int main(int n, char **v) {
  if(n==1) { char b; return read(0,&b,1)==0 && write(1,"ok",2)==2 ? 0 : 118; }
- if(v[1][0]=='x') { int d=open("/dev/null",O_RDWR|O_CLOEXEC); if(d<0) return 116; int p=fork(),s; if(p==0) { if(dup2(d,0)<0 || dup2(d,1)<0) _exit(117); execl(v[2],v[2],(char*)0); _exit(111); } if(p<0) return 112; waitpid(p,&s,0); return WIFEXITED(s)?WEXITSTATUS(s):113; }
+ if(v[1][0]=='x') { posix_spawn_file_actions_t f; posix_spawn_file_actions_init(&f); posix_spawn_file_actions_addopen(&f,0,"/dev/null",O_RDONLY,0); posix_spawn_file_actions_addopen(&f,1,"/dev/null",O_WRONLY,0); pid_t p; char *args[]={v[2],0}; if(posix_spawn(&p,v[2],&f,0,args,environ)) return 111; siginfo_t info={0}; if(waitid(P_PID,p,&info,WEXITED)) return 113; return info.si_code==CLD_EXITED?info.si_status:113; }
+ if(v[1][0]=='l' || v[1][0]=='b' || v[1][0]=='a' || v[1][0]=='z') { int s=socket(AF_INET,SOCK_STREAM,0); struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_addr.s_addr=htonl(v[1][0]=='a'?INADDR_ANY:INADDR_LOOPBACK); a.sin_port=htons(v[1][0]=='z'?0:atoi(v[2])); if(s<0 || bind(s,(void*)&a,sizeof(a)) || listen(s,1)) return 120; if(v[1][0]=='l') { alarm(3); int c=accept(s,0,0); return c>=0?0:121; } return 0; }
  if(v[1][0]=='n') { int s=socket(AF_INET,SOCK_STREAM,0); struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_addr.s_addr=htonl(INADDR_LOOPBACK); a.sin_port=htons(atoi(v[2])); return s>=0 && connect(s,(void*)&a,sizeof(a))==0 ? 0 : 119; }
  int f=open(v[2],v[1][0]=='w'?O_WRONLY|O_CREAT:O_RDONLY,0600);
  if(f<0) return 114;
@@ -103,16 +127,17 @@ int main(int n, char **v) {
     let mut declared = Declared {
         helpers: vec![kubo.clone()],
         tcp_connect: Vec::new(),
+        tcp_listen: Vec::new(),
     };
     // Keep listeners alive: every port is caller-selected and nonzero.
-    let listeners: Vec<_> = if enforce {
+    let listeners: Vec<_> = if enforce && cfg!(target_os = "macos") {
         (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect()
     } else {
         Vec::new()
     };
-    let ports: Vec<_> = if enforce {
+    let ports: Vec<_> = if !listeners.is_empty() {
         listeners
             .iter()
             .map(|l| l.local_addr().unwrap().port())
@@ -121,24 +146,74 @@ int main(int n, char **v) {
         vec![u16::MAX - 2, u16::MAX - 1, u16::MAX]
     };
     #[cfg(target_os = "macos")]
-    declared.tcp_connect.extend_from_slice(&ports[..2]);
+    {
+        declared.tcp_connect.push(ports[0]);
+        declared.tcp_listen.extend_from_slice(&ports[..2]);
+    }
+    let authority = rights::explicit_runtime_grant(provider);
     let build = |roots: &[super::DeclaredRoot], bindings: &Declared| {
+        bindings.check(&admitted)?;
+        let input = super::IpfsPlanInput {
+            data_dir: data.clone(),
+            repository: roots[0].path.clone(),
+            kubo: bindings.helpers[0].clone(),
+            api_port: ports[0],
+            gateway_port: (!roots[0].path.ends_with("ipfs-public-repo")).then_some(ports[1]),
+        };
+        let render = || {
+            super::render_ipfs_plan(&input, &authority, &probe, 3).map(|p| {
+                assert_eq!(p.tcp_connect, [ports[0]]);
+                let expected = if input.gateway_port.is_some() {
+                    vec![ports[0], ports[1]]
+                } else {
+                    vec![ports[0]]
+                };
+                assert_eq!(p.tcp_listen, expected);
+                (p.confinement, p.plan)
+            })
+        };
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
             let file = std::fs::File::open(&probe).unwrap();
-            super::super::landlock_plan::with_interpreter_fd(file.as_raw_fd(), || {
-                super::render_declared_with_helpers_and_plan(
-                    provider, &admitted, &data, roots, &probe, 3, bindings,
-                )
-            })
+            super::super::landlock_plan::with_interpreter_fd(file.as_raw_fd(), render)
         }
         #[cfg(target_os = "macos")]
-        super::render_declared_with_helpers_and_plan(
-            provider, &admitted, &data, roots, &probe, 3, bindings,
-        )
+        render()
     };
     let (confinement, plan) = build(&roots, &declared).unwrap();
+    #[cfg(target_os = "macos")]
+    for suffix in ["coords.json", "coords.tmp", "startup.lock"] {
+        assert!(confinement
+            .metadata
+            .contains(&data.join(format!("ipfs-{suffix}"))));
+        assert!(!confinement
+            .metadata
+            .contains(&data.join(format!("ipfs-public-{suffix}"))));
+    }
+    let input = super::IpfsPlanInput {
+        data_dir: data.clone(),
+        repository: own.clone(),
+        kubo: kubo.clone(),
+        api_port: ports[0],
+        gateway_port: Some(ports[1]),
+    };
+    for (api_port, gateway_port) in [
+        (0, Some(ports[1])),
+        (ports[0], Some(0)),
+        (ports[0], Some(ports[0])),
+    ] {
+        let bad = super::IpfsPlanInput {
+            api_port,
+            gateway_port,
+            ..input_copy(&input)
+        };
+        assert!(super::render_ipfs_plan(&bad, &authority, &probe, 3).is_err());
+    }
+    let coord = data.join("ipfs-coords.json");
+    std::os::unix::fs::symlink(data.join("identity/device.key"), &coord).unwrap();
+    assert!(build(&roots, &declared).is_err());
+    std::fs::remove_file(coord).unwrap();
     if !enforce {
         assert_eq!(plan.root_dev.len(), 1);
         assert_eq!(plan.rules[0].1, own);
@@ -199,16 +274,46 @@ int main(int n, char **v) {
                 .arg(format!("PROVIDER_EXECUTABLE={}", probe.display()))
                 .arg(&probe)
                 .arg(mode)
-                .arg(path)
-                .status()
-                .unwrap()
-                .code()
+                .arg(path);
+            let mut child = cmd.spawn().unwrap();
+            if mode == "l" {
+                for _ in 0..100 {
+                    if std::net::TcpStream::connect(format!("127.0.0.1:{}", path.display())).is_ok()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            child.wait().unwrap().code()
         };
         #[cfg(target_os = "linux")]
-        let run = |mode: &str, path: &Path| linux_probe(&plan, &probe, mode, path);
+        let run = |mode: &str, path: &Path| {
+            linux_run(build(&roots, &declared).unwrap().1, &probe, mode, path)
+        };
         assert!(confinement.seatbelt.contains("process-fork"));
         assert_eq!(run("r", &own.join("input")), Some(0));
         assert_eq!(run("w", &own.join("output")), Some(0));
+        for name in ["config", "repo.lock", "config.elastos-tmp"] {
+            assert_eq!(run("r", &own.join(name)), Some(0));
+            assert_eq!(run("w", &own.join(name)), Some(0));
+        }
+        #[cfg(target_os = "macos")]
+        for suffix in ["coords.json", "coords.tmp", "startup.lock"] {
+            let path = data.join(format!("ipfs-{suffix}"));
+            assert_eq!(run("w", &path), Some(0));
+            assert_eq!(run("r", &path), Some(0));
+            for mode in ["r", "w"] {
+                assert_eq!(
+                    run(mode, &data.join(format!("ipfs-public-{suffix}"))),
+                    Some(114)
+                );
+            }
+        }
+        #[cfg(target_os = "linux")]
+        for suffix in ["coords.json", "coords.tmp", "startup.lock"] {
+            assert_eq!(run("w", &data.join(format!("ipfs-{suffix}"))), Some(114));
+        }
         assert_eq!(run("x", &kubo), Some(0));
         assert_eq!(run("r", Path::new("/dev/urandom")), Some(0));
         for denied in [
@@ -230,14 +335,40 @@ int main(int n, char **v) {
             );
         }
         assert_eq!(run("x", &other_binary), Some(111));
+        #[cfg(target_os = "linux")]
+        for port in &ports {
+            assert_eq!(run("n", Path::new(&port.to_string())), Some(119));
+            assert_eq!(run("b", Path::new(&port.to_string())), Some(120));
+        }
         #[cfg(target_os = "macos")]
         {
-            for port in &ports[..2] {
+            for port in &ports[..1] {
                 assert_eq!(run("n", Path::new(&port.to_string())), Some(0));
             }
+            assert_eq!(run("n", Path::new(&ports[1].to_string())), Some(119));
             assert_eq!(run("n", Path::new(&ports[2].to_string())), Some(119));
+            drop(listeners);
+            for port in &ports[..2] {
+                assert_eq!(run("b", Path::new(&port.to_string())), Some(0));
+                assert_eq!(run("a", Path::new(&port.to_string())), Some(120));
+                assert_eq!(run("l", Path::new(&port.to_string())), Some(0));
+            }
+            assert_eq!(run("z", Path::new(&ports[0].to_string())), Some(120));
+            assert_eq!(run("b", Path::new(&ports[2].to_string())), Some(120));
         }
     }
+    let saved_listen = declared.tcp_listen.clone();
+    declared.tcp_listen = vec![0];
+    assert!(build(&roots, &declared).is_err());
+    declared.tcp_listen = vec![ports[0]; 9];
+    assert!(build(&roots, &declared).is_err());
+    declared.tcp_listen = vec![ports[0]];
+    #[cfg(target_os = "linux")]
+    assert!(
+        build(&roots, &declared).is_err(),
+        "Linux requires loopback netns for listeners"
+    );
+    declared.tcp_listen = saved_listen;
     declared.tcp_connect.push(0);
     assert!(build(&roots, &declared).is_err());
     declared.tcp_connect = vec![ports[0]];
@@ -285,72 +416,12 @@ int main(int n, char **v) {
     assert!(build(&public, &declared).is_ok());
 }
 
-#[cfg(target_os = "linux")]
-fn linux_probe(
-    plan: &super::super::landlock_plan::Plan,
-    probe: &Path,
-    mode: &str,
-    path: &Path,
-) -> Option<i32> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt;
-    // The same path-beneath ABI as the installer, with the plan's held descriptors.
-    let mut cmd = std::process::Command::new(probe);
-    cmd.arg(mode).arg(path);
-    let handled = plan.handled;
-    let rules: Vec<_> = plan
-        .rules
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            (
-                r.2,
-                plan.held[i]
-                    .as_ref()
-                    .expect("held plan rule")
-                    .try_clone()
-                    .unwrap(),
-            )
-        })
-        .collect();
-    unsafe {
-        cmd.pre_exec(move || {
-            #[repr(C)]
-            struct Rules {
-                fs: u64,
-            }
-            #[repr(C, packed)]
-            struct Rule {
-                access: u64,
-                fd: i32,
-            }
-            let attr = Rules { fs: handled };
-            let fd = libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                &attr,
-                std::mem::size_of::<Rules>(),
-                0,
-            ) as i32;
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            for (access, held) in &rules {
-                let attr = Rule {
-                    access: *access,
-                    fd: held.as_raw_fd(),
-                };
-                if libc::syscall(libc::SYS_landlock_add_rule, fd, 1, &attr, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                || libc::syscall(libc::SYS_landlock_restrict_self, fd, 0) != 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            libc::close(fd);
-            Ok(())
-        });
+fn input_copy(i: &super::IpfsPlanInput) -> super::IpfsPlanInput {
+    super::IpfsPlanInput {
+        data_dir: i.data_dir.clone(),
+        repository: i.repository.clone(),
+        kubo: i.kubo.clone(),
+        api_port: i.api_port,
+        gateway_port: i.gateway_port,
     }
-    cmd.status().expect("Landlock attached").code()
 }

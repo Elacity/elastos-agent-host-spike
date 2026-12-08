@@ -834,6 +834,49 @@ mod tests {
         assert_eq!(std::fs::read(&aside).unwrap(), b"original-loader");
     }
 
+    #[test]
+    fn ipfs_plan_installs_through_preexec_installer() {
+        super::super::super::path_allow::ipfs_plan_tests::ipfs_probe(true, ipfs_run);
+    }
+
+    fn ipfs_run(plan: landlock_plan::Plan, probe: &Path, mode: &str, path: &Path) -> Option<i32> {
+        use std::os::unix::ffi::OsStrExt;
+        let provider = RuntimeProviderId::Ipfs;
+        let admitted = super::super::super::rights::admit_committed(provider);
+        let prepared = prepare_path_allow(provider, &admitted, plan).unwrap();
+        let args: Vec<_> = [
+            probe.as_os_str().as_bytes(),
+            mode.as_bytes(),
+            path.as_os_str().as_bytes(),
+        ]
+        .into_iter()
+        .map(|s| std::ffi::CString::new(s).unwrap())
+        .collect();
+        let argv = [
+            args[0].as_ptr(),
+            args[1].as_ptr(),
+            args[2].as_ptr(),
+            std::ptr::null(),
+        ];
+        let env = [std::ptr::null::<libc::c_char>()];
+        let report = std::fs::File::open("/dev/null").unwrap();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if unsafe { install(&prepared, report.as_raw_fd(), -1) }.is_err() {
+                unsafe { libc::_exit(91) };
+            }
+            unsafe {
+                libc::execve(args[0].as_ptr(), argv.as_ptr(), env.as_ptr());
+                libc::_exit(110)
+            };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status), "IPFS wait status {status}");
+        Some(libc::WEXITSTATUS(status))
+    }
+
     /// `libc::sock_filter` has no `PartialEq` in libc 0.2.189, so the Linux
     /// target compares the four instruction fields.
     fn sock_words(filters: &[libc::sock_filter]) -> Vec<(u16, u8, u8, u32)> {

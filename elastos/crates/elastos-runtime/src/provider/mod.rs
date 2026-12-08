@@ -52,6 +52,17 @@ mod os_entry;
     )
 ))]
 mod path_allow;
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+pub use path_allow::{render_ipfs_plan, IpfsPlan, IpfsPlanInput};
 mod registry;
 #[cfg(unix)]
 mod rights;

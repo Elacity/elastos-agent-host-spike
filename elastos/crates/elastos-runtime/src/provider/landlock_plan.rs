@@ -1354,7 +1354,7 @@ mod tests {
     #[test]
     fn ioctl_in_a_seccomp_list_requires_abi_5() {
         use super::super::seccomp_list::AuditArch;
-        for provider in [Did, Wallet, Model, Localhost, Object, Chain] {
+        for provider in [Did, Wallet, Model, Localhost, Object, Chain, Ipfs] {
             let admitted = if matches!(provider, Did | Wallet | Model) {
                 super::super::rights::admit_committed(provider)
             } else {
@@ -1685,7 +1685,7 @@ mod tests {
         use RuntimeProviderId::*;
         let uid = unsafe { libc::geteuid() };
         assert_eq!(TRUSTED_LOADER_UID, 0);
-        let providers = [Did, Wallet, Model, Localhost, Object, Chain];
+        let providers = [Did, Wallet, Model, Localhost, Object, Chain, Ipfs];
         for arch in [LoaderArch::X86_64, LoaderArch::Aarch64] {
             for provider in providers {
                 let debian = tempfile::tempdir().unwrap();
@@ -1953,7 +1953,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use RuntimeProviderId::*;
         let uid = unsafe { libc::geteuid() };
-        let providers = [Did, Wallet, Model, Localhost, Object, Chain];
+        let providers = [Did, Wallet, Model, Localhost, Object, Chain, Ipfs];
         let optional = [
             "libm.so.6",
             "libpthread.so.0",

@@ -344,6 +344,118 @@ pub(super) struct DeclaredRoot {
     pub write: bool,
 }
 
+/// Inputs selected from the provider's Kubo configuration, before startup.
+/// A gateway selects the private store; the public store has only a local API.
+pub struct IpfsPlanInput {
+    pub data_dir: PathBuf,
+    pub repository: PathBuf,
+    pub kubo: PathBuf,
+    pub api_port: u16,
+    pub gateway_port: Option<u16>,
+}
+
+/// Declaration only. Linux installation proves files and syscalls, with sockets
+/// denied. Slice 8 owns loopback netns, coord-file relocation, public swarm policy,
+/// preselected ports (startup currently binds port zero), staging and idle signals.
+pub struct IpfsPlan {
+    pub(super) confinement: HelperConfinement,
+    pub(super) plan: super::landlock_plan::Plan,
+    pub tcp_listen: Vec<u16>,
+    pub tcp_connect: Vec<u16>,
+}
+impl IpfsPlan {
+    pub fn profile(&self) -> &str {
+        &self.confinement.seatbelt
+    }
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.plan.rules.iter().map(|r| r.1.as_path())
+    }
+}
+
+/// Compose the real repo tree (config, config.elastos-tmp, datastore and locks),
+/// exact Kubo executable and devices. macOS also grants the three coord literals;
+/// Linux keeps their parent closed until slice 8 moves them into a separate root.
+pub fn render_ipfs_plan(
+    input: &IpfsPlanInput,
+    authority: &elastos_common::ProviderAuthority,
+    executable: &Path,
+    landlock_abi: u32,
+) -> Result<IpfsPlan, String> {
+    let provider = RuntimeProviderId::Ipfs;
+    let admitted = super::rights::check_rights_against_runtime_templates(
+        provider,
+        authority,
+        super::rights_table::RIGHTS,
+    )?;
+    if !admitted.admits("storage")
+        || !admitted.admits("bound-executable")
+        || input.api_port == 0
+        || input.gateway_port == Some(0)
+        || input.gateway_port == Some(input.api_port)
+    {
+        return Err(
+            "IPFS plan requires storage, bound-executable and distinct nonzero ports".into(),
+        );
+    }
+    let data = std::fs::canonicalize(&input.data_dir).map_err(|e| e.to_string())?;
+    let stem = if input.gateway_port.is_some() {
+        "ipfs"
+    } else {
+        "ipfs-public"
+    };
+    if input.repository != data.join(format!("{stem}-repo")) {
+        return Err("IPFS plan requires the selected store's exact repository".into());
+    }
+    let mut tcp_listen = vec![input.api_port];
+    tcp_listen.extend(input.gateway_port);
+    let bindings = super::child::Declared {
+        helpers: vec![input.kubo.clone()],
+        tcp_connect: if cfg!(target_os = "macos") {
+            vec![input.api_port]
+        } else {
+            Vec::new()
+        },
+        tcp_listen: if cfg!(target_os = "macos") {
+            tcp_listen.clone()
+        } else {
+            Vec::new()
+        },
+    };
+    let roots = [DeclaredRoot {
+        param: "Repository",
+        path: input.repository.clone(),
+        write: true,
+    }];
+    let (mut confinement, plan) = render_declared_with_helpers_and_plan(
+        provider,
+        &admitted,
+        &data,
+        &roots,
+        executable,
+        landlock_abi,
+        &bindings,
+    )?;
+    for suffix in ["coords.json", "coords.tmp", "startup.lock"] {
+        let path = data.join(format!("{stem}-{suffix}"));
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+            return Err("IPFS plan refuses a non-file coordination path".into());
+        }
+        if cfg!(target_os = "macos") {
+            let i = confinement.metadata.len();
+            confinement.seatbelt.push_str(&format!(
+                "(allow file-read* file-write* (literal (param \"META_{i}\")))\n"
+            ));
+            confinement.metadata.push(path);
+        }
+    }
+    Ok(IpfsPlan {
+        confinement,
+        plan,
+        tcp_listen,
+        tcp_connect: vec![input.api_port],
+    })
+}
+
 pub(super) fn render_with_plan(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
@@ -351,15 +463,7 @@ pub(super) fn render_with_plan(
     executable: &Path,
     landlock_abi: u32,
 ) -> Result<(HelperConfinement, super::landlock_plan::Plan), String> {
-    render_declared_with_helpers_and_plan(
-        provider,
-        admitted,
-        data_dir,
-        &[],
-        executable,
-        landlock_abi,
-        &super::child::Declared::default(),
-    )
+    render_declared_with_plan(provider, admitted, data_dir, &[], executable, landlock_abi)
 }
 
 /// Compose checked roots and exact helper bindings before either OS installs the plan.
@@ -373,7 +477,7 @@ pub(super) fn render_declared_with_helpers_and_plan(
     bindings: &super::child::Declared,
 ) -> Result<(HelperConfinement, super::landlock_plan::Plan), String> {
     bindings.check(admitted)?;
-    let data = std::fs::canonicalize(data_dir).map_err(|e| e.to_string())?;
+    let data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     if bindings
         .helpers
         .iter()
@@ -394,10 +498,11 @@ pub(super) fn render_declared_with_helpers_and_plan(
         .push_str(&super::macos_profile::render_declared(
             &bindings.helpers,
             &bindings.tcp_connect,
+            &bindings.tcp_listen,
         ));
     for path in declared
         .iter()
-        .filter(|_| admitted.admits("storage"))
+        .filter(|_| admitted.admits("storage") && !bindings.helpers.is_empty())
         .map(|r| &r.path)
         .chain(bindings.helpers.iter())
     {
@@ -1623,4 +1728,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "tests/ipfs_plan.rs"]
-mod ipfs_plan_tests;
+pub(super) mod ipfs_plan_tests;

@@ -143,7 +143,8 @@ impl RuntimeProviderId {
             Self::Localhost => "munmap readlink rmdir set_tid_address stat lstat",
             Self::Object => "flock getpid munmap readlink rename renameat rmdir set_tid_address stat lstat",
             Self::Chain => "connect recvfrom sendmmsg epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit munmap rseq rt_sigprocmask rename renameat set_tid_address stat lstat",
-            Self::Did | Self::BundleProvider | Self::Wallet | Self::Model | Self::Ipfs => "",
+            Self::Ipfs => "munmap set_tid_address stat lstat rename renameat flock getpid rt_sigprocmask rseq exit pipe2 dup2 dup3 waitid",
+            Self::Did | Self::BundleProvider | Self::Wallet | Self::Model => "",
         }
     }
 }

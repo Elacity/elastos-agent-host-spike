@@ -23,7 +23,7 @@ const NUMBERS: &str = concat!(
     "clone:56:220 clone3:435:435 ",
     // Linux probe rows. The measured x86-only dup2, getpgrp, and readlink
     // have no AArch64 syscall or libc::SYS_* constant; '-' excludes each there.
-    "accept4:288:242 bind:49:200 connect:42:203 dup2:33:- getpgrp:111:- getpid:39:172 getsockopt:55:209 kill:62:129 listen:50:201 pipe2:293:59 readlink:89:- recvfrom:45:207 rt_sigprocmask:14:135 sendto:44:206 setpgid:109:154 socket:41:198 waitid:247:95 ",
+    "accept4:288:242 bind:49:200 connect:42:203 dup2:33:- dup3:292:24 getpgrp:111:- getpid:39:172 getsockopt:55:209 kill:62:129 listen:50:201 pipe2:293:59 readlink:89:- recvfrom:45:207 rt_sigprocmask:14:135 sendto:44:206 setpgid:109:154 socket:41:198 waitid:247:95 ",
     // Chain network stack. `sendmmsg` is glibc DNS; `setsockopt` is argument-checked.
     // `open`, `stat`, and `lstat` are the x86_64 musl 1.2.5 forms of `openat`,
     // `statx`, and `newfstatat`. aarch64 musl has none of those three.
@@ -89,12 +89,17 @@ pub(super) fn program(
     // `open` for the same calls. Did, wallet, and model do not get this row.
     if matches!(
         provider,
-        RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain
+        RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain | RuntimeProviderId::Ipfs
     ) {
         code.extend(musl_open_rule(arch));
     }
     if matches!(provider, RuntimeProviderId::Model) {
         code.extend(measured_argument_rules(arch));
+    } else if matches!(provider, RuntimeProviderId::Ipfs) {
+        let rules = measured_argument_rules(arch);
+        code.extend_from_slice(&rules[0..9]);
+        code.extend_from_slice(&rules[14..42]);
+        code.push(stmt(6, DENY));
     } else if matches!(provider, RuntimeProviderId::Chain) {
         code.extend(chain_argument_rules(arch));
     } else {
@@ -377,6 +382,41 @@ mod tests {
                 let got = interpret(&prog, nr, args, audit);
                 let want = if allow { super::ALLOW } else { super::DENY };
                 assert_eq!(got, want, "{arch:?} {label} returned {got:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn ipfs_filter_runs_on_both_architectures() {
+        let provider = RuntimeProviderId::Ipfs;
+        for arch in [AuditArch::X86_64, AuditArch::Aarch64] {
+            let audit = match arch { AuditArch::X86_64 => 0xc000_003e, AuditArch::Aarch64 => 0xc000_00b7 };
+            let prog = program(provider, &admit_committed(provider), arch);
+            assert!(prog.len() <= 256, "{} instructions", prog.len());
+            eprintln!("IPFS {arch:?}: {} instructions", prog.len());
+            assert_eq!(interpret(&prog, number("clone3", arch).unwrap(), [0; 6], audit), 0x0005_0026);
+            for name in ["stat", "lstat", "open", "rename", "renameat", "dup2"] {
+                if let Some(nr) = number(name, arch) {
+                    assert_eq!(interpret(&prog, nr, [0; 6], audit), super::ALLOW, "{arch:?} {name}");
+                }
+            }
+            for name in ["flock", "munmap", "set_tid_address", "getpid", "rt_sigprocmask", "pipe2", "waitid", "dup3"] {
+                assert_eq!(interpret(&prog, number(name, arch).unwrap(), [0; 6], audit), super::ALLOW, "{arch:?} {name}");
+            }
+            for nr in match arch { AuditArch::X86_64 => [41, 16, 90, 268], AuditArch::Aarch64 => [198, 29, 452, 53] } {
+                assert_eq!(interpret(&prog, nr, [0; 6], audit), super::DENY, "{arch:?} {nr}");
+            }
+            for (name, args, want) in [
+                ("clone", [0x4111, 0, 0, 0, 0, 0], super::ALLOW),
+                ("clone", [0x1000_0011, 0, 0, 0, 0, 0], super::DENY),
+                ("fcntl", [3, 3, 0, 0, 0, 0], super::ALLOW),
+                ("fcntl", [3, 2, 0, 0, 0, 0], super::DENY),
+                ("futex", [0, 0, 0, 0, 0, 0], super::ALLOW),
+                ("futex", [0, 3, 0, 0, 0, 0], super::DENY),
+                ("prlimit64", [0, 0, 0, 0, 0, 0], super::ALLOW),
+                ("prlimit64", [1, 0, 0, 0, 0, 0], super::DENY),
+            ] {
+                assert_eq!(interpret(&prog, number(name, arch).unwrap(), args, audit), want, "{arch:?} {name}");
             }
         }
     }
