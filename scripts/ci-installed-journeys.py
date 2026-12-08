@@ -62,6 +62,31 @@ def private_json(path, value=None):
     return json.loads(encoded)
 
 
+def take_private_json(path):
+    """Consume a validated request before its writer can submit the next one."""
+    try:
+        value = private_json(path)
+    except FileNotFoundError:
+        return None
+    os.unlink(path)
+    return value
+
+
+def handle_two_home_request(control, last, actions, entered, prove):
+    value = take_private_json(control / "request.json")
+    if value is None:
+        return last
+    assert (isinstance(value, dict) and set(value) == {"id", "action"}
+            and type(value["id"]) is int and value["id"] == last + 1
+            and value["action"] in actions)
+    reply = actions[value["action"]]() or {}
+    # The browser exchanges messages after the Homes have their peers back.
+    if value["action"] in entered:
+        prove(entered[value["action"]])
+    private_json(control / "response.json", {"id": value["id"], "status": "passed", **reply})
+    return value["id"]
+
+
 # Error type names that may leave the runner. Any other type name (a class a
 # library or a test made) is saved as "redacted".
 PUBLIC_ERROR_TYPES = {
@@ -744,7 +769,7 @@ class FiniteRuntime:
         return found
 
     def action(self, request):
-        if len(self.actions) >= 16 or set(request) != {"id", "action"} or type(request["id"]) is not int or request["id"] != self.last_action + 1:
+        if not isinstance(request, dict) or len(self.actions) >= 16 or set(request) != {"id", "action"} or type(request["id"]) is not int or request["id"] != self.last_action + 1:
             raise RuntimeError("finite journey stage binding differs")
         action = request["action"]
         if action not in ("engine_running", "engine_stopped", "idle_stopped", "crash_engine"):
@@ -808,14 +833,13 @@ class FiniteRuntime:
             while not self.stop.is_set() and time.monotonic() - self.started < 1800:
                 phase = "census"
                 self.observe_once()
-                path = self.control / "request.json"
-                if path.exists():
-                    phase = "stage_request"
-                    request = private_json(path)
-                    if request.get("id") != self.last_action:
-                        if request.get("action") in ("engine_running", "engine_stopped", "idle_stopped", "crash_engine"):
-                            phase = "stage_" + request["action"]
-                        self.action(request)
+                phase = "stage_request"
+                request = take_private_json(self.control / "request.json")
+                if request is not None:
+                    if isinstance(request, dict) and request.get("action") in ("engine_running", "engine_stopped", "idle_stopped", "crash_engine"):
+                        phase = "stage_" + request["action"]
+                    self.action(request)
+                phase = "census"
                 self.stop.wait(.1)
             if not self.stop.is_set():
                 phase = "deadline"
@@ -1460,13 +1484,12 @@ class RepairRuntime:
         previous, phase = 0, "control_request"
         try:
             while not self.stop.wait(.05):
-                try:
-                    request = private_json(self.control / "request.json")
-                except FileNotFoundError:
+                request = take_private_json(self.control / "request.json")
+                if request is None:
                     continue
-                if request.get("id") == previous:
-                    continue
-                if set(request) != {"id", "action"} or request["id"] != previous + 1 or len(self.record["actions"]) >= 4:
+                if (not isinstance(request, dict) or set(request) != {"id", "action"}
+                        or type(request["id"]) is not int or request["id"] != previous + 1
+                        or len(self.record["actions"]) >= 4):
                     raise RuntimeError("repair journey control binding differs")
                 action = request["action"]
                 if action not in ("engine_running", "engine_stopped", "restart_get") or action in self.record["actions"]:
@@ -2376,17 +2399,7 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
                 if time.monotonic() >= next_census:
                     remember_message_processes(browser, browser_processes, "--two-home-fixture=" + str(control))
                     next_census = time.monotonic() + 1
-                request = control / "request.json"
-                if request.exists():
-                    value = private_json(request)
-                    if value["id"] > last:
-                        assert value["id"] == last + 1 and value["action"] in actions
-                        reply = actions[value["action"]]() or {}
-                        # The browser half exchanges messages only after the Homes have their peers back.
-                        if value["action"] in entered:
-                            prove(entered[value["action"]])
-                        last = value["id"]
-                        private_json(control / "response.json", {"id": last, "status": "passed", **reply})
+                last = handle_two_home_request(control, last, actions, entered, prove)
                 time.sleep(.1)
             observed = json.loads((evidence / "two-home-ui.json").read_text())
             for name, exchange in observed.pop("exchanges", {}).items():
