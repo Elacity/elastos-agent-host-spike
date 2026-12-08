@@ -108,10 +108,61 @@ jobs:
           [[ "$BROWSER_IMAGE_PUBLISHER_DID" == did:key:* && "$BROWSER_IMAGE_PUBLISHER_NODE_ID" =~ ^[0-9a-f]{64}$ ]] \
             || { echo 'Configure the explicit Browser image publisher DID and Carrier node ID' >&2; exit 1; }
 
+
+  universal-components:
+    name: canonical compiled universal components
+    if: github.repository == 'elastos/elastos-runtime'
+    needs: admit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      artifact_name: ${{ steps.build.outputs.artifact_name }}
+      manifest_sha256: ${{ steps.build.outputs.manifest_sha256 }}
+    env:
+      SOURCE_TREE: ${{ needs.admit.outputs.source_tree }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+      - name: prepare native tools
+        run: bash scripts/release-host-prerequisites.sh linux
+      - id: build
+        name: build and bind universal components
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$RUNNER_ENVIRONMENT/$RUNNER_OS/$RUNNER_ARCH" == github-hosted/Linux/X64 ]]
+          [[ "$(git rev-parse HEAD)/$(git rev-parse 'HEAD^{tree}')" == "$SOURCE_COMMIT/$SOURCE_TREE" ]]
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/universal-cargo-target" CARGO_BUILD_BUILD_DIR="$RUNNER_TEMP/universal-cargo-build"
+          [[ ! -e "$CARGO_TARGET_DIR" && ! -L "$CARGO_TARGET_DIR" && ! -e "$CARGO_BUILD_BUILD_DIR" && ! -L "$CARGO_BUILD_BUILD_DIR" ]]
+          trap 'rm -rf "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"' EXIT
+          (cd elastos && cargo build --locked --release -p elastos-server --bin elastos)
+          manifest_sha256=$(python3 -I -S scripts/release-platform-input.py build-universal-components \
+            --runtime "$CARGO_TARGET_DIR/release/elastos" --source-commit "$SOURCE_COMMIT" \
+            --source-tree "$SOURCE_TREE" --output "$RUNNER_TEMP/universal-components")
+          [[ "$manifest_sha256" =~ ^[0-9a-f]{64}$ ]]
+          echo "manifest_sha256=$manifest_sha256" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=universal-components-$SOURCE_COMMIT-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v4
+        with:
+          name: ${{ steps.build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/universal-components/
+          if-no-files-found: error
+          retention-days: 7
+
   mac:
     name: Apple silicon N and N+1
     if: github.repository == 'elastos/elastos-runtime'
-    needs: admit
+    needs: [admit, universal-components]
     runs-on: macos-15
     timeout-minutes: 300
     permissions:
@@ -121,6 +172,7 @@ jobs:
         shell: bash
         working-directory: source
     env:
+      UNIVERSAL_COMPONENTS_SHA256: ${{ needs.universal-components.outputs.manifest_sha256 }}
       SOURCE_TREE: ${{ needs.admit.outputs.source_tree }}
       RELEASE_PLATFORM: aarch64-darwin
       # Cargo and its C dependencies target macOS 11.0, not the runner SDK.
@@ -164,6 +216,11 @@ jobs:
           path: ${{ env.RELEASE_ROOT }}/capacity.json
           if-no-files-found: warn
           retention-days: 7
+      - name: download canonical universal components
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: ${{ needs.universal-components.outputs.artifact_name }}
+          path: ${{ runner.temp }}/universal-components
       - name: build N, then N+1 with N's support, each in fresh Cargo directories
         timeout-minutes: 240
         env:
@@ -185,12 +242,14 @@ jobs:
             read -r name version <<< "$build"
             export CARGO_TARGET_DIR="$RUNNER_TEMP/release-cargo-target" CARGO_BUILD_BUILD_DIR="$RUNNER_TEMP/release-cargo-build"
             [[ ! -e "$CARGO_TARGET_DIR" && ! -L "$CARGO_TARGET_DIR" && ! -e "$CARGO_BUILD_BUILD_DIR" && ! -L "$CARGO_BUILD_BUILD_DIR" ]]
+            universal=()
+            [[ "$name" != N ]] || universal=(--universal-components "$RUNNER_TEMP/universal-components" --universal-components-sha256 "$UNIVERSAL_COMPONENTS_SHA256")
             reuse=()
             [[ "$name" == N ]] || reuse=(--reuse-support "$inputs/N")
             image=()
             [[ "$name" != N ]] || image=(--browser-vm-image-cid "$BROWSER_IMAGE_CID" --browser-vm-image-sha256 "$BROWSER_IMAGE_SHA256" --browser-vm-image-size "$BROWSER_IMAGE_SIZE")
             HOME="$RELEASE_ROOT/home" scripts/prepare-release-platform.sh \
-              --version "$version" --output "$inputs/$name" ${reuse[@]+"${reuse[@]}"} ${image[@]+"${image[@]}"}
+              --version "$version" --output "$inputs/$name" ${reuse[@]+"${reuse[@]}"} ${image[@]+"${image[@]}"} ${universal[@]+"${universal[@]}"}
             python3 -I -S scripts/release-platform-input.py verify "$inputs/$name" > /dev/null
             rm -rf "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"
           done
@@ -388,7 +447,7 @@ jobs:
   linux:
     name: ${{ matrix.platform }} N and N+1
     if: github.repository == 'elastos/elastos-runtime'
-    needs: [admit, engine-llama-arm64, engine-llama-amd64]
+    needs: [admit, engine-llama-arm64, engine-llama-amd64, universal-components]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     permissions:
@@ -410,6 +469,7 @@ jobs:
         shell: bash
         working-directory: source
     env:
+      UNIVERSAL_COMPONENTS_SHA256: ${{ needs.universal-components.outputs.manifest_sha256 }}
       SOURCE_TREE: ${{ needs.admit.outputs.source_tree }}
       RELEASE_PLATFORM: ${{ matrix.platform }}
       RELEASE_ARCH: ${{ matrix.arch }}
@@ -449,6 +509,11 @@ jobs:
         with:
           name: release-llama-arm64-${{ inputs.source_commit }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/llama-arm64-bundle
+      - name: download canonical universal components
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: ${{ needs.universal-components.outputs.artifact_name }}
+          path: ${{ runner.temp }}/universal-components
       - name: build N, then N+1 with N's support, each in fresh Cargo directories
         timeout-minutes: 240
         env:
@@ -472,6 +537,8 @@ jobs:
             read -r name version <<< "$build"
             export CARGO_TARGET_DIR="$RUNNER_TEMP/release-cargo-target" CARGO_BUILD_BUILD_DIR="$RUNNER_TEMP/release-cargo-build"
             [[ ! -e "$CARGO_TARGET_DIR" && ! -L "$CARGO_TARGET_DIR" && ! -e "$CARGO_BUILD_BUILD_DIR" && ! -L "$CARGO_BUILD_BUILD_DIR" ]]
+            universal=()
+            [[ "$name" != N ]] || universal=(--universal-components "$RUNNER_TEMP/universal-components" --universal-components-sha256 "$UNIVERSAL_COMPONENTS_SHA256")
             reuse=()
             [[ "$name" == N ]] || reuse=(--reuse-support "$inputs/N")
             # ARM64 Linux (Jetson) and the Mac ship the same admitted guest
@@ -480,7 +547,7 @@ jobs:
             [[ "$name" != N || "$RELEASE_PLATFORM" != aarch64-linux ]] \
               || image=(--browser-vm-image-cid "$BROWSER_IMAGE_CID" --browser-vm-image-sha256 "$BROWSER_IMAGE_SHA256" --browser-vm-image-size "$BROWSER_IMAGE_SIZE")
             HOME="$RELEASE_ROOT/home" scripts/prepare-release-platform.sh \
-              --version "$version" --output "$inputs/$name" ${reuse[@]+"${reuse[@]}"} ${image[@]+"${image[@]}"}
+              --version "$version" --output "$inputs/$name" ${reuse[@]+"${reuse[@]}"} ${image[@]+"${image[@]}"} ${universal[@]+"${universal[@]}"}
             python3 -I -S scripts/release-platform-input.py verify "$inputs/$name" > /dev/null
             rm -rf "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"
           done

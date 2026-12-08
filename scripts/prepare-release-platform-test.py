@@ -264,7 +264,8 @@ class PrepareWorkerTest(unittest.TestCase):
                     "name": name, "role": "viewer", "type": "wasm",
                     "runtime_abi": "elastos.component/v1", "execution": "component",
                     "bus_contract": "elastos:bus@2.0.0",
-                    "entrypoint": "documents.component.wasm", "icon": "icons"}))
+                    "entrypoint": "documents.component.wasm", "icon": "icons",
+                    "wit_world_sha256": hashlib.sha256(b"fixture world").hexdigest()}))
                 (capsule / "icons").mkdir()
                 for size in (32, 64, 128, 256):
                     (capsule / "icons" / f"icon-{size}.png").write_bytes(b"fixture icon")
@@ -514,11 +515,11 @@ class PrepareWorkerTest(unittest.TestCase):
             result = self.command(*command, env=fixture_git.fixture_git_env(self.root))
             self.assertEqual(result.returncode, 0, result.stderr)
 
-    def prepare(self, name="prepared", env=None, version="0.7.1", reuse_support=None):
+    def prepare(self, name="prepared", env=None, version="0.7.1", reuse_support=None, extra=()):
         output = self.root / name
         reuse = ["--reuse-support", str(reuse_support)] if reuse_support is not None else []
         result = self.command("/bin/bash", "scripts/prepare-release-platform.sh",
-                              "--version", version, "--output", str(output), *reuse, env=env)
+                              "--version", version, "--output", str(output), *reuse, *extra, env=env)
         self.assertEqual(list(self.root.glob(".release-platform.*")), [], "temporary sibling leaked")
         return output, result
 
@@ -814,6 +815,61 @@ class PrepareWorkerTest(unittest.TestCase):
         output, result = self.prepare()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((output / "platform-input.json").is_file())
+
+    def universal_fixture(self):
+        spec = importlib.util.spec_from_file_location("fixture_inputs", self.repo / "scripts/release-platform-input.py")
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        commit = self.command("git", "rev-parse", "HEAD").stdout.strip()
+        tree = self.command("git", "rev-parse", "HEAD^{tree}").stdout.strip()
+        with patch.object(module, "SOURCE_ROOT", self.repo):
+            source = module.source_identity(commit, tree, env=self.env)
+            components = module.discover_universal_components()
+        root = self.root / "canonical"
+        binary = root / "documents/documents.component.wasm"
+        binary.parent.mkdir(parents=True)
+        payload = b"\x00asm\x0d\x00\x01\x00canonical-worker"
+        binary.write_bytes(payload)
+        components["documents"].update(size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+        manifest = root / "universal-components.json"
+        manifest.write_text(json.dumps({"schema": module.UNIVERSAL_SCHEMA, "source": source,
+            "rustc": self.command("rustc", "--version").stdout.strip(), "host": "Linux/x86_64", "components": components}))
+        return root, hashlib.sha256(manifest.read_bytes()).hexdigest(), payload
+
+    def test_canonical_documents_skip_builder_and_reuse_exact_archive(self):
+        builder = self.repo / "scripts/mock-build-capsule"
+        builder.write_text("#!/bin/sh\nexit 93\n")
+        self.commit("refuse local component rebuild")
+        canonical, digest, payload = self.universal_fixture()
+        output, result = self.prepare(extra=("--universal-components", os.path.relpath(canonical, self.repo),
+                                             "--universal-components-sha256", digest))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(output / "artifacts/documents.tar.gz") as archive:
+            self.assertEqual(archive.extractfile("documents/documents.component.wasm").read(), payload)
+        updated, result = self.prepare("updated", version="0.7.2", reuse_support=output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((updated / "artifacts/documents.tar.gz").read_bytes(),
+                         (output / "artifacts/documents.tar.gz").read_bytes())
+
+    def test_canonical_flags_and_tamper_refused_before_cargo(self):
+        canonical, digest, _ = self.universal_fixture()
+        for i, extra in enumerate((
+            ("--universal-components", str(canonical)),
+            ("--universal-components-sha256", digest),
+            ("--universal-components", str(canonical), "--universal-components-sha256", digest,
+             "--reuse-support", str(self.root / "absent")),
+            ("--universal-components", str(canonical), "--universal-components-sha256", hashlib.sha256(b"bad").hexdigest()),
+        )):
+            output, result = self.prepare(name="refused-" + str(i), extra=extra)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(output.exists())
+            self.assertFalse((self.root / "cargo.log").exists())
+
+    def test_ambient_canonical_directory_is_cleared(self):
+        output, result = self.prepare(env={**self.env, "ELASTOS_PREBUILT_UNIVERSAL_COMPONENTS_DIR": str(self.root / "hostile")})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(output / "artifacts/documents.tar.gz") as archive:
+            self.assertEqual(archive.extractfile("documents/documents.component.wasm").read(),
+                             b"\x00asm\x0d\x00\x01\x00fixture")
 
     def test_success_uses_real_packaging_and_receipt(self):
         output, result = self.prepare()

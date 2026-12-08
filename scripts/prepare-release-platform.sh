@@ -2,6 +2,8 @@
 # Prepare unsigned native release inputs. Publishing is a separate operation.
 set -euo pipefail
 
+unset ELASTOS_PREBUILT_UNIVERSAL_COMPONENTS_DIR
+
 CALLER_DIR="$PWD"
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SOURCE_ROOT/scripts/publish-release.sh"
@@ -9,6 +11,7 @@ source "$SOURCE_ROOT/scripts/publish-release.sh"
 usage() {
     cat <<'EOF'
 Usage: scripts/prepare-release-platform.sh --version X.Y.Z --output DIR [--reuse-support M1_DIR]
+       [--universal-components DIR --universal-components-sha256 HEX]
        [--browser-vm-image PATH --browser-vm-image-sha256 HEX]
        [--browser-vm-image-set DIR]
        [--browser-vm-image-cid CID --browser-vm-image-sha256 HEX --browser-vm-image-size BYTES]
@@ -35,6 +38,8 @@ are verified before Cargo runs; the output records their original receipt.
 EOF
 }
 
+UNIVERSAL_COMPONENTS=""
+UNIVERSAL_COMPONENTS_SHA256=""
 VERSION=""
 OUTPUT=""
 REUSE_SUPPORT=""
@@ -45,9 +50,11 @@ BROWSER_VM_IMAGE_CID=""
 BROWSER_VM_IMAGE_SIZE=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --version|--output|--reuse-support|--browser-vm-image|--browser-vm-image-sha256|--browser-vm-image-set|--browser-vm-image-cid|--browser-vm-image-size)
+        --universal-components|--universal-components-sha256|--version|--output|--reuse-support|--browser-vm-image|--browser-vm-image-sha256|--browser-vm-image-set|--browser-vm-image-cid|--browser-vm-image-size)
             [[ $# -ge 2 && -n "$2" ]] || die "Missing value for $1"
             case "$1" in
+                --universal-components) UNIVERSAL_COMPONENTS="$2" ;;
+                --universal-components-sha256) UNIVERSAL_COMPONENTS_SHA256="$2" ;;
                 --version) VERSION="$2" ;;
                 --output) OUTPUT="$2" ;;
                 --reuse-support) REUSE_SUPPORT="$2" ;;
@@ -64,6 +71,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ -n "$VERSION" && -n "$OUTPUT" ]] || { usage >&2; exit 2; }
+if [[ -n "$UNIVERSAL_COMPONENTS" || -n "$UNIVERSAL_COMPONENTS_SHA256" ]]; then
+    [[ -n "$UNIVERSAL_COMPONENTS" && -n "$UNIVERSAL_COMPONENTS_SHA256" ]] || die "Supply both universal component flags"
+    [[ -z "$REUSE_SUPPORT" ]] || die "--reuse-support retains universal components"
+    UNIVERSAL_COMPONENTS=$(python3 -c 'import os,sys; print(os.path.abspath(os.path.join(sys.argv[1], sys.argv[2])))' "$CALLER_DIR" "$UNIVERSAL_COMPONENTS")
+fi
 for tool in git python3 jq cargo rustc rustup tar; do
     command -v "$tool" >/dev/null 2>&1 || die "Required tool not found: $tool"
 done
@@ -145,6 +157,14 @@ RELEASE_HOST_TMPDIR="${TMPDIR:-}"
 TMPDIR="$WORK_DIR/build"
 mkdir -p "$STAGING/artifacts" "$TMPDIR"
 [[ -z "$(git status --porcelain --untracked-files=normal)" ]] || die "Temporary output must be outside the checkout or ignored by Git"
+
+if [[ -n "$UNIVERSAL_COMPONENTS" ]]; then
+    python3 scripts/release-platform-input.py stage-universal-components \
+        --input "$UNIVERSAL_COMPONENTS" --sha256 "$UNIVERSAL_COMPONENTS_SHA256" \
+        --source-commit "$SOURCE_COMMIT" --source-tree "$SOURCE_TREE" \
+        --output "$WORK_DIR/universal-components"
+    export ELASTOS_PREBUILT_UNIVERSAL_COMPONENTS_DIR="$WORK_DIR/universal-components"
+fi
 
 # Reuse qualified bytes or resolve native support through the integrity checker.
 REUSE_SUPPORT_ARGS=()
