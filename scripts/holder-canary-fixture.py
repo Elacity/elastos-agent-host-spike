@@ -307,7 +307,7 @@ def canonical_publisher_did(value):
     return isinstance(value, str) and re.fullmatch(r"did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}", value) is not None
 
 
-def sign_install(home, data, runtime, environment, preserve_source=False, *, freeze_installed=False):
+def sign_install(home, data, runtime, environment, preserve_source=False, *, freeze_installed=False, bundle_cid_bin=None):
     """Install a release trusted only by this fixture Home; discard its signing key."""
     sources = json.loads((data / "sources.json").read_text()) if preserve_source else None
     selected = None
@@ -355,7 +355,9 @@ def sign_install(home, data, runtime, environment, preserve_source=False, *, fre
                 "components.json differs from source-home installation receipt"
         else:
             fixture = fixture_records_module()
-            components = fixture.installed(data, component_platform(), fixture.bundle_helper())
+            helper = (fixture.verify_staged_bundle_helper(bundle_cid_bin)
+                      if bundle_cid_bin is not None else fixture.bundle_helper())
+            components = fixture.installed(data, component_platform(), helper)
             capsule_records = fixture.records(components, version, sign)
         release = json.dumps(sign({"capsule_records": capsule_records, "schema": "elastos.release/v1", "version": version, "channel": channel,
             "platforms": {release_platform(): {"binary": descriptor(runtime),
@@ -441,6 +443,7 @@ if __name__ == "__main__":
     signing.add_argument("home", type=Path)
     signing.add_argument("data", type=Path)
     signing.add_argument("runtime", type=Path)
+    signing.add_argument("--bundle-cid-bin", type=Path)
     signing.add_argument("--preserve-source", action="store_true")
     signing.add_argument("--freeze-installed", action="store_true",
                          help="freeze capsules on a disposable launch copy")
@@ -453,6 +456,7 @@ if __name__ == "__main__":
         def environment(home):
             return {**os.environ, "HOME": str(home), "XDG_DATA_HOME": str(args.data.parent)}
         sign_install(args.home.resolve(), args.data.resolve(), args.runtime.resolve(), environment,
-                     preserve_source=args.preserve_source, freeze_installed=args.freeze_installed)
+                     preserve_source=args.preserve_source, freeze_installed=args.freeze_installed,
+                     bundle_cid_bin=args.bundle_cid_bin)
     else:
         restrict_components(args.data.resolve(), args.published.resolve(), args.names)

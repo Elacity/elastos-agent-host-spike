@@ -89,6 +89,89 @@ class TwoHomeReceiptTests(unittest.TestCase):
             self.assertEqual(len(removed), 1)
             self.assertFalse(removed[0].exists())
 
+    def test_matrix_stages_once_before_unshare_and_cleans_after_all_arrangements(self):
+        import shutil
+        import types
+        function = JOURNEY['two_home_message_matrix']
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                checkout, operator = base/'checkout', base/'operator'
+                checkout.mkdir()
+                operator.mkdir()
+                (checkout/'carrier-relay-spki-sha256.txt').write_text('original pin\n')
+                calls, staged = [], []
+                def stage_helper(cleanup, *, parent):
+                    self.assertIn('install', calls)
+                    self.assertNotIn('unshare', calls)
+                    self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
+                    folder = parent/'helper'
+                    folder.mkdir(mode=0o700)
+                    path = folder/'bundle-cid'
+                    path.write_bytes(b'helper')
+                    staged.append(path)
+                    cleanup(shutil.rmtree, folder)
+                    return path
+                module = types.SimpleNamespace(bundle_helper=mock.Mock(side_effect=stage_helper))
+                spec = types.SimpleNamespace(loader=types.SimpleNamespace(exec_module=lambda _: None))
+                importer = types.SimpleNamespace(util=types.SimpleNamespace(
+                    spec_from_file_location=lambda *_: spec, module_from_spec=lambda _: module))
+                helpers = {'require_disk_space':lambda *_: {},
+                           'installed_message_identity':lambda *_: self.identity(),
+                           'two_home_receipt_valid':lambda *_: True}
+                def remove(path):
+                    self.assertFalse(staged[0].exists())
+                    shutil.rmtree(path)
+                helpers['remove_message_fixture'] = remove
+                def run(command, **kwargs):
+                    if command[0] == 'openssl':
+                        Path(command[command.index('-keyout')+1]).write_bytes(b'test key')
+                    elif 'scripts/install-source-home-runtime.py' in command:
+                        calls.append('install')
+                    elif command[0] == 'unshare':
+                        calls.append('unshare')
+                        self.assertTrue(staged[0].is_file())
+                        self.assertEqual(command[-2:], ['--bundle-cid-bin', str(staged[0])])
+                        if fail:
+                            return subprocess.CompletedProcess(command, 1)
+                    return subprocess.CompletedProcess(command, 0)
+                with mock.patch.dict(function.__globals__, {
+                        'runpy':types.SimpleNamespace(run_path=lambda _: helpers), 'importlib':importer,
+                        'certificate_spki_sha256':lambda _: 'a'*64, 'prepare_assets':lambda *_: None,
+                        'stage_runtime_input':lambda *args: args[1],
+                        'require_message_receipt':lambda _: {'relay_selection':'compiled_release_default'}}), \
+                     mock.patch.object(Path, 'cwd', return_value=checkout), \
+                     mock.patch.object(Path, 'home', return_value=operator), \
+                     mock.patch.object(JOURNEY['subprocess'], 'run', side_effect=run), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, 'installed message journey failed: two-nat'):
+                            function([], platform='linux')
+                    else:
+                        function([], platform='linux')
+                module.bundle_helper.assert_called_once()
+                self.assertEqual(calls.count('unshare'), 1 if fail else 4)
+                self.assertFalse(staged[0].exists())
+                self.assertEqual((checkout/'carrier-relay-spki-sha256.txt').read_text(), 'original pin\n')
+
+    def test_two_home_stage_forwards_the_pre_staged_helper(self):
+        function = JOURNEY['two_home_messages']
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base/'home'
+            data = home/'data'
+            data.mkdir(parents=True)
+            build = JOURNEY['InstalledBuild']('home', home, data, home, self.identity())
+            helper = base/'staged/bundle-cid'
+            sign = mock.Mock(side_effect=RuntimeError('stop at signing'))
+            with mock.patch.dict(JOURNEY['sign_fixture_install'].__globals__, {
+                    'require_disk_space':lambda *_: {}, 'fresh_fixture':lambda *_args, **_kw: data,
+                    'installed_message_identity':lambda *_: self.identity(), 'sign_fixture_install':sign,
+                    'finish_message_fixture':lambda *_: None}):
+                with self.assertRaisesRegex(RuntimeError, 'stop at signing'):
+                    function(build, base/'evidence', fixture_root=base/'fixture', bundle_cid_bin=helper)
+            self.assertEqual(sign.call_args.kwargs, {'bundle_cid_bin':helper})
+
     def test_missing_matrix_summary_reports_the_journey_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

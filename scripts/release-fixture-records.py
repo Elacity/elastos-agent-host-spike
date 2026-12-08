@@ -21,21 +21,27 @@ def signer():
     return module
 
 
-def stage_bundle_helper(source, cleanup=None):
+def stage_bundle_helper(source, cleanup=None, *, parent=None):
     """Give Cargo output private ownership and modes before signer admission."""
     source = Path(source).resolve(strict=True)
     if not source.is_file():
         raise ValueError("bundle CID helper must be a regular file")
     module = signer()
-    for candidate in (os.environ.get("TMPDIR"), os.environ.get("XDG_RUNTIME_DIR"),
-                      os.environ.get("HOME"), str(Path(__file__).resolve().parent.parent)):
+    candidates = [parent] if parent is not None else (
+        os.environ.get("TMPDIR"), os.environ.get("XDG_RUNTIME_DIR"),
+        os.environ.get("HOME"), str(Path(__file__).resolve().parent.parent))
+    for candidate in candidates:
         if not candidate:
             continue
         try:
             parent = Path(candidate).resolve(strict=True)
-            os.close(module.directory_fd(parent, trusted=True))
-            if parent.stat().st_uid != os.getuid():
-                continue
+            fd = module.directory_fd(parent, trusted=True)
+            try:
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                    continue
+            finally:
+                os.close(fd)
             break
         except (OSError, ValueError):
             continue
@@ -61,7 +67,7 @@ def stage_bundle_helper(source, cleanup=None):
         raise
 
 
-def bundle_helper(cleanup=None):
+def bundle_helper(cleanup=None, *, parent=None):
     """Compile the source helper, including when only Runtime was built by CI."""
     root = Path(__file__).resolve().parent.parent
     result = subprocess.run(["cargo", "build", "--offline", "--locked", "-p", "elastos-bundle-identity",
@@ -70,7 +76,53 @@ def bundle_helper(cleanup=None):
     artifacts = [json.loads(line) for line in result.stdout.splitlines()]
     binary, = [item["executable"] for item in artifacts if item.get("reason") == "compiler-artifact"
                and item.get("target", {}).get("name") == "bundle-cid" and item.get("executable")]
-    return stage_bundle_helper(binary, cleanup=cleanup)
+    return stage_bundle_helper(binary, cleanup=cleanup, parent=parent)
+
+
+def verify_staged_bundle_helper(path):
+    """Admit a helper staged before entering the journey's mapped-root namespace.
+
+    Host root may be unmapped on ancestors. The private staging directory and
+    executable remain owned by the mapped runner, with the original protection.
+    This fixture verifier does not change the production signer's trust rule.
+    """
+    path = Path(path)
+    if not path.is_absolute() or path != path.resolve(strict=True):
+        raise ValueError("canonical absolute helper path required")
+    overflow = None
+    if sys.platform == "linux" and os.getuid() == 0:
+        mappings = [tuple(map(int, row.split()))
+                    for row in Path("/proc/self/uid_map").read_text().splitlines()]
+        if (mappings and all(len(row) == 3 and row[2] > 0 for row in mappings)
+                and not any(host == 0 for _, host, _ in mappings)):
+            overflow = int(Path("/proc/sys/kernel/overflowuid").read_text())
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        current = Path("/")
+        for part in (*path.parent.parts[1:], None):
+            info = os.fstat(fd)
+            private = current == path.parent
+            owners = (os.getuid(),) if private else (0, os.getuid(), overflow)
+            if (info.st_uid not in owners or info.st_mode & 0o022
+                    or (private and stat.S_IMODE(info.st_mode) != 0o700)):
+                raise ValueError("protected staged helper directory required")
+            if part is not None:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                current /= part
+        helper_fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            info = os.fstat(helper_fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != os.getuid() or info.st_mode & 0o022
+                    or not info.st_mode & 0o100):
+                raise ValueError("owned, protected executable helper required")
+        finally:
+            os.close(helper_fd)
+    finally:
+        os.close(fd)
+    return path
 
 
 def bind(manifest, read_artifact, helper):

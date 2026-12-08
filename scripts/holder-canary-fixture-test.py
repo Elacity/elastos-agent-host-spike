@@ -573,6 +573,29 @@ class HolderFixtureTests(unittest.TestCase):
         with patch.object(subprocess, "run") as run:
             journey["sign_fixture_install"](Path("/fixture"), Path("/fixture/data"))
         self.assertIn("--freeze-installed", run.call_args.args[0])
+        self.assertNotIn("--bundle-cid-bin", run.call_args.args[0])
+        with patch.object(subprocess, "run") as run:
+            journey["sign_fixture_install"](Path("/fixture"), Path("/fixture/data"),
+                                             bundle_cid_bin=Path("/private/bundle-cid"))
+        self.assertEqual(run.call_args.args[0][-2:], ["--bundle-cid-bin", "/private/bundle-cid"])
+
+    def test_sign_install_uses_explicit_verified_helper(self):
+        module = fixture.fixture_records_module()
+        helper = Path("/fixture/staged/bundle-cid")
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            data = home / "data"
+            data.mkdir()
+            (data / "components.json").write_text('{"external": {}}')
+            (home / "runtime").write_bytes(b"runtime")
+            with patch.object(fixture.subprocess, "run", side_effect=self._sign_reply), \
+                 patch.object(module, "verify_staged_bundle_helper", return_value=helper) as verify, \
+                 patch.object(module, "bundle_helper", side_effect=AssertionError("already staged")), \
+                 patch.object(module, "installed", return_value={"external": {}}) as installed:
+                fixture.sign_install(home, data, home / "runtime", lambda _: {}, bundle_cid_bin=helper)
+            verify.assert_called_once_with(helper)
+            self.assertEqual(installed.call_args.args[2], helper)
+            self.assertFalse((data / ".ci-publisher.key").exists())
 
     def test_sign_install_binds_installed_files_and_removes_key(self):
         with tempfile.TemporaryDirectory() as directory:

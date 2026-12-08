@@ -31,6 +31,117 @@ class FixtureRecordsTests(unittest.TestCase):
         self.assertTrue(Path(source).is_file(), "build bundle-cid before running this suite")
         return fixture.stage_bundle_helper(source, cleanup=self.addCleanup)
 
+    def test_explicit_parent_has_no_environment_fallback(self):
+        source = self.real_helper()
+        with tempfile.TemporaryDirectory(dir=source.parent) as directory:
+            parent = Path(directory)
+            staged = fixture.stage_bundle_helper(source, cleanup=self.addCleanup, parent=parent)
+            self.assertEqual(staged.parent.parent, parent)
+            self.assertEqual(fixture.verify_staged_bundle_helper(staged), staged)
+            for mode in (0o720, 0o702, 0o722):
+                parent.chmod(mode)
+                with self.subTest(mode=oct(mode)), self.assertRaisesRegex(
+                        ValueError, "owned, signer-protected helper parent required"):
+                    fixture.stage_bundle_helper(source, parent=parent)
+            parent.chmod(0o700)
+            with mock.patch.object(fixture.os, "getuid", return_value=os.getuid() + 1):
+                with self.assertRaisesRegex(ValueError, "owned, signer-protected helper parent required"):
+                    fixture.stage_bundle_helper(source, parent=parent)
+            with self.assertRaisesRegex(ValueError, "owned, signer-protected helper parent required"):
+                fixture.stage_bundle_helper(source, parent="")
+
+    def test_unmapped_root_refuses_staging_but_accepts_pre_staged_helper(self):
+        helper = self.real_helper()
+        real_fstat = os.fstat
+        def mapped_stat(fd):
+            info = real_fstat(fd)
+            values = list(info)
+            # Model the runner's single-UID map: root ancestors are unmapped,
+            # while runner-owned files become namespace UID 0.
+            values[4] = 65534 if info.st_ino == Path("/").stat().st_ino else 0
+            return os.stat_result(values)
+        def proc_text(path, *args, **kwargs):
+            return "65534\n" if path.name == "overflowuid" else "0 1001 1\n"
+        with mock.patch.object(fixture.sys, "platform", "linux"), \
+             mock.patch.object(fixture.os, "getuid", return_value=0), \
+             mock.patch.object(fixture.os, "fstat", side_effect=mapped_stat), \
+             mock.patch.object(Path, "read_text", autospec=True, side_effect=proc_text):
+            with self.assertRaisesRegex(ValueError, "owned, signer-protected helper parent required"):
+                fixture.stage_bundle_helper(helper, parent=helper.parent)
+            self.assertEqual(fixture.verify_staged_bundle_helper(helper), helper)
+            for uid_map in ("0 0 4294967295\n", "0 0 1\n"):
+                with mock.patch.object(Path, "read_text", return_value=uid_map):
+                    with self.assertRaises(ValueError):
+                        fixture.verify_staged_bundle_helper(helper)
+            with mock.patch.object(fixture.os, "getuid", return_value=1001):
+                with self.assertRaises(ValueError):
+                    fixture.verify_staged_bundle_helper(helper)
+            with mock.patch.object(fixture.sys, "platform", "darwin"):
+                with self.assertRaises(ValueError):
+                    fixture.verify_staged_bundle_helper(helper)
+
+    def test_namespace_exception_keeps_private_ownership_and_ancestor_modes(self):
+        helper = self.real_helper()
+        real_fstat = os.fstat
+        parent_inode, file_inode = helper.parent.stat().st_ino, helper.stat().st_ino
+        for bad_inode, bad_mode in ((parent_inode, None), (file_inode, None),
+                                     (Path("/").stat().st_ino, 0o022)):
+            opened = set()
+            real_open, real_close = os.open, os.close
+            def track_open(*args, **kwargs):
+                fd = real_open(*args, **kwargs)
+                opened.add(fd)
+                return fd
+            def track_close(fd):
+                opened.remove(fd)
+                real_close(fd)
+            def mapped_stat(fd):
+                info = real_fstat(fd)
+                values = list(info)
+                values[4] = 65534 if info.st_uid == 0 or info.st_ino == bad_inode else 0
+                if info.st_ino == bad_inode and bad_mode is not None:
+                    values[0] |= bad_mode
+                return os.stat_result(values)
+            def proc_text(path, *args, **kwargs):
+                return "65534\n" if path.name == "overflowuid" else "0 1001 1\n"
+            with mock.patch.object(fixture.sys, "platform", "linux"), \
+                 mock.patch.object(fixture.os, "getuid", return_value=0), \
+                 mock.patch.object(fixture.os, "fstat", side_effect=mapped_stat), \
+                 mock.patch.object(fixture.os, "open", side_effect=track_open), \
+                 mock.patch.object(fixture.os, "close", side_effect=track_close), \
+                 mock.patch.object(Path, "read_text", autospec=True, side_effect=proc_text):
+                with self.subTest(inode=bad_inode), self.assertRaises(ValueError):
+                    fixture.verify_staged_bundle_helper(helper)
+            self.assertEqual(opened, set(), "verification must close each opened descriptor")
+
+    def test_staged_helper_refuses_unsafe_paths_and_files(self):
+        helper = self.real_helper()
+        link = helper.with_name("link")
+        link.symlink_to(helper)
+        with self.assertRaises(ValueError):
+            fixture.verify_staged_bundle_helper(link)
+        link.unlink()
+        os.link(helper, link)
+        with self.assertRaises(ValueError):
+            fixture.verify_staged_bundle_helper(helper)
+        link.unlink()
+        for target, modes in ((helper.parent, (0o750, 0o720, 0o702)),
+                              (helper, (0o520, 0o502, 0o400))):
+            original = stat.S_IMODE(target.stat().st_mode)
+            try:
+                for mode in modes:
+                    target.chmod(mode)
+                    with self.subTest(target=target.name, mode=oct(mode)), self.assertRaises(ValueError):
+                        fixture.verify_staged_bundle_helper(helper)
+            finally:
+                target.chmod(original)
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            unsafe = Path(directory).resolve() / "helper"
+            unsafe.write_bytes(b"helper")
+            unsafe.chmod(0o500)
+            with self.assertRaises(ValueError):
+                fixture.verify_staged_bundle_helper(unsafe)
+
     def test_cargo_helper_is_staged_before_trusted_binding(self):
         source = self.real_helper()
         # Keep the hostile original under protected ancestors, so each refusal
