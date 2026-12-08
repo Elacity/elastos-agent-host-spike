@@ -102,6 +102,7 @@ bus_wit() {
 
 release() {
   node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-two-home.test.mjs
+  python3 scripts/holder-canary-fixture-test.py
   python3 scripts/ci-release-policy-test.py
   python3 scripts/ci-installed-app-paths-test.py
   python3 scripts/ci-archive-viewer-paths-test.py

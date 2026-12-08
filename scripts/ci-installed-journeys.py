@@ -1262,7 +1262,7 @@ def serve_as_seed(data):
 def sign_fixture_install(home, data):
     """Bind this journey's final component bytes to its disposable publisher."""
     subprocess.run([sys.executable, str(Path(__file__).with_name("holder-canary-fixture.py")),
-                    "sign-install", str(home), str(data), str(data / "bin/elastos")],
+                    "sign-install", str(home), str(data), str(data / "bin/elastos"), "--freeze-installed"],
                    check=True, timeout=60)
 
 

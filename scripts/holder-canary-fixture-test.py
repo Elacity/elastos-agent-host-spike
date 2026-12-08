@@ -297,6 +297,145 @@ class HolderFixtureTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "services has a blank catalogue checksum"):
                     fixture.prepare_installed_components(data)
 
+    def _receipt_fixture(self, home):
+        data = home / "data"
+        data.mkdir()
+        self._source_services(data, {"checksum": "", "install_path": "capsules/services"},
+                              capsules={"services": {"cid": "", "sha256": ""}})
+        (data / "capsules/services/.elastos-cid").write_text("source marker\n")
+        (data / "receipts").mkdir()
+        (data / "receipts/source-home-installation.json").write_text(json.dumps({
+            "components_sha256": "sha256:" + fixture.sha(data / "components.json")}))
+        runtime = home / "elastos"
+        runtime.write_bytes(b"runtime")
+        return data, runtime
+
+    def _sign_reply(self, argv, **kwargs):
+        if argv[1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, stdout="elastos 2.0.1\n")
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({
+            "signature": "fixture-signature", "signer_did": CANONICAL_SIGNER_DID}).encode())
+
+    def test_receipt_bound_signing_preserves_source_home(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            data, runtime = self._receipt_fixture(home)
+            before = {p.relative_to(data): p.read_bytes() for p in data.rglob("*") if p.is_file()}
+            with patch.object(fixture.subprocess, "run", side_effect=self._sign_reply), \
+                 patch.object(fixture, "component_platform", return_value="linux-amd64"):
+                fixture.sign_install(home, data, runtime, lambda path: {})
+            for path, contents in before.items():
+                self.assertEqual((data / path).read_bytes(), contents, str(path))
+            self.assertFalse((data / "capsules/.archives").exists())
+            self.assertEqual(sorted(p.name for p in (data / "capsules/services").iterdir()),
+                             [".elastos-cid", "capsule.json"])
+            release = json.loads((data / "ElastOS/SystemServices/Publisher/release.json").read_text())
+            self.assertEqual(release["payload"]["capsule_records"], [])
+            self.assertFalse((data / ".ci-publisher.key").exists())
+
+    def test_receipt_bound_signing_rejects_invalid_receipt(self):
+        for case in ("drift", "symlink", "broken_symlink", "malformed", "shape", "digest", "directory", "unreadable"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                data, runtime = self._receipt_fixture(home)
+                receipt = data / "receipts/source-home-installation.json"
+                if case == "drift":
+                    (data / "components.json").write_text('{"external": {}}')
+                elif case in ("symlink", "broken_symlink"):
+                    target = data / "receipt-target"
+                    if case == "symlink":
+                        target.write_bytes(receipt.read_bytes())
+                    receipt.unlink()
+                    receipt.symlink_to(target)
+                elif case == "directory":
+                    receipt.unlink()
+                    receipt.mkdir()
+                elif case in ("malformed", "shape", "digest"):
+                    receipt.write_text({"malformed": "{", "shape": "[]",
+                                        "digest": '{"components_sha256": "sha256:bad"}'}[case])
+                original_read = Path.read_text
+                def read(path, *args, **kwargs):
+                    if case == "unreadable" and path == receipt:
+                        raise PermissionError("receipt unreadable")
+                    return original_read(path, *args, **kwargs)
+                before = (data / "components.json").read_bytes()
+                with patch.object(Path, "read_text", read), \
+                     patch.object(fixture.subprocess, "run", side_effect=self._sign_reply):
+                    with self.assertRaisesRegex(AssertionError, "source-home installation receipt"):
+                        fixture.sign_install(home, data, runtime, lambda path: {})
+                self.assertEqual((data / "components.json").read_bytes(), before)
+                self.assertFalse((data / ".ci-publisher.key").exists())
+                self.assertFalse((data / "ElastOS/SystemServices/Publisher").exists())
+
+    def test_receipt_bound_signing_rejects_manifest_rewrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            data, runtime = self._receipt_fixture(home)
+            binary = data / "helper"
+            binary.write_bytes(b"helper")
+            (data / "components.json").write_text(json.dumps({"external": {"helper": {
+                "install_path": "helper", "platforms": {"linux-amd64": {
+                    "checksum": "sha256:" + "a" * 64, "extract_path": "helper"}}}}}))
+            (data / "receipts/source-home-installation.json").write_text(json.dumps({
+                "components_sha256": "sha256:" + fixture.sha(data / "components.json")}))
+            before = (data / "components.json").read_bytes()
+            with patch.object(fixture, "component_platform", return_value="linux-amd64"):
+                with self.assertRaisesRegex(AssertionError, "receipt forbids changing components.json"):
+                    fixture.sign_install(home, data, runtime, lambda path: {})
+            self.assertEqual((data / "components.json").read_bytes(), before)
+            self.assertFalse((data / ".ci-publisher.key").exists())
+
+    def test_receipt_bound_preparation_preserves_capsule_markers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            data, runtime = self._receipt_fixture(home)
+            manifest = json.loads((data / "components.json").read_text())
+            manifest["external"]["services"]["platforms"]["linux-amd64"].update(
+                checksum="sha256:" + "a" * 64, extract_path="services")
+            (data / "components.json").write_text(json.dumps(manifest))
+            (data / "receipts/source-home-installation.json").write_text(json.dumps({
+                "components_sha256": "sha256:" + fixture.sha(data / "components.json")}))
+            marker = data / "capsules/services/.elastos-artifact-sha256"
+            with patch.object(fixture, "component_platform", return_value="linux-amd64"):
+                with self.assertRaisesRegex(AssertionError, "receipt forbids changing capsule receipts"):
+                    fixture.sign_install(home, data, runtime, lambda path: {})
+            self.assertFalse(marker.exists())
+            self.assertFalse((data / ".ci-publisher.key").exists())
+
+    def test_receipt_is_rechecked_before_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            data, runtime = self._receipt_fixture(home)
+            def changed_during_preparation(*args, **kwargs):
+                (data / "components.json").write_text('{"external": {}}')
+            with patch.object(fixture, "prepare_installed_components", side_effect=changed_during_preparation), \
+                 patch.object(fixture.subprocess, "run", side_effect=self._sign_reply):
+                with self.assertRaisesRegex(AssertionError, "differs from source-home installation receipt"):
+                    fixture.sign_install(home, data, runtime, lambda path: {})
+            self.assertFalse((data / "ElastOS/SystemServices/Publisher").exists())
+            self.assertFalse((data / ".ci-publisher.key").exists())
+
+    def test_disposable_receipt_copy_explicitly_freezes_capsules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            data, runtime = self._receipt_fixture(home)
+            before = (data / "components.json").read_bytes()
+            with patch.object(fixture.subprocess, "run", side_effect=self._sign_reply), \
+                 patch.object(fixture, "component_platform", return_value="linux-amd64"):
+                fixture.sign_install(home, data, runtime, lambda path: {}, freeze_installed=True)
+            self.assertNotEqual((data / "components.json").read_bytes(), before)
+            self.assertTrue((data / "capsules/.archives").is_dir())
+            release = json.loads((data / "ElastOS/SystemServices/Publisher/release.json").read_text())
+            self.assertEqual(len(release["payload"]["capsule_records"]), 1)
+            self.assertFalse((data / ".ci-publisher.key").exists())
+
+    def test_journey_launch_copy_explicitly_freezes_capsules(self):
+        import runpy
+        journey = runpy.run_path(str(Path(__file__).with_name("ci-installed-journeys.py")))
+        with patch.object(subprocess, "run") as run:
+            journey["sign_fixture_install"](Path("/fixture"), Path("/fixture/data"))
+        self.assertIn("--freeze-installed", run.call_args.args[0])
+
     def test_sign_install_binds_installed_files_and_removes_key(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
