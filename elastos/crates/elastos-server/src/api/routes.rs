@@ -267,11 +267,15 @@ pub(crate) async fn resident_enter(
     }
 }
 
+const ENTER_REQUEST_ENVELOPE_BYTES: usize = 1024;
+pub(super) const ENTER_REQUEST_MAX_BYTES: usize =
+    2 * elastos_compute::providers::bus2_ui::MAX_ENTRY_BYTES + ENTER_REQUEST_ENVELOPE_BYTES;
+
 /// Called only after the route has established the entry authority.
 pub(super) async fn read_enter_request(
     request: axum::extract::Request,
 ) -> Result<ResidentEnterRequest, axum::response::Response> {
-    read_bounded_json(request, 17 * 1024).await
+    read_bounded_json(request, ENTER_REQUEST_MAX_BYTES).await
 }
 
 /// Called only after the route has established the press authority.

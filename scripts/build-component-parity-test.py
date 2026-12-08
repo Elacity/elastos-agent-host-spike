@@ -28,8 +28,8 @@ ACCEPTED_DOCUMENTS_APPROVAL = ("AP5 slice 7 on refreshed slice 6: per-host ident
 ACCEPTED_DOCUMENTS_SHA256 = "49d3d6dbbbdd99d44d3588af1fdad15fff3f362fa3986a56de9dd7b5baaa6c70"
 ACCEPTED_DOCUMENTS_BYTES = 130059
 ACCEPTED_DOCUMENTS_REASON = (
-    "Slice 7 changes elastos-bus-v2.wit with a typed entry record and "
-    "capsules/documents to present editable text through that entry; measured "
+    "Slice 7 adds a typed entry record to elastos-bus-v2.wit and updates only "
+    "exhaustive WIT matches in capsules/documents; Documents does not present an entry. Measured "
     "under the staged build with the pinned 1.95.0 toolchain. Workspace staging "
     "keeps local Cargo source identities checkout-relative and binds the staged WIT. "
     "Host independence remains a universal-release gate; complete per-host measurements "

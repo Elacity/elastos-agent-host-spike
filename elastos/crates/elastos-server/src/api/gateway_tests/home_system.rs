@@ -936,6 +936,10 @@ async fn home_press_and_home_frame_share_token_error_status() {
                 "/api/apps/home/press",
                 axum::routing::post(gateway_home_system::home_v2_press),
             )
+            .route(
+                "/api/apps/home/enter",
+                axum::routing::post(gateway_home_system::home_v2_enter),
+            )
             .with_state(test_state(dir.path()));
         for (layer, app) in [
             ("handlers", handlers),
@@ -952,11 +956,14 @@ async fn home_press_and_home_frame_share_token_error_status() {
             for (method, uri) in [
                 ("POST", "/api/apps/home/press"),
                 ("GET", "/api/apps/home/frame?app=documents"),
+                ("POST", "/api/apps/home/enter"),
             ] {
                 let mut request = Request::builder().method(method).uri(uri);
                 *request.headers_mut().unwrap() = headers.clone();
                 let body = if method == "GET" {
                     Body::empty()
+                } else if uri == "/api/apps/home/enter" {
+                    Body::from(r#"{"app":"documents","revision":1,"action":"edit","text":"typed"}"#)
                 } else {
                     Body::from(r#"{"app":"documents","revision":1,"action":"save"}"#)
                 };
@@ -991,8 +998,10 @@ async fn home_press_and_home_frame_share_token_error_status() {
                 }
                 answers.push(answer.into_owned());
             }
-            assert_eq!(statuses[0], statuses[1], "{case}, {layer}");
-            assert_eq!(answers[0], answers[1], "{case}, {layer}");
+            for i in 1..statuses.len() {
+                assert_eq!(statuses[0], statuses[i], "{case}, {layer}, route {i}");
+                assert_eq!(answers[0], answers[i], "{case}, {layer}, route {i}");
+            }
         }
     }
 }
@@ -19786,7 +19795,9 @@ async fn home_enter_refuses_app_guest_and_null_origin_tokens_before_body() {
                     Some("http://localhost:61180"),
                 )
                 .header("content-type", "application/json")
-                .body(Body::from(" ".repeat(17 * 1024 + 1)))
+                .body(Body::from(
+                    " ".repeat(crate::api::routes::ENTER_REQUEST_MAX_BYTES + 1),
+                ))
                 .unwrap(),
             )
             .await
@@ -19939,7 +19950,9 @@ async fn home_enter_runtime_uses_shell_principal_and_refuses_stale_second_and_st
                 .uri("/api/residents/enter")
                 .header("authorization", format!("Bearer {}", shell.token))
                 .header("content-type", "application/json")
-                .body(Body::from(" ".repeat(17 * 1024 + 1)))
+                .body(Body::from(
+                    " ".repeat(crate::api::routes::ENTER_REQUEST_MAX_BYTES + 1),
+                ))
                 .unwrap(),
         )
         .await
@@ -20044,6 +20057,66 @@ async fn enter_fixture(dir: &std::path::Path, principal: &str) -> PressFixture {
         old,
         current,
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_enter_saves_escaped_entry_and_refuses_one_byte_over_max() {
+    use elastos_compute::{providers::bus2_ui::MAX_ENTRY_BYTES, ComputeProvider};
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let PressFixture {
+        runtime,
+        provider,
+        handle,
+        current,
+        ..
+    } = enter_fixture(dir.path(), &owner.principal_id).await;
+    let (api_url, task, _, _, _) = spawn_frame_runtime(runtime, "entry-attach").await;
+    write_frame_coords(dir.path(), &api_url, "entry-attach");
+    let app = gateway_router(test_state(dir.path()));
+    let escaped = "\n\"".repeat(7_999) + "ok";
+    assert_eq!(escaped.len(), 16_000);
+    for (text, expected) in [
+        ("a".repeat(MAX_ENTRY_BYTES + 1), StatusCode::CONFLICT),
+        ("\n".repeat(MAX_ENTRY_BYTES + 1), StatusCode::CONFLICT),
+        (escaped, StatusCode::NO_CONTENT),
+    ] {
+        let body = json!({"app": handle.id.0, "revision": current, "action": "edit", "text": text})
+            .to_string();
+        if expected == StatusCode::NO_CONTENT {
+            assert!(body.len() > 32_000);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                press_request(
+                    "/api/apps/home/enter",
+                    Some(&owner.home_token),
+                    Some("http://localhost:61180"),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let answer = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, expected, "{answer}");
+        if expected == StatusCode::CONFLICT {
+            assert!(answer.contains("the entry is too large"), "{answer}");
+        }
+    }
+    ComputeProvider::stop(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    task.abort();
+    let _ = task.await;
 }
 
 #[cfg(unix)]
@@ -20306,7 +20379,9 @@ async fn home_enter_refuses_oversized_body() {
                 Some("http://localhost:61180"),
             )
             .header("content-type", "application/json")
-            .body(Body::from(" ".repeat(17 * 1024 + 1)))
+            .body(Body::from(
+                " ".repeat(crate::api::routes::ENTER_REQUEST_MAX_BYTES + 1),
+            ))
             .unwrap(),
         )
         .await
