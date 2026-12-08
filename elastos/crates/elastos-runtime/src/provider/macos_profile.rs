@@ -143,7 +143,7 @@ pub(super) fn render_declared(helpers: &[std::path::PathBuf], tcp_connect: &[u16
     )
 ))]
 pub(super) fn render_path_allow_profile(
-    roots: &[&str],
+    roots: &[(&str, bool)],
     metadata_slots: usize,
     chain: bool,
     storage: bool,
@@ -162,20 +162,20 @@ pub(super) fn render_path_allow_profile(
     lines.push(r#"(allow file-read* (literal "/"))"#.to_string());
     lines.push("(allow sysctl-read)".to_string());
     if storage {
-        for name in roots {
+        for (name, write) in roots {
             let plain = name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                 && !name.is_empty();
-            if !plain || *name == "STORAGE_ROOT" || *name == "STORAGE_PARENT" || *name == "identity"
-            {
+            // A root may not take a name a launch parameter already uses.
+            let taken = "STORAGE_ROOT STORAGE_PARENT identity PROVIDER_EXECUTABLE ELASTOS_WALLET";
+            if !plain || taken.split(' ').any(|used| used == *name) || name.starts_with("META_") {
                 return Err(format!(
                     "provider start is refused: {name} cannot be a Seatbelt allow-list parameter"
                 ));
             }
-            // ElastOS/System is read-only. The other roots stay writable.
-            let rights =
-                ["file-read* file-write*", "file-read*"][usize::from(*name == "ElastOS_System")];
+            // A read-only root, such as ElastOS/System, gets read rights only.
+            let rights = ["file-read*", "file-read* file-write*"][usize::from(*write)];
             lines.push(format!("(allow {rights} (subpath (param \"{name}\")))"));
         }
         for index in 0..metadata_slots {
@@ -452,7 +452,8 @@ mod tests {
     ))]
     #[test]
     fn chain_seatbelt_is_the_measured_outbound_set() {
-        let chain = render_path_allow_profile(&["chain-provider"], 0, true, true, true).unwrap();
+        let chain =
+            render_path_allow_profile(&[("chain-provider", true)], 0, true, true, true).unwrap();
         assert_eq!(
             chain,
             "\
@@ -469,7 +470,7 @@ mod tests {
         );
         assert!(!chain.contains("mach-lookup"));
         assert!(!chain.contains("/etc"));
-        let other = render_path_allow_profile(&["ElastOS"], 1, false, true, true).unwrap();
+        let other = render_path_allow_profile(&[("ElastOS", true)], 1, false, true, true).unwrap();
         assert!(!other.contains("network-outbound"));
         assert!(!other.contains("/var"));
         assert!(other.contains("META_0"));

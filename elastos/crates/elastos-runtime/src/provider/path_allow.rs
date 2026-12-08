@@ -27,9 +27,9 @@ pub(crate) struct HelperConfinement {
 }
 
 /// Object file roots. The seatbelt parameter is the first name. The directory
-/// is the second. Seatbelt parameter names cannot contain `/`, so
-/// `ElastOS_System` is the parameter for `ElastOS/System` and `LibraryIndex`
-/// is the parameter for `ElastOS/SystemServices/Library`.
+/// is the second. The third is write access. Seatbelt parameter names cannot
+/// contain `/`, so `ElastOS_System` is the parameter for `ElastOS/System` and
+/// `LibraryIndex` is the parameter for `ElastOS/SystemServices/Library`.
 ///
 /// `Users` and `UsersAI` hold caller-chosen object names and stay writable.
 /// `ElastOS/System` is read-only, including `ElastOS/System/Auth`: the helper
@@ -42,11 +42,11 @@ pub(crate) struct HelperConfinement {
 /// still grants `ElastOS`, so `ElastOS/SystemServices/Wallet` stays inside
 /// that grant on Linux. macOS adds a Seatbelt deny for that wallet directory
 /// after the `ElastOS` allow. The object helper does not grant `ElastOS`.
-const OBJECT_ROOTS: &[(&str, &str)] = &[
-    ("ElastOS_System", "ElastOS/System"),
-    ("Users", "Users"),
-    ("UsersAI", "UsersAI"),
-    ("LibraryIndex", "ElastOS/SystemServices/Library"),
+const OBJECT_ROOTS: &[(&str, &str, bool)] = &[
+    ("ElastOS_System", "ElastOS/System", false),
+    ("Users", "Users", true),
+    ("UsersAI", "UsersAI", true),
+    ("LibraryIndex", "ElastOS/SystemServices/Library", true),
 ];
 
 /// macOS localhost deny. Not a Landlock rule: Linux cannot exclude this child.
@@ -65,15 +65,18 @@ const CHAIN_ROOTS: &[&str] = &["chain-provider"];
 /// Localhost serves a caller-chosen path under any file-backed root, so it
 /// needs all seven: AppCapsules, ElastOS, Local, MyWebSite, Public, Users,
 /// and UsersAI.
-/// `(seatbelt parameter, directory under the data directory)`.
-fn root_specs(provider: RuntimeProviderId) -> Vec<(&'static str, &'static str)> {
+/// `(seatbelt parameter, directory under the data directory, write)`.
+fn root_specs(provider: RuntimeProviderId) -> Vec<(&'static str, &'static str, bool)> {
     match provider {
         RuntimeProviderId::Localhost => elastos_common::localhost::FILE_BACKED_ROOTS
             .iter()
-            .map(|name| (*name, *name))
+            .map(|name| (*name, *name, true))
             .collect(),
         RuntimeProviderId::Object => OBJECT_ROOTS.to_vec(),
-        RuntimeProviderId::Chain => CHAIN_ROOTS.iter().map(|name| (*name, *name)).collect(),
+        RuntimeProviderId::Chain => CHAIN_ROOTS
+            .iter()
+            .map(|name| (*name, *name, true))
+            .collect(),
         RuntimeProviderId::Did
         | RuntimeProviderId::BundleProvider
         | RuntimeProviderId::Wallet
@@ -142,25 +145,42 @@ fn current_user() -> u32 {
     unsafe { libc::geteuid() as u32 }
 }
 
+/// Where a root may resolve. `Child` and `Nested` stay inside the data
+/// directory. A `Declared` root may sit elsewhere, such as a site root, but
+/// never in `identity/`. The device-key check already refuses the data
+/// directory and every directory above it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    Child,
+    Nested,
+    Declared,
+}
+
 /// `path` is one allow-list root. It must be a real directory this user owns,
-/// and its resolved path must stay a child of `data_dir` that does not reach
-/// `identity/` or `identity/device.key`.
+/// its resolved path must not reach `identity/` or `identity/device.key`, and
+/// it must resolve where `placement` allows. Returns the identity checked, the
+/// held directory, and the resolved path.
 fn require_real_root(
     data_dir: &Path,
     name: &str,
     path: &Path,
-    nested: bool,
-) -> Result<(u64, u64, std::os::fd::OwnedFd), String> {
+    placement: Placement,
+) -> Result<(u64, u64, std::os::fd::OwnedFd, PathBuf), String> {
+    // A declared root names its own path; a fixed root lives in the data directory.
+    let at = match placement {
+        Placement::Declared => format!("at {}", path.display()),
+        _ => "in the data directory".to_string(),
+    };
     let metadata = std::fs::symlink_metadata(path)
-        .map_err(|_| format!("provider start is refused: {name} is missing. Create a directory named {name} that you own in the data directory, then start Home again."))?;
+        .map_err(|_| format!("provider start is refused: {name} is missing. Create a directory named {name} that you own {at}, then start Home again."))?;
     if metadata.file_type().is_symlink() {
         return Err(format!("provider start is refused: {name} is a symlink"));
     }
     if !metadata.is_dir() {
-        return Err(format!("provider start is refused: {name} is not a directory. Replace it with a directory you own, then start Home again."));
+        return Err(format!("provider start is refused: {name} is not a directory. Replace it with a directory you own {at}, then start Home again."));
     }
     if metadata.uid() != current_user() {
-        return Err(format!("provider start is refused: {name} is not owned by the current user. Give {name} to this user, or replace it with a directory this user owns, then start Home again."));
+        return Err(format!("provider start is refused: {name} is not owned by the current user. Give {name} to this user ({at}), or replace it with a directory this user owns, then start Home again."));
     }
     let resolved = std::fs::canonicalize(path)
         .map_err(|_| format!("provider start is refused: {name} could not be resolved"))?;
@@ -172,15 +192,17 @@ fn require_real_root(
             "provider start is refused: {name} reaches identity/device.key"
         ));
     }
-    let inside = if nested {
-        resolved.starts_with(&data_resolved) && resolved != data_resolved
-    } else {
-        resolved.parent() == Some(data_resolved.as_path())
+    let inside = match placement {
+        Placement::Child => resolved.parent() == Some(data_resolved.as_path()),
+        Placement::Nested => resolved.starts_with(&data_resolved) && resolved != data_resolved,
+        Placement::Declared => !resolved.starts_with(data_resolved.join("identity")),
     };
     if !inside {
-        return Err(format!(
-            "provider start is refused: {name} resolves outside the data directory"
-        ));
+        let place = match placement {
+            Placement::Declared => "is in identity",
+            _ => "resolves outside the data directory",
+        };
+        return Err(format!("provider start is refused: {name} {place}"));
     }
     // Open the directory now and hold it until the rule is added. A later
     // name at this path is a different inode. The opened identity has to be
@@ -204,36 +226,71 @@ fn require_real_root(
         metadata.dev(),
         metadata.ino(),
         std::os::fd::OwnedFd::from(opened),
+        resolved,
     ))
 }
 
+/// The provider's fixed roots, then its declared roots. Each is checked, held
+/// open, and bound to its device and inode before any rule names it. The
+/// Seatbelt renderer refuses a parameter name a launch parameter already uses.
 fn resolve_roots(
     provider: RuntimeProviderId,
     data_dir: &Path,
+    declared: &[DeclaredRoot],
 ) -> Result<Vec<super::landlock_plan::AllowRoot>, String> {
     if !data_dir.is_absolute() {
         return Err(
             "provider start is refused: the data directory path is not absolute".to_string(),
         );
     }
-    let specs = root_specs(provider);
-    if specs.is_empty() {
+    let mut wanted = Vec::new();
+    for (param, relative, write) in root_specs(provider) {
+        let placement = [Placement::Child, Placement::Nested][usize::from(relative.contains('/'))];
+        wanted.push((param, relative, data_dir.join(relative), write, placement));
+    }
+    for root in declared {
+        if wanted.iter().any(|taken| taken.0 == root.param) {
+            let name = root.param;
+            return Err(format!(
+                "provider start is refused: {name} names a root twice"
+            ));
+        }
+        if !root.path.is_absolute() {
+            let name = root.param;
+            return Err(format!(
+                "provider start is refused: {name} is not an absolute path"
+            ));
+        }
+        wanted.push((
+            root.param,
+            root.param,
+            root.path.clone(),
+            root.write,
+            Placement::Declared,
+        ));
+    }
+    if wanted.is_empty() {
         return Err("provider start is refused: the path allow-list has no file roots".to_string());
     }
-    let mut resolved: Vec<super::landlock_plan::AllowRoot> = Vec::with_capacity(specs.len());
-    for (param, relative) in specs {
-        if relative.contains('/') {
-            ensure_nested_directory(data_dir, relative)?;
+    let mut resolved: Vec<super::landlock_plan::AllowRoot> = Vec::with_capacity(wanted.len());
+    for (param, label, path, write, placement) in wanted {
+        if placement == Placement::Nested {
+            ensure_nested_directory(data_dir, label)?;
         }
-        let path = data_dir.join(relative);
-        let (dev, ino, held) =
-            require_real_root(data_dir, relative, &path, relative.contains('/'))?;
+        let (dev, ino, held, real) = require_real_root(data_dir, label, &path, placement)?;
+        // Seatbelt matches a resolved path, so a declared root is named by it.
+        let path = if placement == Placement::Declared {
+            real
+        } else {
+            path
+        };
         resolved.push(super::landlock_plan::AllowRoot {
             name: param,
             path,
             dev,
             ino,
             held: Some(held),
+            write,
         });
     }
     Ok(resolved)
@@ -275,6 +332,17 @@ fn ensure_nested_directory(data_dir: &Path, relative: &str) -> Result<(), String
     Ok(())
 }
 
+/// A root one provider declares beyond its fixed roots: its parameter name,
+/// an absolute directory, and whether the provider may write there. The plan
+/// binds it to the device and inode checked; a sibling it does not name stays
+/// outside both the Seatbelt profile and the Landlock rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DeclaredRoot {
+    pub param: &'static str,
+    pub path: PathBuf,
+    pub write: bool,
+}
+
 pub(super) fn render_with_plan(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
@@ -282,10 +350,21 @@ pub(super) fn render_with_plan(
     executable: &Path,
     landlock_abi: u32,
 ) -> Result<(HelperConfinement, super::landlock_plan::Plan), String> {
+    render_declared_with_plan(provider, admitted, data_dir, &[], executable, landlock_abi)
+}
+
+pub(super) fn render_declared_with_plan(
+    provider: RuntimeProviderId,
+    admitted: &AdmittedRights,
+    data_dir: &Path,
+    declared: &[DeclaredRoot],
+    executable: &Path,
+    landlock_abi: u32,
+) -> Result<(HelperConfinement, super::landlock_plan::Plan), String> {
     let storage = admitted.admits("storage");
     let executable_right = admitted.admits("bound-executable");
     let mut roots = if storage {
-        resolve_roots(provider, data_dir)?
+        resolve_roots(provider, data_dir, declared)?
     } else {
         Vec::new()
     };
@@ -295,7 +374,7 @@ pub(super) fn render_with_plan(
                 .to_string(),
         );
     }
-    let names: Vec<&str> = roots.iter().map(|root| root.name).collect();
+    let names: Vec<(&str, bool)> = roots.iter().map(|root| (root.name, root.write)).collect();
     let chain = matches!(provider, RuntimeProviderId::Chain);
     // Chain's measured profile has no ancestor metadata. The data directory
     // stays out of the Seatbelt text, so identity/device.key stays unreadable.
@@ -370,9 +449,7 @@ pub(super) fn render_with_plan(
 ))]
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-    #[cfg(target_os = "macos")]
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const EXE: &str = "/opt/elastos/helper-provider";
 
@@ -1173,8 +1250,13 @@ mod tests {
         }
         let (parent, name, path) =
             found.expect("this machine has no directory owned by another user");
-        let error = super::require_real_root(std::path::Path::new(parent), name, &path, false)
-            .expect_err("a root owned by someone else is refused");
+        let error = super::require_real_root(
+            std::path::Path::new(parent),
+            name,
+            &path,
+            super::Placement::Child,
+        )
+        .expect_err("a root owned by someone else is refused");
         assert!(error.contains(name), "{error}");
         assert!(error.contains("not owned by the current user"), "{error}");
         assert!(
@@ -1182,5 +1264,293 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("start Home again"), "{error}");
+    }
+
+    /// A writable root under the data directory and a read-only root outside
+    /// it, such as a site root. Each has an undeclared sibling beside it.
+    struct Declared {
+        _held: tempfile::TempDir,
+        data: PathBuf,
+        repo: PathBuf,
+        site: PathBuf,
+        repo_sibling: PathBuf,
+        site_sibling: PathBuf,
+    }
+
+    fn declared_home() -> Declared {
+        let held = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(held.path()).unwrap();
+        let data = top.join("data");
+        std::fs::create_dir_all(data.join("chain-provider")).unwrap();
+        std::fs::create_dir_all(data.join("identity")).unwrap();
+        std::fs::write(data.join("identity/device.key"), b"device-key").unwrap();
+        let home = Declared {
+            repo: data.join("ipfs-repo"),
+            repo_sibling: data.join("ipfs-other"),
+            site: top.join("site"),
+            site_sibling: top.join("site-other"),
+            data,
+            _held: held,
+        };
+        for dir in [
+            &home.repo,
+            &home.repo_sibling,
+            &home.site,
+            &home.site_sibling,
+        ] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("file.txt"), b"declared-test").unwrap();
+        }
+        home
+    }
+
+    fn declared_roots(home: &Declared) -> Vec<super::DeclaredRoot> {
+        vec![
+            super::DeclaredRoot {
+                param: "IpfsRepo",
+                path: home.repo.clone(),
+                write: true,
+            },
+            super::DeclaredRoot {
+                param: "SiteRoot",
+                path: home.site.clone(),
+                write: false,
+            },
+        ]
+    }
+
+    fn render_declared(
+        home: &Declared,
+        declared: &[super::DeclaredRoot],
+    ) -> Result<(super::HelperConfinement, super::super::landlock_plan::Plan), String> {
+        let provider = super::super::rights_table::RuntimeProviderId::Chain;
+        let admitted = super::super::rights::admit_runtime_grant(provider);
+        super::render_declared_with_plan(
+            provider,
+            &admitted,
+            &home.data,
+            declared,
+            Path::new(EXE),
+            5,
+        )
+    }
+
+    /// Slice 5 acceptance. Each named root is in the plan once, bound to the
+    /// device and inode of the directory checked, with read-only or
+    /// read-write rights on both OS arms. No rule reaches an undeclared
+    /// sibling, and a directory swapped in at a root's name fails the identity
+    /// check both launchers run before the child starts.
+    #[test]
+    fn declared_roots_are_identity_bound_and_undeclared_siblings_stay_outside() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let home = declared_home();
+        let (confinement, plan) = render_declared(&home, &declared_roots(&home)).unwrap();
+        let writable = plan.rules[0].2;
+        for (param, path, write) in [
+            ("IpfsRepo", &home.repo, true),
+            ("SiteRoot", &home.site, false),
+        ] {
+            let index = plan
+                .rules
+                .iter()
+                .position(|rule| rule.0 == param)
+                .unwrap_or_else(|| panic!("{param} is not in the plan"));
+            assert!(index < plan.root_dev.len(), "{param} has no identity");
+            assert_eq!(&plan.rules[index].1, path, "{param} path");
+            let meta = std::fs::metadata(path).unwrap();
+            assert_eq!(
+                (plan.root_dev[index], plan.root_ino[index]),
+                (meta.dev(), meta.ino()),
+                "{param} is bound to the directory checked"
+            );
+            // Landlock READ_FILE | READ_DIR for a read-only root.
+            let mask = if write { writable } else { 4 | 8 };
+            assert_eq!(plan.rules[index].2, mask, "{param} Landlock rights");
+            let rights = if write {
+                "file-read* file-write*"
+            } else {
+                "file-read*"
+            };
+            assert!(
+                confinement
+                    .seatbelt
+                    .contains(&format!("(allow {rights} (subpath (param \"{param}\")))")),
+                "{param} Seatbelt rights: {}",
+                confinement.seatbelt
+            );
+        }
+        let roots: Vec<&str> = plan
+            .rules
+            .iter()
+            .filter(|rule| {
+                !matches!(
+                    rule.0,
+                    "PROVIDER_EXECUTABLE" | "LANDLOCK_LOADER_PATHS" | "READ_ONLY_FILE"
+                )
+            })
+            .map(|rule| rule.0)
+            .collect();
+        assert_eq!(roots, ["chain-provider", "IpfsRepo", "SiteRoot"]);
+        assert_eq!(plan.root_dev.len(), roots.len());
+        let subpaths: Vec<&str> = confinement
+            .seatbelt
+            .lines()
+            .filter(|line| line.contains("(subpath (param"))
+            .filter_map(|line| quoted(line, "(param \""))
+            .collect();
+        assert_eq!(subpaths, roots, "Seatbelt grants only the declared roots");
+        let key = home.data.join("identity/device.key");
+        for outside in [&home.repo_sibling, &home.site_sibling, &home.data, &key] {
+            for rule in &plan.rules {
+                assert!(
+                    !reaches(&rule.1, outside),
+                    "{} at {} reaches {}",
+                    rule.0,
+                    rule.1.display(),
+                    outside.display()
+                );
+            }
+        }
+        let index = plan
+            .rules
+            .iter()
+            .position(|rule| rule.0 == "IpfsRepo")
+            .unwrap();
+        let name = std::ffi::CString::new(home.repo.as_os_str().as_bytes()).unwrap();
+        let pinned = |dev, ino| {
+            super::super::root_pin::open_pinned_directory(
+                &name,
+                super::super::root_pin::DIRECTORY_OPEN_FLAGS,
+                dev,
+                ino,
+            )
+        };
+        assert!(pinned(plan.root_dev[index], plan.root_ino[index]).is_ok());
+        std::fs::rename(&home.repo, home.data.join("ipfs-aside")).unwrap();
+        std::fs::create_dir(&home.repo).unwrap();
+        assert!(
+            pinned(plan.root_dev[index], plan.root_ino[index]).is_err(),
+            "a directory swapped in at IpfsRepo's name passed the identity check"
+        );
+    }
+
+    #[test]
+    fn a_declared_root_at_or_above_the_data_directory_or_in_identity_is_refused() {
+        let home = declared_home();
+        let top = home.data.parent().unwrap().to_path_buf();
+        let link = top.join("repo-link");
+        std::os::unix::fs::symlink(&home.repo, &link).unwrap();
+        let inside_identity = home.data.join("identity/peers");
+        std::fs::create_dir(&inside_identity).unwrap();
+        let cases: Vec<(&'static str, PathBuf, &str)> = vec![
+            ("Whole", home.data.clone(), "reaches identity/device.key"),
+            ("Above", top.clone(), "reaches identity/device.key"),
+            (
+                "Ident",
+                home.data.join("identity"),
+                "reaches identity/device.key",
+            ),
+            ("InIdent", inside_identity, "is in identity"),
+            ("Link", link, "is a symlink"),
+            ("Missing", top.join("absent"), "is missing"),
+            ("Relative", PathBuf::from("site"), "not an absolute path"),
+            ("chain-provider", home.site.clone(), "names a root twice"),
+            (
+                "PROVIDER_EXECUTABLE",
+                home.site.clone(),
+                "cannot be a Seatbelt",
+            ),
+            ("ELASTOS_WALLET", home.site.clone(), "cannot be a Seatbelt"),
+            ("META_0", home.site.clone(), "cannot be a Seatbelt"),
+            ("Bad/Name", home.site.clone(), "cannot be a Seatbelt"),
+        ];
+        for (param, path, expected) in cases {
+            let declared = [super::DeclaredRoot {
+                param,
+                path,
+                write: false,
+            }];
+            let error =
+                render_declared(&home, &declared).expect_err(&format!("{param} must be refused"));
+            assert!(error.contains(expected), "{param}: {error}");
+        }
+    }
+
+    /// A refusal's remedy names where the directory belongs: a declared root
+    /// names its own path, a fixed root names the data directory.
+    #[test]
+    fn refusal_remedies_name_where_the_root_belongs() {
+        let home = declared_home();
+        let top = home.data.parent().unwrap().to_path_buf();
+        let missing = top.join("absent-site");
+        let error =
+            super::require_real_root(&home.data, "SiteRoot", &missing, super::Placement::Declared)
+                .expect_err("a missing declared root is refused");
+        assert!(
+            error.contains(&format!("at {}", missing.display())),
+            "{error}"
+        );
+        assert!(!error.contains("in the data directory"), "{error}");
+        let file = top.join("site-file");
+        std::fs::write(&file, b"x").unwrap();
+        let error =
+            super::require_real_root(&home.data, "SiteRoot", &file, super::Placement::Declared)
+                .expect_err("a declared root that is a file is refused");
+        assert!(error.contains(&format!("at {}", file.display())), "{error}");
+        let fixed = home.data.join("NotThere");
+        let error =
+            super::require_real_root(&home.data, "NotThere", &fixed, super::Placement::Child)
+                .expect_err("a missing fixed root is refused");
+        assert!(error.contains("in the data directory"), "{error}");
+    }
+
+    /// The macOS arm: Seatbelt with the rendered profile reads both declared
+    /// roots, writes only the writable one, and denies each sibling and the
+    /// device key.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_reaches_declared_roots_and_denies_their_siblings() {
+        let home = declared_home();
+        let (confinement, plan) = render_declared(&home, &declared_roots(&home)).unwrap();
+        let run = |executable: &str, target: &Path| {
+            let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
+            command.arg("-p").arg(&confinement.seatbelt);
+            for rule in plan.rules.iter().take(plan.root_dev.len()) {
+                command
+                    .arg("-D")
+                    .arg(format!("{}={}", rule.0, rule.1.display()));
+            }
+            for (index, path) in confinement.metadata.iter().enumerate() {
+                command
+                    .arg("-D")
+                    .arg(format!("META_{index}={}", path.display()));
+            }
+            command
+                .arg("-D")
+                .arg(format!("PROVIDER_EXECUTABLE={executable}"))
+                .arg(executable)
+                .arg(target)
+                .output()
+                .expect("sandbox-exec")
+                .status
+                .success()
+        };
+        assert!(run("/bin/cat", &home.repo.join("file.txt")));
+        assert!(run("/bin/cat", &home.site.join("file.txt")));
+        for denied in [
+            home.repo_sibling.join("file.txt"),
+            home.site_sibling.join("file.txt"),
+            home.data.join("identity/device.key"),
+        ] {
+            assert!(
+                !run("/bin/cat", &denied),
+                "{} was readable",
+                denied.display()
+            );
+        }
+        assert!(run("/usr/bin/touch", &home.repo.join("new.txt")));
+        assert!(!run("/usr/bin/touch", &home.site.join("new.txt")));
+        assert!(!home.site.join("new.txt").exists(), "SiteRoot is read-only");
     }
 }

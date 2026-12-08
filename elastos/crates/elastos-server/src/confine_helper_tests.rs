@@ -683,7 +683,10 @@ fn file_backed_roots_exist_before_the_first_helper_spawn() {
         .nth(1)
         .and_then(|rest| rest.split("];").next())
         .expect("OBJECT_ROOTS");
-    for parent in ["(\"Users\", \"Users\")", "(\"UsersAI\", \"UsersAI\")"] {
+    for parent in [
+        "(\"Users\", \"Users\", true)",
+        "(\"UsersAI\", \"UsersAI\", true)",
+    ] {
         assert!(
             object_roots.contains(parent),
             "the object fence must cover {parent}, the parent of every Library root"
