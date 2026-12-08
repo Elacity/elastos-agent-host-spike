@@ -497,7 +497,7 @@ mod trusted_gateway_tests {
             .env("ELASTOS_GATEWAY_TERM_FIXTURE_ROOT", temp.path())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = OwnedChild::spawn(&mut command).unwrap();
+        let mut child = OwnedChild::spawn(&mut command, false).unwrap();
         let pid = child.pid();
         let root = temp.path().to_path_buf();
         let journey = tokio::spawn(async move {
@@ -605,7 +605,11 @@ mod trusted_gateway_tests {
     async fn gateway_term_fixture() {
         let root = PathBuf::from(std::env::var_os("ELASTOS_GATEWAY_TERM_FIXTURE_ROOT").unwrap());
         let shutdown = shutdown_signal().unwrap();
-        crate::update_controller::watch_parent().unwrap();
+        if crate::update_controller::watch_parent().unwrap()
+            == crate::update_controller::ParentWatch::ParentLost
+        {
+            return;
+        }
         let helper = crate::api::server::HostHelperProcess {
             name: "TERM drain fixture helper",
             child: std::process::Command::new("sleep")

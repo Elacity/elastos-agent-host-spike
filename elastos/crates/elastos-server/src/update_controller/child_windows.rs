@@ -19,7 +19,11 @@ fn unsupported() -> io::Error {
 }
 
 impl OwnedChild {
-    pub(crate) fn spawn(_command: &mut Command) -> Result<Self> {
+    pub(crate) fn spawn(_command: &mut Command, _hold_start: bool) -> Result<Self> {
+        Err(unsupported().into())
+    }
+
+    pub(crate) fn release_start(&mut self) -> Result<()> {
         Err(unsupported().into())
     }
 
@@ -45,6 +49,6 @@ pub(crate) fn generation_gone(_pid: u32, _start: &str) -> Result<bool> {
     Err(unsupported().into())
 }
 
-pub(crate) fn watch_parent() -> Result<()> {
+pub(crate) fn watch_parent() -> Result<super::ParentWatch> {
     Err(unsupported().into())
 }

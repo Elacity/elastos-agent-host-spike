@@ -229,8 +229,10 @@ fn journal_layout(journal: &Journal) -> anyhow::Result<ReleaseLayout> {
     }
 }
 
-// An atomic journal replacement can unlink an already-open descriptor. Only
-// this specific refusal is retried; each attempt checks the newly opened file.
+// Older controllers can replace the journal during startup admission, and later
+// readiness writes can overlap live reads. Retry only an unlinked descriptor;
+// every attempt checks the newly opened file. Current controllers hold startup
+// admission until their running receipt is durable.
 fn read_journal_file(path: &Path) -> anyhow::Result<Option<Journal>> {
     for attempt in 0..3 {
         match read_journal_file_once(path) {

@@ -998,7 +998,7 @@ async fn apply_keeps_a_head_cid_mismatch_retryable_and_records_no_refusal() {
     let mut controller = Controller {
         receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
         directory: fixture.directory.clone(),
-        child: Some(child::OwnedChild::spawn(&mut command).unwrap()),
+        child: Some(child::OwnedChild::spawn(&mut command, false).unwrap()),
         request: Some(request.clone()),
         previous_binary_sha256: String::new(),
         previous_version: String::new(),
@@ -1048,7 +1048,7 @@ async fn stalled_apply_carrier_close_fails_and_accepts_retry() {
     let mut controller = Controller {
         receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
         directory: fixture.directory.clone(),
-        child: Some(child::OwnedChild::spawn(&mut command).unwrap()),
+        child: Some(child::OwnedChild::spawn(&mut command, false).unwrap()),
         request: None,
         previous_binary_sha256: String::new(),
         previous_version: String::new(),
@@ -3450,7 +3450,7 @@ async fn recovery_with_an_owned_ready_child_publishes_its_terminal_result() {
     let (_, request, _) = choice_fixture();
     let mut command = tokio::process::Command::new("/bin/sh");
     command.args(["-c", "exit 0"]);
-    let child = child::OwnedChild::spawn(&mut command).unwrap();
+    let child = child::OwnedChild::spawn(&mut command, false).unwrap();
     let mut controller = Controller {
         receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
         directory: fixture.directory.clone(),
@@ -3515,7 +3515,7 @@ async fn every_home_start_has_one_finite_readiness_budget() {
     assert!(!crate::runtime_control::gateway_runtime_coord_path(&fixture.data).exists());
     let mut command = tokio::process::Command::new("/bin/sleep");
     command.arg("600");
-    let child = child::OwnedChild::spawn(&mut command).unwrap();
+    let child = child::OwnedChild::spawn(&mut command, false).unwrap();
     let pid = child.pid();
     let process_birth = process_start(pid).unwrap();
     let generation = "a".repeat(32);
@@ -3750,6 +3750,7 @@ async fn real_controller_rollback_start_taking_45_seconds_restores_previous_home
 pub(super) struct ReadinessClock {
     now: Arc<std::sync::Mutex<tokio::time::Instant>>,
     pub(super) candidate_budget: Option<Duration>,
+    start_pause: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
 }
 
 impl ReadinessClock {
@@ -3757,7 +3758,23 @@ impl ReadinessClock {
         Self {
             now: Arc::new(std::sync::Mutex::new(tokio::time::Instant::now())),
             candidate_budget,
+            start_pause: None,
         }
+    }
+
+    pub(super) async fn before_record_started(&self, data: &Path, generation: &str) {
+        let Some(pause) = &self.start_pause else {
+            return;
+        };
+        wait_for_fixture("Home reached start gate or journal read", || {
+            data.join(format!("gate-wait-{generation}")).exists()
+                || data.join(format!("after-watch-{generation}")).exists()
+        })
+        .await;
+        pause.0.notify_one();
+        tokio::time::timeout(FIXTURE_READY_TIMEOUT, pause.1.notified())
+            .await
+            .unwrap();
     }
 
     pub(super) fn now(&self) -> tokio::time::Instant {
@@ -4243,6 +4260,63 @@ async fn real_controller_accepts_a_new_home_ready_after_45_seconds() {
         b"new support"
     );
     assert_no_recovery_files(&fixture);
+    owner.controller.stop_child().await.unwrap();
+}
+
+/// Hold the controller exactly between spawn and the journal rename. The child
+/// acknowledges entry to the gate, so OS scheduling cannot hide an early read.
+#[tokio::test]
+async fn home_waits_for_record_started_before_reading_the_journal() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let RestartScenario { fixture, mut owner, request, fetch, .. } = restart_scenario(
+        &_heavy,
+        |_| format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
+            fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1 RESTART_FIXTURE_START_PROBE=1")
+        ), 0, None,
+    ).await;
+    let pause = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let clock = owner.controller.test_readiness.as_mut().unwrap();
+    clock.start_pause = Some(pause.clone());
+    let observe = async {
+        tokio::time::timeout(FIXTURE_READY_TIMEOUT, pause.0.notified())
+            .await
+            .unwrap();
+        let journal: Value = serde_json::from_slice(
+            &fs::read(fixture.data.join(".elastos.update-journal.json")).unwrap(),
+        )
+        .unwrap();
+        let generation = journal["restart"]["generation"].as_str().unwrap();
+        assert_eq!(journal["restart"]["phase"], "candidate_start_claimed");
+        assert!(fixture
+            .data
+            .join(format!("before-watch-{generation}"))
+            .exists());
+        assert!(fixture
+            .data
+            .join(format!("gate-wait-{generation}"))
+            .exists());
+        assert!(!fixture
+            .data
+            .join(format!("after-watch-{generation}"))
+            .exists());
+        pause.1.notify_one();
+    };
+    let update =
+        crate::update::run_restarting_update(&fixture.data, &fetch, request.head_cid, &mut owner);
+    let (result, ()) = tokio::join!(update, observe);
+    result.unwrap();
+    assert!(owner.controller.host_ready);
+    let generation = &owner.controller.generation;
+    let observed: Value = serde_json::from_slice(
+        &fs::read(fixture.data.join(format!("after-watch-{generation}"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(observed["restart"]["phase"], "candidate_running");
+    assert_eq!(
+        observed["restart"]["pid"],
+        owner.controller.child.as_ref().unwrap().pid()
+    );
     owner.controller.stop_child().await.unwrap();
 }
 
@@ -4875,7 +4949,7 @@ async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
         .env("ELASTOS_UPDATE_RESTART", "1")
         .stdout(log.try_clone().unwrap())
         .stderr(log);
-    let mut child = child::OwnedChild::spawn(&mut command).unwrap();
+    let mut child = child::OwnedChild::spawn(&mut command, false).unwrap();
     wait_for_fixture("fixture did not reach its readiness wait", || {
         assert!(
             child.observed_exit().unwrap().is_none(),
@@ -4932,33 +5006,32 @@ async fn restart_home_fixture() {
     let delay: u64 = setting("RESTART_FIXTURE_READY_DELAY", "0").parse().unwrap();
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-    child::watch_parent().unwrap();
-    let journal = data.join(".elastos.update-journal.json");
-    if restarting && journal.exists() {
-        // spawn returns before record_started replaces the claim with the child's
-        // PID. Observe that replacement before startup admission reads the journal;
-        // otherwise its open descriptor can be unlinked by the controller.
-        tokio::select! {
-            _ = wait_for_fixture(
-                "controller did not record fixture Home's running PID and generation",
-                || {
-                    fs::read(&journal)
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                        .is_some_and(|record| {
-                            let restart = &record["restart"];
-                            restart["generation"].as_str() == Some(generation.as_str())
-                                && restart["pid"].as_u64()
-                                    == Some(u64::from(std::process::id()))
-                                && matches!(
-                                    restart["phase"].as_str(),
-                                    Some("previous_running" | "candidate_running")
-                                )
-                        })
-                },
-            ) => {},
-            _ = term.recv() => return,
-        }
+    let probe = restarting && setting("RESTART_FIXTURE_START_PROBE", "0") == "1";
+    if probe {
+        fs::write(data.join(format!("before-watch-{generation}")), b"before").unwrap();
+        let marker = data.join(format!("gate-wait-{generation}"));
+        child::START_GATE_WAIT_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || fs::write(marker, b"waiting").unwrap()));
+        });
+    }
+    if child::watch_parent().unwrap() == ParentWatch::ParentLost {
+        return;
+    }
+    if probe {
+        // An old spawn-before-record start reaches this read while the controller
+        // is paused. The gate makes the running receipt the first observed state.
+        let journal = fs::read(data.join(".elastos.update-journal.json")).unwrap();
+        fs::write(data.join(format!("after-watch-{generation}")), &journal).unwrap();
+        let journal: Value = serde_json::from_slice(&journal).unwrap();
+        assert_eq!(journal["restart"]["phase"], "candidate_running");
+        assert_eq!(journal["restart"]["pid"], std::process::id());
+        assert_eq!(journal["restart"]["generation"], generation);
+        crate::install_transaction::JOURNAL_OPEN_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|_, file| {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(file.metadata().unwrap().nlink(), 1);
+            }));
+        });
     }
     crate::install_transaction::authorize_host_start(&data, &data.join("installed-runtime"))
         .unwrap();
@@ -5006,7 +5079,8 @@ async fn restart_home_fixture() {
         eprintln!("fixture previous start refused");
         std::process::exit(9);
     }
-    // Delay readiness after startup admission observes the controller's running receipt.
+    // Delay only readiness. Restart admission has already observed the durable
+    // running receipt; initial starts use the ordinary journal-free path.
     write_private(
         &data.join(format!("readiness-step-{generation}")),
         &if restarting { delay } else { 0 },
@@ -5164,7 +5238,7 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
     let active_bytes = fs::read(&active).unwrap();
     let mut command = tokio::process::Command::new("/bin/sleep");
     command.arg("60");
-    let owned = child::OwnedChild::spawn(&mut command).unwrap();
+    let owned = child::OwnedChild::spawn(&mut command, false).unwrap();
     let pid = owned.pid();
     let birth = process_start(pid).expect("live owned child has a kernel identity");
     // A record naming the stopped Home is swept once Home is reaped, so the
@@ -5334,7 +5408,7 @@ impl crate::update::RestartOwner for StagingRestartOwner {
             transaction.verify_support(previous)?;
             let mut command = tokio::process::Command::new("/bin/sh");
             command.args(["-c", "exec sleep 60"]);
-            let child = child::OwnedChild::spawn(&mut command)?;
+            let child = child::OwnedChild::spawn(&mut command, false)?;
             transaction.record_started(
                 &record.generation,
                 child.pid(),
@@ -6139,7 +6213,7 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
         }
         let mut command = tokio::process::Command::new("/bin/sh");
         command.args(["-c", "exec sleep 60"]);
-        let child = child::OwnedChild::spawn(&mut command).unwrap();
+        let child = child::OwnedChild::spawn(&mut command, false).unwrap();
         let pid = child.pid();
         let birth = process_start(pid).unwrap();
         let mut owner = StagingRestartOwner {
@@ -6925,7 +6999,7 @@ impl LinkedStartFixture {
         if no_open {
             command.arg("--no-open");
         }
-        self.process = Some(child::OwnedChild::spawn(&mut command).unwrap());
+        self.process = Some(child::OwnedChild::spawn(&mut command, false).unwrap());
         let accepted = tokio::time::timeout(READY_TIMEOUT, async {
             loop {
                 tokio::select! {
@@ -7085,7 +7159,9 @@ impl LinkedStartFixture {
 async fn linked_start_controller_fixture() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let path = PathBuf::from(std::env::var_os("LINKED_START_RECEIPT").unwrap());
-    child::watch_parent().unwrap();
+    if child::watch_parent().unwrap() == ParentWatch::ParentLost {
+        return;
+    }
     let receipt: Receipt = read_private_json(&path).unwrap();
     let directory = receipt.data_dir.join(DIRECTORY);
     let _lease = inherited_or_new_lease(&directory).unwrap();
@@ -7503,7 +7579,7 @@ async fn restarting_network_update(symlinked_parent: bool) {
         request.release_cid = raw_cid(&release);
         let mut command = tokio::process::Command::new("/bin/sh");
         command.args(["-c", "exec sleep 60"]);
-        let child = child::OwnedChild::spawn(&mut command).unwrap();
+        let child = child::OwnedChild::spawn(&mut command, false).unwrap();
         let pid = child.pid();
         let birth = process_start(pid).unwrap();
         let mut owner = StagingRestartOwner {
@@ -7915,7 +7991,7 @@ async fn serve_does_not_rename_request_json_while_the_file_move_claim_is_held() 
     let mut controller = Controller {
         receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
         directory: fixture.directory.clone(),
-        child: Some(child::OwnedChild::spawn(&mut command).unwrap()),
+        child: Some(child::OwnedChild::spawn(&mut command, false).unwrap()),
         request: None,
         previous_binary_sha256: String::new(),
         previous_version: String::new(),
