@@ -11079,7 +11079,13 @@ pub(crate) mod tests {
         assert!(shown.contains("Real launched document"), "{shown}");
         assert!(shown.contains("The selected body."), "{shown}");
         assert!(!shown.contains("Private sibling"));
-        for (resource, action) in [(&other, "read"), (&uri, "write")] {
+        // The other file is outside the ceiling. The launched document's Bus v2
+        // save is inside it, but no entered text is pending, so Runtime refuses
+        // it before a token or any bytes.
+        for (resource, action, code) in [
+            (&other, "read", "manifest_capability_denied"),
+            (&uri, "write", "document_write_refused"),
+        ] {
             let ctx = crate::resource_bridge::BridgeContext {
                 provider_registry: registry.clone(),
                 capability_manager: capabilities.clone(),
@@ -11101,10 +11107,8 @@ pub(crate) mod tests {
             let answer = crate::resource_bridge::handle_component_resource_request(
                 &serde_json::json!({"id": 1, "request": {"type": "request_capability", "resource": resource, "action": action}}).to_string(), ctx,
             ).await.unwrap();
-            assert_eq!(
-                answer["response"]["code"], "manifest_capability_denied",
-                "{answer}"
-            );
+            assert_eq!(answer["response"]["type"], "error", "{answer}");
+            assert_eq!(answer["response"]["code"], code, "{answer}");
         }
         let again = crate::resource_bridge::BridgeContext {
             provider_registry: registry.clone(),
