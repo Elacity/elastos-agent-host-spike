@@ -85,3 +85,35 @@ The tests include dirty-source and compiler refusal plants plus real offline Car
 The build test checks identical bytes and absence of work directory paths; it skips only when
 the `wasm32-unknown-unknown` target has no installed `libcore-*.rlib`.
 `examples/capsule-kit/guest/verify.sh` runs them as part of the shared viewer gate.
+
+`scripts/build_run.py` runs the pinned path-only build and returns `(artifact_path, sha256)`.
+Call `run(spec, repo, work_dir, target)`, or use the CLI:
+
+```sh
+python3 -I -B examples/capsule-kit/scripts/build_run.py spec.json /path/to/repo /path/to/fresh-work wasm32-unknown-unknown
+```
+
+The CLI prints `<sha256>  <artifact_path>`. The caller owns removal of the work directory
+on success and refusal. The runner probes OS isolation before observing the compiler or
+exporting source. macOS uses `/usr/bin/sandbox-exec` with `(deny network*)`; Linux uses
+an absolute system `unshare` with a new network namespace and user mapping (root may use
+a network namespace alone). The wrapper isolates compiler observation and the full Cargo
+process tree. This is a network boundary; the build keeps the operator's filesystem access.
+The compiler observation uses the same cleared environment as the prepared build.
+Installed compiler and target inputs must already exist. Path dependencies need an empty
+Cargo home and the committed lockfile; the runner downloads nothing.
+
+Isolation absence or probe failure receives `network_isolation_unavailable`. Compiler
+observation errors receive `unpinned_compiler`; Cargo errors and timeout receive `build_failed`.
+The runner terminates the owned process group on timeout. Exactly one direct `.wasm` file
+in the target profile directory is required: zero receives `missing_artifact`, several receive
+`multiple_artifacts`, and a symlink or irregular artifact receives `invalid_artifact`.
+Input refusals from `build_input.py` retain their codes. The CLI exits 1 with `refused: <code>`;
+bad JSON or an oversized spec receives `invalid_spec`, and bad argument count exits 2.
+
+Run `python3 -I -B examples/capsule-kit/scripts/build_run_test.py` with Python 3.11+.
+The tests require installed Rust 1.95.0 and the `wasm32-unknown-unknown` target, with host
+network isolation available. Acceptance builds a committed path dependency from an empty
+Cargo home, then checks that a build script cannot reach a live host TCP listener. These
+real checks fail when their prerequisites are absent. Linux selection and probe refusal
+paths also have unit tests; real namespace acceptance requires running the suite on Linux.
