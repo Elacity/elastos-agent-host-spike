@@ -1,5 +1,5 @@
 """Construct offline Cargo inputs from a pinned Git tree (Python 3.11+, POSIX)."""
-import hashlib, json, os, re, subprocess, tomllib
+import errno, hashlib, json, os, re, subprocess, tomllib
 from pathlib import Path
 TRIPLE = r'(?:wasm32|wasm64|aarch64|x86_64|i686|armv7|riscv64gc)-[a-z0-9_]+-[a-z0-9_-]+'
 MAX_BYTES, MAX_FILES, MAX_TOTAL = 16 * 1024**2, 4096, 128 * 1024**2
@@ -22,6 +22,17 @@ def check_sysroot(value):
     try: require(bool(value) and not any(c in value for c in '\r\n\0') and Path(value).is_dir(), 'unpinned_compiler')
     except OSError as error: raise Refusal('unpinned_compiler') from error
     return value
+def toolchain_env():
+    """PATH plus rustup's home, read before HOME is replaced; rustup must not install anything."""
+    home = os.environ.get('RUSTUP_HOME') or os.path.join(os.path.expanduser('~'), '.rustup')
+    require(os.path.isabs(home) and os.path.isdir(home), 'toolchain_home_missing')
+    return {**{k: os.environ[k] for k in ('PATH',) if k in os.environ}, 'RUSTUP_HOME': home, 'RUSTUP_AUTO_INSTALL': '0'}
+def resolve(path):
+    """Path.resolve() that raises on a symlink loop on every Python (3.13 returns instead)."""
+    try: os.stat(path)
+    except OSError as error:
+        if error.errno == errno.ELOOP: raise
+    return path.resolve()
 def rustc_sysroot(env):
     try:
         result = subprocess.run(['rustc', '--print', 'sysroot'], cwd='/', env=env, capture_output=True, timeout=30)
@@ -92,7 +103,7 @@ def prepare(spec, repo, work_dir, rustc_verbose, target, sysroot=None):
     except (OSError, RuntimeError) as error: raise Refusal('invalid_input') from error
 def _prepare(spec, repo, work, observed, target, sysroot=None):
     fields(spec, ('revision', 'rustc_verbose', 'target', 'source_closure', 'dependencies'))
-    compiler = parse_compiler(spec['rustc_verbose'], observed)
+    env = toolchain_env(); compiler = parse_compiler(spec['rustc_verbose'], observed)
     require(isinstance(spec['target'], str) and spec['target'] in TARGETS and spec['target'] == target, 'unpinned_target')
     for option, expected in (('--is-inside-work-tree', b'true\n'), ('--is-bare-repository', b'false\n'), ('--show-prefix', b'\n'), ('--show-toplevel', os.fsencode(repo) + b'\n')): require(git(repo, 'rev-parse', option) == expected, 'invalid_repository')
     for setting in git(repo, 'config', '--list', '-z').split(b'\0'):
@@ -106,7 +117,7 @@ def _prepare(spec, repo, work, observed, target, sysroot=None):
     require(isinstance(spec['source_closure'], list) and isinstance(deps['packages'], list), 'invalid_spec')
     for entry in spec['source_closure']: fields(entry, ('path', 'sha256'))
     for package in deps['packages']: fields(package, ('name', 'version'), ('source', 'checksum', 'dependencies', 'replace'))
-    work.resolve()  # Resolve loops before the existing-output refusal.
+    resolve(work)  # Refuse loops before the existing-output refusal.
     require(not work.exists() and not work.is_symlink(), 'work_dir_exists')
     for parent in work.resolve().parents:
         require(not any(p.name.casefold() in ('cargo.toml', 'rust-toolchain', 'rust-toolchain.toml') or (p.name.casefold() == '.cargo' and any(c.name.casefold() in ('config', 'config.toml') for c in p.iterdir())) for p in parent.iterdir()), 'ancestor_build_config')
@@ -142,7 +153,6 @@ def _prepare(spec, repo, work, observed, target, sysroot=None):
         require('source' not in p, 'unsupported_dependency_source')
         require(matches(r'[A-Za-z0-9_-]+', p.get('name')) and matches(r'\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?', p.get('version')), 'unpinned_dependency')
         require((p['name'], p['version']) in local, 'external_path_dependency')
-    env = {k: os.environ[k] for k in ('PATH', 'RUSTUP_HOME') if k in os.environ}
     env.update(HOME=str(work / 'home'), TMPDIR=str(work / 'tmp'), CARGO_HOME=str(cargo), CARGO_TARGET_DIR=str(work / 'target'), RUSTUP_TOOLCHAIN=compiler['release'] + '-' + compiler['host'], CARGO_INCREMENTAL='0', SOURCE_DATE_EPOCH='0', LC_ALL='C', TZ='UTC')
     sysroot = check_sysroot(sysroot) if sysroot is not None else rustc_sysroot(env); flags = ['--remap-path-prefix=' + str(path) + '=' + replacement for path, replacement in ((sysroot, '/rust'), (work / 'home', '/home'), (work / 'target', '/target'), (work / 'tmp', '/tmp'), (cargo, '/cargo'), (src, '/src'))]
     (cargo / 'config.toml').write_text('[net]\noffline = true\n[build]\nrustflags = ' + json.dumps(flags, ensure_ascii=False) + '\n', encoding='utf-8')

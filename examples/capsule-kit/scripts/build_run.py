@@ -46,12 +46,12 @@ def run(spec, repo, work_dir, target):
     """Return (Wasm Path, SHA-256 hex). Caller removes work_dir after use."""
     if not isinstance(target, str): raise TypeError('target must be a string')
     repo, work_path = Path(repo), Path(work_dir)
-    try: work = work_path.absolute().resolve()
+    try: work = build_input.resolve(work_path.absolute())
     except (OSError, RuntimeError) as error: raise Refusal('invalid_input') from error
     build_input.fields(spec, ('revision', 'rustc_verbose', 'target', 'source_closure', 'dependencies'))
     compiler = build_input.parse_compiler(spec['rustc_verbose'])
+    env = build_input.toolchain_env()  # Before HOME moves into work_dir; nothing is created on refusal.
     prefix = isolation_prefix()
-    env = {k: os.environ[k] for k in ('PATH', 'RUSTUP_HOME') if k in os.environ}
     env.update(HOME=str(work / 'home'), TMPDIR=str(work / 'tmp'), CARGO_HOME=str(work / 'cargo-home'),
                CARGO_TARGET_DIR=str(work / 'target'), RUSTUP_TOOLCHAIN=compiler['release'] + '-' + compiler['host'],
                CARGO_INCREMENTAL='0', SOURCE_DATE_EPOCH='0', LC_ALL='C', TZ='UTC')

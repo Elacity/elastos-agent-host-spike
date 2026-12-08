@@ -58,10 +58,6 @@ class FixtureBase(unittest.TestCase):
         result = subprocess.run(runner.wrap(runner.isolation_prefix(), ['rustc', '-vV']),
                                 env=env, cwd='/', capture_output=True, check=True)
         self.spec['rustc_verbose'] = result.stdout.decode()
-        self.store = patch.dict(os.environ, RUSTUP_HOME=os.environ.get(
-            'RUSTUP_HOME', str(Path.home() / '.rustup')))
-        self.store.start()
-        self.addCleanup(self.store.stop)
 
 
 
@@ -118,6 +114,23 @@ class AcceptanceTests(FixtureBase):
         self.assertEqual(result.returncode, 0, result.stderr)
         artifact = self.work / 'target' / TARGET / 'debug/app.wasm'
         self.assertEqual(result.stdout, hashlib.sha256(artifact.read_bytes()).hexdigest() + '  ' + str(artifact) + '\n')
+
+    def test_cli_default_rustup_home(self):
+        # A stock rustup install exports no RUSTUP_HOME: the runner must find $HOME/.rustup itself.
+        self.real_pin()
+        operator = self.base / 'operator'
+        operator.mkdir()
+        (operator / '.rustup').symlink_to(os.environ.get('RUSTUP_HOME') or Path.home() / '.rustup')
+        spec = self.base / 'spec.json'
+        spec.write_text(json.dumps(self.spec))
+        env = {k: v for k, v in os.environ.items() if k != 'RUSTUP_HOME'}
+        env.update(HOME=str(operator), RUSTUP_AUTO_INSTALL='0')
+        result = subprocess.run([sys.executable, '-I', '-B', str(runner.MODULE), str(spec), str(self.root),
+                                 str(self.work), TARGET], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        artifact = self.work / 'target' / TARGET / 'debug/app.wasm'
+        self.assertEqual(result.stdout, hashlib.sha256(artifact.read_bytes()).hexdigest() + '  ' + str(artifact) + '\n')
+        self.assertFalse((self.work / 'home' / '.rustup').exists())
 
     def test_real_missing_artifact(self):
         self.real_pin()
@@ -252,14 +265,18 @@ class UnitTests(FixtureBase):
             self.assertEqual(kwargs['cwd'], '/')
             self.assertEqual(kwargs['timeout'], 30)
             self.assertTrue(kwargs['capture_output'])
-            self.assertEqual(set(kwargs['env']), {'HOME', 'TMPDIR', 'CARGO_HOME', 'CARGO_TARGET_DIR',
-                             'RUSTUP_TOOLCHAIN', 'CARGO_INCREMENTAL', 'SOURCE_DATE_EPOCH', 'LC_ALL', 'TZ'} |
-                             {k for k in ('PATH', 'RUSTUP_HOME') if k in os.environ})
+            self.assertEqual(set(kwargs['env']), {'HOME', 'TMPDIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'RUSTUP_HOME',
+                             'RUSTUP_AUTO_INSTALL', 'RUSTUP_TOOLCHAIN', 'CARGO_INCREMENTAL', 'SOURCE_DATE_EPOCH',
+                             'LC_ALL', 'TZ'} | ({'PATH'} & os.environ.keys()))
+            self.assertEqual(kwargs['env']['RUSTUP_HOME'], str(self.base / 'rustup'))
+            self.assertEqual(kwargs['env']['RUSTUP_AUTO_INSTALL'], '0')
             self.assertEqual(kwargs['env']['RUSTUP_TOOLCHAIN'], '1.95.0-aarch64-apple-darwin')
             self.assertEqual(kwargs['env']['CARGO_HOME'], str(self.work / 'cargo-home'))
             output = fixtures.RUSTC if len(commands) == 1 else str(self.base) + '\n'
             return subprocess.CompletedProcess([], 0, output.encode())
-        with patch.dict(os.environ, {'SECRET': '1', 'LD_PRELOAD': 'evil', 'RUSTFLAGS': 'evil'}), \
+        (self.base / 'rustup').mkdir()
+        with patch.dict(os.environ, {'SECRET': '1', 'LD_PRELOAD': 'evil', 'RUSTFLAGS': 'evil',
+                                     'RUSTUP_HOME': str(self.base / 'rustup')}), \
              patch.object(runner, 'isolation_prefix', return_value=['isolator']), \
              patch.object(runner.subprocess, 'run', side_effect=observe), \
              patch.object(runner.build_input, 'prepare', side_effect=runner.Refusal('stopped')) as prepare:
@@ -388,6 +405,38 @@ class UnitTests(FixtureBase):
                                      str(spec), str(self.root), str(work), TARGET], capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
             self.assertEqual(result.stderr, 'refused: invalid_input\n')
+
+    def test_symlink_loop_any_python(self):
+        # Python 3.13's Path.resolve() returns on a loop; emulate it so the guard is proven on 3.11 and 3.12 too.
+        loop = self.base / 'loop'
+        loop.symlink_to(loop)
+        lenient = lambda path, strict=False: Path(os.path.realpath(path, strict=strict))
+        for work in (loop, loop / 'child'):
+            with self.subTest(work=work), patch.object(Path, 'resolve', lenient), \
+                 patch.object(runner, 'isolation_prefix', side_effect=runner.Refusal('network_isolation_unavailable')), \
+                 self.assertRaisesRegex(runner.Refusal, '^invalid_input$'):
+                runner.run(self.spec, self.root, work, TARGET)
+
+    def test_symlink_loop_plant(self):
+        result = unittest.TestResult()
+        with patch.object(runner.build_input, 'resolve', lambda path: path.resolve()):
+            UnitTests('test_symlink_loop_any_python').run(result)
+        self.assertTrue(result.failures, result.errors)
+        print('loop guard plant: emulated-3.13 row RED; original module preserved')
+
+    def test_toolchain_home_missing(self):
+        spec = self.base / 'spec.json'
+        spec.write_text(json.dumps(self.spec))
+        empty = self.base / 'empty-home'
+        empty.mkdir()
+        base = {k: v for k, v in os.environ.items() if k != 'RUSTUP_HOME'}
+        for extra in ({'HOME': str(empty)}, {'HOME': str(empty), 'RUSTUP_HOME': 'relative/.rustup'},
+                      {'RUSTUP_HOME': str(empty / 'absent')}):
+            result = subprocess.run([sys.executable, '-I', '-B', str(runner.MODULE), str(spec), str(self.root),
+                                     str(self.work), TARGET], env=dict(base, **extra), capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stderr), (1, 'refused: toolchain_home_missing\n'), extra)
+            self.assertFalse(self.work.exists())
+            self.assertFalse((empty / '.rustup').exists())
 
     def test_deep_json(self):
         spec = self.base / 'deep.json'

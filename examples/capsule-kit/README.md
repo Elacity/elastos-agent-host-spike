@@ -73,10 +73,12 @@ and table type errors receive `malformed_toml`. Schema errors receive `invalid_s
 filesystem failures receive `invalid_input`. Invalid exported paths receive `invalid_path`, export
 limits receive `export_limit`, and target drift receives `unpinned_target`.
 
-The environment allows only the operator's `PATH` and optional `RUSTUP_HOME`, then supplies private
-Home, temporary, Cargo and target directories, the pinned `RUSTUP_TOOLCHAIN`, fixed locale and
-epoch, `TZ=UTC`, and disabled incremental compilation. The operator selects the observed compiler through
-`PATH` and supplies its installed toolchain store through `RUSTUP_HOME` when using rustup.
+The environment allows only the operator's `PATH` and rustup's toolchain home, then supplies private
+Home, temporary, Cargo and target directories, the pinned `RUSTUP_TOOLCHAIN`, `RUSTUP_AUTO_INSTALL=0`,
+fixed locale and epoch, `TZ=UTC`, and disabled incremental compilation. The operator selects the
+observed compiler through `PATH`. The toolchain home is `RUSTUP_HOME` when exported, otherwise rustup's
+default `$HOME/.rustup`, read before Home is replaced; a missing or relative home receives
+`toolchain_home_missing` before anything is created in the work directory.
 Cargo runs with `--locked --offline`; the generated configuration also sets offline mode.
 Its `[build] rustflags` remap the source, Cargo home, Home and compiler sysroot paths to
 `/src`, `/cargo`, `/home` and `/rust` for reproducible output.
@@ -90,6 +92,7 @@ the `wasm32-unknown-unknown` target has no installed `libcore-*.rlib`.
 Call `run(spec, repo, work_dir, target)`, or use the CLI:
 
 ```sh
+# A stock rustup install needs no RUSTUP_HOME: the runner reads $HOME/.rustup before it replaces HOME.
 python3 -I -B examples/capsule-kit/scripts/build_run.py spec.json /path/to/repo /path/to/fresh-work wasm32-unknown-unknown
 ```
 
@@ -113,7 +116,9 @@ in the target profile directory is required: zero receives `missing_artifact`, s
 `multiple_artifacts`, and a symlink or irregular artifact receives `invalid_artifact`.
 Input refusals from `build_input.py` retain their codes. The CLI exits 1 with `refused: <code>`;
 bad JSON (including excessive nesting) or an oversized spec receives `invalid_spec`.
-An invalid input path, including a symlink loop, receives `invalid_input`; bad argument count exits 2.
+An invalid input path, including a symlink loop, receives `invalid_input` on Python 3.11, 3.12 and 3.13
+(3.13's `Path.resolve()` no longer raises on a loop, so both scripts test for `ELOOP` first); bad
+argument count exits 2.
 
 Run `python3 -I -B examples/capsule-kit/scripts/build_run_test.py` with Python 3.11+.
 The real tests require installed Rust 1.95.0 and the `wasm32-unknown-unknown` target.
