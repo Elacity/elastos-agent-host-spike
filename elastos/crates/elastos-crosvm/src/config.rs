@@ -60,6 +60,9 @@ impl CrosvmConfig {
 
     /// Validate the configuration
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.crosvm_bin.is_absolute() {
+            return Err(ConfigError::CrosvmPathNotAbsolute(self.crosvm_bin.clone()));
+        }
         if !self.crosvm_bin.exists() {
             return Err(ConfigError::CrosvmNotFound(self.crosvm_bin.clone()));
         }
@@ -382,6 +385,9 @@ fn sanitize_crosvm_boot_args(args: &str) -> String {
 /// Errors that can occur during configuration
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("crosvm binary requires an absolute path: {0}")]
+    CrosvmPathNotAbsolute(PathBuf),
+
     #[error("crosvm binary not found at: {0}")]
     CrosvmNotFound(PathBuf),
 
@@ -399,6 +405,17 @@ pub enum ConfigError {
 mod tests {
     use super::*;
     use elastos_common::{CapsuleType, MicroVmConfig, ResourceLimits};
+
+    #[test]
+    fn crosvm_config_refuses_relative_binary_paths() {
+        for path in ["crosvm", "bin/crosvm", "./crosvm", ""] {
+            let config = CrosvmConfig::new().with_crosvm_bin(path);
+            assert!(matches!(
+                config.validate(),
+                Err(ConfigError::CrosvmPathNotAbsolute(p)) if p == std::path::Path::new(path)
+            ));
+        }
+    }
 
     #[test]
     fn test_vm_config_from_manifest() {
