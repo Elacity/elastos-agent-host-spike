@@ -147,8 +147,12 @@ namespaces available. Fixture keys and all test directories are removed after ea
 ### macOS/Linux CID parity gate
 
 The CTO builds the same release with `release.py` on the Mac and a Linux host,
-using the same spec, source revision and inputs. Copy one release output next to
-the other, keeping each `bundle/` and `claim.json` together, then run:
+using a separate spec for each host. The specs must have identical `revision`,
+`target`, `source_closure`, and `dependencies`, and identical compiler `release`,
+`commit-hash`, and `LLVM version`. Each host supplies its own `rustc_verbose` from
+`rustc -vV`; only the `host:` line differs. `build_input.py` pins the full
+`rustc -vV` output for each host. Copy one release output next to the other,
+keeping each `bundle/` and `claim.json` together, then run:
 
 ```sh
 python3 -I -B examples/capsule-kit/scripts/parity.py /physical/path/mac-release /physical/path/linux-release
@@ -160,6 +164,6 @@ The gate compares every canonical closure entry, including `capsule.json`, then
 compares CIDs and verifies both detached claims. Signing keys can differ.
 Success prints the common CID and exits 0. A difference prints the first differing
 file entry and `refused: listing_mismatch`; CID differences receive `cid_mismatch`,
-and missing release paths receive `missing_release`. Each refusal exits 1.
+and missing release paths receive `refused: missing_release: <path>`. Each refusal exits 1.
 The CTO runs and records the two-host proof by hand on this Mac and a Linux test VM.
 Run the local gate tests with `python3 -I -B examples/capsule-kit/scripts/parity_test.py`.

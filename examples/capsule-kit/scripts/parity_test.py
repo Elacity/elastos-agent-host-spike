@@ -1,4 +1,5 @@
 """Offline closure parity acceptance; disposable release keys and directories."""
+import contextlib
 import hashlib
 import importlib.util
 import itertools
@@ -55,11 +56,11 @@ class ParityTests(unittest.TestCase):
 
     def tool(self, *args):
         return subprocess.run(self.command + list(map(str, args)), check=True,
-                              capture_output=True, text=True, timeout=120).stdout.strip()
+                              capture_output=True, text=True, encoding='utf-8', timeout=120).stdout.strip()
 
-    def cli(self, *args):
+    def cli(self, *args, cwd=None):
         return subprocess.run([sys.executable, '-I', '-B', str(Path(parity.__file__)),
-                               *map(str, args)], capture_output=True, text=True, timeout=120)
+                               *map(str, args)], cwd=cwd, capture_output=True, text=True, encoding='utf-8', timeout=120)
 
     def test_identical_releases_different_keys(self):
         self.assertNotEqual((self.a / 'claim.json').read_bytes(), (self.b / 'claim.json').read_bytes())
@@ -124,11 +125,12 @@ class ParityTests(unittest.TestCase):
         with self.assertRaises(parity.Refusal) as caught:
             parity.run(self.a if a is None else a, self.b if b is None else b, bundle_cmd=['fixture'])
         self.assertEqual(caught.exception.code, code)
+        return caught.exception
 
     def test_missing_and_wrong_types(self):
-        for name in ('', '../x', self.root / 'missing'):
+        for name in ('../x', self.root / 'missing', self.root / 'b/../a'):
             with self.subTest(path=name), patch.object(parity.subprocess, 'Popen') as spawn:
-                self.refusal('missing_release', a=name)
+                self.assertEqual(self.refusal('missing_release', a=name).detail, str(name))
                 spawn.assert_not_called()
         for relative in ('.', 'bundle', 'claim.json'):
             path = self.b / relative
@@ -144,11 +146,19 @@ class ParityTests(unittest.TestCase):
                     if kind == 'file' and relative == 'claim.json':
                         path.unlink(); continue
                     with patch.object(parity.subprocess, 'Popen') as spawn:
-                        self.refusal('missing_release')
+                        self.assertEqual(self.refusal('missing_release').detail, str(path))
                         spawn.assert_not_called()
                     if kind == 'directory': path.rmdir()
                     elif kind != 'missing': path.unlink()
             saved.rename(path)
+
+    def test_empty_path_inside_release(self):
+        with contextlib.chdir(self.a), patch.object(parity.subprocess, 'Popen') as spawn:
+            self.assertEqual(self.refusal('missing_release', a='').detail, '<empty>')
+            spawn.assert_not_called()
+        result = self.cli('', self.b, cwd=self.a)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, 'refused: missing_release: <empty>\n')
 
     def test_symlink_roots_and_parents(self):
         link = self.root / 'link'; link.symlink_to(self.a, target_is_directory=True)
@@ -219,6 +229,7 @@ class ParityTests(unittest.TestCase):
                     proc.wait.assert_called_once_with()
                     proc.communicate.assert_called_once_with(timeout=120)
                     self.assertTrue(spawn.call_args.kwargs['start_new_session'])
+                    self.assertEqual(spawn.call_args.kwargs['encoding'], 'utf-8')
                     self.assertEqual(spawn.call_args.kwargs['stdin'], subprocess.DEVNULL)
                     self.assertEqual(spawn.call_args.kwargs['cwd'], release.BUNDLE_MANIFEST.parent)
 
@@ -227,7 +238,15 @@ class ParityTests(unittest.TestCase):
             self.assertEqual(self.cli(*args).returncode, 2)
         result = self.cli(self.a, self.root / 'absent')
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr, 'refused: missing_release\n')
+        self.assertEqual(result.stderr, f'refused: missing_release: {self.root / "absent"}\n')
+        for relative in ('bundle', 'claim.json'):
+            path = self.b / relative
+            saved = self.root / 'saved'
+            path.rename(saved)
+            result = self.cli(self.a, self.b)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, f'refused: missing_release: {path}\n')
+            saved.rename(path)
 
 
 if __name__ == '__main__':

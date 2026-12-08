@@ -19,14 +19,15 @@ def has_symlink(path):
 
 
 def release_paths(raw):
-    if not os.fspath(raw) or '..' in os.fspath(raw).split('/'): raise Refusal('missing_release')
+    text = os.fspath(raw)
+    if not text or '..' in text.split('/'): raise Refusal('missing_release', text or '<empty>')
     root = Path(raw).absolute()
     paths = (root, root / 'bundle', root / 'claim.json')
     try:
         for path, check in zip(paths, (stat.S_ISDIR, stat.S_ISDIR, stat.S_ISREG)):
             if has_symlink(path): raise Refusal('symlink_in_path')
-            if not check(os.lstat(path).st_mode): raise Refusal('missing_release')
-    except OSError: raise Refusal('missing_release') from None
+            if not check(os.lstat(path).st_mode): raise Refusal('missing_release', str(path))
+    except OSError: raise Refusal('missing_release', str(path)) from None
     return paths[1:]
 
 
@@ -43,7 +44,7 @@ def run(a, b, *, bundle_cmd=None):
         try:
             with subprocess.Popen(command + list(map(str, args)), cwd=BUNDLE_MANIFEST.parent,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True, start_new_session=True) as proc:
+                                  text=True, encoding='utf-8', start_new_session=True) as proc:
                 try: stdout, stderr = proc.communicate(timeout=120)
                 except BaseException:
                     try: os.killpg(proc.pid, signal.SIGKILL)
@@ -86,8 +87,8 @@ def main(args):
         print(run(*args))
         return 0
     except Refusal as error:
-        if error.detail: print(error.detail, file=sys.stderr)
-        print('refused: ' + error.code, file=sys.stderr)
+        if '\n' in error.detail: print(error.detail, file=sys.stderr)
+        print('refused: ' + error.code + (': ' + error.detail if error.detail and '\n' not in error.detail else ''), file=sys.stderr)
         return 1
 
 
