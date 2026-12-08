@@ -27,6 +27,7 @@ ACCEPTED_DOCUMENTS_APPROVAL = "AP5 slice 6 round 5l: per-host identities, each m
 ACCEPTED_DOCUMENTS_SHA256 = "b478f58990152b6812d210ae8104a97aa71a9dcbbb6259c9caa6dd5c6159083c"
 ACCEPTED_DOCUMENTS_BYTES = 129363
 ACCEPTED_DOCUMENTS_REASON = (
+    "Re-pin: these are not the previous Documents bytes. "
     "The staged build changes Cargo source identities by placing local dependencies "
     "under one workspace root; pinned 1.95.0 metadata changes executable sections. "
     "Host independence remains a universal-release gate; complete per-host measurements "

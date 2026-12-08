@@ -1848,8 +1848,9 @@ class ReleasePolicyTests(unittest.TestCase):
                 with open(os.environ['BUILD_CALLS'], 'a') as log:
                     log.write(json.dumps({'command': args[0], 'target': str(target)}) + '\\n')
                 if args[0] == 'metadata':
+                    # Real cargo metadata gives every package a source; a local package's is null.
                     print(json.dumps({'packages': [{'manifest_path': args[args.index('--manifest-path') + 1],
-                          'targets': [{'crate_types': ['cdylib'], 'name': 'fixture'}]}]}))
+                          'source': None, 'targets': [{'crate_types': ['cdylib'], 'name': 'fixture'}]}]}))
                 elif args[0] == 'build':
                     output = target / 'wasm32-unknown-unknown/release/fixture.wasm'
                     output.parent.mkdir(parents=True)
@@ -2800,9 +2801,11 @@ class ReleasePolicyTests(unittest.TestCase):
             for job in sorted(INSTALLED_APP_JOBS - MUSL_CHECK_JOBS):
                 found = {name for name in job_inputs(WORKFLOW, changed, job) if rule.is_notes_or_lab(name)}
                 self.assertIn(path, found, (job, planted))
-        # Line by line: the jobs' steps and every script they reach name no notes path but in two
+        # Line by line: the jobs' steps and every script they reach name no notes path but in three
         # messages, and build two test targets, in the elastos workspace, which name no lab crate.
-        messages = {("scripts/check-versioning.sh", "docs/VERSIONING.md"), ("scripts/publish-release.sh", "docs/VERSIONING.md")}
+        # The parity check names its identity record in its failure text and receipt; it never reads it.
+        messages = {("scripts/check-versioning.sh", "docs/VERSIONING.md"), ("scripts/publish-release.sh", "docs/VERSIONING.md"),
+                    ("scripts/build-component-parity-test.py", "docs/DOCUMENTS_COMPONENT_IDENTITY.md")}
         test_targets = {("scripts/pinned-model-consumer-proof.sh",
                          'env "${PROOF_ENV[@]}" "$CARGO_BIN" test --locked -p elastos-server --lib -- --ignored --nocapture '
                          '--exact "$test_id"'),

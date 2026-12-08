@@ -123,6 +123,50 @@ class UniversalComponentsTest(unittest.TestCase):
         inputs.stage_universal_components(args)
         self.assertEqual((args.output / "documents" / self.contract["entrypoint"]).read_bytes(), self.payload)
 
+    def linked_parent(self):
+        """Stand in for macOS /tmp and /var: a temp parent reached through a symlink."""
+        real = self.root / "private-tmp"
+        real.mkdir()
+        link = self.root / "tmp"
+        link.symlink_to(real, target_is_directory=True)
+        return link
+
+    def test_bundles_under_a_symlinked_temp_parent_build_and_stage(self):
+        link = self.linked_parent()
+        shutil.copytree(self.source, link / "source")
+        self.args.output = link / "canonical"
+        with patch.object(inputs, "SOURCE_ROOT", link / "source"):
+            args = self.build()
+            args.output = link / "staged"
+            inputs.stage_universal_components(args)
+        self.assertEqual((args.output / "documents" / self.contract["entrypoint"]).read_bytes(), self.payload)
+
+    def test_symlinked_bundle_or_interior_under_a_symlinked_parent_is_refused(self):
+        link = self.linked_parent()
+        self.args.output = link / "canonical"
+        args = self.build()
+        for mutation in ("interior", "bundle"):
+            with self.subTest(mutation=mutation):
+                directory, saved = args.input / "documents", link / "saved-documents"
+                if mutation == "interior":
+                    directory.rename(saved)
+                    directory.symlink_to(saved, target_is_directory=True)
+                    staged = args
+                    # The no-follow open itself refuses the link, not only the inventory.
+                    with self.assertRaises(OSError):
+                        inputs.read_universal_file(directory / self.contract["entrypoint"], 1024, args.input)
+                else:
+                    staged = SimpleNamespace(**vars(args))
+                    staged.input = link / "bundle-link"
+                    staged.input.symlink_to(args.input, target_is_directory=True)
+                staged.output = link / ("staged-" + mutation)
+                with self.assertRaises((ValueError, OSError)):
+                    inputs.stage_universal_components(staged)
+                self.assertFalse(staged.output.exists())
+                if mutation == "interior":
+                    directory.unlink()
+                    saved.rename(directory)
+
     def test_build_failure_cleans_generated_component_and_owned_output(self):
         def fail(*args, **kwargs):
             (self.source / "capsules/documents" / self.contract["entrypoint"]).write_bytes(self.payload)
@@ -168,8 +212,8 @@ class UniversalComponentsTest(unittest.TestCase):
             inputs.stage_universal_components(args)
         self.assertFalse(args.output.exists())
         original = inputs.read_universal_file
-        def mutated(path, ceiling):
-            data = original(path, ceiling)
+        def mutated(path, ceiling, root):
+            data = original(path, ceiling, root)
             return data + b"tamper" if path.name.endswith(".wasm") else data
         with patch.object(inputs, "read_universal_file", side_effect=mutated), self.assertRaises(ValueError):
             inputs.stage_universal_components(args)

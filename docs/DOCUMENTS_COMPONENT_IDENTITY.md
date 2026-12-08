@@ -18,11 +18,19 @@ triple and refuses hosts without complete measurements.
 | Staged builder | `x86_64-unknown-linux-gnu` | `353b2341726908d56e188e4ce044e1e451fc9fcc68d3a78c6ce97c13761374a2` | 129740 | CTO: two runs on ROG (WSL Ubuntu x86_64, glibc) at 7d1c52d28 |
 | Staged builder | `aarch64-unknown-linux-gnu` | `17fadc3e585ad55ff65635687999619be253d6027f4ae11f50d0fffdf97c7823` | 129952 | CTO: two builds on lima1 (Ubuntu arm64 VM, glibc) at 7d1c52d28 |
 
-The transition from the previous identity to the staged identity comes from
-placing path dependencies under one Cargo workspace root. Host independence
-remains an acceptance gate; this change records per-host identities instead of
-claiming one identity for all hosts. All three hosts now have complete measurements in the parity table. The Mac digest
-is unchanged by this correction. The `cli-home` and `cli-control` builds on
+This is a re-pin, not the same Documents component as before. On every
+measured host the staged builder's bytes differ from the previous
+package-root builder's bytes. The change comes from placing path dependencies
+under one Cargo workspace root, which changes Cargo source identities and so
+the compiled code; the pinned 1.95.0 metadata changes executable sections (see
+below). Release and Source Home builds also differ by design on hosts other
+than Linux x86_64: every release worker packages the one canonical Linux x86_64
+build, while Source Home builds that host's pinned bytes.
+
+Host independence remains an acceptance gate; this change records per-host
+identities instead of claiming one identity for all hosts. All three hosts now
+have complete measurements in the parity table. The staged macOS digest
+recorded earlier is kept by this correction. The `cli-home` and `cli-control` builds on
 macOS arm64 each produced the recorded digest and 129363 bytes from separate
 fresh target directories with the pinned compiler.
 

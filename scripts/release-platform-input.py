@@ -792,11 +792,18 @@ def discover_universal_components():
     return result
 
 
-def open_universal_directory(path):
-    parts = Path(os.path.abspath(path)).parts
-    fd = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY)
+def open_universal_directory(root, path=None):
+    """Open the bundle root and each directory inside it down to path without following links.
+
+    Only the root's existing parent is resolved, once, so system ancestor links such as
+    macOS /tmp and /var work while the bundle directory and its interior stay link-free."""
+    root = Path(os.path.abspath(root))
+    relative = Path(os.path.abspath(root if path is None else path)).relative_to(root).parts
+    if not root.name:
+        raise ValueError("universal component root must be a named directory")
+    fd = os.open(os.path.realpath(root.parent), os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for part in parts[1:]:
+        for part in (root.name, *relative):
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
@@ -806,9 +813,9 @@ def open_universal_directory(path):
         raise
 
 
-def read_universal_file(path, ceiling):
-    """Open each directory and the file without following links, even on swaps."""
-    fd = open_universal_directory(path.parent)
+def read_universal_file(path, ceiling, root):
+    """Open each directory below root's parent and the file without following links, even on swaps."""
+    fd = open_universal_directory(root, path.parent)
     try:
         child = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         with os.fdopen(child, "rb") as reader:
@@ -874,7 +881,7 @@ def build_universal_components(args):
                     run(str(SCRIPT_ROOT / "build-component-capsule.sh"), str(capsule))
                 else:
                     raise ValueError("unsupported universal bus contract")
-                data = read_universal_file(binary, WHOLE_CONTENT_CEILING)
+                data = read_universal_file(binary, WHOLE_CONTENT_CEILING, capsule)
             finally:
                 binary.unlink(missing_ok=True)
             record = {**contract, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
@@ -900,7 +907,7 @@ def build_universal_components(args):
 def stage_universal_components(args):
     source = source_identity(args.source_commit, args.source_tree)
     components = discover_universal_components()
-    data = read_universal_file(args.input / "universal-components.json", 1024 * 1024)
+    data = read_universal_file(args.input / "universal-components.json", 1024 * 1024, args.input)
     if not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or hashlib.sha256(data).hexdigest() != args.sha256:
         raise ValueError("universal manifest SHA-256 differs from job output")
     manifest = json.loads(data)
@@ -919,13 +926,13 @@ def stage_universal_components(args):
             record = manifest["components"][name]
             if type(record) is not dict or any(record.get(key) != value for key, value in contract.items()):
                 raise ValueError("universal component contract differs from source")
-            data = read_universal_file(args.input / name / contract["entrypoint"], WHOLE_CONTENT_CEILING)
+            data = read_universal_file(args.input / name / contract["entrypoint"], WHOLE_CONTENT_CEILING, args.input)
             check_universal_component(data, record)
             dest = args.output / name / contract["entrypoint"]
             dest.parent.mkdir(parents=True, exist_ok=True)
             with dest.open("xb") as writer:
                 writer.write(data)
-            check_universal_component(read_universal_file(dest, WHOLE_CONTENT_CEILING), record)
+            check_universal_component(read_universal_file(dest, WHOLE_CONTENT_CEILING, args.output), record)
     except Exception:
         shutil.rmtree(args.output)
         raise
