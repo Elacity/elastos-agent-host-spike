@@ -743,12 +743,12 @@ impl ObjectStore<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static PROTECTED_READ_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn take_protected_read_bytes() -> u64 {
     PROTECTED_READ_BYTES.with(|slot| slot.replace(0))
 }
@@ -767,14 +767,14 @@ impl ProtectedRead<'_> {
                 .take(self.max_bytes.saturating_sub(bytes.len() as u64) + 1)
                 .read_to_end(&mut bytes)
                 .with_context(|| format!("failed to read {path:?}"))?;
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             PROTECTED_READ_BYTES.with(|slot| slot.set(slot.get() + bytes.len() as u64));
             if bytes.len() as u64 > self.max_bytes {
                 return Err(ProtectedObjectTooLarge.into());
             }
             bytes
         };
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if self.max_bytes == u64::MAX {
             PROTECTED_READ_BYTES.with(|slot| slot.set(slot.get() + bytes.len() as u64));
         }

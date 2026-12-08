@@ -3030,8 +3030,9 @@ impl ComponentState {
                     .get("message")
                     .and_then(|value| value.as_str())
                     .unwrap_or("read failed");
-                if code == "stale_revision" {
-                    return Err(V2BusError::Conflict(format!("stale_revision: {message}")));
+                // A ranged read's revision mismatch is a conflict, as on the proof host; legacy reads keep Invalid.
+                if code == "stale_revision" || (pending.ranged && code == "revision_conflict") {
+                    return Err(V2BusError::Conflict(format!("{code}: {message}")));
                 }
                 return Err(v2_error(bus_error(code, message)));
             }
@@ -7111,6 +7112,14 @@ mod tests {
                         "legacy body stays unchanged"
                     );
                 }
+                if body["if_revision"].as_str() == Some("conflict") {
+                    return Ok(
+                        serde_json::json!({"id":1,"response":{"type":"resource_result","result":{
+                            "status":"error","code":"revision_conflict","message":"changed between reads"
+                        }}})
+                        .to_string(),
+                    );
+                }
                 if body["if_revision"]
                     .as_str()
                     .is_some_and(|rev| rev != "object-rev")
@@ -7182,6 +7191,11 @@ mod tests {
         request.params = br#"{"offset":4,"length":3,"if_revision":"old"}"#.to_vec();
         assert!(
             matches!(state.windowed_read(&request, false), Err(V2BusError::Conflict(message)) if message.contains("stale_revision"))
+        );
+        // A ranged read's revision_conflict is a Conflict, matching the bus2-proof host.
+        request.params = br#"{"offset":4,"length":3,"if_revision":"conflict"}"#.to_vec();
+        assert!(
+            matches!(state.windowed_read(&request, false), Err(V2BusError::Conflict(message)) if message.contains("revision_conflict"))
         );
         let legacy = state.windowed_read(&read_request(64), false).unwrap();
         assert!(legacy.revision.is_none());
