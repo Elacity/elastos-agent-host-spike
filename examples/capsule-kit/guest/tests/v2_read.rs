@@ -111,3 +111,30 @@ fn a_source_that_ignores_the_limit_is_still_refused_at_the_cap() {
         Err(BusError::Invalid(_))
     ));
 }
+
+#[test]
+fn byte_adapter_keeps_limits_bytes_and_all_stream_endings() {
+    enum Result {
+        Complete(usize),
+        Dropped,
+        Cancelled,
+    }
+    struct Reader(Result);
+    impl Reader {
+        async fn read(&mut self, buffer: Vec<u8>) -> (Result, Vec<u8>) {
+            assert_eq!(buffer.capacity(), 7);
+            (std::mem::replace(&mut self.0, Result::Dropped), vec![42])
+        }
+    }
+    capsule_kit_guest::v2_byte_stream!(Stream, Reader, Result);
+    for (wire, expected) in [
+        (Result::Complete(1), StreamEnd::More),
+        (Result::Dropped, StreamEnd::Closed),
+        (Result::Cancelled, StreamEnd::Cancelled),
+    ] {
+        if let Result::Complete(count) = wire {
+            assert_eq!(count, 1);
+        }
+        assert_eq!(ready(Stream(Reader(wire)).read(7)), (expected, vec![42]));
+    }
+}

@@ -317,7 +317,7 @@ fn the_reader_refuses_more_bytes_than_it_asked_for_even_if_they_arrive() {
     let (outcome, _) = read(state, vec![NOTES], Duration::from_millis(50));
     let shown = frames(&outcome);
     assert!(
-        shown[0][0].contains("sent more than the 16384 bytes asked for"),
+        shown[0][0].contains("more than the 16384 bytes asked for arrived; none are used"),
         "{shown:?}"
     );
 }
