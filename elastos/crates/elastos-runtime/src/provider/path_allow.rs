@@ -80,7 +80,8 @@ fn root_specs(provider: RuntimeProviderId) -> Vec<(&'static str, &'static str, b
         RuntimeProviderId::Did
         | RuntimeProviderId::BundleProvider
         | RuntimeProviderId::Wallet
-        | RuntimeProviderId::Model => Vec::new(),
+        | RuntimeProviderId::Model
+        | RuntimeProviderId::Ipfs => Vec::new(),
     }
 }
 
@@ -350,7 +351,72 @@ pub(super) fn render_with_plan(
     executable: &Path,
     landlock_abi: u32,
 ) -> Result<(HelperConfinement, super::landlock_plan::Plan), String> {
-    render_declared_with_plan(provider, admitted, data_dir, &[], executable, landlock_abi)
+    render_declared_with_helpers_and_plan(
+        provider,
+        admitted,
+        data_dir,
+        &[],
+        executable,
+        landlock_abi,
+        &super::child::Declared::default(),
+    )
+}
+
+/// Compose checked roots and exact helper bindings before either OS installs the plan.
+pub(super) fn render_declared_with_helpers_and_plan(
+    provider: RuntimeProviderId,
+    admitted: &AdmittedRights,
+    data_dir: &Path,
+    declared: &[DeclaredRoot],
+    executable: &Path,
+    landlock_abi: u32,
+    bindings: &super::child::Declared,
+) -> Result<(HelperConfinement, super::landlock_plan::Plan), String> {
+    bindings.check(admitted)?;
+    let data = std::fs::canonicalize(data_dir).map_err(|e| e.to_string())?;
+    if bindings
+        .helpers
+        .iter()
+        .any(|h| reaches_device_key(&data, h) || h.starts_with(data.join("identity")))
+    {
+        return Err("provider plan refused: helper reaches identity".into());
+    }
+    let (mut confinement, mut plan) = render_declared_with_plan(
+        provider,
+        admitted,
+        data_dir,
+        declared,
+        executable,
+        landlock_abi,
+    )?;
+    confinement
+        .seatbelt
+        .push_str(&super::macos_profile::render_declared(
+            &bindings.helpers,
+            &bindings.tcp_connect,
+        ));
+    for path in declared
+        .iter()
+        .filter(|_| admitted.admits("storage"))
+        .map(|r| &r.path)
+        .chain(bindings.helpers.iter())
+    {
+        for ancestor in metadata_literals(path.parent().ok_or("provider path has no parent")?)? {
+            if !confinement.metadata.contains(&ancestor) {
+                let index = confinement.metadata.len();
+                confinement.seatbelt.push_str(&format!(
+                    "(allow file-read-metadata (literal (param \"META_{index}\")))\n"
+                ));
+                confinement.metadata.push(ancestor);
+            }
+        }
+    }
+    super::landlock_plan::bind_declared_helpers(&mut plan, &bindings.helpers)?;
+    if plan.rules.iter().any(|r| reaches_device_key(&data, &r.1)) {
+        return Err("provider plan refused: plan reaches identity/device.key".into());
+    }
+    confinement.landlock = plan.rules.clone();
+    Ok((confinement, plan))
 }
 
 pub(super) fn render_declared_with_plan(
@@ -1554,3 +1620,7 @@ mod tests {
         assert!(!home.site.join("new.txt").exists(), "SiteRoot is read-only");
     }
 }
+
+#[cfg(test)]
+#[path = "tests/ipfs_plan.rs"]
+mod ipfs_plan_tests;

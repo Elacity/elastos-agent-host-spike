@@ -332,12 +332,12 @@ pub(super) fn prepare_path_allow(
     // Each helper's filter comes from the admitted grant. Did's list is not reused.
     if !matches!(
         provider,
-        RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain
+        RuntimeProviderId::Localhost
+            | RuntimeProviderId::Object
+            | RuntimeProviderId::Chain
+            | RuntimeProviderId::Ipfs
     ) {
-        return Err(
-            "provider start is refused: the path allow-list filter is only for localhost, object, and chain"
-                .into(),
-        );
+        return Err("provider start is refused: the provider has no path allow-list filter".into());
     }
     assemble(provider, admitted, plan)
 }

@@ -91,7 +91,8 @@ pub(super) fn render_macos_profile(
         | RuntimeProviderId::Wallet
         | RuntimeProviderId::Localhost
         | RuntimeProviderId::Object
-        | RuntimeProviderId::Chain => "(allow file-read* (literal \"/\"))",
+        | RuntimeProviderId::Chain
+        | RuntimeProviderId::Ipfs => "(allow file-read* (literal \"/\"))",
     });
     forms.push("(allow sysctl-read)");
     for row in admitted
@@ -112,10 +113,26 @@ pub(super) fn render_macos_profile(
 
 /// A child's declared helpers, each one exact `literal`, and TCP ports, `localhost`
 /// only. `(deny default)` and `(deny network*)` refuse the rest.
-#[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 pub(super) fn render_declared(helpers: &[std::path::PathBuf], tcp_connect: &[u16]) -> String {
     let mut forms = String::new();
+    if !helpers.is_empty() {
+        forms.push_str("(allow process-fork)\n(allow signal (target children))\n(allow file-read* file-write-data (literal \"/dev/null\"))\n(allow file-read* (literal \"/dev/urandom\"))\n");
+    }
     for helper in helpers {
+        forms.push_str(&format!(
+            "(allow file-read* (literal \"{}\"))\n",
+            helper.display()
+        ));
         let exact = format!("(allow process-exec (literal \"{}\"))\n", helper.display());
         forms.push_str(&exact);
     }
@@ -489,7 +506,13 @@ mod tests {
         ];
         assert_eq!(
             render_declared(&helpers, &[5001, 8080]),
-            "(allow process-exec (literal \"/opt/k/bin/ipfs\"))
+            "(allow process-fork)
+(allow signal (target children))
+(allow file-read* file-write-data (literal \"/dev/null\"))
+(allow file-read* (literal \"/dev/urandom\"))
+(allow file-read* (literal \"/opt/k/bin/ipfs\"))
+(allow process-exec (literal \"/opt/k/bin/ipfs\"))
+(allow file-read* (literal \"/opt/k/bin/x\"))
 (allow process-exec (literal \"/opt/k/bin/x\"))
 (allow network-outbound (remote tcp \"localhost:5001\"))
 (allow network-outbound (remote tcp \"localhost:8080\"))

@@ -1022,6 +1022,46 @@ pub(super) fn bind_helpers(plan: &mut Plan, helpers: &[PathBuf]) -> Result<(), S
     Ok(())
 }
 
+/// Plan devices for child standard streams and entropy alongside exact helper files.
+pub(super) fn bind_declared_helpers(plan: &mut Plan, helpers: &[PathBuf]) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    bind_helpers(plan, helpers)?;
+    #[cfg(target_os = "macos")]
+    for helper in helpers {
+        use std::os::unix::fs::MetadataExt;
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let (info, held) = open_stat(helper, flags).map_err(|e| e.to_string())?;
+        let named = std::fs::symlink_metadata(helper).map_err(|e| e.to_string())?;
+        if info.st_mode & libc::S_IFMT != libc::S_IFREG
+            || info.st_mode & 0o111 == 0
+            || (info.st_dev as u64, info.st_ino) != (named.dev(), named.ino())
+        {
+            return Err("child plan refused: helper changed during check".into());
+        }
+        plan.rules
+            .push(PathRule("HELPER_EXECUTABLE", helper.clone(), BINARY));
+        plan.file_pins.push(Some((named.dev(), named.ino())));
+        plan.held.push(Some(held));
+    }
+    if !helpers.is_empty() {
+        for (path, access) in [("/dev/null", READ_FILE | 2), ("/dev/urandom", READ_FILE)] {
+            #[cfg(target_os = "linux")]
+            let flags = libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+            #[cfg(not(target_os = "linux"))]
+            let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+            let (info, held) = open_stat(Path::new(path), flags).map_err(|e| e.to_string())?;
+            if info.st_mode & libc::S_IFMT != libc::S_IFCHR {
+                return Err("child plan refused: expected character device".into());
+            }
+            plan.rules
+                .push(PathRule("CHILD_DEVICE", path.into(), access));
+            plan.file_pins.push(None);
+            plan.held.push(Some(held));
+        }
+    }
+    Ok(())
+}
+
 /// One helper directory, with the device and inode of that directory.
 pub(super) struct AllowRoot {
     pub name: &'static str,
@@ -1259,6 +1299,7 @@ mod tests {
             Localhost => "LOCALHOST_PROVIDER",
             Object => "OBJECT_PROVIDER",
             Chain => "CHAIN_PROVIDER",
+            Ipfs => "IPFS_PROVIDER",
         };
         if users.contains(name) {
             result.extend(paths(lab_section(
@@ -1382,6 +1423,7 @@ mod tests {
                 Localhost => "localhost-provider",
                 Object => "object-provider",
                 Chain => "chain-provider",
+                Ipfs => "ipfs-provider",
             };
             let fixture = format!(
                 "{}/../../../capsules/{name}/tests/fixtures/confine/declared-rights.json",

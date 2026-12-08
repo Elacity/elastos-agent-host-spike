@@ -145,4 +145,5 @@
 # +4: SEC-CON slice 5 review fix: refusal remedies name where a declared root belongs (Gemini); measured 14,966 on 8 Dec 2026.
 # +79: SEC-CON slice 6 binds a generic child's declared helpers (both OS arms) and TCP ports (macOS localhost; Linux refuses) (14,904 -> 14,983). Measured 8 Dec 2026.
 # Merge of slices 5 and 6 (CTO 8 Dec 2026): 14,904 + 62 (slice 5) + 79 (slice 6) = 15,045, measured with scripts/core-size.py on the merged tree.
-15045
+# +123: SEC-CON slice 7 composes declared roots, held helpers and child devices; measured 15,168 core code lines.
+15168

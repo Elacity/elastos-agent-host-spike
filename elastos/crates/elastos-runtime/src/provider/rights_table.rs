@@ -62,6 +62,7 @@ pub(super) enum RuntimeProviderId {
     Localhost,
     Object,
     Chain,
+    Ipfs,
 }
 
 impl RuntimeProviderId {
@@ -85,6 +86,7 @@ impl RuntimeProviderId {
             "localhost-provider" => Some(Self::Localhost),
             "object-provider" => Some(Self::Object),
             "chain-provider" => Some(Self::Chain),
+            "ipfs-provider" => Some(Self::Ipfs),
             _ => None,
         }
     }
@@ -94,7 +96,7 @@ impl RuntimeProviderId {
             Self::Did | Self::BundleProvider => DID_RIGHT_IDS,
             Self::Wallet => WALLET_RIGHT_IDS,
             Self::Model => MODEL_RIGHT_IDS,
-            Self::Localhost | Self::Object | Self::Chain => HELPER_RIGHT_IDS,
+            Self::Localhost | Self::Object | Self::Chain | Self::Ipfs => HELPER_RIGHT_IDS,
         }
     }
 
@@ -141,7 +143,7 @@ impl RuntimeProviderId {
             Self::Localhost => "munmap readlink rmdir set_tid_address stat lstat",
             Self::Object => "flock getpid munmap readlink rename renameat rmdir set_tid_address stat lstat",
             Self::Chain => "connect recvfrom sendmmsg epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit munmap rseq rt_sigprocmask rename renameat set_tid_address stat lstat",
-            Self::Did | Self::BundleProvider | Self::Wallet | Self::Model => "",
+            Self::Did | Self::BundleProvider | Self::Wallet | Self::Model | Self::Ipfs => "",
         }
     }
 }
@@ -179,6 +181,7 @@ mod tests {
             ("did-provider", RuntimeProviderId::Did),
             ("wallet-provider", RuntimeProviderId::Wallet),
             ("model-provider", RuntimeProviderId::Model),
+            ("ipfs-provider", RuntimeProviderId::Ipfs),
         ] {
             let granted = for_provider(provider);
             let path = format!(
@@ -229,6 +232,7 @@ mod tests {
             RuntimeProviderId::Localhost,
             RuntimeProviderId::Object,
             RuntimeProviderId::Chain,
+            RuntimeProviderId::Ipfs,
         ] {
             assert_eq!(
                 resolve(provider, &expanded)

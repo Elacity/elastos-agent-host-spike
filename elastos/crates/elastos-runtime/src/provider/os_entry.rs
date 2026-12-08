@@ -1299,7 +1299,12 @@ mod tests {
             );
             assert!(RuntimeProviderId::from_component_key(key).is_some());
         }
-        for key in ["localhost-provider", "object-provider", "chain-provider"] {
+        for key in [
+            "localhost-provider",
+            "object-provider",
+            "chain-provider",
+            "ipfs-provider",
+        ] {
             assert!(RuntimeProviderId::from_component_key(key).is_none());
             assert!(RuntimeProviderId::path_allow(key).is_some());
         }
@@ -1924,7 +1929,12 @@ mod tests {
             "reason": "v2 package without rights", "capabilities": [], "audit_events": []
         }))
         .unwrap();
-        for key in ["localhost-provider", "object-provider", "chain-provider"] {
+        for key in [
+            "localhost-provider",
+            "object-provider",
+            "chain-provider",
+            "ipfs-provider",
+        ] {
             let started = start_path_allow(key, &omitted, &executable, dir.path(), stdio());
             assert_eq!(started.expect_err("refused"), refusal(key));
         }
