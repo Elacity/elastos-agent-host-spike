@@ -143,3 +143,23 @@ CLI test also uses the network-isolated build; it fails when OS isolation report
 `network_isolation_unavailable`, as on a Mac inside a nested sandbox. The CTO reruns
 that test on the host Mac. Linux host acceptance runs the same test with network
 namespaces available. Fixture keys and all test directories are removed after each test.
+
+### macOS/Linux CID parity gate
+
+The CTO builds the same release with `release.py` on the Mac and a Linux host,
+using the same spec, source revision and inputs. Copy one release output next to
+the other, keeping each `bundle/` and `claim.json` together, then run:
+
+```sh
+python3 -I -B examples/capsule-kit/scripts/parity.py /physical/path/mac-release /physical/path/linux-release
+```
+
+Use physical paths on macOS (`pwd -P`); temporary paths can resolve under
+`/private/tmp` or `/private/var` because `/tmp` and `/var` are system symlinks.
+The gate compares every canonical closure entry, including `capsule.json`, then
+compares CIDs and verifies both detached claims. Signing keys can differ.
+Success prints the common CID and exits 0. A difference prints the first differing
+file entry and `refused: listing_mismatch`; CID differences receive `cid_mismatch`,
+and missing release paths receive `missing_release`. Each refusal exits 1.
+The CTO runs and records the two-host proof by hand on this Mac and a Linux test VM.
+Run the local gate tests with `python3 -I -B examples/capsule-kit/scripts/parity_test.py`.
