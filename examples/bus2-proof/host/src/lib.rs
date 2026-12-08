@@ -48,6 +48,9 @@ pub struct HostState {
     /// Test only: the next `ui.present` returns Invalid with this reason and
     /// draws nothing.
     pub refuse_next_present: Option<String>,
+    /// Test only: the trailing future of the next completed read returns
+    /// Denied with this reason instead of ok.
+    pub deny_next_read_trailer: Option<String>,
     /// Test clock in milliseconds. `0` is the start of the clock.
     pub now_ms: u64,
     /// Object URI to object, standing in for the Library.
@@ -82,6 +85,7 @@ impl Default for HostState {
             credentials: Vec::new(),
             frames: Vec::new(),
             refuse_next_present: None,
+            deny_next_read_trailer: None,
             next_id: 0,
         }
     }

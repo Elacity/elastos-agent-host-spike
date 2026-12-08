@@ -341,8 +341,8 @@ fn the_guest_core_module_has_no_bus_v1_or_foreign_imports() {
     let core_path = common::root()
         .join("target/wasm32-unknown-unknown/release")
         .join("archive_bus2_guest.wasm");
-    let core = std::fs::read(&core_path)
-        .unwrap_or_else(|err| panic!("{}: {err}", core_path.display()));
+    let core =
+        std::fs::read(&core_path).unwrap_or_else(|err| panic!("{}: {err}", core_path.display()));
     let core_imports = check_sealed_core_module(&core)
         .unwrap_or_else(|err| panic!("{}: {err}", core_path.display()));
     for used in ["capabilities", "providers", "ui"] {
@@ -600,6 +600,57 @@ fn no_grant_returns_a_denied_bus_error_and_renders_nothing() {
     assert!(
         outcome.state.reads.is_empty(),
         "no read may start without a grant"
+    );
+}
+
+#[test]
+fn a_revoked_grant_stops_the_read_and_renders_nothing() {
+    let zip = build_zip(&[("secret.txt", b"hidden", 0)]);
+    let mut state = state_with(&[(ZIP_URI, zip)]);
+    state.revoked.push("grant:1".to_string());
+
+    let outcome = run_guest(state, vec![ZIP_URI], Duration::from_millis(50));
+    match &outcome.ending {
+        Ending::ReturnedError(BusError::Denied(why)) => {
+            assert!(why.contains("grant:1"), "expected grant:1: {why}");
+        }
+        other => panic!("expected ReturnedError(Denied), got {other:?}"),
+    }
+    assert_eq!(outcome.state.grants.len(), 1);
+    assert!(
+        outcome.state.frames.is_empty(),
+        "nothing may be rendered when providers.invoke is denied: {:?}",
+        outcome.state.frames
+    );
+    assert!(
+        outcome.state.reads.is_empty(),
+        "no read may start when the grant is revoked"
+    );
+}
+
+#[test]
+fn a_denied_read_trailer_stops_the_run_and_renders_nothing() {
+    let zip = build_zip(&[("secret.txt", b"hidden", 0)]);
+    let mut state = state_with(&[(ZIP_URI, zip)]);
+    state.deny_next_read_trailer = Some("grant:1 was revoked during read".to_string());
+
+    let outcome = run_guest(state, vec![ZIP_URI], Duration::from_millis(50));
+    match &outcome.ending {
+        Ending::ReturnedError(BusError::Denied(why)) => {
+            assert!(why.contains("grant:1"), "expected grant:1: {why}");
+        }
+        other => panic!("expected ReturnedError(Denied), got {other:?}"),
+    }
+    assert_eq!(outcome.state.grants.len(), 1);
+    assert_eq!(outcome.state.reads.len(), 1);
+    assert!(matches!(
+        &outcome.state.reads[0].result,
+        Err(BusError::Denied(why)) if why.contains("grant:1")
+    ));
+    assert!(
+        outcome.state.frames.is_empty(),
+        "nothing may be rendered when the read trailer is denied: {:?}",
+        outcome.state.frames
     );
 }
 
