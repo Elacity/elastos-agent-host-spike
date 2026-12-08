@@ -12,9 +12,9 @@ use std::path::PathBuf;
 /// Helper executables and TCP ports a child may use beyond its admitted rows,
 /// from the provider's declaration. Both OS arms refuse every other one. A
 /// TCP declaration is macOS only: outbound connects use Seatbelt `localhost`;
-/// listeners are Runtime-bound loopback sockets the child inherits; its profile
-/// holds no network-bind or network-inbound rule.
-/// Seatbelt and Linux Landlock scope bind by port, so Runtime owns the address.
+/// macOS listen authority is the loopback socket the Runtime hands over
+/// (slice 8 wires and pins it). The child profile holds no network-bind or
+/// network-inbound rule. Runtime owns the listen address and socket.
 /// Linux refuses ports until the Runtime relay is wired.
 #[derive(Default)]
 pub struct Declared {

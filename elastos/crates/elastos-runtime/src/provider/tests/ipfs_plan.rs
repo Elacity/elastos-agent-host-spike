@@ -42,7 +42,7 @@ fn ipfs_plan_projection() {
     ipfs_probe(
         false,
         #[cfg(target_os = "linux")]
-        |_, _, _, _| unreachable!("projection only"),
+        |_, _, _, _, _| unreachable!("projection only"),
     );
 }
 
@@ -53,6 +53,7 @@ pub(in crate::provider) fn ipfs_probe(
         &Path,
         &str,
         &Path,
+        Option<&Path>,
     ) -> Option<i32>,
 ) {
     use super::super::child::Declared;
@@ -83,6 +84,7 @@ pub(in crate::provider) fn ipfs_probe(
     let probe = data.join("probe");
     std::fs::write(&source, r#"
 #include <fcntl.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <sys/wait.h>
@@ -96,7 +98,9 @@ int main(int n, char **v) {
  if(n==1) { char b; return read(0,&b,1)==0 && write(1,"ok",2)==2 ? 0 : 118; }
  if(v[1][0]=='x') { posix_spawn_file_actions_t f; posix_spawn_file_actions_init(&f); posix_spawn_file_actions_addopen(&f,0,"/dev/null",O_RDONLY,0); posix_spawn_file_actions_addopen(&f,1,"/dev/null",O_WRONLY,0); pid_t p; char *args[]={v[2],0}; if(posix_spawn(&p,v[2],&f,0,args,environ)) return 111; siginfo_t info={0}; if(waitid(P_PID,p,&info,WEXITED)) return 113; return info.si_code==CLD_EXITED?info.si_status:113; }
  if(v[1][0]=='l') { alarm(3); int c=accept(3,0,0); return c>=0?0:121; }
- if(v[1][0]=='b' || v[1][0]=='a' || v[1][0]=='z') { int s=socket(AF_INET,SOCK_STREAM,0); struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_addr.s_addr=htonl(v[1][0]=='a'?INADDR_ANY:INADDR_LOOPBACK); a.sin_port=htons(v[1][0]=='z'?0:atoi(v[2])); if(s<0 || bind(s,(void*)&a,sizeof(a)) || listen(s,1)) return 120; return 0; }
+ if(v[1][0]=='h') return n>=4 && linkat(AT_FDCWD,v[2],AT_FDCWD,v[3],0)==0 ? 0 : 116;
+ if(v[1][0]=='m') return n>=4 && rename(v[2],v[3])==0 ? 0 : 117;
+ if(v[1][0]=='b' || v[1][0]=='a' || v[1][0]=='z') { int s=socket(AF_INET,SOCK_STREAM,0); if(s<0) return 122; struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_addr.s_addr=htonl(v[1][0]=='a'?INADDR_ANY:INADDR_LOOPBACK); a.sin_port=htons(v[1][0]=='z'?0:atoi(v[2])); if(bind(s,(void*)&a,sizeof(a))) return 120; if(listen(s,1)) return 123; return 0; }
  if(v[1][0]=='n') { int s=socket(AF_INET,SOCK_STREAM,0); struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_addr.s_addr=htonl(INADDR_LOOPBACK); a.sin_port=htons(atoi(v[2])); return s>=0 && connect(s,(void*)&a,sizeof(a))==0 ? 0 : 119; }
  int f=open(v[2],v[1][0]=='w'?O_WRONLY|O_CREAT:O_RDONLY,0600);
  if(f<0) return 114;
@@ -255,7 +259,7 @@ int main(int n, char **v) {
     assert!(confinement.seatbelt.contains("(allow process-fork)"));
     if enforce {
         #[cfg(target_os = "macos")]
-        let run = |mode: &str, path: &Path| {
+        let run_with_dst = |mode: &str, path: &Path, dst: Option<&Path>| {
             let mut cmd = std::process::Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p").arg(&confinement.seatbelt);
             for rule in plan.rules.iter().take(plan.root_dev.len()) {
@@ -270,6 +274,9 @@ int main(int n, char **v) {
                 .arg(&probe)
                 .arg(mode)
                 .arg(path);
+            if let Some(dst) = dst {
+                cmd.arg(dst);
+            }
             let listener = (mode == "l").then(|| {
                 std::net::TcpListener::bind(format!("127.0.0.1:{}", path.display())).unwrap()
             });
@@ -298,9 +305,11 @@ int main(int n, char **v) {
             child.wait().unwrap().code()
         };
         #[cfg(target_os = "linux")]
-        let run = |mode: &str, path: &Path| {
-            linux_run(build(&roots, &declared).unwrap().1, &probe, mode, path)
+        let run_with_dst = |mode: &str, path: &Path, dst: Option<&Path>| {
+            linux_run(build(&roots, &declared).unwrap().1, &probe, mode, path, dst)
         };
+        let run = |mode: &str, path: &Path| run_with_dst(mode, path, None);
+        let run2 = |mode: &str, src: &Path, dst: &Path| run_with_dst(mode, src, Some(dst));
         assert!(confinement.seatbelt.contains("process-fork"));
         assert_eq!(run("r", &own.join("input")), Some(0));
         assert_eq!(run("w", &own.join("output")), Some(0));
@@ -323,6 +332,37 @@ int main(int n, char **v) {
         #[cfg(target_os = "linux")]
         for suffix in ["coords.json", "coords.tmp", "startup.lock"] {
             assert_eq!(run("w", &data.join(format!("ipfs-{suffix}"))), Some(114));
+        }
+        // Same-directory controls also work without Landlock REFER authority.
+        let link_ok = own.join("link-ok");
+        let move_ok = own.join("move-ok");
+        assert_eq!(run2("h", &own.join("input"), &link_ok), Some(0));
+        assert_eq!(run2("m", &link_ok, &move_ok), Some(0));
+        assert!(!link_ok.exists());
+        assert_eq!(std::fs::read(&move_ok).unwrap(), b"fixture");
+        let key = data.join("identity/device.key");
+        let coord = data.join("ipfs-coords.json");
+        if coord.exists() {
+            std::fs::remove_file(&coord).unwrap();
+        }
+        for (mode, dst, denied) in [
+            ("h", own.join("hard"), 116),
+            ("h", coord, 116),
+            ("m", own.join("moved"), 117),
+        ] {
+            use std::os::unix::fs::MetadataExt;
+            assert!(!dst.exists());
+            assert_eq!(std::fs::read(&key).unwrap(), b"fixture");
+            assert_eq!(std::fs::symlink_metadata(&key).unwrap().nlink(), 1);
+            let result = run2(mode, &key, &dst);
+            assert_eq!(std::fs::read(&key).unwrap(), b"fixture");
+            assert_eq!(std::fs::symlink_metadata(&key).unwrap().nlink(), 1);
+            assert!(
+                !dst.exists(),
+                "confined {mode} created {}: {result:?}",
+                dst.display()
+            );
+            assert_eq!(result, Some(denied), "confined {mode}: {}", dst.display());
         }
         assert_eq!(run("x", &kubo), Some(0));
         assert_eq!(run("r", Path::new("/dev/urandom")), Some(0));
@@ -348,7 +388,7 @@ int main(int n, char **v) {
         #[cfg(target_os = "linux")]
         for port in &ports {
             assert_eq!(run("n", Path::new(&port.to_string())), Some(119));
-            assert_eq!(run("b", Path::new(&port.to_string())), Some(120));
+            assert_eq!(run("b", Path::new(&port.to_string())), Some(122));
         }
         #[cfg(target_os = "macos")]
         {
@@ -512,8 +552,8 @@ fn ipfs_public_renderer_inspects_the_executable() {
     let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
     assert_eq!(
-        render(&fifo).unwrap_err(),
-        "provider executable must be a regular file"
+        render(&fifo).err().as_deref(),
+        Some("provider executable must be a regular file")
     );
     // Dynamic Kubo requires a loader that a static provider plan does not hold.
     elf[32..40].copy_from_slice(&64u64.to_le_bytes());

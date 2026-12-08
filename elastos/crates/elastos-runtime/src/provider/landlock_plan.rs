@@ -1027,7 +1027,7 @@ fn build_for_arch(
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn bind_helpers(plan: &mut Plan, helpers: &[PathBuf]) -> Result<(), String> {
     for helper in helpers {
-        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         let named = |why: &str| format!("child start refused: {} {why}", helper.display());
         let held = hold_if(helper, flags, false).ok_or_else(|| named("could not be held"))?;
         let loader = interpreter_of(held.as_raw_fd()).map_err(|error| named(&error))?;
@@ -2323,6 +2323,28 @@ mod tests {
             err.contains("provider start is refused: interpreter"),
             "{err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_helpers_refuses_a_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("helper.fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let bindings = Bindings {
+            storage_root: dir.path().into(),
+            provider_executable: PathBuf::from("/bin/static-helper"),
+            storage_dev: 1,
+            storage_ino: 2,
+        };
+        let admitted = super::super::rights::admit_runtime_grant(RuntimeProviderId::Did);
+        let provider = elf_file(None);
+        let mut plan = with_interpreter_fd(provider.as_raw_fd(), || {
+            build(RuntimeProviderId::Did, &admitted, &bindings, 5).unwrap()
+        });
+        let error = bind_helpers(&mut plan, &[fifo]).unwrap_err();
+        assert!(error.contains("could not be held"), "{error}");
     }
 
     /// SEC-CON slice 6: a declared helper is static or uses the provider's own

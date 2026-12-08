@@ -839,7 +839,13 @@ mod tests {
         super::super::super::path_allow::ipfs_plan_tests::ipfs_probe(true, ipfs_run);
     }
 
-    fn ipfs_run(plan: landlock_plan::Plan, probe: &Path, mode: &str, path: &Path) -> Option<i32> {
+    fn ipfs_run(
+        plan: landlock_plan::Plan,
+        probe: &Path,
+        mode: &str,
+        path: &Path,
+        dst: Option<&Path>,
+    ) -> Option<i32> {
         use std::os::unix::ffi::OsStrExt;
         let provider = RuntimeProviderId::Ipfs;
         let admitted = super::super::super::rights::admit_committed(provider);
@@ -852,12 +858,12 @@ mod tests {
         .into_iter()
         .map(|s| std::ffi::CString::new(s).unwrap())
         .collect();
-        let argv = [
-            args[0].as_ptr(),
-            args[1].as_ptr(),
-            args[2].as_ptr(),
-            std::ptr::null(),
-        ];
+        let dst = dst.map(|path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap());
+        let mut argv: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();
+        if let Some(dst) = &dst {
+            argv.push(dst.as_ptr());
+        }
+        argv.push(std::ptr::null());
         let env = [std::ptr::null::<libc::c_char>()];
         let report = std::fs::File::open("/dev/null").unwrap();
         let pid = unsafe { libc::fork() };
