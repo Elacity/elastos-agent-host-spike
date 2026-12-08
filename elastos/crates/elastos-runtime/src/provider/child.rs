@@ -38,7 +38,7 @@ pub struct Child {
     stop_channel: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
     pub process: ForkChild,
     pub payload_generation: (u32, u64),
-    /// Engine status: `Unavailable` is a recorded downgrade, not a refusal.
+    /// Runtime confirms private Linux network isolation before accepting an engine.
     pub network: super::engine_plan::NetworkIsolation,
     pub to_child: OwnedFd,
     pub from_child: OwnedFd,

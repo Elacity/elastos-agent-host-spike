@@ -166,6 +166,11 @@ impl Fixture {
             std::os::unix::fs::symlink(library_name, bundle.join(alias)).unwrap();
         }
         let mut compiler = compiler();
+        #[cfg(target_os = "linux")]
+        compiler.arg(format!(
+            "-DENGINE_START_BEACON={}",
+            serde_json::to_string(&startup_beacon(base.to_str().unwrap())).unwrap()
+        ));
         if cold_hold {
             compiler.arg("-DCOLD_HOLD");
         }
@@ -456,7 +461,7 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
         (alias, listener)
     };
     let (socket, generation) = owner.ensure("slot-a").await.unwrap();
-    let mut stream = UnixStream::connect(socket).await.unwrap();
+    let mut stream = UnixStream::connect(&socket).await.unwrap();
     assert!(local_model_broker::matches_generation(&stream, generation));
     stream
         .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -478,7 +483,10 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
         let name = std::os::unix::net::SocketAddr::from_abstract_name(&alias).unwrap();
         std::os::unix::net::UnixStream::connect_addr(&name)
     };
+    let answer = broker_request(socket.to_str().unwrap(), b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}").await;
     owner.release(Some("slot-a")).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.contains("\"answer\":\"answer\""), "{answer}");
     assert_eq!(
         body["probes"],
         if cfg!(target_os = "linux") { 4095 } else { 511 },
@@ -486,20 +494,13 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
     );
     #[cfg(target_os = "linux")]
     {
-        if unprivileged_netns_available() {
-            assert_eq!(isolation, Some(engine_plan::NetworkIsolation::Private));
-            assert_eq!(
-                reached
-                    .expect_err("the host reached the engine's abstract socket")
-                    .kind(),
-                std::io::ErrorKind::ConnectionRefused
-            );
-        } else {
-            // This host forbids unprivileged namespaces. The engine still
-            // starts, and the downgrade is what the owner reports.
-            assert_eq!(isolation, Some(engine_plan::NetworkIsolation::Unavailable));
-            drop(reached);
-        }
+        assert_eq!(isolation, Some(engine_plan::NetworkIsolation::Private));
+        assert_eq!(
+            reached
+                .expect_err("the host reached the engine's abstract socket")
+                .kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
     }
     #[cfg(not(target_os = "linux"))]
     assert_eq!(
@@ -509,76 +510,63 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
     assert_eq!(owner.network_isolation().await, None);
 }
 
-/// Ask the kernel what the launcher asks: may this user take a user and a
-/// network namespace? The forked child only calls unshare and _exit.
-#[cfg(target_os = "linux")]
-fn unprivileged_netns_available() -> bool {
-    let pid = unsafe { libc::fork() };
-    assert!(pid >= 0);
-    if pid == 0 {
-        let entered = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } == 0;
-        unsafe { libc::_exit(if entered { 0 } else { 1 }) }
-    }
-    let mut status = 0;
-    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
-}
-
-// A host that forbids unprivileged namespaces answers unshare with EPERM. The
-// hook gives the child that answer on any host, so both policies run here.
+// The child receives the host's EPERM answer before any engine instruction.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn r39_refused_namespace_is_a_recorded_downgrade_and_the_strict_switch_refuses() {
+async fn s4_refused_namespace_runs_no_engine_payload() {
+    use std::os::linux::net::SocketAddrExt;
     let fixture = Fixture::new();
-    let denied = engine_plan::Netns {
-        require: false,
-        deny_for_test: true,
-    };
-    let owner = fixture.owner_with(authority(), denied).await;
-    let (socket, generation) = owner.ensure("slot-a").await.unwrap();
-    assert!(socket.exists());
+    let name = startup_beacon(&fixture.config.base_path);
+    let address = std::os::unix::net::SocketAddr::from_abstract_name(name).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    // Calibrate the witness using the same payload before the checked start.
+    // With no arguments it signals execution, then exits before serving.
+    let engine = fixture.config.extra["offers"][0]["adapter"]["engine"]["path"]
+        .as_str()
+        .unwrap();
     assert_eq!(
-        owner.network_isolation().await,
-        Some(engine_plan::NetworkIsolation::Unavailable),
-        "the downgrade is not visible in the engine status"
+        std::process::Command::new(engine).status().unwrap().code(),
+        Some(81)
     );
+    assert!(listener.accept().is_ok(), "startup witness did not fire");
+    let owner = fixture
+        .owner_with(
+            authority(),
+            engine_plan::Netns {
+                deny_for_test: true,
+            },
+        )
+        .await;
+    let result = owner.ensure("slot-a").await;
+    // A connection stays in the host queue even if the parent kills the
+    // payload after exec. Test this independently of the returned error.
+    let payload = listener.accept();
+    let isolation = owner.network_isolation().await;
+    owner.release(None).await.unwrap();
     assert_eq!(
-        fs::read_link(format!("/proc/{}/ns/net", generation.0)).unwrap(),
-        fs::read_link("/proc/self/ns/net").unwrap(),
-        "the simulated refusal still left the host namespace"
+        payload.unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "engine payload ran after namespace refusal"
     );
-    owner.release(Some("slot-a")).await.unwrap();
-    assert_eq!(owner.network_isolation().await, None);
-    let strict = engine_plan::Netns {
-        require: true,
-        deny_for_test: true,
-    };
-    let owner = fixture.owner_with(authority(), strict).await;
-    let refusal = owner.ensure("slot-a").await.unwrap_err();
+    assert_eq!(isolation, None);
+    let refusal = result.unwrap_err();
     assert!(
         refusal
             .to_string()
             .contains(engine_plan::NETWORK_ISOLATION_UNAVAILABLE),
         "{refusal}"
     );
-    assert_eq!(owner.network_isolation().await, None);
-    owner.release(None).await.unwrap();
 }
 
 #[test]
-fn r39_only_the_exact_operator_value_requires_the_namespace() {
-    let policy = |value: Option<&str>| {
-        engine_plan::Netns::from_operator(value.map(std::ffi::OsStr::new)).require
-    };
-    assert!(policy(Some("require")));
-    for other in [None, Some(""), Some("1"), Some("Require"), Some("required")] {
-        assert!(!policy(other), "{other:?}");
-    }
-    assert_eq!(
-        engine_plan::Netns::default(),
-        engine_plan::Netns::from_operator(None)
-    );
+fn s4_default_namespace_policy() {
     assert!(!engine_plan::Netns::default().denied_for_test());
+}
+
+#[cfg(target_os = "linux")]
+fn startup_beacon(base: &str) -> String {
+    format!("s4-{:x}", Sha256::digest(base.as_bytes()))
 }
 
 const ENGINE_COPIES: usize = if cfg!(target_os = "macos") { 2 } else { 1 };

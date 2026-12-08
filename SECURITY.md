@@ -41,11 +41,11 @@ separate `llama-server` child through `child::start`, using `model_plan.rs` and
 On Linux x86_64 and aarch64, both use Landlock and seccomp confinement.
 The Linux engine also starts in its own user and network namespace, because
 abstract Unix socket names belong to a network namespace and neither Landlock
-nor the bind rule covers them. A host that forbids unprivileged namespaces
-(stock Ubuntu 24.04) still starts the engine, and Runtime records
-"engine network isolation unavailable on this host": there the engine can
-bind and accept on abstract socket names in the host's namespace.
-`ELASTOS_ENGINE_NETNS=require` refuses the engine start on such a host.
+nor the bind rule covers them. Runtime requires this private namespace for
+Linux engine starts. If the host refuses it, Runtime refuses the start with
+"engine network isolation unavailable on this host" before the engine payload
+runs. Runtime also confirms the engine's private namespace in the parent
+before it accepts the start.
 Runtime's `engine_owner` owns engine start, health, memory admission,
 idle and pressure release, and reap. Runtime brokers private engine sockets;
 the model provider owns journaling, token counting, protocol adaptation, and

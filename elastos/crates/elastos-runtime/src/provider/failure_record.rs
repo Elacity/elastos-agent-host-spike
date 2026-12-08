@@ -306,10 +306,10 @@ pub(super) fn start_generic(
         .map_err(|_| LaunchError::BeforeFork("child launcher refused: reply closed".into()))??;
     let network = match isolate_netns {
         None => Default::default(),
-        Some(policy) => match engine_network(pid, policy) {
+        Some(_) => match engine_network(pid) {
             Some(network) => network,
             None => {
-                // Unreadable, or shared under the strict switch: fail closed.
+                // Runtime confirms a private namespace before accepting the engine.
                 reap_unconfined(pid);
                 return Err(LaunchError::ChildFailed {
                     pid,
@@ -436,19 +436,14 @@ fn id_map_line(id: u32) -> IdMapLine {
 
 /// Whether the started engine left this process's network namespace. The
 /// parent reads the kernel's answer; it does not take the child's word.
-fn engine_network(
-    pid: libc::pid_t,
-    policy: super::super::engine_plan::Netns,
-) -> Option<super::super::engine_plan::NetworkIsolation> {
+fn engine_network(pid: libc::pid_t) -> Option<super::super::engine_plan::NetworkIsolation> {
     use super::super::engine_plan::NetworkIsolation;
     let own = std::fs::read_link("/proc/self/ns/net").ok()?;
     let child = std::fs::read_link(format!("/proc/{pid}/ns/net")).ok()?;
     if own != child {
         Some(NetworkIsolation::Private)
-    } else if policy.require {
-        None
     } else {
-        Some(NetworkIsolation::Unavailable)
+        None
     }
 }
 
@@ -680,9 +675,6 @@ fn launch(
                 &gid_map.0[..gid_map.1],
             ) {
                 Ok(None) => {}
-                // The host forbids unprivileged namespaces and nothing changed.
-                // The parent reads the namespace and records the downgrade.
-                Ok(Some(_)) if !policy.require => {}
                 Ok(Some(errno)) => write_record_and_exit(pipe[1], &error_record(NETNS_TAG, errno)),
                 Err((tag, errno)) => write_record_and_exit(pipe[1], &error_record(tag, errno)),
             }
@@ -1901,6 +1893,11 @@ mod tests {
     }
 
     #[test]
+    fn s4_parent_refuses_its_own_network_namespace() {
+        assert_eq!(engine_network(unsafe { libc::getpid() }), None);
+    }
+
+    #[test]
     fn the_namespace_step_is_named_and_comes_before_the_owner_death_signal() {
         let unavailable = super::super::super::engine_plan::NETWORK_ISOLATION_UNAVAILABLE;
         for errno in [libc::EPERM, libc::EACCES] {
@@ -1915,7 +1912,7 @@ mod tests {
         let (line, length) = id_map_line(1000);
         assert_eq!(&line[..length], b"1000 1000 1\n");
         assert_eq!(id_map_line(u32::MAX).1, 24);
-        // The host's refusal is a downgrade only when nothing changed.
+        // A host refusal leaves the child unchanged; the launcher refuses it.
         assert_eq!(enter_private_netns(true, b"", b""), Ok(Some(libc::EPERM)));
         let body = include_str!("failure_record.rs");
         let child = body.split("if pid == 0 {").nth(1).unwrap();

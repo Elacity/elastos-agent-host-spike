@@ -21,9 +21,6 @@ pub struct EngineInputs {
 /// sockets are per namespace, so the namespace is what keeps them from the host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Netns {
-    /// Refuse the start on a host that forbids unprivileged namespaces. The
-    /// default starts the engine there and records `Unavailable`.
-    pub require: bool,
     /// Tests only: the child takes the host's EPERM answer without asking
     /// the kernel. Production builds carry no such switch.
     pub deny_for_test: NetnsTestHook,
@@ -35,15 +32,6 @@ pub type NetnsTestHook = bool;
 pub type NetnsTestHook = ();
 
 impl Netns {
-    /// The operator switch `ELASTOS_ENGINE_NETNS=require`. Any other value,
-    /// or none, keeps the default.
-    pub fn from_operator(value: Option<&std::ffi::OsStr>) -> Self {
-        Self {
-            require: value.is_some_and(|value| value == "require"),
-            deny_for_test: Default::default(),
-        }
-    }
-
     #[cfg(test)]
     pub fn denied_for_test(self) -> bool {
         self.deny_for_test
@@ -62,11 +50,9 @@ pub enum NetworkIsolation {
     NotApplicable,
     /// The engine is alone in its own network namespace.
     Private,
-    /// The host refused the namespace and the engine shares the host's.
-    Unavailable,
 }
 
-/// The diagnostic and refusal text for `NetworkIsolation::Unavailable`.
+/// The named refusal when the host forbids the engine's private namespace.
 pub const NETWORK_ISOLATION_UNAVAILABLE: &str = "engine network isolation unavailable on this host";
 
 /// Hash-verified descriptors and receipt-admitted names; aliases share one copy.
