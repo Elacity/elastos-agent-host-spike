@@ -24,8 +24,8 @@ ACCEPTED_DOCUMENTS_RECORD = PREVIOUS_DOCUMENTS_RECORD
 PREVIOUS_DOCUMENTS_SHA256 = "24e37cb4796bd59af6d5fe69c87def4a298a17716b558babe86a748bef53ee4b"
 PREVIOUS_DOCUMENTS_BYTES = 129744
 ACCEPTED_DOCUMENTS_APPROVAL = "AP5 slice 6 round 5l: per-host identities, each measured twice by the CTO on 8 Dec 2026"
-ACCEPTED_DOCUMENTS_SHA256 = "b478f58990152b6812d210ae8104a97aa71a9dcbbb6259c9caa6dd5c6159083c"
-ACCEPTED_DOCUMENTS_BYTES = 129363
+ACCEPTED_DOCUMENTS_SHA256 = "2110cfcf38a1c4b7cf9d336268bb8e751d9dd5c2ef21316aa751953cb92c0516"
+ACCEPTED_DOCUMENTS_BYTES = 129351
 ACCEPTED_DOCUMENTS_REASON = (
     "Re-pin: these are not the previous Documents bytes. "
     "The staged build changes Cargo source identities by placing local dependencies "
@@ -39,8 +39,8 @@ BASELINE_HOST = "host: aarch64-apple-darwin"
 # unknown hosts fail before any build.
 ACCEPTED_DOCUMENTS_BY_HOST = {
     "aarch64-apple-darwin": (ACCEPTED_DOCUMENTS_SHA256, ACCEPTED_DOCUMENTS_BYTES),
-    "x86_64-unknown-linux-gnu": ("353b2341726908d56e188e4ce044e1e451fc9fcc68d3a78c6ce97c13761374a2", 129740),
-    "aarch64-unknown-linux-gnu": ("17fadc3e585ad55ff65635687999619be253d6027f4ae11f50d0fffdf97c7823", 129952),
+    "x86_64-unknown-linux-gnu": ("910a202a7604a6441a31152e047d7284336f5750fb4b2bfdff2b3db3e905dda0", 129363),
+    "aarch64-unknown-linux-gnu": ("fe0952fcdcca14dd1fca7ba9148907869353de9aadfa68c9bdc1a1c302d42787", 129351),
 }
 
 

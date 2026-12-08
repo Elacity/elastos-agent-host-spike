@@ -14,9 +14,12 @@ triple and refuses hosts without complete measurements.
 | Previous package-root builder | Original recorded host unspecified | `24e37cb4796bd59af6d5fe69c87def4a298a17716b558babe86a748bef53ee4b` | 129744 | Historical pin |
 | Previous package-root builder | `aarch64-apple-darwin` | `12e8d89b4297841397e863fb82475c90d521307f1d34018ffcdfb07b44d85675` | 130087 | CTO measurement (shows host dependence predates the staged builder) |
 | Previous package-root builder | `x86_64-unknown-linux-gnu` | `aeaf8943f95130bd7f81fdf608c8929ff8861720cb79989767dc362bb2bcbe3c` | 130087 | CTO measurement |
-| Staged builder | `aarch64-apple-darwin` | `b478f58990152b6812d210ae8104a97aa71a9dcbbb6259c9caa6dd5c6159083c` | 129363 | Two clean target directories match on macOS arm64 |
-| Staged builder | `x86_64-unknown-linux-gnu` | `353b2341726908d56e188e4ce044e1e451fc9fcc68d3a78c6ce97c13761374a2` | 129740 | CTO: two runs on ROG (WSL Ubuntu x86_64, glibc) at 7d1c52d28 |
-| Staged builder | `aarch64-unknown-linux-gnu` | `17fadc3e585ad55ff65635687999619be253d6027f4ae11f50d0fffdf97c7823` | 129952 | CTO: two builds on lima1 (Ubuntu arm64 VM, glibc) at 7d1c52d28 |
+| Staged builder, `serde_json` 1.0.154 | `aarch64-apple-darwin` | `b478f58990152b6812d210ae8104a97aa71a9dcbbb6259c9caa6dd5c6159083c` | 129363 | Superseded by the `serde_json` 1.0.157 lock; was two clean target directories on macOS arm64 |
+| Staged builder, `serde_json` 1.0.154 | `x86_64-unknown-linux-gnu` | `353b2341726908d56e188e4ce044e1e451fc9fcc68d3a78c6ce97c13761374a2` | 129740 | Superseded by the `serde_json` 1.0.157 lock; was two runs on ROG at 7d1c52d28 |
+| Staged builder, `serde_json` 1.0.154 | `aarch64-unknown-linux-gnu` | `17fadc3e585ad55ff65635687999619be253d6027f4ae11f50d0fffdf97c7823` | 129952 | Superseded by the `serde_json` 1.0.157 lock; was two builds on lima1 at 7d1c52d28 |
+| Staged builder, `serde_json` 1.0.157 | `aarch64-apple-darwin` | `2110cfcf38a1c4b7cf9d336268bb8e751d9dd5c2ef21316aa751953cb92c0516` | 129351 | Current pin: one measure build plus the six-build parity gate on macOS arm64 (tree 7c2b32fbe) |
+| Staged builder, `serde_json` 1.0.157 | `x86_64-unknown-linux-gnu` | `910a202a7604a6441a31152e047d7284336f5750fb4b2bfdff2b3db3e905dda0` | 129363 | Current pin: one measure build plus the six-build parity gate on ROG (WSL Ubuntu x86_64, glibc; tree 7c2b32fbe) |
+| Staged builder, `serde_json` 1.0.157 | `aarch64-unknown-linux-gnu` | `fe0952fcdcca14dd1fca7ba9148907869353de9aadfa68c9bdc1a1c302d42787` | 129351 | Current pin: one measure build plus the six-build parity gate on lima1 (Ubuntu arm64 VM, glibc; tree 7c2b32fbe) |
 
 This is a re-pin, not the same Documents component as before. On every
 measured host the staged builder's bytes differ from the previous
@@ -29,10 +32,12 @@ build, while Source Home builds that host's pinned bytes.
 
 Host independence remains an acceptance gate; this change records per-host
 identities instead of claiming one identity for all hosts. All three hosts now
-have complete measurements in the parity table. The staged macOS digest
-recorded earlier is kept by this correction. The `cli-home` and `cli-control` builds on
-macOS arm64 each produced the recorded digest and 129363 bytes from separate
-fresh target directories with the pinned compiler.
+have complete measurements in the parity table. Moving the Documents lock to
+`serde_json` 1.0.157 (RUSTSEC-2026-0649, as in every other tracked lock)
+changed the component bytes on every host, so all three hosts were re-measured
+from the same tree. On each host all six parity builds, each CLI build from a
+fresh target directory, produced the current pinned digest and byte length
+with the pinned compiler.
 
 ## Metadata diagnosis
 
