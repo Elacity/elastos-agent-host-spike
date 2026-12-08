@@ -3,7 +3,7 @@
 use std::{path::Path, process::Command};
 
 #[cfg(unix)]
-fn signer_suite_command(root: &Path, script: &str, helper: &Path) -> Command {
+fn signer_suite_command(root: &Path, script: &str, tests: &[&str], helper: &Path) -> Command {
     let mut command = Command::new("python3");
     // Cargo can export TLS certificate paths on Linux. An operator runs the
     // signer from a normal shell or env -i; these suites model that environment.
@@ -11,6 +11,7 @@ fn signer_suite_command(root: &Path, script: &str, helper: &Path) -> Command {
     command
         .args(["-I", "-S"])
         .arg(root.join("scripts").join(script))
+        .args(tests)
         .env("ELASTOS_REAL_BUNDLE_CID_BIN", helper)
         .env_remove("SSL_CERT_FILE")
         .env_remove("SSL_CERT_DIR");
@@ -22,7 +23,23 @@ fn signer_suite_command(root: &Path, script: &str, helper: &Path) -> Command {
 fn signer_suite_command_removes_tls_env_overrides() {
     use std::ffi::OsStr;
 
-    let command = signer_suite_command(Path::new("root"), "suite.py", Path::new("bundle-cid"));
+    let command = signer_suite_command(
+        Path::new("root"),
+        "suite.py",
+        &["Suite.test_first", "Suite.test_second"],
+        Path::new("bundle-cid"),
+    );
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        [
+            "-I",
+            "-S",
+            "root/scripts/suite.py",
+            "Suite.test_first",
+            "Suite.test_second"
+        ]
+        .map(OsStr::new)
+    );
     for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
         assert!(
             command
@@ -34,108 +51,37 @@ fn signer_suite_command_removes_tls_env_overrides() {
 }
 
 #[cfg(unix)]
-fn failed_only_on_installer_timeout(script: &str, stderr: &str) -> bool {
-    if script != "release-platform-input-test.py"
-        || stderr.lines().any(|line| line.starts_with("FAIL: "))
-    {
-        return false;
-    }
-    let mut errors = stderr.lines().filter(|line| line.starts_with("ERROR: "));
-    if !errors.next().is_some_and(|line| {
-        line.starts_with("ERROR: test_installer_refused_cases_run_in_the_release_source_gate (")
-    }) || errors.next().is_some()
-    {
-        return false;
-    }
-    let Some(summary) = stderr
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .and_then(|line| line.strip_prefix("FAILED ("))
-        .and_then(|line| line.strip_suffix(')'))
-    else {
-        return false;
-    };
-    let items: Vec<_> = summary.split(", ").collect();
-    items.iter().filter(|&&item| item == "errors=1").count() == 1
-        && items.iter().all(|&item| {
-            item == "errors=1"
-                || item
-                    .strip_prefix("skipped=")
-                    .or_else(|| item.strip_prefix("expected failures="))
-                    .is_some_and(|count| count.parse::<usize>().is_ok())
-        })
-        && stderr.lines().any(|line| {
-            (line.starts_with("fixture_subprocess_timeout.SubprocessTimeoutError:")
-                || line.starts_with("subprocess.TimeoutExpired:"))
-                && line.contains("install-bootstrap-test.py")
-                && line.contains("timed out after ")
-        })
+fn unittest_ran_strictly(stderr: &str, expected: usize) -> bool {
+    let summary = format!(
+        "Ran {expected} test{} in ",
+        if expected == 1 { "" } else { "s" }
+    );
+    let mut summaries = stderr.lines().filter(|line| line.starts_with("Ran "));
+    expected > 0
+        && summaries
+            .next()
+            .is_some_and(|line| line.starts_with(&summary))
+        && summaries.next().is_none()
+        && stderr.lines().rev().find(|line| !line.trim().is_empty()) == Some("OK")
 }
 
 #[cfg(unix)]
 #[test]
-fn installer_timeout_classifier_requires_only_that_timeout() {
-    let script = "release-platform-input-test.py";
-    let timeout = "ERROR: test_installer_refused_cases_run_in_the_release_source_gate (__main__.PlatformInputTests)\n\
-        subprocess.TimeoutExpired: Command '['python3', 'install-bootstrap-test.py']' timed out after 120 seconds\n\
-        Ran 100 tests in 121s\n\nFAILED (errors=1)\n";
-    assert!(failed_only_on_installer_timeout(script, timeout));
-    let fixture_timeout = timeout.replace(
-        "subprocess.TimeoutExpired: Command '['python3', 'install-bootstrap-test.py']' timed out after 120 seconds",
-        "fixture_subprocess_timeout.SubprocessTimeoutError: installer: command ['python3', 'install-bootstrap-test.py'] timed out after 120.01s; ceiling 120.00s (120 * 1)\nstderr (tail):\ninstaller output",
-    );
-    assert!(failed_only_on_installer_timeout(script, &fixture_timeout));
-    assert!(!failed_only_on_installer_timeout(
-        script,
-        &fixture_timeout.replace(
-            "installer output",
-            "FAIL: test_installer (__main__.InstallerTests)"
-        ),
-    ));
-    for summary in [
-        "errors=1, skipped=2",
-        "errors=1, expected failures=1",
-        "errors=1, skipped=2, expected failures=1",
-    ] {
-        assert!(failed_only_on_installer_timeout(
-            script,
-            &timeout.replace("errors=1", summary)
-        ));
-    }
-    for summary in [
-        "errors=10",
-        "failures=1, errors=1",
-        "errors=1, failures=1",
-        "errors=1, unknown=1",
-        "errors=1, skipped=bad",
-    ] {
-        assert!(!failed_only_on_installer_timeout(
-            script,
-            &timeout.replace("errors=1", summary)
-        ));
-    }
+fn unittest_summary_requires_exact_count_and_unqualified_success() {
     for stderr in [
-        format!("FAIL: test_other (__main__.PlatformInputTests)\n{timeout}"),
-        format!("ERROR: test_other (__main__.PlatformInputTests)\n{timeout}"),
-        timeout.replace(
-            "test_installer_refused_cases_run_in_the_release_source_gate",
-            "test_other",
-        ),
-        timeout.replace("subprocess.TimeoutExpired:", "AssertionError:"),
-        timeout.replace("install-bootstrap-test.py", "other-test.py"),
-        timeout.replace("timed out after ", "failed after "),
-        format!("{timeout}extra output\n"),
+        "Ran 0 tests in 0.1s\n\nOK\n",
+        "Ran 10 tests in 0.1s\n\nOK\n",
+        "Ran 1 test in 0.1s\n\nOK (skipped=1)\n",
+        "Ran 1 test in 0.1s\n\nOK (expected failures=1)\n",
+        "Ran 1 test in 0.1s\n\nFAILED (failures=1)\n",
+        "Ran 1 test in 0.1s\nRan 0 tests in 0.1s\n\nOK\n",
+        "OK\n",
     ] {
-        assert!(
-            !failed_only_on_installer_timeout(script, &stderr),
-            "{stderr}"
-        );
+        assert!(!unittest_ran_strictly(stderr, 1), "{stderr}");
     }
-    assert!(!failed_only_on_installer_timeout(
-        "release-signer-test.py",
-        timeout
-    ));
+    assert!(!unittest_ran_strictly("Ran 0 tests in 0.1s\n\nOK\n", 0));
+    assert!(unittest_ran_strictly("Ran 1 test in 0.1s\n\nOK\n\n", 1));
+    assert!(unittest_ran_strictly("Ran 4 tests in 0.1s\n\nOK\n", 4));
 }
 
 #[cfg(unix)]
@@ -212,30 +158,74 @@ else:
         assert_eq!(fs::metadata(&scratch.0).unwrap().mode() & 0o777, 0o700);
         assert_eq!(fs::metadata(&helper).unwrap().mode() & 0o777, 0o700);
     }
-    for script in [
-        "release-signer-test.py",
-        "release-platform-input-test.py",
-        "release-fixture-records-test.py",
-    ] {
-        #[cfg(unix)]
+    let suites: [(&str, &[&str]); 3] = [
+        ("release-signer-test.py", &[
+            "SignerTests.test_each_released_archive_is_signed_on_its_own_and_listed_at_the_release_top_level",
+            "CapsuleRecordTests.test_dual_upstream_rows_share_the_metadata_bundle_identity",
+            "CapsuleRecordTests.test_real_bundle_cid_matches_home_cli_and_provider_receipts",
+            "CapsuleRecordTests.test_missing_bundle_cid_helper_is_refused_and_over_budget_keeps_the_archive_cid",
+        ]),
+        ("release-platform-input-test.py", &[
+            "PlatformInputTest.test_bundle_cid_names_the_installed_extraction_root_and_receipts",
+            "PlatformInputTest.test_single_file_bundle_cid_uses_the_inherited_install_name",
+            "PlatformInputTest.test_unsigned_mac_canary_handoff_binds_exact_files_installer_and_source",
+            "PlatformInputTest.test_publish_scripts_pin_the_bundle_cid_helper_and_refuse_a_missing_one",
+        ]),
+        ("release-fixture-records-test.py", &[
+            "FixtureRecordsTests.test_cargo_helper_is_staged_before_trusted_binding",
+            "FixtureRecordsTests.test_installed_source_capsules_become_signed_cached_release_members",
+        ]),
+    ];
+    // Explicit methods bypass unittest's module load_tests hook. Full release
+    // suites, including Browser image recipes, have their own source CI step.
+    for (script, tests) in suites {
         assert_eq!(fs::metadata(&helper).unwrap().nlink(), 1);
-        let output = signer_suite_command(&root, script, &helper)
+        let output = signer_suite_command(&root, script, tests, &helper)
             .output()
             .expect("run release signing tests");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if !output.status.success() && failed_only_on_installer_timeout(script, &stderr) {
-            panic!(
-                "{script} failed only because install-bootstrap-test.py hit the hang-guard timeout; \
-                 every other test passed or had an expected unittest outcome. \
-                 Installed acceptance remains unproven.\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-        }
         assert!(
-            output.status.success(),
-            "{script} failed with the compiled bundle-cid\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            output.status.success() && unittest_ran_strictly(&stderr, tests.len()),
+            "{script} must pass all {} selected tests with the compiled bundle-cid\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            tests.len()
         );
     }
+
+    // Compare the signer's binding to the library, rather than another call
+    // to the same CLI: a canonical but incorrect digest must also fail.
+    use elastos_bundle_identity::{encode_entries, BundleEntry};
+    let output = Command::new("python3")
+        .args(["-I", "-S", "-c"])
+        .arg(
+            r#"import runpy, sys
+signer = runpy.run_path(sys.argv[1])
+data = b'native support bytes'
+manifest = {'external': {'helper': {'install_path': 'bin/installed-helper', 'platforms': {'*': {
+    'release_path': 'helper-platform', 'cid': signer['raw_cid'](data),
+    'checksum': 'sha256:' + signer['sha256'](data), 'size': len(data)}}}}}
+bound = signer['bind_bundle_cids'](manifest, lambda name: data)
+print(bound['external']['helper']['platforms']['*']['bundle_cid'])
+"#,
+        )
+        .arg(root.join("scripts/release-signer.py"))
+        .env("ELASTOS_BUNDLE_CID_BIN", &helper)
+        .output()
+        .expect("bind deterministic single-file manifest");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = encode_entries(&[BundleEntry {
+        path: "installed-helper".into(),
+        content: b"native support bytes".to_vec(),
+    }])
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{expected}\n")
+    );
 }
 
 /// The helper and Runtime's folder walk see the same tree in the same order.
