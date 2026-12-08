@@ -65,7 +65,10 @@ class TwoHomeReceiptTests(unittest.TestCase):
             block = source.split('\n  '+job+':\n', 1)[1].split('\n  source-home-', 1)[0]
             self.assertIn('scripts/ci-installed-journeys.sh two-home-messages', block)
             summary = block.split('name: summarize installed model journey', 1)[1]
-            self.assertIn("CI_TWO_HOME_MESSAGES: 'true'", summary)
+            # The sharded Linux job requires the receipt in every row except core,
+            # which runs no two-Home journey: the two-home shard and the ARM row (all).
+            self.assertIn("CI_TWO_HOME_MESSAGES: 'true'" if job == 'source-home-macos'
+                          else "CI_TWO_HOME_MESSAGES: ${{ matrix.shard != 'core' }}", summary)
             self.assertNotIn('continue-on-error:', block.split('name: installed two-Home Community',1)[1].split('      - name:',1)[0])
 
     def test_matrix_entry_reaches_its_first_external_step_and_cleans_the_fixture(self):

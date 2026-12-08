@@ -36,6 +36,40 @@ pub(crate) fn write_from_child(path: &Path, contents: impl AsRef<[u8]>, mode: u3
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+/// Linux stamps ctime from a coarse clock tick (about 1-4 ms), and file
+/// identities detect a same-size, in-place rewrite by ctime. A real later
+/// write lands in a later tick; a fixture that models one waits here first,
+/// until a probe on the same filesystem gets a later ctime than every file.
+/// The probe has no name, stays one byte, and the wait gives up after 5 s.
+pub(crate) fn wait_for_later_ctime(files: &[impl AsRef<Path>]) {
+    use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+    use std::time::{Duration, Instant};
+    let stamp = |meta: std::fs::Metadata| (meta.ctime(), meta.ctime_nsec());
+    let newest = files
+        .iter()
+        .map(|file| stamp(std::fs::symlink_metadata(file).unwrap()))
+        .max()
+        .expect("at least one file");
+    let dir = files[0]
+        .as_ref()
+        .parent()
+        .expect("the file has a parent directory");
+    let probe = tempfile::tempfile_in(dir).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        probe.write_all_at(b"x", 0).unwrap();
+        if stamp(probe.metadata().unwrap()) > newest {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no ctime later than {newest:?} in {} within 5 s; did the clock step back?",
+            dir.display()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Guard the production spawn even when its target-specific branch cannot run here.
 pub(crate) fn assert_prepared_spawn(source: &str, function: &str) {
     let signature = format!("fn {function}(");

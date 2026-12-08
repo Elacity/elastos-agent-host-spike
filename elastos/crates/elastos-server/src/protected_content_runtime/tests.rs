@@ -2842,6 +2842,7 @@ mod library_publish;
 mod listing;
 mod support;
 mod viewer;
+pub(crate) use viewer::prepare_play_receipt_for_test;
 
 pub(crate) use support::*;
 

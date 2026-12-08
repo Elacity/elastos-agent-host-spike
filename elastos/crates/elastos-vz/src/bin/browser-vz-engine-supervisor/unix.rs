@@ -8246,6 +8246,32 @@ mod tests {
         assert_eq!(fs::read(&seed).unwrap(), b"immutable guest image");
     }
 
+    /// Linux stamps ctime from a coarse clock tick (about 1-4 ms), and the
+    /// seed identity detects a same-size rewrite in place by ctime. A real
+    /// later write lands in a later tick; wait until a probe on the same
+    /// filesystem gets one. The probe has no name, stays one byte, and the
+    /// wait gives up after 5 s.
+    fn wait_for_later_ctime(file: &Path) {
+        use std::os::unix::fs::FileExt as _;
+        let stamp = |meta: fs::Metadata| (meta.ctime(), meta.ctime_nsec());
+        let newest = stamp(fs::symlink_metadata(file).unwrap());
+        let dir = file.parent().expect("the file has a parent directory");
+        let probe = tempfile::tempfile_in(dir).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            probe.write_all_at(b"x", 0).unwrap();
+            if stamp(probe.metadata().unwrap()) > newest {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no ctime later than {newest:?} in {} within 5 s; did the clock step back?",
+                dir.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn launch_refuses_seed_changed_after_runtime_admission() {
         for setting in ["0", "1"] {
@@ -8284,6 +8310,7 @@ mod tests {
             };
             fs::create_dir_all(&paths.session_dir).unwrap();
 
+            wait_for_later_ctime(&seed);
             fs::write(&seed, vec![0x78; 64 * 1024]).unwrap();
             let error = prepare_launch_rootfs(&paths).unwrap_err();
             assert!(error.contains("changed after Runtime admission"), "{error}");

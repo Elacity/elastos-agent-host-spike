@@ -1717,6 +1717,78 @@ async function waitForMarketplaceFrame(page) {
   throw new Error(`Marketplace iframe did not appear\n${JSON.stringify(page.frames().map((entry) => entry.url()), null, 2)}`);
 }
 
+// Poll the current row/detail across animation frames before each click attempt.
+// A Locator resolves again on every attempt; an ElementHandle would retain the
+// button that a custody/model refresh has already replaced.
+async function clickSettledControl(resolveLocator, {
+  timeout = 30_000,
+  activate = (locator, remaining) => locator.click({ timeout: remaining }),
+} = {}) {
+  const deadline = Date.now() + timeout;
+  const selector = String(resolveLocator());
+  let lastReason = "deadline expired";
+  let lastError;
+  const hasSpecificReason = () => lastReason !== "deadline expired" && lastReason !== "frame timed out";
+  while (Date.now() < deadline) {
+    const remaining = () => Math.max(1, deadline - Date.now());
+    const slice = Math.min(1_000, remaining());
+    const frameTimeout = Math.max(1, Math.min(500, Math.floor(slice * 0.75)));
+    let inActivate = false;
+    let activateSlice = slice;
+    try {
+      const status = await resolveLocator().evaluate(async (control, timeout) => {
+        const scope = control.closest(".store-row, .store-row-media, #detail-content") || control;
+        const snapshot = scope.outerHTML;
+        const advanced = await new Promise((resolveFrame) => {
+          const timer = setTimeout(() => {
+            cancelAnimationFrame(frame);
+            resolveFrame(false);
+          }, timeout);
+          const frame = requestAnimationFrame(() => {
+            clearTimeout(timer);
+            resolveFrame(true);
+          });
+        });
+        if (!control.isConnected || !scope.isConnected || scope.outerHTML !== snapshot) {
+          return "still re-rendering";
+        }
+        if (!control.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return "hidden";
+        if (control.matches(":disabled")) return "disabled";
+        if (control.matches("[aria-disabled='true']")) return "aria-disabled";
+        if (!advanced) return "frame timed out";
+        return "settled";
+      }, frameTimeout, { timeout: slice });
+      if (status !== "settled") {
+        if (status === "frame timed out") {
+          if (lastReason === "deadline expired") lastReason = status;
+          if (remaining() < 50 && hasSpecificReason()) break;
+        } else {
+          lastReason = status;
+          lastError = undefined;
+        }
+        continue;
+      }
+      // Leave time to resolve a replacement after a detached-element timeout.
+      // Playwright still checks visibility, enabled state and actionability.
+      if (Date.now() >= deadline) break;
+      inActivate = true;
+      activateSlice = Math.min(1_000, remaining());
+      return await activate(resolveLocator(), activateSlice);
+    } catch (error) {
+      const detached = /element.*detached|not attached to the DOM/i.test(String(error?.message ?? ""));
+      if (error?.name !== "TimeoutError" && !detached) {
+        throw error;
+      }
+      const attemptSlice = inActivate ? activateSlice : slice;
+      if (detached || attemptSlice >= 50 || !hasSpecificReason()) {
+        lastReason = detached ? "still re-rendering" : inActivate ? "activate timed out" : "missing";
+        lastError = error;
+      }
+    }
+  }
+  throw new Error(`Timed out clicking settled Marketplace control ${selector}: ${lastReason}${lastError ? ` (${String(lastError.message).split("\n")[0]})` : ""}`, { cause: lastError });
+}
+
 async function readHomeMessages(page) {
   return page.evaluate(() =>
     window.homeMessages.map((entry) => ({
@@ -1890,7 +1962,7 @@ async function assertModelsLayout(page, frame, { appPrimaryStyle, appRowStyle, r
   const appRow = frame.locator('.store-row[data-app="documents"]').first();
   await appRow.waitFor();
   const appRowShape = await appRow.evaluate(storeRowShape);
-  await appRow.click();
+  await clickSettledControl(() => frame.locator('.store-row[data-app="documents"]').first());
   await frame.locator("#detail-modal.active").waitFor();
   const appDetailShape = await frame.evaluate(detailShape);
   await page.keyboard.press("Escape");
@@ -2030,7 +2102,7 @@ async function assertModelsLayout(page, frame, { appPrimaryStyle, appRowStyle, r
   const closedAnnouncement = await frame.evaluate(() => document.querySelector(".transfer-announcement")?.textContent.trim());
   assert(closedAnnouncement === "", "Closing the detail must leave the live region empty", { closedAnnouncement });
 
-  await frame.locator('.store-row[data-action="shared-detail"]').click();
+  await clickSettledControl(() => frame.locator('.store-row[data-action="shared-detail"]'));
   await frame.locator("#detail-modal.active").waitFor();
   const shared = await frame.evaluate(() => ({
     developer: document.querySelector(".modal-developer")?.textContent.trim(),
@@ -2043,7 +2115,7 @@ async function assertModelsLayout(page, frame, { appPrimaryStyle, appRowStyle, r
   );
   const sharedDetailShape = await frame.evaluate(detailShape);
   assert(JSON.stringify(sharedDetailShape) === JSON.stringify(appDetailShape), "A shared model detail must share the app detail structure", { sharedDetailShape, appDetailShape });
-  await frame.locator('#detail-content [data-action="use-shared-model"]').click();
+  await clickSettledControl(() => frame.locator('#detail-content [data-action="use-shared-model"]'));
   const sharedOpen = await lastOpenTarget(page);
   assert(
     sharedOpen?.target === "assistant" && JSON.stringify(sharedOpen.query) === JSON.stringify({ offer_id: sharedOfferId }),
@@ -2071,7 +2143,7 @@ async function assertModelsPhone(page, frame) {
     pills,
   );
   await page.screenshot({ path: MODELS_PHONE_SCREENSHOT });
-  await modelRow.click();
+  await clickSettledControl(() => frame.locator(`.store-row[data-app="model:${modelCid}"]`));
   await frame.locator('.modal-footer-actions [data-model-control="use"]').waitFor();
   const detailTargets = await frame.locator("#detail-content button, #detail-content .technical-details > summary").evaluateAll((nodes) => nodes.filter((node) => node.checkVisibility()).map((node) => {
     const box = node.getBoundingClientRect();
@@ -2607,7 +2679,7 @@ async function run() {
       assert(count === 0, "Marketplace must list only what Home can open or get", { hidden, count });
     }
 
-    await frame.locator('.store-see-all[data-destination="apps"]').click();
+    await clickSettledControl(() => frame.locator('.store-see-all[data-destination="apps"]'));
     await frame.locator("#store-title").waitFor({ state: "visible" });
     const categoryTitle = await frame.locator("#store-title").textContent();
     assert(categoryTitle?.trim() === "Apps", "Marketplace See All must route through the category destination", { categoryTitle });
@@ -3282,7 +3354,7 @@ async function run() {
 
     const mediaOpenCountBefore = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target").length;
     await ensureCard(mediaCreatorMint);
-    await frame.locator(`.store-row-media[data-mint="${mediaCreatorMint}"] .card-actions [data-action="open-media"]`).click();
+    await clickSettledControl(() => frame.locator(`.store-row-media[data-mint="${mediaCreatorMint}"] .card-actions [data-action="open-media"]`));
     const mediaOpenMessagesAfterCreator = await readHomeMessages(page);
     const creatorOpen = mediaOpenMessagesAfterCreator.filter((entry) => entry.type === "home:open-target").at(-1);
     assert(
@@ -3304,7 +3376,7 @@ async function run() {
     // row exactly as it was.
     const buyRequestsBeforeCancel = requestLog.filter((entry) => entry.path === "/api/provider/object/buy").length;
     await ensureCard(mediaAvailableMint);
-    await frame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="buy-media"]`).click();
+    await clickSettledControl(() => frame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="buy-media"]:enabled`));
     await frame.locator('[data-action="confirm-buy"]').waitFor();
     // The confirmation opens on Cancel, never on Buy: an Enter or a held
     // key's repeat from the card's Buy must not confirm a spend.
@@ -3334,17 +3406,20 @@ async function run() {
 
     await ensureCard(mediaAvailableMint);
 
-    await frame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="buy-media"]`).click();
+    await clickSettledControl(() => frame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="buy-media"]:enabled`));
     await frame.locator('[data-action="confirm-buy"]').waitFor();
-    const pendingBuyState = await frame.locator('[data-action="confirm-buy"]').evaluate((button) => {
-      button.click();
-      button.click();
-      const activeButton = document.querySelector(`.store-row-media[data-mint="${button.dataset.mint}"] [data-action="buy-media"]`);
-      return {
-        disabled: activeButton?.disabled === true,
-        label: activeButton?.textContent?.trim() || "",
-      };
-    });
+    const pendingBuyState = await clickSettledControl(
+      () => frame.locator('#detail-content [data-action="confirm-buy"]:enabled'),
+      { activate: (locator, remaining) => locator.evaluate((button) => {
+        button.click();
+        button.click();
+        const activeButton = document.querySelector(`.store-row-media[data-mint="${button.dataset.mint}"] [data-action="buy-media"]`);
+        return {
+          disabled: activeButton?.disabled === true,
+          label: activeButton?.textContent?.trim() || "",
+        };
+      }, undefined, { timeout: remaining }) },
+    );
     assert(
       pendingBuyState.disabled && pendingBuyState.label === "Buying...",
       "Marketplace must mark an in-memory media buy as pending before the request settles",
@@ -4160,7 +4235,7 @@ async function run() {
 
     const purchasedOpenCountBefore = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target").length;
     await ensureCard(mediaPurchasedMint);
-    await frame.locator(`.store-row-media[data-mint="${mediaPurchasedMint}"] .card-actions [data-action="open-media"]`).click();
+    await clickSettledControl(() => frame.locator(`.store-row-media[data-mint="${mediaPurchasedMint}"] .card-actions [data-action="open-media"]`));
     const mediaOpenMessagesAfterPurchased = await readHomeMessages(page);
     const purchasedOpen = mediaOpenMessagesAfterPurchased.filter((entry) => entry.type === "home:open-target").at(-1);
     assert(
@@ -4181,7 +4256,7 @@ async function run() {
     await frame.locator('.store-row[data-app="documents"]').first().waitFor();
 
     await frame.locator('.store-row[data-app="documents"]').first().focus();
-    await frame.locator('.store-row[data-app="documents"]').first().click();
+    await clickSettledControl(() => frame.locator('.store-row[data-app="documents"]').first());
     await frame.locator("#detail-modal.active").waitFor();
     const appPrimaryStyle = await frame.locator('#detail-content .modal-footer-actions .modal-btn.primary').evaluate(readBoxStyle);
     const appRowStyle = await frame.locator('.store-row[data-app="documents"]').first().evaluate(readBoxStyle);
@@ -4208,7 +4283,7 @@ async function run() {
     assert(restoredFocus === "documents", "Marketplace must restore focus to the invoking row after closing the detail modal", { restoredFocus });
 
     const openMessagesBefore = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target").length;
-    await frame.locator('.store-row[data-app="people"] .store-pill').first().click();
+    await clickSettledControl(() => frame.locator('.store-row[data-app="people"] .store-pill').first());
     const openMessagesAfter = await readHomeMessages(page);
     const latestOpen = openMessagesAfter.filter((entry) => entry.type === "home:open-target").at(-1);
     assert((openMessagesAfter.filter((entry) => entry.type === "home:open-target").length) === openMessagesBefore + 1, "Marketplace must launch only through Home open-target", openMessagesAfter);
