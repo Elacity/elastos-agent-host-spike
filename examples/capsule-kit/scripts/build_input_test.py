@@ -29,8 +29,6 @@ class BuildInputTests(unittest.TestCase):
         self.base = Path(self.temp.name).resolve()
         self.root = self.base / 'repo'
         self.root.mkdir()
-        self.vendor = self.base / 'vendor'
-        self.vendor.mkdir()
         self.work = self.base / 'work'
         self.env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
         self.env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
@@ -39,7 +37,7 @@ class BuildInputTests(unittest.TestCase):
         self.write('Cargo.toml', '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n')
         self.write('Cargo.lock', LOCK)
         self.spec = dict(rustc_verbose=RUSTC, target=TARGET,
-                         dependencies=dict(vendor_dir=str(self.vendor)))
+                         dependencies={})
         self.refresh()
 
     def git(self, *args, input=None):
@@ -64,8 +62,9 @@ class BuildInputTests(unittest.TestCase):
         if parse_lock:
             self.spec['dependencies']['packages'] = tomllib.loads(lock.decode())['package']
 
-    def prepare(self):
-        return kit.prepare(self.spec, self.root, self.work, RUSTC, TARGET)
+    def prepare(self, target=TARGET):
+        with patch.object(kit, 'rustc_sysroot', return_value=str(self.base), create=True):
+            return kit.prepare(self.spec, self.root, self.work, RUSTC, target)
 
     def refuses(self, reason):
         with self.assertRaises(kit.Refusal) as caught:
@@ -176,14 +175,13 @@ class BuildInputTests(unittest.TestCase):
             self.write('Cargo.toml', original + '\n' + extra)
             self.refresh()
             self.refuses('external_path_dependency')
-        for key in ('workspace', 'build'):
-            self.write('Cargo.toml', original.replace('[package]', '[package]\n' + key + '="../ext"'))
-            self.refresh()
-            self.refuses('external_path_dependency')
+        self.write('Cargo.toml', original.replace('[package]', '[package]\nbuild="../ext"'))
+        self.refresh()
+        self.refuses('external_path_dependency')
 
     def test_internal_paths_workspace_and_globs(self):
         self.write('Cargo.toml', '[workspace]\nmembers=["crates/*"]\n[workspace.package]\nversion="0.1.0"')
-        self.write('crates/app/Cargo.toml', '[package]\nname="app"\nversion.workspace=true\nworkspace="../.."\n[dependencies]\npath={package="dep",path="../dep"}')
+        self.write('crates/app/Cargo.toml', '[package]\nname="app"\nversion.workspace=true\n[dependencies]\npath={package="dep",path="../dep"}')
         self.write('crates/dep/Cargo.toml', '[package]\nname="dep"\nversion="0.1.0"')
         self.refresh()
         self.prepare()
@@ -229,37 +227,88 @@ class BuildInputTests(unittest.TestCase):
         self.refresh()
         self.refuses('external_path_dependency')
 
-    def test_unpinned_registry_or_git(self):
-        for lock in (LOCK + REGISTRY.replace('a' * 64, 'bad'),
-                     LOCK + REGISTRY.replace('registry+https://example.invalid/index', 'git+https://example.invalid/repo#main'),
-                     LOCK.replace('name="app"', 'source=""\nname="app"')):
-            self.write('Cargo.lock', lock)
+    def test_unsupported_dependency_sources(self):
+        for source in ('registry+https://example.invalid/index', 'git+https://example.invalid/repo#main',
+                       'sparse+https://example.invalid/index', ''):
+            self.write('Cargo.lock', LOCK + REGISTRY.replace('registry+https://example.invalid/index', source))
             self.refresh()
-            self.refuses('unpinned_dependency')
+            self.refuses('unsupported_dependency_source')
 
-    def test_environment_and_vendor_toml(self):
-        self.work = self.base / 'work"\\tab\t😀'
-        special = self.base / 'vendor"\\tab\t'
-        special.mkdir()
-        self.spec['dependencies']['vendor_dir'] = str(special)
-        self.write('Cargo.lock', LOCK + REGISTRY)
+    def test_workspace_redirect(self):
+        original = (self.root / 'Cargo.toml').read_text()
+        for name in ('Cargo.toml', 'nested/Cargo.toml'):
+            self.write('Cargo.toml', original)
+            for value in ('ws', '../..', '../external'):
+                self.write(name, '[package]\nname="app"\nversion="0.1.0"\nworkspace="' + value + '"')
+                self.refresh()
+                self.refuses('workspace_redirect')
+
+    def test_stray_lockfile(self):
+        for name, text in (('nested/Cargo.lock', LOCK), ('nested/Cargo.lock', '[broken'),
+                           ('CARGO.LOCK', LOCK), ('cargo.lock', LOCK)):
+            # Remove the canonical spelling first for case-insensitive hosts.
+            if '/' not in name:
+                self.git('rm', '--cached', 'Cargo.lock')
+                (self.root / 'Cargo.lock').unlink()
+            self.write(name, text)
+            self.refresh(parse_lock=False)
+            self.refuses('stray_lockfile')
+            if '/' not in name:
+                self.git('rm', '--cached', name)
+            (self.root / name).unlink()
+            self.write('Cargo.lock', LOCK)
+            self.refresh()
+
+    def test_target_set(self):
+        self.spec['target'] = 'wasm32-wasip1'
+        self.prepare('wasm32-wasip1')
+        self.work = self.base / 'next'
+        self.refuses('unpinned_target')
+        self.spec['target'] = 'x86_64-unknown-linux-gnu'
+        with self.assertRaisesRegex(kit.Refusal, '^unpinned_target$'):
+            self.prepare(self.spec['target'])
+        self.spec['target'] = []
+        self.refuses('unpinned_target')
+
+    def test_caller_argument_types(self):
+        args = [self.spec, self.root, self.work, RUSTC, TARGET]
+        for index in (1, 2, 3, 4):
+            bad = args.copy()
+            bad[index] = []
+            with self.subTest(index=index), self.assertRaises(TypeError):
+                kit.prepare(*bad)
+
+    def test_invalid_utf8_toml(self):
+        (self.root / 'Cargo.toml').write_bytes(b'\xff')
         self.refresh()
+        self.refuses('malformed_toml')
+
+    def test_sysroot_failure(self):
+        env = {'PATH': os.environ['PATH']}
+        for output, status in ((b'/absent', 0), (b'\xff', 0), (b'/tmp\n/injected', 0),
+                               (b'/tmp\0', 0), (b'/tmp', 1)):
+            result = subprocess.CompletedProcess([], status, stdout=output)
+            with patch.object(kit.subprocess, 'run', return_value=result):
+                with self.assertRaisesRegex(kit.Refusal, '^unpinned_compiler$'):
+                    kit.rustc_sysroot(env)
+
+    def test_environment_and_remap_toml(self):
+        self.work = self.base / 'work"\\tab\t😀'
         hostile = dict(RUSTFLAGS='evil', RUSTC_WRAPPER='evil', CARGO_BUILD_RUSTC='evil', RUSTUP_TOOLCHAIN='evil',
                        LD_PRELOAD='evil', DYLD_INSERT_LIBRARIES='evil', CARGO_HOME='/evil')
         with patch.dict(os.environ, hostile):
-            _, env, _ = self.prepare()
+            src, env, _ = self.prepare()
         self.assertEqual(env['RUSTUP_TOOLCHAIN'], '1.95.0-aarch64-apple-darwin')
         self.assertEqual(set(env), {'PATH', 'HOME', 'TMPDIR', 'CARGO_HOME', 'CARGO_TARGET_DIR',
-                                  'CARGO_INCREMENTAL', 'SOURCE_DATE_EPOCH', 'LC_ALL', 'RUSTUP_TOOLCHAIN'} | ({'RUSTUP_HOME'} if 'RUSTUP_HOME' in os.environ else set()))
-        config = tomllib.loads((Path(env['CARGO_HOME']) / 'config.toml').read_text())
+                                  'CARGO_INCREMENTAL', 'SOURCE_DATE_EPOCH', 'LC_ALL', 'TZ', 'RUSTUP_TOOLCHAIN'} | ({'RUSTUP_HOME'} if 'RUSTUP_HOME' in os.environ else set()))
+        self.assertEqual(env['TZ'], 'UTC')
+        config = tomllib.loads((Path(env['CARGO_HOME']) / 'config.toml').read_text(encoding='utf-8'))
         self.assertTrue(config['net']['offline'])
-        self.assertEqual(config['source']['https://example.invalid/index']['replace-with'], 'vendor')
-        self.assertTrue(Path(config['source']['vendor']['directory']).is_dir())
-        self.work = self.base / 'next'
-        self.spec['dependencies']['vendor_dir'] += '\n[build]\nrustc-wrapper="evil"'
-        self.refuses('invalid_vendor')
-        self.spec['dependencies']['vendor_dir'] = str(self.base)
-        self.refuses('invalid_vendor')
+        self.assertEqual(set(config), {'net', 'build'})
+        self.assertEqual(config['build']['rustflags'], [
+            '--remap-path-prefix=' + str(path) + '=' + replacement for path, replacement in
+            ((self.base, '/rust'), (self.work / 'home', '/home'),
+             (Path(env['CARGO_HOME']), '/cargo'), (src, '/src'))])
 
     def test_symlink_gitlink_case_collisions(self):
         (self.root / 'link').symlink_to('src/main.rs')
@@ -330,12 +379,35 @@ class BuildInputTests(unittest.TestCase):
 
     def test_real_offline_cargo_metadata(self):
         observed = subprocess.run(['rustc', '-vV'], check=True, capture_output=True, text=True).stdout
-        self.spec.update(rustc_verbose=observed, target=observed.split('host: ')[1].splitlines()[0])
+        self.spec.update(rustc_verbose=observed, target=TARGET)
         with patch.dict(os.environ, {'RUSTUP_HOME': os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup'))}):
             src, env, cmd = kit.prepare(self.spec, self.root, self.work, observed, self.spec['target'])
         result = subprocess.run(['cargo', 'metadata', '--locked', '--offline', '--format-version', '1',
                                  '--manifest-path', str(src / 'Cargo.toml')], cwd=src, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_reproducible_wasm_build(self):
+        libdir = subprocess.run(['rustc', '--print', 'target-libdir', '--target', TARGET],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        if not list(Path(libdir).glob('libcore-*.rlib')):
+            reason = TARGET + ' target is not installed: libcore-*.rlib absent in ' + libdir
+            print(reason)
+            self.skipTest(reason)
+        observed = subprocess.run(['rustc', '-vV'], check=True, capture_output=True, text=True).stdout
+        self.spec.update(rustc_verbose=observed, target=TARGET)
+        works = [self.base / name for name in ('repro-work-alpha-111', 'repro-work-beta-222222222222')]
+        outputs = []
+        with patch.dict(os.environ, {'RUSTUP_HOME': os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup'))}):
+            for work in works:
+                src, env, cmd = kit.prepare(self.spec, self.root, work, observed, TARGET)
+                result = subprocess.run(cmd, cwd=src, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs.append((Path(env['CARGO_TARGET_DIR']) / TARGET / 'debug/app.wasm').read_bytes())
+        self.assertEqual(outputs[0], outputs[1])
+        for output in outputs:
+            for work in works:
+                self.assertNotIn(os.fsencode(work), output)
+                self.assertNotIn(work.name.encode(), output)
 
 
 if __name__ == '__main__':

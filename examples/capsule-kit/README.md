@@ -45,12 +45,15 @@ removes it after use, including after a refusal. Keep the spec outside the sourc
 
 The strict spec has `revision` (the full 40-hex HEAD commit), `rustc_verbose` (the full output,
 including LLVM and host), `target`, `source_closure: [{path, sha256}]` (sorted, unique, every
-committed file), and `dependencies: {sha256, packages, vendor_dir}`. `sha256` binds the root
+committed file), and `dependencies: {sha256, packages}`. `sha256` binds the root
 `Cargo.lock`; `packages` contains its exact package tables, including transitive dependencies.
-`vendor_dir` names an existing Cargo vendor directory. Cargo validates registry checksums.
-The builder copies that directory into a fresh Cargo home and maps every locked registry to it.
-Git dependencies receive `unpinned_dependency`; this builder accepts vendored registry dependencies
-and in-tree packages. The lockfile belongs at `<src_dir>/Cargo.lock`.
+Only path dependencies inside the exported tree are allowed. Any lockfile package with a
+`source` field receives `unsupported_dependency_source`, including registry, git and sparse sources.
+Vendored dependencies return in a later slice that pins every vendored file by hash.
+The lockfile belongs at `<src_dir>/Cargo.lock`; any other case-insensitive `Cargo.lock` name
+receives `stray_lockfile`. A `workspace` field under `[package]` in any manifest receives
+`workspace_redirect`. Targets are `wasm32-unknown-unknown`, `wasm32-wasip1` and `wasm32-wasip2`;
+the caller's target must match the spec (`unpinned_target`).
 
 The export uses Git tree objects and blob bytes, so Git export attributes and ignored files have
 no effect on the build. It accepts regular files up to 16 MiB each, 4096 files and 128 MiB total.
@@ -66,15 +69,19 @@ Cargo paths resolve within the export (`external_path_dependency`). Paths with g
 receive the same refusal, including globs that can match zero directories. TOML syntax, encoding
 and table type errors receive `malformed_toml`. Schema errors receive `invalid_spec` or
 `unknown_field`; closure, lock and package drift receive `source_closure_mismatch`,
-`dependency_lock_mismatch` and `unlisted_dependency`. Invalid vendor paths receive `invalid_vendor`;
+`dependency_lock_mismatch` and `unlisted_dependency`. Bad caller argument types raise `TypeError`;
 filesystem failures receive `invalid_input`. Invalid exported paths receive `invalid_path`, export
 limits receive `export_limit`, and target drift receives `unpinned_target`.
 
 The environment allows only the operator's `PATH` and optional `RUSTUP_HOME`, then supplies private
 Home, temporary, Cargo and target directories, the pinned `RUSTUP_TOOLCHAIN`, fixed locale and
-epoch, and disabled incremental compilation. The operator selects the observed compiler through
+epoch, `TZ=UTC`, and disabled incremental compilation. The operator selects the observed compiler through
 `PATH` and supplies its installed toolchain store through `RUSTUP_HOME` when using rustup.
 Cargo runs with `--locked --offline`; the generated configuration also sets offline mode.
+Its `[build] rustflags` remap the source, Cargo home, Home and compiler sysroot paths to
+`/src`, `/cargo`, `/home` and `/rust` for reproducible output.
 Run tests with `python3 -I -B examples/capsule-kit/scripts/build_input_test.py`.
-The tests include dirty-source and compiler refusal plants plus real offline Cargo metadata.
+The tests include dirty-source and compiler refusal plants plus real offline Cargo metadata and two-directory Wasm builds.
+The build test checks identical bytes and absence of work directory paths; it skips only when
+the `wasm32-unknown-unknown` target has no installed `libcore-*.rlib`.
 `examples/capsule-kit/guest/verify.sh` runs them as part of the shared viewer gate.
