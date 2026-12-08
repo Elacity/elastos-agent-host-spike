@@ -5167,16 +5167,23 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
     let owned = child::OwnedChild::spawn(&mut command).unwrap();
     let pid = owned.pid();
     let birth = process_start(pid).expect("live owned child has a kernel identity");
+    // A record naming the stopped Home is swept once Home is reaped, so the
+    // unreconciled record names a live runtime in its own process group.
+    let mut command = tokio::process::Command::new("/bin/sleep");
+    command.arg("60");
+    let mut runtime = child::OwnedChild::spawn(&mut command).unwrap();
+    let runtime_pid = runtime.pid();
+    let runtime_birth = process_start(runtime_pid).expect("live runtime has a kernel identity");
     let generation = "e".repeat(32);
     let records = fixture
         .data
         .join("gateway-owned-runtimes")
         .join("a".repeat(64));
     fs::create_dir_all(&records).unwrap();
-    let record = records.join(format!("{pid}.json"));
+    let record = records.join(format!("{runtime_pid}.json"));
     write_private(
         &record,
-        &json!({"pid":pid, "process_start":birth,
+        &json!({"pid":runtime_pid, "process_start":runtime_birth,
         "coords_path":fixture.data.join("retained-child-coords.json")}),
     )
     .unwrap();
@@ -5207,6 +5214,7 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
     assert_eq!(retained.pid(), pid);
     assert!(retained.observed_exit().unwrap().is_some());
     assert!(child::generation_gone(pid, &birth).unwrap());
+    assert!(runtime.observed_exit().unwrap().is_none());
     assert_eq!(fs::read(&record).unwrap(), record_bytes);
     assert_eq!(fs::read(&active).unwrap(), active_bytes);
     assert!(controller.publish_ready_result().is_err());
@@ -5222,9 +5230,12 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
     assert!(queue_update(&fixture.data, next_request).is_err());
     assert!(!fixture.directory.join(REQUEST).exists());
     assert_eq!(fs::read(&active).unwrap(), active_bytes);
-    // Once the test-owned record is reconciled, retry releases the already reaped host.
-    fs::remove_file(&record).unwrap();
+    // Once the recorded runtime is gone, retry sweeps its record and releases
+    // the already reaped host.
+    runtime.stop().await.unwrap();
+    assert!(child::generation_gone(runtime_pid, &runtime_birth).unwrap());
     controller.stop_child().await.unwrap();
+    assert!(!record.exists());
     assert!(controller.child.is_none());
     assert!(!controller.host_ready);
     assert!(controller.generation.is_empty());

@@ -144,12 +144,67 @@ async fn read_provider_reply<R: tokio::io::AsyncRead + Unpin>(
             error
         }
     })?;
-    if let Some(limit) = reply_bound {
-        anyhow::ensure!(
-            line.ends_with('\n'),
-            "bounded Carrier provider response exceeds {limit} bytes"
-        );
+    // Both readers reject oversize lines before returning. A shorter line
+    // without its terminator means the peer ended the stream early.
+    if !line.ends_with('\n') {
+        return Err(carrier_answer_read_error(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Carrier peer closed stream before completing reply",
+        )));
     }
     let response: serde_json::Value = serde_json::from_str(line.trim())?;
     carrier_provider_invoke_result(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn incomplete_provider_reply_is_a_transport_failure() {
+        for bound in [None, Some(128)] {
+            for bytes in [b"".as_slice(), b"{", b"{\"ok\":true,\"result\":{}}"] {
+                let error = read_provider_reply(bytes, bound, Duration::from_secs(1), |err| err)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.downcast_ref::<CarrierTransportFailure>().is_some(),
+                    "bound={bound:?}, bytes={bytes:?}: {error:?}"
+                );
+                assert_eq!(
+                    error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_provider_reply_and_true_oversize_keep_their_meaning() {
+        for bound in [None, Some(128)] {
+            let response = read_provider_reply(
+                b"{\"ok\":true,\"result\":{\"status\":\"ok\"}}\n".as_slice(),
+                bound,
+                Duration::from_secs(1),
+                |err| err,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response["status"], "ok");
+        }
+        let error = read_provider_reply(
+            b"xxxxxxxxx".as_slice(),
+            Some(8),
+            Duration::from_secs(1),
+            |err| err,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<CarrierTransportFailure>().is_none());
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(error.to_string().contains("exceeds 8 bytes"), "{error}");
+    }
 }

@@ -5793,7 +5793,7 @@ pub(crate) mod tests {
         let network = remote_service.network_profile();
         let registry = Arc::new(ProviderRegistry::new());
         let local_did = crate::crypto::encode_signing_key_did(local_key);
-        let local_node = start_carrier_node_with_registry(
+        let local_node = crate::carrier::start_isolated_carrier_node_with_registry(
             local_key,
             &local_did,
             data_root.join("direct-api-carrier"),
@@ -5893,17 +5893,13 @@ pub(crate) mod tests {
         assert!(remote_registry.schemes().await.iter().any(|scheme| {
             scheme == crate::collaboration_direct_messages::DIRECT_MESSAGE_PROVIDER_SCHEME
         }));
-        // Seed both address books so delivery and readiness probes resolve
-        // deterministically over the explicit-address plane instead of
-        // depending on live mDNS/DNS discovery.
-        let mut local_watch = local_node.endpoint.watch_addr();
-        let mut remote_watch = remote_node.endpoint.watch_addr();
-        local_node
-            .memory_lookup
-            .add_endpoint_info(remote_watch.get());
-        remote_node
-            .memory_lookup
-            .add_endpoint_info(local_watch.get());
+        // Wait for published direct addresses and seed delivery's peer-id lookup.
+        let local_addr =
+            crate::carrier::tests::wait_for_direct_endpoint_addr(&local_node.endpoint).await;
+        let remote_addr =
+            crate::carrier::tests::wait_for_direct_endpoint_addr(&remote_node.endpoint).await;
+        local_node.memory_lookup.set_endpoint_info(remote_addr);
+        remote_node.memory_lookup.set_endpoint_info(local_addr);
         DirectGatewayPeerFixture {
             service,
             store,

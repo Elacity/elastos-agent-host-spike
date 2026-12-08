@@ -123,15 +123,22 @@ except (OSError, ValueError, AssertionError, KeyError, RuntimeError):
 carrier = os.environ.get("CI_CARRIER_GET") == "true"
 finite = os.environ.get("CI_FINITE_MEMORY") == "true"
 repair = os.environ.get("CI_MODEL_REPAIR_JOURNEY") == "true"
+# A sharded workflow row that ran only the two-Home journey says so with the
+# exact word false; anything else requires the core journeys as before.
+core = os.environ.get("CI_CORE_JOURNEYS") != "false"
 messages_path = root / "two-home-messages/installed-journeys.json"
 messages = json.loads(messages_path.read_text()) if messages_path.exists() else {}
 matrix_path = root / "two-home-messages/matrix.json"
 matrix = json.loads(matrix_path.read_text()) if matrix_path.exists() else None
 messages_required = os.environ.get("CI_TWO_HOME_MESSAGES") == "true"
 matrix_required = os.environ.get("CI_TWO_HOME_NETWORK_MATRIX") == "true"
+if not core and (carrier or finite or repair):
+    raise SystemExit("carrier Get, finite-memory and model-repair results belong to the core journeys")
+if not (core or messages_required):
+    raise SystemExit("installed journey summary was given no journey to require")
 results = {name: "failed or not run" for name in (
     "home_screenshots", "model_package_admission", *(["carrier_get"] if carrier else []),
-    "installed_runtime_reply", "model_timing_observer", "process_cleanup", "disk_reserve")}
+    "installed_runtime_reply", "model_timing_observer", "process_cleanup", "disk_reserve")} if core else {}
 elapsed = 0
 records = []
 paths = sorted(root.glob("run-*/installed-journeys.json")) or [root / "installed-journeys.json"]
@@ -152,6 +159,8 @@ current = lambda row: (row.get("candidate") == commit and row.get("source_tree")
                        and row.get("source_components_sha256") == source_manifest_sha)
 if len(records) != expected_runs or engine is None or any(not current(row) or row.get("installed_engine") != engine for row in records):
     spread = {"status": "incomplete", "expected_runs": expected_runs, "recorded_runs": len(records)}
+if not core:
+    spread = {"status": "not_required_two_home_only", "expected_runs": 0, "recorded_runs": len(records)}
 memory_path = root / "memory-refusal-home/installed-journeys.json"
 memory = json.loads(memory_path.read_text()) if memory_path.exists() else {}
 if finite:
@@ -166,12 +175,13 @@ if finite:
     elapsed += memory.get("elapsed_seconds", 0) + memory.get("fixture_preparation_seconds", 0)
 absence_path = root / "engine-absent-home/installed-journeys.json"
 absence = json.loads(absence_path.read_text()) if absence_path.exists() else {}
-results["engine_absent_home"] = ("passed" if current(absence) and absence.get("engine_absent") is True
-                                and absence.get("dispatch_unavailable_reason") == "source_engine_required"
-                                and absence.get("process_cleanup", {}).get("before", {}).get("llama_server") == 0
-                                and all(absence.get("results", {}).get(name) == "passed" for name in
-                                        ("engine_absent_home", "engine_absent_refusal", "home_screenshots", "process_cleanup", "disk_reserve"))
-                                else "failed or not run")
+if core:
+    results["engine_absent_home"] = ("passed" if current(absence) and absence.get("engine_absent") is True
+                                    and absence.get("dispatch_unavailable_reason") == "source_engine_required"
+                                    and absence.get("process_cleanup", {}).get("before", {}).get("llama_server") == 0
+                                    and all(absence.get("results", {}).get(name) == "passed" for name in
+                                            ("engine_absent_home", "engine_absent_refusal", "home_screenshots", "process_cleanup", "disk_reserve"))
+                                    else "failed or not run")
 elapsed += absence.get("elapsed_seconds", 0) + absence.get("fixture_preparation_seconds", 0)
 if messages_required:
     try:
@@ -205,6 +215,7 @@ if repair:
     "results": results, "elapsed_seconds": elapsed, "model_timing_spread": spread,
     "fixture_policy": "fresh Home state and engine process per run; verified source engine prerequisite; same host with potentially warm OS file cache"
                       + ("; reply package only on a separate holder Home, fetched over Carrier" if carrier else ""),
+    "core_journeys": core,
     "engine_absent_home": absence,
     **({"two_home_messages": messages} if messages_required else {}),
     **({"finite_memory_refusal": memory} if finite else {}),
@@ -224,7 +235,10 @@ with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
         summary.write("\nThe 1 GiB Home admits the signed model, then refuses Assistant Send before engine spawn. The 4 GiB Home proves Busy, Stop, idle closure and engine crash recovery. Runtime and its native children share each finite unit; the browser, holder and observer run outside it. Both units require zero OOM events and confirmed whole-process cleanup.\n")
     if repair:
         summary.write("\nA separate production Home proves Stop closes the engine, Get selects a different model and Assistant replies, then interrupted Get survives Home restart. Retry preserves the verified prefix and reads the remaining model bytes over Carrier.\n")
-    summary.write("\nThe reply fixture uses the verified source engine prerequisite. Signed-release engine acquisition has separate acceptance evidence. A separate fresh signed-fixture Home proves Get, controlled Use refusal, Retry and Home usability with the optional engine absent.\n")
+    if core:
+        summary.write("\nThe reply fixture uses the verified source engine prerequisite. Signed-release engine acquisition has separate acceptance evidence. A separate fresh signed-fixture Home proves Get, controlled Use refusal, Retry and Home usability with the optional engine absent.\n")
+    else:
+        summary.write("\nThis row ran only the two-Home journey; its core journeys run and are required in the core shard.\n")
     summary.write(f"\nTiming receipts: {spread['status']} ({spread['recorded_runs']}/{expected_runs} runs).\n")
     if spread["status"] == "complete":
         summary.write("\nEngine readiness starts at endpoint entry; other times start at worker entry. Generation excludes delta Applied waits and includes HTTP/stream handling. Applied waits include coordinator queue, reconciliation and durable storage.\n")

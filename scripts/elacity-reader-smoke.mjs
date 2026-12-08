@@ -828,6 +828,13 @@ async function run() {
       "a session that is not a file session must be refused by name",
       state,
     );
+    // fail() shows the refusal first and only then hands the session back
+    // (closeViewer), so the status can be on screen before the fixture has
+    // the close. Wait, bounded, for the fixture to receive it.
+    const wrongKindClosed = () => calls.some((call) => call.mintId === "77".repeat(32) && call.operation === "close_viewer");
+    for (const deadline = Date.now() + 10_000; !wrongKindClosed() && Date.now() < deadline;) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     const wrongKindCalls = calls.filter((call) => call.mintId === "77".repeat(32));
     assert(
       wrongKindCalls.some((call) => call.operation === "close_viewer"),
