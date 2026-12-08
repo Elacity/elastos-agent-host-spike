@@ -365,7 +365,11 @@ int main(int n, char **v) {
             }
             assert_eq!(run("z", Path::new(&ports[0].to_string())), Some(120));
             assert_eq!(run("b", Path::new(&ports[2].to_string())), Some(120));
-            assert_eq!(run("l", Path::new(&ports[2].to_string())), Some(121));
+            // Seatbelt does not police accept() on an inherited socket: listen
+            // authority is the socket the Runtime binds and hands over, so the
+            // profile must hold no network rule a provider could bind with.
+            assert!(!confinement.seatbelt.contains("network-bind"));
+            assert!(!confinement.seatbelt.contains("network-inbound"));
         }
     }
     let saved_listen = declared.tcp_listen.clone();
@@ -451,6 +455,10 @@ fn ipfs_coord_path_requires_an_owned_file_or_absence() {
     let link = temp.path().join("link");
     std::os::unix::fs::symlink(&file, &link).unwrap();
     assert!(super::check_coord_path(&link, uid).is_err());
+    let hard = temp.path().join("hard");
+    std::fs::hard_link(&file, &hard).unwrap();
+    assert!(super::check_coord_path(&hard, uid).is_err());
+    assert!(super::check_coord_path(&file, uid).is_err());
 }
 
 #[test]
@@ -467,7 +475,8 @@ fn ipfs_public_renderer_inspects_the_executable() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().canonicalize().unwrap();
-    let repository = data.join("ipfs-repo");
+    // gateway_port None selects the public store, whose repository is ipfs-public-repo.
+    let repository = data.join("ipfs-public-repo");
     std::fs::create_dir(&repository).unwrap();
     let exe = data.join("static");
     let mut elf = [0u8; 64];
@@ -498,6 +507,14 @@ fn ipfs_public_renderer_inspects_the_executable() {
     let plain = data.join("plain");
     std::fs::write(&plain, [0u8; 64]).unwrap();
     assert!(render(&plain).is_err());
+    // A FIFO with no writer is refused as a non-regular file; it must not block open().
+    let fifo = data.join("fifo");
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    assert_eq!(
+        render(&fifo).unwrap_err(),
+        "provider executable must be a regular file"
+    );
     // Dynamic Kubo requires a loader that a static provider plan does not hold.
     elf[32..40].copy_from_slice(&64u64.to_le_bytes());
     elf[54..56].copy_from_slice(&56u16.to_le_bytes());

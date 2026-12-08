@@ -112,8 +112,8 @@ pub(super) fn render_macos_profile(
 }
 
 /// Exact helper exec and outbound TCP ports. Spawning plans also get fork,
-/// child signals and helper/device reads. Inherited listeners get inbound use;
-/// Runtime owns bind authority because Seatbelt scopes local TCP by port only.
+/// child signals and helper/device reads. Listeners are Runtime-bound and
+/// inherited, so the profile grants neither network-bind nor network-inbound.
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(
@@ -149,11 +149,10 @@ pub(super) fn render_declared(
             "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
         ));
     }
-    for port in tcp_listen {
-        forms.push_str(&format!(
-            "(allow network-inbound (local tcp \"localhost:{port}\"))\n"
-        ));
-    }
+    // Listeners are bound by the Runtime and inherited. They get no Seatbelt rule:
+    // accept() on an inherited socket needs none (measured on macOS, 9 Dec 2026),
+    // and network-inbound for localhost:PORT also lets the provider bind any address.
+    let _ = tcp_listen;
     forms
 }
 
@@ -521,7 +520,11 @@ mod tests {
     fn render_declared_separates_listen_from_connect() {
         let profile = render_declared(&[], &[49151], &[49151, 49152], true);
         assert!(!profile.contains("network-bind"));
-        assert_eq!(profile, "(allow network-outbound (remote tcp \"localhost:49151\"))\n(allow network-inbound (local tcp \"localhost:49151\"))\n(allow network-inbound (local tcp \"localhost:49152\"))\n");
+        assert!(!profile.contains("network-inbound"));
+        assert_eq!(
+            profile,
+            "(allow network-outbound (remote tcp \"localhost:49151\"))\n"
+        );
     }
 
     /// SEC-CON slice 6: one exact `literal` per helper and one `localhost`

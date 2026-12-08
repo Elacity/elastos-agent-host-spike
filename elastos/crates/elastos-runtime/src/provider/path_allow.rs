@@ -356,7 +356,7 @@ pub struct IpfsPlanInput {
 
 /// Declaration only. Linux installation proves files and syscalls, with sockets
 /// denied. Runtime owns loopback listeners and passes sockets to providers;
-/// macOS permits inbound use only. Slice 8 owns relay wiring, coord-file relocation,
+/// the macOS profile grants no bind or inbound rule. Slice 8 owns relay wiring, coord-file relocation,
 /// public swarm policy,
 /// preselected ports (startup currently binds port zero), staging and idle signals.
 pub struct IpfsPlan {
@@ -465,7 +465,8 @@ pub fn render_ipfs_plan(
 
 fn check_coord_path(path: &Path, expected_uid: u32) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() && m.uid() == expected_uid => Ok(()),
+        // A second link could name another file's inode, such as the device key.
+        Ok(m) if m.is_file() && m.uid() == expected_uid && m.nlink() == 1 => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Ok(_) => Err("IPFS plan requires an owned regular coordination file".into()),
         Err(e) => Err(format!("IPFS coordination path check failed: {e}")),

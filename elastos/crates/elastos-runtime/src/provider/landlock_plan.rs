@@ -187,8 +187,9 @@ pub(super) fn with_executable_interpreter_if_unset<T>(
     if INTERPRETER_FD.with(|slot| slot.get()) >= 0 {
         return body();
     }
-    let (info, held) = open_stat(exe, libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .map_err(|e| e.to_string())?;
+    // O_NONBLOCK: a FIFO must reach the regular-file refusal instead of blocking open().
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let (info, held) = open_stat(exe, flags).map_err(|e| e.to_string())?;
     if info.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err("provider executable must be a regular file".into());
     }
