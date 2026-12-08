@@ -243,7 +243,7 @@ fn start_path_allow_os(
     {
         let verified = executable.verify_at_spawn()?;
         let abi = super::landlock_plan::kernel_abi()?;
-        let declared = super::path_allow::declared_roots(provider, data_dir)?;
+        let declared = super::path_allow::declared_roots(provider, admitted, data_dir)?;
         let (_confinement, plan) =
             super::landlock_plan::with_interpreter_fd(verified.fd(), || {
                 super::path_allow::render_declared_with_plan(
@@ -289,7 +289,7 @@ fn start_path_allow_os(
     }
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
     {
-        let declared = super::path_allow::declared_roots(provider, data_dir)?;
+        let declared = super::path_allow::declared_roots(provider, admitted, data_dir)?;
         let (confinement, plan) = super::path_allow::render_declared_with_plan(
             provider,
             admitted,
@@ -1329,7 +1329,7 @@ mod tests {
     #[test]
     fn both_path_allow_arms_render_the_declared_roots() {
         let production = production_source();
-        let declared = "path_allow::declared_roots(provider, data_dir)?";
+        let declared = "path_allow::declared_roots(provider, admitted, data_dir)?";
         assert_eq!(production.matches(declared).count(), 2);
         let render = "path_allow::render_declared_with_plan(";
         assert_eq!(production.matches(render).count(), 2);

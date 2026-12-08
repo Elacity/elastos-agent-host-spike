@@ -693,7 +693,7 @@ mod tests {
         let abi = landlock_plan::kernel_abi().expect("this kernel has no Landlock");
         let webspace = RuntimeProviderId::Webspace;
         let admitted = helper_grant(webspace);
-        let declared = path_allow::declared_roots(webspace, &data).unwrap();
+        let declared = path_allow::declared_roots(webspace, &admitted, &data).unwrap();
         let (_confinement, plan) = path_allow::render_declared_with_plan(
             webspace,
             &admitted,

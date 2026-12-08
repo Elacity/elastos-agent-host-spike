@@ -93,12 +93,23 @@ const WEBSPACE_STATE: &str = "ElastOS/SystemServices/WebSpaces";
 
 /// The roots `provider` declares beyond its fixed roots. A missing Webspace
 /// state folder is created private first, so its parent is never granted.
+/// Nothing is created unless the data directory is absolute and the admitted
+/// rights include `storage`.
 pub(super) fn declared_roots(
     provider: RuntimeProviderId,
+    admitted: &AdmittedRights,
     data_dir: &Path,
 ) -> Result<Vec<DeclaredRoot>, String> {
     if !matches!(provider, RuntimeProviderId::Webspace) {
         return Ok(Vec::new());
+    }
+    if !data_dir.is_absolute() {
+        return Err(
+            "provider start is refused: the data directory path is not absolute".to_string(),
+        );
+    }
+    if !admitted.admits("storage") {
+        return Err("provider start is refused: webspace-provider has no storage right for its state folder".to_string());
     }
     ensure_nested_directory(data_dir, WEBSPACE_STATE)?;
     Ok(vec![DeclaredRoot {
@@ -1636,7 +1647,7 @@ mod tests {
         let authority = manifest.authority.expect("authority");
         let (provider, admitted) =
             super::super::os_entry::admit_path_allow("webspace-provider", &authority)?;
-        let declared = super::declared_roots(provider, &home.data)?;
+        let declared = super::declared_roots(provider, &admitted, &home.data)?;
         super::render_declared_with_plan(
             provider,
             &admitted,
@@ -1708,6 +1719,51 @@ mod tests {
         assert_eq!(plan.rules[0].1, home.state);
         let mode = std::fs::metadata(&home.state).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    /// A Webspace grant without `storage`, or a relative data directory, is
+    /// refused by name before the WebSpaces folder is created.
+    #[test]
+    fn webspace_without_storage_or_absolute_data_creates_nothing() {
+        let home = webspace_home();
+        let elastos = home.data.join("ElastOS");
+        std::fs::remove_dir_all(&elastos).unwrap();
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../../../capsules/webspace-provider/capsule.json"
+        ))
+        .unwrap();
+        let mut authority = manifest.authority.expect("authority");
+        let (provider, full) =
+            super::super::os_entry::admit_path_allow("webspace-provider", &authority).unwrap();
+        authority
+            .rights
+            .retain(|right| right.id == "bound-executable");
+        let (_, exec_only) =
+            super::super::os_entry::admit_path_allow("webspace-provider", &authority).unwrap();
+        let refused = super::declared_roots(provider, &exec_only, &home.data).err();
+        assert_eq!(
+            refused.as_deref(),
+            Some("provider start is refused: webspace-provider has no storage right for its state folder")
+        );
+        assert!(
+            !elastos.exists(),
+            "a refused start created {}",
+            elastos.display()
+        );
+        let cwd = std::env::current_dir().unwrap();
+        let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        let relative = up.join(home.data.strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.is_dir());
+        let refused = super::declared_roots(provider, &full, &relative).err();
+        assert_eq!(
+            refused.as_deref(),
+            Some("provider start is refused: the data directory path is not absolute")
+        );
+        assert!(
+            !elastos.exists(),
+            "a refused start created {}",
+            elastos.display()
+        );
     }
 
     /// The macOS arm of slice 9: real Seatbelt from the Webspace plan reads
