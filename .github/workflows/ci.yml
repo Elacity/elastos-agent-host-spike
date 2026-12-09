@@ -900,6 +900,27 @@ jobs:
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           cargo test --locked -p elastos-server --lib --features prototype-agents
+      - name: cargo test custody without product-bundle
+        working-directory: elastos
+        run: |
+          set -euo pipefail
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          for name in \
+            protected_content_runtime::custody::custody_adapters_require_product_bundle \
+            protected_content_runtime::custody::custody_state_listing_requires_product_bundle_when_base_exists \
+            protected_content_runtime::custody::custody_boot_without_protected_content_skips_optional_provider \
+            protected_content_runtime::custody::custody_boot_with_protected_content_checks_optional_provider \
+            custody_consent::tests::feature_off_delivery_pass_preserves_minter_copy_admissions \
+            custody_consent::tests::feature_off_offer_on_empty_home \
+            custody_consent::tests::feature_off_offer_failure_preserves_file \
+            custody_pool_setup::tests::custody_local_node_keyed_is_unknown_without_product_bundle \
+            custody_pool_setup::tests::feature_off_removal_preserves_tombstone
+          do
+            log="${RUNNER_TEMP}/custody-feature-off.log"
+            cargo test --locked -p elastos-server --lib --no-default-features "$name" -- --exact | tee "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
+              || { echo "::error::${name} selected no test or failed"; exit 1; }
+          done
       - name: Agent Host real guest and joined planner rows
         env:
           RUST_TEST_THREADS: '2'
