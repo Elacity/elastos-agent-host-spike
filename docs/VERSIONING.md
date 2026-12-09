@@ -354,10 +354,11 @@ that introduced the paired lists.
 The signer derives both lists from verified components. Records name the
 capsule's declared version and stay byte-identical while its bytes and identity
 stay unchanged. A folder beyond the 64 MiB walk budget or the 174-leaf per-file
-UnixFS limit uses the archive CID as its bundle CID; launch uses the same limits
-and verifies the archive. Two empty lists describe a release with zero capsule
-rows. A Home whose release lacks v2 records requires an update before capsule
-admission.
+UnixFS limit installs and passes release-closure checks using the archive CID as
+its bundle CID. Component launch (`walk_folder_start`) refuses such a folder
+until archive verification at launch is added in a follow-up. Two empty lists
+describe a release with zero capsule rows. A Home whose release lacks v2 records
+requires an update before capsule admission.
 
 **A final release** (`X.Y.Z`) uses the same steps and is published on
 `stable`; prereleases are published on `canary`. The seed serves one head, and

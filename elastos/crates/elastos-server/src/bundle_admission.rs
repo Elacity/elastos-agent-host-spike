@@ -924,7 +924,8 @@ fn publish_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
 }
 
 /// The installed folder's bundle CID is the signed record's. A folder past
-/// the walk's byte budget is named by the archive CID, the same rule launch uses.
+/// the walk's byte or per-file leaf limit is named by the archive CID for
+/// release-closure checks. Component folder launch refuses these folders.
 fn recorded_folder_cid_matches(
     pins: &crate::capsule_record::ReleasePins,
     store: &Path,
@@ -940,8 +941,8 @@ fn recorded_folder_cid_matches(
 ///
 /// [`NamedBundleCid::Folder`] is the walk of the installed tree.
 /// [`NamedBundleCid::Archive`] is the archive CID, used when that walk stops
-/// on total bytes and the row names a size and a checksum. Other walk errors
-/// stay errors. An empty archive CID is an error.
+/// on total bytes or per-file leaves and the row names a size and a checksum.
+/// Other walk errors stay errors. An empty archive CID is an error.
 pub(crate) enum NamedBundleCid {
     Folder(String),
     Archive(String),
@@ -955,7 +956,8 @@ impl NamedBundleCid {
     }
 }
 
-/// One walk-or-archive rule for a staged folder, an installed folder, and launch.
+/// The walk-or-archive rule for staged and installed release-closure checks.
+/// Component folder launch requires a successful walk instead.
 pub(crate) fn folder_or_archive_cid(
     folder: &Path,
     row: &crate::capsule_record::AdmittedRow,
@@ -1001,7 +1003,8 @@ fn row_past_walk_uses_archive(
 
 /// `folder` is the staged tree, before it is swapped into the data directory
 /// and before its install CID is recorded. A folder past the walk's byte
-/// budget is named by the archive CID, the same rule launch uses.
+/// or per-file leaf limit is named by the archive CID for release-closure checks.
+/// Component folder launch refuses these folders.
 pub(crate) fn staged_folder_matches_record(
     pins: &crate::capsule_record::ReleasePins,
     folder: &Path,

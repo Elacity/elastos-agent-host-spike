@@ -5284,6 +5284,85 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn older_rollback_keeps_newer_only_native_provider_after_current_repair() {
+        use sha2::Digest as _;
+        let provider = b"fixture native did-provider";
+        let components = serde_json::to_vec(&serde_json::json!({
+            "schema":"elastos.components/v1", "capsules":{}, "profiles":{},
+            "external":{"did-provider":{"platforms":{(crate::setup::detect_platform()):{
+                "release_path":"did-provider", "install_path":"bin/did-provider",
+                "cid":raw_cid(provider), "size":provider.len(),
+                "checksum":format!("sha256:{:x}", sha2::Sha256::digest(provider))
+            }}}}
+        }))
+        .unwrap();
+        for rollback in [false, true] {
+            let (_fixture, data, binary, _) = default_apply_fixture(&components);
+            std::fs::create_dir_all(data.join("bin")).unwrap();
+            std::fs::write(data.join("bin/did-provider"), provider).unwrap();
+            let metadata = data.join("capsules/did-provider");
+            std::fs::create_dir_all(&metadata).unwrap();
+            std::fs::write(metadata.join("capsule.json"), b"native provider metadata").unwrap();
+            std::os::unix::fs::symlink("capsule.json", metadata.join("metadata-link")).unwrap();
+            let before = release_files(&data, &binary);
+            let publication = pre_v2_fixture(EMPTY_COMPONENTS, None);
+            let head = publication.head_cid.clone();
+            let fetch: FetchFn = Box::new(move |cid| {
+                let bytes = publication.content.get(&cid).unwrap().clone();
+                Box::pin(async move { Ok(bytes) })
+            });
+            let result = run_update_for_data_dir_with_mode(
+                &data,
+                &fetch,
+                None,
+                false,
+                Some(head),
+                "0.7.0",
+                true,
+                rollback,
+                false,
+                crate::setup::FirstPartyCarrierContext::Setup,
+                ApplyMode::Normal,
+            )
+            .await;
+            if rollback {
+                result.unwrap();
+                assert_eq!(
+                    std::fs::read(&binary).unwrap(),
+                    b"#!/bin/sh\nprintf 'elastos 0.6.9\\n'\n"
+                );
+                assert_eq!(
+                    std::fs::read(data.join("components.json")).unwrap(),
+                    EMPTY_COMPONENTS
+                );
+                // CLI downgrade refreshes only the older release's own rows.
+                assert_eq!(
+                    std::fs::read(data.join("bin/did-provider")).unwrap(),
+                    provider
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.to_string().contains("older than installed release"),
+                    "{error:#}"
+                );
+                assert_eq!(release_files(&data, &binary), before);
+                assert_eq!(
+                    std::fs::read(data.join("bin/did-provider")).unwrap(),
+                    provider
+                );
+            }
+            assert_eq!(
+                std::fs::read(metadata.join("capsule.json")).unwrap(),
+                b"native provider metadata"
+            );
+            assert!(metadata.join("metadata-link").is_symlink());
+            assert!(!InstallTransaction::has_pending_recovery(&binary));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn pre_v2_release_requires_explicit_older_rollback() {
         for (version, rollback, repair, records, succeeds) in [
             ("0.6.9", false, false, "missing v2", false),

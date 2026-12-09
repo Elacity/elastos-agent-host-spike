@@ -5157,6 +5157,22 @@ fn merge_hardlinked_files(source: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A release capsule has a platform row and capsule metadata or a capsule
+/// destination. Missing destinations still reach strict signed-row resolution.
+#[cfg(unix)]
+fn is_release_capsule_member(component: &Component, platform: &str) -> bool {
+    let Some(info) = resolve_platform_info(component, platform) else {
+        return false;
+    };
+    component.capsule_metadata.is_some()
+        || resolve_install_path(component, Some(info)).is_none_or(|path| {
+            Path::new(path)
+                .components()
+                .next()
+                .is_some_and(|part| part.as_os_str() == "capsules")
+        })
+}
+
 /// Only the archive cache and the release's own capsule directories are
 /// linked. Store slots and other folders under `capsules/` are not read by the
 /// kept-closure check, so they are left out.
@@ -5178,9 +5194,12 @@ fn copy_capsule_layer(
             merge_hardlinked_files(&entry.path(), &into)?;
             continue;
         }
-        let member = name.to_str().is_some_and(|name| {
-            release.external.contains_key(name) || release.capsules.contains_key(name)
-        });
+        let member =
+            name.to_str().is_some_and(|name| {
+                release.external.get(name).is_some_and(|component| {
+                    is_release_capsule_member(component, &detect_platform())
+                }) || release.capsules.contains_key(name)
+            });
         if !member {
             continue;
         }
@@ -5243,12 +5262,12 @@ async fn verify_kept_release_closures(
         if !manifest.is_file() {
             continue;
         }
-        // A component with no platform row is not a release capsule. The planner
-        // leaves it in place; this check does not resolve it.
+        // Native-only components can have metadata folders on disk. Only the
+        // release's capsule members need strict signed capsule resolution here.
         if new
             .external
             .get(name)
-            .is_none_or(|component| resolve_platform_info(component, &detect_platform()).is_none())
+            .is_none_or(|component| !is_release_capsule_member(component, &detect_platform()))
         {
             continue;
         }

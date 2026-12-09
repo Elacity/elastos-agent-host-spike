@@ -45,6 +45,7 @@ pub(crate) fn signed_closure_with_seed(
 struct ClosureExtras<'a> {
     component_install: &'a [&'a str],
     archive_tool: Option<&'a [u8]>,
+    bin_only_provider: bool,
 }
 
 /// As `signed_closure_with_seed`, with a signed `install_path` replaced for each
@@ -118,6 +119,11 @@ fn signed_closure_with_paths(
         }}}),
     );
     served.insert(catalog_head_cid(kubo).unwrap(), kubo.to_vec());
+    if extras.bin_only_provider {
+        external.insert("did-provider".into(), external["kubo"].clone());
+        external["did-provider"]["platforms"][detect_platform()]["install_path"] =
+            "bin/did-provider".into();
+    }
     if let Some(archive) = extras.archive_tool {
         let cid = catalog_head_cid(archive).unwrap();
         let checksum = format!("sha256:{:x}", sha2::Sha256::digest(archive));
@@ -208,9 +214,9 @@ fn signed_closure_with_paths(
 }
 
 /// Match the folder and deterministic receipts setup installs. A folder past
-/// the walk's total-byte budget is named by its archive CID, the same value
-/// launch compares without walking. Deliberately invalid archives get a
-/// syntactically valid pin so the acquisition refusal, rather than fixture
+/// the walk's total-byte budget is named by its archive CID for release-closure
+/// checks. Component folder launch still requires a successful walk. Deliberately
+/// invalid archives get a syntactically valid pin so the acquisition refusal, rather than fixture
 /// signing, remains the check under test.
 fn fixture_bundle_cid_value(
     name: &str,
@@ -1066,6 +1072,7 @@ async fn judge_staged_capsule_refuses_an_inherited_install_path_with_a_wrong_bun
         ClosureExtras {
             component_install: &["root"],
             archive_tool: None,
+            ..ClosureExtras::default()
         },
     );
     let manifest: ComponentsManifest =
@@ -1109,6 +1116,7 @@ async fn a_setup_root_with_an_inherited_install_path_refuses_before_the_install_
         ClosureExtras {
             component_install: &["root"],
             archive_tool: None,
+            ..ClosureExtras::default()
         },
     );
     let manifest: ComponentsManifest =
@@ -1154,6 +1162,7 @@ async fn a_setup_metadata_companion_receipt_matches_the_signed_bundle_cid() {
         ClosureExtras {
             component_install: &[],
             archive_tool: Some(&tool),
+            ..ClosureExtras::default()
         },
     );
     let components: ComponentsManifest =
@@ -1197,6 +1206,7 @@ async fn a_setup_metadata_wrong_bundle_cid_is_refused_before_the_install_ledger(
         ClosureExtras {
             component_install: &[],
             archive_tool: Some(&tool),
+            ..ClosureExtras::default()
         },
     );
     rebind_pins(&mut admission, "archive-tool", "archive-tool.tar.gz");
@@ -1248,6 +1258,7 @@ async fn a_published_metadata_dependency_carries_the_executable_receipt() {
         ClosureExtras {
             component_install: &[],
             archive_tool: Some(&tool),
+            ..ClosureExtras::default()
         },
     );
     transport::FILES
@@ -3517,8 +3528,8 @@ pub(crate) mod transport {
 /// 613ffd6ded6bf466e87cee4ccaea03ccb0eeac4502f626aaddbaf1d471c27ae6.
 /// The installed components manifest supplies this fixture's declared size.
 /// The payload exceeds 64 MiB, as does the failing source-home kubo binary.
-/// The folder walk stops on total bytes. Launch still compares the record's
-/// bundle CID with the signed archive CID, then checks the archive bytes.
+/// The folder walk stops on total bytes. The release-closure check compares
+/// the record's bundle CID with the signed archive CID and checks archive bytes.
 #[tokio::test]
 async fn a_real_size_kubo_artifact_installs_and_reopens_without_a_bundle_walk() {
     let _heavy = crate::test_support::enter_heavy_test().await;
@@ -4100,4 +4111,222 @@ async fn source_home_carrier_artifact_keeps_a_hard_archive_bound() {
         "{error:#}"
     );
     assert!(!dest.exists());
+}
+
+/// Native-only providers can own metadata folders without being release capsules.
+#[tokio::test]
+async fn bin_only_provider_metadata_is_left_out_of_release_closure_checks() {
+    let (home, admission, served) = signed_closure_with_paths(
+        &[],
+        &[],
+        &[],
+        None,
+        &[],
+        &[],
+        ClosureExtras {
+            bin_only_provider: true,
+            ..ClosureExtras::default()
+        },
+    );
+    let bytes = fs::read(home.data.join("components.json")).unwrap();
+    fs::create_dir_all(home.data.join("bin")).unwrap();
+    for name in ["kubo", "did-provider"] {
+        fs::write(
+            home.data.join("bin").join(name),
+            b"fixture external kubo tool",
+        )
+        .unwrap();
+    }
+    let folder = home.data.join("capsules/did-provider");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("capsule.json"), b"native provider metadata").unwrap();
+    let records = crate::capsule_record::UpdateRecords {
+        installed: admission.records().cloned(),
+        next: admission,
+    };
+    transport::FILES
+        .scope(
+            served.clone(),
+            refresh_installed_components_for_update(
+                &home.data,
+                Some(&bytes),
+                &bytes,
+                &detect_platform(),
+                &records,
+            ),
+        )
+        .await
+        .unwrap();
+    // Even a symlink in this unrelated tree must stay outside the overlay walk.
+    std::os::unix::fs::symlink("capsule.json", folder.join("metadata-link")).unwrap();
+    let before = tree_snapshot(&folder);
+    transport::FILES
+        .scope(
+            served.clone(),
+            refresh_installed_components_for_update(
+                &home.data,
+                Some(&bytes),
+                &bytes,
+                &detect_platform(),
+                &records,
+            ),
+        )
+        .await
+        .unwrap();
+    stage_update_support(
+        &home.data,
+        &bytes,
+        &bytes,
+        &detect_platform(),
+        &records,
+        &fixture_fetch(served.clone()),
+        &mut IdleOwner,
+    )
+    .await
+    .unwrap();
+    let source = crate::sources::load_trusted_sources(&home.data)
+        .unwrap()
+        .default_source()
+        .unwrap()
+        .clone();
+    transport::FILES
+        .scope(
+            served,
+            repair_installed_support(
+                &home.data,
+                Path::new(&source.install_path),
+                &source,
+                false,
+                CatalogueRepair::Optional,
+                FirstPartyCarrierContext::Setup,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tree_snapshot(&folder), before);
+}
+
+#[tokio::test]
+async fn a_native_only_provider_still_refuses_a_capsule_requirement() {
+    let archive = pack_manifest(
+        &closure_manifest("root", &["did-provider"]),
+        &[("payload.bin", b"root")],
+    );
+    let (home, admission, served) = signed_closure_with_paths(
+        &[("root".into(), archive.clone())],
+        &[],
+        &[],
+        None,
+        &[],
+        &[],
+        ClosureExtras {
+            bin_only_provider: true,
+            ..ClosureExtras::default()
+        },
+    );
+    let resolved = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .resolve("root", false)
+        .unwrap();
+    let row = admission.row("root", resolved.info()).unwrap();
+    let error = extract_release_tarball(
+        &home.data,
+        &home.data,
+        &archive,
+        &home.data.join("capsules/root"),
+        &row,
+        Some(&fixture_fetch(served)),
+    )
+    .await
+    .unwrap_err();
+    let detail = format!("{error:#}");
+    assert!(
+        detail.contains("did-provider")
+            && detail.contains("not in the signed release capsule destinations"),
+        "{detail}"
+    );
+    assert!(!home.data.join("capsules/root").exists());
+}
+
+#[tokio::test]
+async fn over_budget_signed_components_install_by_archive_but_refuse_launch() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    for (sizes, code) in [
+        (
+            vec![33 * 1024 * 1024, 33 * 1024 * 1024],
+            "bundle_walk_over_budget",
+        ),
+        (vec![174 * 262_144 + 1], "bundle_walk_file_over_leaf_limit"),
+    ] {
+        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
+            &crate::runtime::tests::component_manifest_json("large-component"),
+        )
+        .unwrap();
+        let wasm = crate::runtime::tests::quiet_component();
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[93; 32]);
+        elastos_runtime::signature::sign_capsule(
+            &key,
+            &mut manifest,
+            &elastos_runtime::signature::hash_content(&wasm),
+        )
+        .unwrap();
+        let payloads: Vec<Vec<u8>> = sizes.iter().map(|size| vec![b'x'; *size]).collect();
+        let mut files = vec![(manifest.entrypoint.as_str(), wasm.as_slice())];
+        files.push(("large-a", &payloads[0]));
+        if payloads.len() > 1 {
+            files.push(("large-b", &payloads[1]));
+        }
+        let archive = pack_manifest(&serde_json::to_value(&manifest).unwrap(), &files);
+        let archive_cid = catalog_head_cid(&archive).unwrap();
+        let (home, admission, _) = signed_closure_with_paths(
+            &[("large-component".into(), archive.clone())],
+            &[],
+            &[],
+            Some([93; 32]),
+            &[],
+            &[("large-component", &archive_cid)],
+            ClosureExtras::default(),
+        );
+        let row = install_row(&home, &admission, "large-component", &archive, true).await;
+        assert_eq!(
+            admission
+                .pins
+                .as_ref()
+                .unwrap()
+                .record(&row)
+                .unwrap()
+                .bundle_cid,
+            row.info().cid.as_ref().unwrap().as_str()
+        );
+        let dest = home.data.join("capsules/large-component");
+        verify_installed_release_capsule(&home.data, "large-component", &dest).unwrap();
+        let runtime = crate::runtime::Runtime::with_providers_and_component(
+            std::sync::Arc::new(
+                elastos_storage::providers::LocalFSProvider::new(home.data.clone())
+                    .await
+                    .unwrap(),
+            ),
+            Vec::new(),
+            Some(std::sync::Arc::new(
+                elastos_compute::providers::ComponentProvider::new(),
+            )),
+        );
+        runtime
+            .configure_capsule_admission(
+                &home.data,
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let error = runtime.run_local(&dest, Vec::new()).await.unwrap_err();
+        assert!(
+            matches!(error, elastos_common::ElastosError::InvalidManifest(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains(code), "{error}");
+        assert!(runtime.list_capsules().await.is_empty());
+    }
 }
