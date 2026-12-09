@@ -834,18 +834,23 @@ impl ReleasePins {
             .context("dependency CID is not in the signed release")
     }
 
-    pub(crate) fn member(&self, data: &std::path::Path, dest: &std::path::Path) -> bool {
-        let Ok(dest) = canonical_install_path(dest) else {
-            return false;
-        };
-        self.manifest.external.keys().any(|name| {
-            self.resolve(name, false).is_ok_and(|row| {
-                let Some(path) = row.info.install_path.as_deref() else {
-                    return false;
-                };
-                canonical_install_path(&data.join(path)).is_ok_and(|signed| signed == dest)
-            })
+    pub(crate) fn resolve_installed_path(
+        &self,
+        data: &std::path::Path,
+        dest: &std::path::Path,
+    ) -> Option<AdmittedRow> {
+        let dest = canonical_install_path(dest).ok()?;
+        self.manifest.external.keys().find_map(|name| {
+            let row = self.resolve(name, false).ok()?;
+            let path = row.info.install_path.as_deref()?;
+            canonical_install_path(&data.join(path))
+                .is_ok_and(|signed| signed == dest)
+                .then_some(row)
         })
+    }
+
+    pub(crate) fn member(&self, data: &std::path::Path, dest: &std::path::Path) -> bool {
+        self.resolve_installed_path(data, dest).is_some()
     }
 }
 

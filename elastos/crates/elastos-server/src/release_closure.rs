@@ -280,9 +280,417 @@ pub(crate) fn unpack(
     Ok((temp, folder))
 }
 
+#[cfg(unix)]
+pub(crate) struct VerifiedArchiveComponent {
+    pub(crate) manifest: elastos_common::CapsuleManifest,
+    pub(crate) manifest_bytes: Vec<u8>,
+    pub(crate) entrypoint: Vec<u8>,
+    pub(crate) entries: usize,
+    pub(crate) cid: String,
+}
+
+/// Resolve a release member by its destination, not by a name supplied by
+/// the installed folder. Both launch entrances use this same archive check.
+#[cfg(unix)]
+pub(crate) fn installed_archive_component(
+    data: Option<&Path>,
+    folder: &Path,
+) -> anyhow::Result<VerifiedArchiveComponent> {
+    use anyhow::Context;
+    let data = data.context("archive_launch_not_release_member: no Home data directory")?;
+    let pins = crate::setup::installed_launch_release_pins(data)?
+        .context("archive_launch_not_release_member: no installed release pins")?;
+    let row = pins
+        .resolve_installed_path(data, folder)
+        .context("archive_launch_not_release_member: folder is outside the signed destinations")?;
+    let signed_folder = data.join(
+        row.info()
+            .install_path
+            .as_ref()
+            .expect("resolved destination"),
+    );
+    anyhow::ensure!(
+        std::fs::symlink_metadata(signed_folder).is_ok_and(|meta| meta.is_dir()),
+        "archive_launch_not_release_member: signed destination is not a directory"
+    );
+    verify_installed_archive_component(data, folder, &row, pins.record(&row)?)
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_installed_archive_component(
+    data: &Path,
+    folder: &Path,
+    row: &AdmittedRow,
+    record: &crate::capsule_record::CapsuleRecord,
+) -> anyhow::Result<VerifiedArchiveComponent> {
+    use anyhow::{ensure, Context};
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, Read, Seek};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    struct HashReader<R> {
+        inner: R,
+        hash: Sha256,
+    }
+    impl<R: Read> Read for HashReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.hash.update(&buf[..n]);
+            Ok(n)
+        }
+    }
+
+    ensure!(
+        !record.bundle_cid.is_empty(),
+        "archive_launch_bundle_cid_missing"
+    );
+    ensure!(
+        record.bundle_cid == record.cid && row.info().cid.as_deref() == Some(&record.cid),
+        "archive_launch_bundle_cid_mismatch"
+    );
+    let size = row
+        .info()
+        .size
+        .filter(|size| {
+            *size == record.size
+                && (1..=elastos_common::MAX_WHOLE_CONTENT_BYTES as u64).contains(size)
+        })
+        .context("archive_launch_size_invalid")?;
+    ensure!(
+        row.info()
+            .checksum
+            .as_deref()
+            .and_then(|s| s.strip_prefix("sha256:"))
+            == Some(record.sha256.as_str()),
+        "archive_launch_digest_mismatch"
+    );
+    let cid = cid::Cid::try_from(record.cid.as_str()).context("archive_launch_cid_invalid")?;
+    ensure!(
+        matches!(cid.codec(), 0x55 | 0x70) && cid.hash().code() == 0x12 && cid.hash().size() == 32,
+        "archive_launch_cid_invalid"
+    );
+    let prefix = row
+        .info()
+        .extract_path
+        .as_deref()
+        .context("archive_launch_extract_path_missing")?;
+    safe_tar_path(prefix, bundle_admission::BUNDLE_WALK_BUDGET)?;
+    let path = archive_path(data, row)?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .context("archive_launch_archive_unavailable")?;
+    let before = file.metadata()?;
+    ensure!(
+        before.is_file() && before.len() == size,
+        "archive_launch_size_invalid"
+    );
+
+    // Hash the compressed bytes that the decoder actually receives. An fd
+    // alone prevents replacement, but does not prevent writes to that inode.
+    const TAR_LIMIT: u64 =
+        RELEASE_CAPSULE_MAX_BYTES + RELEASE_CAPSULE_MAX_ENTRIES as u64 * 4096 + 10240;
+    let mut reader = HashReader {
+        inner: (&mut file).take(size + 1),
+        hash: Sha256::new(),
+    };
+    let mut compressed = BufReader::new(&mut reader);
+    let mut tar =
+        tar::Archive::new(flate2::bufread::GzDecoder::new(&mut compressed).take(TAR_LIMIT + 1));
+    let scanned = scan_capsule_tar(&mut tar, Path::new(prefix));
+    // On a malformed stream, report an archive refusal and never use the
+    // provisional scan. A successful scan must also validate the gzip tail.
+    let ScannedCapsule {
+        files: expected,
+        offsets,
+        manifest_bytes,
+    } = scanned.context("archive_launch_tar_invalid")?;
+    let mut decoded = tar.into_inner();
+    let mut buffer = [0; 65536];
+    loop {
+        let n = decoded
+            .read(&mut buffer)
+            .context("archive_launch_tar_invalid")?;
+        if n == 0 {
+            break;
+        }
+        ensure!(
+            buffer[..n].iter().all(|b| *b == 0),
+            "archive_launch_tar_invalid: trailing data"
+        );
+    }
+    ensure!(
+        decoded.limit() != 0,
+        "archive_launch_tar_invalid: decoded byte limit"
+    );
+    ensure!(
+        compressed.fill_buf()?.is_empty() && reader.inner.limit() == 1,
+        "archive_launch_size_invalid"
+    );
+    let digest: [u8; 32] = reader.hash.finalize().into();
+    ensure!(
+        hex::encode(digest) == record.sha256,
+        "archive_launch_digest_mismatch"
+    );
+    ensure!(
+        cid.codec() != 0x55 || cid.hash().digest() == digest,
+        "archive_launch_raw_cid_mismatch"
+    );
+
+    let budget = bundle_admission::BUNDLE_WALK_BUDGET;
+    let (installed, entries) = artifact_tree(folder, budget, Some(&marker_receipts(row)), true)
+        .context("archive_launch_installed_tree_invalid")?;
+    ensure!(
+        expected == installed,
+        "archive_launch_installed_tree_mismatch"
+    );
+    let manifest: elastos_common::CapsuleManifest =
+        serde_json::from_slice(&manifest_bytes).context("archive_launch_manifest_invalid")?;
+    manifest
+        .validate()
+        .map_err(|err| anyhow::anyhow!("archive_launch_manifest_invalid: {err}"))?;
+    ensure!(
+        manifest.name == row.name() && manifest.is_component_capsule(),
+        "archive_launch_manifest_mismatch"
+    );
+
+    // Tar entry order is arbitrary. Seek in decoded coordinates on the same
+    // fd, then authenticate this bounded buffer against the verified scan.
+    let (len, hash) = expected
+        .get(&manifest.entrypoint)
+        .context("archive_launch_entrypoint_missing")?;
+    let offset = offsets
+        .get(&manifest.entrypoint)
+        .context("archive_launch_entrypoint_missing")?;
+    ensure!(
+        *len <= elastos_compute::providers::COMPONENT_MAX_BYTES as u64,
+        "archive_launch_entrypoint_over_budget"
+    );
+    file.rewind()?;
+    let mut decoded = flate2::read::GzDecoder::new((&mut file).take(size)).take(*offset + *len);
+    ensure!(
+        std::io::copy(&mut (&mut decoded).take(*offset), &mut std::io::sink())? == *offset,
+        "archive_launch_entrypoint_mismatch"
+    );
+    let mut entrypoint = Vec::with_capacity(*len as usize);
+    decoded.read_to_end(&mut entrypoint)?;
+    ensure!(
+        entrypoint.len() as u64 == *len && <[u8; 32]>::from(Sha256::digest(&entrypoint)) == *hash,
+        "archive_launch_entrypoint_mismatch"
+    );
+    let after = file.metadata()?;
+    ensure!(
+        (
+            before.dev(),
+            before.ino(),
+            before.len(),
+            before.modified()?,
+            before.ctime(),
+            before.ctime_nsec()
+        ) == (
+            after.dev(),
+            after.ino(),
+            after.len(),
+            after.modified()?,
+            after.ctime(),
+            after.ctime_nsec()
+        ),
+        "archive_launch_archive_changed"
+    );
+    Ok(VerifiedArchiveComponent {
+        manifest,
+        manifest_bytes,
+        entrypoint,
+        entries,
+        cid: record.cid.clone(),
+    })
+}
+
+#[cfg(unix)]
+fn safe_tar_path(text: &str, budget: Budget) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !text.is_empty()
+            && text.len() <= budget.max_path_bytes
+            && text.split('/').count() <= budget.max_depth
+            && text
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | "..") && !part.contains('\0')),
+        "unsafe archive path"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+struct ScannedCapsule {
+    files: ArtifactFiles,
+    offsets: std::collections::BTreeMap<String, u64>,
+    manifest_bytes: Vec<u8>,
+}
+
+#[cfg(unix)]
+fn scan_capsule_tar(
+    tar: &mut tar::Archive<impl std::io::Read>,
+    prefix: &Path,
+) -> anyhow::Result<ScannedCapsule> {
+    use anyhow::{ensure, Context};
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let budget = bundle_admission::BUNDLE_WALK_BUDGET;
+    let mut files = ArtifactFiles::new();
+    let mut offsets = std::collections::BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut manifest = None;
+    let mut pax = None;
+    let mut bytes = RELEASE_CAPSULE_RECEIPT_BYTES;
+    let mut buffer = [0; 65536];
+    // Raw iteration lets us bound extension records before tar allocates for
+    // them. The release publisher uses local PAX path records for long names.
+    for (i, entry) in tar.entries()?.raw(true).enumerate() {
+        ensure!(
+            i < RELEASE_CAPSULE_MAX_ENTRIES * 2 + 1,
+            "too many tar headers"
+        );
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        if kind.is_pax_local_extensions() {
+            ensure!(pax.is_none() && entry.size() <= 4096, "invalid PAX header");
+            let mut path = None;
+            for pair in entry.pax_extensions()?.context("missing PAX metadata")? {
+                let pair = pair?;
+                ensure!(
+                    pair.key()? == "path" && path.is_none(),
+                    "unsupported PAX metadata"
+                );
+                path = Some(pair.value()?.to_owned());
+            }
+            pax = Some(path.context("missing PAX path")?);
+            continue;
+        }
+        ensure!(kind.is_file() || kind.is_dir(), "unsupported tar entry");
+        let path = match pax.take() {
+            Some(path) => path,
+            None => entry
+                .path()?
+                .to_str()
+                .context("non-UTF-8 tar path")?
+                .to_owned(),
+        };
+        let path = if kind.is_dir() {
+            path.strip_suffix('/').unwrap_or(&path)
+        } else {
+            &path
+        };
+        safe_tar_path(
+            path,
+            Budget {
+                max_path_bytes: budget.max_path_bytes + prefix.as_os_str().len() + 1,
+                max_depth: budget.max_depth + prefix.components().count(),
+                ..budget
+            },
+        )?;
+        let relative = Path::new(path)
+            .strip_prefix(prefix)?
+            .to_str()
+            .context("non-UTF-8 archive entry")?;
+        ensure!(seen.insert(relative.to_owned()), "duplicate tar path");
+        ensure!(
+            seen.len()
+                <= budget.max_entries.min(RELEASE_CAPSULE_MAX_ENTRIES)
+                    - RELEASE_CAPSULE_RECEIPT_ENTRIES
+                    + 1,
+            "too many tar entries"
+        );
+        if relative.is_empty() {
+            ensure!(
+                kind.is_dir() && entry.size() == 0,
+                "archive root is not a directory"
+            );
+            continue;
+        }
+        safe_tar_path(relative, budget)?;
+        ensure!(
+            !marker_name(relative),
+            "archive contains an install receipt"
+        );
+        for parent in Path::new(relative)
+            .ancestors()
+            .skip(1)
+            .take_while(|p| !p.as_os_str().is_empty())
+        {
+            let parent = parent.to_str().context("non-UTF-8 archive parent")?;
+            let value = files.entry(parent.to_owned()).or_insert(ARTIFACT_DIRECTORY);
+            ensure!(
+                *value == ARTIFACT_DIRECTORY,
+                "archive path is both file and directory"
+            );
+        }
+        ensure!(
+            files.len()
+                < budget.max_entries.min(RELEASE_CAPSULE_MAX_ENTRIES)
+                    - RELEASE_CAPSULE_RECEIPT_ENTRIES,
+            "too many archive entries"
+        );
+        if kind.is_dir() {
+            ensure!(entry.size() == 0, "invalid tar directory");
+            let value = files
+                .entry(relative.to_owned())
+                .or_insert(ARTIFACT_DIRECTORY);
+            ensure!(
+                *value == ARTIFACT_DIRECTORY,
+                "archive path is both file and directory"
+            );
+            continue;
+        }
+        let len = entry.size();
+        bytes = bytes.checked_add(len).context("archive byte overflow")?;
+        ensure!(
+            bytes <= RELEASE_CAPSULE_MAX_BYTES,
+            "archive file bytes over budget"
+        );
+        let keep = relative == "capsule.json";
+        if keep {
+            ensure!(
+                len <= elastos_common::capsule_manifest_file::MAX_CAPSULE_MANIFEST_BYTES,
+                "archive manifest over budget"
+            );
+        }
+        let mut hash = Sha256::new();
+        let mut remaining = len;
+        let mut captured = Vec::new();
+        offsets.insert(relative.to_owned(), entry.raw_file_position());
+        while remaining != 0 {
+            let n = remaining.min(buffer.len() as u64) as usize;
+            entry.read_exact(&mut buffer[..n])?;
+            hash.update(&buffer[..n]);
+            if keep {
+                captured.extend_from_slice(&buffer[..n]);
+            }
+            remaining -= n as u64;
+        }
+        if keep {
+            manifest = Some(captured);
+        }
+        ensure!(
+            files
+                .insert(relative.to_owned(), (len, hash.finalize().into()))
+                .is_none(),
+            "archive path is both file and directory"
+        );
+    }
+    ensure!(pax.is_none(), "dangling PAX header");
+    Ok(ScannedCapsule {
+        files,
+        offsets,
+        manifest_bytes: manifest.context("missing archive manifest")?,
+    })
+}
+
 /// Keep only paths, lengths and digests. Each file uses one fixed-size buffer;
 /// entry, path and depth limits bound the retained metadata and recursion.
 type ArtifactFiles = std::collections::BTreeMap<String, (u64, [u8; 32])>;
+const ARTIFACT_DIRECTORY: (u64, [u8; 32]) = (u64::MAX, [0; 32]);
 
 /// Receipt files setup writes beside an extracted capsule. A larger file is
 /// not a receipt: it must not be skipped, and it must not push the folder
@@ -385,7 +793,7 @@ fn check_markers(
         anyhow::ensure!(
             files
                 .values()
-                .any(|(_, digest)| hex::encode(digest) == text),
+                .any(|&(len, digest)| len != u64::MAX && hex::encode(digest) == text),
             "artifact marker .elastos-executable-sha256 does not name an installed file"
         );
     }
@@ -397,19 +805,28 @@ pub(crate) fn artifact_files(
     budget: Budget,
     receipts: Option<&MarkerReceipts>,
 ) -> anyhow::Result<(ArtifactFiles, usize)> {
+    artifact_tree(root, budget, receipts, false)
+}
+
+fn artifact_tree(
+    root: &Path,
+    budget: Budget,
+    receipts: Option<&MarkerReceipts>,
+    include_directories: bool,
+) -> anyhow::Result<(ArtifactFiles, usize)> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    type Files = std::collections::BTreeMap<String, (u64, [u8; 32])>;
     struct Usage {
         entries: usize,
         bytes: u64,
+        include_directories: bool,
     }
     fn visit(
         root: &Path,
         path: &Path,
         budget: Budget,
         usage: &mut Usage,
-        files: &mut Files,
+        files: &mut ArtifactFiles,
         markers: &mut std::collections::BTreeMap<String, Vec<u8>>,
         buffer: &mut [u8; 65536],
     ) -> anyhow::Result<()> {
@@ -433,6 +850,9 @@ pub(crate) fn artifact_files(
             "bundle_walk_over_budget: {relative} passes the artifact metadata limits"
         );
         if metadata.is_dir() {
+            if usage.include_directories {
+                files.insert(relative.to_owned(), ARTIFACT_DIRECTORY);
+            }
             for entry in std::fs::read_dir(path)? {
                 visit(root, &entry?.path(), budget, usage, files, markers, buffer)?;
             }
@@ -489,12 +909,13 @@ pub(crate) fn artifact_files(
         std::fs::symlink_metadata(root)?.is_dir(),
         "artifact root is not a directory"
     );
-    let mut files = Files::new();
+    let mut files = ArtifactFiles::new();
     let mut markers = std::collections::BTreeMap::new();
     // Reserve all receipt slots for both the archive and installed tree.
     let mut usage = Usage {
         entries: RELEASE_CAPSULE_RECEIPT_ENTRIES,
         bytes: RELEASE_CAPSULE_RECEIPT_BYTES,
+        include_directories,
     };
     let mut buffer = [0u8; 65536];
     for entry in std::fs::read_dir(root)? {
