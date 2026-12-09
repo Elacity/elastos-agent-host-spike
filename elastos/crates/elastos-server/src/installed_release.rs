@@ -848,10 +848,68 @@ pub(crate) fn project_verified_release(
     .into())
 }
 
+// This configuration belongs to the child. It locates the parent's capsule
+// installation but cannot select a different Home or a different release.
+#[cfg(unix)]
+const CAPSULE_PARENT_CONFIG: &str = "managed-home-capsule-parent.json";
+
+#[cfg(unix)]
+pub(crate) fn configure_managed_home_capsule_parent(parent: &Path, child: &Path) -> Result<()> {
+    let parent = fs::canonicalize(parent)?;
+    let child = fs::canonicalize(child)?;
+    anyhow::ensure!(
+        crate::runtime_control::managed_home_child_data_dir(&parent) == child,
+        "managed Home child is outside its expected data directory"
+    );
+    place_projected_file(
+        &child,
+        &child.join(CAPSULE_PARENT_CONFIG),
+        &serde_json::to_vec(&parent)?,
+    )?;
+    sync(&child)
+}
+
+#[cfg(unix)]
+pub(crate) fn verified_managed_home_capsule_parent(
+    child: &Path,
+) -> Result<Option<std::path::PathBuf>> {
+    let config = child.join(CAPSULE_PARENT_CONFIG);
+    match fs::symlink_metadata(&config) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => {
+            result?;
+        }
+    }
+    let parent: std::path::PathBuf = serde_json::from_slice(&read_bounded(&config, MAX_METADATA)?)?;
+    let child = fs::canonicalize(child)?;
+    let parent = fs::canonicalize(parent)?;
+    anyhow::ensure!(
+        crate::runtime_control::managed_home_child_data_dir(&parent) == child,
+        "managed Home capsule parent does not own the child data directory"
+    );
+    let child_source = crate::setup::installed_release_source(&child)?.context(REPAIR)?;
+    let parent_source = crate::setup::installed_release_source(&parent)?.context(REPAIR)?;
+    let binary = fs::canonicalize(&child_source.install_path)?;
+    anyhow::ensure!(
+        fs::canonicalize(&parent_source.install_path)? == binary
+            && parent_source.head_cid == child_source.head_cid
+            && parent_source.publisher_dids == child_source.publisher_dids,
+        "managed Home capsule parent differs from the projected release"
+    );
+    let child_release = read_signed_release(&child, &binary, &child_source, false, true)?;
+    let parent_release = read_signed_release(&parent, &binary, &parent_source, false, true)?;
+    anyhow::ensure!(
+        parent_release == child_release,
+        "managed Home capsule parent differs from the projected release"
+    );
+    Ok(Some(parent))
+}
+
 /// Remove a managed child's projected release. The parent no longer admits one,
 /// so the child must not keep the previous pair. Symlinks are removed, not followed.
 #[cfg(unix)]
 pub(crate) fn clear_projected_release(child: &Path) -> Result<()> {
+    remove_projected_file(&child.join(CAPSULE_PARENT_CONFIG))?;
     remove_projected_file(&child.join("sources.json"))?;
     remove_projected_file(&publisher_release_head_path(child))?;
     remove_projected_file(&publisher_release_manifest_path(child))?;

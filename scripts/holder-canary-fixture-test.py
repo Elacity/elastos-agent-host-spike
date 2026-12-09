@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import stat
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -80,6 +81,43 @@ class HolderFixtureTests(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, "installed bytes differ"):
                             fixture.prepare_installed_components(data)
                     self.assertFalse((data / "capsules/services/.elastos-artifact-sha256").exists())
+
+    def test_source_documents_archive_binds_signed_component_and_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            folder = data / "capsules/documents"
+            folder.mkdir(parents=True)
+            capsule = folder / "capsule.json"
+            capsule.write_text(json.dumps({"name": "documents"}))
+            (folder / "documents.component.wasm").write_bytes(b"component bytes")
+            catalogue = data / "components.json"
+            platform_key = fixture.component_platform()
+            catalogue.write_text(json.dumps({"external": {"documents": {
+                "install_path": "capsules/documents",
+                "platforms": {platform_key: {"strategy": "source-build"}},
+            }}}))
+            key = data / ".fixture-key"
+
+            def run(command, selected, option, key_path):
+                self.assertEqual((command, selected, option, key_path),
+                                 ("sign", folder, "--key", key))
+                capsule.write_text(json.dumps({"name": "documents", "signature": "fixture"}))
+
+            self.assertEqual(fixture.pack_source_documents(data, run, key), folder)
+            fixture.prepare_installed_components(data)
+            manifest = json.loads(catalogue.read_text())
+            entry = manifest["capsules"]["documents"]
+            info = manifest["external"]["documents"]["platforms"][platform_key]
+            archive = data / "capsules/.archives" / entry["sha256"]
+            self.assertEqual(fixture.descriptor(archive),
+                             {field: entry[field] for field in ("cid", "sha256", "size")})
+            self.assertEqual(info["checksum"], "sha256:" + entry["sha256"])
+            self.assertEqual((folder / ".elastos-cid").read_text().strip(), entry["cid"])
+            self.assertEqual((folder / ".elastos-artifact-sha256").read_text().strip(), entry["sha256"])
+            with tarfile.open(archive) as package:
+                self.assertEqual(package.extractfile("documents/capsule.json").read(),
+                                 capsule.read_bytes())
+                self.assertNotIn("documents/.elastos-cid", package.getnames())
 
     def test_malformed_catalogue_checksum_still_fails(self):
         digests = (

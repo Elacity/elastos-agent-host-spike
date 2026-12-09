@@ -2531,7 +2531,7 @@ pub(crate) async fn create_runtime(
         Some(Arc::new(ComponentProvider::new())),
     );
     runtime
-        .configure_capsule_admission(
+        .configure_home_capsule_admission(
             &data_dir,
             &runtime_config.trusted_keys,
             runtime_config.dev_mode,

@@ -2680,8 +2680,39 @@ impl Runtime {
         trusted_keys: &[String],
         dev_mode: bool,
     ) -> Result<()> {
+        self.configure_capsule_admission_at(data_dir, None, trusted_keys, dev_mode)
+            .await
+    }
+
+    pub async fn configure_home_capsule_admission(
+        &self,
+        data_dir: &Path,
+        trusted_keys: &[String],
+        dev_mode: bool,
+    ) -> Result<()> {
+        #[cfg(unix)]
+        let parent = crate::installed_release::verified_managed_home_capsule_parent(data_dir)
+            .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
+        #[cfg(not(unix))]
+        let parent: Option<PathBuf> = None;
+        self.configure_capsule_admission_at(data_dir, parent.as_deref(), trusted_keys, dev_mode)
+            .await
+    }
+
+    async fn configure_capsule_admission_at(
+        &self,
+        data_dir: &Path,
+        verified_parent: Option<&Path>,
+        trusted_keys: &[String],
+        dev_mode: bool,
+    ) -> Result<()> {
         let installed = crate::setup::installed_release_source(data_dir)
             .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
+        if verified_parent.is_some() && installed.is_none() {
+            return Err(ElastosError::InvalidManifest(
+                "managed Home child lost its projected release".into(),
+            ));
+        }
         let mut verifier = SignatureVerifier::new();
         for key in trusted_keys {
             verifier.add_trusted_key_hex(key)?;
@@ -2701,7 +2732,9 @@ impl Runtime {
         }
         let trusted_key_count = verifier.trusted_key_count();
         let unsigned = match (installed, dev_mode) {
-            (Some(_), _) => UnsignedCapsules::InstalledRelease(data_dir.to_path_buf()),
+            (Some(_), _) => UnsignedCapsules::InstalledRelease(
+                verified_parent.unwrap_or(data_dir).to_path_buf(),
+            ),
             (None, true) => UnsignedCapsules::Allowed,
             (None, false) => UnsignedCapsules::Refused(Some(data_dir.to_path_buf())),
         };

@@ -2147,9 +2147,19 @@ async fn an_installed_release_component_starts_with_its_closed_dependencies() {
     .unwrap();
     write_platform_cache_metadata(row.info(), &dest).unwrap();
     record_install_cid(&home.data, &dest, &dest);
+    let child = crate::runtime_control::managed_home_child_data_dir(&home.data);
+    fs::create_dir_all(&child).unwrap();
+    fs::copy(
+        home.data.join("components.json"),
+        child.join("components.json"),
+    )
+    .unwrap();
+    let source = installed_release_source(&home.data).unwrap().unwrap();
+    crate::installed_release::project_verified_release(&home.data, &child, &source).unwrap();
+    crate::installed_release::configure_managed_home_capsule_parent(&home.data, &child).unwrap();
     let runtime = crate::runtime::Runtime::with_providers_and_component(
         std::sync::Arc::new(
-            elastos_storage::providers::LocalFSProvider::new(home.data.clone())
+            elastos_storage::providers::LocalFSProvider::new(child.join("storage"))
                 .await
                 .unwrap(),
         ),
@@ -2159,7 +2169,7 @@ async fn an_installed_release_component_starts_with_its_closed_dependencies() {
         )),
     );
     runtime
-        .configure_capsule_admission(&home.data, &[], false)
+        .configure_home_capsule_admission(&child, &[], false)
         .await
         .unwrap();
     runtime.run_local(&dest, Vec::new()).await.unwrap();
