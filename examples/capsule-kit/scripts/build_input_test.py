@@ -312,6 +312,33 @@ class BuildInputTests(unittest.TestCase):
                 with self.assertRaisesRegex(kit.Refusal, '^unpinned_compiler$'):
                     kit.rustc_sysroot(env)
 
+    def test_sysroot_observation_contract(self):
+        env = {'PATH': os.environ['PATH']}
+        with patch.object(kit.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, (str(self.base) + '\n').encode())) as observe:
+            self.assertEqual(kit.rustc_sysroot(env), str(self.base))
+            observe.assert_called_once_with(['rustc', '--print', 'sysroot'], cwd='/', env=env,
+                                            capture_output=True, timeout=30)
+        for error in (OSError(), subprocess.TimeoutExpired('rustc', 30)):
+            with patch.object(kit.subprocess, 'run', side_effect=error):
+                with self.assertRaisesRegex(kit.Refusal, '^unpinned_compiler$'):
+                    kit.rustc_sysroot(env)
+
+    def test_supplied_sysroot(self):
+        for value in ([], 1, False):
+            with self.subTest(value=value), self.assertRaises(TypeError):
+                kit.prepare(self.spec, self.root, self.work, RUSTC, TARGET, sysroot=value)
+        for index, value in enumerate(('', '/absent', '/tmp\ninjected', '/tmp\0')):
+            with self.subTest(value=value), patch.object(kit, 'rustc_sysroot') as observe:
+                with self.assertRaisesRegex(kit.Refusal, '^unpinned_compiler$'):
+                    kit.prepare(self.spec, self.root, self.base / str(index), RUSTC, TARGET, sysroot=value)
+                observe.assert_not_called()
+        with patch.object(kit, 'rustc_sysroot') as observe:
+            _, env, _ = kit.prepare(self.spec, self.root, self.work, RUSTC, TARGET, sysroot=str(self.base))
+            observe.assert_not_called()
+        config = tomllib.loads((Path(env['CARGO_HOME']) / 'config.toml').read_text())
+        self.assertIn('--remap-path-prefix=' + str(self.base) + '=/rust', config['build']['rustflags'])
+
     def test_environment_and_remap_toml(self):
         self.work = self.base / 'work"\\tab\t😀'
         hostile = dict(RUSTFLAGS='evil', RUSTC_WRAPPER='evil', CARGO_BUILD_RUSTC='evil', RUSTUP_TOOLCHAIN='evil',
@@ -319,8 +346,9 @@ class BuildInputTests(unittest.TestCase):
         with patch.dict(os.environ, hostile):
             src, env, _ = self.prepare()
         self.assertEqual(env['RUSTUP_TOOLCHAIN'], '1.95.0-aarch64-apple-darwin')
-        self.assertEqual(set(env), {'PATH', 'HOME', 'TMPDIR', 'CARGO_HOME', 'CARGO_TARGET_DIR',
-                                  'CARGO_INCREMENTAL', 'SOURCE_DATE_EPOCH', 'LC_ALL', 'TZ', 'RUSTUP_TOOLCHAIN'} | ({'RUSTUP_HOME'} if 'RUSTUP_HOME' in os.environ else set()))
+        self.assertEqual(set(env), {'PATH', 'HOME', 'TMPDIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'RUSTUP_HOME', 'RUSTUP_AUTO_INSTALL',
+                                  'CARGO_INCREMENTAL', 'SOURCE_DATE_EPOCH', 'LC_ALL', 'TZ', 'RUSTUP_TOOLCHAIN'})
+        self.assertEqual(env['RUSTUP_AUTO_INSTALL'], '0')
         self.assertEqual(env['TZ'], 'UTC')
         config = tomllib.loads((Path(env['CARGO_HOME']) / 'config.toml').read_text(encoding='utf-8'))
         self.assertTrue(config['net']['offline'])
@@ -383,6 +411,44 @@ class BuildInputTests(unittest.TestCase):
         with self.assertRaisesRegex(kit.Refusal, '^invalid_repository$'):
             kit.prepare(self.spec, self.root / 'src', self.work, RUSTC, TARGET)
 
+    def test_symlink_loop(self):
+        loop = self.base / 'loop'
+        loop.symlink_to(loop)
+        for path in (loop, loop / 'child'):
+            for repo, work in ((path, self.work), (self.root, path)):
+                with self.subTest(repo=repo, work=work), self.assertRaisesRegex(kit.Refusal, '^invalid_input$'):
+                    kit.prepare(self.spec, repo, work, RUSTC, TARGET)
+
+    def test_symlink_loop_any_python(self):
+        # Python 3.13's Path.resolve() returns on a loop; emulate it so the guard is proven on 3.11 and 3.12 too.
+        loop = self.base / 'loop'
+        loop.symlink_to(loop)
+        lenient = lambda path, strict=False: Path(os.path.realpath(path, strict=strict))
+        for work in (loop, loop / 'child'):
+            with self.subTest(work=work), patch.object(Path, 'resolve', lenient), \
+                 self.assertRaisesRegex(kit.Refusal, '^invalid_input$'):
+                kit.prepare(self.spec, self.root, work, RUSTC, TARGET)
+
+    def test_symlink_loop_plant(self):
+        result = unittest.TestResult()
+        with patch.object(kit, 'resolve', lambda path: path.resolve()):
+            BuildInputTests('test_symlink_loop_any_python').run(result)
+        self.assertTrue(result.failures, result.errors)
+        print('loop guard plant: emulated-3.13 row RED; original module preserved')
+
+    def test_toolchain_home(self):
+        operator = self.base / 'operator'
+        (operator / '.rustup').mkdir(parents=True)
+        base = {k: v for k, v in os.environ.items() if k != 'RUSTUP_HOME'}
+        with patch.dict(os.environ, dict(base, HOME=str(operator)), clear=True):
+            self.assertEqual(kit.toolchain_env()['RUSTUP_HOME'], str(operator / '.rustup'))
+        for extra in ({'HOME': str(self.base / 'absent')}, {'RUSTUP_HOME': 'relative'},
+                      {'RUSTUP_HOME': str(self.base / 'absent')}):
+            with self.subTest(extra=extra), patch.dict(os.environ, dict(base, **extra), clear=True):
+                work = self.work
+                self.refuses('toolchain_home_missing')
+                self.assertFalse(work.exists())
+
     def test_refusal_plants(self):
         source = MODULE.read_text()
         for code, row in (('dirty_source', 'test_dirty_acceptance'), ('unpinned_compiler', 'test_compiler_acceptance')):
@@ -401,8 +467,7 @@ class BuildInputTests(unittest.TestCase):
     def test_real_offline_cargo_metadata(self):
         observed = subprocess.run(['rustc', '-vV'], check=True, capture_output=True, text=True).stdout
         self.spec.update(rustc_verbose=observed, target=TARGET)
-        with patch.dict(os.environ, {'RUSTUP_HOME': os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup'))}):
-            src, env, cmd = kit.prepare(self.spec, self.root, self.work, observed, self.spec['target'])
+        src, env, cmd = kit.prepare(self.spec, self.root, self.work, observed, self.spec['target'])
         result = subprocess.run(['cargo', 'metadata', '--locked', '--offline', '--format-version', '1',
                                  '--manifest-path', str(src / 'Cargo.toml')], cwd=src, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
