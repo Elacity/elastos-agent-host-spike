@@ -1347,6 +1347,7 @@ async fn test_browser_compatibility_denial_precedes_every_launch_effect() {
         let authority = passkey_authority(dir.path());
         let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
         let state = net_exit_test_state(dir.path()).await;
+        install_linux_arm64_browser_setup(dir.path());
         let mut inventory = valid.clone();
         *inventory.pointer_mut(pointer).unwrap() = value;
         let calls = Arc::new(TokioMutex::new(Vec::new()));
@@ -9351,7 +9352,7 @@ async fn test_browser_readiness_denial_precedes_profile_and_launch_effects() {
         let authority = passkey_authority(dir.path());
         let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
         let state = net_exit_test_state(dir.path()).await;
-        crate::setup::install_signed_browser_vm_image_fixture(dir.path());
+        install_browser_home_fixture(dir.path());
         let inventory = MockBrowserEngineProvider
             .send_raw(&json!({"op":"status","principal_id":"person:readiness"}))
             .await
@@ -9520,7 +9521,7 @@ async fn display_attach_test_app(
         .await
         .unwrap();
     let mut state = test_state(dir);
-    crate::setup::install_signed_browser_vm_image_fixture(dir);
+    install_browser_home_fixture(dir);
     state.provider_registry = Some(registry);
     state.browser_internet = granted_browser_internet(dir);
     (gateway_router(state), provider)
@@ -11490,7 +11491,7 @@ async fn internet_stop_barrier(before: bool) {
     let inbox_revoke = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
     let mut state = internet_test_state(dir.path());
     seed_test_browser_capsules(dir.path());
-    crate::setup::install_signed_browser_vm_image_fixture(dir.path());
+    install_browser_home_fixture(dir.path());
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
