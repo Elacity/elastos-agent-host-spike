@@ -715,7 +715,7 @@ class FiniteRuntime:
                 raise RuntimeError("finite journey live child left its unit census")
         if require_runtime and self.pid not in current:
             raise RuntimeError("finite journey Runtime left its unit")
-        self.engines(current)
+        self.engines(current, require_runtime=require_runtime)
         memory = [self.metric(name) for name in ("memory.current", "memory.peak")]
         if any(not value.isdecimal() or int(value) > self.budget for value in memory):
             raise RuntimeError("finite journey memory exceeded its kernel boundary")
@@ -744,7 +744,7 @@ class FiniteRuntime:
                 pass
         return False
 
-    def engines(self, current):
+    def engines(self, current, *, require_runtime=True):
         if any(row["role"] == "guard" for row in current.values()):
             raise RuntimeError("finite journey observed retired guard process")
         providers = {pid for pid, row in current.items() if row["role"] == "model_provider"}
@@ -755,14 +755,18 @@ class FiniteRuntime:
             raise RuntimeError("finite journey observed a second local engine")
         if found:
             row = current[found[0]]
-            if row["parent"] != self.pid:
+            if require_runtime and row["parent"] != self.pid:
                 raise RuntimeError("finite journey engine parent differs")
             if getattr(self, "engine_artifact", None) is None:
                 self.engine_artifact = installed_engine_artifact(self.data)
             path, expected = self.engine_artifact
-            runtime = current.get(self.pid)
-            if (not runtime or row["uid"] != runtime["uid"] or row["executable"] != str(path)
-                    or row["exe_sha256"] != expected or not is_installed_native(path, self.data)):
+            # The census checks UID and cgroup membership even after Runtime reap.
+            if require_runtime:
+                runtime = current.get(self.pid)
+                if not runtime or row["uid"] != runtime["uid"]:
+                    raise RuntimeError("finite journey engine artifact binding differs")
+            if (row["executable"] != str(path) or row["exe_sha256"] != expected
+                    or not is_installed_native(path, self.data)):
                 raise RuntimeError("finite journey engine artifact binding differs")
         return found
 
@@ -1353,9 +1357,10 @@ def consumer_root_block(data, cid):
 
 class RepairRuntime:
     """Own the installed Home and its one deliberate interrupted-Get restart."""
-    def __init__(self, home, data, address, environment, evidence=None):
+    def __init__(self, home, data, address, environment, *, provider_sha, evidence=None):
         self.home, self.data, self.address, self.environment = home, data, address, environment
         self.evidence = evidence
+        self.provider_sha = provider_sha
         self.control = home / "repair-control"
         self.control.mkdir(mode=0o700)
         self.log = (home / "journey-runtime.private.log").open("wb")
@@ -1428,7 +1433,7 @@ class RepairRuntime:
                             path, expected = installed_engine_artifact(self.data)
                         else:
                             path = (self.data / "bin/model-provider").resolve()
-                            expected = digest(path)
+                            expected = self.provider_sha
                         if (row["executable"] != str(path) or not is_installed_native(path, self.data)
                                 or digest(path) != expected):
                             raise RuntimeError("repair journey native artifact binding differs")
@@ -1603,8 +1608,9 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
     assert receipt["runtime"]["built_sha256"] == receipt["runtime"]["installed_sha256"]
     assert "sha256:" + digest(data / "components.json") == receipt["components_sha256"]
     manifest = json.loads((data / "components.json").read_text())
-    provider_sha = digest(data / "bin/model-provider")
-    assert "sha256:" + provider_sha == manifest["external"]["model-provider"]["platforms"][receipt["platform"]]["checksum"]
+    provider_checksum = manifest["external"]["model-provider"]["platforms"][receipt["platform"]]["checksum"]
+    assert provider_checksum == "sha256:" + digest(data / "bin/model-provider")
+    provider_sha = provider_checksum.removeprefix("sha256:")
     record = {"candidate": candidate, "source_tree": source_tree,
               "installed_runtime_sha256": runtime_sha, "installation_receipt_sha256": digest(data / "receipts/source-home-installation.json"),
               "installed_model_provider_sha256": provider_sha,
@@ -1665,7 +1671,7 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
     try:
         if repair:
             repair_runtime = RepairRuntime(home, data, f"127.0.0.1:{number}", environment,
-                                              evidence=evidence / "installed-journeys.json")
+                                           provider_sha=provider_sha, evidence=evidence / "installed-journeys.json")
             child = repair_runtime
         elif memory_gib:
             finite = FiniteRuntime(home, data, f"127.0.0.1:{number}", environment, memory_gib)

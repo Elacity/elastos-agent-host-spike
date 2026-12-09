@@ -4375,7 +4375,7 @@ class ModelRepairJourneyTests(unittest.TestCase):
             (None, None), ("guard", "retired guard"), ("provider_engine", "owns a child"),
             ("provider_child", "owns a child"), ("parent", "engine parent"),
             ("provider_parent", "model-provider parent"), ("digest", "artifact binding"),
-            ("path", "artifact binding"), ("uid", "process ownership"), ("second", "second local engine"),
+            ("provider_digest", "artifact binding"), ("path", "artifact binding"), ("uid", "process ownership"), ("second", "second local engine"),
         ):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
                 _, data, _, _ = InstalledJourneyTests().fixture(Path(temp), "linux")
@@ -4384,6 +4384,9 @@ class ModelRepairJourneyTests(unittest.TestCase):
                 owner.engine_fds, owner.record = {}, {}
                 engine, expected = journey["installed_engine_artifact"](data)
                 paths = {103: engine, 101: data / "bin/model-provider"}
+                owner.provider_sha = journey["digest"](paths[101])
+                if fault == "provider_digest":
+                    paths[101].write_bytes(b"changed after verification")
                 rows = {103: {"role": "llama_server", "ppid": 100},
                         101: {"role": "model_provider", "ppid": 100}}
                 identities = {pid: dict(pid=pid, parent=100, uid=os.getuid(), start_ticks=pid + 700,
@@ -5964,6 +5967,15 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     self.assertNotEqual(receipt["actual_runtime_pid"], receipt["helper_main_pid"])
 
     def test_finite_cleanup_reads_kernel_counters_before_helper_exit_prunes_the_unit(self):
+        self.check_finite_cleanup_after_runtime_reap(101)
+
+    def test_finite_cleanup_binds_and_signals_reparented_engine(self):
+        self.check_finite_cleanup_after_runtime_reap(103)
+
+    def test_finite_cleanup_rejects_engine_with_wrong_digest(self):
+        self.check_finite_cleanup_after_runtime_reap(103, wrong_digest=True)
+
+    def check_finite_cleanup_after_runtime_reap(self, native_pid, wrong_digest=False):
         with tempfile.TemporaryDirectory() as temp:
             owner, values = self.finite_owner(Path(temp))
             owner.known = self.process_rows(owner)
@@ -5971,7 +5983,13 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 row["uid"] = os.getuid()
             owner.fds = {pid: pid + 1000 for pid in owner.known}
             owner.metric_fds = {name: index + 2000 for index, name in enumerate(values)}
-            live = {99, 101}
+            native = owner.known.pop(native_pid)
+            owner.fds.pop(native_pid)
+            native["parent"] = 1
+            live = {99, native_pid}
+            if wrong_digest:
+                owner.engine_artifact = self.journey["installed_engine_artifact"](owner.data)
+                Path(native["executable"]).write_bytes(b"changed engine")
             self.journey["private_json"](owner.control / "runtime-stopped.json", {"reaped": True})
             captured = []
             write_control = self.journey["private_json"]
@@ -5998,21 +6016,28 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
             owner.metric.side_effect = metric
             owner.show.side_effect = lambda: dict(owner.binding, ControlGroup=owner.binding["ControlGroup"] if live else "")
             owner.command.side_effect = command
-            rows = {pid: row for pid, row in owner.known.items() if pid in live}
+            rows = {99: owner.known[99], native_pid: native}
             with self.observations(owner, rows), mock.patch.dict(self.globals, {
                     "private_json": control,
                     "bounded_text": lambda path, *_: "fixture\0" if Path(path).name == "cmdline" else " ".join(map(str, live)),
                     "pidfd_exited": lambda fd, timeout=0: fd - 1000 not in live,
-                    "linux_process_identity": lambda pid, **_: dict(owner.known[pid])}), \
+                    "linux_process_identity": lambda pid, **_: dict(rows[pid])}), \
                     mock.patch.object(os, "close"), \
+                    mock.patch.object(os, "pidfd_open", return_value=native_pid + 1000, create=True) as opened, \
                     mock.patch.object(signal, "pidfd_send_signal", side_effect=lambda fd, _: live.discard(fd - 1000), create=True) as kill:
                 receipt = owner.finish()
+            opened.assert_called_once_with(native_pid, 0)
+            owner.command.assert_called_once_with("systemctl", "stop", owner.unit)
+            if wrong_digest:
+                self.assertEqual(receipt["status"], "failed", receipt)
+                self.assertEqual(receipt["failure_phase"], "native_cleanup")
+                kill.assert_not_called()
+                return
             self.assertEqual(receipt["status"], "passed", receipt)
             self.assertTrue(receipt["cgroup_empty"])
             self.assertTrue(receipt["whole_process_exit"])
             self.assertEqual(live, set())
-            self.assertEqual(kill.call_args_list, [mock.call(owner.fds[101], signal.SIGTERM)])
-            owner.command.assert_called_once_with("systemctl", "stop", owner.unit)
+            self.assertEqual(kill.call_args_list, [mock.call(owner.fds[native_pid], signal.SIGTERM)])
 
     def test_finite_cleanup_escalates_only_bound_native_pidfds_before_releasing_helper(self):
         for exit_during_signal in (False, True):
