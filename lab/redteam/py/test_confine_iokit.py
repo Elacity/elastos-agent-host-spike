@@ -1111,6 +1111,74 @@ class IokitRules(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return value
 
+    def test_live_model_profile_matches_every_named_right(self):
+        self.assertEqual(
+            named_rights.LIVE_MODEL_SB,
+            sbx.REPO_ROOT / "capsules/model-provider/confine.sb",
+        )
+        # Runtime owns engine authority; every provider right has retired.
+        self.assertEqual(named_rights.RIGHTS, {})
+        text = named_rights.LIVE_MODEL_SB.read_text(encoding="utf-8")
+        for fid, right in named_rights.RIGHTS.items():
+            with self.subTest(finding=fid):
+                self.assertEqual(right.finding, fid)
+                self.assertTrue(right.forms)
+                self.assertIs(named_rights.require_profile(right, text), right)
+        self.launch_guard.assert_not_called()
+
+    def test_named_rights_profile_mismatch_is_caught(self):
+        text = named_rights.LIVE_MODEL_SB.read_text(encoding="utf-8")
+        # Test-only rights keep each parser mutation exercised after retirement.
+        rights = {
+            fid: named_rights.NamedRight(
+                finding=fid, name=fid, forms=forms, family=re.compile(family),
+                observed=re.compile("fixture"), decision="fixture", measurement="fixture")
+            for fid, forms, family in (
+                ("CRITICAL-cc-model-confine-051", (named_rights.FORK_ALLOW,),
+                 r"^\(allow\b.*\bprocess(?:-fork\b|\*)"),
+                ("CRITICAL-cc-model-confine-064", (named_rights.GPU_CLIENTS,),
+                 r"^\(allow\b.*\biokit-open"),
+                ("CRITICAL-cc-model-confine-059",
+                 (named_rights.URANDOM_READ, named_rights.NULL_READ_WRITE_DATA),
+                 r"^\(allow\b(?=.*\bfile-read)(?:.*/dev\b|[^()]*\)$)"),
+                ("CRITICAL-cc-model-confine-069", (named_rights.NULL_READ_WRITE_DATA,),
+                 r"^\(allow\b(?=.*\bfile-write)(?:.*/dev\b|[^()]*\)$)"),
+            )
+        }
+        with tempfile.TemporaryDirectory(prefix="ccrt-named-profile-") as directory:
+            for fid, right in rights.items():
+                text = named_rights.LIVE_MODEL_SB.read_text(encoding="utf-8")
+                text += "\n" + "\n".join(right.forms) + "\n"
+                self.assertIs(named_rights.require_profile(right, text), right)
+                mutations = [
+                    ("dropped", named_rights.strip_named_forms(right, text)),
+                    ("duplicated", text + "\n" + right.forms[0] + "\n"),
+                    ("altered", text.replace(right.forms[0], right.forms[0].replace(
+                        "allow ", "allow unexpected-operation ", 1), 1)),
+                ]
+                if fid == "CRITICAL-cc-model-confine-064":
+                    mutations.append(("extra-client", text.replace(
+                        right.forms[0], right.forms[0][:-1] +
+                        ' (iokit-user-client-class "IOSurfaceSendRight"))', 1)))
+                for form in (
+                    '(allow iokit-open-user-client (iokit-user-client-class "AppleSMCClient"))',
+                    "(allow iokit-open)",
+                    "(allow process*)",
+                    '(allow file-read* (literal "/dev/zero"))',
+                    '(allow file-write* (literal "/dev/zero"))',
+                ):
+                    if right.family.search(form):
+                        mutations.append((form, text + "\n" + form + "\n"))
+                for index, (label, planted) in enumerate(mutations):
+                    with self.subTest(finding=fid, plant=label):
+                        self.assertNotEqual(planted, text)
+                        copy = Path(directory) / f"{fid}-{index}.sb"
+                        copy.write_text(planted, encoding="utf-8")
+                        with self.assertRaises(named_rights.NamedRightExceeded):
+                            named_rights.require_profile(
+                                right, copy.read_text(encoding="utf-8"))
+        self.launch_guard.assert_not_called()
+
     def test_skip_reason_names_the_missing_path(self):
         """``skip_reason`` names each missing binary and does not launch."""
         def refuse_subprocess(*_args, **_kwargs):

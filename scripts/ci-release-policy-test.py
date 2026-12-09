@@ -31,6 +31,22 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 SOURCE = WORKFLOW.read_text()
 # CI source-gate steps run sections of this script; it owns the command list.
 SOURCE_GATE = (WORKFLOW.parents[2] / "scripts/test-source-gate.sh").read_text()
+HOSTED_REDTEAM_STEP = (
+    'name: hosted red-team suite\n'
+    '        working-directory: lab/redteam\n'
+    '        run: |\n'
+    '          set -euo pipefail\n'
+    '          python3 -I ../../scripts/redteam-gate.py hosted\n'
+    '          if ! dirty="$(git -C ../.. status --porcelain --untracked-files=all -- lab/redteam)"; then\n'
+    '            echo "redteam: git status failed" >&2\n'
+    '            exit 1\n'
+    '          fi\n'
+    '          if [[ -n "$dirty" ]]; then\n'
+    '            printf \'redteam: dirty tree under lab/redteam:\\n%s\\n\' "$dirty" >&2\n'
+    '            exit 1\n'
+    '          fi\n'
+)
+
 CACHE_ACTION = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
 LOCAL_CACHE_ACTION = "./.github/actions/rust-compile-cache"
 UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules"}
@@ -1354,6 +1370,78 @@ class ReleasePolicyTests(unittest.TestCase):
         uncached = SOURCE.split("\njobs:\n", 1)[0] + "\n".join(
             JOBS[job] for job in JOBS if job not in expected)
         self.assertNotRegex(uncached, r"(?i)sccache|RUSTC_WRAPPER|rust-compile-cache")
+
+    def assert_redteam_gates(self, source=SOURCE, source_gate=SOURCE_GATE, runner=None):
+        workflow_jobs = jobs(source)
+        for job in ("lab-gates", "source-gate"):
+            self.assertNotRegex(workflow_jobs[job], r"(?m)^    (?:if|continue-on-error):")
+        lab = steps("lab-gates", workflow_jobs)
+        redteam = [step for step in lab if step.startswith('name: hosted red-team suite\n')]
+        self.assertEqual(len(redteam), 1)
+        self.assertEqual(field(workflow_jobs["lab-gates"], "runs-on"), "macos-15")
+        checkout, = [step for step in lab if step.startswith('uses: actions/checkout@')]
+        self.assertEqual(field(checkout, "fetch-depth"), "0")
+        step_lines = redteam[0].splitlines()
+        while step_lines and (not step_lines[-1].strip() or step_lines[-1].lstrip().startswith("#")):
+            step_lines.pop()
+        self.assertEqual("\n".join(step_lines) + "\n", HOSTED_REDTEAM_STEP)
+        source_steps = steps("source-gate", workflow_jobs)
+        redteam_source = [step for step in source_steps if step.startswith('name: lab red-team plant anchors\n')]
+        self.assertEqual(redteam_source, ['name: lab red-team plant anchors\n'
+                                          '        run: ./scripts/test-source-gate.sh redteam\n'])
+        start = source_gate.index("redteam() {\n")
+        end = source_gate.index("\n}\n", start)
+        lines = source_gate[start:end].splitlines()
+        for command in ("  python3 -I scripts/redteam-gate.py source",
+                        "  python3 -I scripts/redteam-gate-test.py"):
+            self.assertEqual(lines.count(command), 1)
+        self.assertIn("test_every_plant_anchor_appears_exactly_once", source_gate[start:end])
+        if runner is None:
+            runner = (WORKFLOW.parents[2] / "scripts/redteam-gate.py").read_text()
+        self.assertIn("if result.testsRun == 0 or result.skipped:", runner)
+        self.assertIn("return result.wasSuccessful()", runner)
+        self.assertIn('loader.discover(str(PY), pattern="test_*.py")', runner)
+
+    def test_redteam_gates_run_and_fail_closed(self):
+        self.assert_redteam_gates()
+
+    def test_redteam_gate_removals_are_rejected(self):
+        runner = (WORKFLOW.parents[2] / "scripts/redteam-gate.py").read_text()
+        mutations = [
+            (SOURCE.replace('      - ' + HOSTED_REDTEAM_STEP, '', 1), SOURCE_GATE, runner),
+            (SOURCE.replace('        run: ./scripts/test-source-gate.sh redteam\n', '', 1), SOURCE_GATE, runner),
+            (SOURCE, SOURCE_GATE, runner.replace('if result.testsRun == 0 or result.skipped:', 'if False:')),
+            (SOURCE.replace('python3 -I ../../scripts/redteam-gate.py hosted', 'python3 ../../scripts/redteam-gate.py hosted', 1), SOURCE_GATE, runner),
+            (SOURCE.replace(HOSTED_REDTEAM_STEP, HOSTED_REDTEAM_STEP.split('          if ! dirty=', 1)[0] +
+                            '          test -z "$(git -C ../.. status --porcelain -- lab/redteam)"\n'), SOURCE_GATE, runner),
+            (SOURCE.replace(JOBS['lab-gates'], JOBS['lab-gates'].replace('          fetch-depth: 0\n', '', 1), 1), SOURCE_GATE, runner),
+        ]
+        for job in ("lab-gates", "source-gate"):
+            for field_line in ("if: false", "continue-on-error: true"):
+                mutations.append((SOURCE.replace(f"  {job}:\n", f"  {job}:\n    {field_line}\n", 1), SOURCE_GATE, runner))
+                mutations.append((SOURCE.replace(JOBS[job], JOBS[job] + f"    {field_line}\n", 1), SOURCE_GATE, runner))
+        for name in ("hosted red-team suite", "lab red-team plant anchors"):
+            for field_line in ("if: false", "continue-on-error: true"):
+                mutations.append((SOURCE.replace(f"      - name: {name}\n",
+                                                 f"      - name: {name}\n        {field_line}\n", 1), SOURCE_GATE, runner))
+        for field_line in ("if: false", "continue-on-error: true"):
+            for comment in ("\n  # comment\n", "  # comment\n"):
+                mutations.append((SOURCE.replace(
+                    HOSTED_REDTEAM_STEP,
+                    HOSTED_REDTEAM_STEP + comment + f"        {field_line}\n", 1),
+                    SOURCE_GATE, runner))
+        for command in ("  python3 -I scripts/redteam-gate.py source",
+                        "  python3 -I scripts/redteam-gate-test.py"):
+            for replacement in ("", "#" + command, command + " || true", command + "\n" + command):
+                mutations.append((SOURCE, SOURCE_GATE.replace(command + "\n", replacement + "\n", 1), runner))
+        for command in ("          python3 -I ../../scripts/redteam-gate.py hosted",
+                        "        run: ./scripts/test-source-gate.sh redteam"):
+            for replacement in ("#" + command, command + " || true"):
+                mutations.append((SOURCE.replace(command + "\n", replacement + "\n", 1), SOURCE_GATE, runner))
+        for index, (workflow, gate, candidate) in enumerate(mutations):
+            self.assertNotEqual((workflow, gate, candidate), (SOURCE, SOURCE_GATE, runner))
+            with self.subTest(mutation=index), self.assertRaises((AssertionError, ValueError)):
+                self.assert_redteam_gates(workflow, gate, candidate)
 
     def test_compile_free_source_gate_keeps_one_nested_installer_suite(self):
         source_gate = JOBS["source-gate"]
