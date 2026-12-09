@@ -17,6 +17,7 @@
 //! [`list`], [`text`], [`image`] and [`uri`] need no feature, so a Bus v2
 //! guest can use them without carrying any Bus v1 binding.
 
+pub mod carrier;
 pub mod image;
 pub mod list;
 pub mod text;
