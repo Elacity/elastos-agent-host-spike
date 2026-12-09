@@ -15873,6 +15873,7 @@ pub(crate) mod tests {
         )
         .await;
         flood.publish(cid);
+        wait_for_verified_peer_route(&consumer_invoker, &consumer_node.endpoint, &flood.addr).await;
         seed_content_availability_announcements(
             &consumer_node,
             cid,
