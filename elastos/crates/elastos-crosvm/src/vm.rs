@@ -358,6 +358,7 @@ mod tests {
             authority: None,
             agent: None,
             asks: Vec::new(),
+            access: None,
             capabilities: Vec::new(),
             interfaces: Vec::new(),
             resources: Default::default(),

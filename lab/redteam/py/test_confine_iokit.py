@@ -1118,8 +1118,18 @@ class IokitRules(unittest.TestCase):
         )
         # Runtime owns engine authority; every provider right has retired.
         self.assertEqual(named_rights.RIGHTS, {})
-        text = named_rights.LIVE_MODEL_SB.read_text(encoding="utf-8")
-        for fid, right in named_rights.RIGHTS.items():
+        self.assertTrue(named_rights.ENGINE_RIGHTS)
+        for fid in ("CRITICAL-cc-model-confine-064", "CRITICAL-cc-model-confine-059",
+                    "CRITICAL-cc-model-confine-069", "engine-exec"):
+            self.assertIn(fid, named_rights.ENGINE_RIGHTS)
+        provider_text = named_rights.LIVE_MODEL_SB.read_text(encoding="utf-8")
+        text = named_rights.engine_profile_text()
+        self.assertNotIn(named_rights.FORK_ALLOW, provider_text)
+        self.assertNotIn(named_rights.FORK_ALLOW, text)
+        for profile in (provider_text, text):
+            self.assertFalse(re.search(r"^\(allow\b.*\bprocess(?:-fork\b|\*)",
+                                       profile, re.M))
+        for fid, right in named_rights.ENGINE_RIGHTS.items():
             with self.subTest(finding=fid):
                 self.assertEqual(right.finding, fid)
                 self.assertTrue(right.forms)
@@ -1127,8 +1137,8 @@ class IokitRules(unittest.TestCase):
         self.launch_guard.assert_not_called()
 
     def test_named_rights_profile_mismatch_is_caught(self):
-        text = named_rights.LIVE_MODEL_SB.read_text(encoding="utf-8")
-        # Test-only rights keep each parser mutation exercised after retirement.
+        # The retired fork fixture retains process-fork/process* parser coverage.
+        # GPU/device mutations now exercise the real Runtime engine policy.
         rights = {
             fid: named_rights.NamedRight(
                 finding=fid, name=fid, forms=forms, family=re.compile(family),
@@ -1136,19 +1146,14 @@ class IokitRules(unittest.TestCase):
             for fid, forms, family in (
                 ("CRITICAL-cc-model-confine-051", (named_rights.FORK_ALLOW,),
                  r"^\(allow\b.*\bprocess(?:-fork\b|\*)"),
-                ("CRITICAL-cc-model-confine-064", (named_rights.GPU_CLIENTS,),
-                 r"^\(allow\b.*\biokit-open"),
-                ("CRITICAL-cc-model-confine-059",
-                 (named_rights.URANDOM_READ, named_rights.NULL_READ_WRITE_DATA),
-                 r"^\(allow\b(?=.*\bfile-read)(?:.*/dev\b|[^()]*\)$)"),
-                ("CRITICAL-cc-model-confine-069", (named_rights.NULL_READ_WRITE_DATA,),
-                 r"^\(allow\b(?=.*\bfile-write)(?:.*/dev\b|[^()]*\)$)"),
             )
         }
+        rights.update(named_rights.ENGINE_RIGHTS)
         with tempfile.TemporaryDirectory(prefix="ccrt-named-profile-") as directory:
             for fid, right in rights.items():
-                text = named_rights.LIVE_MODEL_SB.read_text(encoding="utf-8")
-                text += "\n" + "\n".join(right.forms) + "\n"
+                text = named_rights.engine_profile_text()
+                if fid == "CRITICAL-cc-model-confine-051":
+                    text += "\n" + "\n".join(right.forms) + "\n"
                 self.assertIs(named_rights.require_profile(right, text), right)
                 mutations = [
                     ("dropped", named_rights.strip_named_forms(right, text)),

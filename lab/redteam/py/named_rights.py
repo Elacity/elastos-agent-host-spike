@@ -23,6 +23,7 @@ This module carries no test: its name does not match ``test*.py``.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -72,6 +73,96 @@ class NamedRightExceeded(AssertionError):
 # live profile must fail ``test_model_allows_only_named_rights`` in the fork,
 # IOKit, device-read and device-write probes, not pass as a named right.
 RIGHTS: dict[str, NamedRight] = {}
+
+
+ENGINE_EXEC = '(allow process-exec (literal (param "ENGINE_COPY")))'
+# These are source-profile contracts, separate from accepted provider probes.
+# The owner moved engine authority on 9 Dec; observed is unused by require_profile.
+ENGINE_RIGHTS = {
+    fid: NamedRight(
+        finding=fid, name=name, forms=forms, family=re.compile(family),
+        observed=re.compile(r"(?!)"), decision="owner-approved 9 Dec engine authority",
+        measurement="Runtime engine_plan::render_macos and rights_table")
+    for fid, name, forms, family in (
+        ("CRITICAL-cc-model-confine-064", "model-gpu", (GPU_CLIENTS,),
+         r"^\(allow\b.*\biokit-open"),
+        ("CRITICAL-cc-model-confine-059", "model-device-reads",
+         (URANDOM_READ, NULL_READ_WRITE_DATA),
+         r"^\(allow\b(?=.*\bfile-read)(?:.*/dev\b|[^()]*\)$)"),
+        ("CRITICAL-cc-model-confine-069", "model-null-write", (NULL_READ_WRITE_DATA,),
+         r"^\(allow\b(?=.*\bfile-write)(?:.*/dev\b|[^()]*\)$)"),
+        ("engine-exec", "engine-exec", (ENGINE_EXEC,),
+         r"^\(allow\b.*\bprocess(?:-exec\b|\*)"),
+    )
+}
+
+
+def _rust_tokens(source):
+    """Read Rust strings and punctuation, discarding comments before extraction.
+
+    Strings are tokens so comment marks and braces inside profiles stay data.
+    This source gate intentionally launches no compiler or other process.
+    """
+    token = re.compile(
+        r'''//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])'|r(?P<hashes>\#*)"(?P<raw>.*?)"(?P=hashes)'''
+        r'|"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z_0-9]*|[^\s]', re.S)
+    for match in token.finditer(source):
+        value = match.group()
+        if value.startswith(("//", "/*", "'")):
+            continue
+        if value.startswith('r') and '"' in value:
+            yield ("string", match.group("raw"))
+        elif value.startswith('"'):
+            yield ("string", json.loads(value))
+        else:
+            yield ("code", value)
+
+
+def _rust_block(tokens, start):
+    """Return a balanced live Rust block after a declaration."""
+    opening = tokens.index(("code", "{"), start)
+    depth = 1
+    for end in range(opening + 1, len(tokens)):
+        depth += tokens[end] == ("code", "{")
+        depth -= tokens[end] == ("code", "}")
+        if depth == 0:
+            return tokens[opening + 1:end]
+    raise AssertionError("unterminated Rust source block")
+
+
+def engine_profile_text():
+    """Live engine policy templates, before Runtime binds admitted path parameters.
+
+    Read only render_macos and the dictionary rows it consumes, never comments,
+    Rust tests, or a stored copy of the resulting sandbox. Dynamic path formats
+    stay templates; the named device, GPU and exec rules are exact strings.
+    """
+    provider = LIVE_MODEL_SB.parents[1].parent / "elastos/crates/elastos-runtime/src/provider"
+    plan = list(_rust_tokens((provider / "engine_plan.rs").read_text(encoding="utf-8")))
+    start = plan.index(("code", "render_macos"))
+    render = _rust_block(plan, start)
+    lines = [value for kind, value in render
+             if kind == "string" and value.startswith(("(allow ", "(deny ", "(version "))]
+    table = list(_rust_tokens((provider / "rights_table.rs").read_text(encoding="utf-8")))
+    # Only table declarations before the test module can supply live rows.
+    table = table[:table.index(("code", "tests"))]
+    rows = {}
+    for index, token in enumerate(table):
+        if token == ("code", "RightRow") and table[index + 1] == ("code", "{"):
+            row = _rust_block(table, index)
+            identity = row[row.index(("code", "id")) + 2]
+            if identity[0] != "string":  # The RightRow type is not a row value.
+                continue
+            rules = [value for kind, value in row
+                     if kind == "string" and value.startswith("(allow ")]
+            rows[identity[1]] = rules
+    code = " ".join(value for _, value in render)
+    if "engine_row ( & admitted ) . rules" in code:
+        lines.extend(rows["engine"])
+    if ("provider_rights . rows ( ) . iter ( ) . filter ( | row | row . id = = model-gpu )" in code
+            and "lines . extend ( row . rules" in code):
+        lines.extend(rows["model-gpu"])
+    return "\n".join(lines) + "\n"
 
 
 def allow_lines(text):

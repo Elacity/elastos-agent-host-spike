@@ -110,8 +110,12 @@ excludes exactly these hardware-bound classes, and prints each exclusion:
 
 The physical lab lane runs these classes with `redteam-gate.py full`, which
 keeps full discovery. Hosted discovery keeps `IokitRules` and `PropRules`.
-`IokitRules` checks every `named_rights.RIGHTS` profile form and family against
-the live model profile in both `source-gate` and `lab-gates`.
+`IokitRules` checks that the provider's `named_rights.RIGHTS` stays empty and
+checks every `named_rights.ENGINE_RIGHTS` profile form and family against the
+engine's live `engine_plan.rs` renderer and `rights_table.rs` rows in both
+`source-gate` and `lab-gates`. Runtime owns engine exec through `ENGINE_COPY`;
+both the provider and engine profiles refuse fork. Profile mutations retain
+the retired fork parser check and exercise the engine's GPU and device rights.
 A missing or renamed excluded class fails the hosted gate, so the exclusion
 list stays tied to discovery. Exclusion reports establish the hosted scope;
 a skipped test in either mode fails the gate and remains unverified.

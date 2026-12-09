@@ -4436,6 +4436,7 @@ mod tests {
         // The engine keeps streaming for "stall" until its client goes away.
         let (mut task, _cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
+        // Warning pressure lets it load and enter generation before pressure rises.
         let observe = async {
             // Warning pressure let it load and start generating.
             let mut event = [0; 64];
@@ -4444,7 +4445,7 @@ mod tests {
             CRITICAL.store(true, Ordering::SeqCst);
             std::future::pending::<()>().await;
         };
-        let result = tokio::time::timeout(crate::test_support::FIXTURE_EVENT_TIMEOUT, async {
+        let result = tokio::time::timeout(FAKE_ENGINE_HANG_GUARD, async {
             tokio::select! {
                 result = run_applied(&mut task, &mut updates) => result,
                 () = observe => unreachable!(),

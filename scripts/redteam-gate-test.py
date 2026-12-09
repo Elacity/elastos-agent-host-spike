@@ -65,8 +65,10 @@ class RedteamGateTests(unittest.TestCase):
 
     def test_ci_step_rejects_a_stale_right_and_new_expected_failure_finding(self):
         # Run the exact workflow shell, using the real fork named-right test.
-        # Only its native observation is injected; the rights registry, profile
-        # selection, unittest results and git's clean-tree check remain real.
+        # Only its native observation is injected; right parsing, profile reads,
+        # unittest discovery/results and git's clean-tree check remain real.
+        # The rights registry and profile selection remain real too; engine exec
+        # is checked on its live source.
         repo = Path(__file__).resolve().parents[1]
         workflow = (repo / ".github/workflows/ci.yml").read_text()
         step = workflow.split("      - name: hosted red-team suite\n", 1)[1].split("\n\n", 1)[0]
@@ -83,6 +85,12 @@ class RedteamGateTests(unittest.TestCase):
                 shutil.copyfile(repo / "scripts" / name, root / "scripts" / name)
             for name in ("test_confine_fork.py", "test_confine_mach.py", "sbx.py", "named_rights.py", "falsifier_data.py"):
                 shutil.copyfile(gate.PY / name, root / "lab/redteam/support" / name)
+            shutil.copyfile(gate.PY / "test_confine_iokit.py",
+                            root / "lab/redteam/support/test_confine_iokit.py")
+            for name in ("engine_plan.rs", "rights_table.rs"):
+                relative = Path("elastos/crates/elastos-runtime/src/provider") / name
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(repo / relative, root / relative)
             for provider in ("model-provider", "wallet-provider", "did-provider"):
                 dest = root / "capsules" / provider / "confine.sb"
                 dest.parent.mkdir(parents=True)
@@ -90,9 +98,14 @@ class RedteamGateTests(unittest.TestCase):
             bridge = root / "lab/redteam/py/test_fixture.py"
             bridge.write_text(textwrap.dedent("""\
                 import sys
+                import importlib.util
                 from pathlib import Path
                 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'support'))
                 import test_confine_fork as fork
+                spec = importlib.util.spec_from_file_location('engine_iokit', Path(__file__).resolve().parents[1] / 'support/test_confine_iokit.py')
+                iokit = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = iokit
+                spec.loader.exec_module(iokit)
                 def setup(cls):
                     cls.skip_reason = None
                     cls.binary = cls.root = cls.parent = "fixture"
@@ -103,7 +116,9 @@ class RedteamGateTests(unittest.TestCase):
                 fork.ForkNamedRight.setUpClass = classmethod(setup)
                 fork.ForkNamedRight._launch = launch
                 def load_tests(loader, tests, pattern):
-                    return loader.loadTestsFromName('test_model_allows_only_named_rights', fork.ForkNamedRight)
+                    tests.addTests(loader.loadTestsFromName('test_model_allows_only_named_rights', fork.ForkNamedRight))
+                    tests.addTests(loader.loadTestsFromName('test_live_model_profile_matches_every_named_right', iokit.IokitRules))
+                    return tests
                 """))
             for module, names in (("test_confine_iokit", ("IokitProbe", "IokitNamedRight")),
                                   ("test_confine_iokit_set", ("PropProbe",))):
@@ -157,7 +172,7 @@ class RedteamGateTests(unittest.TestCase):
             self.assertNotEqual(planted.returncode, 0)
             self.assertIn("CRITICAL-cc-model-confine-051", planted.stderr)
             self.assertIn("unexpectedly found", planted.stderr)
-            self.assertIn("FAILED (failures=1)", planted.stderr)
+            self.assertIn("FAILED (failures=2)", planted.stderr)
             # The real named-right assertion fails even with a clean fixture;
             # the dirty-tree check cannot be the reason this plant is caught.
             git("add", str(rights.relative_to(root)))
@@ -169,6 +184,28 @@ class RedteamGateTests(unittest.TestCase):
             git("add", str(rights.relative_to(root)))
             git("commit", "-qm", "restore empty rights")
             shutil.rmtree(rights.parent / "__pycache__", ignore_errors=True)
+            restored = run()
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            # The former provider fork-success right now belongs to engine exec.
+            # A stale engine form must fail both dirty and committed fixtures.
+            stale = original.replace('(ENGINE_EXEC,),',
+                                     '(ENGINE_EXEC.replace("ENGINE_COPY", "stale"),),', 1)
+            self.assertNotEqual(stale, original)
+            rights.write_text(stale)
+            shutil.rmtree(rights.parent / "__pycache__", ignore_errors=True)
+            planted = run()
+            self.assertNotEqual(planted.returncode, 0)
+            self.assertIn("NamedRightExceeded", planted.stderr)
+            self.assertIn("engine-exec: the named form occurs 0 times", planted.stderr)
+            git("add", str(rights.relative_to(root)))
+            git("commit", "-qm", "stale engine exec fixture")
+            clean_plant = run()
+            self.assertNotEqual(clean_plant.returncode, 0)
+            self.assertIn("NamedRightExceeded", clean_plant.stderr)
+            rights.write_text(original)
+            shutil.rmtree(rights.parent / "__pycache__", ignore_errors=True)
+            git("add", str(rights.relative_to(root)))
+            git("commit", "-qm", "restore engine exec")
             restored = run()
             self.assertEqual(restored.returncode, 0, restored.stderr)
             # An expected failure alone returns 0 from unittest. The CI shell
