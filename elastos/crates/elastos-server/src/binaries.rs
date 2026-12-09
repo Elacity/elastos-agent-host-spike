@@ -910,12 +910,12 @@ mod tests {
         .is_err());
     }
 
-    #[cfg(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(target_os = "macos", target_arch = "aarch64")
+    // The custody harness is signed only inside the Linux custody-host image
+    // (deploy/custody-host/Dockerfile), where OpenSSL 3 is present; a stock Mac
+    // ships LibreSSL, so this proof runs where the harness runs.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
     fn harness_release_admits_records_and_refuses_a_resigned_pre_records_release() {
