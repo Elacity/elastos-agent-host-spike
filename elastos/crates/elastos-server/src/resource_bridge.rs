@@ -2864,6 +2864,12 @@ struct CheckedInvoke {
     token: CapabilityToken,
 }
 
+/// A managed Home keeps principal records and protected objects in its
+/// parent Home. Audit and local-app decisions still belong to the child.
+fn principal_data_dir(data_dir: Option<&Path>) -> Option<PathBuf> {
+    data_dir.map(crate::api::gateway::home_launch_auth_data_dir)
+}
+
 /// The checks before the plan admit. An effect does not run here, and the
 /// one-use grant is not counted here. A new effect belongs in
 /// [`dispatch_admitted_effect`], after [`admit_plan_effect`].
@@ -2872,10 +2878,11 @@ async fn checks_before_plan_admit(
     bridge_ctx: &BridgeContext,
 ) -> Result<CheckedInvoke, serde_json::Value> {
     let token_b64 = request["token"].as_str().unwrap_or("");
+    let auth_dir = principal_data_dir(bridge_ctx.data_dir.as_deref());
     let dispatch = match resource_invoke_dispatch(
         request,
         bridge_ctx.principal_id.as_deref(),
-        bridge_ctx.data_dir.as_deref(),
+        auth_dir.as_deref(),
     ) {
         Ok(dispatch) => dispatch,
         Err(err) => {
@@ -2893,7 +2900,7 @@ async fn checks_before_plan_admit(
         &dispatch.resource,
         &dispatch.required_action.to_string(),
         bridge_ctx.principal_id.as_deref(),
-        bridge_ctx.data_dir.as_deref(),
+        auth_dir.as_deref(),
     ) {
         return Err(finish_component_invoke(
             bridge_ctx,
@@ -3361,19 +3368,19 @@ fn protected_principal_root_resource_response(
             &format!("{area} requires a principal-scoped launch context"),
         ));
     };
-    let data_dir = bridge_ctx.data_dir.as_deref();
-    let localhost_root = match crate::auth::principal_stored_localhost_root(data_dir, principal_id)
-    {
-        Ok(root) => root,
-        Err(err) => return Some(resource_error_response("principal_context_required", &err)),
-    };
+    let auth_dir = principal_data_dir(bridge_ctx.data_dir.as_deref());
+    let localhost_root =
+        match crate::auth::principal_stored_localhost_root(auth_dir.as_deref(), principal_id) {
+            Ok(root) => root,
+            Err(err) => return Some(resource_error_response("principal_context_required", &err)),
+        };
     if rooted != localhost_root && !rooted.starts_with(&format!("{localhost_root}/")) {
         return Some(resource_error_response(
             "principal_context_required",
             "localhost://Users roots must use Users/self or the active principal root",
         ));
     }
-    let Some(data_dir) = bridge_ctx.data_dir.as_deref() else {
+    let Some(data_dir) = auth_dir.as_deref() else {
         return Some(resource_error_response(
             "principal_context_required",
             "principal-root storage requires a local runtime data directory",
@@ -4367,22 +4374,24 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                         },
                     }));
                 }
-                let data_dir = ctx.data_dir.as_deref();
-                let scoped_resource =
-                    match scope_current_user_alias(resource, ctx.principal_id.as_deref(), data_dir)
-                    {
-                        Ok(resource) => resource,
-                        Err(message) => {
-                            return Ok(serde_json::json!({
-                                "id": id,
-                                "response": {
-                                    "type": "error",
-                                    "code": "principal_context_required",
-                                    "message": message,
-                                },
-                            }));
-                        }
-                    };
+                let auth_dir = principal_data_dir(ctx.data_dir.as_deref());
+                let scoped_resource = match scope_current_user_alias(
+                    resource,
+                    ctx.principal_id.as_deref(),
+                    auth_dir.as_deref(),
+                ) {
+                    Ok(resource) => resource,
+                    Err(message) => {
+                        return Ok(serde_json::json!({
+                            "id": id,
+                            "response": {
+                                "type": "error",
+                                "code": "principal_context_required",
+                                "message": message,
+                            },
+                        }));
+                    }
+                };
                 let resource = scoped_resource.as_str();
                 if let Some(refusal) = agents_area_capability_refusal(resource, action_str) {
                     return Ok(serde_json::json!({
@@ -4418,7 +4427,7 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                     resource,
                     &action.to_string(),
                     ctx.principal_id.as_deref(),
-                    ctx.data_dir.as_deref(),
+                    auth_dir.as_deref(),
                 ) {
                     return Ok(serde_json::json!({
                         "id": id,
@@ -4469,7 +4478,7 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                 }
 
                 if let (Some(dir), Some(principal)) =
-                    (ctx.data_dir.as_deref(), ctx.principal_id.as_deref())
+                    (auth_dir.as_deref(), ctx.principal_id.as_deref())
                 {
                     if let Err(error) = crate::agents::refuse_inactive_agent(dir, principal) {
                         return Ok(serde_json::json!({
@@ -9658,6 +9667,109 @@ pub(crate) mod tests {
             serde_json::from_value(read_response["response"]["result"]["data"]["content"].clone())
                 .unwrap();
         assert_eq!(content, b"secret-chat-state");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_home_bridge_uses_parent_principal_storage() {
+        let parent = tempfile::tempdir().unwrap();
+        let child = tempfile::tempdir().unwrap();
+        let principal = "person:local:documents-reader";
+        crate::auth::store_test_human_principal(parent.path(), principal);
+        let root = crate::auth::store_test_principal_root_protection(parent.path(), principal)
+            .localhost_root;
+        let uri = format!("{root}/Documents/ap5-installed.md");
+        let alias = "localhost://Users/self/Documents/ap5-installed.md";
+        let path = rooted_localhost_fs_path(parent.path(), &uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let plaintext = b"# Installed Documents";
+        crate::auth::write_principal_root_object(
+            parent.path(),
+            principal,
+            &root,
+            &uri,
+            &path,
+            plaintext,
+        )
+        .unwrap();
+
+        let _auth_dir = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+        let component = Arc::new(elastos_compute::providers::ComponentProvider::new());
+        let manifest: elastos_common::CapsuleManifest =
+            serde_json::from_str(include_str!("../../../../capsules/documents/capsule.json"))
+                .unwrap();
+        let mut ctx = Some(bridge_context());
+        let bridge = ctx.as_mut().unwrap();
+        bridge.principal_id = Some(principal.into());
+        bridge.data_dir = Some(child.path().into());
+        bridge.manifest_capabilities = any_action(vec![alias.into()]);
+        bridge.v2_guests = Some(component.clone());
+
+        let request_read = |resource: &str| {
+            serde_json::json!({
+                "id": 1,
+                "request": { "type": "request_capability", "resource": resource, "action": "read" }
+            })
+            .to_string()
+        };
+        for resource in [alias, uri.as_str()] {
+            // Each activation owns one launch read. The empty component is
+            // loaded only to install that binding; no guest code runs.
+            let handle = component
+                .load_admitted(b"\0asm\x0d\0\x01\0".to_vec(), manifest.clone())
+                .await
+                .unwrap();
+            component
+                .set_launch_document(&handle.id, uri.clone())
+                .await
+                .unwrap();
+            ctx.as_mut().unwrap().capsule_id = handle.id.0.clone();
+            let grant = handle_request(&request_read(resource), &ctx).await.unwrap();
+            assert_eq!(grant["response"]["type"], "capability_token", "{grant}");
+            let token = grant["response"]["token"].as_str().unwrap().to_string();
+            let read = handle_request(&journal_checked_read_line(2, resource, token), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(read["response"]["result"]["status"], "ok", "{read}");
+            assert_eq!(
+                read["response"]["result"]["data"]["content"],
+                read_content_value(plaintext, true)
+            );
+        }
+
+        let foreign = crate::auth::principal_localhost_root("person:local:other-reader");
+        let refused = handle_request(
+            &request_read(&format!("{foreign}/Documents/ap5-installed.md")),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            refused["response"]["code"], "principal_context_required",
+            "{refused}"
+        );
+        let agent = crate::agents::tests::plant_for_dispatch(parent.path(), principal, principal);
+        crate::agents::tests::stop_dispatch_agent(parent.path(), principal, &agent, false);
+        let resource = "localhost://Local/SharedByLocalUsersAndBots/Home/ap5-installed.md";
+        let bridge = ctx.as_mut().unwrap();
+        bridge.principal_id = Some(agent);
+        bridge.manifest_capabilities = any_action(vec![resource.into()]);
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_request(&request_read(resource), &ctx),
+        )
+        .await
+        .expect("inactive agent must be refused before a shell prompt")
+        .unwrap();
+        assert_eq!(refused["response"]["code"], "agent_inactive", "{refused}");
+        assert!(
+            crate::auth::stored_principal_record(child.path(), principal)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!rooted_localhost_fs_path(child.path(), &uri)
+            .unwrap()
+            .exists());
     }
 
     // S3 (spike): the Agent Host task journal lives under the launching

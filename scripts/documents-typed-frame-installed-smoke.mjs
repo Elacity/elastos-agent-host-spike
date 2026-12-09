@@ -75,7 +75,23 @@ try {
     const { fetchJson } = await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b");
     return fetchJson("/api/apps/home/frame?app=documents");
   });
-  await page.locator('#home-v2-frame[data-app="documents"]').getByRole("button", { name: "Outline", exact: true }).waitFor({ state: "visible", timeout: 60000 });
+  try {
+    await page.locator('#home-v2-frame[data-app="documents"]').getByRole("button", { name: "Outline", exact: true }).waitFor({ state: "visible", timeout: 60000 });
+  } catch (err) {
+    const [frame, element] = await Promise.all([
+      readFrame().catch(e => ({ error: String(e) })),
+      page.evaluate(() => {
+        const el = document.querySelector("#home-v2-frame");
+        return el && {
+          text: el.textContent.slice(0, 2000),
+          html: el.outerHTML.slice(0, 2000),
+        };
+      }).catch(e => ({ error: String(e) })),
+    ]);
+    console.error("Documents frame response:", JSON.stringify(frame));
+    console.error("Documents frame element:", element);
+    throw err;
+  }
   const before = await readFrame();
   assert.equal(before.revision, 1);
   assert(JSON.stringify(before.nodes).includes("Installed Documents"));
