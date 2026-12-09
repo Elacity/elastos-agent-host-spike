@@ -160,6 +160,12 @@
       "count": 1,
       "file": "elastos/crates/elastos-server/src/main.rs",
       "function": "create_runtime",
+      "label": "configure_home_capsule_admission"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/main.rs",
+      "function": "create_runtime",
       "label": "with_providers_and_component"
     },
     {
