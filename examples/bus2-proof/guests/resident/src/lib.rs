@@ -75,7 +75,11 @@ impl resident::Resident for Session {
                     .await?;
                 panic!("asked to panic while holding a grant");
             }
-            Event::StopRequested | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}
+            Event::Pressed(_)
+            | Event::StopRequested
+            | Event::GrantRevoked(_)
+            | Event::Opened
+            | Event::Closed => {}
             Event::UserInput(bytes) | Event::Message(bytes) => {
                 self.seen += 1;
                 draw(&format!("event {}: {} bytes", self.seen, bytes.len())).await?;

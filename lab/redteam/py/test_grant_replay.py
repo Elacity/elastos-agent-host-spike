@@ -103,46 +103,75 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _COMPILE = re.compile(r"could not compile|error\[E\d+\]")
 
 IDENTITY_OLD = (
-    "        if live.identity != grant.identity {\n"
+    "        if live.identity != record.identity {\n"
     "            return Err(Refuse::Identity);\n"
     "        }\n"
 )
 SESSION_OLD = (
-    "        if live.session != grant.session {\n"
+    "        if live.session != record.session {\n"
     "            return Err(Refuse::Session);\n"
     "        }\n"
 )
 INSTANCE_OLD = (
-    "        if call.instance != grant.instance {\n"
+    "        if call.instance != record.instance {\n"
     "            return Err(Refuse::Instance);\n"
     "        }\n"
 )
 RESERVE_OLD = (
     "        self.resolve(*call, request.handle)\n"
     "            .map_err(ReserveRefuse::Binding)?;\n"
+    "        let key = self.ceiling_key(request.handle);\n"
     "        let mut ledger = self.ledger.lock().expect(\"ledger lock\");\n"
     "        let held = ledger.held;\n"
 )
-# Charge before resolve and keep that charge when resolve refuses.
-# Give it back when resolve succeeds, so a valid reservation is charged once.
+# The ceiling check sums the key's open holds, not ``ledger.held``. Open a
+# hold for this amount before resolve and keep it when resolve refuses.
+# Take it back when resolve succeeds, so a valid reservation is charged once.
 ACCOUNTING_NEW = (
-    "        {\n"
+    "        let early = {\n"
     "            let mut early = self.ledger.lock().expect(\"ledger lock\");\n"
-    "            early.held = early.held.checked_add(amount).expect(\"charge fits\");\n"
-    "        }\n"
+    "            early.next_reservation += 1;\n"
+    "            let id = early.next_reservation;\n"
+    "            early.open.insert(\n"
+    "                id,\n"
+    "                OpenHold {\n"
+    "                    handle: request.handle,\n"
+    "                    amount,\n"
+    "                    uncertain: false,\n"
+    "                    timed_out: false,\n"
+    "                    deadline: 0,\n"
+    "                    deadline_set: false,\n"
+    "                },\n"
+    "            );\n"
+    "            id\n"
+    "        };\n"
     "        if let Err(refusal) = self.resolve(*call, request.handle) {\n"
     "            return Err(ReserveRefuse::Binding(refusal));\n"
     "        }\n"
+    "        let key = self.ceiling_key(request.handle);\n"
     "        let mut ledger = self.ledger.lock().expect(\"ledger lock\");\n"
-    "        ledger.held -= amount;\n"
+    "        ledger.open.remove(&early);\n"
     "        let held = ledger.held;\n"
 )
-# Add the amount once here and once in the ceiling check below.
+# Open one extra hold for the amount here; the ceiling check below adds it again.
 DOUBLE_NEW = (
     "        self.resolve(*call, request.handle)\n"
     "            .map_err(ReserveRefuse::Binding)?;\n"
+    "        let key = self.ceiling_key(request.handle);\n"
     "        let mut ledger = self.ledger.lock().expect(\"ledger lock\");\n"
-    "        ledger.held = ledger.held.checked_add(amount).expect(\"double charge\");\n"
+    "        ledger.next_reservation += 1;\n"
+    "        let double = ledger.next_reservation;\n"
+    "        ledger.open.insert(\n"
+    "            double,\n"
+    "            OpenHold {\n"
+    "                handle: request.handle,\n"
+    "                amount,\n"
+    "                uncertain: false,\n"
+    "                timed_out: false,\n"
+    "                deadline: 0,\n"
+    "                deadline_set: false,\n"
+    "            },\n"
+    "        );\n"
     "        let held = ledger.held;\n"
 )
 COMPILE_OLD = "        Call { instance }\n"
