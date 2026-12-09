@@ -2719,7 +2719,7 @@ async fn r41_waitpid_hold_keeps_begin_stop_and_escalation_responsive() {
         .expect("release missed deadline")
         .unwrap()
         .unwrap_err();
-    assert!(error.contains("reap timeout"), "{error}");
+    assert_eq!(error, "engine release refused: reap timeout");
     assert!(began.elapsed() < Duration::from_millis(350));
     owner.provider_exited().await;
     let refused = tokio::time::timeout(bound, owner.ensure("slot-a"))
