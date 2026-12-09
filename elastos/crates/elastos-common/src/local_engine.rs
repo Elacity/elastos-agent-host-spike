@@ -779,6 +779,7 @@ impl Settings {
             BATCH_SIZE.to_string().into(),
             "--ubatch-size".into(),
             UBATCH_SIZE.to_string().into(),
+            // Admission covers the live context only, without cached prompts.
             "--cache-ram".into(),
             "0".into(),
             "--threads".into(),
