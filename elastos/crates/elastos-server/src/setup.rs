@@ -36,7 +36,9 @@ mod browser_linux;
 #[cfg(windows)]
 #[path = "setup/browser_linux_windows.rs"]
 mod browser_linux;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, unix))]
+pub(crate) use browser_linux::KVM_MESSAGE as BROWSER_KVM_MESSAGE;
+#[cfg(all(test, unix))]
 pub(crate) use browser_linux::SETUP_MESSAGE as BROWSER_SETUP_MESSAGE;
 #[cfg(unix)]
 mod browser_vm_image;

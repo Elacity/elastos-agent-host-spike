@@ -137,6 +137,7 @@ thread_local! {
 
 /// The stored blocks of one resident when `caller` presented that frame.
 /// An image block still carries its grant id. The frame route's JSON leaves that out.
+#[cfg(test)]
 pub(crate) async fn read_v2_frame_for_home(
     provider: &elastos_compute::providers::ComponentProvider,
     caller: Option<&str>,
@@ -157,10 +158,14 @@ pub async fn v2_frame_answer(
     principal: &str,
     app: &str,
 ) -> std::result::Result<Vec<u8>, &'static str> {
-    let nodes = read_v2_frame_for_home(provider, Some(principal), app)
+    let frame = provider
+        .read_v2_frame(Some(principal), app)
         .await
-        .unwrap_or_default();
-    let bytes = elastos_compute::providers::bus2_ui::encode_frame(&nodes);
+        .unwrap_or(elastos_compute::providers::bus2_ui::Frame {
+            revision: 0,
+            nodes: Vec::new(),
+        });
+    let bytes = elastos_compute::providers::bus2_ui::encode_frame(&frame);
     if bytes.len() > V2_FRAME_ANSWER_MAX {
         return Err("frame answer is over the bound");
     }
@@ -555,7 +560,7 @@ mod tests {
         use crate::resource_bridge::{handle_component_resource_request, BridgeContext};
         use elastos_common::AuthorityBound;
         use elastos_compute::providers::{ActivationOutcome, ComponentProvider};
-        use elastos_compute::ComputeProvider;
+        use elastos_compute::{ComputeProvider, ResidentLifecycle};
         use elastos_runtime::capability::pending::PendingRequestStore;
         use elastos_runtime::capability::{
             Action, CapabilityManager, CapabilityStore, GrantDuration, RequestStatus, Settler,
@@ -849,7 +854,7 @@ mod tests {
         use elastos_common::AuthorityBound;
         use elastos_compute::providers::bus2_ui::Block;
         use elastos_compute::providers::{ActivationOutcome, ComponentProvider};
-        use elastos_compute::ComputeProvider;
+        use elastos_compute::{ComputeProvider, ResidentLifecycle};
         use elastos_runtime::capability::pending::PendingRequestStore;
         use elastos_runtime::capability::{
             Action, CapabilityManager, CapabilityStore, GrantDuration, RequestStatus,
@@ -1633,7 +1638,7 @@ mod tests {
     #[tokio::test]
     async fn the_built_bus_v2_fixture_passes_import_check_and_loads_on_v2_engine() {
         use elastos_compute::providers::{ActivationOutcome, ComponentProvider};
-        use elastos_compute::ComputeProvider;
+        use elastos_compute::{ComputeProvider, ResidentLifecycle};
         use std::time::Duration;
 
         let bytes = include_bytes!(

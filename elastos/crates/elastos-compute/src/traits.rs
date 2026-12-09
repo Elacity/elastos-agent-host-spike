@@ -1,5 +1,6 @@
 //! Compute provider trait
 
+use crate::providers::ResidentActivation;
 use async_trait::async_trait;
 use std::path::Path;
 
@@ -42,4 +43,14 @@ pub trait ComputeProvider: Send + Sync {
 
     /// Check if this provider supports the capsule type
     fn supports(&self, capsule_type: &CapsuleType) -> bool;
+}
+
+/// Lifecycle of one resident activation, including its distinct end outcome.
+#[async_trait]
+pub trait ResidentLifecycle: Send + Sync {
+    /// Start a loaded guest and return once it is ready.
+    async fn start_resident(&self, handle: &CapsuleHandle) -> Result<ResidentActivation>;
+
+    /// Request Stop and retain the activation's reported outcome.
+    async fn stop_resident(&self, handle: &CapsuleHandle) -> Result<()>;
 }
