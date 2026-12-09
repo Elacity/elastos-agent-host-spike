@@ -995,7 +995,7 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual(code, 0, result)
         self.assertEqual(result["proof_scope"], "production-positive")
         self.assertEqual([argv[1:] for argv, _ in calls if argv[1] == "update"],
-                         [["update", "--check"], ["update"], ["update"]])
+                         [["update", "--check"], ["update"], ["update"], ["update"]])
         self.assertEqual(set(result["paths"]["m2-discovery"]["checks"]), {"check", "apply", "repeat", "repeat-noop"})
 
     def test_disposable_package_cannot_enter_real_positive_admission(self):
