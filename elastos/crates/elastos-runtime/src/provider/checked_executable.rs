@@ -254,7 +254,11 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
 
 impl PreparedExecutable {
     /// Hold private library copies while executing the verified installed inode.
-    #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn attach_private_staging_dir(
         &mut self,
         data_dir: &Path,
@@ -348,8 +352,14 @@ impl CheckedExecutable {
     }
 
     #[cfg(all(
-        any(target_os = "macos", target_os = "linux"),
-        not(elastos_unsupported_os_check)
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
     ))]
     pub(super) fn home_data_dir(&self) -> Result<&Path, String> {
         self.home_data_dir

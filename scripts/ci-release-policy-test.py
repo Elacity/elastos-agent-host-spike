@@ -4369,16 +4369,72 @@ class ModelRepairJourneyTests(unittest.TestCase):
                     self.assertEqual(receipt["results"][name], expected)
                 self.assertIn("interrupted Get survives Home restart", (root / "summary.md").read_text())
 
+    def test_repair_binds_only_the_runtime_owned_engine_pidfd(self):
+        journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
+        for fault, message in (
+            (None, None), ("guard", "retired guard"), ("provider_engine", "owns a child"),
+            ("provider_child", "owns a child"), ("parent", "engine parent"),
+            ("provider_parent", "model-provider parent"), ("digest", "artifact binding"),
+            ("path", "artifact binding"), ("uid", "process ownership"), ("second", "second local engine"),
+        ):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                _, data, _, _ = InstalledJourneyTests().fixture(Path(temp), "linux")
+                owner = journey["RepairRuntime"].__new__(journey["RepairRuntime"])
+                owner.data, owner.child, owner.stop = data, mock.Mock(pid=100), journey["threading"].Event()
+                owner.engine_fds, owner.record = {}, {}
+                engine, expected = journey["installed_engine_artifact"](data)
+                paths = {103: engine, 101: data / "bin/model-provider"}
+                rows = {103: {"role": "llama_server", "ppid": 100},
+                        101: {"role": "model_provider", "ppid": 100}}
+                identities = {pid: dict(pid=pid, parent=100, uid=os.getuid(), start_ticks=pid + 700,
+                                        executable=str(path), device=1, inode=pid) for pid, path in paths.items()}
+                if fault == "guard":
+                    rows[102] = {"role": "guard", "ppid": 101}
+                    rows[103]["ppid"] = 102
+                elif fault == "provider_engine":
+                    rows[103]["ppid"] = 101
+                elif fault == "provider_child":
+                    rows[104] = {"role": "other", "ppid": 101}
+                elif fault == "parent":
+                    rows[103]["ppid"] = 99
+                elif fault == "provider_parent":
+                    rows[101]["ppid"] = 99
+                elif fault == "uid":
+                    identities[103]["uid"] += 1
+                elif fault == "path":
+                    identities[103]["executable"] = "/foreign/llama-server"
+                elif fault == "second":
+                    rows[104] = dict(rows[103])
+                with mock.patch.dict(owner.engine_running.__globals__, {
+                        "process_rows": lambda: {}, "owned_processes": lambda *_: rows,
+                        "linux_process_identity": identities.__getitem__, "pidfd_exited": lambda _: False,
+                        "installed_engine_artifact": lambda _: (engine, "0" * 64 if fault == "digest" else expected),
+                }), mock.patch.object(os, "pidfd_open", return_value=77, create=True) as opened, \
+                        mock.patch.object(os, "close") as closed:
+                    if message:
+                        with self.assertRaisesRegex(RuntimeError, message):
+                            owner.engine_running()
+                        self.assertEqual(owner.engine_fds, {})
+                        if opened.called:
+                            closed.assert_called_once_with(77)
+                    else:
+                        self.assertEqual(owner.engine_running(), {"engine_pid": 103, "engine_start_ticks": 803,
+                                                                 "runtime_owned_engine": True})
+                        opened.assert_called_once_with(103, 0)
+                        self.assertEqual(owner.engine_fds, {103: 77})
+                        self.assertEqual([row["role"] for row in owner.record["native_processes"]],
+                                         ["llama_server", "model_provider"])
+                        closed.assert_not_called()
+
     def test_engine_pidfd_binding_rejects_process_reuse_and_closes_descriptor(self):
         journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
         owner = journey["RepairRuntime"].__new__(journey["RepairRuntime"])
         owner.data, owner.child, owner.stop = Path("/fixture/data"), mock.Mock(pid=100), mock.Mock()
         owner.stop.is_set.return_value = False
         owner.engine_fds, owner.record = {}, {}
-        identities = [dict(pid=103, uid=os.getuid(), start_ticks=ticks, executable="/fixture/engine", device=1, inode=1)
+        identities = [dict(pid=103, uid=os.getuid(), parent=100, start_ticks=ticks, executable="/fixture/engine", device=1, inode=1)
                       for ticks in (71, 72)]
-        rows = {103: {"role": "llama_server", "ppid": 102},
-                102: {"role": "guard", "ppid": 101}, 101: {"role": "model_provider", "ppid": 100}}
+        rows = {103: {"role": "llama_server", "ppid": 100}, 101: {"role": "model_provider", "ppid": 100}}
         with mock.patch.dict(owner.engine_running.__globals__, {"process_rows": lambda: [],
                 "owned_processes": lambda *_: rows, "linux_process_identity": mock.Mock(side_effect=identities),
                 "pidfd_exited": lambda _, timeout=0: False}), \
@@ -4494,23 +4550,79 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
     def process_rows(self, owner):
         _, _, info, bundle = self.journey["engine_paths"](owner.data)
         paths = {99: str(Path(sys.executable).resolve()), 100: str(owner.data / "bin/elastos"),
-                 101: str(owner.data / "bin/model-provider"), 102: str(owner.data / "bin/model-provider"),
+                 101: str(owner.data / "bin/model-provider"), 102: str(owner.data / "bin/elastos"),
                  103: str((bundle / info["binary_path"]).resolve())}
         return {pid: {"pid": pid, "uid": 1001, "start_ticks": pid + 700, "parent": parent,
                       "group": 103 if pid == 103 else pid, "state": "S", "executable": paths[pid],
                       "device": Path(paths[pid]).stat().st_dev, "inode": Path(paths[pid]).stat().st_ino,
                       "exe_sha256": self.journey["digest"](Path(paths[pid])),
-                      "role": {99: "helper", 100: "runtime", 101: "model_provider", 102: "guard", 103: "llama_server"}[pid]}
-                for pid, parent in ((99, 900), (100, 99), (101, 100), (102, 101), (103, 102))}
+                      "role": {99: "helper", 100: "runtime", 101: "model_provider", 102: "other", 103: "llama_server"}[pid]}
+                for pid, parent in ((99, 900), (100, 99), (101, 100), (102, 100), (103, 100))}
 
     def observations(self, owner, rows):
         return mock.patch.dict(self.globals, {
-            "bounded_text": lambda path, *_: ("--internal-local-llama-guard\0" if Path(path).parent.name == "102" else "fixture\0")
+            "bounded_text": lambda path, *_: ("--internal-local-llama-guard\0" if rows.get(int(Path(path).parent.name), {}).get("role") == "guard" else "fixture\0")
                             if Path(path).name == "cmdline" else " ".join(map(str, rows)),
             "linux_process_identity": lambda pid, **_: dict(rows[pid]),
             "cgroup_membership": lambda pid, *_: "/outside" if pid in owner.outside else owner.binding["ControlGroup"],
             "pidfd_exited": lambda _, timeout=0: False,
         })
+
+    def test_finite_engine_ownership_and_artifact_binding(self):
+        for fault, message in (
+            (None, None), ("old_chain", "retired guard process"),
+            ("guard", "retired guard process"), ("provider_engine", "model-provider owns a child process"),
+            ("provider_child", "model-provider owns a child process"), ("parent", "engine parent differs"),
+            ("digest", "engine artifact binding differs"), ("uid", "engine artifact binding differs"),
+            ("path", "engine artifact binding differs"), ("second", "second local engine"),
+        ):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                rows = self.process_rows(owner)
+                if fault in ("old_chain", "guard"):
+                    rows[102] = dict(rows[101], pid=102, parent=101 if fault == "old_chain" else 100, role="guard")
+                    if fault == "old_chain":
+                        rows[103]["parent"] = 102
+                elif fault == "provider_engine":
+                    rows[103]["parent"] = 101
+                elif fault == "provider_child":
+                    rows[104] = dict(rows[100], pid=104, parent=101, role="other")
+                elif fault == "parent":
+                    rows[103]["parent"] = 99
+                elif fault == "digest":
+                    rows[103]["exe_sha256"] = "0" * 64
+                elif fault == "uid":
+                    rows[103]["uid"] += 1
+                elif fault == "path":
+                    rows[103]["executable"] = "/foreign/llama-server"
+                elif fault == "second":
+                    rows[104] = dict(rows[103], pid=104)
+                if message:
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        owner.engines(rows)
+                else:
+                    self.assertEqual(owner.engines(rows), [103])
+
+    def test_background_census_checks_live_ancestry_and_caches_engine_receipt(self):
+        for fault, message in (("guard", "retired guard process"),
+                               ("provider", "model-provider owns a child process"),
+                               ("parent", "engine parent differs")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                rows = self.process_rows(owner)
+                with self.observations(owner, rows), mock.patch.object(os, "getuid", return_value=1001), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True), \
+                        mock.patch.dict(self.globals, {"engine_receipt": mock.Mock(wraps=self.journey["engine_receipt"])}):
+                    self.assertEqual(owner.engines(owner.observe_once()), [103])
+                    owner.observe_once()
+                    self.globals["engine_receipt"].assert_called_once_with(owner.data)
+                    if fault == "guard":
+                        rows[102].update(role="guard", parent=101)
+                        rows[103]["parent"] = 102
+                    else:
+                        rows[103]["parent"] = 101 if fault == "provider" else 99
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        owner.observe_once()
 
     def test_finite_control_read_reopens_after_atomic_replacement(self):
         private_json = self.journey["private_json"]
@@ -4815,7 +4927,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 for row in rows.values():
                     row["uid"] = os.getuid()
                 proc = Path(temp) / "proc"
-                child = self.proc_process(proc, pid=103, ticks=ticks, state=state, parent=102)
+                child = self.proc_process(proc, pid=103, ticks=ticks, state=state, parent=100)
                 (child / "cmdline").write_text("" if state == "Z" else "llama-server\0")
                 (child / "cgroup").write_text("0::" + (owner.binding["ControlGroup"] if state == "Z" else "/outside") + "\n")
                 read = self.journey["bounded_text"]
@@ -4836,7 +4948,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                                 # A later read sees a reused PID. State and birth
                                 # must come from the same bounded stat sample.
                                 if len(stat_reads) > 1:
-                                    self.proc_process(proc, pid=103, ticks=804, state="Z", parent=102)
+                                    self.proc_process(proc, pid=103, ticks=804, state="Z", parent=100)
                             return read(child / path.name, limit)
                         return observe(path, limit)
 
@@ -4879,7 +4991,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 for row in rows.values():
                     row["uid"] = os.getuid()
                 proc = Path(temp) / "proc"
-                child = self.proc_process(proc, pid=103, ticks=803, state="R", parent=102)
+                child = self.proc_process(proc, pid=103, ticks=803, state="R", parent=100)
                 (child / "cmdline").write_text("")
                 (child / "cgroup").write_text("0::" + owner.binding["ControlGroup"] + "\n")
                 read = self.journey["bounded_text"]
@@ -4915,7 +5027,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
             owner, _ = self.finite_owner(Path(temp))
             rows = self.process_rows(owner)
             engine = dict(rows[103])
-            rows[103].update({key: rows[102][key] for key in ("executable", "device", "inode")})
+            rows[103].update({key: rows[100][key] for key in ("executable", "device", "inode")})
             with self.observations(owner, rows), mock.patch.object(os, "getuid", return_value=1001), \
                     mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True) as opened:
                 owner.observe_once()
@@ -4979,7 +5091,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         if observation in ("gone", "denied"):
                             raise (FileNotFoundError if observation == "gone" else PermissionError)("private detail")
                         if Path(path).name == "stat":
-                            fields = ["Z" if observation == "reused" else "S", "102", "103"] + ["0"] * 17
+                            fields = ["Z" if observation == "reused" else "S", "100", "103"] + ["0"] * 17
                             fields[19] = "999" if observation == "reused" else "803"
                             return "103 (private name) " + " ".join(fields)
                         if Path(path).name == "cmdline":
@@ -4990,14 +5102,14 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         owner.observe_once()
                     detail = owner.census_gap
                     self.assertEqual(detail["retained"]["pid"], 103)
-                    self.assertEqual(detail["retained"]["ppid"], 102)
+                    self.assertEqual(detail["retained"]["ppid"], 100)
                     self.assertEqual(detail["retained"]["start_ticks"], 803)
                     self.assertEqual(detail["retained"]["role"], "llama_server")
                     self.assertEqual(detail["retained"]["cgroup"], owner.binding["ControlGroup"])
                     self.assertFalse(detail["pidfd_exited"])
                     self.assertEqual(detail["expected_cgroup"], owner.binding["ControlGroup"])
                     if observation in ("present", "reused"):
-                        self.assertEqual(detail["observed"]["ppid"], 102)
+                        self.assertEqual(detail["observed"]["ppid"], 100)
                         self.assertEqual(detail["observed"]["state"], "Z" if observation == "reused" else "S")
                         self.assertEqual(detail["same_start_ticks"], observation == "present")
                         self.assertEqual(detail["observed"]["cmdline"],
@@ -5083,7 +5195,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     owner.observe_once()
                     rows.pop(103)
                     membership = self.globals["cgroup_membership"]
-                    self.globals["cgroup_membership"] = lambda pid: path if pid in (102, 103) else membership(pid)
+                    self.globals["cgroup_membership"] = lambda pid: path if pid in (100, 103) else membership(pid)
                     owner.record_census_gap(103, 1103)
                     # Use the same JSON serialization as the uploaded receipt.
                     detail = json.loads(json.dumps(owner.census_gap))
@@ -5114,26 +5226,26 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                                 raise FileNotFoundError("private unit detail")
                             return "99 100 101 102" if len(reads) == 1 else "99 100 101 102 103"
                         if Path(path) == Path("/proc/103/stat"):
-                            fields = ["S", "102", "103"] + ["0"] * 17
+                            fields = ["S", "100", "103"] + ["0"] * 17
                             fields[19] = "803"
                             return "103 (private child) " + " ".join(fields)
                         return reader(path, limit)
                     def membership(pid):
-                        if pid == 102 and len(reads) == 2 and fault in ("parent_gone", "parent_denied"):
+                        if pid == 100 and len(reads) == 2 and fault in ("parent_gone", "parent_denied"):
                             raise (FileNotFoundError if fault == "parent_gone" else PermissionError)("private parent")
                         return "/outside" if pid == 900 else owner.binding["ControlGroup"]
                     def exited(fd, timeout=0):
                         if len(reads) != 2:
                             return False
-                        if fd == 1102 and fault in ("parent_gone", "parent_denied"):
+                        if fd == 1100 and fault in ("parent_gone", "parent_denied"):
                             raise (ProcessLookupError if fault == "parent_gone" else PermissionError)("private parent")
-                        return fd == 1102 and fault == "parent_exited"
+                        return fd == 1100 and fault == "parent_exited"
                     self.globals.update(bounded_text=read, cgroup_membership=membership, pidfd_exited=exited)
                     with self.assertRaisesRegex(RuntimeError, "live child left its unit census"):
                         owner.observe_once()
                     detail = owner.census_gap
                     self.assertEqual(len(reads), 2)
-                    self.assertEqual(detail["parent"]["pid"], 102)
+                    self.assertEqual(detail["parent"]["pid"], 100)
                     if fault in ("parent_gone", "parent_denied"):
                         self.assertIn("pidfd_error", detail["parent"])
                         self.assertIn("cgroup_error", detail["parent"])
@@ -5319,7 +5431,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 self.assertEqual(owner.actions[-1]["action"], action)
                 self.assertEqual(self.journey["private_json"](owner.control / "response.json")["status"], "passed")
 
-    def test_finite_idle_checks_engine_exit_before_waiting_for_its_guard(self):
+    def test_finite_idle_checks_engine_exit_before_waiting_for_its_group(self):
         for engine_exited_early in (True, False):
             with self.subTest(engine_exited_early=engine_exited_early), tempfile.TemporaryDirectory() as temp:
                 owner, _ = self.finite_owner(Path(temp))
@@ -5334,15 +5446,14 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 def observe():
                     samples.append(len(samples) + 1)
                     now[0] = 49 if len(samples) == 1 else 51
-                    # Early engine exit leaves the guard; parent-chain absence
-                    # leaves a live engine after the guard itself has exited.
-                    removed = 103 if engine_exited_early else 102
-                    return {pid: row for pid, row in rows.items() if pid != removed}
+                    # The engine can be absent from the census while its
+                    # retained pidfd or another group member is still live.
+                    return {pid: row for pid, row in rows.items() if pid != 103}
 
                 def exited(fd, timeout=0):
                     if len(samples) >= 2:
                         return True
-                    return fd == owner.fds[103 if engine_exited_early else 102]
+                    return engine_exited_early and fd == owner.fds[103]
 
                 owner.observe_once.side_effect = observe
                 with mock.patch.dict(self.globals, {"time": clock, "pidfd_exited": exited}):
@@ -6011,9 +6122,8 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
         processes = [{"pid": pid, "uid": os.getuid(), "start_ticks": pid + 700, "exe_sha256": "e" * 64, "role": role}
                      for pid, role in ((99, "helper"), (100, "runtime"), (101, "model_provider"))]
         if gib == 4:
-            processes += [{"pid": pid, "uid": os.getuid(), "start_ticks": pid + 700,
-                           "exe_sha256": ("e" if role == "guard" else "f") * 64, "role": role}
-                          for pid, role in ((102, "guard"), (103, "llama_server"))]
+            processes.append({"pid": 103, "uid": os.getuid(), "start_ticks": 803,
+                              "exe_sha256": "f" * 64, "role": "llama_server"})
         return {"installed_runtime_sha256": "e" * 64, "installed_model_provider_sha256": "e" * 64,
                 "installed_engine": {"executable_sha256": "f" * 64}, "results": {name: "passed" for name in flags},
                 "finite_memory": {"status": "passed", "limit_bytes": gib * 1024 ** 3, "swap_limit_bytes": 0,
@@ -6027,6 +6137,14 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                                   "actual_runtime_pid": 100, "helper_main_pid": 99, "processes": processes,
                                   "actions": [{"action": action, "elapsed_seconds": 60 if action == "idle_stopped" else 1,
                                                "engine_pid": 103, "engine_start_ticks": 803} for action in actions]}}
+
+    def test_finite_receipt_rejects_retired_guard_in_both_budgets(self):
+        for gib in (1, 4):
+            with self.subTest(gib=gib):
+                row = self.finite_receipt(gib)
+                processes = row["finite_memory"]["processes"]
+                processes.append(dict(processes[-1], pid=102, role="guard", exe_sha256="e" * 64))
+                self.assertFalse(self.journey["finite_receipt_valid"](row, gib))
 
     def test_finite_summary_refuses_missing_false_malformed_or_wrong_process_evidence(self):
         for gib in (1, 4):
@@ -6325,22 +6443,35 @@ class InstalledModelTimingTests(unittest.TestCase):
                 connect.return_value.__enter__.return_value.recv.side_effect = [wire, b""]
                 self.assertEqual(self.timing["matching_alias"]("/owned.engine.sock", alias), expected)
 
-    def test_observer_refuses_unrelated_processes_and_foreign_engine_paths(self):
-        data = Path("/isolated/data/elastos")
-        engine = (f"{data}/libexec/llama-server -m /model --host /owned.engine.sock "
-                  f"--ctx-size 4096 --alias {'a' * 32}")
-        rows = {2: (1, str(data / "bin/model-provider")),
-                3: (2, str(data / "bin/model-provider") + " --internal-local-llama-guard"),
-                4: (3, engine)}
+    def test_observer_binds_the_macos_watcher_copy_and_socket(self):
         observe = self.timing["owned_engine"]
-        self.assertEqual(list(observe(rows, 1, data)), [(4, "/owned.engine.sock", "a" * 32)])
-        self.assertEqual(list(observe(rows, 9, data)), [])
-        self.assertEqual(list(observe({**rows, 4: (3, engine.replace(str(data), "/foreign"))}, 1, data)), [])
-        self.assertEqual(list(observe({**rows, 4: (2, engine)}, 1, data)), [])
-        for guard in ("/foreign/guard --internal-local-llama-guard",
-                      str(data / "bin/model-provider") + " --internal-local-llama-guard extra"):
-            with self.subTest(guard=guard):
-                self.assertEqual(list(observe({**rows, 3: (2, guard)}, 1, data)), [])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            real, data = root / "real", root / "linked"
+            real.mkdir()
+            data.symlink_to(real)
+            alias = "engine-12345678-1234-4abc-8def-123456789abc"
+            for base in (real.resolve(), data):
+                watcher = str(base / "provider-copies/elastos-provider-A1b2C3/provider")
+                copy = str(base / "provider-copies/elastos-provider-Z9y8X7/provider")
+                engine = f"{copy} -m /model --host /owned/engine.sock --ctx-size 4096 --alias {alias}"
+                rows = {2: (1, watcher), 4: (2, engine)}
+                self.assertEqual(list(observe(rows, 1, data)), [(4, "/owned/engine.sock", alias)])
+                for wrong in (
+                    {2: (9, watcher), 4: (2, engine)},
+                    {2: (1, watcher + " extra"), 4: (2, engine)},
+                    {2: (1, watcher), 4: (2, engine.replace("Z9y8X7", "Z9y8X"))},
+                    {2: (1, str(base / "bin/model-provider")), 4: (2, engine)},
+                    {2: (1, watcher), 4: (2, engine.replace(str(base), "/foreign"))},
+                    {2: (1, watcher), 4: (2, engine.replace("/owned/engine.sock", "/owned.engine.sock"))},
+                    {2: (1, watcher), 4: (2, engine.replace(alias, "a" * 32))},
+                    {2: (1, str(base / "bin/model-provider")),
+                     3: (2, str(base / "bin/model-provider") + " --internal-local-llama-guard"),
+                     4: (3, f"{base}/libexec/llama-server -m /model --host /owned.engine.sock "
+                            f"--ctx-size 4096 --alias {'a' * 32}")},
+                ):
+                    with self.subTest(rows=wrong):
+                        self.assertEqual(list(observe(wrong, 1, data)), [])
 
 
 class PinnedModelProofLicenseTests(unittest.TestCase):

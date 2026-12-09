@@ -771,7 +771,11 @@ int main(int argc, char **argv) {
         assert!(error.contains("checked directory"), "{error}");
     }
 
-    #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[tokio::test]
     async fn missing_landlock_and_old_abi_refuse_before_launch() {
         let fixture = Fixture::new();

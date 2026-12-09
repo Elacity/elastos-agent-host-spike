@@ -44,7 +44,16 @@ fn provider_profile(authority: &ProviderAuthority) -> String {
     macos_profile::render_macos_profile(RuntimeProviderId::Model, &admitted)
 }
 
-#[cfg(not(elastos_unsupported_os_check))]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 #[test]
 fn engine_library_staging_uses_verified_bytes_and_regular_aliases() {
     use sha2::{Digest, Sha256};
@@ -69,7 +78,16 @@ fn engine_library_staging_uses_verified_bytes_and_regular_aliases() {
     assert_eq!(first_meta.mode() & 0o777, 0o700);
 }
 
-#[cfg(not(elastos_unsupported_os_check))]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 #[test]
 fn engine_library_staging_keeps_installed_binary_separate() {
     use sha2::{Digest, Sha256};
@@ -99,7 +117,16 @@ fn engine_library_staging_keeps_installed_binary_separate() {
     assert!(!inputs.lib_dir.join("libprobe.so").exists());
 }
 
-#[cfg(not(elastos_unsupported_os_check))]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 #[test]
 fn engine_library_staging_rehashes_copy_and_rejects_reserved_names() {
     for name in [
@@ -504,6 +531,16 @@ fn symlinked_engine_copy_and_weight_are_refused() {
         .contains("ENGINE_WEIGHT"));
 }
 
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 #[test]
 fn engine_linux_plan_pins_weight_without_provider_storage() {
     let (_temp, inputs) = fixture();
