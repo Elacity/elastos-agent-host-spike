@@ -51,6 +51,35 @@ env:
   # spike/agent-host write shared caches (Rust, apt, Kubo, engine). PR, merge-queue,
   # dispatch and main runs only read them. Each save writes that condition out in github
   # context alone: a step can change env through GITHUB_ENV, so no save reads env.
+  # Playwright's own `install-deps chromium webkit` list for Ubuntu 24.04 (identical in
+  # 1.59.1 and 1.60.0, x64 and arm64). Hosted Browser jobs install it through
+  # scripts/ci-apt-prerequisites.sh with bounded attempts and mirror fallback.
+  # Rootless parity checks below compare this list with each pinned Playwright CLI.
+  CI_PLAYWRIGHT_APT_PACKAGES: >-
+    fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji
+    fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei gstreamer1.0-libav
+    gstreamer1.0-plugins-bad gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+    libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatomic1 libatspi2.0-0t64
+    libavif16 libcairo-gobject2 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libenchant-2-2
+    libepoxy0 libevent-2.1-7t64 libflite1 libfontconfig1 libfreetype6 libgbm1
+    libgdk-pixbuf-2.0-0 libgles2 libglib2.0-0t64 libgstreamer-gl1.0-0
+    libgstreamer-plugins-bad1.0-0 libgstreamer-plugins-base1.0-0 libgstreamer1.0-0
+    libgtk-4-1 libharfbuzz-icu0 libharfbuzz0b libhyphen0 libicu74 libjpeg-turbo8
+    liblcms2-2 libmanette-0.2-0 libnspr4 libnss3 libopus0 libpango-1.0-0
+    libpangocairo-1.0-0 libpng16-16t64 libsecret-1-0 libvpx9 libwayland-client0
+    libwayland-egl1 libwayland-server0 libwebp7 libwebpdemux2 libwoff1 libx11-6
+    libx264-164 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0
+    libxml2 libxrandr2 libxslt1.1 xfonts-cyrillic xfonts-scalable xvfb
+
+  # Playwright 1.59.1 Chromium tools + libraries for Ubuntu 22.04 arm64
+  # (also identical on x64), read from the installed Playwright CLI.
+  CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04: >-
+    fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji
+    fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei libasound2 libatk-bridge2.0-0
+    libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 libdbus-1-3 libdrm2 libfontconfig1
+    libfreetype6 libgbm1 libglib2.0-0 libnspr4 libnss3 libpango-1.0-0
+    libwayland-client0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6
+    libxfixes3 libxkbcommon0 libxrandr2 xfonts-cyrillic xfonts-scalable xvfb
 
 jobs:
   # Fast, compile-free gate: formatting and script-based source proofs.
@@ -154,11 +183,25 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: install Playwright system libraries
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 13
+        env:
+          CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}
+        run: |
+          bash scripts/ci-apt-prerequisites.sh
       - name: install explicit Browser test inputs
         timeout-minutes: 15
         env:
           DEBUG: pw:install
+          PLAYWRIGHT_SYSTEM_DEPS: ${{ runner.environment == 'github-hosted' && 'installed' || '' }}
         run: ./scripts/test-behaviour.sh inputs
+      - name: verify Playwright system library parity
+        if: runner.environment == 'github-hosted'
+        run: |
+          inputs="${BEHAVIOUR_INPUTS:-${RUNNER_TEMP:-${HOME}/.cache/elastos-runtime}/behaviour}"
+          python3 -I scripts/ci-playwright-deps-check.py "${inputs}/browser/node_modules/.bin/playwright" chromium
+          python3 -I scripts/ci-playwright-deps-check.py --node "${inputs}/core/node_modules/node/bin/node" "${inputs}/core/node_modules/playwright-core/cli.js" chromium
       - name: JavaScript behavior tests
         run: ./scripts/test-behaviour.sh
       - name: Browser startup status screenshots
@@ -901,15 +944,32 @@ jobs:
           if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
           sudo rm -f /ci-swapfile
           df -h /
+      - name: install Playwright system libraries
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 13
+        env:
+          CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}
+        run: |
+          bash scripts/ci-apt-prerequisites.sh
       - name: install content boundary browser fixture
         timeout-minutes: 20
         env:
           DEBUG: pw:install
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           # 1.60 fixes ZIP extraction hanging on Node 26 (Playwright #40747).
+          # Hosted system libraries come from scripts/ci-apt-prerequisites.sh above.
           npm install --prefix "${RUNNER_TEMP}/content-sandbox-browser" --no-save --package-lock=false playwright@1.60.0
-          "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install chromium --with-deps
-          "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install webkit --with-deps
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install chromium
+            "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install webkit
+          else
+            "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install chromium --with-deps
+            "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install webkit --with-deps
+          fi
+      - name: verify Playwright system library parity
+        if: runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-playwright-deps-check.py "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" chromium webkit
       - name: gateway content sandbox browser regression
         working-directory: elastos
         env:
@@ -996,13 +1056,30 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
+      - name: install Playwright system libraries
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 13
+        env:
+          CI_APT_PACKAGES: just ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}
+        run: |
+          bash scripts/ci-apt-prerequisites.sh
       - name: install browser layout smoke tools
         timeout-minutes: 20
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y just
+          # Hosted just and system libraries come from scripts/ci-apt-prerequisites.sh above.
           npm ci --prefix elastos/tools/browser-playwright-engine
-          npx --prefix elastos/tools/browser-playwright-engine playwright install --with-deps chromium webkit
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            npx --prefix elastos/tools/browser-playwright-engine playwright install chromium webkit
+          else
+            sudo apt-get update
+            sudo apt-get install -y just
+            npx --prefix elastos/tools/browser-playwright-engine playwright install --with-deps chromium webkit
+          fi
+      - name: verify Playwright system library parity
+        if: runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-playwright-deps-check.py elastos/tools/browser-playwright-engine/node_modules/.bin/playwright chromium webkit
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
@@ -1635,19 +1712,41 @@ jobs:
             scripts/installed-provider-verify.sh 2>&1 | tee "${RUNNER_TEMP}/source-home-logs/installed-provider-verify.log"
           python3 scripts/holder-canary-fixture.py sign-install \
             "${SOURCE_HOME}" "${XDG_DATA_HOME}/elastos" "${XDG_DATA_HOME}/elastos/bin/elastos"
+      - name: install Playwright system libraries
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 13
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          case "$MATRIX_OS" in
+            ubuntu-24.04) CI_APT_PACKAGES="${CI_PLAYWRIGHT_APT_PACKAGES:?}" ;;
+            ubuntu-22.04-arm) CI_APT_PACKAGES="${CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04:?}" ;;
+            *) echo "::error::Unsupported hosted Playwright OS: $MATRIX_OS" >&2; exit 1 ;;
+          esac
+          export CI_APT_PACKAGES
+          bash scripts/ci-apt-prerequisites.sh
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
       - name: prepare installed Home browser
         timeout-minutes: 20
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/installed-home-browser"
-          npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --with-deps --only-shell
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --only-shell
+          else
+            npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --with-deps --only-shell
+          fi
           echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: verify Playwright system library parity
+        if: runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-playwright-deps-check.py elastos/tools/browser-playwright-engine/node_modules/.bin/playwright chromium
       - name: installed Documents typed frame and removed web paths
         if: matrix.shard == 'all' || matrix.shard == 'core'
         timeout-minutes: 10
@@ -1690,6 +1789,7 @@ jobs:
         if: matrix.shard == 'all' || matrix.shard == 'two-home'
         timeout-minutes: 40
         env:
+          PLAYWRIGHT_SYSTEM_DEPS: ${{ runner.environment == 'github-hosted' && 'installed' || '' }}
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
@@ -2370,19 +2470,33 @@ jobs:
           export ELASTOS_RELEASE_VERSION="$(cargo metadata --no-deps --format-version 1 --manifest-path elastos/Cargo.toml \
             | python3 -I -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "elastos-server"))')"
           scripts/setup-source-home.sh 2>&1 | tee "${RUNNER_TEMP}/source-home-logs/setup-source-home.log"
+      - name: install Playwright system libraries
+        if: runner.environment == 'github-hosted'
+        env:
+          CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}
+        run: bash scripts/ci-apt-prerequisites.sh
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
       - name: prepare installed Home browser
         timeout-minutes: 20
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/installed-home-browser"
-          npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --with-deps --only-shell
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --only-shell
+          else
+            npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --with-deps --only-shell
+          fi
           echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: verify Playwright system library parity
+        if: runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-playwright-deps-check.py elastos/tools/browser-playwright-engine/node_modules/.bin/playwright chromium
       # The seed's HTTP route does not serve every Linux artifact: after the published
       # install.sh's HTTPS download, a disposable Home rolls back to the pinned head over Carrier.
       - name: install the pinned published release

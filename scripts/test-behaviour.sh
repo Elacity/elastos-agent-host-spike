@@ -42,7 +42,12 @@ if [ "${1:-}" = inputs ]; then
   # name an executable use that shell.
   export PLAYWRIGHT_SKIP_BROWSER_GC=1
   # --with-deps installs Linux system libraries and needs root; CI only.
-  "${browser}/node_modules/.bin/playwright" install chromium --only-shell ${CI:+--with-deps}
+  # Jobs using scripts/ci-apt-prerequisites.sh set PLAYWRIGHT_SYSTEM_DEPS=installed.
+  args=(install chromium --only-shell)
+  if [ -n "${CI:-}" ] && [ "${PLAYWRIGHT_SYSTEM_DEPS:-}" != installed ]; then
+    args+=(--with-deps)
+  fi
+  "${browser}/node_modules/.bin/playwright" "${args[@]}"
   # The 1.59.1 installer stalls extracting Chromium under Node 26.
   "${core}/node_modules/node/bin/node" "${core}/node_modules/playwright-core/cli.js" install chromium
   exit 0

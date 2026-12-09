@@ -22,7 +22,30 @@ async function exercise(engine,width,theme) {
   const context=await browser.newContext({viewport:{width,height:width===390?844:900},locale:'en-US',timezoneId:'America/Panama',reducedMotion:'reduce',colorScheme:theme});
   await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme});
   await context.addInitScript(()=>addEventListener('message',event=>{if(event.source===top&&event.data?.type==='home:wallet-connector-effect-result'&&typeof event.data.error==='string')window.fixtureConnectorError=event.data.error;}));
-  const page=await context.newPage(),errors=[],outside=[],lostReplies=new Set();let holdUnknownRead=true;
+  // Keep only message metadata; wallet payloads and Home tokens stay private.
+  await context.addInitScript(()=>{
+    window.fixtureSigninIpc=[];
+    addEventListener('message',({data})=>{
+      if(!['home:wallet-signin-request','home:wallet-signin-result'].includes(data?.type))return;
+      const {type,action,requestId}=data,status=data.result?.status??data.status;
+      window.fixtureSigninIpc.push({type,action,status,requestId});
+      if(window.fixtureSigninIpc.length>20)window.fixtureSigninIpc.shift();
+    });
+  });
+  const page=await context.newPage(),errors=[],outside=[],lostReplies=new Set(),systemRequests=[],requestRows=new WeakMap();let holdUnknownRead=true;
+  page.on('request',request=>{
+    if(!request.frame()?.url().includes('/apps/system/'))return;
+    const row={method:request.method(),path:new URL(request.url()).pathname,state:'pending'};
+    requestRows.set(request,row);systemRequests.push(row);
+    if(systemRequests.length>20)systemRequests.shift();
+  });
+  page.on('requestfinished',async request=>{
+    const row=requestRows.get(request);if(!row)return;
+    const response=await request.response().catch(()=>null);row.state=response?.status()??'finished';
+  });
+  page.on('requestfailed',request=>{
+    const row=requestRows.get(request);if(row)row.state=request.failure()?.errorText??'failed';
+  });
   page.on('pageerror',error=>errors.push(error.message));
   await context.route('**/*',async route=>{
     const url=new URL(route.request().url());if(url.origin!==fixture.origin){outside.push(url.origin);return route.abort();}
@@ -181,10 +204,33 @@ async function exercise(engine,width,theme) {
     const storage=await page.evaluate(()=>JSON.stringify({...localStorage}));
     assert(!/browser_secret|step_up_token|fixture-signature|fixture-home|symKey|wc:|0x|bc1/.test(storage),'secrets stay out of browser storage');
   } catch(error) {
-    await page.screenshot({path:join(output,`${engine}-${width}-${theme}-failure.png`),fullPage:true}).catch(()=>{});
-    console.error('Connector errors:',await Promise.all(page.frames().map(frame=>frame.evaluate(()=>window.fixtureConnectorError||'').catch(()=>''))));
-    console.error('Link routes:',fixture.state.calls.filter(c=>c.path.includes('/wallet-connector/')).map(({path,status})=>({path,status})));
-    console.error('Screen:',await dialog().evaluateAll(nodes=>nodes[0]?.dataset.state||null),'page errors:',errors,'routes:',fixture.state.calls.slice(-12).map(({path,status})=>({path,status})));throw error;
+    try {
+      await page.screenshot({path:join(output,`${engine}-${width}-${theme}-failure.png`),fullPage:true}).catch(()=>null);
+      const sysFrame=page.frames().find(frame=>frame.url().includes('/apps/system/'));
+      const systemIframe=page.locator('iframe[title=system]');
+      console.error('System iframe:',{
+        hidden:await systemIframe.isHidden().catch(()=>null),
+        box:await systemIframe.boundingBox({timeout:1000}).catch(()=>null),
+      });
+      const add=sysFrame?.locator('#wallet-signin-add');
+      console.error('System Add:',{
+        ...((await sysFrame?.evaluate(()=>{
+          const button=document.querySelector('#wallet-signin-add');
+          return {present:!!button,inWallets:!!button?.closest('#account-list .system-signin-wallets'),
+            ariaBusy:button?.getAttribute('aria-busy')??null,hidden:button?button.hidden||!button.getClientRects().length||getComputedStyle(button).visibility==='hidden':null,
+            disabled:button?.disabled??null,accounts:document.querySelector('#account-list')?.textContent.slice(0,200)??null};
+        }).catch(()=>null))??{present:null,inWallets:null,ariaBusy:null,hidden:null,disabled:null,accounts:null}),
+        box:(await add?.boundingBox({timeout:1000}).catch(()=>null))??null,
+      });
+      console.error('Home dialog:',await dialog().evaluateAll(nodes=>({count:nodes.length,open:nodes[0]?.open??null,state:nodes[0]?.dataset.state??null,purpose:nodes[0]?.dataset.purpose??null})).catch(()=>null),
+        'wallet-walletconnect iframe count:',await page.locator('iframe[title=wallet-walletconnect]').count().catch(()=>null));
+      console.error('System requests:',systemRequests);
+      console.error('Sign-in IPC:',await Promise.all(page.frames().map(frame=>frame.evaluate(()=>window.fixtureSigninIpc??[]).catch(()=>null))).catch(()=>null));
+      console.error('Connector errors:',await Promise.all(page.frames().map(frame=>frame.evaluate(()=>window.fixtureConnectorError||'').catch(()=>null))).catch(()=>null));
+      console.error('Link routes:',fixture.state.calls.filter(c=>c.path.includes('/wallet-connector/')).map(({path,status})=>({path,status})));
+      console.error('Screen:',await dialog().evaluateAll(nodes=>nodes[0]?.dataset.state||null).catch(()=>null),'page errors:',errors,'routes:',fixture.state.calls.slice(-12).map(({path,status})=>({path,status})));
+    } catch { /* Preserve the original failure if the page closes during diagnostics. */ }
+    throw error;
   } finally {await context.close();await browser.close();await fixture.close();}
 }
 try {for(const engine of(process.env.SIGNIN_ENGINE?[process.env.SIGNIN_ENGINE]:['chromium','webkit']))for(const width of widths)for(const theme of themes)await exercise(engine,width,theme);passed=true;}
