@@ -43,14 +43,10 @@ pub struct Loaded {
     pub bytes: BTreeMap<String, Vec<u8>>,
 }
 
-pub fn admit(
+fn verify_claim_closure(
     source: &Path,
     claim: &SignedClaim,
-    policy: &TrustPolicy,
-    installed: &[Installed],
-    store: &Path,
-    now: u64,
-) -> Result<Admitted, Refusal> {
+) -> Result<(Vec<Entry>, Version), Refusal> {
     // 1. The closure, and its CID.
     let ClosureRead {
         entries, manifest, ..
@@ -80,6 +76,25 @@ pub fn admit(
         }
     }
     let offered = parse_version(&claimed.name, &claimed.version)?;
+    Ok((entries, offered))
+}
+
+/// Verify the closure, signature and manifest without applying admission policy.
+pub fn verify_claim(source: &Path, claim: &SignedClaim) -> Result<crate::Claim, Refusal> {
+    verify_claim_closure(source, claim)?;
+    Ok(claim.claim.clone())
+}
+
+pub fn admit(
+    source: &Path,
+    claim: &SignedClaim,
+    policy: &TrustPolicy,
+    installed: &[Installed],
+    store: &Path,
+    now: u64,
+) -> Result<Admitted, Refusal> {
+    let (entries, offered) = verify_claim_closure(source, claim)?;
+    let claimed = &claim.claim;
     // 4. A current policy, revocations, then the publisher's roles and names.
     if now >= policy.expires_at {
         return Err(Refusal::PolicyExpired {
@@ -520,7 +535,7 @@ pub(crate) fn parse_manifest(bytes: &[u8]) -> Result<Value, Refusal> {
     Ok(manifest)
 }
 
-fn parse_version(name: &str, version: &str) -> Result<Version, Refusal> {
+pub(crate) fn parse_version(name: &str, version: &str) -> Result<Version, Refusal> {
     Version::parse(version)
         .map_err(|err| Refusal::ClaimMalformed(format!("{name} version {version:?}: {err}")))
 }

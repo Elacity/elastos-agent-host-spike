@@ -1109,6 +1109,7 @@ fn remote_seal_signed_file_table_must_cover_the_fetched_package() {
 }
 
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn remote_seal_publication_requires_finality_and_authorized_manifest_before_package_reads() {
     use elastos_protected_content_contracts::test_fixtures::{
         pool_bundle, pool_descriptor_signed_by, pool_did, runtime_issuer, CUSTODY_KEY_SEED_BASE,
