@@ -1008,6 +1008,10 @@ fn release_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
 /// [`admit_bundle_manifest`]; what starts has its asks as its ceiling, or an
 /// empty one.
 ///
+/// `access`, a paid item's policy, is not on it either: nothing yet checks
+/// that the holder owns the item before the entrypoint compiles, so a bundle
+/// that names one is refused by name until that check exists.
+///
 /// The list holds for every kind of bundle. Two kinds are held to less of
 /// it: content may hold none of the keys that make a manifest not passive,
 /// `asks` among them, but for its one requirement; and a page may not ask.
