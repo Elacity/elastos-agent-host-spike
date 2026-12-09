@@ -141,5 +141,10 @@
 
 # +28: B3-R slice 1 round 4 (CTO 5 Dec 07:42): OwnerGuard holds a pid only after the watcher report is validated, and the watcher pin uses the running Runtime's identity. Measured with scripts/core-size.py.
 # Merge 3: retain upstream sync and newer main slices; measured on the merged tree.
+# +41: blocking-work slice A keeps executable verification off the executor and
+# ahead of dispatch locks. Round 2 folds duplicate admission, preparation, and
+# restart checks. Measured 6 Dec 2026: 14,916 -> 14,957 (84 below round 1).
 # +13: test-claims audit, item #7: a request-creation counter in capability/pending.rs under cfg(any(test, feature="test-hooks")) (no release-build effect). Measured 7 Dec 2026 with scripts/core-size.py: 14,916 -> 14,929.
-14929
+# Refresh #2027 onto main: main 14,957 + this PR's measured growth 13 = 14,970.
+# Measured 9 Dec 2026 with scripts/core-size.py on the merged source.
+14970

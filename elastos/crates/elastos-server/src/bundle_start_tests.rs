@@ -1213,6 +1213,7 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
         "resources".into(),
         serde_json::json!({"memory_mb": 64, "cpu_shares": 2}),
     );
+    bus_v2(keys);
     // A pinned requirement is no authority: it adds nothing to the ceiling.
     keys.insert(
         "requires".into(),
@@ -1275,6 +1276,45 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
     fs::write(folder.join(ENTRYPOINT), quiet_component()).unwrap();
     let refusal = walk(&folder, BUNDLE_WALK_BUDGET).unwrap_err();
     assert!(refusal.to_string().contains("asks_conflict"), "{refusal}");
+    // `access` on the base manifest, a Bus v1 component, is refused by the
+    // manifest type in the walk.
+    let v1 = manifest_with("paid-v1", "access", paid_access());
+    let folder = dir.path().join("paid-v1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("capsule.json"), v1).unwrap();
+    fs::write(folder.join(ENTRYPOINT), quiet_component()).unwrap();
+    let refusal = walk(&folder, BUNDLE_WALK_BUDGET).unwrap_err();
+    let refusal = refusal.to_string();
+    assert!(
+        refusal.contains("access_policy_not_allowed_for_role"),
+        "{refusal}"
+    );
+    // `access` on a Bus v2 component is a valid manifest, so the walk takes
+    // it; this start refuses it by name, because nothing yet checks that the
+    // holder owns the item.
+    full["access"] = paid_access();
+    full.as_object_mut().unwrap().remove("capabilities");
+    let paid = bundle("paid-v2", &full.to_string());
+    assert_eq!(
+        admit_bundle_manifest(&paid).unwrap_err().to_string(),
+        "bundle_manifest_field_refused: access"
+    );
+}
+
+/// Makes a manifest's keys a Bus v2 component's, the one kind the manifest
+/// type allows `access` on, so the row that sets every key on the list
+/// runs on that kind.
+fn bus_v2(keys: &mut serde_json::Map<String, serde_json::Value>) {
+    let v2 = elastos_common::ELASTOS_BUS_V2_CONTRACT;
+    keys.insert("bus_contract".into(), serde_json::json!(v2));
+    let wit = elastos_common::elastos_bus_v2_wit_sha256();
+    keys.insert("wit_world_sha256".into(), serde_json::json!(wit));
+}
+
+/// A valid `access` policy.
+fn paid_access() -> serde_json::Value {
+    let contract = format!("0x{}", "ab".repeat(20));
+    serde_json::json!({"chain": "base-mainnet", "contract": contract, "item_id": "7"})
 }
 
 /// The list holds every key the base manifest uses, and the two lists
@@ -1283,6 +1323,7 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
 #[test]
 fn the_list_and_the_refused_keys_cover_the_manifest_type() {
     let refused = [
+        "access",
         "agent",
         "capabilities",
         "permissions",
@@ -1407,6 +1448,42 @@ async fn what_is_not_an_app_component_of_the_contract_is_refused() {
         "bundle_manifest_invalid: entrypoint \"other.wasm\" is not a file of the bundle"
     );
     assert_eq!(home.calls(), Vec::new());
+}
+
+/// P2-12 slice P12-a on the product path: a by-CID start of a component with
+/// one `elastos.module.v1` record runs as before; with two it is refused at
+/// admission, before anything loads.
+#[tokio::test]
+async fn a_bundle_with_two_module_records_is_refused_before_it_loads() {
+    use wasm_encoder::Encode;
+    let with_records = |count: usize| {
+        let mut bytes = quiet_component();
+        for _ in 0..count {
+            bytes.push(0); // custom section id
+            wasm_encoder::CustomSection {
+                name: "elastos.module.v1".into(),
+                data: (&b"record"[..]).into(),
+            }
+            .encode(&mut bytes);
+        }
+        bytes
+    };
+    let publisher = key(53);
+    let home = Home::trusting(&[&publisher]).await;
+
+    let folder = home.bundle("two-records", &manifest("two-records"), &with_records(2));
+    let cid = home.stage(&folder, &publisher).await;
+    let refusal = home.run(&cid, None).await.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_not_a_component");
+    assert!(
+        refusal.to_string().contains("elastos.module.v1"),
+        "{refusal}"
+    );
+    assert_eq!(home.calls(), Vec::new());
+
+    let folder = home.bundle("one-record", &manifest("one-record"), &with_records(1));
+    let cid = home.stage(&folder, &publisher).await;
+    assert_eq!(home.run(&cid, None).await.unwrap().0, "one-record");
 }
 
 /// R-old-cid, the store's half: a CID the store has no slot for is
@@ -2195,6 +2272,7 @@ fn the_pins_are_taken_off_a_manifest_at_one_place_and_kept_beside_it() {
     keys.insert("window_policy".into(), serde_json::json!("multiple"));
     keys.insert("icon".into(), serde_json::json!("icons"));
     keys.insert("resources".into(), serde_json::json!({"memory_mb": 64}));
+    bus_v2(keys);
     keys.insert(
         "requires".into(),
         serde_json::json!([

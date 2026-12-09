@@ -394,9 +394,7 @@ pub fn unresolved_release_audit_records(
 pub(crate) fn own_custody_node_keys(data_dir: &Path) -> anyhow::Result<Vec<NodePublicKey>> {
     Ok(custody_provider_root_paths(data_dir)?
         .iter()
-        .filter_map(|root| {
-            custody_provider::load_node_public_key(&custody_root_dir(data_dir, root)).ok()
-        })
+        .filter_map(|root| custody_load_node_public_key(&custody_root_dir(data_dir, root)).ok())
         .collect())
 }
 
