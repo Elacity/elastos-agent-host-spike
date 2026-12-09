@@ -251,4 +251,7 @@
 # branch parent 26159cd40 and inherited by the refresh merge. Measured 9 Dec 2026: 16875.
 # #2044: 16875 -> 16864 (-11, fix 3) -> 16882 (+18, fix 4), measured with
 # scripts/core-size.py --check, 9 Dec 2026; fix 4 classifies host namespace refusals and logs once per refused launch.
-16882
+# #2044 fix c: 16882 -> 16911 (+29), measured with scripts/core-size.py --check,
+# 9 Dec 2026. Linux keeps the verified installed executable inode and owns a
+# separate locked library staging directory until the child is reaped.
+16911

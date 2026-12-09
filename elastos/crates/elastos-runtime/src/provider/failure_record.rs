@@ -229,16 +229,22 @@ pub(super) fn start_generic(
         args,
         stdio,
     } = spec;
-    let executable = executable.require_private_copy();
     let mut env = None;
     let (prepared, verified) = match engine {
         Some((authority, inputs, staged)) => {
-            let verified = executable
+            let mut verified = executable
                 .verify_at_spawn()
                 .map_err(LaunchError::BeforeFork)?;
             let binary = std::fs::canonicalize(verified.exec_path())
                 .map_err(|error| LaunchError::BeforeFork(error.to_string()))?;
-            let inputs = super::super::engine_plan::with_copy(inputs, &binary, staged)
+            let lib_dir = verified
+                .attach_private_staging_dir(
+                    executable
+                        .home_data_dir()
+                        .map_err(LaunchError::BeforeFork)?,
+                )
+                .map_err(LaunchError::BeforeFork)?;
+            let inputs = super::super::engine_plan::with_copy(inputs, &binary, &lib_dir, staged)
                 .map_err(LaunchError::BeforeFork)?;
             if !staged.entries.is_empty() {
                 let path = inputs.lib_dir.as_os_str().as_bytes();

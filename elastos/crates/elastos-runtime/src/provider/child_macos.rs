@@ -93,7 +93,14 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     let parent = storage.parent().ok_or("child storage root has no parent")?;
     let profile = match spec.engine {
         Some((authority, inputs, staged)) => {
-            let inputs = super::super::engine_plan::with_copy(inputs, &binary, staged)?;
+            let inputs = super::super::engine_plan::with_copy(
+                inputs,
+                &binary,
+                binary
+                    .parent()
+                    .ok_or("engine start refused: copy parent unavailable")?,
+                staged,
+            )?;
             super::super::engine_plan::render_macos(authority, &inputs, &inputs.weight)?
         }
         None => match spec.model {

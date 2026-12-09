@@ -78,6 +78,7 @@ pub(super) struct StagedLibraries {
 pub(super) fn with_copy(
     inputs: &EngineInputs,
     binary: &Path,
+    lib_dir: &Path,
     staged: &StagedLibraries,
 ) -> Result<EngineInputs, String> {
     use sha2::{Digest, Sha256};
@@ -85,9 +86,6 @@ pub(super) fn with_copy(
         io::{Seek, SeekFrom},
         os::unix::fs::OpenOptionsExt,
     };
-    let lib_dir = binary
-        .parent()
-        .ok_or("engine start refused: copy parent unavailable")?;
     let mut copies = std::collections::BTreeMap::new();
     for (name, index) in &staged.entries {
         if name.is_empty()
@@ -129,10 +127,7 @@ pub(super) fn with_copy(
     }
     Ok(EngineInputs {
         copy: binary.into(),
-        lib_dir: binary
-            .parent()
-            .ok_or("engine start refused: copy parent unavailable")?
-            .into(),
+        lib_dir: lib_dir.into(),
         weight: inputs.weight.clone(),
         bind_dir: inputs.bind_dir.clone(),
         netns: inputs.netns,

@@ -58,7 +58,7 @@ fn engine_library_staging_uses_verified_bytes_and_regular_aliases() {
     // A later path replacement cannot replace the descriptor Runtime verified.
     fs::rename(&source, source.with_extension("held")).unwrap();
     fs::write(&source, b"unverified replacement").unwrap();
-    let copied = with_copy(&inputs, &inputs.copy, &staged).unwrap();
+    let copied = with_copy(&inputs, &inputs.copy, &inputs.lib_dir, &staged).unwrap();
     let first = copied.lib_dir.join("libprobe.so.0");
     let alias = copied.lib_dir.join("libprobe.so.0.1");
     assert_eq!(fs::read(&first).unwrap(), b"weight A");
@@ -67,6 +67,36 @@ fn engine_library_staging_uses_verified_bytes_and_regular_aliases() {
     assert!(first_meta.is_file() && alias_meta.is_file());
     assert_eq!(first_meta.ino(), alias_meta.ino());
     assert_eq!(first_meta.mode() & 0o777, 0o700);
+}
+
+#[cfg(not(elastos_unsupported_os_check))]
+#[test]
+fn engine_library_staging_keeps_installed_binary_separate() {
+    use sha2::{Digest, Sha256};
+    let (temp, inputs) = fixture();
+    let staging = temp.path().join("private-libraries");
+    fs::create_dir(&staging).unwrap();
+    let staging = fs::canonicalize(staging).unwrap();
+    let staged = StagedLibraries {
+        files: vec![(
+            fs::File::open(&inputs.weight).unwrap(),
+            format!("sha256:{:x}", Sha256::digest(b"weight A")),
+        )],
+        entries: vec![("libprobe.so".into(), 0)],
+    };
+    fs::create_dir(inputs.lib_dir.join("licenses")).unwrap();
+    symlink("libengine.so", inputs.lib_dir.join("libalias.so")).unwrap();
+    fs::set_permissions(&inputs.lib_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = with_copy(&inputs, &inputs.copy, &staging, &staged);
+    fs::set_permissions(&inputs.lib_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let copied = result.unwrap();
+    assert_eq!(copied.copy, inputs.copy);
+    assert_eq!(copied.lib_dir, staging);
+    assert_eq!(
+        fs::read(copied.lib_dir.join("libprobe.so")).unwrap(),
+        b"weight A"
+    );
+    assert!(!inputs.lib_dir.join("libprobe.so").exists());
 }
 
 #[cfg(not(elastos_unsupported_os_check))]
@@ -90,7 +120,9 @@ fn engine_library_staging_rehashes_copy_and_rejects_reserved_names() {
             )],
             entries: vec![(name.into(), 0)],
         };
-        let error = with_copy(&inputs, &inputs.copy, &staged).err().unwrap();
+        let error = with_copy(&inputs, &inputs.copy, &inputs.lib_dir, &staged)
+            .err()
+            .unwrap();
         assert!(
             error.contains(if name == "libprobe.so" {
                 "copy digest"

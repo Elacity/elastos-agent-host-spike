@@ -103,8 +103,8 @@ impl Fixture {
         fs::create_dir_all(&base).unwrap();
         let base = fs::canonicalize(base).unwrap();
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
-        let bundle = base.join("bundle");
-        fs::create_dir(&bundle).unwrap();
+        let bundle = base.join("libexec/engine-bundle");
+        fs::create_dir_all(&bundle).unwrap();
         let source = bundle.join("engine.c");
         #[cfg(target_os = "linux")]
         let probe = if dynamic {
@@ -285,6 +285,62 @@ impl Fixture {
         owner
     }
 }
+#[test]
+fn runtime_owner_refuses_engine_outside_installed_artifacts() {
+    let fixture = Fixture::new();
+    let base = PathBuf::from(&fixture.config.base_path);
+    for relative in [
+        "bundle/engine",
+        "provider-copies/copy/engine",
+        "libexec/../engine",
+        "libexec/./engine",
+    ] {
+        let mut value = fixture.config.extra["offers"][0].clone();
+        value["adapter"]["engine"]["path"] = serde_json::json!(base.join(relative));
+        let error = Offer::admit(&value, "unused", &base, "slot-a".into())
+            .err()
+            .unwrap();
+        assert_eq!(
+            error, "engine admission refused: invalid artifact binding",
+            "{relative}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn runtime_owned_engine_executes_installed_inode_with_private_libraries() {
+    for bundled in [false, true] {
+        let fixture = Fixture::with_bundle(bundled, bundled);
+        let installed = PathBuf::from(
+            fixture.config.extra["offers"][0]["adapter"]["engine"]["path"]
+                .as_str()
+                .unwrap(),
+        );
+        let bundle = installed.parent().unwrap();
+        fs::set_permissions(bundle, fs::Permissions::from_mode(0o500)).unwrap();
+        let owner = fixture.owner(authority()).await;
+        let result = owner.ensure("slot-a").await;
+        // Restore the fixture directory even when launch is refused.
+        fs::set_permissions(bundle, fs::Permissions::from_mode(0o700)).unwrap();
+        let (socket, generation) = result.unwrap();
+        let actual = fs::read_link(format!("/proc/{}/exe", generation.0)).unwrap();
+        let dirs = engine_dirs(&fixture);
+        let answer = broker_request(
+            socket.to_str().unwrap(),
+            b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        owner.release(None).await.unwrap();
+        absent(generation, &socket, Duration::from_secs(5)).await;
+        assert_eq!(actual, fs::canonicalize(&installed).unwrap());
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs.iter().all(|dir| !dir.exists()));
+        assert!(engine_dirs(&fixture).is_empty());
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn s3_r_missing_and_changed_engine_row_refuse_before_payload() {
     use tracing_subscriber::{layer::SubscriberExt, Layer};
@@ -1324,7 +1380,8 @@ async fn r9_bundle_licenses_are_verified_without_library_authority() {
     let owner = fixture.owner(authority()).await;
     assert!(owner.assigned("slot-a").await.unwrap().libraries.is_empty());
     fs::write(
-        PathBuf::from(&fixture.config.base_path).join("bundle/licenses/vendor/LICENSE"),
+        PathBuf::from(&fixture.config.base_path)
+            .join("libexec/engine-bundle/licenses/vendor/LICENSE"),
         b"changed",
     )
     .unwrap();
