@@ -55,7 +55,7 @@ impl SignedGatewayPublication {
             "external":{"home":{"platforms":{"*":support_ref}}}}),
         )
         .unwrap();
-        let record = crate::capsule_record::signed_record(
+        let record = crate::capsule_record::signed_record_v2(
             &key,
             json!({
                 "schema":"elastos.capsule.record/v2", "name":"home", "platform":"*",
@@ -68,12 +68,15 @@ impl SignedGatewayPublication {
         let release = gateway_fixture_envelope(
             &key,
             "elastos.release.v1",
-            json!({
+            crate::capsule_record::with_record_fields(
+                json!({
             "schema":"elastos.release/v1","version":"0.7.1","channel":"canary",
             "source":{"commit":"a".repeat(40),"tree":"b".repeat(40)},"released_at":1,
-            "capsule_records":[record],"prev_release_cid":null,"installer_sha256":gateway_fixture_digest(&installer),
+            "prev_release_cid":null,"installer_sha256":gateway_fixture_digest(&installer),
             "platforms":{"aarch64-darwin":{"binary":gateway_fixture_descriptor(&binary),
                 "components":gateway_fixture_descriptor(&components)}}}),
+                crate::capsule_record::record_release_fields(&key, vec![record]),
+            ),
         );
         let head = gateway_fixture_envelope(
             &key,

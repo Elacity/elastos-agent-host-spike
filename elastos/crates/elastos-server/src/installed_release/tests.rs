@@ -114,7 +114,10 @@ pub(crate) fn sign_recorded_test_install(
         }}
     });
     if let Some(records) = capsule_records {
-        payload["capsule_records"] = records;
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(records.as_object().unwrap().clone());
     }
     let release = signed(payload, "elastos.release.v1");
     let head = signed(

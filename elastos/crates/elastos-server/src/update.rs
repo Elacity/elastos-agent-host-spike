@@ -2750,6 +2750,7 @@ mod tests {
         // keep them; a release with no capsule rows carries an empty list.
         if domain == "elastos.release.v1" && payload.get("capsule_records").is_none() {
             payload["capsule_records"] = serde_json::json!([]);
+            payload["capsule_records_v2"] = serde_json::json!([]);
         }
         signed_envelope(7, payload, domain)
     }
@@ -2790,7 +2791,7 @@ mod tests {
         let release = binding_envelope(
             serde_json::json!({
                 "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
-                "capsule_records": []
+                "capsule_records": [], "capsule_records_v2": []
             }),
             "elastos.release.v1",
         );
@@ -3881,23 +3882,25 @@ mod tests {
         let binary_cid = raw_cid(executable);
         let components_cid = raw_cid(components);
         let release = binding_envelope(
-            serde_json::json!({
-                "schema": "elastos.release/v1", "version": version, "channel": "stable",
-                "platforms": {(detect_release_platform()): {
-                    "binary": {
-                        "cid": binary_cid, "sha256": hex::encode(sha2::Sha256::digest(executable)),
-                        "size": executable.len()
-                    },
-                    "components": {
-                        "cid": components_cid, "sha256": hex::encode(sha2::Sha256::digest(components)),
-                        "size": components.len()
-                    }
-                }},
-                "capsule_records": crate::capsule_record::records_matching_components(
+            crate::capsule_record::with_record_fields(
+                serde_json::json!({
+                    "schema": "elastos.release/v1", "version": version, "channel": "stable",
+                    "platforms": {(detect_release_platform()): {
+                        "binary": {
+                            "cid": binary_cid, "sha256": hex::encode(sha2::Sha256::digest(executable)),
+                            "size": executable.len()
+                        },
+                        "components": {
+                            "cid": components_cid, "sha256": hex::encode(sha2::Sha256::digest(components)),
+                            "size": components.len()
+                        }
+                    }}
+                }),
+                crate::capsule_record::records_matching_components(
                     components,
                     &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
-                )
-            }),
+                ),
+            ),
             "elastos.release.v1",
         );
         let release_cid = raw_cid(&release);
@@ -3951,16 +3954,18 @@ mod tests {
             })
         };
         let release = binding_envelope(
-            serde_json::json!({
-                "schema":"elastos.release/v1", "version":source.installed_version, "channel":source.channel,
-                "platforms":{(detect_release_platform()):{
-                    "binary":descriptor(&binary_bytes), "components":descriptor(components)
-                }},
-                "capsule_records": crate::capsule_record::records_matching_components(
+            crate::capsule_record::with_record_fields(
+                serde_json::json!({
+                    "schema":"elastos.release/v1", "version":source.installed_version, "channel":source.channel,
+                    "platforms":{(detect_release_platform()):{
+                        "binary":descriptor(&binary_bytes), "components":descriptor(components)
+                    }}
+                }),
+                crate::capsule_record::records_matching_components(
                     components,
                     &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
-                )
-            }),
+                ),
+            ),
             "elastos.release.v1",
         );
         let mut head = binding_head(&release);
@@ -4059,13 +4064,16 @@ mod tests {
             })
         };
         let release = binding_envelope(
-            serde_json::json!({
-                "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
-                "capsule_records":crate::capsule_record::records_matching_components(&components, &key),
-                "platforms":{(detect_release_platform()):{
-                    "binary":descriptor(executable), "components":descriptor(&components)
-                }}
-            }),
+            crate::capsule_record::with_record_fields(
+                serde_json::json!({
+                    "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
+
+                    "platforms":{(detect_release_platform()):{
+                        "binary":descriptor(executable), "components":descriptor(&components)
+                    }}
+                }),
+                crate::capsule_record::records_matching_components(&components, &key),
+            ),
             "elastos.release.v1",
         );
         let release_cid = raw_cid(&release);
@@ -4621,18 +4629,21 @@ mod tests {
                             "size":5}}});
                     let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
                     let did = crate::crypto::encode_signing_key_did(&key);
-                    let record = crate::capsule_record::signed_record(
+                    let record = crate::capsule_record::signed_record_v2(
                         &key,
                         serde_json::json!({"schema":"elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu", "name":"known",
                             "platform":"*", "capsule_version":null,
                             "sha256":hex::encode(sha2::Sha256::digest(b"other")), "size":5,
                             "cid":raw_cid(b"known"), "release_path":"known.tar.gz", "signer_did":did}),
                     );
-                    Some(if case.ends_with("without its record") {
-                        serde_json::json!([])
-                    } else {
-                        serde_json::json!([record])
-                    })
+                    Some(crate::capsule_record::record_release_fields(
+                        &key,
+                        if case.ends_with("without its record") {
+                            vec![]
+                        } else {
+                            vec![record]
+                        },
+                    ))
                 } else {
                     None
                 };
@@ -4663,12 +4674,16 @@ mod tests {
                     "platforms":{(platform):{"binary":descriptor(&executable),
                         "components":descriptor(&components)}}
                 });
-                payload["capsule_records"] = records.unwrap_or_else(|| {
+                let record_fields = records.unwrap_or_else(|| {
                     crate::capsule_record::records_matching_components(
                         &components,
                         &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
                     )
                 });
+                payload
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(record_fields.as_object().unwrap().clone());
                 let release = binding_envelope(payload, "elastos.release.v1");
                 let mut head = binding_head(&release);
                 head["version"] = serde_json::json!(version);
@@ -6286,6 +6301,7 @@ mod tests {
                     "sha256": hex::encode(sha2::Sha256::digest(components))
                 });
                 release["payload"]["capsule_records"] = serde_json::json!([]);
+                release["payload"]["capsule_records_v2"] = serde_json::json!([]);
                 let release = envelope(seed, release["payload"].clone(), "elastos.release.v1");
                 let mut head = binding_head(&release);
                 head["version"] = serde_json::json!(version);

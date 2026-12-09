@@ -14012,8 +14012,7 @@ pub(crate) mod tests {
         let did = crate::crypto::encode_signing_key_did(&key);
         let records_for = |components: &[u8]| {
             crate::capsule_record::CapsuleRecords::from_release(
-                &serde_json::json!({"capsule_records":
-                    crate::capsule_record::records_matching_components(components, &key)}),
+                &crate::capsule_record::records_matching_components(components, &key),
                 std::slice::from_ref(&did),
             )
             .unwrap()

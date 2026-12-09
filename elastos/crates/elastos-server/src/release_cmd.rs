@@ -313,7 +313,7 @@ mod tests {
         let release = signed_envelope(
             serde_json::json!({
                 "schema": "elastos.release/v1", "version": "0.7.1", "channel": "stable",
-                "capsule_records": []
+                "capsule_records": [], "capsule_records_v2": []
             }),
             "elastos.release.v1",
         );

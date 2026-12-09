@@ -301,12 +301,15 @@ class FixtureRecordsTests(unittest.TestCase):
             native_row = manifest["external"]["site-provider"]["platforms"]["*"]
             self.assertNotEqual(native_row["bundle_cid"], native_row["cid"])
             self.assertEqual(bound, manifest)
-            records = fixture.records(manifest, "2.0.1-rc.1", crypto.sign_envelope)
+            fields = fixture.release_fields(manifest, "2.0.1-rc.1", crypto.sign_envelope)
+            records = fields["capsule_records_v2"]
+            self.assertEqual([r["payload"] for r in fields["capsule_records"]],
+                             [module.v1_capsule_record_payload(r["payload"]) for r in records])
             self.assertEqual(len(records), 2)
             payload = records[0]["payload"]
             self.assertEqual(payload["bundle_cid"], row["bundle_cid"])
             self.assertEqual(payload["cid"], row["cid"])
-            self.assertEqual(records[0], crypto.sign_envelope(payload, "elastos.capsule.record.v1"))
+            self.assertEqual(records[0], crypto.sign_envelope(payload, "elastos.capsule.record.v2"))
             folder.chmod(0o700)
 
 

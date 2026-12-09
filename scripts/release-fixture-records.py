@@ -133,15 +133,17 @@ def bind(manifest, read_artifact, helper):
         input_root=Path("/fixture-candidate-inputs"))
 
 
-def records(manifest, version, sign):
+def release_fields(manifest, version, sign):
     module = signer()
     if not any(info.get("release_path") for component in manifest["external"].values()
                for entry in (component, component.get("capsule_metadata", {}))
                for info in entry.get("platforms", {}).values()):
-        return []
+        return {"capsule_records": [], "capsule_records_v2": []}
     did = sign({}, "elastos.release.v1")["signer_did"]
-    return [sign(payload, module.CAPSULE_RECORD_DOMAIN)
-            for payload in module.capsule_record_payloads(manifest, did, version)]
+    payloads = module.capsule_record_payloads(manifest, did, version)
+    return {"capsule_records": [sign(module.v1_capsule_record_payload(payload), module.CAPSULE_RECORD_DOMAIN)
+                                for payload in payloads],
+            "capsule_records_v2": [sign(payload, module.CAPSULE_RECORD_V2_DOMAIN) for payload in payloads]}
 
 
 def installed(data, platform, helper, *, write_manifest=True):

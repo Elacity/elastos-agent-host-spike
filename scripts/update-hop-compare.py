@@ -2536,8 +2536,8 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
                                "source": manifest["old" if phase == "old" else "new"]["source"], "changes": ["Fixture " + phase],
                                "platforms": {phase_platform: {"binary": binary_binding, "components": binding(components)}}}
             if phase != "old":
-                release_payload["capsule_records"] = fixture_records.records(cli_json(root / components), version,
-                    lambda payload, domain: sign(payload, domain, keys[phase == "wrong-signer-release"]))
+                release_payload.update(fixture_records.release_fields(cli_json(root / components), version,
+                    lambda payload, domain: sign(payload, domain, keys[phase == "wrong-signer-release"])))
             release = add(phase + "/release.json", sign(release_payload, "elastos.release.v1", keys[phase == "wrong-signer-release"]))
             content(release)
             head_payload = {"schema": "elastos.release.head/v1", "channel": "canary", "version": version,

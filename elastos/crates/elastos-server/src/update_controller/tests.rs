@@ -62,10 +62,10 @@ impl PrivateFixture {
 
     fn publish_installed_release_with_components(&self, components: &[u8]) -> TrustedSource {
         let records = crate::capsule_record::records_matching_components(components, &test_key());
-        let extra = if records.as_array().is_some_and(|rows| rows.is_empty()) {
+        let extra = if records["capsule_records_v2"].as_array().unwrap().is_empty() {
             json!({})
         } else {
-            json!({ "capsule_records": records })
+            records
         };
         self.publish_installed_release_listing(components, extra)
     }
@@ -3918,15 +3918,15 @@ async fn restart_scenario_with_no_open(
     let descriptor =
         |bytes: &[u8]| json!({"cid":raw_cid(bytes),"sha256":digest(bytes),"size":bytes.len()});
     let release = signed(
-        json!({
-            "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
-            "platforms":{(crate::update::detect_release_platform()):{
-                "binary":descriptor(candidate.as_bytes()), "components":descriptor(&candidate_components)
-            }},
-            "capsule_records": crate::capsule_record::records_matching_components(
-                &candidate_components, &test_key()
-            )
-        }),
+        crate::capsule_record::with_record_fields(
+            json!({
+                "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
+                "platforms":{(crate::update::detect_release_platform()):{
+                    "binary":descriptor(candidate.as_bytes()), "components":descriptor(&candidate_components)
+                }}
+            }),
+            crate::capsule_record::records_matching_components(&candidate_components, &test_key()),
+        ),
         "elastos.release.v1",
     );
     let head = signed(
@@ -5370,7 +5370,7 @@ async fn home_launch_and_browser_paths_refuse_a_release_whose_record_differs_bef
     .unwrap();
     let did = crate::crypto::encode_signing_key_did(&test_key());
     let record = |size: usize| {
-        crate::capsule_record::signed_record(
+        crate::capsule_record::signed_record_v2(
             &test_key(),
             json!({"schema":"elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu", "name":"fixture-app", "platform":"*",
                 "capsule_version":null, "sha256":digest(app), "size":size, "cid":raw_cid(app),
@@ -5380,7 +5380,7 @@ async fn home_launch_and_browser_paths_refuse_a_release_whose_record_differs_bef
     let fixture = PrivateFixture::new();
     fixture.publish_installed_release_listing(
         &components,
-        json!({"capsule_records":[record(app.len() + 1)]}),
+        crate::capsule_record::record_release_fields(&test_key(), vec![record(app.len() + 1)]),
     );
     // The refusal names the record, so it comes before any Carrier fetch.
     let error =
@@ -5406,7 +5406,7 @@ async fn home_launch_and_browser_paths_refuse_a_release_whose_record_differs_bef
     let fixture = PrivateFixture::new();
     fixture.publish_installed_release_listing(
         &components,
-        json!({"capsule_records":[record(app.len())]}),
+        crate::capsule_record::record_release_fields(&test_key(), vec![record(app.len())]),
     );
     let admitted = crate::setup::admit_installed_components(
         &fixture.data,
@@ -5636,7 +5636,7 @@ fn installed_release_signers_name_only_rows_their_signed_record_matches() {
     .unwrap();
     let did = crate::crypto::encode_signing_key_did(&test_key());
     let record = |size: usize| {
-        crate::capsule_record::signed_record(
+        crate::capsule_record::signed_record_v2(
             &test_key(),
             json!({"schema":"elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu", "name":"fixture-app", "platform":"*",
                 "capsule_version":null, "sha256":digest(app), "size":size, "cid":raw_cid(app),
@@ -5655,7 +5655,7 @@ fn installed_release_signers_name_only_rows_their_signed_record_matches() {
     let fixture = PrivateFixture::new();
     fixture.publish_installed_release_listing(
         &components,
-        json!({"capsule_records":[record(app.len())]}),
+        crate::capsule_record::record_release_fields(&test_key(), vec![record(app.len())]),
     );
     assert_eq!(
         crate::setup::installed_release_signers(&fixture.data).unwrap(),
@@ -5671,7 +5671,7 @@ fn installed_release_signers_name_only_rows_their_signed_record_matches() {
         .remove("cid");
     fixture.publish_installed_release_listing(
         &serde_json::to_vec(&missing_cid).unwrap(),
-        json!({"capsule_records":[record(app.len())]}),
+        crate::capsule_record::record_release_fields(&test_key(), vec![record(app.len())]),
     );
     assert!(crate::setup::installed_release_signers(&fixture.data).is_err());
 
@@ -5679,21 +5679,24 @@ fn installed_release_signers_name_only_rows_their_signed_record_matches() {
     let fixture = PrivateFixture::new();
     fixture.publish_installed_release_listing(
         &components,
-        json!({"capsule_records":[record(app.len() + 1)]}),
+        crate::capsule_record::record_release_fields(&test_key(), vec![record(app.len() + 1)]),
     );
     assert!(crate::setup::installed_release_signers(&fixture.data).is_err());
 
     // Nor does a record signed by a key the Home does not trust.
     let fixture = PrivateFixture::new();
     let other = ed25519_dalek::SigningKey::from_bytes(&[44; 32]);
-    let foreign = crate::capsule_record::signed_record(
+    let foreign = crate::capsule_record::signed_record_v2(
         &other,
         json!({"schema":"elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu", "name":"fixture-app", "platform":"*",
             "capsule_version":null, "sha256":digest(app), "size":app.len(), "cid":raw_cid(app),
             "release_path":"fixture-app.tar.gz",
             "signer_did":crate::crypto::encode_signing_key_did(&other)}),
     );
-    fixture.publish_installed_release_listing(&components, json!({"capsule_records":[foreign]}));
+    fixture.publish_installed_release_listing(
+        &components,
+        crate::capsule_record::record_release_fields(&test_key(), vec![foreign]),
+    );
     assert!(crate::setup::installed_release_signers(&fixture.data).is_err());
 }
 
@@ -5783,9 +5786,7 @@ async fn staged_support_replaces_a_component_left_by_an_interrupted_undo() {
         Box::pin(async move { Ok(signed.to_vec()) })
     });
     let did = crate::crypto::encode_signing_key_did(&test_key());
-    let listed = json!({
-        "capsule_records": crate::capsule_record::records_matching_components(&components, &test_key())
-    });
+    let listed = crate::capsule_record::records_matching_components(&components, &test_key());
     let records = crate::capsule_record::CapsuleRecords::from_release(&listed, &[did])
         .unwrap()
         .unwrap();
@@ -6166,15 +6167,17 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
             .to_string()
         };
         let release = signed(
-            json!({
-                "schema":"elastos.release/v1","version":"0.7.1","channel":"stable",
-                "platforms":{(crate::update::detect_release_platform()):{"binary":descriptor(binary),"components":descriptor(&components)}},
-                "capsule_records": crate::capsule_record::records_matching_components_with(
+            crate::capsule_record::with_record_fields(
+                json!({
+                    "schema":"elastos.release/v1","version":"0.7.1","channel":"stable",
+                    "platforms":{(crate::update::detect_release_platform()):{"binary":descriptor(binary),"components":descriptor(&components)}}
+                }),
+                crate::capsule_record::records_matching_components_with(
                     &components,
                     &test_key(),
                     |name, _| (name == "fixture-app").then(|| app_bundle.clone()),
-                )
-            }),
+                ),
+            ),
             "elastos.release.v1",
         );
         let head = signed(
@@ -6928,7 +6931,7 @@ impl LinkedStartFixture {
             b"linked start Home",
             0o600,
         );
-        fixture.publish_installed_release_listing(br#"{"schema":"elastos.components/v1","capsules":{},"profiles":{},"external":{"home":{"install_path":"capsules/home","platforms":{}}}}"#, json!({ "capsule_records": [] }));
+        fixture.publish_installed_release_listing(br#"{"schema":"elastos.components/v1","capsules":{},"profiles":{},"external":{"home":{"install_path":"capsules/home","platforms":{}}}}"#, json!({ "capsule_records": [], "capsule_records_v2": [] }));
         let alias = fixture.data.join("linked-bin");
         symlink(&fixture.data, &alias).unwrap();
         let alias = alias.join("installed-runtime");
@@ -7028,7 +7031,7 @@ impl LinkedStartFixture {
         let descriptor =
             |bytes: &[u8]| json!({"cid":raw_cid(bytes),"sha256":digest(bytes),"size":bytes.len()});
         let release = signed(
-            json!({"schema":"elastos.release/v1","version":version,"channel":"stable","capsule_records":[],"platforms":{(crate::update::detect_release_platform()):{"binary":descriptor(&binary),"components":descriptor(&components)}}}),
+            json!({"schema":"elastos.release/v1","version":version,"channel":"stable","capsule_records": [], "capsule_records_v2": [],"platforms":{(crate::update::detect_release_platform()):{"binary":descriptor(&binary),"components":descriptor(&components)}}}),
             "elastos.release.v1",
         );
         let head = signed(
@@ -7546,11 +7549,13 @@ async fn restarting_network_update(symlinked_parent: bool) {
         let descriptor =
             |bytes: &[u8]| json!({"cid":raw_cid(bytes),"sha256":digest(bytes),"size":bytes.len()});
         let release = signed(
-            json!({
-                "schema":"elastos.release/v1","version":"0.7.1","channel":"stable",
-                "platforms":{(crate::update::detect_release_platform()):{"binary":descriptor(binary),"components":descriptor(&components)}},
-                "capsule_records": crate::capsule_record::records_matching_components(&components, &test_key())
-            }),
+            crate::capsule_record::with_record_fields(
+                json!({
+                    "schema":"elastos.release/v1","version":"0.7.1","channel":"stable",
+                    "platforms":{(crate::update::detect_release_platform()):{"binary":descriptor(binary),"components":descriptor(&components)}}
+                }),
+                crate::capsule_record::records_matching_components(&components, &test_key()),
+            ),
             "elastos.release.v1",
         );
         let head = signed(
@@ -8070,7 +8075,7 @@ async fn installed_folder_differs_from_record_bundle_cid_is_refused() {
             actual.clone()
         };
         let did = crate::crypto::encode_signing_key_did(&test_key());
-        let record = crate::capsule_record::signed_record(
+        let record = crate::capsule_record::signed_record_v2(
             &test_key(),
             json!({
                 "schema":"elastos.capsule.record/v2", "name":"fixture-app", "platform":"*",
@@ -8081,7 +8086,10 @@ async fn installed_folder_differs_from_record_bundle_cid_is_refused() {
         let components = serde_json::to_vec(&json!({"profiles":{}, "capsules":{},
             "external":{"fixture-app":{"platforms":{"*":row}}}}))
         .unwrap();
-        fixture.publish_installed_release_listing(&components, json!({"capsule_records":[record]}));
+        fixture.publish_installed_release_listing(
+            &components,
+            crate::capsule_record::record_release_fields(&test_key(), vec![record]),
+        );
         let archives = fixture.data.join("capsules/.archives");
         fs::create_dir_all(&archives).unwrap();
         fs::write(archives.join(digest(&bytes)), bytes).unwrap();

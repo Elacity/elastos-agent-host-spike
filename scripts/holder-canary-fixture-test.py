@@ -469,6 +469,7 @@ class HolderFixtureTests(unittest.TestCase):
                              [".elastos-cid", "capsule.json"])
             release = json.loads((data / "ElastOS/SystemServices/Publisher/release.json").read_text())
             self.assertEqual(release["payload"]["capsule_records"], [])
+            self.assertEqual(release["payload"]["capsule_records_v2"], [])
             self.assertFalse((data / ".ci-publisher.key").exists())
 
     def test_receipt_bound_signing_rejects_invalid_receipt(self):
@@ -565,6 +566,7 @@ class HolderFixtureTests(unittest.TestCase):
             self.assertTrue((data / "capsules/.archives").is_dir())
             release = json.loads((data / "ElastOS/SystemServices/Publisher/release.json").read_text())
             self.assertEqual(len(release["payload"]["capsule_records"]), 1)
+            self.assertEqual(len(release["payload"]["capsule_records_v2"]), 1)
             self.assertFalse((data / ".ci-publisher.key").exists())
 
     def test_journey_launch_copy_explicitly_freezes_capsules(self):
@@ -824,9 +826,10 @@ class HolderFixtureTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(metadata.stat().st_mode), 0o500)
                 self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o400)
                 self.assertNotEqual(component["capsule_metadata"]["platforms"]["linux-amd64"]["release_path"], row["release_path"])
-                records = module.records(actual, "2.0.1-rc.1", lambda payload, domain: {
+                fields = module.release_fields(actual, "2.0.1-rc.1", lambda payload, domain: {
                     "payload":payload, "signer_did":CANONICAL_SIGNER_DID, "signature":"fixture"})
-                self.assertEqual(len(records), 2)
+                self.assertEqual(len(fields["capsule_records"]), 2)
+                self.assertEqual(len(fields["capsule_records_v2"]), 2)
                 with patch.object(fixture, "component_platform", return_value="linux-amd64"):
                     fixture.prepare_installed_components(data)
             finally:

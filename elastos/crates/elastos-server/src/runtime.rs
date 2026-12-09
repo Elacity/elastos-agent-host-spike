@@ -7958,14 +7958,14 @@ pub(crate) mod tests {
             .unwrap()
         };
         let mut release: serde_json::Value = serde_json::from_slice(&valid_release).unwrap();
-        let record = release["payload"]["capsule_records"]
+        let record = release["payload"]["capsule_records_v2"]
             .as_array_mut()
             .unwrap()
             .iter_mut()
             .find(|record| record["payload"]["name"] == "release-app")
             .unwrap();
         record["payload"]["bundle_cid"] = crate::bundle_admission::tests::CID_A.into();
-        *record = crate::capsule_record::signed_record(&key, record["payload"].clone());
+        *record = crate::capsule_record::signed_record_v2(&key, record["payload"].clone());
         let wrong_release = signed(release["payload"].clone(), "elastos.release.v1");
         let mut head: serde_json::Value = serde_json::from_slice(&valid_head).unwrap();
         head["payload"]["latest_release_cid"] = crate::setup::catalog_head_cid(&wrong_release)

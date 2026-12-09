@@ -350,7 +350,7 @@ def sign_install(home, data, runtime, environment, preserve_source=False, *, fre
         if receipt_bound:
             # The shared source Home owns these bytes. Freeze only explicit
             # disposable launch copies, after copying the installation receipt.
-            capsule_records = []
+            record_fields = {"capsule_records": [], "capsule_records_v2": []}
             assert "sha256:" + sha(data / "components.json") == expected, \
                 "components.json differs from source-home installation receipt"
         else:
@@ -358,8 +358,8 @@ def sign_install(home, data, runtime, environment, preserve_source=False, *, fre
             helper = (fixture.verify_staged_bundle_helper(bundle_cid_bin)
                       if bundle_cid_bin is not None else fixture.bundle_helper())
             components = fixture.installed(data, component_platform(), helper)
-            capsule_records = fixture.records(components, version, sign)
-        release = json.dumps(sign({"capsule_records": capsule_records, "schema": "elastos.release/v1", "version": version, "channel": channel,
+            record_fields = fixture.release_fields(components, version, sign)
+        release = json.dumps(sign({**record_fields, "schema": "elastos.release/v1", "version": version, "channel": channel,
             "platforms": {release_platform(): {"binary": descriptor(runtime),
                                                "components": descriptor(data / "components.json")}}},
             "elastos.release.v1"), sort_keys=True, separators=(",", ":")).encode()

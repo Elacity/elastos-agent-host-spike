@@ -2484,10 +2484,12 @@ class CliFixtureTests(unittest.TestCase):
                 continue
             release = observer.cli_json(generated / publication["release"])
             components = observer.cli_json(generated / publication["components"])
-            actual = release["payload"]["capsule_records"]
+            actual = release["payload"]["capsule_records_v2"]
             expected = records_module.signer().capsule_record_payloads(
                 components, release["signer_did"], release["payload"]["version"])
             self.assertEqual([record["payload"] for record in actual], list(expected))
+            self.assertEqual([record["payload"] for record in release["payload"]["capsule_records"]],
+                             [records_module.signer().v1_capsule_record_payload(payload) for payload in expected])
             self.assertTrue(actual)
             for record in actual:
                 self.assertEqual(record["signer_did"], release["signer_did"])

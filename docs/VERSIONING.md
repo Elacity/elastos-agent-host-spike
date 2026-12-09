@@ -331,23 +331,33 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    first release that carries `collaboration-network-release-v1.json` needs a
    seed Runtime with Community network admission, so run `seed-upgrade` from a
    package that has it before this import; an older seed Runtime's preflight
-   refuses the file before it imports anything. A release lists `capsule_records`.
-   Each record uses schema `elastos.capsule.record/v2` and is signed under the
-   domain `elastos.capsule.record.v1`. `release-signer.py` derives one record
-   per released archive from the verified components and signs it. A record
-   names the archive CID, the installed folder's bundle CID, and the capsule's
-   declared version, never the release version, so it stays byte-identical
-   while the capsule is unchanged. A capsule tree whose files exceed the 64 MiB
-   walk budget or the 174-leaf per-file UnixFS limit records the archive CID as
-   its bundle CID. Launch applies the same limits and verifies the archive. An empty `capsule_records` list is a release
-   with no capsule rows. A release that omits `capsule_records` is refused, and
-   a Home on that release needs an update before it can launch capsules. Schema
-   `elastos.capsule.record/v1` is refused.
+   refuses the file before it imports anything. A release lists paired capsule
+   records as described below.
 5. **Pin for CI.** Run `python3 scripts/update-hop-compare.py pin-previous-release`
    and merge the updated `scripts/update-hop-previous-release.json` into `develop`.
    It checks the signed head and release the seed now serves. Every pull
    request's CI update journey then starts from this release, and the next
    `prepare` refuses a source without it.
+
+### Capsule record compatibility
+
+The signed release contains two record lists for the same archives.
+`capsule_records` carries the nine-field `elastos.capsule.record/v1` payloads,
+signed under `elastos.capsule.record.v1`, so older supported Homes can update.
+`capsule_records_v2` carries `elastos.capsule.record/v2` payloads, signed under
+`elastos.capsule.record.v2`, with the installed folder's `bundle_cid`.
+Runtime requires v2 and verifies that v1 equals v2 after removing `bundle_cid`
+and changing the schema. Both lists have the same rows and signer identities.
+The v1 key can be removed after every supported Home is at or above the release
+that introduced the paired lists.
+
+The signer derives both lists from verified components. Records name the
+capsule's declared version and stay byte-identical while its bytes and identity
+stay unchanged. A folder beyond the 64 MiB walk budget or the 174-leaf per-file
+UnixFS limit uses the archive CID as its bundle CID; launch uses the same limits
+and verifies the archive. Two empty lists describe a release with zero capsule
+rows. A Home whose release lacks v2 records requires an update before capsule
+admission.
 
 **A final release** (`X.Y.Z`) uses the same steps and is published on
 `stable`; prereleases are published on `canary`. The seed serves one head, and

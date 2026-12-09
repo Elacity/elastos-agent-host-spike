@@ -186,14 +186,15 @@ def main():
                     raise ValueError(f"bundle CID helper failed for installed provider: {name}")
         workdir = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="custody-harness-publisher-"))
         publisher = Publisher(Path(workdir))
-        capsule_records = fixture.records(manifest, args.version, publisher.envelope_object)
+        record_fields = fixture.release_fields(manifest, args.version, publisher.envelope_object)
+        capsule_records = record_fields["capsule_records_v2"]
         recorded = {record["payload"]["name"] for record in capsule_records}
         if not capsule_records or recorded != installed.keys() or len(capsule_records) != len(installed):
             raise ValueError("installed providers require signed capsule records")
         components = (json.dumps(manifest, sort_keys=True) + "\n").encode("utf-8")
         release = publisher.envelope({
             "schema": "elastos.release/v1", "version": args.version, "channel": CHANNEL,
-            "capsule_records": capsule_records,
+            **record_fields,
             "platforms": {args.platform: {"binary": descriptor(runtime.read_bytes()),
                                           "components": descriptor(components)}},
         }, "elastos.release.v1")

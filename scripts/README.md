@@ -208,7 +208,7 @@ in `run.json`, and the copy is passed into the clean source worktree.
 `scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL BUNDLE_CID`
 uses the copy's path printed by prepare and pins the same helper in
 `policy.json` as `bundle_cid: {path, sha256}`, outside candidate inputs. The
-signer refuses a policy without that pin. Each signed
+signer refuses a policy without that pin. Each v2
 capsule record uses schema `elastos.capsule.record/v2` and binds both the archive
 CID and the installed folder CID. Folder naming includes the CID and SHA-256
 receipts that setup writes. The custodian derives these folder CIDs again from
@@ -216,8 +216,9 @@ the approved archive bytes before signing. A capsule tree over the runtime's
 64 MiB walk budget, or whose file exceeds the 174-leaf UnixFS limit, binds the
 archive CID instead. Launch applies the same limits and verifies the archive.
 Executable and metadata rows that share an upstream archive use the metadata
-folder's bundle CID. An empty record list is a release with no capsule
-rows. A missing list is refused. Installation and launch require the records
+folder's bundle CID. The [paired record lists](../docs/VERSIONING.md#capsule-record-compatibility)
+keep updates compatible with older supported Homes. Two empty lists describe a
+release with zero capsule rows. Runtime requires the v2 list. Installation and launch require the records
 the release lists. Operators first cut and install a release with these records,
 then ship the Runtime that requires them.
 

@@ -961,6 +961,7 @@ original = ns['Publisher'].envelope
 def envelope(self, payload, domain):
     if domain == 'elastos.release.v1':
         payload.pop('capsule_records', None)
+        payload.pop('capsule_records_v2', None)
     return original(self, payload, domain)
 ns['Publisher'].envelope = envelope
 sys.argv = sys.argv[1:]

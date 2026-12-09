@@ -116,6 +116,8 @@ MODEL_CATALOG_DOMAIN = "elastos.model.catalog.v1"
 MODEL_CATALOG_SCHEMA = "elastos.model.catalog/v1"
 MAX_MODEL_CATALOG = 128 * 1024
 CAPSULE_RECORD_DOMAIN = "elastos.capsule.record.v1"
+CAPSULE_RECORD_V2_DOMAIN = "elastos.capsule.record.v2"
+CAPSULE_RECORD_V1_SCHEMA = "elastos.capsule.record/v1"
 CAPSULE_RECORD_SCHEMA = "elastos.capsule.record/v2"
 # A release is one UnixFS chunk; Runtime refuses larger release metadata.
 MAX_RELEASE_METADATA = 256 * 1024
@@ -1535,7 +1537,7 @@ def prepare_from_root(policy, root, manifest_name, fetch, snapshot_root, held_ro
 
 
 def signature_digest(domain, payload):
-    require(domain in ("elastos.release.v1", "elastos.release.head.v1", MODEL_CATALOG_DOMAIN, CAPSULE_RECORD_DOMAIN),
+    require(domain in ("elastos.release.v1", "elastos.release.head.v1", MODEL_CATALOG_DOMAIN, CAPSULE_RECORD_DOMAIN, CAPSULE_RECORD_V2_DOMAIN),
             "signing domain refused")
     return hashlib.sha256(domain.encode() + b"\0" + payload).digest()
 
@@ -1560,11 +1562,20 @@ def signed_envelope(domain, payload, publisher_did, backend):
     return envelope_bytes(domain, payload, publisher_did, backend_signer(backend))
 
 
+def v1_capsule_record_payload(v2):
+    """The archive record understood by older Homes, derived from the v2 row."""
+    return {**{key: value for key, value in v2.items() if key != "bundle_cid"},
+            "schema": CAPSULE_RECORD_V1_SCHEMA}
+
+
 def signed_release_bytes(release, capsule_records, publisher_did, sign):
-    """The release envelope; each capsule record is signed on its own, then listed
-    at the release top level under `capsule_records`."""
-    records = [parse_json(envelope_bytes(CAPSULE_RECORD_DOMAIN, payload, publisher_did, sign)) for payload in capsule_records]
-    return envelope_bytes("elastos.release.v1", {**release, "capsule_records": records}, publisher_did, sign)
+    """One signed release covers the paired, domain-separated record lists."""
+    records = [parse_json(envelope_bytes(CAPSULE_RECORD_DOMAIN, v1_capsule_record_payload(payload), publisher_did, sign))
+               for payload in capsule_records]
+    records_v2 = [parse_json(envelope_bytes(CAPSULE_RECORD_V2_DOMAIN, payload, publisher_did, sign))
+                  for payload in capsule_records]
+    return envelope_bytes("elastos.release.v1", {**release, "capsule_records": records,
+                                               "capsule_records_v2": records_v2}, publisher_did, sign)
 
 
 def sign_publication(prepared, backend):

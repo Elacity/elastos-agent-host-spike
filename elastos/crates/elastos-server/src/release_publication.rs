@@ -1191,7 +1191,7 @@ mod tests {
             ] {
                 std::fs::write(input.join(name), data).unwrap();
             }
-            let record = crate::capsule_record::signed_record(
+            let record = crate::capsule_record::signed_record_v2(
                 &key,
                 json!({
                     "schema":"elastos.capsule.record/v2", "name":"home", "platform":"*",
@@ -1200,10 +1200,13 @@ mod tests {
                     "release_path":"home.tar.gz", "signer_did":did
                 }),
             );
-            let release = json!({"schema":"elastos.release/v1","version":"0.7.1","channel":"canary",
-                "capsule_records":[record], "source":{"commit":"a".repeat(40),"tree":"b".repeat(40)},
+            let release = crate::capsule_record::with_record_fields(
+                json!({"schema":"elastos.release/v1","version":"0.7.1","channel":"canary",
+                "source":{"commit":"a".repeat(40),"tree":"b".repeat(40)},
                 "released_at":1,"prev_release_cid":null,"installer_sha256":digest(installer),
-                "platforms":{"aarch64-darwin":{"binary":descriptor(binary),"components":descriptor(&components)}}});
+                "platforms":{"aarch64-darwin":{"binary":descriptor(binary),"components":descriptor(&components)}}}),
+                crate::capsule_record::record_release_fields(&key, vec![record]),
+            );
             let fixture = Self {
                 _temporary: temporary,
                 parent,
@@ -1768,10 +1771,16 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(change.as_object().unwrap().clone());
-            crate::capsule_record::signed_record(key, payload)
+            crate::capsule_record::signed_record_v2(key, payload)
         };
         let mut fixture = PublicPublicationFixture::new();
-        fixture.release["capsule_records"] = json!([record(&fixture.key, &fixture.did, json!({}))]);
+        fixture.release = crate::capsule_record::with_record_fields(
+            fixture.release,
+            crate::capsule_record::record_release_fields(
+                &fixture.key,
+                vec![record(&fixture.key, &fixture.did, json!({}))],
+            ),
+        );
         fixture.write_signed();
         assert_eq!(fixture.open().unwrap().artifacts().len(), 4);
 
@@ -1801,12 +1810,24 @@ mod tests {
                 ]),
             ),
         ] {
-            fixture.release["capsule_records"] = records;
+            fixture.release = crate::capsule_record::with_record_fields(
+                fixture.release,
+                crate::capsule_record::record_release_fields(
+                    &fixture.key,
+                    records.as_array().unwrap().clone(),
+                ),
+            );
             fixture.write_signed();
             assert!(fixture.open().is_err(), "{case}");
         }
         // Records belong at the release top level; platform descriptors stay strict.
-        fixture.release["capsule_records"] = json!([record(&fixture.key, &fixture.did, json!({}))]);
+        fixture.release = crate::capsule_record::with_record_fields(
+            fixture.release,
+            crate::capsule_record::record_release_fields(
+                &fixture.key,
+                vec![record(&fixture.key, &fixture.did, json!({}))],
+            ),
+        );
         fixture.release["platforms"]["aarch64-darwin"]["capsule_records"] = json!([]);
         fixture.write_signed();
         let error = fixture.open().err().expect("platform records admitted");

@@ -645,8 +645,8 @@ pub(crate) mod tests {
                 &archive,
             )
             .unwrap();
-            records.push(crate::capsule_record::signed_record(&publisher, serde_json::json!({
-                "schema":crate::capsule_record::SCHEMA, "name":name, "platform":"*",
+            records.push(crate::capsule_record::signed_record_v2(&publisher, serde_json::json!({
+                "schema":crate::capsule_record::SCHEMA_V2, "name":name, "platform":"*",
                 "capsule_version":null, "sha256":sha, "size":archive.len(), "cid":cid,
                 "bundle_cid":crate::stage_cmd::bundle_cid(&folder).unwrap(),
                 "release_path":info.release_path, "signer_did":crate::crypto::encode_signing_key_did(&publisher)
@@ -662,10 +662,12 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::write(home.data.join("components.json"), &components).unwrap();
         let release = signed_release(
-            serde_json::json!({"schema":"elastos.release/v1", "version":"0.7.0", "channel":"stable",
+            crate::capsule_record::with_record_fields(
+                serde_json::json!({"schema":"elastos.release/v1", "version":"0.7.0", "channel":"stable",
             "platforms":{(crate::update::detect_release_platform()):{
-                "binary":descriptor(&std::fs::read(home.data.join("runtime")).unwrap()), "components":descriptor(&components)}},
-            "capsule_records":records}),
+                "binary":descriptor(&std::fs::read(home.data.join("runtime")).unwrap()), "components":descriptor(&components)}}}),
+                crate::capsule_record::record_release_fields(&publisher, records),
+            ),
             "elastos.release.v1",
         );
         let head = signed_release(
@@ -1144,7 +1146,7 @@ pub(crate) mod tests {
         std::fs::write(home.data.join("components.json"), &components).unwrap();
         let did = crate::crypto::encode_signing_key_did(&key);
         let record = crate::capsule_record::CapsuleRecord {
-            schema: crate::capsule_record::SCHEMA.to_string(),
+            schema: crate::capsule_record::SCHEMA_V2.to_string(),
             name: AGENT_HOST.to_string(),
             platform,
             capsule_version: None,
@@ -1164,19 +1166,24 @@ pub(crate) mod tests {
         };
         let binary = std::fs::read(home.data.join("runtime")).unwrap();
         let release = signed_release(
-            serde_json::json!({
-                "schema": "elastos.release/v1",
-                "version": "0.7.0",
-                "channel": "stable",
-                "platforms": { (crate::update::detect_release_platform()): {
-                    "binary": descriptor(&binary),
-                    "components": descriptor(&components)
-                }},
-                "capsule_records": [crate::capsule_record::signed_record(
+            crate::capsule_record::with_record_fields(
+                serde_json::json!({
+                    "schema": "elastos.release/v1",
+                    "version": "0.7.0",
+                    "channel": "stable",
+                    "platforms": { (crate::update::detect_release_platform()): {
+                        "binary": descriptor(&binary),
+                        "components": descriptor(&components)
+                    }}
+                }),
+                crate::capsule_record::record_release_fields(
                     &key,
-                    serde_json::to_value(&record).unwrap(),
-                )]
-            }),
+                    vec![crate::capsule_record::signed_record_v2(
+                        &key,
+                        serde_json::to_value(&record).unwrap(),
+                    )],
+                ),
+            ),
             "elastos.release.v1",
         );
         let head = signed_release(

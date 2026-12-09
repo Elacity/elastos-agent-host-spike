@@ -133,7 +133,12 @@ class HarnessRelease(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.data / 'components.json').read_bytes())
         release = json.loads((self.data / 'ElastOS/SystemServices/Publisher/release.json').read_bytes())
-        records = {record['payload']['name']: record for record in release['payload']['capsule_records']}
+        v1 = release['payload']['capsule_records']
+        v2 = release['payload']['capsule_records_v2']
+        self.assertEqual([r['payload'] for r in v1], [
+            {**{k: v for k, v in r['payload'].items() if k != 'bundle_cid'},
+             'schema': 'elastos.capsule.record/v1'} for r in v2])
+        records = {record['payload']['name']: record for record in v2}
         self.assertEqual(set(records), set(PROVIDERS))
         self.assertEqual(manifest['capsules'], {})
         for name in CANONICAL:
@@ -189,7 +194,7 @@ class HarnessRelease(unittest.TestCase):
             self.assertEqual(manifest['external'][name]['provider_runtime'],
                              self.original['external'][name]['provider_runtime'])
         release = json.loads((self.data / 'ElastOS/SystemServices/Publisher/release.json').read_bytes())
-        records = release['payload']['capsule_records']
+        records = release['payload']['capsule_records_v2']
         self.assertEqual({record['payload']['name'] for record in records}, set(PROVIDERS) - {'chain-provider'})
         self.assertEqual(len(records), len(PROVIDERS) - 1)
         for record in records:
@@ -266,7 +271,7 @@ class HarnessRelease(unittest.TestCase):
                     self.assertEqual(set(manifest['external'][name]['platforms']),
                                      {component_platform})
                 release = json.loads((self.data / 'ElastOS/SystemServices/Publisher/release.json').read_bytes())
-                self.assertEqual(len(release['payload']['capsule_records']), 3)
+                self.assertEqual(len(release['payload']['capsule_records_v2']), 3)
                 self.assert_clean()
 
     def snapshot(self):

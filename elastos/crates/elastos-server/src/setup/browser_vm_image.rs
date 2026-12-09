@@ -1417,7 +1417,7 @@ pub(super) mod tests {
             .strip_prefix("sha256:")
             .unwrap();
         let cid = info.cid.clone().unwrap();
-        let record = crate::capsule_record::signed_record(
+        let record = crate::capsule_record::signed_record_v2(
             &record_key,
             json!({
                 "schema": "elastos.capsule.record/v2",
@@ -1432,7 +1432,13 @@ pub(super) mod tests {
                 "signer_did": crate::crypto::encode_signing_key_did(&record_key),
             }),
         );
-        crate::installed_release::tests::sign_recorded_test_install(data, Some(json!([record])));
+        crate::installed_release::tests::sign_recorded_test_install(
+            data,
+            Some(crate::capsule_record::record_release_fields(
+                &record_key,
+                vec![record],
+            )),
+        );
         install_archive(data, &archive, &info, &platform).unwrap();
         verify_installed(data, &info, &platform).unwrap();
     }

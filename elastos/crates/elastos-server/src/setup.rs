@@ -11295,7 +11295,7 @@ pub(crate) mod tests {
             };
             let record_key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
             let record_did = crate::crypto::encode_signing_key_did(&record_key);
-            let record = crate::capsule_record::signed_record(
+            let record = crate::capsule_record::signed_record_v2(
                 &record_key,
                 serde_json::json!({
                     "schema": "elastos.capsule.record/v2",
@@ -11310,7 +11310,7 @@ pub(crate) mod tests {
                     "signer_did": record_did.clone(),
                 }),
             );
-            let listed = serde_json::json!({"capsule_records": [record]});
+            let listed = crate::capsule_record::record_release_fields(&record_key, vec![record]);
             let records =
                 crate::capsule_record::CapsuleRecords::from_release(&listed, &[record_did])
                     .unwrap()
@@ -11780,7 +11780,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn update_fetches_only_rows_whose_signed_record_changed_and_admits_them_first() {
-        use crate::capsule_record::{signed_record, CapsuleRecords, UpdateRecords};
+        use crate::capsule_record::{signed_record_v2, CapsuleRecords, UpdateRecords};
         use sha2::Digest as _;
         use std::future::Future;
         use std::pin::Pin;
@@ -11836,7 +11836,10 @@ pub(crate) mod tests {
                 "size": row["size"], "cid": row["cid"], "release_path": row["release_path"],
                 "signer_did": did});
             CapsuleRecords::from_release(
-                &serde_json::json!({"capsule_records": [signed_record(&key, payload)]}),
+                &crate::capsule_record::record_release_fields(
+                    &key,
+                    vec![signed_record_v2(&key, payload)],
+                ),
                 std::slice::from_ref(&did),
             )
             .unwrap()
@@ -12041,7 +12044,7 @@ pub(crate) mod tests {
                 "sha256": &row["checksum"].as_str().unwrap()["sha256:".len()..],
                 "size": row["size"], "cid": row["cid"], "release_path": row["release_path"],
                 "signer_did": did});
-            (row, signed_record(&key, payload))
+            (row, signed_record_v2(&key, payload))
         };
         for _ in 0..4 {
             for install_path in ["model-catalog.json", "capsules", "bin"] {
@@ -12057,7 +12060,10 @@ pub(crate) mod tests {
                             "platforms": {"darwin-arm64": tool}}}}))
                 .unwrap();
                 let listed = CapsuleRecords::from_release(
-                    &serde_json::json!({"capsule_records": [first_record, tool_record]}),
+                    &crate::capsule_record::record_release_fields(
+                        &key,
+                        vec![first_record, tool_record],
+                    ),
                     std::slice::from_ref(&did),
                 )
                 .unwrap();
@@ -12794,7 +12800,7 @@ pub(crate) mod tests {
             serde_json::json!(archive_cid.clone());
         let publisher = ed25519_dalek::SigningKey::from_bytes(&[217; 32]);
         let record = |key: &ed25519_dalek::SigningKey, size: usize| {
-            crate::capsule_record::signed_record(
+            crate::capsule_record::signed_record_v2(
                 key,
                 serde_json::json!({"schema":"elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu", "name":"llama-server",
                     "platform":platform, "capsule_version":version,
@@ -12841,7 +12847,7 @@ pub(crate) mod tests {
                 capsule_records
                     .as_array_mut()
                     .unwrap()
-                    .push(crate::capsule_record::signed_record(&publisher, payload));
+                    .push(crate::capsule_record::signed_record_v2(&publisher, payload));
             }
         }
         let mut components = serde_json::to_vec(&components).unwrap();
@@ -12860,7 +12866,13 @@ pub(crate) mod tests {
                 "components":descriptor(&components)
             }}
         });
-        release_payload["capsule_records"] = capsule_records;
+        release_payload = crate::capsule_record::with_record_fields(
+            release_payload,
+            crate::capsule_record::record_release_fields(
+                &publisher,
+                capsule_records.as_array().unwrap().clone(),
+            ),
+        );
         let release = signed_setup_fixture_envelope(release_payload, "elastos.release.v1", 217);
         let head = signed_setup_fixture_envelope(
             serde_json::json!({
@@ -13265,7 +13277,7 @@ pub(crate) mod tests {
             })
         };
         let record_key = ed25519_dalek::SigningKey::from_bytes(&[217; 32]);
-        let effect_record = crate::capsule_record::signed_record(
+        let effect_record = crate::capsule_record::signed_record_v2(
             &record_key,
             serde_json::json!({
                 "schema": "elastos.capsule.record/v2",
@@ -13286,7 +13298,10 @@ pub(crate) mod tests {
                 "binary":descriptor(b"signed fixture runtime"), "components":descriptor(&components)
             }}
         });
-        release_payload["capsule_records"] = serde_json::json!([effect_record]);
+        release_payload = crate::capsule_record::with_record_fields(
+            release_payload,
+            crate::capsule_record::record_release_fields(&record_key, vec![effect_record]),
+        );
         let release = signed_setup_fixture_envelope(
             release_payload,
             "elastos.release.v1",
@@ -14436,10 +14451,10 @@ pub(crate) mod tests {
             "size": component_bytes.len(),
         });
         let did = crate::crypto::encode_signing_key_did(&release_publisher());
-        let record = crate::capsule_record::signed_record(
+        let record = crate::capsule_record::signed_record_v2(
             &release_publisher(),
             serde_json::json!({
-                "schema": crate::capsule_record::SCHEMA,
+                "schema": crate::capsule_record::SCHEMA_V2,
                 "name": name,
                 "platform": platform,
                 "capsule_version": null,
@@ -14451,7 +14466,10 @@ pub(crate) mod tests {
                 "signer_did": did,
             }),
         );
-        release["payload"]["capsule_records"] = serde_json::json!([record]);
+        release["payload"] = crate::capsule_record::with_record_fields(
+            release["payload"].clone(),
+            crate::capsule_record::record_release_fields(&release_publisher(), vec![record]),
+        );
         let release_bytes =
             signed_release_envelope(release["payload"].take(), "elastos.release.v1");
         let head_bytes = signed_release_envelope(

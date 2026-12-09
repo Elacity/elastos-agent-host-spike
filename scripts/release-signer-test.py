@@ -1822,6 +1822,21 @@ class SignerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 S.unixfs_metadata_cid(value)
 
+    def test_release_records_keep_the_v202_shape_and_sign_v2_separately(self):
+        payload = json.loads(RECORD_FIXTURE.read_bytes())["payload"]
+        calls = []
+        def sign(domain, value):
+            calls.append((domain, value))
+            return bytes(64)
+        release = S.parse_json(S.signed_release_bytes({}, (payload,), DID, sign))["payload"]
+        v1 = release["capsule_records"][0]["payload"]
+        self.assertEqual(set(v1), {"schema", "name", "platform", "capsule_version", "sha256",
+                                   "size", "cid", "release_path", "signer_did"})
+        self.assertEqual(v1["schema"], "elastos.capsule.record/v1")
+        self.assertEqual(release["capsule_records_v2"][0]["payload"], payload)
+        self.assertEqual([domain for domain, _ in calls],
+                         ["elastos.capsule.record.v1", "elastos.capsule.record.v2", "elastos.release.v1"])
+
     def test_each_released_archive_is_signed_on_its_own_and_listed_at_the_release_top_level(self):
         if not self.real_helper:
             self.skipTest("folder CID proof needs the built bundle-cid binary")
@@ -1841,7 +1856,7 @@ class SignerTests(unittest.TestCase):
                     "capsule_version": None, "sha256": files[name]["sha256"], "size": files[name]["size"],
                     "cid": files[name]["cid"], "bundle_cid": bundle_for(name), "release_path": name, "signer_did": DID}
         platform = {"localhost-provider-capsule-metadata.tar.gz": "*", "localhost-provider-linux-amd64": "linux-amd64"}
-        records = release["capsule_records"]
+        records = release["capsule_records_v2"]
         self.assertEqual([record["payload"] for record in records], [expected(name) for name in sorted(platform)])
         for name in platform:
             self.assertNotEqual(bundle_for(name), files[name]["cid"])
@@ -1849,11 +1864,16 @@ class SignerTests(unittest.TestCase):
             self.assertTrue(bundle_for(name).startswith("bafybei"))
         self.assertEqual({record["signer_did"] for record in records}, {DID})
         signed = [call[1] for call in backend.calls if isinstance(call, tuple) and call[0] == "sign"]
-        record_digests = [hashlib.sha256(b"elastos.capsule.record.v1\0" + S.json_bytes(record["payload"])).digest()
+        record_digests = [hashlib.sha256(b"elastos.capsule.record.v2\0" + S.json_bytes(record["payload"])).digest()
                           for record in records]
         # Each record has its own signature, made before the release that lists it.
-        self.assertEqual(signed[:2], record_digests)
-        self.assertEqual(len(signed), 4)
+        legacy = release["capsule_records"]
+        self.assertEqual([record["payload"] for record in legacy],
+                         [S.v1_capsule_record_payload(record["payload"]) for record in records])
+        legacy_digests = [hashlib.sha256(b"elastos.capsule.record.v1\0" + S.json_bytes(record["payload"])).digest()
+                          for record in legacy]
+        self.assertEqual(signed[:4], legacy_digests + record_digests)
+        self.assertEqual(len(signed), 2 * len(records) + 2)
         self.assertEqual(set(release["platforms"]["x86_64-linux"]), {"binary", "components"})
 
     def test_unchanged_capsule_keeps_byte_identical_record_across_releases(self):
@@ -1864,7 +1884,8 @@ class SignerTests(unittest.TestCase):
         def records(components, version):
             payloads = S.capsule_record_payloads(components, DID, version)
             release = S.parse_json(S.signed_release_bytes({"version": version}, payloads, DID, sign))
-            return [S.json_bytes(record) for record in release["payload"]["capsule_records"]]
+            return [[S.json_bytes(record) for record in release["payload"][field]]
+                    for field in ("capsule_records", "capsule_records_v2")]
         first, second = records(bound, "1.2.3"), records(bound, "1.2.4")
         self.assertEqual(first, second)
         changed = copy.deepcopy(bound)
@@ -1873,8 +1894,9 @@ class SignerTests(unittest.TestCase):
             checksum="sha256:" + S.sha256(data), size=len(data), cid=S.raw_cid(data))
         third = records(changed, "1.2.4")
         # Sorted by release path: metadata archive first, then the provider binary.
-        self.assertEqual(third[0], first[0])
-        self.assertNotEqual(third[1], first[1])
+        for index in range(2):
+            self.assertEqual(third[index][0], first[index][0])
+            self.assertNotEqual(third[index][1], first[index][1])
 
     def test_capsule_records_refuse_rows_a_home_could_not_verify(self):
         self.current_shape()
@@ -1899,6 +1921,26 @@ class SignerTests(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 S.capsule_record_payloads(components, DID, "1.2.3")
 
+    def test_current_component_records_fit_one_release_chunk(self):
+        components = S.parse_json((SOURCE.parent.parent / "components.json").read_bytes())
+        # Full-length fixture CIDs and the largest u64 size conservatively model
+        # the current template's rows without fetching or signing release artifacts.
+        for component in components["external"].values():
+            for entry in (component, component.get("capsule_metadata", {})):
+                for row in entry.get("platforms", {}).values():
+                    if row.get("release_path"):
+                        row.update(checksum="sha256:" + "a" * 64, size=2**64 - 1,
+                                   cid=S.raw_cid(b"archive"), bundle_cid=S.raw_cid(b"folder"))
+        payloads = S.capsule_record_payloads(components, DID, "0.0.0-size-fixture")
+        descriptor = {"cid": S.raw_cid(b"fixture"), "sha256": "a" * 64, "size": 2**64 - 1}
+        release = {**self.manifest["release"], "platforms": {
+            platform: {"binary": descriptor, "components": descriptor}
+            for platform in ("x86_64-linux", "aarch64-linux", "aarch64-darwin")}}
+        encoded = S.signed_release_bytes(release, payloads, DID, lambda domain, value: bytes(64))
+        self.assertLess(len(encoded), S.MAX_RELEASE_METADATA)
+        print(f"current template: {len(payloads)} record pairs, {len(encoded)} release bytes, "
+              f"{S.MAX_RELEASE_METADATA - len(encoded)} bytes of chunk margin")
+
     def test_records_beyond_one_chunk_are_refused_before_key_use(self):
         def payload(index):
             data = str(index).encode()
@@ -1908,11 +1950,11 @@ class SignerTests(unittest.TestCase):
                     "release_path": f"content-block-graph-provider-{index:03}-capsule-metadata.tar.gz",
                     "signer_did": DID}
         release = S.json_bytes(self.manifest["release"])
-        # 0.8.0-alpha.14 published 123 distinct archives; records leave room for twice that.
-        fits = S.Prepared(DID, (), release, 2, None, tuple(payload(index) for index in range(250)))
+        # Paired records leave room beyond the current three-platform archive count.
+        fits = S.Prepared(DID, (), release, 2, None, tuple(payload(index) for index in range(180)))
         self.assertIn("release.json", dict(S.sign_publication(fits, FakeBackend())))
         backend = FakeBackend()
-        too_many = S.Prepared(DID, (), release, 2, None, tuple(payload(index) for index in range(450)))
+        too_many = S.Prepared(DID, (), release, 2, None, tuple(payload(index) for index in range(220)))
         with self.assertRaisesRegex(ValueError, "single-chunk release metadata required"):
             S.sign_publication(too_many, backend)
         self.assertEqual(backend.calls, [])
@@ -2383,9 +2425,27 @@ class CapsuleRecordTests(unittest.TestCase):
         backend = FakeBackend()
         backend.public = did_public(did)
         backend.signature = bytes.fromhex(envelope["signature"])
-        self.assertEqual(S.signed_envelope(S.CAPSULE_RECORD_DOMAIN, payload, did, backend), fixture)
-        digest = hashlib.sha256(b"elastos.capsule.record.v1\0" + S.json_bytes(payload)).digest()
+        self.assertEqual(S.signed_envelope(S.CAPSULE_RECORD_V2_DOMAIN, payload, did, backend), fixture)
+        digest = hashlib.sha256(b"elastos.capsule.record.v2\0" + S.json_bytes(payload)).digest()
         self.assertEqual(backend.calls, [("sign", digest), ("verify", digest, backend.signature)])
+
+    def test_paired_runtime_fixture_matches_signed_release_bytes(self):
+        fixture = RECORD_FIXTURE.with_name("capsule-record-release.json").read_bytes()
+        release = S.parse_json(fixture)
+        did = release["signer_did"]
+        v1, v2 = (release["payload"][key][0] for key in ("capsule_records", "capsule_records_v2"))
+        self.assertEqual(v2, S.parse_json(RECORD_FIXTURE.read_bytes()))
+        signatures = {
+            S.CAPSULE_RECORD_DOMAIN: (v1["payload"], v1["signature"]),
+            S.CAPSULE_RECORD_V2_DOMAIN: (v2["payload"], v2["signature"]),
+            "elastos.release.v1": (release["payload"], release["signature"]),
+        }
+        def sign(domain, payload):
+            expected, signature = signatures[domain]
+            self.assertEqual(payload, expected)
+            return bytes.fromhex(signature)
+        self.assertEqual(S.signed_release_bytes({"schema":"elastos.release/v1"},
+                         (v2["payload"],), did, sign), fixture)
 
     def bundle_cid_binary(self):
         helper = real_bundle_cid_binary(cleanup=self.addCleanup)
