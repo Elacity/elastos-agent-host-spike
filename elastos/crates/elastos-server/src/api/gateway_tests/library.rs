@@ -15223,7 +15223,12 @@ mod route_17_two_person_purchases {
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
         let latest = crate::protected_content_runtime::latest_custody_resume_offset_secs();
-        let (wall, open_at, closed_at) = route_17_resume_readings(latest.saturating_add(1));
+        let wall = crate::auth::now_ts();
+        // Drive the refused resume on a synthetic clock beyond the nodes'
+        // skew allowance. This reading is only for the refusal, one second
+        // past the last fitting second of the pending open.
+        let closed_at = wall + 12;
+        let open_at = closed_at.saturating_sub(latest + 1);
         let (pending, pending_reads) = route_17_open_on(&fixture, &[open_at, wall]).await;
         assert_eq!(
             pending_reads, 2,
@@ -15251,11 +15256,26 @@ mod route_17_two_person_purchases {
         );
 
         fixture.wallet.release_rights_signatures();
-        let (opened, _) = route_17_open_on(&fixture, &[closed_at, closed_at]).await;
+        // The refusal above finished the simulated resume. The next request
+        // is a new open: let it start its own window alongside the real
+        // provider clocks, even if the previous steps took time.
+        route_17_fresh_availability_receipt();
+        let _clock = crate::test_clock::arm_steps(&[crate::test_clock::Reading::Live]);
+        let opened = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         assert_eq!(opened["status"], "ok", "{opened}");
+        let open_at = crate::test_clock::observed(0).expect("first reading starts the open");
+        let release_at = crate::test_clock::observed(2)
+            .expect("third reading starts the release")
+            .max(open_at);
         assert_eq!(
             opened["data"]["expires_at"].as_u64(),
-            Some(closed_at.saturating_add(
+            Some(release_at.saturating_add(
                 crate::protected_content_runtime::RELEASE_CONTRIBUTION_WINDOW_SECS
             )),
             "{opened}"

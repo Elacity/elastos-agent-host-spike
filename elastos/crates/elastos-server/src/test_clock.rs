@@ -39,6 +39,7 @@ impl Reading {
 struct Script {
     /// Readings in order. The last one repeats for every later read.
     steps: [Reading; 4],
+    observed: [u64; 4],
     len: u8,
     reads: u64,
 }
@@ -74,6 +75,7 @@ pub(crate) fn arm_steps(steps: &[Reading]) -> ClockGuard {
     SCRIPT.with(|slot| {
         slot.set(Some(Script {
             steps: stored,
+            observed: [0; 4],
             len: u8::try_from(steps.len()).expect("step count fits"),
             reads: 0,
         }));
@@ -90,6 +92,12 @@ pub(crate) fn next() -> Option<u64> {
     SCRIPT.with(|slot| {
         let mut script = slot.get()?;
         let value = script.steps[step_index(&script)].value();
+        if let Some(observed) = usize::try_from(script.reads)
+            .ok()
+            .and_then(|index| script.observed.get_mut(index))
+        {
+            *observed = value;
+        }
         script.reads += 1;
         slot.set(Some(script));
         Some(value)
@@ -114,4 +122,16 @@ pub(crate) fn set_next(value: u64) {
 /// Number of clock reads served by the armed script.
 pub(crate) fn reads() -> u64 {
     SCRIPT.with(|slot| slot.get().map_or(0, |script| script.reads))
+}
+
+/// Return one of the first four readings without consuming a clock step.
+#[cfg(unix)]
+pub(crate) fn observed(index: usize) -> Option<u64> {
+    SCRIPT.with(|slot| {
+        let script = slot.get()?;
+        if u64::try_from(index).ok()? >= script.reads {
+            return None;
+        }
+        script.observed.get(index).copied()
+    })
 }
