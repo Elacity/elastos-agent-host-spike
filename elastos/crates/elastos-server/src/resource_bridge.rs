@@ -3114,6 +3114,28 @@ async fn dispatch_admitted_effect(
         return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
     }
 
+    // The parent owns principal storage in a managed Home. The scoped,
+    // authorized path above handles protected reads and writes.
+    if dispatch.scheme == "localhost"
+        && matches!(
+            elastos_common::localhost::parse_localhost_uri(&dispatch.resource),
+            Some(("Users" | "UsersAI", _))
+        )
+        && principal_data_dir(bridge_ctx.data_dir.as_deref()).as_deref()
+            != bridge_ctx.data_dir.as_deref()
+    {
+        return finish_component_invoke(
+            bridge_ctx,
+            audit_id,
+            &dispatch,
+            "error",
+            resource_error_response(
+                "principal_root_protection_required",
+                "Managed Home principal paths require an operation supported by protected parent storage",
+            ),
+        );
+    }
+
     if dispatch.scheme == "model" {
         if let Some(refusal) = model_budget_refusal(bridge_ctx) {
             return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal);
@@ -9767,6 +9789,82 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert!(!rooted_localhost_fs_path(child.path(), &uri)
+            .unwrap()
+            .exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_home_principal_operations_stay_off_child_provider() {
+        let parent = tempfile::tempdir().unwrap();
+        let child = tempfile::tempdir().unwrap();
+        let principal = "person:local:legacy-documents-reader";
+        crate::auth::store_test_human_principal(parent.path(), principal);
+        let root =
+            crate::auth::principal_stored_localhost_root(Some(parent.path()), principal).unwrap();
+        let uri = format!("{root}/Documents/legacy.md");
+        let alias = "localhost://Users/self/Documents/legacy.md";
+        let path = rooted_localhost_fs_path(parent.path(), &uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let plaintext = b"# Legacy Documents";
+        std::fs::write(&path, plaintext).unwrap();
+
+        let _auth_dir = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(principal.into());
+        ctx.data_dir = Some(child.path().into());
+        ctx.manifest_capabilities = any_action(vec![
+            alias.into(),
+            "localhost://Users/self/Documents".into(),
+        ]);
+        let child_provider = Arc::new(CapturingProvider::default());
+        crate::provider_claims::replace_builtin(
+            &ctx.provider_registry,
+            "test",
+            child_provider.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut replies = Vec::new();
+        for operation in ["read", "write", "stat", "list", "delete"] {
+            let (alias, uri) = if operation == "list" {
+                (
+                    "localhost://Users/self/Documents",
+                    format!("{root}/Documents"),
+                )
+            } else {
+                (alias, uri.clone())
+            };
+            let action = provider_operation_action("localhost", operation).unwrap();
+            let token = bridge_token(&ctx, &uri, action);
+            let body = if operation == "write" {
+                serde_json::json!({"content": [42], "append": false})
+            } else {
+                serde_json::json!({})
+            };
+            let response = authorize_and_dispatch_resource_invoke(
+                &serde_json::json!({
+                    "uri": alias,
+                    "operation": operation,
+                    "token": token,
+                    "body": body,
+                }),
+                &ctx,
+            )
+            .await;
+            replies.push((operation, response));
+        }
+        let child_requests = child_provider.requests().await;
+        assert!(
+            child_requests.is_empty()
+                && replies.iter().all(|(_, response)| {
+                    response["code"] == "principal_root_protection_required"
+                }),
+            "replies: {replies:?}; child provider requests: {child_requests:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), plaintext);
         assert!(!rooted_localhost_fs_path(child.path(), &uri)
             .unwrap()
             .exists());
