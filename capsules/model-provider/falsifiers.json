@@ -545,7 +545,7 @@
       "expect": "caught",
       "edits": [
         {
-          "file": "../../capsules/model-provider/src/local_memory.rs",
+          "file": "../../elastos/crates/elastos-common/src/local_engine.rs",
           "old": "    live.checked_add(cached_prefix)",
           "new": "    Some(live.wrapping_add(cached_prefix))"
         }
@@ -567,7 +567,7 @@
         }
       ],
       "tests": [
-        "local_llama::tests::idle_engine_is_released_and_next_request_restarts_it"
+        "local_llama::tests::s3_l_idle_releases_at_60_seconds_and_a_new_run_cancels_it"
       ]
     },
     {
@@ -578,12 +578,12 @@
       "edits": [
         {
           "file": "../../capsules/model-provider/src/local_llama.rs",
-          "old": "            // A run that started meanwhile keeps its engine.\n            let Ok(_permit) = execution.try_acquire() else {\n                return;\n            };",
-          "new": "            // A run that started meanwhile keeps its engine.\n            let _permit = execution.try_acquire();"
+          "old": "            let Ok(_permit) = execution.try_acquire() else {\n                return;\n            };",
+          "new": "            let _permit = execution.try_acquire();"
         }
       ],
       "tests": [
-        "local_llama::tests::idle_engine_is_released_and_next_request_restarts_it"
+        "local_llama::tests::idle_release_skips_when_run_permit_is_held"
       ]
     },
     {
@@ -599,7 +599,7 @@
         }
       ],
       "tests": [
-        "local_llama::tests::idle_engine_is_released_and_next_request_restarts_it"
+        "local_llama::tests::s3_l_idle_releases_at_60_seconds_and_a_new_run_cancels_it"
       ]
     },
     {
@@ -705,9 +705,9 @@
       "expect": "caught",
       "edits": [
         {
-          "file": "../../capsules/model-provider/src/local_llama.rs",
-          "old": "        \"--cache-ram\".into(),\n        \"0\".into(),",
-          "new": "        \"--cache-ram\".into(),\n        \"512\".into(),"
+          "file": "../../elastos/crates/elastos-common/src/local_engine.rs",
+          "old": "            \"--cache-ram\".into(),\n            \"0\".into(),",
+          "new": "            \"--cache-ram\".into(),\n            \"512\".into(),"
         }
       ],
       "tests": [

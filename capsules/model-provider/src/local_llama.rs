@@ -992,7 +992,82 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(!engines.retains_artifacts().await);
+        let next = engines.begin_run().await.unwrap();
+        warm(&engines).await;
+        drop(next);
+        engines.cancel_idle_release();
         broker.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_release_skips_when_run_permit_is_held() {
+        let (_root, engines, mut reasons, broker) = broker(true).await;
+        warm(&engines).await;
+        tokio::time::pause();
+        let run = engines.begin_run().await.unwrap();
+        engines.schedule_idle_release();
+        let idle = engines.idle_release.lock().unwrap().take().unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), idle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reasons.try_recv().is_err());
+        assert!(engines.retains_artifacts().await);
+        drop(run);
+        engines.cancel_idle_release();
+        broker.abort();
+    }
+
+    #[test]
+    fn engine_argument_vector_is_exact() {
+        use elastos_common::local_engine::{Settings, BATCH_SIZE, UBATCH_SIZE};
+        use std::{ffi::OsString, path::Path};
+
+        let settings = Settings {
+            context_size: 4096,
+            parallel: 1,
+            threads: 1,
+            batch_threads: 1,
+            gpu_layers: 99,
+            health_timeout_ms: 1000,
+            shutdown_timeout_ms: 1000,
+            enable_thinking: false,
+        };
+        let expected: Vec<OsString> = [
+            "-m",
+            "model.gguf",
+            "--host",
+            "engine.sock",
+            "--ctx-size",
+            "4096",
+            "--no-context-shift",
+            "--parallel",
+            "1",
+            "--batch-size",
+            &BATCH_SIZE.to_string(),
+            "--ubatch-size",
+            &UBATCH_SIZE.to_string(),
+            "--cache-ram",
+            "0",
+            "--threads",
+            "1",
+            "--threads-batch",
+            "1",
+            "--gpu-layers",
+            "99",
+            "--alias",
+            "alias",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(
+            settings.arguments(Path::new("model.gguf"), Path::new("engine.sock"), "alias"),
+            expected
+        );
     }
 
     #[tokio::test]
