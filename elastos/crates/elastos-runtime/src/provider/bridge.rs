@@ -6632,13 +6632,17 @@ int main(void) {
             .unwrap();
         let owner = bridge.model_owner.get().unwrap();
         let (socket, generation) = owner.ensure(&sockets["a"]).await.unwrap();
-        std::fs::write(
+        let engine = Path::new(
             config.extra["offers"][0]["adapter"]["engine"]["path"]
                 .as_str()
                 .unwrap(),
-            b"drift",
-        )
-        .unwrap();
+        );
+        // Replace the configured path without writing to the running executable's inode.
+        let replacement = engine.with_extension("drift");
+        let permissions = std::fs::metadata(engine).unwrap().permissions();
+        std::fs::write(&replacement, b"drift").unwrap();
+        std::fs::set_permissions(&replacement, permissions).unwrap();
+        std::fs::rename(&replacement, engine).unwrap();
         let mut update = config.clone();
         update.extra["runtime_hosted_socket"] = accepted.extra["runtime_hosted_socket"].clone();
         let mut second = update.extra["offers"][1].clone();
