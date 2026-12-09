@@ -25,6 +25,7 @@ function controller({consent=async()=>({status:'granted'}),effect=async()=>({sta
  let recoveryAction,pendingEffect,permissionStatus='granted',currentPhase='checking',effectPhase='ownership',deadline;
  let addingAccount=false,connectionPage,walletChanged=false,proofAccount=${JSON.stringify(session)};
  ${source.match(/^const addressLinked = .*$/m)?.[0] || ''}
+ ${source.match(/^function clearAddResult\(\) .*$/m)?.[0] || ''}
  const CONNECTOR_ID='wallet-walletconnect',frameHomeToken='fixture',requestOutcomes=new Map();
  const readText=value=>value;
  const shellHeaders=()=>({});
@@ -44,7 +45,7 @@ function controller({consent=async()=>({status:'granted'}),effect=async()=>({sta
  globalThis.setRequest=()=>{activeRequest={request_id:'fixture',status:'pending',address:'${address}',chain_namespace:'eip155:8453',intent:'browser_personal_sign',proof_type:'siwe',connector_id:'wallet-walletconnect',capsule_id:'browser',requesting_origin:'https://example.test',reason:'Test message',expires_at:1800000900};};
  globalThis.refresh=refreshWalletState;
  globalThis.check=checkConnection;
- globalThis.setup=state=>{if(state.session)connectionState={session:state.session};if(state.accounts)linkedAccounts=state.accounts;if(state.proofAccount)proofAccount=state.proofAccount;if('outcome' in state)outcome=state.outcome;if('addingAccount' in state)addingAccount=state.addingAccount;if(state.walletChanged)walletChanged=true;if('hostEffectInFlight' in state)hostEffectInFlight=state.hostEffectInFlight;};
+ globalThis.setup=state=>{if(state.session)connectionState={session:state.session};if(state.accounts)linkedAccounts=state.accounts;if(state.proofAccount)proofAccount=state.proofAccount;if('outcome' in state)outcome=state.outcome;if('addingAccount' in state)addingAccount=state.addingAccount;if('connectionPage' in state)connectionPage=state.connectionPage;if(state.walletChanged)walletChanged=true;if('hostEffectInFlight' in state)hostEffectInFlight=state.hostEffectInFlight;};
  globalThis.paint=draw;
  globalThis.snapshot=()=>({connectionState,linkedAccounts,outcome,hostEffectInFlight,homeReadFailed,addingAccount,connectionPage});
  globalThis.stop=()=>{++actionEpoch;connectionState={removed:true};outcome='link-cancelled';hostEffectInFlight=false;};
@@ -208,6 +209,23 @@ for(const poll of ['refresh','check','check-during-effect'])test(`${poll} clears
  await c[poll==='check-during-effect'?'check':poll]();assert.equal(c.snapshot().outcome,undefined);if(poll!=='check-during-effect')assert.equal(c.paints.at(-1).stage,'saved-unlinked');
 });
 
+// Gemini wclinkedr3fix: an already-linked result must not outlive the Home account read that drops the address.
+for(const poll of ['refresh','check','check-during-effect'])test(`${poll} clears an already-linked outcome after account removal`,async()=>{
+ const c=controller({status:async()=>({session,permission:{status:'granted'}}),read:async()=>({accounts:[]})});
+ c.setup({session,accounts:[account],outcome:'account-already-linked',addingAccount:true,connectionPage:'adding-account'});
+ if(poll==='check-during-effect')c.setup({accounts:[],hostEffectInFlight:true});
+ await c[poll==='check-during-effect'?'check':poll]();
+ const state=c.snapshot();assert.equal(state.outcome,undefined);assert.equal(state.addingAccount,false);assert.equal(state.connectionPage,undefined);
+ if(poll!=='check-during-effect')assert.equal(c.paints.at(-1).stage,'saved-unlinked');
+});
+
+for(const poll of ['refresh','check'])test(`${poll} keeps an already-linked outcome while the address is still linked`,async()=>{
+ const c=controller({status:async()=>({session,permission:{status:'granted'}}),read:async()=>({accounts:[account]})});
+ c.setup({session,accounts:[account],outcome:'account-already-linked',addingAccount:true,connectionPage:'adding-account'});
+ await c[poll]();
+ const state=c.snapshot();assert.equal(state.outcome,'account-already-linked');assert.equal(state.addingAccount,true);assert.equal(state.connectionPage,'adding-account');
+});
+
 for(const change of ['selection','removal'])test(`already-linked rechecks ${change} after the connector result`,async()=>{
  const entered=gate(),release=gate();
  const c=controller({effect:async()=>({status:'already-linked'}),read:async()=>{entered.resolve();await release.promise;return {accounts:change==='selection'?[account]:[]};}});
@@ -295,7 +313,7 @@ for(const engine of ['chromium','webkit'])for(const race of ['removal','selectio
  await page.goto(fixture.origin);frame=page.frames().find(f=>f.url().includes('/apps/wallet-walletconnect/'));
  const state=name=>frame.locator(`main[data-state="${name}"]`).waitFor();
  const click=action=>frame.locator(`[data-action="${action}"]`).click();
- const pair=async()=>{await state('qr-shown');await click('copy-link');await page.waitForFunction(()=>window.copied.startsWith('wc:'));await peer.pair(await page.evaluate(()=>window.copied));};
+ const pair=async()=>{await state('qr-shown');await page.evaluate(()=>{window.copied='';});await click('copy-link');await page.waitForFunction(()=>window.copied.startsWith('wc:'));await peer.pair(await page.evaluate(()=>window.copied));};
  await state('internet-ready');await click('connect');await pair();await state('linked');
  const accountA={...fixture.state.accounts[0]};
  await click('add-account');await state('add-account');
@@ -320,10 +338,12 @@ for(const engine of ['chromium','webkit'])for(const race of ['removal','selectio
   const capture=()=>{const main=document.querySelector('main[data-state]');if(main)window.racePaints.push(main.dataset.state);};
   new MutationObserver(capture).observe(document.querySelector('#wallet-window'),{subtree:true,childList:true,attributes:true});
  });
- await click('connect');await pair();await entered.promise;
+ // The add-account screen's primary action is start-over (wallet-connection-screens.mjs); it has no connect button.
+ await click('start-over');await pair();await entered.promise;
  if(race==='selection'){
   await peer.changeAccount(1);
-  await frame.getByText(peer.address.slice(0,6)+'…'+peer.address.slice(-4),{exact:true}).first().waitFor();
+  // The account read is still held here, so the window says the wallet changed rather than showing the new address.
+  await frame.getByText('Your wallet is using a different account.',{exact:true}).waitFor();
  }
  release.resolve();await state(race==='removal'?'saved-unlinked':'account-changed');
  await page.waitForLoadState('networkidle');

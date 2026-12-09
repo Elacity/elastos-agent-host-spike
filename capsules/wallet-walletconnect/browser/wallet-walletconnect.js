@@ -4,6 +4,8 @@ import {connectionView,reduceSummary,mountConnection, captureConnectionPresentat
 import {windowPresentation, walletConnectView, errorStage, baseActions, signableRequest, connectorId, sameAccount, sessionLinked} from './walletconnect-window-state.mjs';
 import {createHomeClipboardClient} from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 
+// A Home account read that no longer lists the address ends an already-linked result (Gemini wclinkedr3 #2).
+function clearAddResult() {outcome=undefined;addingAccount=false;connectionPage=undefined;}
 const addressLinked = (session, accounts) => Boolean(session?.address && accounts.some(account => (account.chain_namespace === 'eip155' || account.chain_namespace?.startsWith('eip155:')) && sameAccount(account.address, session.address)));
 const CONNECTOR_ID = connectorId;
 const root = document.querySelector('#wallet-window');
@@ -222,6 +224,7 @@ async function checkConnection() {
     if (current.permissionFresh !== false && saved && pendingEffect === saved && (!saved.requestId || !Number.isFinite(saved.expiresAt) || saved.expiresAt <= Date.now() || current.permission.request?.id !== saved.requestId || !['requested','granted'].includes(permissionStatus))) pendingEffect=undefined;
     connectionState=current;
     if (outcome === 'linked' && !sessionLinked(connectionState?.session, linkedAccounts)) outcome=undefined;
+    if (outcome === 'account-already-linked' && !addressLinked(connectionState?.session, linkedAccounts)) clearAddResult();
     if (previousPermission !== permissionStatus && !activeRequest) outcome=undefined;
     if (previousPermission !== permissionStatus && permissionStatus === 'granted' && activeRequest?.request_id !== dispatchedRequestId && !hostEffectInFlight) {outcome=undefined;activeRequest=undefined;}
     if(!hostEffectInFlight)await refreshWalletState();draw();
@@ -254,6 +257,7 @@ async function refreshWalletState() {
       if (revision !== walletStateRevision) return walletStatePromise;
       linkedAccounts=Array.isArray(accountSummary?.accounts) ? accountSummary.accounts : [];
       if (outcome === 'linked' && !sessionLinked(connectionState?.session, linkedAccounts)) outcome=undefined;
+      if (outcome === 'account-already-linked' && !addressLinked(connectionState?.session, linkedAccounts)) clearAddResult();
       requests=(Array.isArray(requestSummary?.approval_requests) ? requestSummary.approval_requests : []).filter(signableRequest).map(row=>({...row,capsule_id:readText(row.capsule_id)}));
       if (selectedId && !requests.some(row=>row.request_id===selectedId)) selectedId=undefined;
       if(activeRequest&&!hostEffectInFlight&&!outcome&&activeRequest.request_id!==dispatchedRequestId&&!requests.some(row=>row.request_id===activeRequest.request_id))activeRequest=undefined;
