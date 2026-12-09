@@ -126,7 +126,7 @@ USER custody
 # no longer forces every dependency to redownload and recompile from zero.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,uid=10001,gid=10001 \
     --mount=type=cache,target=/src/target-build,uid=10001,gid=10001 \
-    cd elastos && cargo build --release -p elastos-server
+    cd elastos && cargo build --release -p elastos-server && cargo build --release -p elastos-bundle-identity --bin bundle-cid
 RUN --mount=type=cache,target=/usr/local/cargo/registry,uid=10001,gid=10001 \
     --mount=type=cache,target=/src/target-build,uid=10001,gid=10001 \
     cargo build --release --manifest-path capsules/custody-provider/Cargo.toml
@@ -243,7 +243,8 @@ esac
 runtime_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' /src/elastos/Cargo.toml | head -n 1)"
 [ -n "${runtime_version}" ] || { echo "FAIL: no workspace version in /src/elastos/Cargo.toml" >&2; exit 1; }
 python3 -I /src/deploy/custody-host/sign-harness-release.py \
-    --data-root "${data_root}" --platform "${release_platform}" --version "${runtime_version}"
+    --data-root "${data_root}" --platform "${release_platform}" --version "${runtime_version}" \
+    --bundle-cid-bin /src/elastos/target/release/bundle-cid
 EOF
 
 # Runtime stage: no Rust toolchain, no source tree, no target dirs, and no

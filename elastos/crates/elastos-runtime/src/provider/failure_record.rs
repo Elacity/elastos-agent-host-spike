@@ -82,12 +82,13 @@ pub(super) fn start(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
     checked: super::CheckedDirectory<'_>,
-    executable: &CheckedExecutable,
+    executable: (&CheckedExecutable, PreparedExecutable),
     args: &[&CStr],
     stdin_read: Option<i32>,
     stdout_write: Option<i32>,
 ) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
-    let (prepared, verified) = prepare(provider, admitted, checked, executable)?;
+    let (executable, verified) = executable;
+    let (prepared, verified) = prepare(provider, admitted, checked, executable, Some(verified))?;
     let _hold_verified = verified;
     with_launch_fd(_hold_verified.fd(), || {
         launch(
@@ -108,6 +109,7 @@ fn prepare(
     admitted: &AdmittedRights,
     checked: super::CheckedDirectory<'_>,
     executable: &CheckedExecutable,
+    verified: Option<PreparedExecutable>,
 ) -> Result<(preexec_installer::Prepared, PreparedExecutable), LaunchError> {
     // The NUL check is the before-fork reason this row names. It runs before
     // the executable check, which refuses a path that cannot be opened.
@@ -116,9 +118,12 @@ fn prepare(
             "landlock probe refused: PROVIDER_EXECUTABLE path contains NUL".into(),
         )
     })?;
-    let verified = executable
-        .verify_at_spawn()
-        .map_err(LaunchError::BeforeFork)?;
+    let verified = match verified {
+        Some(verified) => verified,
+        None => executable
+            .verify_at_spawn()
+            .map_err(LaunchError::BeforeFork)?,
+    };
     let (dev, ino, held) = directory_identity(checked.path).map_err(LaunchError::BeforeFork)?;
     if dev != checked.dev || ino != checked.ino {
         return Err(LaunchError::BeforeFork(
@@ -218,7 +223,7 @@ pub(super) fn start_generic(
     stdout: OwnedFd,
 ) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
     let executable = executable.require_private_copy();
-    let (prepared, verified) = prepare(provider, admitted, checked, &executable)?;
+    let (prepared, verified) = prepare(provider, admitted, checked, &executable, None)?;
     let launcher = LAUNCHER
         .get_or_init(|| {
             let (sender, jobs) = std::sync::mpsc::channel();
@@ -923,6 +928,34 @@ fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn start(
+        provider: RuntimeProviderId,
+        admitted: &AdmittedRights,
+        checked: super::super::CheckedDirectory<'_>,
+        executable: &CheckedExecutable,
+        args: &[&CStr],
+        stdin_read: Option<i32>,
+        stdout_write: Option<i32>,
+    ) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
+        CString::new(executable.path().as_os_str().as_bytes()).map_err(|_| {
+            LaunchError::BeforeFork(
+                "landlock probe refused: PROVIDER_EXECUTABLE path contains NUL".into(),
+            )
+        })?;
+        let verified = executable
+            .verify_at_spawn()
+            .map_err(LaunchError::BeforeFork)?;
+        super::start(
+            provider,
+            admitted,
+            checked,
+            (executable, verified),
+            args,
+            stdin_read,
+            stdout_write,
+        )
+    }
+
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
 
@@ -936,7 +969,7 @@ mod tests {
         let spec = fixture.spec();
         let executable = spec.executable.require_private_copy();
         let (prepared, verified) =
-            prepare(spec.provider, &spec.admitted, spec.root, &executable).unwrap();
+            prepare(spec.provider, &spec.admitted, spec.root, &executable, None).unwrap();
         let (sender, jobs) = mpsc::channel();
         let (tid_sender, tid_receiver) = mpsc::sync_channel(1);
         let caller_tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
@@ -1000,7 +1033,7 @@ mod tests {
         let executable = spec.executable.require_private_copy();
         let expected = Sha256::digest(std::fs::read(executable.path()).unwrap());
         let (prepared, verified) =
-            prepare(spec.provider, &spec.admitted, spec.root, &executable).unwrap();
+            prepare(spec.provider, &spec.admitted, spec.root, &executable, None).unwrap();
         std::fs::write(executable.path(), b"planted replacement").unwrap();
         let (sender, jobs) = std::sync::mpsc::channel();
         let launcher = std::thread::spawn(move || launcher_loop(jobs));
@@ -1111,7 +1144,7 @@ mod tests {
         let spec = fixture.spec();
         let executable = spec.executable.require_private_copy();
         let (mut prepared, verified) =
-            prepare(spec.provider, &spec.admitted, spec.root, &executable).unwrap();
+            prepare(spec.provider, &spec.admitted, spec.root, &executable, None).unwrap();
         prepared.drop_held_for_test(0);
         let (sender, jobs) = std::sync::mpsc::channel();
         let launcher = std::thread::spawn(move || launcher_loop(jobs));

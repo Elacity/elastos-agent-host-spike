@@ -3,7 +3,8 @@
 import argparse
 import base64
 import errno
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+import importlib.util
 import hashlib
 import itertools
 import json
@@ -51,12 +52,21 @@ def private_json(path, value=None):
             output.write(encoded)
         os.replace(temporary, path)
         return value
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    with os.fdopen(fd, "rb") as source:
-        metadata = os.fstat(source.fileno())
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_nlink != 1 or metadata.st_mode & 0o777 != 0o600:
-            raise RuntimeError("finite journey control ownership differs")
-        encoded = source.read(65537)
+    for _ in range(4):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as source:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o777 != 0o600:
+                raise RuntimeError("finite journey control ownership differs")
+            # Atomic replacement unlinks the opened inode; read the current file.
+            if metadata.st_nlink == 0:
+                continue
+            if metadata.st_nlink != 1:
+                raise RuntimeError("finite journey control ownership differs")
+            encoded = source.read(65537)
+            break
+    else:
+        raise RuntimeError("finite journey control ownership differs")
     if len(encoded) > 65536:
         raise RuntimeError("finite journey control exceeds its bound")
     return json.loads(encoded)
@@ -1259,11 +1269,13 @@ def serve_as_seed(data):
         path.mkdir(mode=0o700, exist_ok=True)
 
 
-def sign_fixture_install(home, data):
+def sign_fixture_install(home, data, bundle_cid_bin=None):
     """Bind this journey's final component bytes to its disposable publisher."""
-    subprocess.run([sys.executable, str(Path(__file__).with_name("holder-canary-fixture.py")),
-                    "sign-install", str(home), str(data), str(data / "bin/elastos")],
-                   check=True, timeout=60)
+    command = [sys.executable, str(Path(__file__).with_name("holder-canary-fixture.py")),
+               "sign-install", str(home), str(data), str(data / "bin/elastos"), "--freeze-installed"]
+    if bundle_cid_bin is not None:
+        command.extend(["--bundle-cid-bin", str(bundle_cid_bin)])
+    subprocess.run(command, check=True, timeout=60)
 
 
 def start_holder(home, data, consumer_data, consumer_environment, evidence=None):
@@ -2157,7 +2169,7 @@ def observe_delivery_warnings(path, interval, blocking):
 
 
 @message_termination()
-def two_home_messages(home_build, evidence, network="same-host", fixture_root=None, node_build=None):
+def two_home_messages(home_build, evidence, network="same-host", fixture_root=None, node_build=None, bundle_cid_bin=None):
     """Installed Community and Direct journey. Topology belongs to setup, not assertions.
 
     The Community node runs ``node_build`` and every other Home runs
@@ -2265,7 +2277,7 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
         copied = fresh_fixture(build.home, build.data, destination, include_engine=False)
         assert installed_message_identity(copied, build.repo) == build.identity
         # Native providers start only from a signed release digest, also in dev_mode.
-        sign_fixture_install(destination, copied)
+        sign_fixture_install(destination, copied, bundle_cid_bin=bundle_cid_bin)
         bind_host = topology.home_ips[name] if topology else settings["bind_host"]
         carrier_port = topology.free_port(name, socket.SOCK_DGRAM) if topology else free_port(socket.SOCK_DGRAM)
         carrier = f"{bind_host}:{carrier_port}"
@@ -2558,35 +2570,41 @@ def two_home_message_matrix(arguments, platform=sys.platform):
         arrangements = ("two-nat", "forced-relay", "relay-to-direct", "same-host")
         identity = journey["installed_message_identity"](data)
         records = {}
-        for arrangement in arrangements:
-            evidence = work / ("evidence-" + arrangement)
-            command = ["unshare", "--user", "--map-root-user", "--mount", "--net", "sh", "-c", setup, "journey",
-                       "python3", "scripts/ci-installed-journeys.py", str(home), str(data), str(evidence),
-                       "--two-home-messages", "--network-arrangement", arrangement]
-            result = subprocess.run(command, env=fixture_environment, timeout=1020, check=False)
-            receipt_path = evidence / "installed-journeys.json"
-            record = {}
-            if result.returncode == 0 or receipt_path.exists():
-                record = require_message_receipt(receipt_path)
-                print(json.dumps({key: record.get(key) for key in (
-                    "candidate", "source_tree", "installed_runtime_sha256", "network_arrangement", "relay_selection", "results",
-                    "route_observations", "meeting_point", "discovery_packets", "automatic_direct", "transitions", "visible_failure",
-                    "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "browser_failure",
-                    "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
-                if result.returncode == 0:
-                    assert journey["two_home_receipt_valid"](record, journey["installed_message_identity"](data), arrangement), "installed relay receipt failed its complete acceptance guard"
-                    if arrangement != "same-host":
-                        assert record["relay_selection"] == "compiled_release_default"
-            records[arrangement] = record
-            if result.returncode:
-                raise RuntimeError("installed message journey failed: " + arrangement)
-            if args.evidence_dir:
-                destination = args.evidence_dir.resolve() / arrangement
-                destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-                for name in ("installed-journeys.json", "two-home-ui.json", "direct-unconfirmed-desktop.png", "direct-unconfirmed-phone.png"):
-                    if (evidence / name).is_file():
-                        shutil.copy2(evidence / name, destination / name)
-            print("installed message journey: PASS " + arrangement, flush=True)
+        spec = importlib.util.spec_from_file_location("matrix_fixture_records", root / "scripts/release-fixture-records.py")
+        fixture_records = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture_records)
+        with ExitStack() as stack:
+            staged_helper = fixture_records.bundle_helper(cleanup=stack.callback, parent=work)
+            for arrangement in arrangements:
+                evidence = work / ("evidence-" + arrangement)
+                command = ["unshare", "--user", "--map-root-user", "--mount", "--net", "sh", "-c", setup, "journey",
+                           "python3", "scripts/ci-installed-journeys.py", str(home), str(data), str(evidence),
+                           "--two-home-messages", "--network-arrangement", arrangement,
+                           "--bundle-cid-bin", str(staged_helper)]
+                result = subprocess.run(command, env=fixture_environment, timeout=1020, check=False)
+                receipt_path = evidence / "installed-journeys.json"
+                record = {}
+                if result.returncode == 0 or receipt_path.exists():
+                    record = require_message_receipt(receipt_path)
+                    print(json.dumps({key: record.get(key) for key in (
+                        "candidate", "source_tree", "installed_runtime_sha256", "network_arrangement", "relay_selection", "results",
+                        "route_observations", "meeting_point", "discovery_packets", "automatic_direct", "transitions", "visible_failure",
+                        "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "browser_failure",
+                        "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
+                    if result.returncode == 0:
+                        assert journey["two_home_receipt_valid"](record, journey["installed_message_identity"](data), arrangement), "installed relay receipt failed its complete acceptance guard"
+                        if arrangement != "same-host":
+                            assert record["relay_selection"] == "compiled_release_default"
+                records[arrangement] = record
+                if result.returncode:
+                    raise RuntimeError("installed message journey failed: " + arrangement)
+                if args.evidence_dir:
+                    destination = args.evidence_dir.resolve() / arrangement
+                    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    for name in ("installed-journeys.json", "two-home-ui.json", "direct-unconfirmed-desktop.png", "direct-unconfirmed-phone.png"):
+                        if (evidence / name).is_file():
+                            shutil.copy2(evidence / name, destination / name)
+                print("installed message journey: PASS " + arrangement, flush=True)
         if args.evidence_dir:
             summary = {"identity": identity, "arrangements": records, "fixture_spki_sha256": pin}
             (args.evidence_dir / "matrix.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -2614,6 +2632,7 @@ if __name__ == "__main__":
     parser.add_argument("--model-repair", action="store_true", help="real Stop, Get different model and interrupted Get/Home restart/Retry")
     parser.add_argument("--two-home-messages", action="store_true")
     parser.add_argument("--network-arrangement", choices=MESSAGE_NETWORKS.keys(), default="same-host")
+    parser.add_argument("--bundle-cid-bin", type=Path)
     parser.add_argument("--two-home-root", type=Path, help="fresh disposable fixture path")
     # A mixed-version run names a second installed Home for the Community node.
     parser.add_argument("--node-home", type=Path)
@@ -2628,7 +2647,8 @@ if __name__ == "__main__":
             parser.error("a node build needs --node-home, --node-data and --node-repo")
         two_home_messages(installed_build("home", args.home, args.data), args.evidence.resolve(),
                           args.network_arrangement, args.two_home_root,
-                          installed_build("node", *node) if all(node) else None)
+                          installed_build("node", *node) if all(node) else None,
+                          bundle_cid_bin=args.bundle_cid_bin)
         raise SystemExit(0)
     if args.model_repair and (sys.platform != "linux" or args.home_only or args.repeat or args.finite_memory):
         parser.error("--model-repair proves one production Linux Home with two signed models")

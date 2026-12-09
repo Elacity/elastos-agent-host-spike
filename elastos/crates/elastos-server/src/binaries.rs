@@ -942,6 +942,102 @@ mod tests {
         .is_err());
     }
 
+    // The custody harness is signed only inside the Linux custody-host image
+    // (deploy/custody-host/Dockerfile), where OpenSSL 3 is present; a stock Mac
+    // ships LibreSSL, so this proof runs where the harness runs.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn harness_release_admits_records_and_refuses_a_resigned_pre_records_release() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .unwrap();
+        let temp = tempfile::tempdir_in(&root).unwrap();
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(data.join("bin")).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["elastos", "chain-provider"] {
+            let path = data.join("bin").join(name);
+            std::fs::write(&path, format!("{name} fixture bytes")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("components.json")).unwrap()).unwrap();
+        manifest["profiles"]["custody-host"] =
+            serde_json::json!({"components": ["chain-provider"]});
+        std::fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            data.join("components.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let script = root.join("deploy/custody-host/sign-harness-release.py");
+        let sign = |remove_records: bool| {
+            let mut command = std::process::Command::new("python3");
+            command.arg("-I").env("TMPDIR", temp.path());
+            if remove_records {
+                // Re-sign release, head and source pin, so admission reaches the named refusal.
+                command.args([
+                    "-c",
+                    r#"import runpy, sys
+ns = runpy.run_path(sys.argv[1])
+original = ns['Publisher'].envelope
+def envelope(self, payload, domain):
+    if domain == 'elastos.release.v1':
+        payload.pop('capsule_records', None)
+        payload.pop('capsule_records_v2', None)
+    return original(self, payload, domain)
+ns['Publisher'].envelope = envelope
+sys.argv = sys.argv[1:]
+ns['main']()
+"#,
+                ]);
+            }
+            let output = command
+                .arg(&script)
+                .arg("--data-root")
+                .arg(&data)
+                .arg("--platform")
+                .arg(crate::update::detect_release_platform())
+                .args(["--version", "9.8.7"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        sign(false);
+        let path = data.join("bin/chain-provider");
+        let admitted = AdmittedProvider::admit_path(&data, "chain-provider", &path)
+            .expect("the harness release must carry signed capsule records")
+            .expect("installed provider");
+        assert!(admitted.signer_did().is_some_and(|did| !did.is_empty()));
+        sign(true);
+        let error = AdmittedProvider::admit_path(&data, "chain-provider", &path)
+            .err()
+            .expect("pre-records release refused");
+        assert!(
+            error
+                .downcast_ref::<crate::capsule_record::UpdateRequired>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "update required: this Home's release predates signed capsule records"
+        );
+    }
+
     /// A Home whose `sample-provider` row, binary and manifest all verify.
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempfile::tempdir().unwrap();

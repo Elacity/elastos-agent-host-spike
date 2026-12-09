@@ -101,6 +101,14 @@ pub struct CapsuleManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<ManifestAsk>,
 
+    /// The chain item a holder must own before this capsule's main module
+    /// (the entrypoint) runs. Only a Bus v2 component may declare it. A
+    /// condition only: it grants nothing. Skipped when absent so every
+    /// existing signing message is unchanged; an older Runtime refuses the
+    /// field (`deny_unknown_fields`), failing closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessPolicy>,
+
     /// Capabilities this capsule needs from other capsules (URI list)
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -196,6 +204,7 @@ impl ModelContentMetadata {
             || !manifest.capabilities.is_empty()
             || !manifest.asks.is_empty()
             || !manifest.interfaces.is_empty()
+            || manifest.access.is_some()
             || manifest.permissions.host_process
             || manifest.permissions.guest_network
             || !manifest.permissions.storage.is_empty()
@@ -464,6 +473,7 @@ impl CapsuleManifest {
             ("capabilities", !self.capabilities.is_empty()),
             ("asks", !self.asks.is_empty()),
             ("interfaces", !self.interfaces.is_empty()),
+            ("access", self.access.is_some()),
             ("permissions.host_process", permissions.host_process),
             ("permissions.guest_network", permissions.guest_network),
             ("permissions.storage", !permissions.storage.is_empty()),
@@ -718,6 +728,7 @@ impl CapsuleManifest {
 
         self.validate_interfaces()?;
         self.validate_asks()?;
+        self.validate_access()?;
         self.resources.validate()?;
 
         for storage in &self.permissions.storage {
@@ -780,6 +791,53 @@ impl CapsuleManifest {
                 "asks_conflict: a manifest with asks may not also declare capabilities or storage permissions"
                     .to_string(),
             );
+        }
+        Ok(())
+    }
+
+    /// A paid item's policy: on a Bus v2 component only, each field in its
+    /// one spelling.
+    fn validate_access(&self) -> Result<(), String> {
+        let Some(access) = &self.access else {
+            return Ok(());
+        };
+        // A component is already held to type wasm and its contract's WIT.
+        if !self.is_component_capsule()
+            || self.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT)
+        {
+            return Err(format!(
+                "access_policy_not_allowed_for_role: only a Bus v2 component may declare access, not a {} {:?} capsule",
+                self.role.as_str(),
+                self.execution_type()
+            ));
+        }
+        let chain = access.chain.as_bytes();
+        let chain_byte = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-';
+        if !(1..=64).contains(&chain.len()) || !chain.iter().all(chain_byte) {
+            return Err(format!(
+                "access_policy_invalid_chain: {:?} is not 1 to 64 of a-z, 0-9 and -",
+                access.chain
+            ));
+        }
+        let hex = access.contract.strip_prefix("0x").unwrap_or_default();
+        let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        if hex.len() != 40 || !hex.bytes().all(lower_hex) {
+            return Err(format!(
+                "access_policy_invalid_contract: {:?} is not 0x and 40 lowercase hex digits",
+                access.contract
+            ));
+        }
+        let id = access.item_id.as_str();
+        let too_big = id.len() == UINT256_MAX.len() && id > UINT256_MAX;
+        if !(1..=UINT256_MAX.len()).contains(&id.len())
+            || !id.bytes().all(|b| b.is_ascii_digit())
+            || (id.len() > 1 && id.starts_with('0'))
+            || too_big
+        {
+            return Err(format!(
+                "access_policy_invalid_item_id: {:?} is not a uint256 in decimal without leading zeros",
+                access.item_id
+            ));
         }
         Ok(())
     }
@@ -1199,6 +1257,34 @@ impl TryFrom<String> for AskAction {
             .find(|action| action.as_str() == word)
             .ok_or_else(|| format!("ask_invalid: \"{word}\" is not a Runtime action"))
     }
+}
+
+/// A paid item's signed policy: the chain, the item contract and the item
+/// id a holder must own. Read only from the signed manifest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AccessPolicy {
+    /// The chain-provider id, as `base-mainnet`.
+    pub chain: String,
+    /// `0x` and 40 hex digits; read in either case and kept lowercase.
+    #[serde(deserialize_with = "lowercase_hex")]
+    pub contract: String,
+    /// A uint256 in decimal, as a string.
+    pub item_id: String,
+}
+
+/// 2^256 - 1 in decimal: the largest item id.
+const UINT256_MAX: &str =
+    "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+
+/// Lowercases the hex digits after a `0x`, so one address has one spelling
+/// in the signed text. Any other text is kept for `validate` to refuse.
+fn lowercase_hex<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<String, D::Error> {
+    let text = String::deserialize(reader)?;
+    Ok(match text.strip_prefix("0x") {
+        Some(hex) => format!("0x{}", hex.to_ascii_lowercase()),
+        None => text,
+    })
 }
 
 /// What a capsule's signer declares about it as an agent.
@@ -1771,6 +1857,134 @@ mod tests {
         }
     }
 
+    /// P8-a: `access` is for a Bus v2 component only, and each of its
+    /// fields has one spelling. The contract is read in either case and
+    /// kept lowercase; an unknown key in the policy is refused.
+    #[test]
+    fn access_policy_is_for_a_bus_v2_component_and_each_field_has_one_spelling() {
+        let contract = format!("0x{}", "aB".repeat(20));
+        let paid = serde_json::json!({
+            "schema": SCHEMA_V1, "version": "0.1.0", "name": "paid",
+            "role": "app", "type": "wasm", "runtime_abi": "elastos.component/v1",
+            "execution": "component", "entrypoint": "main.component.wasm",
+            "bus_contract": ELASTOS_BUS_V2_CONTRACT,
+            "wit_world_sha256": elastos_bus_v2_wit_sha256(),
+            "access": {"chain": "base-mainnet", "contract": contract, "item_id": "7"}
+        });
+        let manifest: CapsuleManifest = serde_json::from_value(paid.clone()).unwrap();
+        manifest.validate().unwrap();
+        let access = manifest.access.as_ref().unwrap();
+        assert_eq!(access.contract, format!("0x{}", "ab".repeat(20)));
+        assert_eq!(
+            manifest.active_fields(),
+            [
+                "role",
+                "type",
+                "runtime_abi",
+                "execution",
+                "bus_contract",
+                "wit_world_sha256",
+                "access"
+            ]
+        );
+        let mut extra = paid.clone();
+        extra["access"]["holder"] = serde_json::json!("0x00");
+        assert!(serde_json::from_value::<CapsuleManifest>(extra).is_err());
+
+        let refused = |value: Value| {
+            let manifest: CapsuleManifest = serde_json::from_value(value).unwrap();
+            let error = manifest.validate().unwrap_err();
+            error.split(':').next().unwrap().to_string()
+        };
+        let mut v1 = paid.clone();
+        v1["bus_contract"] = serde_json::json!(ELASTOS_BUS_V1_CONTRACT);
+        v1["wit_world_sha256"] = serde_json::json!(elastos_bus_v1_wit_sha256());
+        let mut page = paid.clone();
+        for (key, value) in [
+            ("type", "web-projection"),
+            ("runtime_abi", ELASTOS_RUNTIME_PROJECTION_V1_CONTRACT),
+            ("bus_contract", ELASTOS_RUNTIME_PROJECTION_V1_CONTRACT),
+            ("execution", "web-projection"),
+            ("entrypoint", "index.html"),
+        ] {
+            page[key] = serde_json::json!(value);
+        }
+        page["projections"] = serde_json::json!(["web"]);
+        page.as_object_mut().unwrap().remove("wit_world_sha256");
+        let mut content = model_content_fixture();
+        content["access"] = paid["access"].clone();
+        let mut plain_content = content.clone();
+        plain_content
+            .as_object_mut()
+            .unwrap()
+            .remove("model_content");
+        assert_eq!(refused(v1), "access_policy_not_allowed_for_role");
+        assert_eq!(refused(page), "access_policy_not_allowed_for_role");
+        assert_eq!(refused(plain_content), "access_policy_not_allowed_for_role");
+        assert!(refused(content).starts_with("model_content requires passive"));
+
+        let with = |field: &str, value: String| {
+            let mut changed = paid.clone();
+            changed["access"][field] = serde_json::json!(value);
+            changed
+        };
+        for (field, good) in [
+            ("chain", "0".to_string()),
+            ("chain", "a".repeat(64)),
+            ("item_id", "0".to_string()),
+            ("item_id", UINT256_MAX.to_string()),
+        ] {
+            let manifest: CapsuleManifest = serde_json::from_value(with(field, good)).unwrap();
+            manifest.validate().unwrap();
+        }
+        let mut too_big: Vec<u8> = UINT256_MAX.bytes().collect();
+        *too_big.last_mut().unwrap() += 1;
+        let too_big = String::from_utf8(too_big).unwrap();
+        for (field, bad) in [
+            ("chain", String::new()),
+            ("chain", "a".repeat(65)),
+            ("chain", "Base".to_string()),
+            ("chain", "base_mainnet".to_string()),
+            ("chain", "base\n".to_string()),
+            ("contract", "ab".repeat(20)),
+            ("contract", format!("0X{}", "ab".repeat(20))),
+            ("contract", format!("0x{}", "a".repeat(39))),
+            ("contract", format!("0x{}", "a".repeat(41))),
+            ("contract", format!("0x{}g", "a".repeat(39))),
+            ("item_id", String::new()),
+            ("item_id", "01".to_string()),
+            ("item_id", "-1".to_string()),
+            ("item_id", "1a".to_string()),
+            ("item_id", " 1".to_string()),
+            ("item_id", "1".repeat(79)),
+            ("item_id", too_big.clone()),
+        ] {
+            let code = format!("access_policy_invalid_{field}");
+            assert_eq!(refused(with(field, bad.clone())), code, "{bad:?}");
+        }
+    }
+
+    /// The largest item id is 2^256 - 1: doubled from 1 in decimal here,
+    /// not typed twice.
+    #[test]
+    fn the_largest_item_id_is_two_to_the_256_minus_one() {
+        let mut digits = vec![1u8]; // least significant first
+        for _ in 0..256 {
+            let mut carry = 0;
+            for digit in digits.iter_mut() {
+                let doubled = *digit * 2 + carry;
+                *digit = doubled % 10;
+                carry = doubled / 10;
+            }
+            if carry > 0 {
+                digits.push(carry);
+            }
+        }
+        digits[0] -= 1; // 2^256 ends in 6, so no borrow
+        let text: String = digits.iter().rev().map(|d| char::from(b'0' + d)).collect();
+        assert_eq!(text, UINT256_MAX);
+    }
+
     #[test]
     fn window_policy_validates_presentation_contract() {
         let base = serde_json::json!({
@@ -2029,7 +2243,7 @@ mod tests {
     fn v2_manifest_requires_the_v2_wit_hash() {
         assert_eq!(
             elastos_bus_v2_wit_sha256(),
-            "cf2bd576d41c5c1e63740b18142e5346315998197dc1e3ec1f212fd03b48d33a"
+            "e38ffe5f8f8a8d82f7763a111e92596810b85d8f69e7953c0a29cdd0d11d1f1f"
         );
         let mut value = serde_json::json!({
             "schema": SCHEMA_V1, "version": "0.1.0", "name": "v2-fixture",
@@ -3875,7 +4089,7 @@ mod tests {
     }
 
     /// The one list of what makes a manifest something other than passive
-    /// content. Passive content has none of them; each of the nineteen, set
+    /// content. Passive content has none of them; each of the twenty, set
     /// alone, is named, by its key; two set together are named in the list's
     /// order. Each row is parsed from text, without validation: the list
     /// reads fields, and what a field may hold is not its business.
@@ -3933,6 +4147,11 @@ mod tests {
             ),
             ("interfaces", "interfaces", json(interface)),
             (
+                "access",
+                "access",
+                json(r#"{"chain": "c", "contract": "", "item_id": ""}"#),
+            ),
+            (
                 "permissions.host_process",
                 "permissions",
                 json(r#"{"host_process": true}"#),
@@ -3957,7 +4176,7 @@ mod tests {
             assert_eq!(active(&[(key, value.clone())]), [*named], "{named}");
         }
         let names: Vec<&str> = rows.iter().map(|(named, _, _)| *named).collect();
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 20);
 
         let (asks, role) = (rows[13].2.clone(), rows[0].2.clone());
         assert_eq!(active(&[("asks", asks), ("role", role)]), ["role", "asks"]);
@@ -3966,7 +4185,7 @@ mod tests {
         let all_permissions = json(
             r#"{"host_process": true, "guest_network": true, "storage": ["shared"], "messaging": ["chat"]}"#,
         );
-        let mut every: Vec<(&str, serde_json::Value)> = rows[..15]
+        let mut every: Vec<(&str, serde_json::Value)> = rows[..16]
             .iter()
             .map(|(_, key, value)| (*key, value.clone()))
             .collect();
