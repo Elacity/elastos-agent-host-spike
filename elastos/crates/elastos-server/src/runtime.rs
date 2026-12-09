@@ -4515,8 +4515,8 @@ impl Runtime {
             }
         };
         before_walk(path);
-        let budget = bundle_admission::BUNDLE_WALK_BUDGET;
-        let walked = match bundle_admission::walk_folder(path, budget) {
+        let walked = match bundle_admission::walk_folder(path, bundle_admission::BUNDLE_WALK_BUDGET)
+        {
             Ok(walked) => walked,
             #[cfg(unix)]
             Err(refusal) if bundle_admission::archive_walk_limit(&refusal) => {
@@ -4528,15 +4528,10 @@ impl Runtime {
                 .await
                 .map_err(|error| ElastosError::Io(std::io::Error::other(error)))?
                 .map_err(|error| ElastosError::InvalidManifest(format!("{refusal}: {error:#}")))?;
-                let mut left = budget;
-                left.max_entries = left.max_entries.saturating_sub(archive.entries);
-                left.max_total_bytes = left
-                    .max_total_bytes
-                    .saturating_sub(archive.manifest_bytes.len() as u64);
                 return Ok(Some(FolderStart {
                     manifest: archive.manifest,
                     manifest_bytes: archive.manifest_bytes,
-                    left,
+                    left: archive.remaining_closure_budget,
                     cid: FolderIdentity::Archive(archive.cid),
                     entrypoint: archive.entrypoint,
                     data_dir,

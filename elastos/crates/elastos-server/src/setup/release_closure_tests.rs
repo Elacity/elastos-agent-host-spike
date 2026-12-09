@@ -4263,18 +4263,62 @@ async fn a_native_only_provider_still_refuses_a_capsule_requirement() {
     assert!(!home.data.join("capsules/root").exists());
 }
 
+fn unixfs_archive_cid(bytes: &[u8]) -> String {
+    fn varint(out: &mut Vec<u8>, mut n: usize) {
+        while n >= 128 {
+            out.push((n as u8 & 127) | 128);
+            n >>= 7;
+        }
+        out.push(n as u8);
+    }
+    fn field(out: &mut Vec<u8>, tag: u8, data: &[u8]) {
+        out.push(tag);
+        varint(out, data.len());
+        out.extend_from_slice(data);
+    }
+    assert!(bytes.len() > 262_144);
+    let mut block = Vec::new();
+    let mut data = vec![8, 2, 24];
+    varint(&mut data, bytes.len());
+    for chunk in bytes.chunks(262_144) {
+        let leaf = cid::Cid::try_from(catalog_head_cid(chunk).unwrap()).unwrap();
+        let mut link = Vec::new();
+        field(&mut link, 10, &leaf.to_bytes());
+        link.extend_from_slice(&[18, 0, 24]);
+        varint(&mut link, chunk.len());
+        field(&mut block, 18, &link);
+        data.push(32);
+        varint(&mut data, chunk.len());
+    }
+    field(&mut block, 10, &data);
+    let digest = sha2::Sha256::digest(block);
+    cid::Cid::new_v1(
+        0x70,
+        cid::multihash::Multihash::wrap(0x12, &digest).unwrap(),
+    )
+    .to_string()
+}
+
 #[tokio::test]
-async fn over_budget_signed_components_launch_from_the_verified_archive() {
+async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    for (sizes, code, unixfs) in [
+    for (sizes, code, unixfs, exhaust_budget) in [
         (
             vec![33 * 1024 * 1024, 33 * 1024 * 1024],
             "bundle_walk_over_budget",
+            false,
             false,
         ),
         (
             vec![174 * 262_144 + 1],
             "bundle_walk_file_over_leaf_limit",
+            true,
+            false,
+        ),
+        (
+            vec![33 * 1024 * 1024, 33 * 1024 * 1024],
+            "bundle_walk_over_budget",
+            false,
             true,
         ),
     ] {
@@ -4284,7 +4328,7 @@ async fn over_budget_signed_components_launch_from_the_verified_archive() {
         .unwrap();
         let wasm = crate::runtime::tests::quiet_component();
         let key = elastos_runtime::signature::SigningKey::from_bytes(&[93; 32]);
-        if unixfs {
+        if unixfs || exhaust_budget {
             manifest.requires.push(elastos_common::CapsuleRequirement {
                 name: "dep".into(),
                 kind: elastos_common::RequirementKind::Capsule,
@@ -4303,28 +4347,15 @@ async fn over_budget_signed_components_launch_from_the_verified_archive() {
         if payloads.len() > 1 {
             files.push(("large-b", &payloads[1]));
         }
+        let mut padding = vec![0; 300_000];
+        if unixfs {
+            use rand::SeedableRng as _;
+            rand::rngs::StdRng::seed_from_u64(1).fill_bytes(&mut padding);
+            files.push(("padding.bin", &padding));
+        }
         let archive = pack_manifest(&serde_json::to_value(&manifest).unwrap(), &files);
         let archive_cid = if unixfs {
-            // A single UnixFS File node with inline data, using DAG-PB and CIDv0.
-            fn varint(out: &mut Vec<u8>, mut n: usize) {
-                while n >= 128 {
-                    out.push((n as u8 & 127) | 128);
-                    n >>= 7;
-                }
-                out.push(n as u8);
-            }
-            let mut unixfs = vec![8, 2, 18];
-            varint(&mut unixfs, archive.len());
-            unixfs.extend_from_slice(&archive);
-            unixfs.push(24);
-            varint(&mut unixfs, archive.len());
-            let mut block = vec![10];
-            varint(&mut block, unixfs.len());
-            block.extend_from_slice(&unixfs);
-            let digest = sha2::Sha256::digest(block);
-            cid::Cid::new_v0(cid::multihash::Multihash::wrap(0x12, &digest).unwrap())
-                .unwrap()
-                .to_string()
+            unixfs_archive_cid(&archive)
         } else {
             catalog_head_cid(&archive).unwrap()
         };
@@ -4380,6 +4411,18 @@ async fn over_budget_signed_components_launch_from_the_verified_archive() {
             )
             .await
             .unwrap();
+        if exhaust_budget {
+            // The same dependency passed installation and fits the fresh budget.
+            let error = runtime.run_local(&dest, Vec::new()).await.unwrap_err();
+            let detail = error.to_string();
+            assert!(
+                detail.contains("bundle_release_bytes: dep:")
+                    && detail.contains("bundle_walk_over_budget"),
+                "{detail}"
+            );
+            assert!(runtime.list_capsules().await.is_empty());
+            continue;
+        }
         runtime
             .run_local(&dest, Vec::new())
             .await
@@ -4439,6 +4482,35 @@ async fn over_budget_signed_components_launch_from_the_verified_archive() {
         assert!(!ended.is_empty() && ended.iter().all(|capsule| capsule.ended_at.is_some()));
 
         if unixfs {
+            let mut other_archive = archive.clone();
+            other_archive[0] ^= 1;
+            let wrong_cid = unixfs_archive_cid(&other_archive);
+            let mut record = admission
+                .pins
+                .as_ref()
+                .unwrap()
+                .record(&row)
+                .unwrap()
+                .clone();
+            record.cid.clone_from(&wrong_cid);
+            record.bundle_cid.clone_from(&wrong_cid);
+            let mut info = row.info().clone();
+            let marker = dest.join(".elastos-cid");
+            fs::write(&marker, format!("{wrong_cid}\n")).unwrap();
+            info.cid = Some(wrong_cid);
+            let wrong_row = crate::capsule_record::AdmittedRow::for_test(row.name(), &info);
+            let error = crate::release_closure::verify_installed_archive_component(
+                &home.data, &dest, &wrong_row, &record,
+            );
+            fs::write(marker, format!("{archive_cid}\n")).unwrap();
+            let error = error.err().expect("UnixFS archive CID must name the bytes");
+            assert!(
+                error
+                    .to_string()
+                    .contains("archive_launch_unixfs_cid_mismatch"),
+                "{error}"
+            );
+
             fs::write(home.data.join("capsules/dep/payload.bin"), b"dependency!").unwrap();
             let error = runtime.run_local(&dest, Vec::new()).await.unwrap_err();
             assert!(
@@ -4483,6 +4555,31 @@ async fn over_budget_signed_components_launch_from_the_verified_archive() {
             error
                 .to_string()
                 .contains("archive_launch_raw_cid_mismatch"),
+            "{error}"
+        );
+
+        let unsupported = cid::Cid::new_v1(
+            0x71,
+            cid::multihash::Multihash::wrap(0x12, &sha2::Sha256::digest(&archive)).unwrap(),
+        )
+        .to_string();
+        let mut info = row.info().clone();
+        info.cid = Some(unsupported.clone());
+        record.cid.clone_from(&unsupported);
+        record.bundle_cid = unsupported;
+        let unsupported_row = crate::capsule_record::AdmittedRow::for_test(row.name(), &info);
+        let error = crate::release_closure::verify_installed_archive_component(
+            &home.data,
+            &dest,
+            &unsupported_row,
+            &record,
+        )
+        .err()
+        .expect("unsupported archive codec must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("archive_launch_unsupported_cid_codec: 0x71"),
             "{error}"
         );
 

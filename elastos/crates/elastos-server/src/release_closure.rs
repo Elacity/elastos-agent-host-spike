@@ -285,7 +285,7 @@ pub(crate) struct VerifiedArchiveComponent {
     pub(crate) manifest: elastos_common::CapsuleManifest,
     pub(crate) manifest_bytes: Vec<u8>,
     pub(crate) entrypoint: Vec<u8>,
-    pub(crate) entries: usize,
+    pub(crate) remaining_closure_budget: Budget,
     pub(crate) cid: String,
 }
 
@@ -331,11 +331,17 @@ pub(crate) fn verify_installed_archive_component(
     struct HashReader<R> {
         inner: R,
         hash: Sha256,
+        unixfs: Option<elastos_bundle_identity::FileCidBuilder>,
     }
     impl<R: Read> Read for HashReader<R> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             let n = self.inner.read(buf)?;
             self.hash.update(&buf[..n]);
+            if let Some(builder) = &mut self.unixfs {
+                builder
+                    .update(&buf[..n])
+                    .map_err(|_| std::io::Error::other("archive_launch_unixfs_cid_mismatch"))?;
+            }
             Ok(n)
         }
     }
@@ -365,8 +371,13 @@ pub(crate) fn verify_installed_archive_component(
         "archive_launch_digest_mismatch"
     );
     let cid = cid::Cid::try_from(record.cid.as_str()).context("archive_launch_cid_invalid")?;
+    let unixfs = match cid.codec() {
+        0x55 => None,
+        0x70 => Some(elastos_bundle_identity::FileCidBuilder::default()),
+        codec => anyhow::bail!("archive_launch_unsupported_cid_codec: {codec:#x}"),
+    };
     ensure!(
-        matches!(cid.codec(), 0x55 | 0x70) && cid.hash().code() == 0x12 && cid.hash().size() == 32,
+        cid.hash().code() == 0x12 && cid.hash().size() == 32,
         "archive_launch_cid_invalid"
     );
     let prefix = row
@@ -394,6 +405,7 @@ pub(crate) fn verify_installed_archive_component(
     let mut reader = HashReader {
         inner: (&mut file).take(size + 1),
         hash: Sha256::new(),
+        unixfs,
     };
     let mut compressed = BufReader::new(&mut reader);
     let mut tar =
@@ -433,13 +445,20 @@ pub(crate) fn verify_installed_archive_component(
         hex::encode(digest) == record.sha256,
         "archive_launch_digest_mismatch"
     );
-    ensure!(
-        cid.codec() != 0x55 || cid.hash().digest() == digest,
-        "archive_launch_raw_cid_mismatch"
-    );
+    if let Some(builder) = reader.unixfs {
+        ensure!(
+            builder.finish().0 == cid.to_bytes(),
+            "archive_launch_unixfs_cid_mismatch"
+        );
+    } else {
+        ensure!(
+            cid.hash().digest() == digest,
+            "archive_launch_raw_cid_mismatch"
+        );
+    }
 
     let budget = bundle_admission::BUNDLE_WALK_BUDGET;
-    let (installed, entries) = artifact_tree(folder, budget, Some(&marker_receipts(row)), true)
+    let (installed, report) = artifact_tree(folder, budget, Some(&marker_receipts(row)), true)
         .context("archive_launch_installed_tree_invalid")?;
     ensure!(
         expected == installed,
@@ -502,7 +521,7 @@ pub(crate) fn verify_installed_archive_component(
         manifest,
         manifest_bytes,
         entrypoint,
-        entries,
+        remaining_closure_budget: bundle_admission::budget_after(budget, &report),
         cid: record.cid.clone(),
     })
 }
@@ -805,7 +824,7 @@ pub(crate) fn artifact_files(
     budget: Budget,
     receipts: Option<&MarkerReceipts>,
 ) -> anyhow::Result<(ArtifactFiles, usize)> {
-    artifact_tree(root, budget, receipts, false)
+    artifact_tree(root, budget, receipts, false).map(|(files, report)| (files, report.entries))
 }
 
 fn artifact_tree(
@@ -813,7 +832,7 @@ fn artifact_tree(
     budget: Budget,
     receipts: Option<&MarkerReceipts>,
     include_directories: bool,
-) -> anyhow::Result<(ArtifactFiles, usize)> {
+) -> anyhow::Result<(ArtifactFiles, elastos_bundle_identity::WalkReport)> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     struct Usage {
@@ -940,7 +959,20 @@ fn artifact_tree(
     if let Some(receipts) = receipts {
         check_markers(&markers, receipts, &files)?;
     }
-    Ok((files, usage.entries))
+    let mut report = elastos_bundle_identity::WalkReport {
+        entries: usage.entries,
+        bytes: usage.bytes,
+        ..Default::default()
+    };
+    if include_directories {
+        // Launch charges the same on-disk entries as the regular bundle walk.
+        report.entries += markers.len();
+        report.bytes += markers
+            .values()
+            .map(|marker| marker.len() as u64)
+            .sum::<u64>();
+    }
+    Ok((files, report))
 }
 
 #[cfg(test)]
