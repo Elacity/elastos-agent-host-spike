@@ -465,6 +465,7 @@ newer good one.
    return to the last good release before N+2 is out with
    `elastos update --rollback-to <last good head CID>` (see
    [Undo an update](INSTALL.md#undo-an-update)). It then updates to N+2 normally.
+   Explicit rollback accepts an older signed release that predates capsule records and verifies each capsule record list the release carries.
    Add a comment on #93 when N+2 is published.
 
 The seed keeps N pinned, like every published release; nothing is unpinned.

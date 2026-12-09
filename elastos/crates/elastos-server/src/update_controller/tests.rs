@@ -1036,6 +1036,100 @@ async fn apply_keeps_a_head_cid_mismatch_retryable_and_records_no_refusal() {
     assert!(!release_refused(&fixture.data, &request.head_cid, &request.release_cid).unwrap());
 }
 
+/// A missing-v2 candidate follows the real System update refusal path.
+#[tokio::test]
+async fn missing_v2_records_are_refused_by_controller_with_version_unchanged() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let release = signed(
+        json!({"schema":"elastos.release/v1","version":"0.7.1","channel":"stable","platforms":{},"capsule_records":[]}),
+        "elastos.release.v1",
+    );
+    let envelope: Value = serde_json::from_slice(&release).unwrap();
+    let source = installed_source(&fixture.data).unwrap();
+    let missing = crate::capsule_record::CapsuleRecords::from_release(
+        &envelope["payload"],
+        &source.publisher_dids,
+    )
+    .unwrap_err();
+    assert!(missing.is::<crate::capsule_record::UpdateRequired>());
+    let head = signed(
+        json!({
+            "schema":"elastos.release.head/v1","version":"0.7.1","channel":"stable",
+            "latest_release_cid":raw_cid(&release),"release_sha256":digest(&release)
+        }),
+        "elastos.release.head.v1",
+    );
+    let (_, mut request, _) = choice_fixture();
+    request.head_cid = raw_cid(&head);
+    request.release_cid = raw_cid(&release);
+    verify_update_choice(&head, &request, &installed_source(&fixture.data).unwrap()).unwrap();
+    let before_binary = fs::read(&fixture.binary).unwrap();
+    let before_source = fs::read(fixture.data.join("sources.json")).unwrap();
+    let artifacts = std::collections::HashMap::from([
+        (request.head_cid.clone(), head),
+        (request.release_cid.clone(), release),
+    ]);
+    let fetch: crate::update::FetchFn = Box::new(move |cid| {
+        let bytes = artifacts
+            .get(&cid)
+            .expect("refusal precedes downloads")
+            .clone();
+        Box::pin(async move { Ok(bytes) })
+    });
+    let mut controller = Controller {
+        receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+        directory: fixture.directory.clone(),
+        child: None,
+        request: Some(request.clone()),
+        previous_binary_sha256: String::new(),
+        previous_version: String::new(),
+        generation: "a".repeat(32),
+        host_ready: true,
+        carrier: None,
+        carrier_close: None,
+        download_meter: Default::default(),
+        test_readiness: None,
+    };
+    controller
+        .publish("staging", "Checking the signed update.")
+        .unwrap();
+    let result = crate::update::run_restarting_update(
+        &fixture.data,
+        &fetch,
+        request.head_cid.clone(),
+        &mut controller,
+    )
+    .await;
+    controller.publish_apply_result(&result).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        crate::capsule_record::UpdateRequired.to_string()
+    );
+    assert_eq!(
+        classify_apply_failure(&error),
+        ApplyFailure::Refused,
+        "{error:#}"
+    );
+    assert_eq!(
+        status(&fixture.data).unwrap().unwrap().message,
+        ApplyFailure::Refused.message()
+    );
+    assert!(fixture.directory.join(REFUSED).exists());
+    assert!(release_refused(&fixture.data, &request.head_cid, &request.release_cid).unwrap());
+    assert_eq!(fs::read(&fixture.binary).unwrap(), before_binary);
+    assert_eq!(
+        fs::read(fixture.data.join("sources.json")).unwrap(),
+        before_source
+    );
+    assert_eq!(
+        installed_source(&fixture.data).unwrap().installed_version,
+        "0.7.0"
+    );
+}
+
 /// A failed fetch must retire its request even if endpoint cleanup stalls.
 #[tokio::test]
 async fn stalled_apply_carrier_close_fails_and_accepts_retry() {

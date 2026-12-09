@@ -107,18 +107,8 @@ impl CapsuleRecords {
         let legacy = release
             .get("capsule_records")
             .context("Release v1 capsule records missing beside v2 records")?;
-        fn list(value: &serde_json::Value) -> Result<&[serde_json::Value]> {
-            let rows = value
-                .as_array()
-                .context("Release capsule records must be a list")?;
-            anyhow::ensure!(
-                rows.len() <= MAX_RECORDS,
-                "Release lists too many capsule records"
-            );
-            Ok(rows)
-        }
         let mut records = BTreeMap::new();
-        for envelope in list(listed)? {
+        for envelope in record_list(listed)? {
             let record = verify(envelope, publisher_dids)?;
             let key = (record.name.clone(), record.release_path.clone());
             anyhow::ensure!(
@@ -126,26 +116,7 @@ impl CapsuleRecords {
                 "Release lists a capsule record twice"
             );
         }
-        let mut legacy_records = BTreeMap::new();
-        for envelope in list(legacy)? {
-            let (payload, signer) = verify_payload(envelope, publisher_dids, DOMAIN_V1)?;
-            let record: CapsuleRecordV1 =
-                serde_json::from_value(payload.clone()).context("Capsule v1 record refused")?;
-            anyhow::ensure!(
-                serde_json::to_value(&record)? == payload,
-                "Capsule v1 record fields refused"
-            );
-            anyhow::ensure!(
-                record.schema == SCHEMA_V1 && record.signer_did == signer,
-                "Capsule v1 record schema or signer refused"
-            );
-            validate_archive(&record)?;
-            let key = (record.name.clone(), record.release_path.clone());
-            anyhow::ensure!(
-                legacy_records.insert(key, record).is_none(),
-                "Release lists a v1 capsule record twice"
-            );
-        }
+        let legacy_records = archive_records(legacy, publisher_dids)?;
         let projected: BTreeMap<_, _> = records
             .iter()
             .map(|(key, record)| (key.clone(), CapsuleRecordV1::from(record)))
@@ -190,39 +161,97 @@ impl CapsuleRecords {
     /// Every released row of a components manifest has exactly the record the
     /// release signer derives from it, and every record belongs to a row.
     pub(crate) fn admit_manifest(&self, manifest: &crate::setup::ComponentsManifest) -> Result<()> {
-        // The signer lists records for `external` rows only and publishes an empty
-        // capsule registry; a registry entry would be a fetchable row without one.
-        anyhow::ensure!(
-            manifest.capsules.is_empty(),
-            "The release lists capsule records, so its capsule registry must be empty"
-        );
-        let mut used = std::collections::BTreeSet::new();
-        for (name, component) in &manifest.external {
-            let metadata = component
-                .capsule_metadata
-                .iter()
-                .flat_map(|metadata| metadata.platforms.iter());
-            for (platform, info) in component.platforms.iter().chain(metadata) {
-                let Some(release_path) =
-                    info.release_path.as_deref().filter(|path| !path.is_empty())
-                else {
-                    continue;
-                };
-                self.admit(name, info)?;
-                let record = &self.0[&(name.clone(), release_path.to_owned())];
-                anyhow::ensure!(
-                    &record.platform == platform && record.capsule_version == component.version,
-                    "The signed capsule record for {name} differs from the release components"
-                );
-                used.insert((name.clone(), release_path.to_owned()));
-            }
-        }
-        anyhow::ensure!(
-            used.len() == self.0.len(),
-            "The release lists a capsule record no component row uses"
-        );
-        Ok(())
+        let records = self
+            .0
+            .iter()
+            .map(|(key, record)| (key.clone(), CapsuleRecordV1::from(record)))
+            .collect();
+        admit_archive_manifest(&records, manifest)
     }
+}
+
+fn record_list(value: &serde_json::Value) -> Result<&[serde_json::Value]> {
+    let rows = value
+        .as_array()
+        .context("Release capsule records must be a list")?;
+    anyhow::ensure!(
+        rows.len() <= MAX_RECORDS,
+        "Release lists too many capsule records"
+    );
+    Ok(rows)
+}
+
+fn archive_records(
+    legacy: &serde_json::Value,
+    publisher_dids: &[String],
+) -> Result<BTreeMap<(String, String), CapsuleRecordV1>> {
+    let mut legacy_records = BTreeMap::new();
+    for envelope in record_list(legacy)? {
+        let (payload, signer) = verify_payload(envelope, publisher_dids, DOMAIN_V1)?;
+        let record: CapsuleRecordV1 =
+            serde_json::from_value(payload.clone()).context("Capsule v1 record refused")?;
+        anyhow::ensure!(
+            serde_json::to_value(&record)? == payload,
+            "Capsule v1 record fields refused"
+        );
+        anyhow::ensure!(
+            record.schema == SCHEMA_V1 && record.signer_did == signer,
+            "Capsule v1 record schema or signer refused"
+        );
+        validate_archive(&record)?;
+        let key = (record.name.clone(), record.release_path.clone());
+        anyhow::ensure!(
+            legacy_records.insert(key, record).is_none(),
+            "Release lists a v1 capsule record twice"
+        );
+    }
+    Ok(legacy_records)
+}
+
+fn admit_archive_manifest(
+    records: &BTreeMap<(String, String), CapsuleRecordV1>,
+    manifest: &crate::setup::ComponentsManifest,
+) -> Result<()> {
+    // The signer lists records for `external` rows only and publishes an empty
+    // capsule registry; a registry entry would be a fetchable row without one.
+    anyhow::ensure!(
+        manifest.capsules.is_empty(),
+        "The release lists capsule records, so its capsule registry must be empty"
+    );
+    let mut used = std::collections::BTreeSet::new();
+    for (name, component) in &manifest.external {
+        let metadata = component
+            .capsule_metadata
+            .iter()
+            .flat_map(|metadata| metadata.platforms.iter());
+        for (platform, info) in component.platforms.iter().chain(metadata) {
+            let Some(release_path) = info.release_path.as_deref().filter(|path| !path.is_empty())
+            else {
+                continue;
+            };
+            let record = records
+                .get(&(name.clone(), release_path.to_owned()))
+                .with_context(|| format!("The release has no signed capsule record for {name}"))?;
+            anyhow::ensure!(
+                &record.platform == platform
+                    && record.capsule_version == component.version
+                    && info
+                        .checksum
+                        .as_deref()
+                        .and_then(|value| value.strip_prefix("sha256:"))
+                        == Some(record.sha256.as_str())
+                    && info.size == Some(record.size)
+                    && info.cid.as_deref() == Some(record.cid.as_str()),
+                "The signed capsule record for {name} differs from the release components"
+            );
+            used.insert((name.clone(), release_path.to_owned()));
+        }
+    }
+    anyhow::ensure!(
+        used.len() == records.len(),
+        "The release lists a capsule record no component row uses"
+    );
+    Ok(())
 }
 
 fn verify_payload(
@@ -542,14 +571,74 @@ impl Admission {
 /// Admit a signed release's components for acquisition. The release envelope
 /// must verify against an accepted publisher DID, `components` must be the exact
 /// bytes its `release_platform` descriptor binds, and every row the release can
-/// serve must have exactly its signed record (optional before records are
-/// required). This is the only way to admit rows of a signed release.
+/// serve must have exactly its signed record. Install and launch use this gate;
+/// explicit pre-v2 CLI rollback verifies its archive records separately.
 pub(crate) fn admit_release(
     release: &[u8],
     publisher_dids: &[String],
     components: &[u8],
     release_platform: &str,
 ) -> Result<(crate::setup::ComponentsManifest, Admission)> {
+    let (envelope, manifest) =
+        release_manifest(release, publisher_dids, components, release_platform)?;
+    let payload = &envelope["payload"];
+    let admission = admit_components(
+        CapsuleRecords::from_release(payload, publisher_dids)?,
+        &manifest,
+        envelope["signer_did"]
+            .as_str()
+            .context("release signer missing")?,
+    )?;
+    Ok((manifest, admission))
+}
+
+/// The updater calls this only for explicit CLI rollback to a strictly older
+/// release. Present archive records bind every admitted row; releases that
+/// predate records use only the signed components descriptor and manifest rows.
+pub(crate) fn admit_pre_records_rollback(
+    release: &[u8],
+    publisher_dids: &[String],
+    components: &[u8],
+    release_platform: &str,
+) -> Result<(crate::setup::ComponentsManifest, Admission)> {
+    let (envelope, manifest) =
+        release_manifest(release, publisher_dids, components, release_platform)?;
+    let payload = &envelope["payload"];
+    // This bridge accepts only the typed missing-v2 case; present v2 always uses
+    // normal admission, including malformed, foreign or mismatched records.
+    match CapsuleRecords::from_release(payload, publisher_dids) {
+        Err(error) if error.is::<UpdateRequired>() => {}
+        Err(error) => return Err(error),
+        Ok(_) => anyhow::bail!("Explicit pre-v2 rollback requires missing v2 records"),
+    }
+    if let Some(listed) = payload.get("capsule_records") {
+        let records = archive_records(listed, publisher_dids)?;
+        admit_archive_manifest(&records, &manifest)?;
+    }
+    let admission = Admission {
+        records: None,
+        signed: false,
+        image_only: false,
+        rows: Some(ManifestRows::of(&manifest)?),
+        #[cfg(unix)]
+        pins: None,
+        #[cfg(unix)]
+        publisher: Some(
+            envelope["signer_did"]
+                .as_str()
+                .context("release signer missing")?
+                .to_owned(),
+        ),
+    };
+    Ok((manifest, admission))
+}
+
+fn release_manifest(
+    release: &[u8],
+    publisher_dids: &[String],
+    components: &[u8],
+    release_platform: &str,
+) -> Result<(serde_json::Value, crate::setup::ComponentsManifest)> {
     use sha2::Digest as _;
     let (envelope, _) = crate::crypto::verify_release_envelope_against_dids(
         release,
@@ -563,14 +652,7 @@ pub(crate) fn admit_release(
         components.len() as u64,
     )?;
     let manifest: crate::setup::ComponentsManifest = serde_json::from_slice(components)?;
-    let admission = admit_components(
-        CapsuleRecords::from_release(payload, publisher_dids)?,
-        &manifest,
-        envelope["signer_did"]
-            .as_str()
-            .context("release signer missing")?,
-    )?;
-    Ok((manifest, admission))
+    Ok((envelope, manifest))
 }
 
 /// Admit a release's whole components manifest against its records before any
@@ -1524,5 +1606,90 @@ mod tests {
         altered.push(b'\n');
         assert!(admit_release(&release, dids, &altered, "aarch64-darwin").is_err());
         assert!(admit_release(&release, dids, &components, "x86_64-linux").is_err());
+
+        // Explicit Undo uses the same signed v1 archive rows and descriptor.
+        let mut legacy = payload.clone();
+        legacy.as_object_mut().unwrap().remove("capsule_records_v2");
+        let legacy_release = sign(&key, &legacy);
+        let (_, admission) =
+            admit_pre_records_rollback(&legacy_release, dids, &components, "aarch64-darwin")
+                .unwrap();
+        admission
+            .row("system", &row(&legacy["capsule_records"][0]["payload"]))
+            .unwrap();
+        let mut no_records = legacy.clone();
+        no_records
+            .as_object_mut()
+            .unwrap()
+            .remove("capsule_records");
+        let no_records_release = sign(&key, &no_records);
+        assert!(
+            admit_release(&no_records_release, dids, &components, "aarch64-darwin")
+                .err()
+                .unwrap()
+                .is::<UpdateRequired>()
+        );
+        let (_, admission) =
+            admit_pre_records_rollback(&no_records_release, dids, &components, "aarch64-darwin")
+                .unwrap();
+        admission
+            .row("system", &row(&legacy["capsule_records"][0]["payload"]))
+            .unwrap();
+        assert!(admission
+            .row("other", &row(&legacy["capsule_records"][0]["payload"]))
+            .is_err());
+        assert!(
+            admit_pre_records_rollback(&legacy_release, dids, &altered, "aarch64-darwin").is_err()
+        );
+        assert!(
+            admit_pre_records_rollback(&legacy_release, dids, &components, "x86_64-linux").is_err()
+        );
+        assert!(admit_pre_records_rollback(
+            &sign(&other, &legacy),
+            dids,
+            &components,
+            "aarch64-darwin"
+        )
+        .is_err());
+        for case in [
+            "bad signature",
+            "wrong signer",
+            "mismatched row",
+            "missing row",
+            "duplicate row",
+            "tampered v2",
+        ] {
+            let mut refused = legacy.clone();
+            let record = &legacy["capsule_records"][0]["payload"];
+            match case {
+                "bad signature" => {
+                    refused["capsule_records"][0]["payload"]["size"] = serde_json::json!(9)
+                }
+                "wrong signer" => {
+                    refused["capsule_records"][0] = signed_record_v1(&other, record.clone())
+                }
+                "mismatched row" => {
+                    let mut changed = record.clone();
+                    changed["size"] = serde_json::json!(9);
+                    refused["capsule_records"][0] = signed_record_v1(&key, changed);
+                }
+                "missing row" => refused["capsule_records"] = serde_json::json!([]),
+                "duplicate row" => refused["capsule_records"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(legacy["capsule_records"][0].clone()),
+                _ => refused["capsule_records_v2"] = serde_json::json!([{}]),
+            }
+            assert!(
+                admit_pre_records_rollback(
+                    &sign(&key, &refused),
+                    dids,
+                    &components,
+                    "aarch64-darwin"
+                )
+                .is_err(),
+                "{case}"
+            );
+        }
     }
 }
