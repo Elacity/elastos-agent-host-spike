@@ -835,6 +835,10 @@ async fn provider_probe(
     config.extra["journal_dir"] = serde_json::json!(base.join("providers/model-provider/journal"));
     let plan = super::super::model_plan::ModelInputs::new(&config, Vec::new()).unwrap();
     let offer = owner.assigned("slot-a").await.unwrap();
+    // The provider and engine share probe code, not an executable inode.
+    // Landlock grants execution to the provider's own inode.
+    let provider_path = base.join("providers/model-provider/authority-probe");
+    fs::copy(&offer.engine.path, &provider_path).unwrap();
     let (stdin, to_child) = pipe().unwrap();
     let (from_child, stdout) = pipe().unwrap();
     let spec = child::ChildSpec {
@@ -848,7 +852,7 @@ async fn provider_probe(
             super::super::rights_table::RIGHTS,
         )
         .unwrap(),
-        executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)
+        executable: CheckedExecutable::pinned(&provider_path, &offer.engine.digest)
             .unwrap()
             .with_home_data_dir(&base),
         args: if creation {

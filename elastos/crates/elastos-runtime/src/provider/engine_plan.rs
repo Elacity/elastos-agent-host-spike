@@ -320,7 +320,7 @@ pub fn build_landlock(
     let mut rules = Vec::new();
     for (name, path) in bindings(inputs) {
         let access = match name {
-            "ENGINE_COPY" => 1,                // EXECUTE
+            "ENGINE_COPY" => 1 | 4,            // EXECUTE | READ_FILE
             "ENGINE_LIB_DIR" => 4 | 8,         // READ_FILE | READ_DIR
             "ENGINE_WEIGHT" => 4,              // READ_FILE
             "ENGINE_BIND" => 4 | 2 | (1 << 9), // READ_FILE | WRITE_FILE | MAKE_SOCK

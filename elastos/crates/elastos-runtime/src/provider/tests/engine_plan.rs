@@ -224,7 +224,7 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
         assert!(engine.contains(name), "engine lost {name}");
     }
     let expected = [
-        ("ENGINE_COPY", &inputs.copy, 1),
+        ("ENGINE_COPY", &inputs.copy, 5),
         ("ENGINE_LIB_DIR", &inputs.lib_dir, 12),
         ("ENGINE_WEIGHT", &inputs.weight, 4),
         ("ENGINE_BIND", &inputs.bind_dir, 518),
@@ -555,6 +555,11 @@ fn engine_linux_plan_pins_weight_without_provider_storage() {
         (plan.root_dev[index], plan.root_ino[index]),
         (meta.dev(), meta.ino())
     );
+    assert!(plan.rules.iter().any(|rule| {
+        rule.0 == "ENGINE_COPY"
+            && rule.1 == inputs.copy
+            && rule.2 == crate::provider::landlock_plan::BINARY
+    }));
     assert!(plan
         .rules
         .iter()
