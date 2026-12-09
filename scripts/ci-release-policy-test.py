@@ -3605,6 +3605,89 @@ class CustodyKuboDownloadTests(unittest.TestCase):
 
 
 class InstalledJourneyTests(unittest.TestCase):
+    def test_source_template_signing_preserves_receipt_and_documents_copy_is_signed(self):
+        scripts = WORKFLOW.parents[2] / "scripts"
+        signing = runpy.run_path(str(scripts / "holder-canary-fixture.py"))
+        journey = runpy.run_path(str(scripts / "ci-installed-journeys.py"))
+        platform = signing["component_platform"]()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            home = root / "template"
+            data = home / "share/elastos"
+            folder = data / "capsules/documents"
+            folder.mkdir(parents=True)
+            (folder / "capsule.json").write_text('{"name":"documents"}')
+            runtime = data / "bin/elastos"
+            runtime.parent.mkdir()
+            # Stub the Runtime commands only. Exercise the real signing CLI and copy.
+            runtime.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""\
+                import hashlib, json, sys
+                from pathlib import Path
+                command, *args = sys.argv[1:]
+                if command == "--version":
+                    print("elastos 1.2.3")
+                elif command == "sign":
+                    path = Path(args[0]) / "capsule.json"
+                    value = json.loads(path.read_text())
+                    value["signature"] = "fixture-signature"
+                    path.write_text(json.dumps(value))
+                elif command in ("sign-payload", "stage-bundle"):
+                    if command == "sign-payload":
+                        key = Path(args[args.index("--key") + 1]).read_bytes()
+                        tag = hashlib.sha256(key).hexdigest()[:44].replace("0", "Z")
+                        signer = "did:key:z6Mk" + tag
+                        print(json.dumps({"signer_did": signer, "signature": "fixture-signature"}))
+                    else:
+                        value = {"cid": "fixture-bundle"}
+                        if "--signature" in args:
+                            value.update(json.loads(Path(args[-1]).read_text()))
+                            (Path(args[0]).parents[1] / "staged-fixture.json").write_text(json.dumps(value))
+                        print(json.dumps(value))
+                else:
+                    raise SystemExit(command)
+                """))
+            runtime.chmod(0o700)
+            catalogue = data / "components.json"
+            catalogue.write_text(json.dumps({"external": {
+                "documents": {"platforms": {platform: {
+                    "install_path": "capsules/documents", "strategy": "source-build", "checksum": None}}},
+                "llama-server": {"platforms": {platform: {"install_path": "libexec/engine"}}},
+            }}))
+            receipt = data / "receipts/source-home-installation.json"
+            receipt.parent.mkdir()
+            receipt.write_text(json.dumps({
+                "platform": platform, "components_sha256": "sha256:" + signing["sha"](catalogue),
+            }))
+            original_receipt = receipt.read_bytes()
+
+            subprocess.run([sys.executable, str(scripts / "holder-canary-fixture.py"),
+                            "sign-install", str(home), str(data), str(runtime)], check=True)
+            pinned = json.loads(original_receipt)["components_sha256"]
+            self.assertEqual("sha256:" + signing["sha"](catalogue), pinned)
+            self.assertEqual(receipt.read_bytes(), original_receipt)
+            self.assertNotIn("signature", json.loads((folder / "capsule.json").read_text()))
+
+            # Other journeys sign again with a fresh key after copying the source install.
+            ordinary_home = root / "ordinary"
+            ordinary = journey["fresh_fixture"](home, data, ordinary_home, include_engine=False)
+            journey["sign_fixture_install"](ordinary_home, ordinary)
+            self.assertNotIn("signature", json.loads((ordinary / "capsules/documents/capsule.json").read_text()))
+            self.assertEqual("sha256:" + signing["sha"](ordinary / "components.json"), pinned)
+            publisher_path = "ElastOS/SystemServices/Publisher/release.json"
+            template_release = json.loads((data / publisher_path).read_text())
+            ordinary_release = json.loads((ordinary / publisher_path).read_text())
+            self.assertNotEqual(ordinary_release["signer_did"], template_release["signer_did"])
+
+            copied = journey["prepare_documents_fixture"](home, data, root / "documents")
+            capsule = copied / "capsules/documents"
+            self.assertEqual(json.loads((capsule / "capsule.json").read_text())["signature"], "fixture-signature")
+            staged = json.loads((copied / "staged-fixture.json").read_text())
+            release = json.loads((copied / publisher_path).read_text())
+            self.assertEqual(staged["signer_did"], release["signer_did"])
+            self.assertEqual(release["payload"]["platforms"][signing["release_platform"]()]["components"],
+                             signing["descriptor"](copied / "components.json"))
+            self.assertEqual("sha256:" + signing["sha"](catalogue), pinned)
+
     def fixture(self, root, platform):
         root = root.resolve()
         home = root / "home"

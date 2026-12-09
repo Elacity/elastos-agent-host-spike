@@ -50,6 +50,9 @@ assert receipt["source"]["clean"] is True
 assert receipt["source"]["commit"] == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 assert receipt["source"]["tree"] == subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
 assert receipt["runtime"]["installed_sha256"] == "sha256:" + journey["digest"](data / "bin/elastos")
+destination = evidence.parent.parent / "source-home-documents-fixture"
+data = journey["prepare_documents_fixture"](home, data, destination)
+home = destination
 # Bind the numeric loopback, but browse by name: WebAuthn refuses an IP address as the passkey site (main's home journey does the same).
 number = journey['free_port']()
 address = f"localhost:{number}"

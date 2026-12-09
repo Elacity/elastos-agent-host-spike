@@ -19177,16 +19177,34 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     let original = std::fs::read(&component).unwrap();
     let ledger = dir.join("capsules/install-cids.json");
     let installed = std::fs::read(&ledger).unwrap();
-    for (tamper, refusal) in [
-        (true, "signature verification failed"),
-        (false, "no install recorded it"),
+    let manifest_path = folder.join("capsule.json");
+    let signed_manifest = std::fs::read(&manifest_path).unwrap();
+    let mut unsigned: Value = serde_json::from_slice(&signed_manifest).unwrap();
+    assert!(unsigned
+        .as_object_mut()
+        .unwrap()
+        .remove("signature")
+        .is_some());
+    let mut tampered = original.clone();
+    tampered.push(0);
+    let unsigned = serde_json::to_vec(&unsigned).unwrap();
+    for (path, replacement, refusal) in [
+        (
+            &component,
+            Some(tampered.as_slice()),
+            "signature verification failed",
+        ),
+        (&ledger, None, "no install recorded it"),
+        (
+            &manifest_path,
+            Some(unsigned.as_slice()),
+            "is unsigned and not from the installed signed release",
+        ),
     ] {
-        if tamper {
-            let mut tampered = original.clone();
-            tampered.push(0);
-            std::fs::write(&component, tampered).unwrap();
+        if let Some(bytes) = replacement {
+            std::fs::write(path, bytes).unwrap();
         } else {
-            std::fs::remove_file(&ledger).unwrap();
+            std::fs::remove_file(path).unwrap();
         }
         let (router, request) = if http {
             (
@@ -19233,11 +19251,14 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
             );
         } else {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
-            assert!(String::from_utf8_lossy(&body).contains(refusal), "{body:?}");
+            let detail = String::from_utf8_lossy(&body);
+            assert!(detail.contains(refusal), "{detail}");
+            assert!(!detail.contains("capsule_id"), "{detail}");
         }
         assert!(runtime.list_capsules().await.is_empty());
         std::fs::write(&component, &original).unwrap();
         std::fs::write(&ledger, &installed).unwrap();
+        std::fs::write(&manifest_path, &signed_manifest).unwrap();
     }
     let downloads_uri = format!("{root}/Downloads/note.md");
     let downloads_path = elastos_common::localhost::rooted_localhost_fs_path(

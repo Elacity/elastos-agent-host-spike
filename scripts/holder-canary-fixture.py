@@ -337,7 +337,7 @@ def pack_source_documents(data, run, key):
     return folder
 
 
-def sign_install(home, data, runtime, environment, preserve_source=False):
+def sign_install(home, data, runtime, environment, preserve_source=False, package_documents=False):
     """Install a release trusted only by this fixture Home; discard its signing key."""
     sources = json.loads((data / "sources.json").read_text()) if preserve_source else None
     selected = None
@@ -365,7 +365,7 @@ def sign_install(home, data, runtime, environment, preserve_source=False):
         return {"payload": payload, **sign_bytes(canonical, domain)}
 
     try:
-        documents = pack_source_documents(data, run, key)
+        documents = pack_source_documents(data, run, key) if package_documents else None
         prepare_installed_components(data)
         version = subprocess.run([str(runtime), "--version"], capture_output=True, text=True,
                                  env=environment(home), cwd=home, timeout=30, check=True).stdout.strip().removeprefix("elastos ")
@@ -467,6 +467,8 @@ if __name__ == "__main__":
     signing.add_argument("data", type=Path)
     signing.add_argument("runtime", type=Path)
     signing.add_argument("--preserve-source", action="store_true")
+    signing.add_argument("--package-documents", action="store_true",
+                         help="package and sign Documents in its disposable journey copy")
     restricting = commands.add_parser("restrict-components")
     restricting.add_argument("data", type=Path)
     restricting.add_argument("published", type=Path)
@@ -476,6 +478,6 @@ if __name__ == "__main__":
         def environment(home):
             return {**os.environ, "HOME": str(home), "XDG_DATA_HOME": str(args.data.parent)}
         sign_install(args.home.resolve(), args.data.resolve(), args.runtime.resolve(), environment,
-                     preserve_source=args.preserve_source)
+                     preserve_source=args.preserve_source, package_documents=args.package_documents)
     else:
         restrict_components(args.data.resolve(), args.published.resolve(), args.names)
