@@ -1436,6 +1436,10 @@ async fn run_upgrade_with_restart(
         )
         .or_else(|error| {
             if pre_records_rollback && error.is::<crate::capsule_record::UpdateRequired>() {
+                crate::capsule_record::validate_rollback_archive_records(
+                    &release["payload"],
+                    &source.publisher_dids,
+                )?;
                 Ok(None)
             } else {
                 Err(error)
@@ -5047,6 +5051,221 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    fn pre_v2_fixture(components: &[u8], records: Option<serde_json::Value>) -> PublishedRelease {
+        use sha2::Digest as _;
+        let executable = b"#!/bin/sh\nprintf 'elastos 0.6.9\\n'\n";
+        let descriptor = |bytes: &[u8]| {
+            serde_json::json!({
+                "cid":raw_cid(bytes), "sha256":hex::encode(sha2::Sha256::digest(bytes)), "size":bytes.len()
+            })
+        };
+        let mut payload = crate::capsule_record::with_record_fields(
+            serde_json::json!({
+                "schema":"elastos.release/v1", "version":"0.6.9", "channel":"stable",
+                "platforms":{(detect_release_platform()):{
+                    "binary":descriptor(executable), "components":descriptor(components)
+                }}
+            }),
+            crate::capsule_record::records_matching_components(
+                components,
+                &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            ),
+        );
+        let mut publication = PublishedRelease {
+            _input: tempfile::tempdir().unwrap(),
+            head_cid: String::new(),
+            content: std::collections::HashMap::from([
+                (raw_cid(executable), executable.to_vec()),
+                (raw_cid(components), components.to_vec()),
+            ]),
+        };
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("capsule_records_v2");
+        if let Some(records) = records {
+            payload["capsule_records"] = records;
+        }
+        let release = signed_envelope(7, payload, "elastos.release.v1");
+        let mut head = binding_head(&release);
+        head["version"] = serde_json::json!("0.6.9");
+        let head = binding_envelope(head, "elastos.release.head.v1");
+        publication.head_cid = raw_cid(&head);
+        publication.content.insert(raw_cid(&release), release);
+        publication
+            .content
+            .insert(publication.head_cid.clone(), head);
+        publication
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_v2_rollback_checks_archive_records_before_check_or_binary_fetch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for records in [
+            serde_json::Value::Null,
+            serde_json::json!([{}]),
+            serde_json::json!([
+                serde_json::from_slice::<serde_json::Value>(&signed_envelope(
+                    9,
+                    serde_json::json!({}),
+                    "elastos.capsule.record.v1"
+                ))
+                .unwrap()
+            ]),
+        ] {
+            for check in [true, false] {
+                let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+                let before = release_files(&data, &binary);
+                let publication = pre_v2_fixture(EMPTY_COMPONENTS, Some(records.clone()));
+                let requests = std::sync::Arc::new(AtomicUsize::new(0));
+                let observed = requests.clone();
+                let binary_cid = raw_cid(b"#!/bin/sh\nprintf 'elastos 0.6.9\\n'\n");
+                let fetch: FetchFn = Box::new(move |cid| {
+                    if cid == binary_cid {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let bytes = publication.content.get(&cid).unwrap().clone();
+                    Box::pin(async move { Ok(bytes) })
+                });
+                let result = run_update_for_data_dir_with_mode(
+                    &data,
+                    &fetch,
+                    None,
+                    check,
+                    Some(publication.head_cid),
+                    "0.7.0",
+                    true,
+                    true,
+                    false,
+                    crate::setup::FirstPartyCarrierContext::Setup,
+                    ApplyMode::Normal,
+                )
+                .await;
+                let error = result.expect_err("invalid archive records passed rollback");
+                assert!(error.is::<ReleaseRefused>(), "--check={check}: {error:#}");
+                assert_eq!(
+                    requests.load(Ordering::SeqCst),
+                    0,
+                    "Runtime fetched before archive record refusal"
+                );
+                assert_eq!(release_files(&data, &binary), before);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_v2_normal_rollback_installs_unpinned_requires_only_with_rollback_admission() {
+        use sha2::Digest as _;
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::write(
+            scratch.path().join("capsule.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema":"elastos.capsule/v1", "name":"system", "version":"0.1.0",
+                "role":"content", "type":"data", "entrypoint":"payload.bin",
+                "projections":["content"], "requires":[{"name":"object-provider", "kind":"capsule"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(scratch.path().join("payload.bin"), b"older support").unwrap();
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        for name in ["capsule.json", "payload.bin"] {
+            let bytes = std::fs::read(scratch.path().join(name)).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, format!("pkg/{name}"), bytes.as_slice())
+                .unwrap();
+        }
+        let archive = tar.into_inner().unwrap().finish().unwrap();
+        let info = serde_json::json!({
+            "release_path":"system.tar.gz", "install_path":"capsules/system", "extract_path":"pkg",
+            "cid":raw_cid(&archive), "size":archive.len(),
+            "checksum":format!("sha256:{}", hex::encode(sha2::Sha256::digest(&archive)))
+        });
+        let components = serde_json::to_vec(&serde_json::json!({
+            "schema":"elastos.components/v1", "capsules":{},
+            "profiles":{"home":{"components":["system"]}},
+            "external":{"system":{"type":"data", "install_path":"capsules/system",
+                "platforms":{(crate::setup::detect_platform()):info}}}
+        }))
+        .unwrap();
+        let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+        let dest = data.join("capsules/system");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("payload.bin"), b"newer support").unwrap();
+        let before = release_files(&data, &binary);
+        let served = std::collections::HashMap::from([(raw_cid(&archive), archive)]);
+        crate::setup::release_closure_tests::transport::FILES
+            .scope(served, async {
+                // Identical archive and Home, but a row without rollback admission.
+                let row = crate::capsule_record::AdmittedRow::for_test(
+                    "system",
+                    &serde_json::from_value(info).unwrap(),
+                );
+                let error = crate::setup::install_first_party_component_via_carrier(
+                    &data,
+                    &row,
+                    &dest,
+                    crate::setup::FirstPartyCarrierContext::Setup,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("bundle_requirement_unpinned"),
+                    "{error:#}"
+                );
+                assert_eq!(release_files(&data, &binary), before);
+                assert_eq!(
+                    std::fs::read(dest.join("payload.bin")).unwrap(),
+                    b"newer support"
+                );
+                let publication = pre_v2_fixture(&components, None);
+                let fetch: FetchFn = Box::new(move |cid| {
+                    let bytes = publication.content.get(&cid).unwrap().clone();
+                    Box::pin(async move { Ok(bytes) })
+                });
+                run_update_for_data_dir_with_mode(
+                    &data,
+                    &fetch,
+                    None,
+                    false,
+                    Some(publication.head_cid),
+                    "0.7.0",
+                    true,
+                    true,
+                    false,
+                    crate::setup::FirstPartyCarrierContext::Setup,
+                    ApplyMode::Normal,
+                )
+                .await
+                .unwrap();
+            })
+            .await;
+        assert_eq!(
+            std::fs::read(dest.join("payload.bin")).unwrap(),
+            b"older support"
+        );
+        assert_eq!(
+            std::fs::read(&binary).unwrap(),
+            b"#!/bin/sh\nprintf 'elastos 0.6.9\\n'\n"
+        );
+        assert_eq!(
+            std::fs::read(data.join("components.json")).unwrap(),
+            components
+        );
+        assert_eq!(
+            std::fs::read(data.join("owner-data")).unwrap(),
+            b"owner data"
+        );
+        assert!(!InstallTransaction::has_pending_recovery(&binary));
     }
 
     #[cfg(unix)]

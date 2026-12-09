@@ -181,6 +181,18 @@ fn record_list(value: &serde_json::Value) -> Result<&[serde_json::Value]> {
     Ok(rows)
 }
 
+/// Check any v1 records before an explicit rollback can return a plan or fetch
+/// Runtime. Binding those records to components remains the later admission gate.
+pub(crate) fn validate_rollback_archive_records(
+    release: &serde_json::Value,
+    publisher_dids: &[String],
+) -> Result<()> {
+    if let Some(listed) = release.get("capsule_records") {
+        archive_records(listed, publisher_dids)?;
+    }
+    Ok(())
+}
+
 fn archive_records(
     legacy: &serde_json::Value,
     publisher_dids: &[String],
@@ -324,6 +336,8 @@ pub(crate) struct Admission {
     rows: Option<ManifestRows>,
     #[cfg(unix)]
     pub(crate) pins: Option<std::sync::Arc<ReleasePins>>,
+    #[cfg(unix)]
+    pre_records_rollback: bool,
 }
 
 /// Every fetchable row of one manifest, as signed: `external` rows, their
@@ -376,6 +390,8 @@ pub(crate) struct AdmittedRow {
     info: PlatformInfo,
     #[cfg(unix)]
     pub(crate) pins: Option<std::sync::Arc<ReleasePins>>,
+    #[cfg(unix)]
+    pre_records_rollback: bool,
 }
 
 impl AdmittedRow {
@@ -385,6 +401,12 @@ impl AdmittedRow {
 
     pub(crate) fn info(&self) -> &PlatformInfo {
         &self.info
+    }
+
+    /// Only explicit pre-v2 rollback admission permits unpinned archive requirements.
+    #[cfg(unix)]
+    pub(crate) fn is_pre_records_rollback(&self) -> bool {
+        self.pre_records_rollback
     }
 
     /// The row the staged check walks. Callers pass the install path they
@@ -421,6 +443,8 @@ impl AdmittedRow {
             #[cfg(unix)]
             pins: None,
             #[cfg(unix)]
+            pre_records_rollback: false,
+            #[cfg(unix)]
             publisher: None,
         }
     }
@@ -446,6 +470,8 @@ impl Admission {
             #[cfg(unix)]
             pins: None,
             #[cfg(unix)]
+            pre_records_rollback: false,
+            #[cfg(unix)]
             publisher: None,
         })
     }
@@ -463,6 +489,8 @@ impl Admission {
             #[cfg(unix)]
             pins: None,
             #[cfg(unix)]
+            pre_records_rollback: false,
+            #[cfg(unix)]
             publisher: None,
         })
     }
@@ -478,6 +506,8 @@ impl Admission {
             rows: None,
             #[cfg(unix)]
             pins: None,
+            #[cfg(unix)]
+            pre_records_rollback: false,
             #[cfg(unix)]
             publisher: None,
         }
@@ -517,6 +547,8 @@ impl Admission {
             info: info.clone(),
             #[cfg(unix)]
             pins: self.pins.clone(),
+            #[cfg(unix)]
+            pre_records_rollback: self.pre_records_rollback,
             #[cfg(unix)]
             publisher: self.publisher.clone(),
         })
@@ -562,6 +594,8 @@ impl Admission {
             info,
             #[cfg(unix)]
             pins: None,
+            #[cfg(unix)]
+            pre_records_rollback: self.pre_records_rollback,
             #[cfg(unix)]
             publisher: None,
         })
@@ -623,6 +657,8 @@ pub(crate) fn admit_pre_records_rollback(
         #[cfg(unix)]
         pins: None,
         #[cfg(unix)]
+        pre_records_rollback: true,
+        #[cfg(unix)]
         publisher: Some(
             envelope["signer_did"]
                 .as_str()
@@ -672,6 +708,8 @@ fn admit_components(
         None => {}
     }
     Ok(Admission {
+        #[cfg(unix)]
+        pre_records_rollback: false,
         #[cfg(unix)]
         publisher: Some(publisher.to_owned()),
         #[cfg(unix)]
@@ -747,6 +785,8 @@ impl ReleasePins {
             info,
             #[cfg(unix)]
             pins: None,
+            #[cfg(unix)]
+            pre_records_rollback: false,
             #[cfg(unix)]
             publisher: Some(self.publisher.clone()),
         })
@@ -1617,6 +1657,22 @@ mod tests {
         admission
             .row("system", &row(&legacy["capsule_records"][0]["payload"]))
             .unwrap();
+        #[cfg(unix)]
+        {
+            let rollback_row = admission
+                .row("system", &row(&legacy["capsule_records"][0]["payload"]))
+                .unwrap();
+            assert!(rollback_row.is_pre_records_rollback());
+            assert!(rollback_row
+                .with_install_path("capsules/system")
+                .is_pre_records_rollback());
+            let (_, ordinary) =
+                admit_release(&release, dids, &components, "aarch64-darwin").unwrap();
+            assert!(!ordinary
+                .row("system", rollback_row.info())
+                .unwrap()
+                .is_pre_records_rollback());
+        }
         let mut no_records = legacy.clone();
         no_records
             .as_object_mut()
@@ -1635,6 +1691,22 @@ mod tests {
         admission
             .row("system", &row(&legacy["capsule_records"][0]["payload"]))
             .unwrap();
+        #[cfg(unix)]
+        {
+            let rollback_row = admission
+                .row("system", &row(&legacy["capsule_records"][0]["payload"]))
+                .unwrap();
+            assert!(rollback_row.is_pre_records_rollback());
+            assert!(rollback_row
+                .with_install_path("capsules/system")
+                .is_pre_records_rollback());
+            let (_, ordinary) =
+                admit_release(&release, dids, &components, "aarch64-darwin").unwrap();
+            assert!(!ordinary
+                .row("system", rollback_row.info())
+                .unwrap()
+                .is_pre_records_rollback());
+        }
         assert!(admission
             .row("other", &row(&legacy["capsule_records"][0]["payload"]))
             .is_err());
