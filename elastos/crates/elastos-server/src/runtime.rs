@@ -6348,14 +6348,18 @@ pub(crate) mod tests {
 
     static DOCUMENTS_REGISTER_YIELD: AtomicBool = AtomicBool::new(false);
 
+    // Its only caller, documents_concurrent_opens_keep_one_resident_and_a_frame, is Unix-only.
+    #[cfg(unix)]
     struct DocumentsRegisterYieldGuard;
 
+    #[cfg(unix)]
     impl Drop for DocumentsRegisterYieldGuard {
         fn drop(&mut self) {
             DOCUMENTS_REGISTER_YIELD.store(false, Ordering::SeqCst);
         }
     }
 
+    #[cfg(unix)]
     impl DocumentsRegisterYieldGuard {
         fn arm() -> Self {
             DOCUMENTS_REGISTER_YIELD.store(true, Ordering::SeqCst);
