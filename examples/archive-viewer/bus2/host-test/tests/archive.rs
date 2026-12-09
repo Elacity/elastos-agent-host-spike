@@ -72,7 +72,13 @@ fn list_items(nodes: &[Node]) -> Vec<String> {
         .iter()
         .filter_map(|node| match node {
             Node::List { items, .. } => Some(items),
-            _ => None,
+            Node::Heading { .. }
+            | Node::Paragraph { .. }
+            | Node::Code { .. }
+            | Node::Quote { .. }
+            | Node::Rule
+            | Node::Button { .. }
+            | Node::Image { .. } => None,
         })
         .flatten()
         .map(|item| match item {
@@ -86,7 +92,9 @@ fn all_text(nodes: &[Node]) -> Vec<String> {
     let mut out = Vec::new();
     for node in nodes {
         match node {
-            Node::Heading { spans, .. } | Node::Paragraph { spans } => {
+            Node::Heading { spans, .. }
+            | Node::Paragraph { spans }
+            | Node::Button { spans, .. } => {
                 out.push(piece_text(spans));
             }
             Node::List { items, .. } => {

@@ -124,6 +124,185 @@ async fn change(
     assert_eq!(status, StatusCode::OK, "{result}");
     result
 }
+#[tokio::test(start_paused = true)]
+async fn wallet_signin_relay_ticket_is_monotonic_and_single_use() {
+    let data = tempfile::tempdir().unwrap();
+    let state = test_state(data.path());
+    for _ in 0..2 {
+        gateway_walletconnect::install_admission_for_test(&state, "live").await;
+        gateway_walletconnect::install_admission_for_test(&state, "expiring").await;
+        assert!(gateway_walletconnect::take_admission(&state, "live")
+            .await
+            .is_ok());
+        assert!(
+            gateway_walletconnect::take_admission(&state, "live")
+                .await
+                .is_err(),
+            "tickets are single use"
+        );
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert!(gateway_walletconnect::take_admission(&state, "expiring")
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wallet_signin_connector_admission_is_monotonic_and_single_use() {
+    let f = wallet_fixture::fixture();
+    let state = relay_state(&f).await;
+    seed_walletconnect_connector_config(f.data.path());
+    let connector = wallet_app_token(f.data.path(), WALLET_WALLETCONNECT_CAPSULE_ID, &f.actor);
+    let mut headers = HeaderMap::new();
+    headers.insert(HOST, "localhost:61180".parse().unwrap());
+    headers.insert("origin", "null".parse().unwrap());
+    headers.insert("x-elastos-home-token", connector.parse().unwrap());
+    headers.insert("if-match", "\"0\"".parse().unwrap());
+    let mut tickets = Vec::new();
+    for _ in 0..2 {
+        let response =
+            gateway_walletconnect::admission(AxumState(state.clone()), headers.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        tickets.push(body["token"].as_str().unwrap().to_string());
+    }
+    tokio::time::advance(Duration::from_secs(14)).await;
+    assert!(gateway_walletconnect::take_admission(&state, &tickets[0])
+        .await
+        .is_ok());
+    assert!(gateway_walletconnect::take_admission(&state, &tickets[0])
+        .await
+        .is_err());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let error = gateway_walletconnect::take_admission(&state, &tickets[1])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("expired"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn wallet_signin_attempt_admission_caps_ticket_at_attempt_deadline() {
+    let f = wallet_fixture::fixture();
+    let state = relay_state(&f).await;
+    seed_walletconnect_connector_config(f.data.path());
+    let pending = auth::begin(
+        f.data.path(), ORIGIN, "home-test",
+        serde_json::from_value(json!({"action":"add","connector":"wallet-walletconnect","address":"","chain_id":20,"browser_secret":BROWSER})).unwrap(),
+        Some(f.actor.clone()),
+    ).unwrap();
+    gateway_walletconnect::install_confirmation(&state, &pending, &f.actor.session_id)
+        .await
+        .unwrap();
+    let deadline = gateway_walletconnect::attempt_deadline_for_test(&state, &pending.ceremony_id)
+        .await
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-elastos-wallet-attempt",
+        pending.attempt_token.as_ref().unwrap().parse().unwrap(),
+    );
+    headers.insert(
+        "x-elastos-wallet-instance",
+        pending.instance_id.parse().unwrap(),
+    );
+    headers.insert(
+        "if-match",
+        format!("\"{}\"", pending.storage_revision).parse().unwrap(),
+    );
+    for advance in [15, 11] {
+        if advance == 11 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                remaining > Duration::from_secs(10),
+                "remaining={remaining:?}"
+            );
+            tokio::time::advance(remaining - Duration::from_secs(10)).await;
+        }
+        let response =
+            gateway_walletconnect::admission(AxumState(state.clone()), headers.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let ticket = body["token"].as_str().unwrap();
+        // Block the expiry task: ticket expiry must come from admission's cap.
+        let _issue = gateway_walletconnect::issue_lock(&state).await;
+        tokio::time::advance(Duration::from_secs(advance)).await;
+        let error = gateway_walletconnect::take_admission(&state, ticket)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("expired"), "{error}");
+    }
+    gateway_walletconnect::retire_attempt(&state, &pending.ceremony_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn wallet_signin_http_clock_step_boundaries() {
+    for offset in [-40, -60, -61, 40, 179, 180] {
+        let f = wallet_fixture::fixture();
+        let token =
+            issue_home_launch_token_for_auth_grant(f.data.path(), HOME_CAPSULE_ID, &f.actor)
+                .unwrap();
+        let app = gateway_router(relay_state(&f).await);
+        let payment_path = f
+            .data
+            .path()
+            .join("ElastOS/SystemServices/WalletConnect/internet.json");
+        let payment = std::fs::read(&payment_path).unwrap();
+        let b = begin(&app, &token, &f, "add", "", "wallet-metamask").await;
+        let approval = issue_passkey_step_up_token_for_test(
+            f.data.path(),
+            &token,
+            HOME_CAPSULE_ID,
+            auth::OPERATION,
+            &b.approval.as_ref().unwrap()["request"],
+        )
+        .unwrap();
+        let c = wallet_fixture::completion(&f, &b);
+        auth::set_wallet_clock_for_test(
+            f.data.path(),
+            Some((b.expires_at - 180).saturating_add_signed(offset)),
+        );
+        let (status, out) = call(&app, "/api/auth/wallet-methods/complete", Some(&token), Some(json!({"ceremony_id":c.ceremony_id,"browser_secret":c.browser_secret,"signature":c.signature,"signature_type":c.signature_type,"step_up_token":approval}))).await;
+        auth::set_wallet_clock_for_test(f.data.path(), None);
+        let expected = if (-60..180).contains(&offset) {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(status, expected, "add offset {offset}: {out}");
+        assert_eq!(std::fs::read(&payment_path).unwrap(), payment);
+        if !(-60..180).contains(&offset) {
+            continue;
+        }
+        for offset in [-40, -60, -61, 40, 179, 180] {
+            let (status, out) = call(&app, "/api/auth/wallet/signin/begin", None, Some(json!({"connector":"wallet-metamask","address":f.address,"chain_id":20,"browser_secret":BROWSER}))).await;
+            assert_eq!(status, StatusCode::OK, "{out}");
+            let b: auth::BeginResult = serde_json::from_value(out).unwrap();
+            let c = wallet_fixture::completion(&f, &b);
+            auth::set_wallet_clock_for_test(
+                f.data.path(),
+                Some((b.expires_at - 180).saturating_add_signed(offset)),
+            );
+            let (status, out) = call(&app, "/api/auth/wallet/signin/complete", None, Some(json!({"ceremony_id":c.ceremony_id,"browser_secret":c.browser_secret,"signature":c.signature,"signature_type":c.signature_type}))).await;
+            auth::set_wallet_clock_for_test(f.data.path(), None);
+            let expected = if (-60..180).contains(&offset) {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(status, expected, "signin offset {offset}: {out}");
+            assert_eq!(std::fs::read(&payment_path).unwrap(), payment);
+        }
+    }
+}
+
 #[tokio::test]
 async fn round7_ten_cancelled_wallet_signins_keep_real_passkey_begin_available() {
     for connector in ["wallet-metamask", "wallet-walletconnect"] {

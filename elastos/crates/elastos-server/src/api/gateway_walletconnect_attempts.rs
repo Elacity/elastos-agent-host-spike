@@ -570,23 +570,19 @@ pub(in crate::api) async fn admission(state: &GatewayState, headers: &HeaderMap)
         {
             return Err(StaleRevision.into());
         }
+        let deadline = store.deadline.min(Instant::now() + Duration::from_secs(15));
         let principal = actor(&context.ceremony_id);
         inner
             .admissions
-            .retain(|_, (expiry, _, _)| *expiry > now_ts());
+            .retain(|_, (expiry, _, _)| *expiry > Instant::now());
         anyhow::ensure!(
             inner.admissions.values().all(|(_, _, p)| p != &principal),
             "WalletConnect attempt admission already issued"
         );
         let token = crate::auth::random_secret_hex();
-        inner.admissions.insert(
-            token.clone(),
-            (
-                context.expires_at.min(now_ts() + 15),
-                headers.clone(),
-                principal,
-            ),
-        );
+        inner
+            .admissions
+            .insert(token.clone(), (deadline, headers.clone(), principal));
         Ok::<_, anyhow::Error>(json!({"token":token}))
     }
     .await;
