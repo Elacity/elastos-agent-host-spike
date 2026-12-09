@@ -1436,30 +1436,23 @@ async fn run_upgrade_with_restart(
             "Signed release {version} is older than installed release {installed_version}; use an explicit rollback command if intended"
         )));
     }
-    // Only an explicit CLI Undo may return to a release that predates v2 records.
-    let pre_records_rollback = force
+    // Admit signed records before fetching any artifacts or writing the install.
+    let records = crate::capsule_record::CapsuleRecords::from_release(
+        &release["payload"],
+        &source.publisher_dids,
+    );
+    if force
         && !repair_invalid_version
         && version_order == Ordering::Less
         && restart_owner.is_none()
-        && resolved_head_cid.is_some();
-    // Admission still precedes same-version success and every download or write.
-    refused(
-        crate::capsule_record::CapsuleRecords::from_release(
-            &release["payload"],
-            &source.publisher_dids,
-        )
-        .or_else(|error| {
-            if pre_records_rollback && error.is::<crate::capsule_record::UpdateRequired>() {
-                crate::capsule_record::validate_rollback_archive_records(
-                    &release["payload"],
-                    &source.publisher_dids,
-                )?;
-                Ok(None)
-            } else {
-                Err(error)
-            }
-        }),
-    )?;
+        && resolved_head_cid.is_some()
+        && records
+            .as_ref()
+            .is_err_and(|error| error.is::<crate::capsule_record::UpdateRequired>())
+    {
+        return refused(crate::capsule_record::admit_pre_records_rollback());
+    }
+    refused(records)?;
     if version_order == Ordering::Equal && !force && !repair_version {
         if !check_only && apply_mode == ApplyMode::Normal {
             on_heap(|| repair_current_release(data_dir, source, fetch_fn, carrier_context)).await?;
@@ -1649,32 +1642,12 @@ async fn run_upgrade_with_restart(
     })())?;
     // Every row of the next release, replaced or kept, has exactly its record.
     // This is an understood check too, so its refusal wins over the installer.
-    let (_, next_admission) = refused(
-        crate::capsule_record::admit_release(
-            &release_bytes,
-            &source.publisher_dids,
-            &comp_data,
-            release_platform,
-        )
-        .or_else(|error| {
-            if pre_records_rollback && error.is::<crate::capsule_record::UpdateRequired>() {
-                crate::capsule_record::admit_pre_records_rollback(
-                    &release_bytes,
-                    &source.publisher_dids,
-                    &comp_data,
-                    release_platform,
-                )
-            } else {
-                Err(error)
-            }
-        }),
-    )?;
-    if pre_records_rollback
-        && release["payload"].get("capsule_records").is_none()
-        && release["payload"].get("capsule_records_v2").is_none()
-    {
-        println!("  The older version {version} predates capsule records.");
-    }
+    let (_, next_admission) = refused(crate::capsule_record::admit_release(
+        &release_bytes,
+        &source.publisher_dids,
+        &comp_data,
+        release_platform,
+    ))?;
     installer_required(
         source,
         version,
@@ -5179,7 +5152,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn pre_v2_normal_rollback_installs_unpinned_requires_only_with_rollback_admission() {
+    async fn pre_v2_normal_rollback_requires_an_update_without_writing() {
         use sha2::Digest as _;
         let scratch = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -5252,7 +5225,7 @@ mod tests {
                     let bytes = publication.content.get(&cid).unwrap().clone();
                     Box::pin(async move { Ok(bytes) })
                 });
-                run_update_for_data_dir_with_mode(
+                let error = run_update_for_data_dir_with_mode(
                     &data,
                     &fetch,
                     None,
@@ -5266,20 +5239,25 @@ mod tests {
                     ApplyMode::Normal,
                 )
                 .await
-                .unwrap();
+                .unwrap_err();
+                assert!(
+                    error
+                        .chain()
+                        .any(|cause| cause.is::<crate::capsule_record::UpdateRequired>()),
+                    "{error:#}"
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("update to a current release instead"),
+                    "{error:#}"
+                );
             })
             .await;
+        assert_eq!(release_files(&data, &binary), before);
         assert_eq!(
             std::fs::read(dest.join("payload.bin")).unwrap(),
-            b"older support"
-        );
-        assert_eq!(
-            std::fs::read(&binary).unwrap(),
-            b"#!/bin/sh\nprintf 'elastos 0.6.9\\n'\n"
-        );
-        assert_eq!(
-            std::fs::read(data.join("components.json")).unwrap(),
-            components
+            b"newer support"
         );
         assert_eq!(
             std::fs::read(data.join("owner-data")).unwrap(),
@@ -5311,7 +5289,12 @@ mod tests {
             std::fs::write(metadata.join("capsule.json"), b"native provider metadata").unwrap();
             std::os::unix::fs::symlink("capsule.json", metadata.join("metadata-link")).unwrap();
             let before = release_files(&data, &binary);
-            let publication = pre_v2_fixture(EMPTY_COMPONENTS, None);
+            let publication = published_release_with_version(
+                b"#!/bin/sh\nprintf 'elastos 0.6.9\\n'\n",
+                EMPTY_COMPONENTS,
+                None,
+                "0.6.9",
+            );
             let head = publication.head_cid.clone();
             let fetch: FetchFn = Box::new(move |cid| {
                 let bytes = publication.content.get(&cid).unwrap().clone();
@@ -5369,30 +5352,30 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn pre_v2_release_requires_explicit_older_rollback() {
-        for (version, rollback, repair, records, succeeds) in [
-            ("0.6.9", false, false, "missing v2", false),
-            ("0.7.0", false, false, "missing v2", false),
-            ("0.7.1", false, false, "missing v2", false),
-            ("0.6.9", true, false, "missing v2", true),
-            ("0.7.0", true, false, "missing v2", false),
-            ("0.7.1", true, false, "missing v2", false),
-            ("0.6.9", false, true, "missing v2", false),
-            ("0.7.0", false, true, "missing v2", false),
-            ("0.7.1", false, true, "missing v2", false),
-            ("0.6.9", true, false, "tampered v2", false),
-            ("0.7.0", false, false, "tampered v2", false),
-            ("0.7.1", false, false, "tampered v2", false),
-            ("0.6.9", true, false, "bad v1", false),
-            ("0.6.9", true, false, "no records", true),
-            ("0.6.9", false, false, "no records", false),
-            ("0.7.0", false, false, "no records", false),
-            ("0.7.1", false, false, "no records", false),
-            ("0.7.0", true, false, "no records", false),
-            ("0.7.1", true, false, "no records", false),
-            ("0.6.9", false, true, "no records", false),
-            ("0.7.0", false, true, "no records", false),
-            ("0.7.1", false, true, "no records", false),
+    async fn pre_v2_release_is_refused_in_update_and_rollback() {
+        for (version, rollback, repair, records) in [
+            ("0.6.9", false, false, "missing v2"),
+            ("0.7.0", false, false, "missing v2"),
+            ("0.7.1", false, false, "missing v2"),
+            ("0.6.9", true, false, "missing v2"),
+            ("0.7.0", true, false, "missing v2"),
+            ("0.7.1", true, false, "missing v2"),
+            ("0.6.9", false, true, "missing v2"),
+            ("0.7.0", false, true, "missing v2"),
+            ("0.7.1", false, true, "missing v2"),
+            ("0.6.9", true, false, "tampered v2"),
+            ("0.7.0", false, false, "tampered v2"),
+            ("0.7.1", false, false, "tampered v2"),
+            ("0.6.9", true, false, "bad v1"),
+            ("0.6.9", true, false, "no records"),
+            ("0.6.9", false, false, "no records"),
+            ("0.7.0", false, false, "no records"),
+            ("0.7.1", false, false, "no records"),
+            ("0.7.0", true, false, "no records"),
+            ("0.7.1", true, false, "no records"),
+            ("0.6.9", false, true, "no records"),
+            ("0.7.0", false, true, "no records"),
+            ("0.7.1", false, true, "no records"),
         ] {
             let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
             let before = release_files(&data, &binary);
@@ -5448,33 +5431,27 @@ mod tests {
                 ApplyMode::FrozenOffline,
             )
             .await;
-            if succeeds {
-                result.unwrap();
-                assert_eq!(std::fs::read(&binary).unwrap(), executable.as_bytes());
-                assert_eq!(
-                    load_trusted_sources(&data)
-                        .unwrap()
-                        .default_source()
-                        .unwrap()
-                        .installed_version,
-                    version
+            let error = result.unwrap_err();
+            assert!(error.is::<ReleaseRefused>(), "{records}: {error:#}");
+            if version == "0.6.9" && !rollback {
+                assert!(
+                    error.to_string().contains("older than installed release"),
+                    "{error:#}"
                 );
-            } else {
-                let error = result.unwrap_err();
-                assert!(error.is::<ReleaseRefused>(), "{records}: {error:#}");
-                if version == "0.6.9" && !rollback {
-                    assert!(
-                        error.to_string().contains("older than installed release"),
-                        "{error:#}"
-                    );
-                } else if matches!(records, "missing v2" | "no records") {
-                    assert_eq!(
-                        error.to_string(),
-                        crate::capsule_record::UpdateRequired.to_string()
-                    );
-                }
-                assert_eq!(release_files(&data, &binary), before, "{records}");
+            } else if version == "0.6.9" && rollback && records != "tampered v2" {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("update to a current release instead"),
+                    "{error:#}"
+                );
+            } else if matches!(records, "missing v2" | "no records") {
+                assert_eq!(
+                    error.to_string(),
+                    crate::capsule_record::UpdateRequired.to_string()
+                );
             }
+            assert_eq!(release_files(&data, &binary), before, "{records}");
             assert_eq!(
                 std::fs::read(data.join("owner-data")).unwrap(),
                 b"owner data"

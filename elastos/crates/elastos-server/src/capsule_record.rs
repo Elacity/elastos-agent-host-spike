@@ -181,18 +181,6 @@ fn record_list(value: &serde_json::Value) -> Result<&[serde_json::Value]> {
     Ok(rows)
 }
 
-/// Check any v1 records before an explicit rollback can return a plan or fetch
-/// Runtime. Binding those records to components remains the later admission gate.
-pub(crate) fn validate_rollback_archive_records(
-    release: &serde_json::Value,
-    publisher_dids: &[String],
-) -> Result<()> {
-    if let Some(listed) = release.get("capsule_records") {
-        archive_records(listed, publisher_dids)?;
-    }
-    Ok(())
-}
-
 fn archive_records(
     legacy: &serde_json::Value,
     publisher_dids: &[String],
@@ -336,8 +324,6 @@ pub(crate) struct Admission {
     rows: Option<ManifestRows>,
     #[cfg(unix)]
     pub(crate) pins: Option<std::sync::Arc<ReleasePins>>,
-    #[cfg(unix)]
-    pre_records_rollback: bool,
 }
 
 /// Every fetchable row of one manifest, as signed: `external` rows, their
@@ -390,8 +376,6 @@ pub(crate) struct AdmittedRow {
     info: PlatformInfo,
     #[cfg(unix)]
     pub(crate) pins: Option<std::sync::Arc<ReleasePins>>,
-    #[cfg(unix)]
-    pre_records_rollback: bool,
 }
 
 impl AdmittedRow {
@@ -401,12 +385,6 @@ impl AdmittedRow {
 
     pub(crate) fn info(&self) -> &PlatformInfo {
         &self.info
-    }
-
-    /// Only explicit pre-v2 rollback admission permits unpinned archive requirements.
-    #[cfg(unix)]
-    pub(crate) fn is_pre_records_rollback(&self) -> bool {
-        self.pre_records_rollback
     }
 
     /// The row the staged check walks. Callers pass the install path they
@@ -443,8 +421,6 @@ impl AdmittedRow {
             #[cfg(unix)]
             pins: None,
             #[cfg(unix)]
-            pre_records_rollback: false,
-            #[cfg(unix)]
             publisher: None,
         }
     }
@@ -470,8 +446,6 @@ impl Admission {
             #[cfg(unix)]
             pins: None,
             #[cfg(unix)]
-            pre_records_rollback: false,
-            #[cfg(unix)]
             publisher: None,
         })
     }
@@ -489,8 +463,6 @@ impl Admission {
             #[cfg(unix)]
             pins: None,
             #[cfg(unix)]
-            pre_records_rollback: false,
-            #[cfg(unix)]
             publisher: None,
         })
     }
@@ -506,8 +478,6 @@ impl Admission {
             rows: None,
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
-            pre_records_rollback: false,
             #[cfg(unix)]
             publisher: None,
         }
@@ -547,8 +517,6 @@ impl Admission {
             info: info.clone(),
             #[cfg(unix)]
             pins: self.pins.clone(),
-            #[cfg(unix)]
-            pre_records_rollback: self.pre_records_rollback,
             #[cfg(unix)]
             publisher: self.publisher.clone(),
         })
@@ -595,8 +563,6 @@ impl Admission {
             #[cfg(unix)]
             pins: None,
             #[cfg(unix)]
-            pre_records_rollback: self.pre_records_rollback,
-            #[cfg(unix)]
             publisher: None,
         })
     }
@@ -605,8 +571,7 @@ impl Admission {
 /// Admit a signed release's components for acquisition. The release envelope
 /// must verify against an accepted publisher DID, `components` must be the exact
 /// bytes its `release_platform` descriptor binds, and every row the release can
-/// serve must have exactly its signed record. Install and launch use this gate;
-/// explicit pre-v2 CLI rollback verifies its archive records separately.
+/// serve must have exactly its signed record. Install, launch and Undo use this gate.
 pub(crate) fn admit_release(
     release: &[u8],
     publisher_dids: &[String],
@@ -626,47 +591,10 @@ pub(crate) fn admit_release(
     Ok((manifest, admission))
 }
 
-/// The updater calls this only for explicit CLI rollback to a strictly older
-/// release. Present archive records bind every admitted row; releases that
-/// predate records use only the signed components descriptor and manifest rows.
-pub(crate) fn admit_pre_records_rollback(
-    release: &[u8],
-    publisher_dids: &[String],
-    components: &[u8],
-    release_platform: &str,
-) -> Result<(crate::setup::ComponentsManifest, Admission)> {
-    let (envelope, manifest) =
-        release_manifest(release, publisher_dids, components, release_platform)?;
-    let payload = &envelope["payload"];
-    // This bridge accepts only the typed missing-v2 case; present v2 always uses
-    // normal admission, including malformed, foreign or mismatched records.
-    match CapsuleRecords::from_release(payload, publisher_dids) {
-        Err(error) if error.is::<UpdateRequired>() => {}
-        Err(error) => return Err(error),
-        Ok(_) => anyhow::bail!("Explicit pre-v2 rollback requires missing v2 records"),
-    }
-    if let Some(listed) = payload.get("capsule_records") {
-        let records = archive_records(listed, publisher_dids)?;
-        admit_archive_manifest(&records, &manifest)?;
-    }
-    let admission = Admission {
-        records: None,
-        signed: false,
-        image_only: false,
-        rows: Some(ManifestRows::of(&manifest)?),
-        #[cfg(unix)]
-        pins: None,
-        #[cfg(unix)]
-        pre_records_rollback: true,
-        #[cfg(unix)]
-        publisher: Some(
-            envelope["signer_did"]
-                .as_str()
-                .context("release signer missing")?
-                .to_owned(),
-        ),
-    };
-    Ok((manifest, admission))
+/// Refuse Undo before downloading or writing artifacts for a pre-records release.
+pub(crate) fn admit_pre_records_rollback() -> Result<()> {
+    Err(anyhow::Error::new(UpdateRequired)
+        .context("cannot roll back to a release that predates signed capsule records; update to a current release instead"))
 }
 
 fn release_manifest(
@@ -709,8 +637,6 @@ fn admit_components(
     }
     Ok(Admission {
         #[cfg(unix)]
-        pre_records_rollback: false,
-        #[cfg(unix)]
         publisher: Some(publisher.to_owned()),
         #[cfg(unix)]
         pins: records.as_ref().map(|records| {
@@ -725,6 +651,31 @@ fn admit_components(
         image_only: false,
         rows: Some(ManifestRows::of(manifest)?),
     })
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn test_admit_components(
+    records: Option<CapsuleRecords>,
+    manifest: &crate::setup::ComponentsManifest,
+    publisher: &str,
+) -> Result<Admission> {
+    admit_components(records, manifest, publisher)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn test_release_admission(components: &[u8], release_seed: u8) -> Admission {
+    let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+    let release_key = elastos_runtime::signature::SigningKey::from_bytes(&[release_seed; 32]);
+    let did = crate::crypto::encode_signing_key_did(&key);
+    let release_did = crate::crypto::encode_signing_key_did(&release_key);
+    let fields = records_matching_components(components, &key);
+    let records = CapsuleRecords::from_release(&fields, &[did, release_did.clone()]).unwrap();
+    admit_components(
+        records,
+        &serde_json::from_slice(components).unwrap(),
+        &release_did,
+    )
+    .unwrap()
 }
 
 /// Names and destinations from an admitted release, never from a capsule's own name.
@@ -785,8 +736,6 @@ impl ReleasePins {
             info,
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
-            pre_records_rollback: false,
             #[cfg(unix)]
             publisher: Some(self.publisher.clone()),
         })
@@ -906,6 +855,10 @@ pub(crate) enum ReleasePins {}
 
 #[cfg(not(unix))]
 impl ReleasePins {
+    pub(crate) fn component(&self, _: &str) -> Option<&crate::setup::Component> {
+        match *self {}
+    }
+
     pub(crate) fn resolve(&self, _: &str, _: bool) -> Result<AdmittedRow> {
         match *self {}
     }
@@ -1647,121 +1600,10 @@ mod tests {
         assert!(admit_release(&release, dids, &altered, "aarch64-darwin").is_err());
         assert!(admit_release(&release, dids, &components, "x86_64-linux").is_err());
 
-        // Explicit Undo uses the same signed v1 archive rows and descriptor.
-        let mut legacy = payload.clone();
-        legacy.as_object_mut().unwrap().remove("capsule_records_v2");
-        let legacy_release = sign(&key, &legacy);
-        let (_, admission) =
-            admit_pre_records_rollback(&legacy_release, dids, &components, "aarch64-darwin")
-                .unwrap();
-        admission
-            .row("system", &row(&legacy["capsule_records"][0]["payload"]))
-            .unwrap();
-        #[cfg(unix)]
-        {
-            let rollback_row = admission
-                .row("system", &row(&legacy["capsule_records"][0]["payload"]))
-                .unwrap();
-            assert!(rollback_row.is_pre_records_rollback());
-            assert!(rollback_row
-                .with_install_path("capsules/system")
-                .is_pre_records_rollback());
-            let (_, ordinary) =
-                admit_release(&release, dids, &components, "aarch64-darwin").unwrap();
-            assert!(!ordinary
-                .row("system", rollback_row.info())
-                .unwrap()
-                .is_pre_records_rollback());
-        }
-        let mut no_records = legacy.clone();
-        no_records
-            .as_object_mut()
-            .unwrap()
-            .remove("capsule_records");
-        let no_records_release = sign(&key, &no_records);
-        assert!(
-            admit_release(&no_records_release, dids, &components, "aarch64-darwin")
-                .err()
-                .unwrap()
-                .is::<UpdateRequired>()
-        );
-        let (_, admission) =
-            admit_pre_records_rollback(&no_records_release, dids, &components, "aarch64-darwin")
-                .unwrap();
-        admission
-            .row("system", &row(&legacy["capsule_records"][0]["payload"]))
-            .unwrap();
-        #[cfg(unix)]
-        {
-            let rollback_row = admission
-                .row("system", &row(&legacy["capsule_records"][0]["payload"]))
-                .unwrap();
-            assert!(rollback_row.is_pre_records_rollback());
-            assert!(rollback_row
-                .with_install_path("capsules/system")
-                .is_pre_records_rollback());
-            let (_, ordinary) =
-                admit_release(&release, dids, &components, "aarch64-darwin").unwrap();
-            assert!(!ordinary
-                .row("system", rollback_row.info())
-                .unwrap()
-                .is_pre_records_rollback());
-        }
-        assert!(admission
-            .row("other", &row(&legacy["capsule_records"][0]["payload"]))
-            .is_err());
-        assert!(
-            admit_pre_records_rollback(&legacy_release, dids, &altered, "aarch64-darwin").is_err()
-        );
-        assert!(
-            admit_pre_records_rollback(&legacy_release, dids, &components, "x86_64-linux").is_err()
-        );
-        assert!(admit_pre_records_rollback(
-            &sign(&other, &legacy),
-            dids,
-            &components,
-            "aarch64-darwin"
-        )
-        .is_err());
-        for case in [
-            "bad signature",
-            "wrong signer",
-            "mismatched row",
-            "missing row",
-            "duplicate row",
-            "tampered v2",
-        ] {
-            let mut refused = legacy.clone();
-            let record = &legacy["capsule_records"][0]["payload"];
-            match case {
-                "bad signature" => {
-                    refused["capsule_records"][0]["payload"]["size"] = serde_json::json!(9)
-                }
-                "wrong signer" => {
-                    refused["capsule_records"][0] = signed_record_v1(&other, record.clone())
-                }
-                "mismatched row" => {
-                    let mut changed = record.clone();
-                    changed["size"] = serde_json::json!(9);
-                    refused["capsule_records"][0] = signed_record_v1(&key, changed);
-                }
-                "missing row" => refused["capsule_records"] = serde_json::json!([]),
-                "duplicate row" => refused["capsule_records"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(legacy["capsule_records"][0].clone()),
-                _ => refused["capsule_records_v2"] = serde_json::json!([{}]),
-            }
-            assert!(
-                admit_pre_records_rollback(
-                    &sign(&key, &refused),
-                    dids,
-                    &components,
-                    "aarch64-darwin"
-                )
-                .is_err(),
-                "{case}"
-            );
-        }
+        let error = admit_pre_records_rollback().unwrap_err();
+        assert!(error.is::<UpdateRequired>());
+        assert!(error
+            .to_string()
+            .contains("update to a current release instead"));
     }
 }

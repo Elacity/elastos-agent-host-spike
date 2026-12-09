@@ -371,7 +371,9 @@ elastos update --rollback-to <previous head CID>
 ```
 
 Replace `<previous head CID>` with the saved CID. A plain update to an older
-release is refused. Undo needs the network: it fetches the changed parts of the
+release is refused. Undo requires a target with signed v2 capsule records.
+If the target predates those records, update to a current release instead.
+Undo needs the network because it fetches the changed parts of the
 previous release again by CID from the trusted source, so the source must be
 reachable. Undo keeps your identity, accounts, and user data, including data
 written after the update. A Home that joined the release Community

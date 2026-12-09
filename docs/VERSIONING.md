@@ -379,8 +379,8 @@ copy installed from this source.
 The seed only answers requests. It serves three Carrier ops: `release_head`
 (the signed head), `content_fetch` (any object by CID, from its Kubo pins) and
 `file` (a file by name, for older Homes and for parts without a CID). It keeps
-every published release pinned, so Undo and older Homes keep working. It does
-not push or notify anything. How Homes check and install is in
+every published release pinned, so supported Undo targets and upgrades from
+older Homes stay available. For the update procedure, see
 [INSTALL.md](INSTALL.md#how-updates-reach-your-home).
 
 Upgrading the seed Runtime itself is rare. Use the same independent approval and run the workflow with
@@ -466,7 +466,9 @@ newer good one.
    return to the last good release before N+2 is out with
    `elastos update --rollback-to <last good head CID>` (see
    [Undo an update](INSTALL.md#undo-an-update)). It then updates to N+2 normally.
-   Explicit rollback accepts an older signed release that predates capsule records and verifies each capsule record list the release carries.
+   Undo requires an older signed release with v2 capsule records. If the target
+   predates those records, Runtime keeps the current installation and asks the
+   user to update to a current release instead.
    Add a comment on #93 when N+2 is published.
 
 The seed keeps N pinned, like every published release; nothing is unpinned.

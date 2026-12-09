@@ -741,6 +741,164 @@ pub(crate) async fn verify_release_artifact_closure_async(
     .await
 }
 
+/// A release folder is bound by its signed archive. A local slot must carry
+/// a detached signature from the same publisher as the signed release row.
+#[cfg(unix)]
+pub(crate) enum CapsuleSource<'a> {
+    ReleaseFolder(&'a Path),
+    Folder(&'a Path),
+    LocalSlot(&'a LabCid),
+}
+
+#[cfg(unix)]
+impl<'a> From<&'a Path> for CapsuleSource<'a> {
+    fn from(folder: &'a Path) -> Self {
+        Self::Folder(folder)
+    }
+}
+
+#[cfg(unix)]
+impl<'a> From<&'a LabCid> for CapsuleSource<'a> {
+    fn from(cid: &'a LabCid) -> Self {
+        Self::LocalSlot(cid)
+    }
+}
+
+/// Bind a root to its release row and close its requirements with the
+/// remaining walk budget. This check neither fetches nor publishes artifacts.
+#[cfg(unix)]
+pub(crate) async fn admit_capsule(
+    source: CapsuleSource<'_>,
+    pins: &crate::capsule_record::ReleasePins,
+    row: &crate::capsule_record::AdmittedRow,
+    budget: Budget,
+    store: &Path,
+) -> Result<(), BundleRefusal> {
+    let name = row.name();
+    let record = pins
+        .record(row)
+        .map_err(|error| release_refusal(name, &error))?;
+    let trust = pins
+        .trust()
+        .map_err(|error| release_refusal(name, &error))?;
+    let publisher = &record.signer_did;
+    let mut root_trust = pins
+        .trust()
+        .map_err(|error| release_refusal(name, &error))?;
+    let publisher_key =
+        crate::crypto::decode_did_key(publisher).map_err(|error| release_refusal(name, &error))?;
+    root_trust
+        .add_trusted_key(publisher_key)
+        .map_err(|error| release_refusal(name, &error.into()))?;
+    let check_signature = |file: &Path, cid: &LabCid| {
+        let signature = check_bundle_signature(file, cid, &root_trust)?;
+        if &signature.signer_did != publisher {
+            return Err(not_accepted(&cid.to_string()));
+        }
+        Ok(())
+    };
+    let compare_cid = |actual: &str, identity: &str| {
+        if actual != record.bundle_cid {
+            return Err(BundleRefusal::Walk {
+                code: "bundle_cid_mismatch",
+                detail: format!(
+                    "installed folder differs from the signed capsule record bundle CID for {name}: record {}, {identity} {actual}",
+                    record.bundle_cid
+                ),
+            });
+        }
+        Ok(())
+    };
+    let (manifest, report) = match source {
+        CapsuleSource::ReleaseFolder(folder) => {
+            let install_path = row.info().install_path.as_deref().unwrap_or_default();
+            if install_path.is_empty() || store.join(install_path) != folder {
+                return Err(release_refusal(
+                    name,
+                    &anyhow::anyhow!("folder is outside its signed destination"),
+                ));
+            }
+            let walked = match walk_folder_or_archive(folder, row, budget)? {
+                FolderIdentity::Walked(walked) => {
+                    let cid = walked.bundle.cid();
+                    compare_cid(&cid.to_string(), "folder")?;
+                    let file = bundle_signature_path(store, &cid);
+                    match std::fs::symlink_metadata(&file) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        _ => check_signature(&file, &cid)?,
+                    }
+                    Some(walked.report)
+                }
+                FolderIdentity::Archive(cid) => {
+                    compare_cid(&cid, "signed archive CID")?;
+                    None
+                }
+            };
+            // Release folders have signed archive custody even when they do
+            // not have a detached bundle signature. Preserve the streaming
+            // archive check for oversized release artifacts.
+            let mut session = crate::release_closure::Session::new(store, None);
+            let (manifest, entries) =
+                session.open_artifact(row, budget).await.map_err(|error| {
+                    release_refusal(
+                        name,
+                        &error.context(format!(
+                            "capsule '{name}' closure cannot be verified; open Home to repair signed archives"
+                        )),
+                    )
+                })?;
+            let report = walked.unwrap_or(WalkReport {
+                entries,
+                bytes: manifest.len() as u64,
+                ..WalkReport::default()
+            });
+            (manifest, report)
+        }
+        CapsuleSource::Folder(_) | CapsuleSource::LocalSlot(_) => {
+            let (folder, asked) = match source {
+                CapsuleSource::Folder(folder) => (folder.to_path_buf(), None),
+                CapsuleSource::LocalSlot(cid) => {
+                    let slot = bundle_slot(store, cid);
+                    if std::fs::symlink_metadata(&slot)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        return Err(BundleRefusal::Missing(cid.to_string()));
+                    }
+                    (slot, Some(cid))
+                }
+                CapsuleSource::ReleaseFolder(_) => unreachable!(),
+            };
+            let walked = walk_folder(&folder, budget)?;
+            let cid = walked.bundle.cid();
+            let actual = cid.to_string();
+            if let Some(asked) = asked.filter(|asked| **asked != cid) {
+                return Err(BundleRefusal::CidMismatch {
+                    asked: asked.to_string(),
+                    computed: actual,
+                });
+            }
+            compare_cid(&actual, "folder")?;
+            check_signature(&bundle_signature_path(store, &cid), &cid)?;
+            let manifest = walked
+                .bundle
+                .entry(MANIFEST_FILE)
+                .ok_or_else(|| walk_refusal(Refusal::NoManifest))?
+                .to_vec();
+            (manifest, walked.report)
+        }
+    };
+    close_release(
+        (&record.bundle_cid, name, &manifest),
+        &trust,
+        budget_after(budget, &report),
+        store,
+        RequirementRelease::Pins(pins),
+        None,
+        store,
+    )
+    .await
+}
+
 /// Requirements of a root already walked. `budget` is what the root walk left.
 #[cfg(unix)]
 pub(crate) fn judge_release_closure(
@@ -962,8 +1120,28 @@ pub(crate) fn folder_or_archive_cid(
     folder: &Path,
     row: &crate::capsule_record::AdmittedRow,
 ) -> Result<NamedBundleCid, BundleRefusal> {
-    match walk_folder(folder, BUNDLE_WALK_BUDGET) {
-        Ok(walked) => Ok(NamedBundleCid::Folder(walked.bundle.cid().to_string())),
+    Ok(
+        match walk_folder_or_archive(folder, row, BUNDLE_WALK_BUDGET)? {
+            FolderIdentity::Walked(walked) => {
+                NamedBundleCid::Folder(walked.bundle.cid().to_string())
+            }
+            FolderIdentity::Archive(cid) => NamedBundleCid::Archive(cid),
+        },
+    )
+}
+
+enum FolderIdentity {
+    Walked(WalkedBundle),
+    Archive(String),
+}
+
+fn walk_folder_or_archive(
+    folder: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+    budget: Budget,
+) -> Result<FolderIdentity, BundleRefusal> {
+    match walk_folder(folder, budget) {
+        Ok(walked) => Ok(FolderIdentity::Walked(walked)),
         Err(error) if row_past_walk_uses_archive(&error, row) => {
             let archive = row
                 .info()
@@ -976,7 +1154,7 @@ pub(crate) fn folder_or_archive_cid(
                         &anyhow::anyhow!("signed capsule has no archive CID"),
                     )
                 })?;
-            Ok(NamedBundleCid::Archive(archive))
+            Ok(FolderIdentity::Archive(archive))
         }
         Err(error) => Err(error),
     }
@@ -1121,6 +1299,9 @@ fn requirement_pins(
             }
             return Err(BundleRefusal::RequirementUnpinned(name.to_owned()));
         };
+        if release.component(name).is_none() {
+            return Err(BundleRefusal::RequirementUnpinned(name.to_owned()));
+        }
         let row = release
             .resolve(name, external)
             .map_err(|error| release_refusal(name, &error))?;
