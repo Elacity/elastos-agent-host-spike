@@ -46,6 +46,7 @@ struct ClosureExtras<'a> {
     component_install: &'a [&'a str],
     archive_tool: Option<&'a [u8]>,
     bin_only_provider: bool,
+    home_profile: bool,
 }
 
 /// As `signed_closure_with_seed`, with a signed `install_path` replaced for each
@@ -154,6 +155,9 @@ fn signed_closure_with_paths(
     let mut components = serde_json::json!({"schema":"elastos.components/v1",
         "external":external,"capsules":{},"profiles":{"fixture":{"components":selected}}
     });
+    if extras.home_profile {
+        components["profiles"]["home"] = components["profiles"]["fixture"].clone();
+    }
     for (name, component) in components["external"].as_object_mut().unwrap() {
         let metadata = component.get("capsule_metadata").cloned();
         let snapshot = component.clone();
@@ -4329,4 +4333,247 @@ async fn over_budget_signed_components_install_by_archive_but_refuse_launch() {
         assert!(error.to_string().contains(code), "{error}");
         assert!(runtime.list_capsules().await.is_empty());
     }
+}
+
+/// The normal apply must finish the same support that the new binary repairs,
+/// including when a bootstrap install has no Home document yet.
+#[tokio::test]
+async fn same_version_repeat_after_records_update_changes_nothing() {
+    // Capture the real updater's message in a separate test process so other
+    // tests can keep their normal stdout capture and task-local transport.
+    if std::env::var_os("ELASTOS_REPEAT_UPDATE_CHILD").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "setup::release_closure_tests::same_version_repeat_after_records_update_changes_nothing",
+                "--nocapture",
+            ])
+            .env("ELASTOS_REPEAT_UPDATE_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            stdout.matches("Installed release is up to date.").count(),
+            2,
+            "{stdout}"
+        );
+        return;
+    }
+    let archive = pack_manifest(&closure_manifest("root", &[]), &[("payload.bin", b"next")]);
+    let mut manifest = closure_manifest("home", &[]);
+    manifest["role"] = "app".into();
+    manifest["entrypoint"] = "index.html".into();
+    let home_archive = pack_manifest(&manifest, &[("index.html", b"Home")]);
+    let (next, admission, mut served) = signed_closure_with_paths(
+        &[
+            ("root".into(), archive),
+            ("home".into(), home_archive.clone()),
+        ],
+        &[],
+        &["root", "home"],
+        Some([71; 32]),
+        &[],
+        &[],
+        ClosureExtras {
+            home_profile: true,
+            ..ClosureExtras::default()
+        },
+    );
+    let release_input = next.data.join("release-input.json");
+    let mut input: serde_json::Value =
+        serde_json::from_slice(&fs::read(&release_input).unwrap()).unwrap();
+    input["payload"]["version"] = "0.7.1".into();
+    let runtime = b"#!/bin/sh\nprintf 'elastos 0.7.1\\n'\n";
+    input["payload"]["platforms"][crate::update::detect_release_platform()]["binary"] = serde_json::json!({
+        "cid":catalog_head_cid(runtime).unwrap(),
+        "sha256":hex::encode(sha2::Sha256::digest(runtime)), "size":runtime.len()
+    });
+    served.insert(catalog_head_cid(runtime).unwrap(), runtime.to_vec());
+    fs::write(&release_input, serde_json::to_vec(&input).unwrap()).unwrap();
+    sign_fixture_digests_with_seed(&next.data, &[71; 32]);
+    let head = fs::read(next.data.join("signed-fixture-head.json")).unwrap();
+    let release = fs::read(next.data.join("signed-fixture-release.json")).unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&head).unwrap();
+    let release_cid = envelope["payload"]["latest_release_cid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    served.insert(release_cid.clone(), release.clone());
+    let head_cid = catalog_head_cid(&head).unwrap();
+    served.insert(head_cid.clone(), head.clone());
+    let fetch = fixture_fetch(served.clone());
+    for has_home in [false, true] {
+        let mut home = crate::installed_release::tests::Fixture::new();
+        if has_home {
+            fs::write(
+                home.data.join("components.json"),
+                fs::read(next.data.join("components.json")).unwrap(),
+            )
+            .unwrap();
+            home.bind_components();
+            install_row(&home, &admission, "home", &home_archive, true).await;
+        }
+        assert_eq!(
+            crate::api::browser_capsules::installed_home_document(&home.data).is_some(),
+            has_home
+        );
+        home.publish_consumed();
+        fs::write(home.data.join("user-data"), b"keep user data").unwrap();
+        transport::FILES
+            .scope(
+                served.clone(),
+                crate::update::run_update_for_data_dir(
+                    &home.data,
+                    &fetch,
+                    None,
+                    false,
+                    Some(head_cid.clone()),
+                    "0.7.0",
+                    true,
+                    false,
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        let before = tree_snapshot(&home.data);
+        // Discovery is available; every support CID is deliberately unavailable.
+        let repeat_fetch = fixture_fetch(HashMap::from([
+            (head_cid.clone(), head.clone()),
+            (release_cid.clone(), release.clone()),
+        ]));
+        transport::FILES
+            .scope(
+                HashMap::new(),
+                crate::update::run_update_for_data_dir(
+                    &home.data,
+                    &repeat_fetch,
+                    None,
+                    false,
+                    Some(head_cid.clone()),
+                    "0.7.1",
+                    true,
+                    false,
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tree_snapshot(&home.data), before);
+        assert!(home.data.join("capsules/root/payload.bin").is_file());
+        assert!(crate::api::browser_capsules::installed_home_document(&home.data).is_some());
+    }
+}
+
+/// An old updater installs the new release's folders without archive custody.
+/// The first new-binary repeat completes custody; the next is a strict no-op.
+#[tokio::test]
+async fn same_version_repeat_after_legacy_custody_completion_changes_nothing() {
+    let (home, admission, served) = installed_without_archives().await;
+    for path in [
+        install_cid_ledger(&home.data),
+        home.data.join("capsules/.install-cids.lock"),
+        install_cid_record(&home.data.join("capsules/root")).unwrap(),
+        install_cid_record(&home.data.join("capsules/dep")).unwrap(),
+    ] {
+        if path.exists() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let before = tree_snapshot(&home.data);
+    let source = installed_release_source(&home.data).unwrap().unwrap();
+    transport::FILES
+        .scope(
+            served.clone(),
+            repair_installed_support(
+                &home.data,
+                Path::new(&source.install_path),
+                &source,
+                false,
+                CatalogueRepair::Optional,
+                FirstPartyCarrierContext::Setup,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(tree_snapshot(&home.data), before);
+    for name in ["root", "dep"] {
+        assert!(!installed_support_needs_repair(
+            &admission, &home.data, name
+        ));
+        assert!(recorded_install_cid(&home.data, &home.data.join("capsules").join(name)).is_some());
+    }
+    let complete = tree_snapshot(&home.data);
+    let mut additions = vec![
+        "capsules/install-cids.json:".to_string(),
+        "capsules/.install-cids.lock:".into(),
+    ];
+    for name in ["root", "dep"] {
+        let row = admission
+            .pins
+            .as_ref()
+            .unwrap()
+            .resolve(name, false)
+            .unwrap();
+        let expected_cid = admission
+            .pins
+            .as_ref()
+            .unwrap()
+            .record(&row)
+            .unwrap()
+            .bundle_cid
+            .to_string();
+        let folder = home.data.join("capsules").join(name);
+        assert_eq!(
+            recorded_install_cid(&home.data, &folder),
+            Some(expected_cid.clone())
+        );
+        assert_eq!(
+            fs::read_to_string(install_cid_record(&folder).unwrap()).unwrap(),
+            format!("{expected_cid}\n")
+        );
+        let path = crate::release_closure::archive_path(&home.data, &row).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            served[row.info().cid.as_ref().unwrap()]
+        );
+        additions.push(format!(
+            "{}:",
+            path.strip_prefix(&home.data).unwrap().display()
+        ));
+        additions.push(format!("capsules/.{name}.elastos-install-cid:"));
+    }
+    assert_eq!(read_install_cid_ledger(&home.data).len(), 2);
+    assert!(fs::read(home.data.join("capsules/.install-cids.lock"))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        complete
+            .iter()
+            .filter(|entry| entry.as_str() != "capsules/.archives/"
+                && !additions.iter().any(|prefix| entry.starts_with(prefix)))
+            .cloned()
+            .collect::<Vec<_>>(),
+        before
+    );
+    transport::FILES
+        .scope(
+            HashMap::new(),
+            repair_installed_support(
+                &home.data,
+                Path::new(&source.install_path),
+                &source,
+                false,
+                CatalogueRepair::Optional,
+                FirstPartyCarrierContext::Setup,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tree_snapshot(&home.data), complete);
 }

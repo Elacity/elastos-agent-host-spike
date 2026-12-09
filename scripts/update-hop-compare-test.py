@@ -3800,6 +3800,19 @@ class CliFixtureTests(unittest.TestCase):
         self.assertTrue(result["cleanup"]["passed"])
         self.assertEqual(result["transport"]["m2_http_fallback_requests"], 0)
 
+    def test_repeat_failure_diagnostics_keep_stdout_and_stderr(self):
+        output = self.root / "repeat-output"
+        output.mkdir()
+        (output / "m2-repeat.stdout").write_text("Installed release is up to date.\n")
+        (output / "m2-repeat.stderr").write_text("repeat repair detail\n")
+        diagnostics = observer.cli_failure_diagnostics(SimpleNamespace(output=output), self.manifest, [], "repeat")
+        self.assertEqual(diagnostics["errors"], [])
+        self.assertEqual(set(diagnostics["files"]), {
+            "diagnostics/repeat/output/m2-repeat.stdout", "diagnostics/repeat/output/m2-repeat.stderr"})
+        self.assertEqual((output / "diagnostics/repeat/output/m2-repeat.stdout").read_text(),
+                         "Installed release is up to date.\n")
+        self.assertEqual((output / "diagnostics/repeat/output/m2-repeat.stderr").read_text(), "repeat repair detail\n")
+
     def test_failure_keeps_redacted_controller_state_log_tails_and_support_listing(self):
         planted = "planted-attach-secret-0123456789"
         stderr = ("".join("apply line " + str(index) + "\n" for index in range(500))

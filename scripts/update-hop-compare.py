@@ -2904,9 +2904,9 @@ def cli_failure_diagnostics(processes, manifest, homes, stage):
             errors.append(name + ": " + cli_safe_error(error))
 
     try:
-        # Controller, Home start, System browser, Undo and apply output of this run.
+        # Controller, Home start, System browser, Undo, apply and repeat output of this run.
         for path in sorted(processes.output.glob("*.std*")):
-            if re.search(r"home-start|home-system|^undo-|^m2-apply", path.name) and path.stat().st_size:
+            if re.search(r"home-start|home-system|^undo-|^m2-apply|^m2-repeat", path.name) and path.stat().st_size:
                 keep("output/" + path.name, lambda path=path: cli_tail(path, secrets))
         for home in homes:
             directory = home / CLI_DATA

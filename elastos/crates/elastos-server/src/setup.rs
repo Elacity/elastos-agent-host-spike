@@ -4911,8 +4911,10 @@ pub(crate) async fn refresh_installed_components_for_update_in_context(
         return Ok(Vec::new());
     };
     let old_manifest: ComponentsManifest = serde_json::from_slice(old_bytes)?;
-    // An operator or bootstrap-only installation has no Home to complete.
-    let home = crate::api::browser_capsules::installed_home_document(data_dir).is_some();
+    // A records-bearing release requires its Home profile in admission, staging
+    // and repair, including before its first Home document has been installed.
+    let home = records.next.records().is_some()
+        || crate::api::browser_capsules::installed_home_document(data_dir).is_some();
     refresh_support(
         data_dir,
         &old_manifest,
