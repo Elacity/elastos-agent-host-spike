@@ -4,6 +4,27 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
+
+// Install-time discovery only. Keep aligned with setup/browser_config.rs and docs/MAC.md.
+const DEBUGFS_OS_PATHS = [
+  "/opt/homebrew/opt/e2fsprogs/sbin/debugfs",
+  "/usr/local/opt/e2fsprogs/sbin/debugfs",
+  "/usr/sbin/debugfs",
+  "/sbin/debugfs",
+];
+
+export function resolveDebugfs(dataDir, explicit, osPaths = DEBUGFS_OS_PATHS) {
+  const candidates = explicit ? [explicit] : [path.join(dataDir, "bin/debugfs"), ...osPaths];
+  for (const candidate of candidates) {
+    if (!path.isAbsolute(candidate)) continue;
+    try {
+      const stat = fs.statSync(candidate);
+      if (stat.isFile() && (stat.mode & 0o111) !== 0) return candidate;
+    } catch { /* Try the next fixed install location. */ }
+  }
+  throw new Error("Browser setup needs debugfs. Install e2fsprogs (brew install e2fsprogs on macOS), then run setup again; or set ELASTOS_DEBUGFS_BIN to an absolute executable path before source setup.");
+}
 
 const SUPPORTED_PLATFORMS = new Set(["linux-amd64", "linux-arm64", "darwin-arm64"]);
 const VM_ICE_ENV_KEYS = [
@@ -656,6 +677,19 @@ function vmBrowserEngineAdapter(args, sourceEnv = process.env, vzTransport = nul
       env[key] = value;
     }
   }
+  if (args.platform === "darwin-arm64" && !remoteVzControlLauncher) {
+    const configFile = path.join(args.dataDir, "config/browser-engine-adapter.json");
+    let previous;
+    try {
+      const config = JSON.parse(fs.readFileSync(configFile, "utf8"));
+      previous = config.adapters?.find((adapter) =>
+        adapter.supervisor?.program === path.join(args.dataDir, "bin/browser-vm-engine-supervisor")
+      )?.supervisor?.env?.ELASTOS_DEBUGFS_BIN;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    env.ELASTOS_DEBUGFS_BIN = resolveDebugfs(args.dataDir, sourceEnv.ELASTOS_DEBUGFS_BIN || previous);
+  }
   copyVmDiagnosticEnv(env, sourceEnv);
   if (!remoteVzControlLauncher) {
     if (vzTransport) {
@@ -829,4 +863,4 @@ function main() {
   }
 }
 
-main();
+if (process.argv[1] === "-" || (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url))) main();

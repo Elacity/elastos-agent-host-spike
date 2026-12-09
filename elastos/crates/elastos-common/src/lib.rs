@@ -17,6 +17,7 @@ pub mod capsule_manifest_file;
 pub mod chat_protocol;
 mod cid_form;
 pub mod collaboration_protocol;
+mod did_shape;
 pub mod elf_needed;
 mod error;
 mod free_space;
@@ -39,6 +40,7 @@ pub mod timestamp;
 mod types;
 
 pub use cid_form::cid_form;
+pub use did_shape::{parse_did_shape, DidShape, DidShapeError, MAX_DID_LEN};
 pub use error::{ElastosError, Result};
 pub use free_space::{require_free_space, NotEnoughFreeSpace, FREE_SPACE_RESERVE_BYTES};
 pub use manifest::{

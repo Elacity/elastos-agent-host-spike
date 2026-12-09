@@ -2530,7 +2530,12 @@ impl Runtime {
         wire_home_runtime(&data_dir, &self.plan_book);
         #[cfg(test)]
         self.set_plant_dir_for_test(&data_dir);
-        self.model_budget.bind_home(data_dir.clone());
+        let budget = self.model_budget.clone();
+        let budget_home = data_dir.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || budget.bind_home(budget_home)).await {
+            tracing::error!(%err, "model budget Home binding worker failed");
+            self.model_budget.mark_bind_failed();
+        }
         // A detached activation's end settles through this pair, so it is held
         // from here rather than read again at the end.
         *self
@@ -4064,8 +4069,13 @@ impl Runtime {
             key: AgentKey::from_admission(&admission),
         };
         if ceiling > 0 {
-            self.model_budget
-                .open(&model_admission.key, ceiling)
+            let budget = self.model_budget.clone();
+            let key = model_admission.key.clone();
+            tokio::task::spawn_blocking(move || budget.open(&key, ceiling))
+                .await
+                .map_err(|_| {
+                    ElastosError::InvalidManifest("model budget admission worker failed".into())
+                })?
                 .map_err(|refusal| {
                     ElastosError::InvalidManifest(format!(
                         "model budget admission refused: {refusal:?}"
@@ -6322,6 +6332,102 @@ pub(crate) mod tests {
             )
             .await;
         assert_eq!(runtime.model_budget.bound_home_for_test(), Some(data_dir));
+    }
+
+    #[tokio::test]
+    async fn registry_budget_bind_worker_panic_refuses_model_work() {
+        use crate::model_budget::{AgentKey, Refusal, RunKey, HOME_BIND_FAILED};
+        let (runtime, home) = test_runtime().await;
+        let agent = AgentKey::for_test("agent:bind-panic");
+        runtime.model_budget.open(&agent, 100).unwrap();
+        runtime.model_budget.arm_bind_home_panic_for_test();
+        let audit = Arc::new(AuditLog::new());
+        let capabilities = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit.clone(),
+            Arc::new(MetricsManager::new()),
+        ));
+        let pending =
+            Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit));
+        runtime
+            .set_provider_registry(
+                Arc::new(ProviderRegistry::new()),
+                capabilities,
+                pending,
+                home.path().join("home"),
+            )
+            .await;
+        let run = RunKey::of(
+            &elastos_model_contract::RuntimeCreateBinding {
+                schema: "elastos.runtime.create/v1".into(),
+                principal_id: "agent:bind-panic".into(),
+                session_id: "instance:1".into(),
+                capsule_id: "pkg:agent-host".into(),
+                grant_id: "cap:1".into(),
+                request_id: "request:bind-panic".into(),
+                offer_id: "offer:fixture".into(),
+                operation: "runs_create".into(),
+                input_hash: "sha256:00".into(),
+            },
+            "sha256:revision",
+        );
+        let refused = Err(Refusal::Record(HOME_BIND_FAILED));
+        assert_eq!(runtime.model_budget.open(&agent, 100), refused);
+        assert_eq!(
+            runtime.model_budget.reserve(&agent, &run, 1),
+            Err(Refusal::Record(HOME_BIND_FAILED))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn registry_budget_bind_progress() {
+        let (runtime, home) = test_runtime().await;
+        let audit = Arc::new(AuditLog::new());
+        let capabilities = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit.clone(),
+            Arc::new(MetricsManager::new()),
+        ));
+        let pending =
+            Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit));
+        crate::model_budget::assert_file_progress(
+            &runtime.model_budget.before_bind_home,
+            runtime.set_provider_registry(
+                Arc::new(ProviderRegistry::new()),
+                capabilities,
+                pending,
+                home.path().join("home"),
+            ),
+        )
+        .await;
+        assert_eq!(
+            runtime.model_budget.bound_home_for_test(),
+            Some(home.path().join("home"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn admission_budget_open_progress() {
+        let (runtime, home) = test_runtime().await;
+        let admission = crate::agent_admission::AdmissionContext::for_test("test-agent")
+            .with_model_ceiling_for_test(100);
+        let result = crate::model_budget::assert_file_progress(
+            &runtime.model_budget.before_open,
+            runtime.run_local_admitted_mode(
+                home.path(),
+                Vec::new(),
+                admission,
+                LaunchMode::Bounded,
+                None,
+            ),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "empty component refuses after opening the budget"
+        );
     }
 
     /// Within one process, one Home has one plan book for dispatch and Stop.
