@@ -1469,7 +1469,7 @@ async fn route_11_refuses_a_tokenless_agent_launch_at_the_front_door() {
     let agent_path = launch_stored_agent(&home, "Documents/route11-agent.md").await;
     assert_agent_launch_refused(
         app,
-        "/api/viewers/documents/storage/documents/save/agent.md",
+        "/api/viewers/archive-manager/storage/documents/save/agent.md",
         "PUT",
         json!({}),
         &agent_path,
@@ -1487,7 +1487,7 @@ async fn route_12_refuses_a_tokenless_agent_launch_at_the_front_door() {
     let agent_path = launch_stored_agent(&home, "Documents/route12-agent.txt").await;
     assert_agent_launch_refused(
         app,
-        "/api/viewers/documents/library-object?uri=localhost%3A%2F%2FUsersAI%2Froute12-agent.txt",
+        "/api/viewers/archive-manager/library-object?uri=localhost%3A%2F%2FUsersAI%2Froute12-agent.txt",
         "GET",
         json!({}),
         &agent_path,

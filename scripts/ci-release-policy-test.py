@@ -6277,6 +6277,7 @@ class PinnedModelProofLicenseTests(unittest.TestCase):
 # with the shard of the sharded job that now runs it. The shared setup steps repeat in
 # every shard; each of these runs in exactly one.
 SOURCE_HOME_JOURNEY_SHARDS = {
+    "installed Documents typed frame and removed web paths": "core",
     "local-carrier setup smoke": "core",
     "prepare signed SmolLM2 fixture": "core",
     "installed Marketplace Get and Assistant reply": "core",
@@ -6292,7 +6293,8 @@ SOURCE_HOME_SUMMARY = "summarize installed model journey"
 MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || "
                         "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag'))")
 # The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
-ARM_JOURNEY_STEPS = {"local-carrier setup smoke", "prepare signed SmolLM2 fixture",
+ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths",
+                     "local-carrier setup smoke", "prepare signed SmolLM2 fixture",
                      "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}
 SHARD_SUFFIX = "${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}"
 QUEUE = ("merge_group", "refs/heads/gh-readonly-queue/spike/agent-host/pr-2-abc", "branch", "")
@@ -6382,6 +6384,8 @@ class SourceHomeShardTests(unittest.TestCase):
                           "matrix.os == 'ubuntu-24.04' && matrix.shard == 'two-home'"),
                          ("name: local-carrier setup smoke\n        if: matrix.shard == 'all' || matrix.shard == 'core'\n",
                           "name: local-carrier setup smoke\n"),
+                         ("name: installed Documents typed frame and removed web paths\n        if: matrix.shard == 'all' || matrix.shard == 'core'\n",
+                          "name: installed Documents typed frame and removed web paths\n"),
                          ("&& matrix.shard == 'mixed-version' &&", "&& matrix.shard == 'released' &&"),
                          ("&& '[\"core\", \"two-home\", \"mixed-version\"]' ||", "&& '[\"core\", \"two-home\"]' ||"),
                          ("|| '[\"core\", \"two-home\"]') }}", "|| '[\"core\", \"two-home\", \"mixed-version\"]') }}")):

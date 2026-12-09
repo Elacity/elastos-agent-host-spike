@@ -1649,6 +1649,7 @@ jobs:
         with:
           node-version: '26'
       - name: installed Documents typed frame and removed web paths
+        if: matrix.shard == 'all' || matrix.shard == 'core'
         timeout-minutes: 10
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
