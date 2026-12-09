@@ -1407,6 +1407,42 @@ async fn what_is_not_an_app_component_of_the_contract_is_refused() {
     assert_eq!(home.calls(), Vec::new());
 }
 
+/// P2-12 slice P12-a on the product path: a by-CID start of a component with
+/// one `elastos.module.v1` record runs as before; with two it is refused at
+/// admission, before anything loads.
+#[tokio::test]
+async fn a_bundle_with_two_module_records_is_refused_before_it_loads() {
+    use wasm_encoder::Encode;
+    let with_records = |count: usize| {
+        let mut bytes = quiet_component();
+        for _ in 0..count {
+            bytes.push(0); // custom section id
+            wasm_encoder::CustomSection {
+                name: "elastos.module.v1".into(),
+                data: (&b"record"[..]).into(),
+            }
+            .encode(&mut bytes);
+        }
+        bytes
+    };
+    let publisher = key(53);
+    let home = Home::trusting(&[&publisher]).await;
+
+    let folder = home.bundle("two-records", &manifest("two-records"), &with_records(2));
+    let cid = home.stage(&folder, &publisher).await;
+    let refusal = home.run(&cid, None).await.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_not_a_component");
+    assert!(
+        refusal.to_string().contains("elastos.module.v1"),
+        "{refusal}"
+    );
+    assert_eq!(home.calls(), Vec::new());
+
+    let folder = home.bundle("one-record", &manifest("one-record"), &with_records(1));
+    let cid = home.stage(&folder, &publisher).await;
+    assert_eq!(home.run(&cid, None).await.unwrap().0, "one-record");
+}
+
 /// R-old-cid, the store's half: a CID the store has no slot for is
 /// `bundle_missing`, and text that is not a bundle's CID is refused for its
 /// form before the store is looked at. Neither fetches: see the next test.
