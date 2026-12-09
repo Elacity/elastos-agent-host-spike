@@ -1,13 +1,13 @@
 //! WASM Component Model provider for the ElastOS component ABI.
 
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::pin::Pin;
 #[cfg(test)]
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Condvar, Mutex, OnceLock,
 };
 use std::task::{Context, Poll};
@@ -31,7 +31,7 @@ use elastos_guest::{
 };
 
 use crate::providers::bus2_ui::{Block, Frame};
-use crate::{CapsuleHandle, CapsuleInfo, ComputeProvider};
+use crate::{CapsuleHandle, CapsuleInfo, ComputeProvider, ResidentLifecycle};
 
 type HostAnswer = std::result::Result<String, String>;
 use super::{BridgeHostcall, BridgeHostcallAsync, BridgeLegGuard, ComponentBridgeLeg};
@@ -339,7 +339,7 @@ impl std::fmt::Display for ActivationOutcome {
     }
 }
 
-/// A started, still-running v1 activation. The guest runs on a blocking
+/// A started resident activation. The guest runs on a blocking
 /// thread; dropping this handle does not end it.
 pub struct ResidentActivation {
     pub handle: CapsuleHandle,
@@ -347,6 +347,14 @@ pub struct ResidentActivation {
 }
 
 impl ResidentActivation {
+    /// Bind a provider's outcome channel to its loaded activation.
+    pub fn new(
+        handle: CapsuleHandle,
+        outcome: tokio::sync::watch::Receiver<Option<ActivationOutcome>>,
+    ) -> Self {
+        Self { handle, outcome }
+    }
+
     /// Waits for the worker to publish this activation's outcome.
     pub async fn ended(&mut self) -> ActivationOutcome {
         loop {
@@ -448,10 +456,15 @@ struct ComponentState {
     ui_events: Option<mpsc::WeakUnboundedSender<v2::elastos::bus::types::Event>>,
 }
 
+// Process-wide revisions keep a replacement activation distinct from its old frame.
+static NEXT_FRAME_REVISION: AtomicU64 = AtomicU64::new(1);
+
 /// The host's copy of one presented frame. The principal is the caller the
 /// shell read must match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StoredFrame {
+    revision: u64,
+    pressed: HashSet<String>,
     principal: Option<String>,
     frame: crate::providers::bus2_ui::Frame,
 }
@@ -660,12 +673,65 @@ impl ComponentProvider {
         // leaves the picture. Revoke, eviction, and expiry leave its named
         // empty place. The other blocks stay.
         let mut frame = stored;
-        for (grant, _) in crate::providers::bus2_ui::image_grants(&frame) {
+        let grants = crate::providers::bus2_ui::image_grants(&frame)
+            .into_iter()
+            .map(|(id, _)| id)
+            .chain(crate::providers::bus2_ui::button_grants(&frame.nodes));
+        for grant in grants {
             if book.blocks_presented_image(&grant) {
                 crate::providers::bus2_ui::blank_grant(&mut frame, &grant);
             }
         }
         Some(frame)
+    }
+
+    /// Consumes one declared action in the caller's current frame and sends
+    /// it to that activation's event pipe. Each effect still needs its own grant.
+    pub async fn press_v2_frame(
+        &self,
+        caller: Option<&str>,
+        app: &str,
+        revision: u64,
+        action: &str,
+    ) -> std::result::Result<(), &'static str> {
+        let instances = self.instances.read().await;
+        let instance = instances
+            .get(&CapsuleId::new(app))
+            .ok_or("the app has stopped")?;
+        let book = instance.grants.lock().expect("grant book");
+        if book.closed
+            || instance.stop_requested.load(Ordering::Acquire)
+            || instance.cancel_requested.load(Ordering::Acquire)
+        {
+            return Err("the app has stopped");
+        }
+        let sender = instance
+            .events
+            .as_ref()
+            .filter(|sender| !sender.is_closed())
+            .ok_or("the guest event pipe is closed")?;
+        let mut frames = self.frames.lock().expect("frames");
+        let stored = frames.get_mut(app).ok_or("the app has no frame")?;
+        if stored.principal.as_deref() != caller {
+            return Err("the frame belongs to another principal");
+        }
+        let button = crate::providers::bus2_ui::button(&stored.frame.nodes, action);
+        let disabled = button.is_some_and(|(grant, disabled)| {
+            disabled || grant.is_some_and(|id| !book.holds_unexpired(id))
+        });
+        if let Some(why) = elastos_frame_rules::press_refusal(
+            revision,
+            stored.revision,
+            button.is_some(),
+            disabled,
+            stored.pressed.contains(action),
+        ) {
+            return Err(why);
+        }
+        stored.pressed.insert(action.to_string());
+        sender
+            .send(v2::elastos::bus::types::Event::Pressed(action.to_string()))
+            .map_err(|_| "the guest event pipe is closed")
     }
 
     /// The grant behind the picture of `resource` that `app` shows `caller`
@@ -710,8 +776,10 @@ impl ComponentProvider {
         self.frames.lock().expect("frames").insert(
             id.to_string(),
             StoredFrame {
+                revision: 0,
+                pressed: HashSet::new(),
                 principal: principal.map(str::to_string),
-                frame: crate::providers::bus2_ui::Frame { nodes },
+                frame: crate::providers::bus2_ui::Frame { revision: 0, nodes },
             },
         );
     }
@@ -1483,10 +1551,7 @@ impl ComponentProvider {
                 return Err(ElastosError::Compute(message.into()));
             }
         }
-        Ok(ResidentActivation {
-            handle: handle.clone(),
-            outcome: outcome_rx,
-        })
+        Ok(ResidentActivation::new(handle.clone(), outcome_rx))
     }
 
     /// Drops entries whose worker has joined after a stop window timed out.
@@ -1524,119 +1589,6 @@ impl ComponentProvider {
         let mut frames = self.frames.lock().expect("frames");
         for id in removed {
             frames.remove(&id.0);
-        }
-    }
-
-    /// Starts a loaded activation and returns once the guest is ready. A v1
-    /// guest runs on a blocking thread. A v2 guest runs on its own thread, so
-    /// a request worker is not the one inside the guest. Dropping the handle
-    /// does not end the guest. The worker publishes the outcome and removes
-    /// the activation entry when the run ends.
-    pub async fn start_resident(&self, handle: &CapsuleHandle) -> Result<ResidentActivation> {
-        self.reap_joined_residents().await;
-        let is_v2 = self
-            .instances
-            .read()
-            .await
-            .get(&handle.id)
-            .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?
-            .manifest
-            .bus_contract
-            .as_deref()
-            == Some(ELASTOS_BUS_V2_CONTRACT);
-        if is_v2 {
-            return self.start_v2_resident(handle).await;
-        }
-        let hostcall = self.bus_hostcall.read().unwrap().clone();
-        let principal_id = self
-            .bridge_principals
-            .read()
-            .await
-            .get(&handle.id)
-            .cloned()
-            .flatten();
-        let (engine, component, sealed, stop_requested, fuel, run_deadline, exit_order) = {
-            let mut instances = self.instances.write().await;
-            let instance = instances
-                .get_mut(&handle.id)
-                .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?;
-            if instance.status != CapsuleStatus::Loading {
-                return Err(ElastosError::Compute(format!(
-                    "component {} is already running",
-                    handle.id.0
-                )));
-            }
-            instance.status = CapsuleStatus::Running;
-            (
-                instance.engine.clone(),
-                instance.component.clone(),
-                instance.sealed,
-                instance.stop_requested.clone(),
-                instance.fuel,
-                instance.run_deadline,
-                instance.exit_order.clone(),
-            )
-        };
-
-        let reads = self.read_budget.clone();
-        let state = ComponentState {
-            sealed,
-            fuel,
-            run_deadline,
-            stop_requested,
-            reads,
-            ..ComponentState::new(hostcall, handle.id.0.clone(), principal_id)
-        };
-
-        let (started, started_rx) = tokio::sync::oneshot::channel();
-        let (outcome_tx, outcome_rx) = tokio::sync::watch::channel(None);
-        let id = handle.id.clone();
-        let instances = self.instances.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            // Keep the entry until the run ends, then take it away before the
-            // outcome is visible, so an observer of the outcome never sees a
-            // running entry.
-            let entry = ActivationEntryGuard { instances, id };
-            let outcome =
-                match Self::instantiate_component(&engine, &component, state, Some(started)) {
-                    Ok(()) => ActivationOutcome::Returned,
-                    Err(outcome) => outcome,
-                };
-            if let Some(order) = exit_order {
-                order.observe_outcome(Some(&outcome));
-            }
-            drop(entry);
-            let _ = outcome_tx.send(Some(outcome));
-        });
-
-        match started_rx.await {
-            Ok(()) => Ok(ResidentActivation {
-                handle: handle.clone(),
-                outcome: outcome_rx,
-            }),
-            Err(_) => {
-                // The worker ended before entering `run`: an instantiation
-                // error, an early trap, or a panic.
-                let joined = task.await;
-                let outcome = outcome_rx.borrow().clone();
-                match joined {
-                    Err(err) => Err(ElastosError::Compute(format!(
-                        "Component task join error: {err}"
-                    ))),
-                    Ok(()) => match outcome {
-                        Some(
-                            ActivationOutcome::Trapped(message)
-                            | ActivationOutcome::Limited(message),
-                        ) => Err(ElastosError::Compute(message)),
-                        Some(ActivationOutcome::Stopped) => {
-                            Err(ElastosError::Compute(STOPPED_BEFORE_RUN.into()))
-                        }
-                        _ => Err(ElastosError::Compute(
-                            "component run ended before the guest started".into(),
-                        )),
-                    },
-                }
-            }
         }
     }
 
@@ -2513,6 +2465,123 @@ impl Default for ComponentProvider {
 }
 
 #[async_trait]
+impl ResidentLifecycle for ComponentProvider {
+    /// Starts a loaded activation and returns once the guest is ready. A v1
+    /// guest runs on a blocking thread. A v2 guest runs on its own thread, so
+    /// a request worker is not the one inside the guest. Dropping the handle
+    /// does not end the guest. The worker publishes the outcome and removes
+    /// the activation entry when the run ends.
+    async fn start_resident(&self, handle: &CapsuleHandle) -> Result<ResidentActivation> {
+        self.reap_joined_residents().await;
+        let is_v2 = self
+            .instances
+            .read()
+            .await
+            .get(&handle.id)
+            .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?
+            .manifest
+            .bus_contract
+            .as_deref()
+            == Some(ELASTOS_BUS_V2_CONTRACT);
+        if is_v2 {
+            return self.start_v2_resident(handle).await;
+        }
+        let hostcall = self.bus_hostcall.read().unwrap().clone();
+        let principal_id = self
+            .bridge_principals
+            .read()
+            .await
+            .get(&handle.id)
+            .cloned()
+            .flatten();
+        let (engine, component, sealed, stop_requested, fuel, run_deadline, exit_order) = {
+            let mut instances = self.instances.write().await;
+            let instance = instances
+                .get_mut(&handle.id)
+                .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?;
+            if instance.status != CapsuleStatus::Loading {
+                return Err(ElastosError::Compute(format!(
+                    "component {} is already running",
+                    handle.id.0
+                )));
+            }
+            instance.status = CapsuleStatus::Running;
+            (
+                instance.engine.clone(),
+                instance.component.clone(),
+                instance.sealed,
+                instance.stop_requested.clone(),
+                instance.fuel,
+                instance.run_deadline,
+                instance.exit_order.clone(),
+            )
+        };
+
+        let reads = self.read_budget.clone();
+        let state = ComponentState {
+            sealed,
+            fuel,
+            run_deadline,
+            stop_requested,
+            reads,
+            ..ComponentState::new(hostcall, handle.id.0.clone(), principal_id)
+        };
+
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let (outcome_tx, outcome_rx) = tokio::sync::watch::channel(None);
+        let id = handle.id.clone();
+        let instances = self.instances.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            // Keep the entry until the run ends, then take it away before the
+            // outcome is visible, so an observer of the outcome never sees a
+            // running entry.
+            let entry = ActivationEntryGuard { instances, id };
+            let outcome =
+                match Self::instantiate_component(&engine, &component, state, Some(started)) {
+                    Ok(()) => ActivationOutcome::Returned,
+                    Err(outcome) => outcome,
+                };
+            if let Some(order) = exit_order {
+                order.observe_outcome(Some(&outcome));
+            }
+            drop(entry);
+            let _ = outcome_tx.send(Some(outcome));
+        });
+
+        match started_rx.await {
+            Ok(()) => Ok(ResidentActivation::new(handle.clone(), outcome_rx)),
+            Err(_) => {
+                // The worker ended before entering `run`: an instantiation
+                // error, an early trap, or a panic.
+                let joined = task.await;
+                let outcome = outcome_rx.borrow().clone();
+                match joined {
+                    Err(err) => Err(ElastosError::Compute(format!(
+                        "Component task join error: {err}"
+                    ))),
+                    Ok(()) => match outcome {
+                        Some(
+                            ActivationOutcome::Trapped(message)
+                            | ActivationOutcome::Limited(message),
+                        ) => Err(ElastosError::Compute(message)),
+                        Some(ActivationOutcome::Stopped) => {
+                            Err(ElastosError::Compute(STOPPED_BEFORE_RUN.into()))
+                        }
+                        _ => Err(ElastosError::Compute(
+                            "component run ended before the guest started".into(),
+                        )),
+                    },
+                }
+            }
+        }
+    }
+
+    async fn stop_resident(&self, handle: &CapsuleHandle) -> Result<()> {
+        <Self as ComputeProvider>::stop(self, handle).await
+    }
+}
+
+#[async_trait]
 impl ComputeProvider for ComponentProvider {
     async fn load(&self, path: &Path, manifest: CapsuleManifest) -> Result<CapsuleHandle> {
         Self::require_component_manifest(&manifest)?;
@@ -3112,7 +3181,10 @@ impl ComponentState {
             gate.wait();
         }
         let stopped = self.book_closed();
-        let blocked = counted.iter().any(|id| book.blocks_presented_image(id));
+        let blocked = counted.iter().any(|id| book.blocks_presented_image(id))
+            || crate::providers::bus2_ui::button_grants(&frame.nodes)
+                .iter()
+                .any(|id| !book.holds_unexpired(id));
         for id in &counted {
             book.spend(id);
         }
@@ -3120,18 +3192,24 @@ impl ComponentState {
             let why = [BOOK_CLOSED, "the grant is spent"][usize::from(!stopped)];
             return Err(V2BusError::Denied(why.into()));
         }
-        let first = self
-            .frames
-            .lock()
-            .expect("frames")
+        let mut frames = self.frames.lock().expect("frames");
+        let revision = NEXT_FRAME_REVISION
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| V2BusError::Unavailable("frame revisions exhausted".into()))?;
+        let mut frame = frame;
+        frame.revision = revision;
+        let first = frames
             .insert(
                 self.capsule_id.clone(),
                 StoredFrame {
+                    revision,
+                    pressed: HashSet::new(),
                     principal: self.principal_id.clone(),
                     frame,
                 },
             )
             .is_none();
+        drop(frames);
         // The first stored frame tells the guest the surface opened.
         if let Some(events) = self.ui_events.as_ref().and_then(|weak| weak.upgrade()) {
             if first {
@@ -3833,6 +3911,12 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             ordered,
             items: items.into_iter().map(host_item).collect(),
         },
+        Guest::Button(button) => Block::Button {
+            action: button.action,
+            spans: button.label.into_iter().map(host_span).collect(),
+            grant: button.grant,
+            disabled: false,
+        },
         Guest::Rule => Block::Rule,
         Guest::Image(image) => Block::Image {
             grant: image.grant,
@@ -3887,6 +3971,12 @@ fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui
                 .into_iter()
                 .map(|spans| Item::Spans(spans.into_iter().map(host_span).collect()))
                 .collect(),
+        },
+        Guest::Button(button) => Block::Button {
+            action: button.action,
+            spans: button.label.into_iter().map(host_span).collect(),
+            grant: button.grant,
+            disabled: false,
         },
         Guest::Rule => Block::Rule,
         Guest::Image(image) => Block::Image {
@@ -4539,6 +4629,56 @@ mod tests {
         .expect("closing the events stream must record stopped");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p213_resident_interface_preserves_end() {
+        async fn end(
+            facade: &dyn ResidentLifecycle,
+            handle: &CapsuleHandle,
+            stop: bool,
+        ) -> ActivationOutcome {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut activation = facade.start_resident(handle).await.unwrap();
+                if stop {
+                    facade.stop_resident(handle).await.unwrap();
+                }
+                activation.ended().await
+            })
+            .await
+            .expect("resident lifecycle must settle")
+        }
+
+        let provider = ComponentProvider::new();
+        let run = "local.get $stream global.set $events\n      call $new global.set $set\n      call $next";
+        let returned = load_v2_fixture(
+            &provider,
+            v2_variant(&[(
+                run,
+                "i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done i32.const 0",
+            )]),
+        )
+        .await;
+        assert_eq!(
+            end(&provider, &returned, false).await,
+            ActivationOutcome::Returned
+        );
+
+        drop(provider);
+        let provider = ComponentProvider::new();
+        let trapped = load_v2_fixture(&provider, v2_variant(&[(run, "unreachable")])).await;
+        assert!(matches!(
+            end(&provider, &trapped, false).await,
+            ActivationOutcome::Trapped(message) if !message.is_empty()
+        ));
+
+        drop(provider);
+        let provider = ComponentProvider::new();
+        let stopped = load_v2_fixture(&provider, v2_variant(&[])).await;
+        assert_eq!(
+            end(&provider, &stopped, true).await,
+            ActivationOutcome::Stopped
+        );
+    }
+
     fn v2_variant(changes: &[(&str, &str)]) -> Vec<u8> {
         let mut source =
             include_str!("../../../../tests/fixtures/components/v2-resident.wat").to_string();
@@ -4554,6 +4694,21 @@ mod tests {
         manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
         manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
         provider.load_admitted(bytes, manifest).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn v2_ui_fixtures_load_with_the_admitted_shape() {
+        for source in [
+            include_str!("../../../../tests/fixtures/components/v2-present.wat"),
+            include_str!("../../../../tests/fixtures/components/v2-present-loop.wat"),
+            include_str!("../../../../tests/fixtures/components/v2-journey.wat"),
+        ] {
+            let provider = ComponentProvider::new();
+            let bytes = wat::parse_str(source).unwrap();
+            Component::from_binary(&ComponentProvider::v2_engine().unwrap(), &bytes)
+                .unwrap_or_else(|err| panic!("UI fixture compiles: {err:#}"));
+            load_v2_fixture(&provider, bytes).await;
+        }
     }
 
     async fn v2_ending(provider: &ComponentProvider, handle: &CapsuleHandle) -> String {
@@ -5025,8 +5180,11 @@ mod tests {
         provider.frames.lock().unwrap().insert(
             handle.id.0.clone(),
             StoredFrame {
+                revision: 0,
+                pressed: HashSet::new(),
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
+                    revision: 0,
                     nodes: blocks(vec![FrameNode::Image {
                         grant: "g1".into(),
                         resource: "file".into(),
@@ -6543,6 +6701,244 @@ mod tests {
         assert!(provider.instances.read().await.is_empty());
     }
 
+    async fn press_fixture() -> (
+        ComponentProvider,
+        ComponentState,
+        mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
+    ) {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut state = ComponentState::new(None, handle.id.0.clone(), Some("person:a".into()));
+        state.frames = provider.frames.clone();
+        let mut instances = provider.instances.write().await;
+        let instance = instances.get_mut(&handle.id).unwrap();
+        instance.events = Some(tx);
+        state.grants = instance.grants.clone();
+        drop(instances);
+        state
+            .present_document(vec![Block::Button {
+                action: "save".into(),
+                spans: vec![crate::providers::bus2_ui::Span::Plain("Save".into())],
+                grant: None,
+                disabled: false,
+            }])
+            .unwrap();
+        (provider, state, rx)
+    }
+
+    #[tokio::test]
+    async fn v2_second_press_of_the_same_button_is_refused() {
+        let (provider, state, mut rx) = press_fixture().await;
+        let revision = provider
+            .read_v2_frame(Some("person:a"), &state.capsule_id)
+            .await
+            .unwrap()
+            .revision;
+        assert!(provider
+            .press_v2_frame(Some("person:a"), &state.capsule_id, revision, "save")
+            .await
+            .is_ok());
+        assert_eq!(
+            provider
+                .press_v2_frame(Some("person:a"), &state.capsule_id, revision, "save")
+                .await,
+            Err("the button was already pressed")
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(v2::elastos::bus::types::Event::Pressed(action)) if action == "save")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn v2_press_with_a_stale_frame_revision_is_refused() {
+        let (provider, mut state, mut rx) = press_fixture().await;
+        let old = provider
+            .read_v2_frame(Some("person:a"), &state.capsule_id)
+            .await
+            .unwrap();
+        state.present_document(old.nodes).unwrap();
+        let current = provider
+            .read_v2_frame(Some("person:a"), &state.capsule_id)
+            .await
+            .unwrap()
+            .revision;
+        assert!(current > old.revision);
+        assert_eq!(
+            provider
+                .press_v2_frame(Some("person:a"), &state.capsule_id, old.revision, "save")
+                .await,
+            Err("the frame revision is stale")
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(provider
+            .press_v2_frame(Some("person:a"), &state.capsule_id, current, "save")
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn v2_press_checks_principal_declaration_revoke_and_expiry() {
+        let (provider, mut state, mut rx) = press_fixture().await;
+        let frame = provider
+            .read_v2_frame(Some("person:a"), &state.capsule_id)
+            .await
+            .unwrap();
+        assert!(provider
+            .press_v2_frame(Some("person:b"), &state.capsule_id, frame.revision, "save")
+            .await
+            .is_err());
+        assert!(provider
+            .press_v2_frame(
+                Some("person:a"),
+                &state.capsule_id,
+                frame.revision,
+                "undeclared"
+            )
+            .await
+            .is_err());
+        assert!(rx.try_recv().is_err());
+        let mut nodes = frame.nodes;
+        let Block::Button { grant, .. } = &mut nodes[0] else {
+            panic!("button");
+        };
+        *grant = Some("write".into());
+        state
+            .grants
+            .lock()
+            .unwrap()
+            .hold("write", "localhost://note", "write");
+        state.present_document(nodes.clone()).unwrap();
+        let revision = provider
+            .read_v2_frame(Some("person:a"), &state.capsule_id)
+            .await
+            .unwrap()
+            .revision;
+        note_delivered_event(
+            &state.grants,
+            &state.frames,
+            &state.capsule_id,
+            &v2::elastos::bus::types::Event::GrantRevoked("write".into()),
+        );
+        assert!(provider
+            .press_v2_frame(Some("person:a"), &state.capsule_id, revision, "save")
+            .await
+            .is_err());
+        state
+            .grants
+            .lock()
+            .unwrap()
+            .hold("expiring", "localhost://note", "write");
+        let Block::Button { grant, .. } = &mut nodes[0] else {
+            panic!("button");
+        };
+        *grant = Some("expiring".into());
+        state.present_document(nodes).unwrap();
+        let revision = provider
+            .read_v2_frame(Some("person:a"), &state.capsule_id)
+            .await
+            .unwrap()
+            .revision;
+        state.grants.lock().unwrap().testing_expire("expiring");
+        assert!(provider
+            .press_v2_frame(Some("person:a"), &state.capsule_id, revision, "save")
+            .await
+            .is_err());
+        assert!(matches!(
+            &provider
+                .read_v2_frame(Some("person:a"), &state.capsule_id)
+                .await
+                .unwrap()
+                .nodes[0],
+            Block::Button { disabled: true, .. }
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn v2_press_refuses_each_stopped_state_on_an_enabled_button() {
+        for stopped_state in ["closed book", "stop requested", "cancel requested"] {
+            let (provider, state, mut rx) = press_fixture().await;
+            let revision = provider
+                .read_v2_frame(Some("person:a"), &state.capsule_id)
+                .await
+                .unwrap()
+                .revision;
+            {
+                let instances = provider.instances.read().await;
+                let instance = &instances[&CapsuleId::new(&state.capsule_id)];
+                match stopped_state {
+                    "closed book" => instance.grants.lock().unwrap().clear(),
+                    "stop requested" => instance.stop_requested.store(true, Ordering::Release),
+                    "cancel requested" => instance.cancel_requested.store(true, Ordering::Release),
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(
+                provider
+                    .press_v2_frame(Some("person:a"), &state.capsule_id, revision, "save")
+                    .await,
+                Err("the app has stopped"),
+                "{stopped_state}"
+            );
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_press_refuses_a_closed_pipe_before_consuming_the_button() {
+        let (provider, state, rx) = press_fixture().await;
+        let revision = provider
+            .read_v2_frame(Some("person:a"), &state.capsule_id)
+            .await
+            .unwrap()
+            .revision;
+        drop(rx);
+        assert_eq!(
+            provider
+                .press_v2_frame(Some("person:a"), &state.capsule_id, revision, "save")
+                .await,
+            Err("the guest event pipe is closed")
+        );
+        assert!(!provider.frames.lock().unwrap()[&state.capsule_id]
+            .pressed
+            .contains("save"));
+    }
+
+    #[tokio::test]
+    async fn v2_concurrent_presses_deliver_once_and_present_resets_consumption() {
+        let (provider, mut state, mut rx) = press_fixture().await;
+        let frame = provider
+            .read_v2_frame(Some("person:a"), &state.capsule_id)
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(
+            provider.press_v2_frame(Some("person:a"), &state.capsule_id, frame.revision, "save"),
+            provider.press_v2_frame(Some("person:a"), &state.capsule_id, frame.revision, "save")
+        );
+        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(v2::elastos::bus::types::Event::Pressed(_))
+        ));
+        assert!(rx.try_recv().is_err());
+        state.present_document(frame.nodes).unwrap();
+        let revision = provider
+            .read_v2_frame(Some("person:a"), &state.capsule_id)
+            .await
+            .unwrap()
+            .revision;
+        assert!(provider
+            .press_v2_frame(Some("person:a"), &state.capsule_id, revision, "save")
+            .await
+            .is_ok());
+    }
+
     /// A stop empties the grant book the guest holds and drops its frame.
     #[tokio::test]
     async fn v2_stop_clears_the_grant_book_and_the_frame() {
@@ -6559,8 +6955,11 @@ mod tests {
         provider.frames.lock().expect("frames").insert(
             handle.id.0.clone(),
             StoredFrame {
+                revision: 0,
+                pressed: HashSet::new(),
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
+                    revision: 0,
                     nodes: blocks(vec![FrameNode::Text("up".into())]),
                 },
             },
@@ -6592,8 +6991,11 @@ mod tests {
         provider.frames.lock().expect("frames").insert(
             forgotten.id.0.clone(),
             StoredFrame {
+                revision: 0,
+                pressed: HashSet::new(),
                 principal: Some("person:local:a".into()),
                 frame: crate::providers::bus2_ui::Frame {
+                    revision: 0,
                     nodes: blocks(vec![FrameNode::Text("up".into())]),
                 },
             },
@@ -6610,8 +7012,11 @@ mod tests {
         provider.frames.lock().expect("frames").insert(
             handle.id.0.clone(),
             StoredFrame {
+                revision: 0,
+                pressed: HashSet::new(),
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
+                    revision: 0,
                     nodes: blocks(vec![FrameNode::Text("stay".into())]),
                 },
             },
@@ -6632,8 +7037,11 @@ mod tests {
         provider.frames.lock().expect("frames").insert(
             handle.id.0.clone(),
             StoredFrame {
+                revision: 0,
+                pressed: HashSet::new(),
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
+                    revision: 0,
                     nodes: blocks(vec![FrameNode::Image {
                         grant: "g1".into(),
                         resource: "localhost://Local/x".into(),

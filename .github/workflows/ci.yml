@@ -562,10 +562,19 @@ jobs:
           python3 -I -m unittest discover -s tests
       - name: fetch agent-host dependencies for offline red-team probes
         run: cargo fetch --locked --manifest-path examples/agent-host/Cargo.toml
-      - name: full red-team suite
+      - name: hosted red-team suite
         working-directory: lab/redteam
         run: |
-          python3 -I -m unittest discover -s py
+          set -euo pipefail
+          python3 -I ../../scripts/redteam-gate.py hosted
+          if ! dirty="$(git -C ../.. status --porcelain --untracked-files=all -- lab/redteam)"; then
+            echo "redteam: git status failed" >&2
+            exit 1
+          fi
+          if [[ -n "$dirty" ]]; then
+            printf 'redteam: dirty tree under lab/redteam:\n%s\n' "$dirty" >&2
+            exit 1
+          fi
 
   # The lab stand-in is a separate cargo project, outside the elastos workspace.
   # Without this job, tests/standin_contract.rs can stop compiling without a red check.
@@ -715,8 +724,17 @@ jobs:
 
   test-elastos:
     name: test-elastos
-    runs-on: ubuntu-24.04
-    # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
+    # Merge-queue runs of this fork's spike/agent-host go to our own Mac Studio: a fresh Linux ARM64
+    # VM (16 CPUs, 96 GB) cloned for each job and deleted after it, with no host folders and no
+    # route to private address ranges. The 16 GB hosted runner kept losing this job while one rustc
+    # peaked near 14.5 GB. The runner refuses any job that is not such a merge-queue run (its
+    # job-started hook checks event, ref and repository), and outside pull requests need a
+    # maintainer's approval before any of their CI runs. ops/studio-runner/ holds the hook, the
+    # per-job loop and the VM recipe; the live host copies must match them. Every other event stays on hosted
+    # ubuntu-24.04 (x86-64): ordinary and batch pull requests, and post-merge pushes (a burst of
+    # merges runs only the newest), so x86-64 test-elastos runs on each pull request's own head;
+    # in the queue, lint, musl-check-linux and source-home-linux stay x86-64.
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","linux","arm64","elastos-mq"]') || 'ubuntu-24.04' }}
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
     timeout-minutes: 90  # main runs take 45-55 min; 60 cancelled good runs (29 Nov)
     needs: fork-gate
@@ -743,6 +761,56 @@ jobs:
           save-if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') }}
       - name: build provider process binaries for tests
         run: bash scripts/prepare-providers.sh
+      # The elastos-server lib-test compile below, and again in the prototype-agents
+      # step, is one rustc whose peak RSS is 14.5 GB (VmHWM), on a runner with 16 GB
+      # for everything. Swap alone (run 47742317828) still lost the runner: pressure on
+      # the whole machine starves the runner agent. So the three compile steps below and
+      # the sccache daemon run in one cgroup capped at 12 GB with swap allowed: reclaim
+      # and swapping hit only the compile, and the agent keeps its memory. Lab (lima1,
+      # 4-CPU cgroup, baa54dbeb): 12 GB + swap passes in 257 s with 2.6 GB swapped, vs
+      # 245-256 s uncapped; 13 GB without swap is OOM-killed, so no cap without swap.
+      # zswap keeps swapped pages compressed in RAM first, so less disk I/O. The hosted
+      # probes (runs 47761193346, 47762287542) moved only the daemon: the cgroup's
+      # memory.peak was 2.0 GB after the lib-test build, so that rustc ran outside it.
+      - name: cap Rust compile memory below the runner's
+        # Only the 16 GB hosted runner needs it.
+        if: runner.environment == 'github-hosted'
+        run: |
+          # Make room on / first (the same folders the free-runner-disk steps remove),
+          # so the swap file does not take disk the later steps need.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          if test -e /ci-swapfile || test -L /ci-swapfile; then
+            # Not ours: leave it alone, and the removal step below will too.
+            echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
+            exit 0
+          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+              && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
+            echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
+          else
+            # Only this step's own half-made file reaches here.
+            sudo swapoff /ci-swapfile 2>/dev/null || true
+            sudo rm -f /ci-swapfile
+            echo "::warning::could not add swap; the Rust compiles run uncapped (a 12 GB cap without swap OOM-kills the lib-test rustc)"
+            exit 0
+          fi
+          echo Y | sudo tee /sys/module/zswap/parameters/enabled >/dev/null \
+            || echo "::warning::could not enable zswap; swapped pages go straight to disk"
+          cg=/sys/fs/cgroup/ci-rust-compile
+          sudo mkdir "$cg"
+          echo 12G | sudo tee "$cg/memory.max" >/dev/null
+          echo max | sudo tee "$cg/memory.swap.max" >/dev/null
+          echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"
+          # The sccache daemon (RUSTC_WRAPPER) runs rustc for the crates it caches. Crates
+          # it cannot cache (test, bin and proc-macro crates, this lib-test among them) run
+          # under the Cargo process instead, so each compile step below joins the cgroup too.
+          daemons=$(pgrep -x sccache || true)
+          for pid in $daemons; do echo "$pid" | sudo tee "$cg/cgroup.procs" >/dev/null; done
+          if [ -z "$daemons" ]; then
+            echo "::warning::no sccache daemon to move into $cg; any daemon a capped compile step starts is capped with it"
+          fi
+          swapon --show
+          free -m
+          df -h /
       # Build the elastos-server lib-test alone first: its single rustc peaks near
       # 14 GB, and overlapping it with the workspace links pushed the 16 GB runner
       # past its limit ("hosted runner lost communication"). Measured on a 16 GB,
@@ -754,14 +822,26 @@ jobs:
           ELASTOS_TEST_PROTECT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-protect-provider/target/release/protected-content-protect-provider
           ELASTOS_TEST_DECRYPT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
-        run: cargo test --locked -p elastos-server --lib --no-run
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          cargo test --locked -p elastos-server --lib --no-run
+      - name: report Rust compile memory after the lib-test build
+        if: always() && env.CI_COMPILE_CGROUP != ''
+        run: |
+          cg="$CI_COMPILE_CGROUP"
+          for f in memory.peak memory.swap.peak; do echo "$f $(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
+          cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
+          grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
+          free -m
       - name: cargo test
         working-directory: elastos
         env:
           ELASTOS_TEST_PROTECT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-protect-provider/target/release/protected-content-protect-provider
           ELASTOS_TEST_DECRYPT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
-        run: cargo test --workspace --no-fail-fast
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          cargo test --workspace --no-fail-fast
         # Network-sensitive tests are #[ignore] and won't run.
         # Run them explicitly with: cargo test --workspace -- --ignored
       # The workspace run above uses default features, so no test behind
@@ -774,7 +854,9 @@ jobs:
           ELASTOS_TEST_PROTECT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-protect-provider/target/release/protected-content-protect-provider
           ELASTOS_TEST_DECRYPT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
-        run: cargo test --locked -p elastos-server --lib --features prototype-agents
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          cargo test --locked -p elastos-server --lib --features prototype-agents
       - name: Agent Host real guest and joined planner rows
         env:
           RUST_TEST_THREADS: '2'
@@ -805,6 +887,20 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: report Rust compile memory after every compile
+        if: always() && env.CI_COMPILE_CGROUP != ''
+        run: |
+          cg="$CI_COMPILE_CGROUP"
+          for f in memory.peak memory.swap.peak; do echo "$f $(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
+          cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
+          grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
+          free -m
+      - name: remove the lib-test swap
+        if: always() && env.CI_LIBTEST_SWAP == '1'
+        run: |
+          if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
+          sudo rm -f /ci-swapfile
+          df -h /
       - name: install content boundary browser fixture
         timeout-minutes: 20
         env:
@@ -1309,11 +1405,11 @@ jobs:
   # packages every candidate for the Jetson compatibility gate. Signed
   # releases come from release-package.yml and reach users over Carrier.
   source-home-linux:
-    name: source-home-linux (${{ matrix.os }})
+    name: source-home-linux (${{ matrix.os }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
     # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
     if: (needs.installed-app-paths.outputs.run != 'false') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))
-    # The mixed-version steps add a second Runtime build and four arrangements.
+    # The mixed-version shard adds a second Runtime build and four arrangements.
     timeout-minutes: 180
     needs: [installed-app-paths, engine-llama-amd64]
     env:
@@ -1323,6 +1419,21 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04]
+        # Each shard is its own runner. Every shard repeats the shared setup
+        # (toolchain, prerequisites, engine input, source-home into isolated
+        # HOME, installed Home browser), then runs one journey group:
+        #   core: local-carrier smoke, signed SmolLM2 fixture, Marketplace Get
+        #     and Assistant reply, model Stop/switch/interrupted Get recovery;
+        #   two-home: the two-Home network matrix, which builds its own
+        #     fixture Runtime and reads no journey state;
+        #   mixed-version: the released Runtime beside the candidate and the
+        #     four mixed-version arrangements.
+        # No group reads state another group leaves, so each journey step runs
+        # in exactly one shard. The mixed-version shard exists only on the
+        # events whose released-tag step runs (merge queue, manual run,
+        # develop push, tag). scripts/ci-release-policy-test.py checks the
+        # union. The ARM job shares these steps as one shard named all.
+        shard: ${{ fromJSON((github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag'))) && '["core", "two-home", "mixed-version"]' || '["core", "two-home"]') }}
     steps: &source_home_linux_steps
       - name: set job build directories
         run: |
@@ -1377,6 +1488,10 @@ jobs:
           # Cache Cargo inputs; journey artifacts start fresh.
           cache-targets: false
           cache-directories: ${{ env.SCCACHE_DIR }}
+          # The nightly runs the core and two-home shards; both may offer
+          # this one key. The first save wins and the other is told the
+          # entry exists, a warning that fails nothing. Each shard compiles
+          # the same shared setup build, which is what later runs reuse.
           save-if: ${{ (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') && github.job == 'source-home-linux' }}
       - name: free runner disk
         if: runner.os == 'Linux'
@@ -1534,6 +1649,7 @@ jobs:
         with:
           node-version: '26'
       - name: local-carrier setup smoke
+        if: matrix.shard == 'all' || matrix.shard == 'core'
         env:
           ELASTOS_LLAMA_AMD64_BUNDLE: ${{ runner.temp }}/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz
           ELASTOS_LLAMA_ARM64_BUNDLE: ${{ runner.temp }}/llama-arm64-bundle/llama-b10516-bin-ubuntu22.04-arm64-cpu.tar.gz
@@ -1542,6 +1658,7 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/source-home-logs"
           scripts/local-carrier-setup-smoke.sh 2>&1 | tee "${RUNNER_TEMP}/source-home-logs/local-carrier-setup-smoke.log"
       - name: prepare signed SmolLM2 fixture
+        if: matrix.shard == 'all' || matrix.shard == 'core'
         timeout-minutes: 20
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
@@ -1549,6 +1666,7 @@ jobs:
         run: scripts/ci-installed-journeys.sh prepare
       # Only the x86-64 job proves one reply Get from a separate holder Home over Carrier.
       - name: installed Marketplace Get and Assistant reply
+        if: matrix.shard == 'all' || matrix.shard == 'core'
         timeout-minutes: 30
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
@@ -1556,13 +1674,14 @@ jobs:
           CI_FINITE_MEMORY: ${{ matrix.os == 'ubuntu-24.04' }}
         run: scripts/ci-installed-journeys.sh home
       - name: installed model Stop, switch and interrupted Get recovery
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-24.04' && matrix.shard == 'core'
         timeout-minutes: 30
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
           CI_MODEL_REPAIR_JOURNEY: 'true'
         run: scripts/ci-installed-journeys.sh model-repair
       - name: installed two-Home Community and direct messages
+        if: matrix.shard == 'all' || matrix.shard == 'two-home'
         timeout-minutes: 40
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
@@ -1574,11 +1693,12 @@ jobs:
           scripts/ci-installed-journeys.sh two-home-messages
       # Homes and the Community node update at different times, so a release
       # must hold for every pairing of this candidate and the last released
-      # Runtime. Merges and releases pay for the second build; a pull-request
-      # push runs the same-version journey above and skips these three steps.
+      # Runtime. Merges and releases pay for the second build in their own
+      # mixed-version shard; a pull-request push has no such shard, runs the
+      # same-version journey above and skips these three steps.
       - name: check out the released tag beside the candidate
         id: released-tag
-        if: matrix.os == 'ubuntu-24.04' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag')))
+        if: matrix.os == 'ubuntu-24.04' && matrix.shard == 'mixed-version' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag')))
         run: |
           set -euo pipefail
           # Fork adaptation: this fork never carries v* tags (a v* push would
@@ -1612,20 +1732,25 @@ jobs:
             --evidence "$RUNNER_TEMP/source-home-journeys/mixed-version" \
             --fixture-root "$RUNNER_TEMP/mixed-version-fixture" \
             | tee -a "$GITHUB_STEP_SUMMARY"
+      # Each shard requires the results of the journeys it ran: core requires
+      # the Home, carrier Get, finite-memory, engine-absent and model-repair
+      # results; two-home requires the two-Home results; the unsharded ARM job
+      # requires both. The mixed-version step fails on its own receipt.
       - name: summarize installed model journey
-        if: always()
+        if: always() && matrix.shard != 'mixed-version'
         env:
-          CI_TWO_HOME_MESSAGES: 'true'
+          CI_CORE_JOURNEYS: ${{ matrix.shard != 'two-home' }}
+          CI_TWO_HOME_MESSAGES: ${{ matrix.shard != 'core' }}
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
-          CI_CARRIER_GET: ${{ matrix.os == 'ubuntu-24.04' }}
-          CI_FINITE_MEMORY: ${{ matrix.os == 'ubuntu-24.04' }}
-          CI_MODEL_REPAIR_JOURNEY: ${{ matrix.os == 'ubuntu-24.04' }}
+          CI_CARRIER_GET: ${{ matrix.os == 'ubuntu-24.04' && matrix.shard == 'core' }}
+          CI_FINITE_MEMORY: ${{ matrix.os == 'ubuntu-24.04' && matrix.shard == 'core' }}
+          CI_MODEL_REPAIR_JOURNEY: ${{ matrix.os == 'ubuntu-24.04' && matrix.shard == 'core' }}
         run: scripts/ci-installed-journeys.sh summary
       - name: upload installed model journey
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
-          name: source-home-journeys-${{ matrix.os }}
+          name: source-home-journeys-${{ matrix.os }}${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}
           path: |
             ${{ runner.temp }}/source-home-journeys/**/*.json
             ${{ runner.temp }}/source-home-journeys/**/*.png
@@ -1684,7 +1809,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
-          name: source-home-linux-${{ matrix.os }}-logs
+          name: source-home-linux-${{ matrix.os }}${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}-logs
           path: ${{ runner.temp }}/source-home-logs/
           retention-days: 7
           if-no-files-found: ignore
@@ -1710,8 +1835,10 @@ jobs:
         os: [ubuntu-22.04-arm]
         include:
           # Keep the established check name; os controls the build and artifact.
+          # shard all runs every journey group of the shared steps, unsharded.
           - os: ubuntu-22.04-arm
             check_name: ubuntu-24.04-arm
+            shard: all
     steps: *source_home_linux_steps
 
   source-home-macos:
@@ -2376,12 +2503,68 @@ jobs:
         # mirrors; a bare apt-get here fails the merge queue on one mirror error.
         timeout-minutes: 10
         run: bash scripts/ci-apt-prerequisites.sh
+      # The helper fence step builds the elastos-server lib-test (`cargo test --lib`), the
+      # rustc that peaks at 14.5 GB in test-elastos. Run 47819202349 lost this 16 GB hosted
+      # runner in that step ("The hosted runner lost communication"). So both Cargo steps
+      # run in test-elastos's cgroup: 12 GB with swap allowed, zswap on. This job runs no
+      # compile cache daemon, so the cap step moves none; each Cargo step joins the cgroup.
+      - name: cap Rust compile memory below the runner's
+        # Only the 16 GB hosted runner needs it.
+        if: runner.environment == 'github-hosted'
+        run: |
+          # Make room on / first (the same folders the free-runner-disk steps remove),
+          # so the swap file does not take disk the later steps need.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          if test -e /ci-swapfile || test -L /ci-swapfile; then
+            # Not ours: leave it alone, and the removal step below will too.
+            echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
+            exit 0
+          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+              && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
+            echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
+          else
+            # Only this step's own half-made file reaches here.
+            sudo swapoff /ci-swapfile 2>/dev/null || true
+            sudo rm -f /ci-swapfile
+            echo "::warning::could not add swap; the Rust compiles run uncapped (a 12 GB cap without swap OOM-kills the lib-test rustc)"
+            exit 0
+          fi
+          echo Y | sudo tee /sys/module/zswap/parameters/enabled >/dev/null \
+            || echo "::warning::could not enable zswap; swapped pages go straight to disk"
+          cg=/sys/fs/cgroup/ci-rust-compile
+          sudo mkdir "$cg"
+          echo 12G | sudo tee "$cg/memory.max" >/dev/null
+          echo max | sudo tee "$cg/memory.swap.max" >/dev/null
+          echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"
+          swapon --show
+          free -m
+          df -h /
       - name: check native musl release crates
         timeout-minutes: 30
-        run: bash scripts/check-release-musl.sh x86_64-unknown-linux-musl
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          bash scripts/check-release-musl.sh x86_64-unknown-linux-musl
       - name: start musl helpers under the fence
-        timeout-minutes: 30
-        run: bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl
+        # 40, not 30: the arm64 twin takes 24 minutes uncapped, and swapping slows the
+        # capped lib-test compile.
+        timeout-minutes: 40
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl
+      - name: report Rust compile memory after every compile
+        if: always() && env.CI_COMPILE_CGROUP != ''
+        run: |
+          cg="$CI_COMPILE_CGROUP"
+          for f in memory.peak memory.swap.peak; do echo "$f $(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
+          cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
+          grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
+          free -m
+      - name: remove the lib-test swap
+        if: always() && env.CI_LIBTEST_SWAP == '1'
+        run: |
+          if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
+          sudo rm -f /ci-swapfile
+          df -h /
 
   musl-check-linux-arm64:
     name: musl-check-linux-arm64
@@ -2414,7 +2597,11 @@ jobs:
         timeout-minutes: 30
         run: bash scripts/check-release-musl.sh aarch64-unknown-linux-musl
       - name: start musl helpers under the fence
-        timeout-minutes: 30
+        # 45, not 30: measured 8 Dec 2026, this arm64 job took 24 to 41 minutes in
+        # passing merge-queue runs, and twice its one test passed just as a cold
+        # 20-minute compile reached the 30-minute limit. The step runs the same
+        # test; only the compile time is allowed for.
+        timeout-minutes: 45
         run: bash scripts/musl-helper-fence.sh aarch64-unknown-linux-musl
 
   # The one check that sums up the run, for branch protection to require: it fails
