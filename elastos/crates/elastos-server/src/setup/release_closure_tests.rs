@@ -4485,18 +4485,33 @@ async fn same_version_repeat_after_legacy_custody_completion_changes_nothing() {
             fs::remove_file(path).unwrap();
         }
     }
+    fs::write(home.data.join("user-data"), b"keep user data").unwrap();
+    // The published updater already left its installation writer lock in place.
+    drop(crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap());
     let before = tree_snapshot(&home.data);
-    let source = installed_release_source(&home.data).unwrap().unwrap();
+    let head = fs::read(home.data.join("signed-fixture-head.json")).unwrap();
+    let release = fs::read(home.data.join("signed-fixture-release.json")).unwrap();
+    let head_cid = catalog_head_cid(&head).unwrap();
+    let head_envelope: serde_json::Value = serde_json::from_slice(&head).unwrap();
+    let release_cid = head_envelope["payload"]["latest_release_cid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let discovery = HashMap::from([(head_cid.clone(), head), (release_cid, release)]);
+    let fetch = fixture_fetch(discovery);
     transport::FILES
         .scope(
             served.clone(),
-            repair_installed_support(
+            crate::update::run_update_for_data_dir(
                 &home.data,
-                Path::new(&source.install_path),
-                &source,
+                &fetch,
+                None,
                 false,
-                CatalogueRepair::Optional,
-                FirstPartyCarrierContext::Setup,
+                Some(head_cid.clone()),
+                "0.7.0",
+                true,
+                false,
+                false,
             ),
         )
         .await
@@ -4564,6 +4579,55 @@ async fn same_version_repeat_after_legacy_custody_completion_changes_nothing() {
     transport::FILES
         .scope(
             HashMap::new(),
+            crate::update::run_update_for_data_dir(
+                &home.data,
+                &fetch,
+                None,
+                false,
+                Some(head_cid.clone()),
+                "0.7.0",
+                true,
+                false,
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tree_snapshot(&home.data), complete);
+}
+
+/// A signed non-Home install repairs only support it already owns.
+#[tokio::test]
+async fn repair_non_home_install_keeps_home_profile_absent() {
+    let kept = pack_manifest(&closure_manifest("kept", &[]), &[("payload.bin", b"kept")]);
+    let home_only = pack_manifest(
+        &closure_manifest("home-only", &[]),
+        &[("payload.bin", b"Home only")],
+    );
+    let (home, admission, _) = signed_closure_with_paths(
+        &[
+            ("kept".into(), kept.clone()),
+            ("home-only".into(), home_only),
+        ],
+        &[],
+        &["home-only"],
+        Some([71; 32]),
+        &[],
+        &[],
+        ClosureExtras {
+            home_profile: true,
+            ..ClosureExtras::default()
+        },
+    );
+    install_row(&home, &admission, "kept", &kept, true).await;
+    fs::write(home.data.join("user-data"), b"keep user data").unwrap();
+    assert!(admission.records().is_some());
+    assert!(crate::api::browser_capsules::installed_home_document(&home.data).is_none());
+    let source = installed_release_source(&home.data).unwrap().unwrap();
+    let before = tree_snapshot(&home.data);
+    transport::FILES
+        .scope(
+            HashMap::new(),
             repair_installed_support(
                 &home.data,
                 Path::new(&source.install_path),
@@ -4575,5 +4639,5 @@ async fn same_version_repeat_after_legacy_custody_completion_changes_nothing() {
         )
         .await
         .unwrap();
-    assert_eq!(tree_snapshot(&home.data), complete);
+    assert_eq!(tree_snapshot(&home.data), before);
 }

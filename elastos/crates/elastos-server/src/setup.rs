@@ -4133,14 +4133,16 @@ pub(crate) async fn repair_installed_support(
             }
         }
     }
-    // Admission requires the Home profile on every installation, so repair does too.
+    // Repair keeps this installation's Home profile selection. A signed release
+    // can also belong to an installation that has no Home document.
+    let home = crate::api::browser_capsules::installed_home_document(data_dir).is_some();
     // Boxed: the update state machine already carries the target's own refresh.
     let repaired = Box::pin(refresh_support(
         data_dir,
         &manifest,
         &manifest,
         &detect_platform(),
-        true,
+        home,
         &records,
         carrier_context,
     ))

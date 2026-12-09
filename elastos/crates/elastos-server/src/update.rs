@@ -4542,11 +4542,17 @@ mod tests {
                 provider,
                 "{version}"
             );
-            assert_eq!(
-                std::fs::read(data.join("tools/fixture-bundle/runner")).unwrap(),
-                b"bundle runner\n",
-                "{version}"
-            );
+            let runner = data.join("tools/fixture-bundle/runner");
+            if version == "0.7.0" {
+                // Same-version repair keeps this non-Home install's profile.
+                assert!(!runner.exists());
+            } else {
+                assert_eq!(
+                    std::fs::read(runner).unwrap(),
+                    b"bundle runner\n",
+                    "{version}"
+                );
+            }
             assert_eq!(
                 std::fs::read(data.join("model-catalog.json")).unwrap(),
                 catalogue,

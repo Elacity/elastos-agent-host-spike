@@ -3220,6 +3220,70 @@ def cli_state(manifest, home_path, coordination=True):
                           for key, paths in manifest["preserve"].items()}}
 
 
+
+def cli_repeat_custody(root, manifest, home_path):
+    """Exact custody files for installed capsule folders, derived from the new release.
+    Native executables keep their existing receipts; capsule archives, bundle-CID
+    receipts and the ledger are completed by the first candidate repeat.
+    """
+    publication = manifest["publications"]["new"]
+    release = cli_json(root / publication["release"])["payload"]
+    records = release.get("capsule_records_v2")
+    # Small observer self-tests also exercise the pre-records fixture format.
+    need(records is not None or "previous" not in manifest, "hop release has no v2 capsule records")
+    if records is None:
+        return {}
+    components = cli_json(root / publication["components"])
+    platform_name = cli_component_platform(manifest["platform"])
+    directory = home_path / CLI_DATA
+    expected, ledger = {}, {}
+    for name, component in components["external"].items():
+        for descriptor in (component, component.get("capsule_metadata")):
+            if descriptor is None:
+                continue
+            keys = (platform_name, *CLI_PLATFORM_ALIASES.get(platform_name, ()), "*")
+            info = next((descriptor["platforms"][key] for key in keys if key in descriptor.get("platforms", {})), None)
+            if info is None:
+                continue
+            relative = info.get("install_path", descriptor.get("install_path", ""))
+            if not relative.startswith("capsules/") or not (directory / relative).is_dir():
+                continue
+            need(relative == "capsules/" + name, "repeat custody folder differs from its release name")
+            matches = [row["payload"] for row in records if row["payload"]["name"] == name
+                       and row["payload"]["release_path"] == info.get("release_path")]
+            need(len(matches) == 1, "repeat custody record is absent or ambiguous")
+            record = matches[0]
+            sha = info.get("checksum", "").removeprefix("sha256:")
+            need(re.fullmatch(r"[0-9a-f]{64}", sha) and record["sha256"] == sha
+                 and record["cid"] == info["cid"] and record["bundle_cid"] == info["bundle_cid"],
+                 "repeat custody record differs from components")
+            expected["capsules/.archives/" + sha] = sha
+            receipt = (record["bundle_cid"] + "\n").encode()
+            expected["capsules/." + name + ".elastos-install-cid"] = hashlib.sha256(receipt).hexdigest()
+            ledger[str((directory / relative).resolve())] = record["bundle_cid"]
+    if ledger:
+        expected["capsules/.install-cids.lock"] = hashlib.sha256(b"").hexdigest()
+        raw = json.dumps(ledger, indent=2, sort_keys=True, ensure_ascii=False).encode()
+        expected["capsules/install-cids.json"] = hashlib.sha256(raw).hexdigest()
+    return expected
+
+
+def cli_verify_repeat_custody(before, after, custody):
+    additions = {path: sha for path, sha in custody.items() if path not in before}
+    need(all(before[path] == sha for path, sha in custody.items() if path in before),
+         "installed custody differs before first repeat")
+    need(after == before | additions,
+         "first repeat changed files beyond the release custody additions or changed user data")
+    return sorted(additions)
+
+
+def cli_repeat_did_not_fetch(text):
+    # Signed head/release discovery still runs. Support fetches announce their
+    # capsule before entering the Carrier transport, including a failed fetch.
+    need(not re.search(r"Resolving .* from elastos://|Trying elastos://|Downloading |Repaired installed support", text),
+         "second repeat fetched or repaired installed support")
+
+
 def cli_refusal_state(manifest, case, home_path):
     """The unknown-kind refusal must also leave the installed release support (providers, capsule files) untouched."""
     state = cli_state(manifest, home_path)
@@ -4083,10 +4147,22 @@ def cli_run(config, output, local_rehearsal=None):
             expected_sources["sources"][0].update(installed_version=manifest["new"]["version"], head_cid=manifest["files"][manifest["publications"]["new"]["head"]]["cid"])
             need(after["sources"] == expected_sources and after["preserved"] == before["preserved"] and after["data"] == before["data"], "config/data/support preservation differs")
             apply["status"] = "passed"
+            custody_before = files(consumer / CLI_DATA)
+            custody = cli_repeat_custody(root, manifest, consumer)
             reply = command(consumer, ["update"], "m2-repeat")
-            need(cli_success(processes, "m2-repeat", reply) and "Installed release is up to date." in processes.text("m2-repeat")
-                 and cli_state(manifest, consumer) == after, "repeat update changed the installed fixture")
-            result["paths"]["m2-discovery"]["checks"]["repeat"] = {"status": "passed", **reply}
+            need(cli_success(processes, "m2-repeat", reply) and "Installed release is up to date." in processes.text("m2-repeat"),
+                 "first repeat update failed")
+            additions = cli_verify_repeat_custody(custody_before, files(consumer / CLI_DATA), custody)
+            repeated = cli_state(manifest, consumer)
+            need(repeated["binary"] == after["binary"], "first repeat changed the installed Runtime")
+            result["paths"]["m2-discovery"]["checks"]["repeat"] = {"status": "passed", "custody_additions": additions, **reply}
+            reply = command(consumer, ["update"], "m2-repeat-noop")
+            need(cli_success(processes, "m2-repeat-noop", reply) and "Installed release is up to date." in processes.text("m2-repeat-noop")
+                 and cli_state(manifest, consumer) == repeated, "second repeat update changed the installed fixture")
+            cli_repeat_did_not_fetch(processes.text("m2-repeat-noop") + processes.text("m2-repeat-noop", "stderr"))
+            need(files(consumer / CLI_DATA) == custody_before | {path: custody[path] for path in additions},
+                 "second repeat changed installed support or user data")
+            result["paths"]["m2-discovery"]["checks"]["repeat-noop"] = {"status": "passed", **reply}
             if manifest["platform"].endswith("-linux") and "initial_home" in manifest and CLI_SYSTEM_PHASE in manifest["publications"]:
                 ubuntu_layout()
         refusals = manifest["selectors"]["m1-install"]["refusals"]
