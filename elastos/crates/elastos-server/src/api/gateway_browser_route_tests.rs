@@ -2737,16 +2737,20 @@ async fn test_browser_open_job_and_page_routes_require_exact_verified_launch_own
 
     let owner_authority =
         runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &owner_token);
-    let settled = wait_for_browser_open_job_for_owner(
-        dir.path(),
-        open_id,
-        owner_authority.verified_context().principal_id(),
-        owner_authority.verified_context().launch_id(),
+    let settled = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        wait_for_browser_open_job_for_owner(
+            dir.path(),
+            open_id,
+            owner_authority.verified_context().principal_id(),
+            owner_authority.verified_context().launch_id(),
+        ),
     )
-    .await;
+    .await
+    .expect("timed out waiting for owner Browser open to settle");
     assert!(
         matches!(settled, Some(BrowserOpenJobSnapshot::Completed(_))),
-        "owner Browser open should complete"
+        "owner Browser open should complete, got {settled:?}"
     );
 
     let status = app

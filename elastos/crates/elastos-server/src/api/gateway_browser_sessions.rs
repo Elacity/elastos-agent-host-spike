@@ -269,6 +269,7 @@ struct BrowserOpenJobRecord {
     browser_instance: Option<String>,
     intent_hash: String,
     state: BrowserOpenJobState,
+    #[cfg(all(test, unix))]
     state_tx: tokio::sync::watch::Sender<BrowserOpenJobState>,
     instance_release_proven: bool,
     retains_browser_instance: bool,
@@ -866,6 +867,7 @@ pub(in crate::api::gateway) async fn create_browser_open_job(
     }
     let id = registry.next_job_id();
     let now = Instant::now();
+    #[cfg(all(test, unix))]
     let (state_tx, _state_rx) = tokio::sync::watch::channel(BrowserOpenJobState::Pending);
     registry.jobs.insert(
         id.clone(),
@@ -876,6 +878,7 @@ pub(in crate::api::gateway) async fn create_browser_open_job(
             browser_instance: browser_instance.map(str::to_string),
             intent_hash: intent_hash.to_string(),
             state: BrowserOpenJobState::Pending,
+            #[cfg(all(test, unix))]
             state_tx,
             instance_release_proven: false,
             retains_browser_instance: browser_instance.is_some(),
@@ -970,9 +973,10 @@ async fn update_browser_open_job(handle: &BrowserOpenJobHandle, state: BrowserOp
             job.retains_browser_instance = job.browser_instance.is_some()
                 && !job.instance_release_proven
                 && state.coalesces_open();
-            job.state = state.clone();
+            #[cfg(all(test, unix))]
+            let _ = job.state_tx.send_replace(state.clone());
+            job.state = state;
             job.updated_at = Instant::now();
-            let _ = job.state_tx.send_replace(state);
         }
     }
 }
@@ -985,7 +989,7 @@ fn browser_open_job_snapshot(state: &BrowserOpenJobState) -> BrowserOpenJobSnaps
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(in crate::api::gateway) async fn wait_for_browser_open_job_for_owner(
     data_dir: &Path,
     open_id: &str,

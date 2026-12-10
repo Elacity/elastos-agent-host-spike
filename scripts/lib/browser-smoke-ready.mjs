@@ -20,7 +20,8 @@ export function whenReady(ready, subscribe) {
       reject(error);
       return;
     }
-    finish();
+    if (settled) unsubscribe();
+    else finish();
   });
 }
 
@@ -35,48 +36,83 @@ export function closeSmokeServer(server) {
         notify();
       };
       server.once("close", mark);
-      server.closeAllConnections?.();
       server.close(mark);
+      server.closeAllConnections?.();
       return () => server.removeListener("close", mark);
     },
   );
 }
 
-export function waitForVisible(locator) {
-  return locator.waitFor({ state: "visible", timeout: 0 });
+const READY_TIMEOUT = 5000;
+
+export function waitForVisible(anchor, selector, label, act, { text, timeout = READY_TIMEOUT } = {}) {
+  return browserSignal(anchor, null, selector, act, timeout, label, { text });
 }
 
-async function installBrowserSignal(target, eventName, selector, next) {
-  await target.locator(":root").evaluate((options) => {
-    window.__browserSmokeReady = new Promise((resolve) => {
-      const ready = () => {
-        if (!options.selector) return true;
-        const node = document.querySelector(options.selector);
-        return Boolean(node && !node.hidden && node.getClientRects().length);
-      };
-      let accept = !options.next;
-      const finish = () => {
-        if (!accept || !ready()) return;
-        document.removeEventListener(options.eventName, onEvent);
-        resolve();
-      };
-      const onEvent = () => {
-        accept = true;
-        finish();
-      };
-      document.addEventListener(options.eventName, onEvent);
-      finish();
-    });
-  }, { eventName, selector, next });
+let nextSignalId = 0;
+async function browserSignal(root, eventName, selector, act, timeout, label, { text, detail } = {}) {
+  const id = ++nextSignalId;
+  try {
+    await root.evaluate((anchor, options) => {
+      const signals = window.__browserSmokeSignals ??= new Map();
+      let finish;
+      const result = new Promise(resolve => {
+        let observer;
+        const ready = () => {
+          if (!options.selector) return true;
+          const node = options.selector.startsWith("+ ")
+            ? anchor.nextElementSibling?.matches(options.selector.slice(2)) && anchor.nextElementSibling
+            : document.querySelector(options.selector);
+          return Boolean(node && !node.hidden && node.getClientRects().length &&
+            getComputedStyle(node).visibility === "visible" &&
+            (options.text === undefined || node.textContent === options.text));
+        };
+        const onEvent = event => {
+          if ((options.detail === undefined || event.detail === options.detail) && ready()) finish("ready");
+        };
+        const timer = setTimeout(() => finish("timeout"), options.timeout);
+        finish = status => {
+          clearTimeout(timer);
+          if (options.eventName) document.removeEventListener(options.eventName, onEvent);
+          observer?.disconnect();
+          resolve(status);
+        };
+        if (options.eventName) {
+          document.addEventListener(options.eventName, onEvent);
+          if (!options.next && options.selector && ready()) finish("ready");
+        } else {
+          // A visibility wait must observe a transition, not accept old feedback.
+          let wasReady = ready();
+          observer = new MutationObserver(() => {
+            const isReady = ready();
+            if (isReady && !wasReady) finish("ready");
+            wasReady = isReady;
+          });
+          observer.observe(document.documentElement, {
+            subtree: true, attributes: true, childList: true, characterData: true,
+          });
+        }
+      });
+      signals.set(options.id, { result, finish });
+    }, { id, eventName, selector, text, detail, next: Boolean(act), timeout }, { timeout });
+    if (act) await act();
+    const result = await root.evaluate((_root, id) =>
+      window.__browserSmokeSignals?.get(id)?.result, id, { timeout });
+    if (result === "timeout") throw new Error(`Timed out waiting for ${label}`);
+    if (result !== "ready") throw new Error(`Lost readiness signal ${label} before it settled`);
+  } finally {
+    await root.evaluate((_root, id) => {
+      const signals = window.__browserSmokeSignals;
+      signals?.get(id)?.finish("cancelled");
+      signals?.delete(id);
+    }, id, { timeout }).catch(() => {});
+  }
 }
 
-export async function waitForBrowserSignal(target, eventName, selector) {
-  await installBrowserSignal(target, eventName, selector, false);
-  await target.locator(":root").evaluate(() => window.__browserSmokeReady);
+export function waitForBrowserSignal(target, eventName, selector, { timeout = READY_TIMEOUT } = {}) {
+  return browserSignal(target.locator(":root"), eventName, selector, null, timeout, eventName);
 }
 
-export async function afterBrowserSignal(target, eventName, selector, act) {
-  await installBrowserSignal(target, eventName, selector, true);
-  await act();
-  await target.locator(":root").evaluate(() => window.__browserSmokeReady);
+export function afterBrowserSignal(target, eventName, selector, act, { timeout = READY_TIMEOUT, detail } = {}) {
+  return browserSignal(target.locator(":root"), eventName, selector, act, timeout, eventName, { detail });
 }

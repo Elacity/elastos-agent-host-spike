@@ -221,7 +221,13 @@ async function checkConnection() {
     connectionState=current;
     if (previousPermission !== permissionStatus && !activeRequest) outcome=undefined;
     if (previousPermission !== permissionStatus && permissionStatus === 'granted' && activeRequest?.request_id !== dispatchedRequestId && !hostEffectInFlight) {outcome=undefined;activeRequest=undefined;}
-    if(!hostEffectInFlight)await refreshWalletState();draw();
+    const accountsRefreshed = !hostEffectInFlight && await refreshWalletState();
+    draw();
+    if (accountsRefreshed && epoch === actionEpoch && !hostEffectInFlight) {
+      document.dispatchEvent(new CustomEvent("elastos-walletconnect-connection-settled", {
+        detail: linkedAccounts.length,
+      }));
+    }
     if (current.permissionFresh !== false && permissionStatus === 'granted' && pendingEffect && pendingEffect === saved && !hostEffectInFlight) {
       const resume=pendingEffect.run;pendingEffect=undefined;resume();return;
     }
@@ -255,6 +261,7 @@ async function refreshWalletState() {
   for(const id of requestOutcomes.keys())if(id!==activeRequest?.request_id&&!requests.some(row=>row.request_id===id))requestOutcomes.delete(id);
   homeReadFailed=false;const first=!accountsLoaded;accountsLoaded=true;draw();
   if (first) checkConnection().catch(()=>{});
+  return true;
 }
 function copyFeedbackKey() {return `${renderKey}:${currentView?.account?.accounts[0]?.address || ''}`;}
 function resetFeedback() {homeReadFailed=false;connectionPage=undefined;showPicker=false;proofAccount=undefined;unrecordedHash=undefined;dispatchedRequestId=undefined;walletChanged=false;walletChange=undefined;outcome=undefined;clipboardFeedback='';deadline=undefined;}

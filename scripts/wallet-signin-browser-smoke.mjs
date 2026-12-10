@@ -76,8 +76,17 @@ async function exercise(engine,width,theme) {
   const release=()=>page.evaluate(()=>{const jobs=window.walletFixture.pending.splice(0);for(const job of jobs)job.resolve(job.result);});
   const option=kind=>dialog().locator('.connection-option').filter({hasText:kind});
   async function startSignin(kind) {await page.getByRole('button',{name:'Sign in',exact:true}).click();await state('options');await option(kind).click();}
-  async function apps() {await page.evaluate(()=>window.showFixtureApps());const system=page.frameLocator('iframe[title=system]');await waitForBrowserSignal(system,ACCOUNTS_SETTLED,ADD_READY);return system;}
-  async function refreshSystem() {await page.locator('iframe[title=system]').evaluate(f=>f.contentWindow.postMessage({type:'home:wallet-signin-changed'},'*'));}
+  const systemFrame=page.locator('iframe[title=system]');
+  const system=systemFrame.contentFrame();
+  async function apps() {
+    await page.evaluate(()=>window.showFixtureApps());
+    await system.locator('#account-list').waitFor({state:'attached',timeout:5000});
+    await waitForBrowserSignal(system,ACCOUNTS_SETTLED,ADD_READY);
+  }
+  const showSystem=()=>afterBrowserSignal(system,ACCOUNTS_SETTLED,ADD_READY,()=>
+    page.locator('#show-system').evaluate(el=>el.click()));
+  const refreshSystem=()=>afterBrowserSignal(system,ACCOUNTS_SETTLED,ADD_READY,()=>
+    systemFrame.evaluate(f=>f.contentWindow.postMessage({type:'home:wallet-signin-changed'},'*')));
   try {
     await home();await capture('01-sign-in');
     assert.equal(await page.getByRole('button',{name:'Sign in',exact:true}).count(),1);
@@ -138,18 +147,19 @@ async function exercise(engine,width,theme) {
     checks.push(`${engine}/${width}/${theme}: fresh desktop hides extension wallets and signs in through configured WalletConnect without browser-local hints; a refused signature retries through consent`);
 
     fixture.state.methods=[];fixture.state.signed=true;await home();await page.getByRole('button',{name:'Sign in',exact:true}).click();await page.waitForFunction(()=>window.openedPrincipal==='principal:alex');
-    const system=await apps(),wallet=page,chooser=page.locator('.signin-dialog');
+    await apps();
+    const wallet=page,chooser=page.locator('.signin-dialog');
     const choose=kind=>chooser.locator('.connection-option').filter({hasText:kind});
     const addState=stage=>wallet.locator('.signin-dialog[data-state='+stage+']').waitFor();
     const signAdd=()=>chooser.getByRole('button',{name:'Sign message',exact:true}).click();
     const approveAdd=()=>chooser.getByRole('button',{name:'Approve with passkey',exact:true}).click();
     const addDone=()=>wallet.locator('.signin-dialog[data-state]').waitFor({state:'detached'});
-    const startAdd=async()=>{await afterBrowserSignal(system,ACCOUNTS_SETTLED,ADD_READY,()=>page.locator('#show-system').evaluate(el=>el.click()));await system.getByRole('button',{name:'Add wallet',exact:true}).click();await addState('options');};
+    const startAdd=async()=>{await showSystem();await system.getByRole('button',{name:'Add wallet',exact:true}).click();await addState('options');};
     const cancelAdd=async()=>{await wallet.getByRole('button',{name:'Cancel',exact:true}).click();await addDone();await page.locator('iframe[title=system]').waitFor({state:'visible'});};
     await startAdd();await capture('08-wallet-chooser');
     assert.equal(await chooser.locator('.connection-option').count(),3);assert.equal(await dialog().count(),1);
     assert.doesNotMatch(await chooser.innerText(),/New wallet|Connect another|Built-in/);
-    await page.locator('#show-system').evaluate(el=>el.click());await system.getByRole('button',{name:'Add wallet',exact:true}).evaluate(el=>el.click());await chooser.waitFor();await cancelAdd();
+    await showSystem();await system.getByRole('button',{name:'Add wallet',exact:true}).evaluate(el=>el.click());await chooser.waitFor();await cancelAdd();
     await startAdd();await page.evaluate(()=>{window.walletFixture.signaturePending=true;window.walletFixture.passkeyMode='pending';});
     const callsBefore=await page.evaluate(()=>window.walletFixture.calls.length);
     await choose('MetaMask').click();await signAdd();await addState('signing');assert.equal(await page.locator('iframe[title=wallet-metamask]').count(),0);assert.equal(await dialog().count(),1);await capture('09-add-signature');
@@ -181,7 +191,7 @@ async function exercise(engine,width,theme) {
     const phone=page.frameLocator('iframe[title=wallet-walletconnect]');await phone.locator('.connection-status').filter({hasText:/Continue in .*\./}).waitFor();await capture('17-existing-phone-session');
     await page.locator('iframe[title=wallet-walletconnect]').evaluate(f=>f.contentWindow.postMessage({type:'home:wallet-signin-effect',homeToken:'fixture-wallet-walletconnect',requestId:'fixture-stop',operation:'stop'},'*'));
     await addState('error');await capture('17b-phone-stopped');await cancelAdd();assert.equal(fixture.state.methods.length,0);
-    await page.locator('#show-system').evaluate(el=>el.click());
+    await showSystem();
     await page.locator('iframe[title=wallet-walletconnect]').waitFor({state:'detached'});
     await startAdd();await choose('WalletConnect').click();await signAdd();
     await phone.getByRole('button',{name:'Stop waiting',exact:true}).click();await addState('error');await cancelAdd();assert.equal(fixture.state.methods.length,0);

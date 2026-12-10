@@ -1483,6 +1483,7 @@ function configureAccountListPresses() {
   accountControls.addEventListener('pointerdown', event => {
     const control = event.target.closest('button, a') || event.target;
     const press = { control, captured: false, stop: () => {} };
+    pointers.get(event.pointerId)?.stop();
     press.stop = watchPress(event.pointerId, control);
     pointers.set(event.pointerId, press);
     try {
