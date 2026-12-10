@@ -2390,6 +2390,9 @@ async fn r24_offer_admission_yields_the_tokio_worker_while_hashing() {
         .prepare_refresh(&mut config, false)
         .await
         .expect("admission");
+    // Close the probe's channel if admission finished without reaching the hook.
+    drop(_hook);
+    drop(_clear);
     probe.await.expect("probe");
     assert_eq!(
         progressed.load(std::sync::atomic::Ordering::Acquire),
