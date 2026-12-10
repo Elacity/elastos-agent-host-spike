@@ -3960,7 +3960,9 @@ async fn restart_scenario_with_no_open(
     let previous = format!(
         "#!{}\n{}",
         interpreter.display(),
-        fixture_home_exec(&format!("RESTART_FIXTURE_READY_DELAY={previous_delay}"))
+        fixture_home_exec(&format!(
+            "RESTART_FIXTURE_ROLE=previous RESTART_FIXTURE_READY_DELAY={previous_delay}"
+        ))
     );
     crate::test_support::write_from_child(&fixture.binary, &previous, 0o755);
     let home = fixture.data.join("capsules/home");
@@ -4994,6 +4996,42 @@ fn restart_fixture_image(binary: &Path) -> RestartFixtureImage {
     }
 }
 
+fn restart_home_fixture_command(data: &Path, generation: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            &format!(
+                "{}::restart_home_fixture",
+                module_path!().split_once("::").unwrap().1
+            ),
+            "--ignored",
+            "--nocapture",
+        ])
+        .current_dir(data)
+        .env("ELASTOS_UPDATE_GENERATION", generation)
+        .env("ELASTOS_UPDATE_RESTART", "1");
+    command
+}
+
+#[tokio::test]
+async fn restart_home_fixture_refuses_missing_role() {
+    let fixture = PrivateFixture::new();
+    let output = restart_home_fixture_command(&fixture.data, "11223344556677889900aabbccddeeff")
+        .env_remove("RESTART_FIXTURE_ROLE")
+        .env_remove("ELASTOS_UPDATE_GENERATION")
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("RESTART_FIXTURE_ROLE is required"),
+        "{stdout}\n{stderr}"
+    );
+}
+
 // Reach the fixture's real readiness wait, then stop before releasing it.
 // This exercises SIGTERM with no listener and no controller grace-period wait.
 #[tokio::test]
@@ -5007,20 +5045,9 @@ async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
     // Hold the checked image until the child has admitted it. Dropping the
     // macOS private copy removes the directory the fixture stats.
     let image = restart_fixture_image(&fixture.binary);
-    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    let mut command = restart_home_fixture_command(&fixture.data, generation);
     command
-        .args([
-            "--exact",
-            &format!(
-                "{}::restart_home_fixture",
-                module_path!().split_once("::").unwrap().1
-            ),
-            "--ignored",
-            "--nocapture",
-        ])
-        .current_dir(&fixture.data)
-        .env("ELASTOS_UPDATE_GENERATION", generation)
-        .env("ELASTOS_UPDATE_RESTART", "1")
+        .env("RESTART_FIXTURE_ROLE", "candidate")
         .env("RESTART_FIXTURE_EXECUTABLE", &image.path)
         .stdout(log.try_clone().unwrap())
         .stderr(log);
@@ -5064,6 +5091,35 @@ async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
     );
 }
 
+#[cfg(target_os = "macos")]
+fn restart_fixture_uses_installed_image(data: &Path, running: &Path) -> bool {
+    let installed = data.join("installed-runtime");
+    running.file_name() == installed.file_name()
+        && fs::canonicalize(running.parent().unwrap()).unwrap()
+            == fs::canonicalize(installed.parent().unwrap()).unwrap()
+        && fs::metadata(running).unwrap().permissions().mode() & 0o7777 == 0o755
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn linked_previous_restart_requires_installed_path_and_mode() {
+    let fixture = PrivateFixture::new();
+    let alias = fixture.data.join("linked-bin");
+    symlink(&fixture.data, &alias).unwrap();
+    let linked = alias.join("installed-runtime");
+    assert!(restart_fixture_uses_installed_image(&fixture.data, &linked));
+    let copy = restart_fixture_image(&fixture.binary);
+    assert!(!restart_fixture_uses_installed_image(
+        &fixture.data,
+        &copy.path
+    ));
+    fs::set_permissions(&fixture.binary, fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(!restart_fixture_uses_installed_image(
+        &fixture.data,
+        &linked
+    ));
+}
+
 #[tokio::test]
 #[ignore = "real child Home for controller restart failure tests"]
 async fn restart_home_fixture() {
@@ -5071,12 +5127,16 @@ async fn restart_home_fixture() {
         routing::{get, post},
         Json, Router,
     };
+    let role = std::env::var("RESTART_FIXTURE_ROLE").expect("RESTART_FIXTURE_ROLE is required");
+    assert!(
+        matches!(role.as_str(), "candidate" | "previous"),
+        "RESTART_FIXTURE_ROLE must be candidate or previous"
+    );
     let data = std::env::current_dir().unwrap();
     let generation = std::env::var("ELASTOS_UPDATE_GENERATION").unwrap();
     let restarting = std::env::var("ELASTOS_UPDATE_RESTART").unwrap() == "1";
     let setting =
         |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
-    let role = setting("RESTART_FIXTURE_ROLE", "previous");
     let version = setting("RESTART_FIXTURE_VERSION", "0.7.0");
     let delay: u64 = setting("RESTART_FIXTURE_READY_DELAY", "0").parse().unwrap();
     let mut term =
@@ -5115,12 +5175,8 @@ async fn restart_home_fixture() {
     let running = data.join("installed-runtime");
     #[cfg(target_os = "macos")]
     if restarting && journal.exists() && role == "previous" {
-        let installed = data.join("installed-runtime");
         assert!(
-            running.file_name() == installed.file_name()
-                && fs::canonicalize(running.parent().unwrap()).unwrap()
-                    == fs::canonicalize(installed.parent().unwrap()).unwrap()
-                && fs::metadata(&running).unwrap().permissions().mode() & 0o7777 == 0o755,
+            restart_fixture_uses_installed_image(&data, &running),
             "Home start differs from the installation retained for recovery."
         );
     } else {
@@ -7088,7 +7144,7 @@ fn linked_ready_test_binary(
 
 /// Cargo reports the candidate native executable. Omit debug information so
 /// its signed payload fits the same Carrier content bound as a release.
-fn linked_start_binary(directory: &Path, version: &str) -> Vec<u8> {
+fn linked_start_binary(directory: &Path, version: &str, role: &str) -> Vec<u8> {
     static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _build = BUILD.lock().unwrap_or_else(|error| error.into_inner());
     let workspace = linked_workspace_shape();
@@ -7113,6 +7169,7 @@ fn linked_start_binary(directory: &Path, version: &str) -> Vec<u8> {
             linked_ready_test_binary(repository, workspace, profile),
         )
         .env("ELASTOS_LINKED_FIXTURE_VERSION", version)
+        .env("ELASTOS_LINKED_FIXTURE_ROLE", role)
         .env("ELASTOS_LINKED_FIXTURE_TEST_EXE", &harness)
         .env(
             "ELASTOS_LINKED_FIXTURE_CONTROLLER_TEST",
@@ -7178,7 +7235,7 @@ impl LinkedStartFixture {
     pub(crate) fn new(record_link: bool) -> Self {
         let heavy = crate::test_support::enter_heavy_test_blocking();
         let fixture = PrivateFixture::new();
-        let binary = linked_start_binary(&fixture.data, "0.7.0");
+        let binary = linked_start_binary(&fixture.data, "0.7.0", "previous");
         crate::test_support::write_from_child(&fixture.binary, binary, 0o755);
         let home = fixture.data.join("capsules/home");
         fs::create_dir_all(home.join("browser")).unwrap();
@@ -7283,7 +7340,7 @@ impl LinkedStartFixture {
     }
 
     fn stage_update(&self, version: &str) {
-        let binary = linked_start_binary(&self.fixture.data, version);
+        let binary = linked_start_binary(&self.fixture.data, version, "candidate");
         let components = fs::read(self.fixture.data.join("components.json")).unwrap();
         let descriptor =
             |bytes: &[u8]| json!({"cid":raw_cid(bytes),"sha256":digest(bytes),"size":bytes.len()});
@@ -7585,6 +7642,11 @@ async fn linked_start_journey_quiet_update() {
     fixture.start_with_choice(true).await;
     fixture.update("0.7.1").await;
     fixture.assert_quiet_launches(&["0.7.0", "0.7.1"]);
+    // On macOS the fixture records this only after admitting the private copy.
+    assert_eq!(
+        fs::read(fixture.data().join("candidate-starts")).unwrap(),
+        b"start\n"
+    );
     fixture.stop().await;
 }
 
@@ -7596,6 +7658,11 @@ async fn linked_start_journey_quiet_restores_previous() {
     fs::write(fixture.data().join("linked-start-candidate-fail"), b"").unwrap();
     fixture.update_with_outcome("0.7.1", "restored").await;
     fixture.assert_quiet_launches(&["0.7.0", "0.7.1", "0.7.0"]);
+    // On macOS the fixture records this only after checking the installed path and mode.
+    assert_eq!(
+        fs::read(fixture.data().join("previous-starts")).unwrap(),
+        b"start\n"
+    );
     fixture.stop().await;
 }
 
