@@ -85,15 +85,26 @@ class TwoHomeHandoffTests(unittest.TestCase):
 
     def test_two_home_rejects_replayed_or_malformed_requests(self):
         handle = JOURNEY["handle_two_home_request"]
-        for value in ({"id": 1, "action": "stop_b"}, {"id": True, "action": "stop_b"},
-                      {"id": 3, "action": "stop_b"}, {"id": 2, "action": "unknown"},
-                      {"id": 2, "action": "stop_b", "extra": True}):
-            with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary:
+        # The next id is last + 1. True == 1 and 1.0 == 1, so a bool or a
+        # float is refused only by the int type check when last is 0.
+        cases = (
+            ({"id": 1, "action": "stop_b"}, 1),
+            ({"id": True, "action": "stop_b"}, 1),
+            ({"id": 3, "action": "stop_b"}, 1),
+            ({"id": 2, "action": "unknown"}, 1),
+            ({"id": 2, "action": "stop_b", "extra": True}, 1),
+            ({"id": True, "action": "stop_b"}, 0),
+            ({"id": "1", "action": "stop_b"}, 0),
+            ({"id": 1.0, "action": "stop_b"}, 0),
+            ({"id": None, "action": "stop_b"}, 0),
+        )
+        for value, last in cases:
+            with self.subTest(value=value, last=last), tempfile.TemporaryDirectory() as temporary:
                 control = Path(temporary)
                 JOURNEY["private_json"](control / "request.json", value)
                 action = mock.Mock()
                 with self.assertRaises(AssertionError):
-                    handle(control, 1, {"stop_b": action}, {}, mock.Mock())
+                    handle(control, last, {"stop_b": action}, {}, mock.Mock())
                 action.assert_not_called()
                 self.assertFalse((control / "response.json").exists())
 
