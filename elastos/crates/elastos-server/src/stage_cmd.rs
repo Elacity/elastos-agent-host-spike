@@ -12,7 +12,8 @@ use std::io::Write;
 use std::path::Path;
 
 use elastos_bundle_identity::{
-    checked_bundle_within, checked_bundle_within_reported, CheckedBundle, LabCid, WalkReport,
+    checked_bundle_within, checked_bundle_within_reported, Budget, CheckedBundle, LabCid,
+    WalkReport,
 };
 
 use crate::bundle_admission::{
@@ -21,6 +22,13 @@ use crate::bundle_admission::{
 };
 use crate::runtime::Runtime;
 use elastos_compute::CapsuleHandle;
+
+// Staging retains its 4,096-entry limit before signature admission. Release
+// archives can have more entries; the remaining walk limits are shared.
+const STAGING_BUNDLE_WALK_BUDGET: Budget = Budget {
+    max_entries: 4_096,
+    ..BUNDLE_WALK_BUDGET
+};
 
 /// What staging did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +47,7 @@ pub struct Staged {
 /// same walk under the same limits as staging. It checks no signature and
 /// stages nothing.
 pub fn bundle_cid(folder: &Path) -> Result<String, BundleRefusal> {
-    checked_bundle_within(folder, BUNDLE_WALK_BUDGET)
+    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET)
         .map(|bundle| bundle.cid().to_string())
         .map_err(walk_refusal)
 }
@@ -78,23 +86,21 @@ async fn stage_bundle_observed(
     signature: &Path,
     after_walk: impl FnOnce(),
 ) -> Result<Staged, BundleRefusal> {
+    // Enforce all walk limits before checking whether a signature exists.
     // The one walk of the source. Everything written below comes from this
     // value; the folder is not read again. Empty folders are named, not stored.
     let mut report = WalkReport::default();
-    let bundle = checked_bundle_within_reported(folder, BUNDLE_WALK_BUDGET, &mut report)
+    let bundle = checked_bundle_within_reported(folder, STAGING_BUNDLE_WALK_BUDGET, &mut report)
         .map_err(walk_refusal)?;
     after_walk();
     let cid = bundle.cid();
 
-    // The check reads the signature file itself, at its place in the order,
-    // and hands back the bytes it checked.
-    let accepted = runtime.check_bundle_signature(signature, &cid).await?;
+    // Admit the signed root and its pins before the lifecycle lock can create
+    // the store. Persist only the root bytes and signature we checked.
+    let (accepted, provider) = runtime
+        .admit_staged_bundle(signature, &bundle, &report, STAGING_BUNDLE_WALK_BUDGET, data_dir)
+        .await?;
 
-    let provider = if bundle.entry("capsule.json").and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()).is_some_and(|m| m["role"] == "provider") {
-        let admitted = crate::bundle_admission::admit_bundle_manifest(&bundle)?;
-        if admitted.kind != crate::bundle_admission::BundleKind::Provider { return Err(crate::bundle_admission::misplaced(admitted.kind, Some(crate::bundle_admission::BundleKind::Provider))); }
-        Some((admitted.manifest.name, admitted.surface))
-    } else { None };
     let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
@@ -103,7 +109,7 @@ async fn stage_bundle_observed(
     let files_written = if fs::symlink_metadata(&slot).is_ok() {
         // A slot is written whole, once, under its own name. One that does
         // not recompute to that name is not repaired and not replaced.
-        let found = match checked_bundle_within(&slot, BUNDLE_WALK_BUDGET) {
+        let found = match checked_bundle_within(&slot, STAGING_BUNDLE_WALK_BUDGET) {
             Ok(found) if found.cid() == cid => None,
             Ok(found) => Some(found.cid().to_string()),
             Err(refusal) => Some(refusal.to_string()),
@@ -130,8 +136,8 @@ async fn stage_bundle_observed(
 
     Ok(files_written)
     };
-    let files_written = if let Some((name, surface)) = provider {
-        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &surface, Some(&name), persist)
+    let files_written = if let Some(provider) = provider {
+        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &provider.surface, Some(&provider.manifest.name), persist)
     } else { persist() }.map_err(|e| match e.downcast::<BundleRefusal>() {
         Ok(refusal) => refusal, Err(error) => BundleRefusal::Store(error.to_string()),
     })?;
@@ -163,7 +169,7 @@ fn write_slot(slot: &Path, cid: &LabCid, bundle: &CheckedBundle) -> Result<(), B
         fs::set_permissions(&path, permissions).map_err(store)?;
     }
     let written =
-        checked_bundle_within(staging.path(), BUNDLE_WALK_BUDGET).map_err(walk_refusal)?;
+        checked_bundle_within(staging.path(), STAGING_BUNDLE_WALK_BUDGET).map_err(walk_refusal)?;
     if written.cid() != *cid {
         return Err(BundleRefusal::SlotDiffers {
             cid: cid.to_string(),
@@ -281,6 +287,122 @@ mod tests {
             names.sort();
             names
         }
+    }
+
+    fn closure_root(home: &Home, requirement: serde_json::Value) -> PathBuf {
+        let source = home.dir.path().join("root");
+        copy_of(&fixture("web-app"), &source);
+        let manifest = source.join("capsule.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        value["name"] = "root".into();
+        value["requires"] = serde_json::json!([requirement]);
+        fs::write(manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+        source
+    }
+
+    #[tokio::test]
+    async fn stage_refuses_unpinned_requirements_without_creating_the_store() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let root = closure_root(
+            &home,
+            serde_json::json!({"name": "example-web-app", "kind": "capsule"}),
+        );
+        let signature = home.write(
+            "root.sig.json",
+            &signed(&bundle_cid(&root).unwrap(), &publisher),
+        );
+
+        let refusal = home.stage(&root, &signature).await.unwrap_err();
+        assert_eq!(refusal.code(), "bundle_requirement_unpinned");
+        assert!(!home.data().exists());
+    }
+
+    #[tokio::test]
+    async fn stage_refuses_missing_pinned_slots_without_creating_the_store() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let root = closure_root(
+            &home,
+            serde_json::json!({"name": "example-web-app", "kind": "capsule", "cid": CID_A}),
+        );
+        let signature = home.write(
+            "root.sig.json",
+            &signed(&bundle_cid(&root).unwrap(), &publisher),
+        );
+
+        let refusal = home.stage(&root, &signature).await.unwrap_err();
+        assert_eq!(refusal.code(), "bundle_missing");
+        assert!(!home.data().exists());
+    }
+
+    #[tokio::test]
+    async fn stage_refuses_one_changed_byte_in_the_root_or_its_pinned_slot() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let root = closure_root(
+            &home,
+            serde_json::json!({"name": "example-web-app", "kind": "capsule", "cid": CID_A}),
+        );
+        let root_cid = bundle_cid(&root).unwrap();
+        let signature = home.write("root.sig.json", &signed(&root_cid, &publisher));
+        let root_file = root.join("browser/index.html");
+        let original = fs::read(&root_file).unwrap();
+        let mut changed = original.clone();
+        changed[0] ^= 1;
+        fs::write(&root_file, &changed).unwrap();
+
+        let refusal = home.stage(&root, &signature).await.unwrap_err();
+        assert_eq!(refusal.code(), "bundle_signature_names_another_cid");
+        assert!(!home.data().exists());
+        fs::write(root_file, original).unwrap();
+
+        let dep_signature = home.write("dep.sig.json", &signed(CID_A, &publisher));
+        home.stage(&fixture("web-app"), &dep_signature)
+            .await
+            .unwrap();
+        let dep_file = home.store().join(CID_A).join("browser/index.html");
+        let mut changed = fs::read(&dep_file).unwrap();
+        changed[0] ^= 1;
+        fs::remove_file(&dep_file).unwrap();
+        fs::write(&dep_file, changed).unwrap();
+        let before = home.store_names();
+
+        let refusal = home.stage(&root, &signature).await.unwrap_err();
+        assert_eq!(refusal.code(), "bundle_cid_mismatch");
+        assert_eq!(home.store_names(), before);
+    }
+
+    #[tokio::test]
+    async fn stage_distinguishes_bad_pinned_slot_paths_from_missing_slots() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let root = closure_root(
+            &home,
+            serde_json::json!({"name": "example-web-app", "kind": "capsule", "cid": CID_A}),
+        );
+        let signature = home.write(
+            "root.sig.json",
+            &signed(&bundle_cid(&root).unwrap(), &publisher),
+        );
+        let store = home.store();
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        fs::write(&store, b"not a directory").unwrap();
+
+        let refusal = home.stage(&root, &signature).await.unwrap_err();
+        assert!(matches!(refusal, BundleRefusal::Requirement { refusal, .. }
+            if matches!(*refusal, BundleRefusal::Store(_))));
+        assert!(!home.data().join(".provider-bundle.lock").exists());
+
+        fs::remove_file(&store).unwrap();
+        fs::create_dir(&store).unwrap();
+        std::os::unix::fs::symlink(home.dir.path().join("absent"), store.join(CID_A)).unwrap();
+
+        let refusal = home.stage(&root, &signature).await.unwrap_err();
+        assert_ne!(refusal.code(), "bundle_missing");
+        assert_eq!(home.store_names(), [CID_A]);
+        assert!(!home.data().join(".provider-bundle.lock").exists());
     }
 
     #[tokio::test]
@@ -852,15 +974,16 @@ mod tests {
         // and new authority surfaces.
         assert_eq!(walks, 10, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all seventeen calls: the bundle verifiers,
+        // The same budget binds all eighteen calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
+        // folder_or_archive_cid uses the release budget for admission.
         let mut closure_walks = 0;
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
-        assert_eq!(closure_walks, 17, "the closure walks the server makes");
+        assert_eq!(closure_walks, 18, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,

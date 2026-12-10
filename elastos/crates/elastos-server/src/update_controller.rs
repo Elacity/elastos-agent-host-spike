@@ -60,9 +60,16 @@ const UPDATE_CARRIER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 // Every Home start shares runtime_control::RUNTIME_READY_TIMEOUT. One update is
 // bounded by a candidate start plus one rollback start.
 use crate::runtime_control::RUNTIME_READY_TIMEOUT as READY_TIMEOUT;
-// A recovery run starts the restored previous release at most this often, so it
-// stays within the same bound as one update's candidate and rollback starts.
+// This budget covers the original rollback and every later recovery run.
 const PREVIOUS_START_ATTEMPTS: usize = 2;
+const RECOVERY_ATTEMPTS: &str = "recovery-attempts.json";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryAttempts {
+    request_id: String,
+    count: usize,
+}
 const RUNTIME_LOG: &str = "runtime.log";
 const PREVIOUS_RUNTIME_LOG: &str = "runtime.previous.log";
 // Each start appends to runtime.log; past this size the next start moves it aside once.
@@ -1012,7 +1019,8 @@ async fn admit_for_update(
         crate::setup::CatalogueRepair::Required(fetch),
         crate::setup::FirstPartyCarrierContext::Runtime,
     )
-    .await?;
+    .await
+    .or_else(crate::update::allow_pre_records_update)?;
     Ok(crate::installed_release::load_or_migrate(data, binary, source, &writer)?.binary_sha256)
 }
 
@@ -1243,6 +1251,11 @@ impl Controller {
             fs::remove_file(path)?;
             File::open(&self.directory)?.sync_all()?;
         }
+        let attempts = self.directory.join(RECOVERY_ATTEMPTS);
+        if path_present(&attempts)? {
+            fs::remove_file(attempts)?;
+            File::open(&self.directory)?.sync_all()?;
+        }
         Ok(())
     }
     async fn complete_reconciliation(&mut self) -> Result<()> {
@@ -1295,6 +1308,7 @@ impl Controller {
             self.spawn(
                 &generation,
                 false,
+                false,
                 &expected,
                 &format!("Home {} start", source.installed_version),
             )?;
@@ -1328,6 +1342,7 @@ impl Controller {
         &mut self,
         generation: &str,
         restarting: bool,
+        in_place: bool,
         expected: &str,
         purpose: &str,
     ) -> Result<()> {
@@ -1335,10 +1350,14 @@ impl Controller {
             self.child.is_none(),
             "controller already owns a Home process"
         );
-        let prepared = crate::setup::verified_executable::VerifiedExecutable::prepare(
-            &self.receipt.binary,
-            &format!("sha256:{expected}"),
-        )?;
+        use crate::setup::verified_executable::VerifiedExecutable;
+
+        let checksum = format!("sha256:{expected}");
+        let prepared = if in_place {
+            VerifiedExecutable::prepare_in_place(&self.receipt.binary, &checksum)?
+        } else {
+            VerifiedExecutable::prepare(&self.receipt.binary, &checksum)?
+        };
         let log = open_start_log(&self.directory, purpose, generation)?;
         let mut command =
             self.receipt
@@ -1779,31 +1798,71 @@ impl Controller {
         Ok(())
     }
 
-    /// The restored previous release gets the full budget, at most
-    /// PREVIOUS_START_ATTEMPTS times. Each retry follows a stop that proved the failed
-    /// generation gone. The failed new release is never started again.
+    fn previous_start_count(&self, request_id: &str) -> Result<usize> {
+        let path = self.directory.join(RECOVERY_ATTEMPTS);
+        if !path_present(&path)? {
+            return Ok(0);
+        }
+        let attempts: RecoveryAttempts = read_private_json(&path)?;
+        Ok(if attempts.request_id == request_id {
+            attempts.count
+        } else {
+            0
+        })
+    }
+
+    fn reserve_previous_start(&self, request_id: &str) -> Result<()> {
+        let count = self.previous_start_count(request_id)?;
+        anyhow::ensure!(
+            count < PREVIOUS_START_ATTEMPTS,
+            "{}",
+            self.previous_start_limit_message()
+        );
+        // Persist before spawn so an interrupted controller still spends its
+        // attempt. Older releases only read the install journal.
+        write_private(
+            &self.directory.join(RECOVERY_ATTEMPTS),
+            &RecoveryAttempts {
+                request_id: request_id.to_owned(),
+                count: count + 1,
+            },
+        )
+    }
+
+    fn previous_start_limit_message(&self) -> String {
+        format!(
+            "PreviousStartLimitExceeded: The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {} for the start failure. After you fix the failure, remove only the file at \"{}\". Then run `elastos home --browser`.",
+            self.directory.join(RUNTIME_LOG).display(),
+            self.directory.join(RECOVERY_ATTEMPTS).display()
+        )
+    }
+
+    /// Each retry follows a stop that proved the failed generation gone.
+    /// The failed new release is never started again.
     async fn start_restored_previous(&mut self, transaction: &InstallTransaction) -> Result<()> {
-        let mut attempt = 1;
+        let request_id = transaction.restart_record()?.plan.request_id;
         loop {
+            let count = self.previous_start_count(&request_id)?;
+            anyhow::ensure!(
+                count < PREVIOUS_START_ATTEMPTS,
+                "{}",
+                self.previous_start_limit_message()
+            );
             let record = transaction.claim_start(true)?;
             let Err(error) = crate::update::RestartOwner::start(self, transaction, record).await
             else {
                 return Ok(());
             };
             self.stop_child().await?;
-            let last = attempt == PREVIOUS_START_ATTEMPTS;
-            // No later owner can prove a claim without a process receipt gone.
-            if !last || transaction.restart_record()?.phase == RestartPhase::PreviousStartClaimed {
-                crate::update::retire_stopped_previous_start(transaction)?;
+            crate::update::retire_stopped_previous_start(transaction)?;
+            let updated = self.previous_start_count(&request_id)?;
+            if updated == count {
+                return Err(error);
             }
-            if last {
-                return Err(error.context(format!(
-                    "The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {}, then run `elastos home --browser` to try again.",
-                    self.directory.join(RUNTIME_LOG).display()
-                )));
+            if updated >= PREVIOUS_START_ATTEMPTS {
+                return Err(error.context(self.previous_start_limit_message()));
             }
             eprintln!("The previous Home did not start ({error:#}). Trying again.");
-            attempt += 1;
         }
     }
 }
@@ -1904,9 +1963,13 @@ impl crate::update::RestartOwner for Controller {
                     "Previous Runtime differs from verified rollback"
                 );
             }
+            if previous {
+                self.reserve_previous_start(&record.plan.request_id)?;
+            }
             self.spawn(
                 &record.generation,
                 true,
+                previous,
                 &expected,
                 &format!(
                     "Home {version} {} start",
