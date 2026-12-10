@@ -991,11 +991,13 @@ mod tests {
             "install_path": "bin/browser-vz-engine-supervisor",
             "platforms": {(crate::setup::detect_platform()): {
                 "install_path": "bin/browser-vz-engine-supervisor",
+                "release_path": "browser-vz-engine-supervisor", "size": script.len(),
+                "cid": crate::installed_release::tests::raw_cid(script),
                 "checksum": format!("sha256:{}", hex::encode(Sha256::digest(script)))
             }}
         });
         fs::write(&components_path, serde_json::to_vec(&components).unwrap()).unwrap();
-        fixture.bind_components();
+        fixture.bind_native_records();
 
         let catalogue = || {
             read_model::capsule_catalog_summary_for_with_host_check(

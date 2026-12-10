@@ -329,7 +329,7 @@ def check_media_tools_records(records, info, platform):
 
 
 def check_archive(path, extract_path=None, provider=False, home_cli_platform=None,
-                  media_platform=None, engine_platform=None):
+                  media_platform=None, engine_platform=None, shell_metadata=False):
     seen = set()
     regular = set()
     links = set()
@@ -392,9 +392,9 @@ def check_archive(path, extract_path=None, provider=False, home_cli_platform=Non
                                     engine_platform, name)
                 if ".so" in PurePosixPath(name).name:
                     engine_libraries += 1
-            if provider and name == f"{extract_path}/capsule.json":
+            if (provider or shell_metadata) and name == f"{extract_path}/capsule.json":
                 if not entry.isfile() or entry.size > 1024 * 1024:
-                    raise ValueError(f"{path.name}: invalid provider capsule manifest")
+                    raise ValueError(f"{path.name}: invalid capsule metadata manifest")
                 contract = json.load(archive.extractfile(entry))
             seen.add(name)
     if home_cli_platform is not None and (extract_path != "home-cli" or renderer not in regular):
@@ -415,6 +415,12 @@ def check_archive(path, extract_path=None, provider=False, home_cli_platform=Non
                 or extract_path in links
                 or not any(n == extract_path or n.startswith(extract_path + "/") for n in seen)):
             raise ValueError(f"{path.name}: extraction root is missing or unsafe: {extract_path}")
+    if shell_metadata:
+        source = regular_file(SOURCE_ROOT, "elastos/capsules/shell/capsule.json")
+        if (extract_path != "shell" or contract != json.loads(source.read_bytes())
+                or links or seen != {"shell", "shell/capsule.json"}
+                or regular != {"shell/capsule.json"}):
+            raise ValueError(f"{path.name}: invalid shell capsule metadata")
     if provider:
         if not isinstance(contract, dict) or contract.get("role") != "provider":
             raise ValueError(f"{path.name}: provider capsule contract is missing")
@@ -693,11 +699,12 @@ def check_contents(root, platform, omissions):
             if name not in upstream_recipes and not original_info.get("release_path") and original_info.get("url") and prepared_info != original_info:
                 raise ValueError(f"{name}: external dependency differs from pinned source template")
         provider_runtime = component.get("provider_runtime")
-        if (original_info is not None and isinstance(provider_runtime, dict)
-                and provider_runtime.get("runtime_only") is not True):
+        if original_info is not None and (
+                name == "shell" or (isinstance(provider_runtime, dict)
+                                    and provider_runtime.get("runtime_only") is not True)):
             metadata = component.get("capsule_metadata")
             if not isinstance(metadata, dict) or integrity.resolve_platform_info(metadata, setup_platform)[1] is None:
-                raise ValueError(f"{name}: provider capsule metadata is missing")
+                raise ValueError(f"{name}: capsule metadata is missing")
         entries = [component]
         if isinstance(component.get("capsule_metadata"), dict):
             entries.append(component["capsule_metadata"])
@@ -733,7 +740,9 @@ def check_contents(root, platform, omissions):
             if name in upstream_recipes:
                 continue  # Complete archive admission above includes the extracted native payload.
             if info.get("extract_path"):
-                check_archive(path, info["extract_path"], provider=is_provider_metadata,
+                check_archive(path, info["extract_path"],
+                              provider=is_provider_metadata and name != "shell",
+                              shell_metadata=is_provider_metadata and name == "shell",
                               home_cli_platform=platform if name == "home-cli" and not is_provider_metadata else None,
                               media_platform=platform if name == "media-tools" else None,
                               engine_platform=platform if name == "llama-server" and platform in ("aarch64-linux", "x86_64-linux") else None)

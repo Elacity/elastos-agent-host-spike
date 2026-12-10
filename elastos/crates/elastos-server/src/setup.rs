@@ -1278,9 +1278,16 @@ pub fn verify_installed_component_start(
         return verified_executable::VerifiedExecutable::unchecked(path);
     };
     let runtime = fs::canonicalize(&source.install_path)?;
-    let (_, manifest) =
+    let (release, manifest) =
         crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
-    prepare_installed_component(data_dir, name, path, &manifest)
+    let prepared = prepare_installed_component(data_dir, name, path, &manifest)?;
+    admit_installed_native_component(
+        data_dir,
+        name,
+        path,
+        Some((&release, &manifest, &source.publisher_dids)),
+    )?;
+    Ok(prepared)
 }
 
 /// Catalogue presentation reuses only a verified release envelope. The
@@ -1366,13 +1373,19 @@ fn checked_installed_component_start(
 ) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
     let source = installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
     let runtime = fs::canonicalize(&source.install_path)?;
-    let (_, manifest) =
+    let (release, manifest) =
         crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
     let (path, checksum) = installed_component_pin(data_dir, name, path, &manifest)?;
     anyhow::ensure!(
         file_matches_checksum(&path, &checksum)?,
         "installed executable differs from signed release digest"
     );
+    admit_installed_native_component(
+        data_dir,
+        name,
+        &path,
+        Some((&release, &manifest, &source.publisher_dids)),
+    )?;
     let checked = elastos_runtime::provider::CheckedExecutable::pinned(&path, &checksum)
         .map_err(anyhow::Error::msg)?
         .with_home_data_dir(data_dir);
@@ -2435,6 +2448,14 @@ fn installed_component_capsule_metadata_stale_reason(
             "capsule metadata name mismatch: expected '{}', found '{}'",
             name, manifest.name
         ));
+    }
+    if name == "shell" && component.provider_runtime.is_none() {
+        // The native shell lives in bin/. Its metadata archive carries the
+        // shell contract, not a second executable or a MicroVM image.
+        if manifest.role != elastos_common::CapsuleRole::Shell {
+            return Some("shell capsule metadata role must be shell".to_string());
+        }
+        return None;
     }
     if component.provider_runtime.is_none() {
         // Content metadata describes bytes, not a provider or an execution grant.
@@ -5159,6 +5180,41 @@ fn is_release_capsule_member(component: &Component, platform: &str) -> bool {
         })
 }
 
+/// Upstream host tools install under `libexec/` and attach passive content
+/// metadata for that same archive. Browser setup installs the host tree.
+/// Their start binds the signed host row, not an absent `capsules/<name>` folder.
+#[cfg(unix)]
+fn passive_libexec_content(component: &Component, platform: &str) -> bool {
+    if component.provider_runtime.is_some() {
+        return false;
+    }
+    let Some(metadata) = component.capsule_metadata.as_ref() else {
+        return false;
+    };
+    let passive = metadata
+        .extra
+        .get("role")
+        .and_then(serde_json::Value::as_str)
+        == Some("content")
+        && metadata
+            .extra
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            == Some("data");
+    if !passive {
+        return false;
+    }
+    let Some(info) = resolve_platform_info(component, platform) else {
+        return false;
+    };
+    resolve_install_path(component, Some(info)).is_some_and(|path| {
+        Path::new(path)
+            .components()
+            .next()
+            .is_some_and(|part| part.as_os_str() == "libexec")
+    })
+}
+
 /// Only the archive cache and the release's own capsule directories are
 /// linked. Store slots and other folders under `capsules/` are not read by the
 /// kept-closure check, so they are left out.
@@ -6487,6 +6543,7 @@ async fn judge_staged_capsule(
     let row = row.with_install_path(install_path);
     judge_installed_closure(stage, &row, pins)
         .await
+        .map(|_| ())
         .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
 }
 
@@ -6504,7 +6561,9 @@ pub(crate) async fn verify_installed_launch_closure(
             return Ok(());
         };
         let row = pins.resolve(name, false)?;
-        judge_installed_closure(data_dir, &row, &pins).await
+        judge_installed_closure(data_dir, &row, &pins)
+            .await
+            .map(|_| ())
     }
     #[cfg(not(unix))]
     {
@@ -6517,6 +6576,76 @@ pub(crate) async fn verify_installed_launch_closure(
     }
 }
 
+// These are the release envelope, components bytes, and configured publishers
+// from the same read that pins the executable.
+type NativeReleaseSnapshot<'a> = (&'a [u8], &'a [u8], &'a [String]);
+
+/// A native start binds its release row. Capsule members also bind the
+/// installed folder and return the manifest whose requirements were judged.
+pub(crate) fn admit_installed_native_component(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+    snapshot: Option<NativeReleaseSnapshot<'_>>,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    #[cfg(unix)]
+    {
+        let pins = match snapshot {
+            Some((release, components, publishers)) => {
+                launch_pins_from_release(release, components, publishers)?
+            }
+            None => {
+                let Some(pins) = installed_launch_release_pins(data_dir)? else {
+                    return Ok(None);
+                };
+                pins
+            }
+        };
+        let component = pins
+            .component(name)
+            .with_context(|| format!("{name} is not in the signed release"))?;
+        let folder = data_dir.join("capsules").join(name);
+        let present = |path: &Path| match fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        let folder_node = present(&folder)?;
+        let folder_link = folder_node.as_ref().is_some_and(fs::Metadata::is_symlink);
+        // The release chooses capsule membership. A separate registry
+        // installation does not change a signed host executable's authority.
+        // Passive content on a libexec host tool is that host row.
+        if is_release_capsule_member(component, &detect_platform())
+            && !passive_libexec_content(component, &detect_platform())
+        {
+            let row = pins.resolve(name, false)?;
+            let store = if folder_node.is_none() {
+                crate::runtime_control::managed_native_capsule_owner(data_dir, name)
+                    .unwrap_or(data_dir)
+            } else {
+                data_dir
+            };
+            return futures_lite::future::block_on(judge_installed_closure(store, &row, &pins))
+                .map(Some);
+        }
+        // An executable inside a capsule needs a signed capsule destination.
+        anyhow::ensure!(
+            !path.starts_with(&folder) && !folder_link,
+            "{name} is not in the signed release capsule destinations"
+        );
+        pins.resolve(name, true)?;
+        Ok(None)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (name, path);
+        if snapshot.is_none() && installed_release_source(data_dir)?.is_none() {
+            return Ok(None);
+        }
+        anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
+    }
+}
+
 /// Open one installed capsule and judge its closure. Fetch is absent, so this
 /// publishes nothing. `store` is the data directory whose `capsules/` tree and
 /// archive cache the check reads.
@@ -6525,7 +6654,7 @@ async fn judge_installed_closure(
     store: &Path,
     row: &crate::capsule_record::AdmittedRow,
     pins: &crate::capsule_record::ReleasePins,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<u8>> {
     let folder = store.join(
         row.info()
             .install_path
@@ -6566,17 +6695,24 @@ pub(crate) fn installed_launch_release_pins(
     let binary = fs::canonicalize(&source.install_path)?;
     let (release, components) =
         crate::installed_release::read_signed_release(data, &binary, &source, false, true)?;
+    launch_pins_from_release(&release, &components, &source.publisher_dids).map(Some)
+}
+
+#[cfg(unix)]
+fn launch_pins_from_release(
+    release: &[u8],
+    components: &[u8],
+    publishers: &[String],
+) -> anyhow::Result<std::sync::Arc<crate::capsule_record::ReleasePins>> {
     let (_, admission) = crate::capsule_record::admit_release(
-        &release,
-        &source.publisher_dids,
-        &components,
+        release,
+        publishers,
+        components,
         crate::update::detect_release_platform(),
     )?;
-    Ok(Some(
-        admission
-            .pins
-            .ok_or(crate::capsule_record::UpdateRequired)?,
-    ))
+    admission
+        .pins
+        .ok_or(crate::capsule_record::UpdateRequired.into())
 }
 
 #[cfg(unix)]
@@ -14049,7 +14185,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_update_installs_support_newly_required_by_home_profile_only_on_a_home() {
+    async fn terminal_update_selects_home_profile_by_release_records_or_installed_home() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path();
         let component = |name: &str, platform: &str| {
@@ -14123,8 +14259,46 @@ pub(crate) mod tests {
             )
         };
 
+        // A refresh without release admission is refused before it writes.
+        let refused = refresh_installed_components_for_update(
+            data_dir,
+            Some(&old_bytes),
+            &new_bytes,
+            "linux-amd64",
+            &crate::capsule_record::UpdateRecords::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.is::<crate::capsule_record::UpdateRequired>(),
+            "{refused:#}"
+        );
+        assert!(!data_dir.join("bin/chat-room").exists());
+        assert!(!data_dir.join("bin/optional-tool").exists());
+        assert!(!data_dir.join("bin/other-platform").exists());
+
+        // Explicit Undo without an installed Home leaves the profile absent.
         assert!(update().await.unwrap().is_empty());
         assert!(!data_dir.join("bin/chat-room").exists());
+
+        // A records-bearing release selects its Home profile before the Home
+        // document exists. Components outside the profile stay absent.
+        let refreshed = refresh_installed_components_for_update(
+            data_dir,
+            Some(&old_bytes),
+            &new_bytes,
+            "linux-amd64",
+            &pinned_update(&new_bytes),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refreshed, vec!["chat-room".to_string()]);
+        assert_eq!(
+            fs::read(data_dir.join("bin/chat-room")).unwrap(),
+            b"chat-room-binary"
+        );
+        assert!(!data_dir.join("bin/optional-tool").exists());
+        assert!(!data_dir.join("bin/other-platform").exists());
 
         let home = data_dir.join("capsules/home");
         fs::create_dir_all(&home).unwrap();
@@ -14139,6 +14313,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         fs::write(home.join("index.html"), b"Home").unwrap();
+        // The records-bearing refresh above already installed chat-room.
+        // Removing it proves a Home still installs a missing profile component.
+        fs::remove_file(data_dir.join("bin/chat-room")).unwrap();
         assert_eq!(update().await.unwrap(), vec!["chat-room".to_string()]);
         assert_eq!(
             fs::read(data_dir.join("bin/chat-room")).unwrap(),

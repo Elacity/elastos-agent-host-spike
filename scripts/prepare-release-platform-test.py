@@ -234,15 +234,15 @@ class PrepareWorkerTest(unittest.TestCase):
                 platforms["darwin-arm64"] = {"strategy": "source-build"}
             external[name] = {"install_path": f"bin/{name}", "platforms": platforms}
             if name == "shell":
-                external[name]["provider_runtime"] = {}
                 external[name]["capsule_metadata"] = {
                     "install_path": "capsules/shell", "platforms": {"*": self.stale_descriptor("metadata")}}
-                (capsule / "capsule.json").write_text(json.dumps(
-                    {"name": name, "role": "provider", "type": "microvm",
-                     "entrypoint": "rootfs.ext4", "icon": "icons"}))
-                (capsule / "icons").mkdir()
-                for size in (32, 64, 128, 256):
-                    (capsule / "icons" / f"icon-{size}.png").write_bytes(b"fixture icon")
+                manifest_text = json.dumps(
+                    {"name": name, "role": "shell", "type": "microvm",
+                     "entrypoint": "rootfs.ext4"})
+                (capsule / "capsule.json").write_text(manifest_text)
+                reviewed = self.repo / "elastos/capsules/shell/capsule.json"
+                reviewed.parent.mkdir(parents=True, exist_ok=True)
+                reviewed.write_text(manifest_text)
         for name in APPS:
             capsule = self.repo / "capsules" / name
             (capsule / "browser").mkdir(parents=True)

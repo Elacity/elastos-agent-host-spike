@@ -72,6 +72,13 @@ pub(crate) fn sign_test_install(data_dir: &Path) {
     sign_recorded_test_install(data_dir, None);
 }
 
+pub(crate) fn sign_native_test_install(data_dir: &Path) {
+    let components = fs::read(data_dir.join("components.json")).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+    let records = crate::capsule_record::records_matching_components(&components, &key);
+    sign_recorded_test_install(data_dir, Some(records));
+}
+
 pub(crate) fn sign_recorded_test_install(
     data_dir: &Path,
     capsule_records: Option<serde_json::Value>,
@@ -145,21 +152,34 @@ pub(crate) fn sign_recorded_test_install(
 }
 
 fn start_fixture() -> (Fixture, std::path::PathBuf, std::path::PathBuf) {
+    shell_release_fixture(true)
+}
+
+fn shell_release_fixture(records: bool) -> (Fixture, std::path::PathBuf, std::path::PathBuf) {
+    native_executable_fixture("shell", records)
+}
+
+fn native_executable_fixture(
+    name: &str,
+    records: bool,
+) -> (Fixture, std::path::PathBuf, std::path::PathBuf) {
     let mut fixture = Fixture::new();
-    let path = fixture.data.join("bin/shell");
+    let relative = format!("bin/{name}");
+    let path = fixture.data.join(&relative);
     let marker = fixture.data.join("ran");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let script = b"#!/bin/sh\nif [ $# -gt 0 ]; then printf ran > \"$1\"; else read -r _; printf '{\"status\":\"ok\"}\\n'; read -r _; printf '{\"status\":\"ok\"}\\n'; fi\n";
     fs::write(&path, script).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(fixture.data.join("components.json"), serde_json::to_vec(&json!({
-        "schema":"elastos.components/v1", "external":{"shell":{
-            "install_path":"bin/shell", "platforms":{(crate::setup::detect_platform()):{
-                "install_path":"bin/shell", "checksum":format!("sha256:{}", hex::encode(Sha256::digest(script)))
+        "schema":"elastos.components/v1", "external":{(name):{
+            "install_path":relative, "platforms":{(crate::setup::detect_platform()):{
+                "install_path":relative, "checksum":format!("sha256:{}", hex::encode(Sha256::digest(script))),
+                "release_path":name, "size": script.len(), "cid": raw_cid(script)
             }}
         }}, "capsules":{}, "profiles":{}
     })).unwrap()).unwrap();
-    fixture.bind_components();
+    fixture.bind_components_inner(records);
     (fixture, path, marker)
 }
 
@@ -168,7 +188,11 @@ fn start_shell(fixture: &Fixture, path: &Path, marker: &Path) -> Result<()> {
 }
 
 fn start_in(data: &Path, path: &Path, marker: &Path) -> Result<()> {
-    let prepared = crate::setup::verify_installed_component_start(data, "shell", path)?;
+    start_native(data, "shell", path, marker)
+}
+
+fn start_native(data: &Path, name: &str, path: &Path, marker: &Path) -> Result<()> {
+    let prepared = crate::setup::verify_installed_component_start(data, name, path)?;
     let mut command = std::process::Command::new(prepared.exec_path());
     command.arg(marker);
     prepared.attach_std(&mut command, false)?;
@@ -181,6 +205,269 @@ fn installed_component_start_accepts_signed_release() {
     let (fixture, path, marker) = start_fixture();
     start_shell(&fixture, &path, &marker).unwrap();
     assert_eq!(fs::read(marker).unwrap(), b"ran");
+}
+
+#[test]
+fn installed_host_only_component_starts_with_unrelated_capsule_folders() {
+    for name in ["shell", "availability-provider", "tunnel-provider"] {
+        let (fixture, binary, marker) = native_executable_fixture(name, true);
+        let folder = fixture.data.join("capsules").join(name);
+        fs::create_dir_all(&folder).unwrap();
+        let manifest = json!({
+            "schema": "elastos.capsule/v1", "name": name, "version": "1.0.0",
+            "role": "app", "type": "microvm", "entrypoint": "rootfs.ext4"
+        });
+        fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        start_native(&fixture.data, name, &binary, &marker).unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), b"ran");
+    }
+}
+
+fn shell_capsule_fixture() -> (Fixture, std::path::PathBuf, std::path::PathBuf) {
+    let (mut fixture, binary, marker) = start_fixture();
+    let folder = fixture.data.join("capsules/shell");
+    let bytes = include_bytes!("../../../../capsules/shell/capsule.json");
+    let manifest: Value = serde_json::from_slice(bytes).unwrap();
+    let archive = crate::setup::tests::pack_manifest(&manifest, &[]);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let info = cache_native_capsule(&fixture.data, &folder, &archive);
+    let components_path = fixture.data.join("components.json");
+    let mut components: Value =
+        serde_json::from_slice(&fs::read(&components_path).unwrap()).unwrap();
+    components["external"]["shell"]["capsule_metadata"] =
+        json!({"install_path":"capsules/shell", "platforms":{"*":info}});
+    fs::write(components_path, serde_json::to_vec(&components).unwrap()).unwrap();
+    fixture.bind_native_records();
+    (fixture, binary, marker)
+}
+
+#[test]
+fn installed_shell_starts_with_its_signed_capsule_folder() {
+    let (fixture, binary, marker) = shell_capsule_fixture();
+    let manifest = fixture.data.join("capsules/shell/capsule.json");
+    assert_eq!(
+        crate::setup::admit_installed_native_component(&fixture.data, "shell", &binary, None)
+            .unwrap(),
+        Some(fs::read(manifest).unwrap())
+    );
+    start_shell(&fixture, &binary, &marker).unwrap();
+    assert_eq!(fs::read(marker).unwrap(), b"ran");
+}
+
+#[test]
+fn installed_shell_refuses_its_tampered_capsule_folder() {
+    let (fixture, binary, marker) = shell_capsule_fixture();
+    let manifest = fixture.data.join("capsules/shell/capsule.json");
+    let mut changed: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    changed["description"] = json!("Changed manifest");
+    fs::write(manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
+    let error = start_shell(&fixture, &binary, &marker).unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::bundle_admission::BundleRefusal>(),
+            Some(crate::bundle_admission::BundleRefusal::Walk {
+                code: "bundle_cid_mismatch",
+                ..
+            })
+        ),
+        "{error:#}"
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn installed_component_start_refuses_shell_without_signed_capsule_record() {
+    let (fixture, binary, marker) = shell_release_fixture(false);
+    let capsule = fixture.data.join("capsules/shell");
+    fs::create_dir_all(&capsule).unwrap();
+    let path = capsule.join("shell");
+    fs::rename(binary, &path).unwrap();
+    fs::write(
+        capsule.join("capsule.json"),
+        br#"{"schema":"elastos.capsule/v1","name":"shell","version":"0.1.0","role":"shell","type":"wasm"}"#,
+    ).unwrap();
+    let error = start_shell(&fixture, &path, &marker).unwrap_err();
+    assert!(error
+        .downcast_ref::<crate::capsule_record::UpdateRequired>()
+        .is_some());
+    assert!(!marker.exists());
+}
+
+fn native_provider_fixture(requires: Value) -> (Fixture, std::path::PathBuf, std::path::PathBuf) {
+    let mut fixture = Fixture::new();
+    let key = "localhost-provider";
+    let binary = fixture.data.join("bin").join(key);
+    let folder = fixture.data.join("capsules").join(key);
+    let script = b"#!/bin/sh\nprintf ran > \"$1\"\n";
+    let mut manifest: Value = serde_json::from_str(include_str!(
+        "../../../../capsules/localhost-provider/capsule.json"
+    ))
+    .unwrap();
+    manifest["requires"] = requires;
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(&binary, script).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest_path = folder.join("capsule.json");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let archive = crate::setup::tests::pack_manifest(&manifest, &[]);
+    let info = cache_native_capsule(&fixture.data, &folder, &archive);
+    let repo: Value = serde_json::from_str(include_str!("../../../../../components.json")).unwrap();
+    let components = json!({
+        "external": {(key): {
+            "install_path": format!("bin/{key}"),
+            "provider_runtime": repo["external"][key]["provider_runtime"],
+            "capsule_metadata": {"install_path": format!("capsules/{key}"), "platforms": {"*": info}},
+            "platforms": {(crate::setup::detect_platform()): {
+                "release_path": key,
+                "install_path": format!("bin/{key}"),
+                "checksum": format!("sha256:{:x}", Sha256::digest(script)),
+                "cid": raw_cid(script),
+                "size": script.len()
+            }}
+        }}, "schema":"elastos.components/v1", "capsules": {}, "profiles": {}
+    });
+    fs::write(
+        fixture.data.join("components.json"),
+        serde_json::to_vec(&components).unwrap(),
+    )
+    .unwrap();
+    fixture.bind_native_records();
+    (fixture, binary, manifest_path)
+}
+
+pub(crate) fn cache_native_capsule(data: &Path, folder: &Path, archive: &[u8]) -> Value {
+    let digest = format!("{:x}", Sha256::digest(archive));
+    let cid = raw_cid(archive);
+    let cache = data.join("capsules/.archives");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join(&digest), archive).unwrap();
+    fs::write(folder.join(".elastos-cid"), format!("{cid}\n")).unwrap();
+    crate::setup::write_artifact_sha256_receipt(folder, &digest).unwrap();
+    let bundle_cid = crate::stage_cmd::bundle_cid(folder).unwrap();
+    json!({
+        "release_path": format!("{}-capsule.tar.gz", folder.file_name().unwrap().to_str().unwrap()),
+        "extract_path": "pkg",
+        "checksum": format!("sha256:{digest}"),
+        "cid": cid,
+        "size": archive.len(),
+        "bundle_cid": bundle_cid
+    })
+}
+
+#[test]
+fn installed_native_provider_refuses_changed_capsule_manifest() {
+    let (fixture, binary, manifest) = native_provider_fixture(json!([]));
+    let key = "localhost-provider";
+    assert!(
+        crate::binaries::AdmittedProvider::admit_path(&fixture.data, key, &binary)
+            .unwrap()
+            .is_some()
+    );
+    let marker = fixture.data.join("ran");
+    let executable =
+        crate::setup::verify_installed_component_start(&fixture.data, key, &binary).unwrap();
+    let mut command = std::process::Command::new(executable.exec_path());
+    command.arg(&marker);
+    executable.attach_std(&mut command, false).unwrap();
+    assert!(command.status().unwrap().success());
+    assert_eq!(fs::read(&marker).unwrap(), b"ran");
+    fs::remove_file(&marker).unwrap();
+    let mut changed: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    changed["description"] = json!("Changed manifest");
+    fs::write(manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
+    fs::write(fixture.data.join("config.toml"), "dev_mode = true\n").unwrap();
+    let error =
+        crate::setup::verify_installed_component_start(&fixture.data, key, &binary).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<crate::bundle_admission::BundleRefusal>(),
+        Some(crate::bundle_admission::BundleRefusal::Walk {
+            code: "bundle_cid_mismatch",
+            ..
+        })
+    ));
+    let Err(error) = crate::binaries::AdmittedProvider::admit_path(&fixture.data, key, &binary)
+    else {
+        panic!("provider admission accepted changed manifest");
+    };
+    assert!(matches!(
+        error.downcast_ref::<crate::bundle_admission::BundleRefusal>(),
+        Some(crate::bundle_admission::BundleRefusal::Walk {
+            code: "bundle_cid_mismatch",
+            ..
+        })
+    ));
+    assert!(!marker.exists());
+}
+
+#[test]
+fn installed_native_provider_refuses_foreign_bundle_signature() {
+    use crate::bundle_admission::{
+        bundle_signature_path,
+        tests::{key, signed},
+        BundleRefusal,
+    };
+    let (fixture, binary, manifest) = native_provider_fixture(json!([]));
+    let cid = crate::stage_cmd::bundle_cid(manifest.parent().unwrap()).unwrap();
+    let signature = bundle_signature_path(&fixture.data, &cid.parse().unwrap());
+    fs::create_dir_all(signature.parent().unwrap()).unwrap();
+    fs::write(signature, signed(&cid, &key(72))).unwrap();
+    let error = crate::setup::verify_installed_component_start(
+        &fixture.data,
+        "localhost-provider",
+        &binary,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<BundleRefusal>(),
+            Some(BundleRefusal::SignatureNotAccepted)
+        ),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn installed_host_only_shell_refuses_a_capsule_folder_symlink() {
+    let (fixture, binary, marker) = start_fixture();
+    let capsules = fixture.data.join("capsules");
+    fs::create_dir_all(&capsules).unwrap();
+    symlink("missing-shell", capsules.join("shell")).unwrap();
+    let error = start_shell(&fixture, &binary, &marker).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("signed release capsule destinations"),
+        "{error:#}"
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn installed_native_provider_refuses_unpinned_dependency() {
+    let (fixture, binary, _) =
+        native_provider_fixture(json!([{"name":"unlisted","kind":"capsule"}]));
+    let error = crate::setup::verify_installed_component_start(
+        &fixture.data,
+        "localhost-provider",
+        &binary,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<crate::bundle_admission::BundleRefusal>(),
+        Some(crate::bundle_admission::BundleRefusal::RequirementUnpinned(name)) if name == "unlisted")
+    );
+    assert!(!fixture.data.join("ran").exists());
 }
 
 #[test]
@@ -352,12 +639,16 @@ fn installed_component_start_admits_claimed_update_restart_only_with_signed_byte
     assert!(launch_closure().is_err());
     std::env::set_var("ELASTOS_UPDATE_GENERATION", &generation);
     std::env::set_var("ELASTOS_UPDATE_RESTART", "1");
-    assert!(launch_closure()
-        .unwrap_err()
-        .is::<crate::capsule_record::UpdateRequired>());
+    let error = launch_closure().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("home is not in the signed release"),
+        "{error:#}"
+    );
     assert!(crate::setup::installed_release_signers(&fixture.data)
-        .unwrap_err()
-        .is::<crate::capsule_record::UpdateRequired>());
+        .unwrap()
+        .contains_key("shell"));
     assert_eq!(fs::read(&fixture.binary).unwrap(), candidate_binary);
     assert!(crate::setup::installed_release_pins(&fixture.data).is_err());
     start_shell(&fixture, &path, &marker).unwrap();
@@ -592,30 +883,56 @@ fn installed_component_start_refuses_changed_binary_before_exec() {
     assert!(!marker.exists());
 }
 
-#[test]
-fn installed_home_cli_executable_uses_signed_digest_with_optional_archive_receipt() {
+fn home_cli_start_fixture(executable: &[u8]) -> (Fixture, std::path::PathBuf) {
     let mut fixture = Fixture::new();
     let bundle = fixture.data.join("capsules/home-cli");
     let binary = bundle.join("bin/home-cli");
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../../../capsules/home-cli/capsule.json"
+    ))
+    .unwrap();
     fs::create_dir_all(binary.parent().unwrap()).unwrap();
-    fs::write(&binary, b"signed renderer").unwrap();
-    let checksum = format!("sha256:{}", hex::encode(Sha256::digest(b"signed archive")));
-    fs::write(fixture.data.join("components.json"), serde_json::to_vec(&json!({
+    fs::write(&binary, executable).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        bundle.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let archive = crate::setup::tests::pack_manifest(&manifest, &[("bin/home-cli", executable)]);
+    let mut info = cache_native_capsule(&fixture.data, &bundle, &archive);
+    info["install_path"] = json!("capsules/home-cli");
+    info["executable_checksum"] = json!(format!("sha256:{:x}", Sha256::digest(executable)));
+    let components = json!({
         "schema":"elastos.components/v1", "external":{"home-cli":{
-            "install_path":"capsules/home-cli", "platforms":{(crate::setup::detect_platform()):{
-                "install_path":"capsules/home-cli", "extract_path":"home-cli", "checksum":checksum,
-                "executable_checksum":format!("sha256:{}", hex::encode(Sha256::digest(b"signed renderer")))
-            }}
+            "install_path":"capsules/home-cli", "platforms":{(crate::setup::detect_platform()): info}
         }}, "capsules":{}, "profiles":{}
-    })).unwrap()).unwrap();
-    crate::setup::write_artifact_sha256_receipt(&bundle, &checksum).unwrap();
+    });
+    fs::write(
+        fixture.data.join("components.json"),
+        serde_json::to_vec(&components).unwrap(),
+    )
+    .unwrap();
+    fixture.bind_native_records();
+    (fixture, binary)
+}
+
+#[test]
+fn installed_home_cli_start_checks_both_signed_folder_and_executable() {
+    let (fixture, binary) = home_cli_start_fixture(b"signed renderer");
+    let bundle = fixture.data.join("capsules/home-cli");
     assert!(!bundle.join(".elastos-executable-sha256").exists());
-    fixture.bind_components();
     crate::setup::verify_installed_component_start(&fixture.data, "home-cli", &binary).unwrap();
     crate::setup::verify_installed_component(&fixture.data, "home-cli", &binary).unwrap();
     fs::remove_file(bundle.join(".elastos-artifact-sha256")).unwrap();
-    crate::setup::verify_installed_component_start(&fixture.data, "home-cli", &binary).unwrap();
+    // The legacy byte-only check still accepts without an archive receipt.
     crate::setup::verify_installed_component(&fixture.data, "home-cli", &binary).unwrap();
+    let error = crate::setup::verify_installed_component_start(&fixture.data, "home-cli", &binary)
+        .unwrap_err();
+    assert!(
+        error.is::<crate::bundle_admission::BundleRefusal>(),
+        "{error:#}"
+    );
     fs::write(&binary, b"changed renderer").unwrap();
     assert!(
         crate::setup::verify_installed_component_start(&fixture.data, "home-cli", &binary)
@@ -627,31 +944,10 @@ fn installed_home_cli_executable_uses_signed_digest_with_optional_archive_receip
 
 #[test]
 fn installed_home_cli_refuses_replaced_executable_and_receipt_before_exec() {
-    let mut fixture = Fixture::new();
+    let (fixture, binary) = home_cli_start_fixture(b"#!/bin/sh\nexit 0\n");
     let bundle = fixture.data.join("capsules/home-cli");
-    let binary = bundle.join("bin/home-cli");
     let marker = fixture.data.join("replaced-ran");
-    fs::create_dir_all(binary.parent().unwrap()).unwrap();
-    let original = b"#!/bin/sh\nexit 0\n";
     let replaced = format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display());
-    fs::write(&binary, original).unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-    let archive_checksum = format!("sha256:{}", hex::encode(Sha256::digest(b"signed archive")));
-    fs::write(fixture.data.join("components.json"), serde_json::to_vec(&json!({
-        "schema":"elastos.components/v1", "external":{"home-cli":{
-            "install_path":"capsules/home-cli", "platforms":{(crate::setup::detect_platform()):{
-                "install_path":"capsules/home-cli", "extract_path":"home-cli", "checksum":archive_checksum,
-                "executable_checksum":format!("sha256:{}", hex::encode(Sha256::digest(original)))
-            }}
-        }}, "capsules":{}, "profiles":{}
-    })).unwrap()).unwrap();
-    crate::setup::write_artifact_sha256_receipt(&bundle, &archive_checksum).unwrap();
-    fs::write(
-        bundle.join(".elastos-executable-sha256"),
-        hex::encode(Sha256::digest(original)),
-    )
-    .unwrap();
-    fixture.bind_components();
     fs::write(&binary, replaced.as_bytes()).unwrap();
     fs::write(
         bundle.join(".elastos-executable-sha256"),
@@ -756,7 +1052,7 @@ fn signed(payload: Value, domain: &str, value: u8) -> Vec<u8> {
     )
     .unwrap()
 }
-fn raw_cid(bytes: &[u8]) -> String {
+pub(crate) fn raw_cid(bytes: &[u8]) -> String {
     cid::Cid::new_v1(
         0x55,
         cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap(),
@@ -864,11 +1160,25 @@ impl Fixture {
         fs::write(self.data.join("config.toml"), "dev_mode = true\n").unwrap();
     }
 
+    pub(crate) fn bind_native_records(&mut self) {
+        self.bind_components_inner(true);
+    }
+
     pub(crate) fn bind_components(&mut self) {
+        self.bind_components_inner(false);
+    }
+
+    fn bind_components_inner(&mut self, native_records: bool) {
         let components = fs::read(self.data.join("components.json")).unwrap();
         let mut release: Value = serde_json::from_slice(&self.release).unwrap();
         release["payload"]["platforms"][crate::update::detect_release_platform()]["components"] =
             descriptor(&components);
+        if native_records {
+            let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+            let records = crate::capsule_record::records_matching_components(&components, &key);
+            release["payload"] =
+                crate::capsule_record::with_record_fields(release["payload"].take(), records);
+        }
         self.release = signed(release["payload"].take(), "elastos.release.v1", 71);
         let mut head: Value = serde_json::from_slice(&self.head).unwrap();
         head["payload"]["latest_release_cid"] = json!(raw_cid(&self.release));
@@ -887,16 +1197,19 @@ impl Fixture {
     pub(crate) fn release_pair_at_version(&self, version: &str) -> (Vec<u8>, Vec<u8>) {
         let runtime = fs::read(&self.binary).unwrap();
         let components = fs::read(self.data.join("components.json")).unwrap();
-        let release = signed(
-            json!({
-                "schema":"elastos.release/v1", "version": version, "channel":"stable",
-                "platforms": {(crate::update::detect_release_platform()): {
-                    "binary": descriptor(&runtime), "components": descriptor(&components)
-                }}
-            }),
-            "elastos.release.v1",
-            71,
-        );
+        let mut payload = json!({
+            "schema":"elastos.release/v1", "version": version, "channel":"stable",
+            "platforms": {(crate::update::detect_release_platform()): {
+                "binary": descriptor(&runtime), "components": descriptor(&components)
+            }}
+        });
+        let current: Value = serde_json::from_slice(&self.release).unwrap();
+        for field in ["capsule_records", "capsule_records_v2"] {
+            if let Some(records) = current["payload"].get(field) {
+                payload[field] = records.clone();
+            }
+        }
+        let release = signed(payload, "elastos.release.v1", 71);
         let head = signed(
             json!({
                 "schema":"elastos.release.head/v1", "version": version, "channel":"stable",
@@ -1762,6 +2075,7 @@ fn installed_node_requires_signed_executable_bytes_and_owned_alias() {
     "external":{"node":{"platforms":{(crate::setup::detect_platform()):{
         "install_path":"libexec/browser/node/fixture", "binary_path":"bin/node",
         "extract_path":"node-fixture", "checksum":format!("sha256:{}", "a".repeat(64)),
+        "release_path":"node-fixture.tar.gz", "cid":raw_cid(b"node archive"), "size":12,
         "executable_checksum":format!("sha256:{:x}", Sha256::digest(b"signed node executable"))
     }}}}});
     fs::write(
@@ -1769,7 +2083,7 @@ fn installed_node_requires_signed_executable_bytes_and_owned_alias() {
         serde_json::to_vec(&components).unwrap(),
     )
     .unwrap();
-    fixture.bind_components();
+    fixture.bind_native_records();
     crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap();
     let foreign = tempfile::tempdir().unwrap();
     let foreign_node = foreign.path().join("node");
@@ -1800,7 +2114,7 @@ fn installed_node_requires_signed_executable_bytes_and_owned_alias() {
         serde_json::to_vec(&components).unwrap(),
     )
     .unwrap();
-    fixture.bind_components();
+    fixture.bind_native_records();
     let error =
         crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap_err();
     assert!(error.to_string().contains("signed digest"), "{error:#}");

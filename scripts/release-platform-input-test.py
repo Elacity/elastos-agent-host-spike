@@ -79,6 +79,31 @@ def archive_bytes(entries=None):
     return output.getvalue()
 
 
+SHELL_SOURCE_CONTRACT = json.dumps(
+    {"name": "shell", "role": "shell", "schema": "elastos.capsule/v1"},
+    sort_keys=True,
+).encode() + b"\n"
+
+
+def shell_metadata_archive(payload):
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w:gz") as archive:
+        directory = tarfile.TarInfo("shell")
+        directory.type = tarfile.DIRTYPE
+        directory.mode = 0o755
+        archive.addfile(directory)
+        member = tarfile.TarInfo("shell/capsule.json")
+        member.size = len(payload)
+        member.mode = 0o644
+        archive.addfile(member, io.BytesIO(payload))
+    return output.getvalue()
+
+
+def install_shell_source(root):
+    path = root / "elastos/capsules/shell/capsule.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(SHELL_SOURCE_CONTRACT)
+
 
 _GUEST_SPEC = importlib.util.spec_from_file_location("guest_inputs", Path(__file__).with_name("browser-vm-image-inputs.py"))
 guest_inputs = importlib.util.module_from_spec(_GUEST_SPEC)
@@ -121,15 +146,12 @@ class PlatformInputTest(unittest.TestCase):
         context.start()
         self.addCleanup(context.stop)
         self.app = archive_bytes()
-        self.metadata = archive_bytes([
-            ("shell/capsule.json", json.dumps({"name": "shell", "role": "provider", "icon": "icon"}).encode(), None),
-            *[(f"shell/icon/icon-{size}.png", b"icon bytes", None) for size in inputs.integrity.PROVIDER_ICON_SIZES],
-        ])
+        self.metadata = shell_metadata_archive(SHELL_SOURCE_CONTRACT)
         self.template = {"schema": "elastos.components/v1", "capsules": {},
                          "profiles": {"home": {"components": ["home", "shell"]}},
                          "external": {
                              "home": {"platforms": {"*": {"install_path": "capsules/home", "release_path": "home.tar.gz"}}},
-                             "shell": {"provider_runtime": {}, "platforms": {
+                             "shell": {"platforms": {
                                  setup: {"install_path": "bin/shell", "release_path": f"shell-{setup}"}
                                  for setup, _, _ in inputs.PLATFORMS.values()}},
                          }}
@@ -139,6 +161,7 @@ class PlatformInputTest(unittest.TestCase):
         source_root.mkdir()
         self.write_json(source_root / "components.json", self.template)
         (source_root / "elastos").mkdir()
+        install_shell_source(source_root)
         (source_root / "elastos/CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n\n## [0.7.1]\n")
         source = json.loads((next(iter(self.bundles.values())) / "platform-input.json").read_text())["source"]
         for context in (patch.object(inputs, "SOURCE_ROOT", source_root),
@@ -692,6 +715,7 @@ class PlatformInputTest(unittest.TestCase):
         source = self.root / "actual-source"
         (source / "scripts").mkdir(parents=True)
         (source / "elastos").mkdir()
+        install_shell_source(source)
         (source / ".gitignore").write_text("__pycache__/\n")
         (source / "elastos/Cargo.lock").write_text("version = 4\n")
         self.write_json(source / "components.json", self.template)
@@ -1052,28 +1076,41 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
             self.assertFalse(list((stage / "artifacts").glob("components-*.json")))
 
     def test_runtime_only_provider_metadata_follows_source_contract(self):
+        # `shell` always requires metadata, so it cannot prove `runtime_only`.
+        # A separate provider does: only the exact boolean True may omit it.
         root = self.bundles["aarch64-darwin"]
         template = json.loads((root / "components-template.json").read_text())
         manifest = json.loads((root / "components.json").read_text())
-        del manifest["external"]["shell"]["capsule_metadata"]
-        (root / "artifacts/shell-metadata.tar.gz").unlink()
-        for value in (False, True, 1, "true"):
-            template["external"]["shell"]["provider_runtime"]["runtime_only"] = value
-            manifest["external"]["shell"]["provider_runtime"]["runtime_only"] = value
+        setup = inputs.PLATFORMS["aarch64-darwin"][0]
+        name = "custody-provider"
+        artifact = root / "artifacts" / f"{name}-{setup}"
+        artifact.write_bytes(binary("aarch64-darwin"))
+        artifact.chmod(0o755)
+        source_row = {"install_path": f"bin/{name}", "release_path": artifact.name}
+        prepared = {"release_path": artifact.name, "install_path": f"bin/{name}",
+                    "checksum": "sha256:" + inputs.digest(artifact),
+                    "size": artifact.stat().st_size}
+
+        def write(template_value, manifest_value):
+            template["external"][name] = {
+                "provider_runtime": {"runtime_only": template_value},
+                "platforms": {setup: source_row}}
+            manifest["external"][name] = {
+                "provider_runtime": {"runtime_only": manifest_value},
+                "platforms": {setup: prepared}}
             self.write_json(root / "components-template.json", template)
             self.write_json(root / "components.json", manifest)
             self.refresh(root)
+
+        for value in (False, True, 1, "true"):
+            write(value, value)
             with self.subTest(runtime_only=value):
                 if value is True:
-                    inputs.verify(root)
+                    self.assertEqual(inputs.verify(root)["platform"], "aarch64-darwin")
                 else:
-                    with self.assertRaisesRegex(ValueError, "provider capsule metadata is missing"):
+                    with self.assertRaisesRegex(ValueError, f"{name}: capsule metadata is missing"):
                         inputs.verify(root)
-        template["external"]["shell"]["provider_runtime"]["runtime_only"] = False
-        manifest["external"]["shell"]["provider_runtime"]["runtime_only"] = True
-        self.write_json(root / "components-template.json", template)
-        self.write_json(root / "components.json", manifest)
-        self.refresh(root)
+        write(False, True)
         with self.assertRaisesRegex(ValueError, "component contract differs from source template"):
             inputs.verify(root)
 
@@ -1370,6 +1407,24 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
         self.refresh(root)
         with self.assertRaisesRegex(ValueError, "requires a release artifact"):
             inputs.verify(root)
+
+    def test_shell_metadata_archive_must_match_the_source_contract(self):
+        path = self.root / "shell-contract.tar.gz"
+        path.write_bytes(shell_metadata_archive(SHELL_SOURCE_CONTRACT))
+        inputs.check_archive(path, "shell", shell_metadata=True)
+        wrong = json.dumps(
+            {"name": "shell", "role": "provider", "schema": "elastos.capsule/v1"},
+            sort_keys=True,
+        ).encode() + b"\n"
+        path.write_bytes(shell_metadata_archive(wrong))
+        with self.assertRaisesRegex(ValueError, "invalid shell capsule metadata"):
+            inputs.check_archive(path, "shell", shell_metadata=True)
+        path.write_bytes(archive_bytes([
+            ("shell/capsule.json", SHELL_SOURCE_CONTRACT, None),
+            ("shell/extra", b"x", None),
+        ]))
+        with self.assertRaisesRegex(ValueError, "invalid shell capsule metadata"):
+            inputs.check_archive(path, "shell", shell_metadata=True)
 
     def test_wrong_extract_root_and_missing_provider_contract_reject(self):
         path = self.root / "contract.tar.gz"

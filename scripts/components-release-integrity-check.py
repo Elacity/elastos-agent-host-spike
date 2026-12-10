@@ -270,6 +270,14 @@ def audit_provider_capsule_metadata(data, platforms, selected_components=None, s
         except Exception as exc:
             errors.append(f"{name}: failed to read provider source manifest: {exc}")
             continue
+        if name == "shell":
+            if manifest.get("role") != "shell" or manifest.get("name") != name:
+                errors.append("shell: shell source manifest role/name mismatch")
+            for platform, info in sorted((metadata.get("platforms") or {}).items()):
+                if (not isinstance(info, dict) or info.get("install_path") != expected_install_path
+                        or info.get("extract_path") != name):
+                    errors.append(f"shell: capsule_metadata {platform} destination mismatch")
+            continue
         if manifest.get("role") != "provider":
             errors.append(f"{name}: provider source manifest role mismatch")
         icon_dir = str(manifest.get("icon") or "").strip().strip("/")

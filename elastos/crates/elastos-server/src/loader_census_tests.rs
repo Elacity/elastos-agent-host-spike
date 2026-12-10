@@ -337,8 +337,8 @@ fn rows() -> Vec<Row> {
             "register_installed_ipfs_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -359,13 +359,14 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // verify_installed_component_start admits the signed home-cli folder.
         row(
             "elastos-server/src/home_cmd.rs",
             "run_home_cli_renderer",
             "command",
             "host process",
-            "none",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -373,8 +374,8 @@ fn rows() -> Vec<Row> {
             "get_content_registry_with_local_ipfs_backend",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -382,8 +383,8 @@ fn rows() -> Vec<Row> {
             "get_operator_ipfs_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -391,8 +392,8 @@ fn rows() -> Vec<Row> {
             "get_tunnel_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -413,13 +414,14 @@ fn rows() -> Vec<Row> {
             "P2-8",
             2,
         ),
+        // verify_installed_component_start admits the signed shell capsule folder.
         row(
             "elastos-server/src/main.rs",
             "serve_web_capsule",
             "spawn()",
             "host process",
-            "checksum",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -436,8 +438,8 @@ fn rows() -> Vec<Row> {
             "provision_custody_node_with_installed_provider",
             "command",
             "host process",
-            "checksum",
-            "P2-8",
+            "CID+DID",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -445,8 +447,8 @@ fn rows() -> Vec<Row> {
             "provision_custody_node_with_installed_provider",
             "spawn()",
             "host process",
-            "checksum",
-            "P2-8",
+            "CID+DID",
+            "CORE-1 S7",
             1,
         ),
         // Upstream 2.0.2 split the custody, protect and decrypt starts into
@@ -457,8 +459,8 @@ fn rows() -> Vec<Row> {
             "spawn_custody_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -466,8 +468,8 @@ fn rows() -> Vec<Row> {
             "register_protect_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -475,8 +477,8 @@ fn rows() -> Vec<Row> {
             "register_protected_content_decrypt_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID",
+            "CORE-1 S7",
             1,
         ),
         // Upstream 2.0.2's public metadata IPFS store starts its own
@@ -486,8 +488,8 @@ fn rows() -> Vec<Row> {
             "launch_public_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -715,13 +717,14 @@ fn rows() -> Vec<Row> {
             "P2-2",
             1,
         ),
+        // verify_installed_component_start admits the signed shell capsule folder.
         row(
             "elastos-server/src/serve_cmd.rs",
             "run_serve",
             "spawn()",
             "host process",
-            "checksum",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -751,42 +754,47 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Availability is a signed host executable with no capsule metadata.
         row(
             "elastos-server/src/server_infra.rs",
             "register_availability_provider_plane",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID",
+            "CORE-1 S7",
             1,
         ),
+        // AdmittedProvider::admit_path admits the signed chain capsule.
         row(
             "elastos-server/src/server_infra.rs",
             "register_chain_provider_plane",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
+        // checked_native_provider_with_data_dir admits the signed IPFS capsule.
         row(
             "elastos-server/src/server_infra.rs",
             "register_ipfs_provider_plane_with_role",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         // Upstream 2.0.2 removed the four legacy drm, rights, key and decrypt
         // starts from this function (12 -> 8).
+        // The native resolver and checked_native_provider_with_data_dir require signed rows.
+        // Capsule members also check closure. Media is a host-only release row.
         row(
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
             "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
-            "P2-8",
+            "native provider; closure for capsule members",
+            "CID+DID",
+            "CORE-1 S7",
             8,
         ),
         // Unix calls spawn_path_allow. Windows calls ProviderBridge::spawn.
@@ -799,8 +807,8 @@ fn rows() -> Vec<Row> {
             "spawn_allow_listed_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "admitted rights+checked directory+bound executable",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             2,
         ),
         row(
@@ -808,8 +816,8 @@ fn rows() -> Vec<Row> {
             "start_did_provider",
             confined_spawn.clone(),
             "native provider",
-            "admitted binary+OS gate+confined storage",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -817,8 +825,8 @@ fn rows() -> Vec<Row> {
             "start_wallet_provider",
             confined_spawn,
             "native provider",
-            "admitted binary+OS gate+confined storage",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         // The local Exit helpers: spawn_browser_local_exit checks the signed
@@ -1000,8 +1008,8 @@ fn rows() -> Vec<Row> {
             "get_site_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -1009,8 +1017,8 @@ fn rows() -> Vec<Row> {
             "get_tunnel_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -1099,8 +1107,8 @@ fn rows() -> Vec<Row> {
             "spawn_webspace_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -1113,6 +1121,27 @@ fn rows() -> Vec<Row> {
             1,
         ),
     ];
+    for (file, function) in [
+        (
+            "elastos-server/src/setup.rs",
+            "verify_installed_component_start",
+        ),
+        (
+            "elastos-server/src/setup.rs",
+            "checked_installed_component_start",
+        ),
+        ("elastos-server/src/binaries.rs", "admit_with_bin_dir"),
+    ] {
+        listed.push(row(
+            file,
+            function,
+            "native release start",
+            "release component; closure for capsule members",
+            "CID+DID+closure",
+            "CORE-1 S7",
+            1,
+        ));
+    }
     for command in source::vm_host_tools::COMMANDS {
         listed.push(row(
             command.file,
@@ -1204,6 +1233,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
             ("folder start", ".run_signer("),
             ("Home install", "ensure_capsule_component_for_home_launch("),
             ("release capsule", "verify_installed_release_capsule("),
+            ("native release start", "admit_installed_native_component("),
             ("component install", "download_component("),
             ("signed stage", "stage_bundle_observed("),
             ("release install", "install_release("),
@@ -1244,7 +1274,7 @@ fn every_executable_loader_has_an_authority_row() {
     for row in rows() {
         assert!(matches!(
             row.check_id,
-            "P2-2" | "P2-8" | "B3 S10" | "P2-10 S4"
+            "P2-2" | "P2-8" | "B3 S10" | "P2-10 S4" | "CORE-1 S7"
         ));
         assert!(matches!(
             row.checks,
@@ -1584,6 +1614,15 @@ fn calls(body: &str) -> Vec<String> {
     found
 }
 
+fn preferred_platform_body(name: &str, body: &str) -> bool {
+    if name == "spawn_allow_listed_provider" {
+        // The Unix arm admits capsule authority. The Windows bridge refuses.
+        body.contains("ProviderBridge::spawn_path_allow(")
+    } else {
+        body.contains("extract_release_tarball(")
+    }
+}
+
 fn choose<'a>(
     index: &'a BTreeMap<String, Vec<(String, String)>>,
     name: &str,
@@ -1599,10 +1638,9 @@ fn choose<'a>(
     } else if defs.len() == 1 {
         Some(defs[0].1.as_str())
     } else if same.len() > 1 {
-        // Windows and other hosts each have a copy. The installing copy is
-        // the one that extracts an archive.
+        // Bind the platform arm that performs the install or start.
         same.iter()
-            .find(|(_, body)| body.contains("extract_release_tarball("))
+            .find(|(_, body)| preferred_platform_body(name, body))
             .map(|(_, body)| body.as_str())
     } else {
         None
@@ -1637,7 +1675,7 @@ fn reachable(
                 Some(defs[0].0.clone())
             } else if same > 1
                 && defs.iter().any(|(def_file, body)| {
-                    def_file == &file && body.contains("extract_release_tarball(")
+                    def_file == &file && preferred_platform_body(&name, body)
                 })
             {
                 Some(file.clone())
@@ -1677,7 +1715,9 @@ struct Bind {
 fn binds() -> Vec<Bind> {
     let mut binds = Vec::new();
     for row in rows() {
-        if row.checks == "CID+DID+closure" && row.function != "run_signer" {
+        if row.check_id == "CORE-1 S7"
+            || (row.checks == "CID+DID+closure" && row.function != "run_signer")
+        {
             let agent_host = ["verify_agent_host"];
             let release_artifact = [
                 "ensure_home_target_package",
@@ -1687,7 +1727,19 @@ fn binds() -> Vec<Bind> {
                 "refresh_support",
                 "run_with_data_dir",
             ];
-            let needle = if row.function == "verify_capsule_signature" {
+            let needle = if row.call == "native release start" {
+                "admit_installed_native_component("
+            } else if row.function == "spawn_allow_listed_provider" {
+                "AdmittedProvider::admit("
+            } else if row.check_id == "CORE-1 S7" {
+                if row.checks == "CID+DID+closure"
+                    || row.function == "setup_server_infrastructure_impl"
+                {
+                    "judge_installed_closure("
+                } else {
+                    "launch_pins_from_release("
+                }
+            } else if row.function == "verify_capsule_signature" {
                 "verify_installed_release_capsule("
             } else if agent_host.contains(&row.function) {
                 "verify_bundle_closure("
@@ -1719,6 +1771,14 @@ fn binds() -> Vec<Bind> {
             "verify_installed_launch_closure",
             "judge_installed_closure(",
         ),
+        (
+            "admit_installed_native_component",
+            "judge_installed_closure(",
+        ),
+        (
+            "admit_installed_native_component",
+            "pins.resolve(name, true)",
+        ),
         ("judge_staged_capsule", "judge_installed_closure("),
         ("verify_kept_release_closures", "judge_installed_closure("),
         ("judge_installed_closure", "admit_capsule("),
@@ -1730,6 +1790,12 @@ fn binds() -> Vec<Bind> {
             needle: needle.to_string(),
         });
     }
+    binds.push(Bind {
+        file: "elastos-server/src/binaries.rs",
+        function: "admit_with_bin_dir",
+        call: String::new(),
+        needle: "admit_installed_native_component(".into(),
+    });
     // Folder walk, the unpinned-requirement name, the publisher DID check,
     // and the slot-accept check. The refusal text is a string, so code-only
     // blanks it; `requirement.name` is the value that refusal formats.
@@ -1834,14 +1900,18 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     let is_closure = |bind: &Bind| {
         matches!(
             bind.needle.as_str(),
-            "verify_installed_release_capsule(" | "judge_installed_closure(" | "admit_capsule("
+            "verify_installed_release_capsule("
+                | "judge_installed_closure("
+                | "admit_capsule("
+                | "admit_installed_native_component("
+                | "AdmittedProvider::admit("
         ) || bind.needle == start_pin
             || bind.needle == install_pin
             || bind.needle == release_pin
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 20, "a closure row was added or dropped");
+    assert_eq!(closure, 39, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1849,7 +1919,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        20,
+        39,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1909,7 +1979,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        30,
+        59,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

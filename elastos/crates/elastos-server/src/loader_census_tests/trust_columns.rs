@@ -362,7 +362,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_installed_ipfs_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -394,7 +394,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "release-component",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
+            evidence: "verify_installed_component_start(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -402,7 +402,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_content_registry_with_local_ipfs_backend",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -412,7 +412,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_operator_ipfs_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -422,7 +422,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_tunnel_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -454,7 +454,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "release-component",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["find_installed_prov", "ider_binary(\"shell\")"].concat(),
+            evidence: "verify_installed_component_start(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -490,17 +490,15 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         // Upstream 2.0.2 moved these starts to protected_content_runtime/custody.rs.
-        // Both custody registrations call spawn_custody_provider; neither
-        // checks the binary itself (the boot path's caller does, through
-        // start_custody_provider_at_boot; ProviderPlane::register does not).
+        // Both custody registrations use the same start-time release gate.
         TrustColumn {
             file: "elastos-server/src/protected_content_runtime/custody.rs",
             function: "spawn_custody_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl through start_custody_provider_at_boot; not verified via ProviderPlane::register through register_custody_host_provider"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: "checked_native_provider_with_data_dir(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -508,7 +506,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_protect_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -518,7 +516,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_protected_content_decrypt_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -530,7 +528,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "launch_public_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["provider::ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -792,7 +790,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "release-component",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["find_installed_prov", "ider_binary(\"shell\")"].concat(),
+            evidence: "verify_installed_component_start(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -830,9 +828,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_availability_provider_plane",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via ProviderPlane::register"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: "checked_native_provider_with_data_dir(".into(),
             os_path: "",
         },
         // Unix is spawn_path_allow. Windows is ProviderBridge::spawn.
@@ -870,7 +868,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "n/a",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: "AdmittedProvider::admit_path(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -878,9 +876,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_ipfs_provider_plane_with_role",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via register_ipfs_provider_plane through ProviderPlane::register"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: "checked_native_provider_with_data_dir(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -888,9 +886,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "setup_server_infrastructure_impl",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: "resolve_verified_native_provider_binary(".into(),
             os_path: "",
         },
         // start_did_provider admits the exact binary through
@@ -1114,7 +1112,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_site_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -1124,7 +1122,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_tunnel_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -1224,7 +1222,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_webspace_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -1240,6 +1238,32 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
     ];
+    for (file, function) in [
+        (
+            "elastos-server/src/setup.rs",
+            "verify_installed_component_start",
+        ),
+        (
+            "elastos-server/src/setup.rs",
+            "checked_installed_component_start",
+        ),
+        ("elastos-server/src/binaries.rs", "admit_with_bin_dir"),
+    ] {
+        listed.push(TrustColumn {
+            file,
+            function,
+            call: "native release start",
+            class: "n/a",
+            trust_root: own_command_trust_root(),
+            verified_when: if cfg!(windows) {
+                "signed capsule launch verification is unavailable"
+            } else {
+                "at-every-start"
+            },
+            evidence: "admit_installed_native_component(".into(),
+            os_path: "",
+        });
+    }
     for command in source::vm_host_tools::COMMANDS {
         let fixed = !command.os_path.is_empty();
         listed.push(TrustColumn {
@@ -1629,17 +1653,9 @@ fn assert_caller_paths(sources: &BTreeMap<String, String>) {
             .into_iter()
             .find(|column| (column.file, column.function) == row)
             .unwrap();
-        let all_checked = paths
-            .iter()
-            .filter(|path| (path.row_file, path.row_function) == row)
-            .all(|path| path.check.is_some());
-        assert_eq!(
-            column.trust_root == "components-json-in-data-dir",
-            all_checked,
-            "weakest caller path changed for {}::{}",
-            row.0,
-            row.1
-        );
+        // Caller checks are inputs. Each of these spawn functions admits
+        // against the release even when its caller does not check the path.
+        assert_eq!(column.trust_root, "release-signature");
     }
     for path in paths.iter().filter(|path| path.check.is_some()) {
         let check = path.check.as_ref().unwrap();
@@ -2023,18 +2039,22 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Windows keeps those five roots at none and in to_gate, but records
     // unsupported custody instead of never: none 63, release-signature 36,
     // at-every-start 47, never 53, and to_gate 35.
+    // CORE-1 S7 adds three signed native launch doors. Windows refuses
+    // installed native starts before folder verification. The provider
+    // spawn rows move two none roots and one components-json root to
+    // release-signature, and two never rows to at-every-start.
     // `elastos build-capsule` adds one unchecked PATH row invoking cargo and
     // one invoking rustc for the sysroot used in path remapping.
-    // Total: 131 + 2 = 133; none, never, other, and to_gate each gain two on both OSes.
-    assert_eq!(columns.len(), 133);
+    // The two PATH rows add to none, never, other, and to_gate on both OSes.
+    assert_eq!(columns.len(), 136);
     assert_eq!(roots.get("fixed-os-tool"), Some(&5));
     assert_eq!(times.get("fixed-absolute-path"), Some(&5));
-    assert_eq!(classes.get("n/a"), Some(&64));
+    assert_eq!(classes.get("n/a"), Some(&67));
     assert_eq!(classes.get("os-tool"), Some(&7));
     assert_eq!(classes.get("other"), Some(&49));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
-    assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
+    assert_eq!(roots.get("components-json-in-data-dir"), Some(&1));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
     assert_eq!(
@@ -2043,13 +2063,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&55));
-        assert_eq!(roots.get("release-signature"), Some(&46));
+        assert_eq!(roots.get("none"), Some(&52));
+        assert_eq!(roots.get("release-signature"), Some(&63));
     }
     #[cfg(windows)]
     {
         assert_eq!(roots.get("none"), Some(&65));
-        assert_eq!(roots.get("release-signature"), Some(&36));
+        assert_eq!(roots.get("release-signature"), Some(&50));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2058,17 +2078,21 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("staged-cid"), Some(&8));
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&57));
+    assert_eq!(times.get("at-every-start"), Some(&63));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&47));
+        assert_eq!(times.get("at-every-start"), Some(&50));
+        assert_eq!(
+            times.get("signed capsule launch verification is unavailable"),
+            Some(&3)
+        );
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&55));
+    assert_eq!(times.get("never"), Some(&52));
     #[cfg(not(windows))]
     assert_eq!(to_gate, 32);
     #[cfg(windows)]
@@ -2156,6 +2180,32 @@ fn installed_component_start_callers_keep_the_signed_gate() {
         guard_at < spawn_at,
         "custody digest guard moved after spawn"
     );
+}
+
+/// The native gate adds a folder decision inside existing start rows. A
+/// host-only binary uses its signed external record. A capsule member uses
+/// the signed folder and closure, with no catalogue or source-Home fallback.
+#[test]
+fn installed_native_start_uses_the_signed_row_kind() {
+    let sources = source::production_sources();
+    let code = source::code_only(&sources["elastos-server/src/setup.rs"]);
+    for needle in [
+        "is_release_capsule_member(component, &detect_platform())",
+        "pins.resolve(name, false)?",
+        "pins.resolve(name, true)?",
+        "judge_installed_closure(",
+    ] {
+        assert!(
+            code.match_indices(needle).any(|(at, _)| {
+                source::enclosing_fn(&code, at) == "admit_installed_native_component"
+            }),
+            "native start lost {needle}"
+        );
+    }
+    let gate = ["admit_installed_native_", "component("].concat();
+    assert!(code.match_indices(&gate).all(|(at, _)| {
+        source::enclosing_fn(&code, at) != "verify_installed_component_catalogue"
+    }));
 }
 
 /// A start path that runs a component with no check, only on an owner's opt-in.
