@@ -3938,11 +3938,15 @@ class InstalledJourneyTests(unittest.TestCase):
             ordinary = journey["fresh_fixture"](home, data, ordinary_home, include_engine=False)
             journey["sign_fixture_install"](ordinary_home, ordinary)
             self.assertNotIn("signature", json.loads((ordinary / "capsules/documents/capsule.json").read_text()))
-            self.assertEqual("sha256:" + signing["sha"](ordinary / "components.json"), pinned)
             publisher_path = "ElastOS/SystemServices/Publisher/release.json"
             template_release = json.loads((data / publisher_path).read_text())
             ordinary_release = json.loads((ordinary / publisher_path).read_text())
             self.assertNotEqual(ordinary_release["signer_did"], template_release["signer_did"])
+            # The disposable copy freezes its own capsules. The source receipt stays pinned.
+            self.assertGreater(len(ordinary_release["payload"]["capsule_records"]), 0)
+            self.assertEqual(len(ordinary_release["payload"]["capsule_records_v2"]),
+                             len(ordinary_release["payload"]["capsule_records"]))
+            self.assertEqual(template_release["payload"]["capsule_records"], [])
 
             copied = journey["prepare_documents_fixture"](home, data, root / "documents")
             capsule = copied / "capsules/documents"
