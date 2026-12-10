@@ -166,7 +166,7 @@ wasm-encoder = "=0.254.2"
 # Test fixtures only: turns component text into bytes.
 wat = "=1.254.2"
 elastos-auth = { path = "../elastos-auth" }
-elastos-common = { path = "../elastos-common", features = ["test-fixtures"] }
+elastos-common = { path = "../elastos-common", features = ["test-fixtures", "test-hooks"] }
 elastos-runtime = { path = "../elastos-runtime", features = ["test-hooks"] }
 elastos-protected-content-contracts = { path = "../elastos-protected-content-contracts", features = ["test-fixtures"] }
 x-wing = { version = "=0.1.1", features = ["hazmat", "zeroize"] }
