@@ -14696,7 +14696,12 @@ mod r5a_tests {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
+        // A subscriber-less thread can cache this callsite as never for every
+        // thread while one dispatcher is registered. A second dispatcher keeps
+        // that decision per thread; rebuild applies it to callsites already cached.
+        let _second_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             assert!(publish_records(absent.path(), r4_fixture::ID).is_empty());
         });
         // An unresolved principal returns before this directory is read.

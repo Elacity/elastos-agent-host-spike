@@ -3965,7 +3965,12 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || Writer(writer.clone()))
             .finish();
+        // A subscriber-less thread can cache this callsite as never for every
+        // thread while one dispatcher is registered. A second dispatcher keeps
+        // that decision per thread; rebuild applies it to callsites already cached.
+        let _second_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             let start = tokio::time::Instant::now();
             let mut log = CommunityFailureLog::default();
             for millis in (0..180_000).step_by(1500) {
