@@ -5,6 +5,10 @@
 //! the call (it stops driving it and drops the store); that holds during
 //! start-up too. A guest that keeps executing, while starting up or running,
 //! is ended by the epoch deadline. Every run records one `Ending`.
+//!
+//! A trap (an abort-style guest panic, or a limit) ends the guest without its
+//! own cleanup, so the host releases its session for it, once, and reports
+//! the run as a named `Internal` failure (`Ending::failure`), never a stop.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -92,6 +96,41 @@ impl Ending {
             Ending::Trapped(_) => "trapped",
         }
     }
+
+    /// Whether a trap ended the guest, so it could not clean up after itself.
+    pub fn is_trap(&self) -> bool {
+        matches!(
+            self,
+            Ending::Trapped(_) | Ending::EpochDeadline | Ending::FuelExhausted
+        )
+    }
+
+    /// The `bus-error` a caller reports for this run: a returned error as it
+    /// is, and a trap as a named `Internal` failure. `None` for the other
+    /// endings.
+    pub fn failure(&self) -> Option<BusError> {
+        match self {
+            Ending::ReturnedError(error) => Some(error.clone()),
+            Ending::Trapped(cause) => Some(BusError::Internal(format!("{GUEST_TRAPPED}: {cause}"))),
+            ending if ending.is_trap() => Some(BusError::Internal(format!(
+                "{GUEST_TRAPPED}: {}",
+                ending.reason()
+            ))),
+            _ => None,
+        }
+    }
+}
+
+/// The name a trapped run's `Internal` failure starts with.
+pub const GUEST_TRAPPED: &str = "the guest trapped";
+
+/// Releases a trapped guest's session: every grant it holds is revoked, so
+/// none can be used again. Called once per run, after the run has ended.
+fn release_session(state: &mut HostState) {
+    for grant in std::mem::take(&mut state.grants) {
+        crate::ui::revoke(state, &grant.id);
+    }
+    state.sessions_released += 1;
 }
 
 /// The result of a run: how it ended, and what the host saw.
@@ -328,11 +367,15 @@ pub async fn run_resident_watched(
     };
     // A cancelled job leaves work in the store; the store is dropped here and
     // only its data is kept.
+    let mut state = store.into_data();
+    if ending.is_trap() {
+        release_session(&mut state);
+    }
     Ok(Outcome {
         ending,
         started: running.load(Ordering::Relaxed),
         yields,
         ticks: ticks_seen.load(Ordering::Relaxed),
-        state: store.into_data(),
+        state,
     })
 }

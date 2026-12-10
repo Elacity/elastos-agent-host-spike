@@ -1086,7 +1086,7 @@ fn publish_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
 
 /// The installed folder's bundle CID is the signed record's. A folder past
 /// the walk's byte or per-file leaf limit is named by the archive CID for
-/// release-closure checks. Component folder launch refuses these folders.
+/// release-closure checks. Component launch verifies the cached archive and the installed tree.
 fn recorded_folder_cid_matches(
     pins: &crate::capsule_record::ReleasePins,
     store: &Path,
@@ -1118,7 +1118,7 @@ impl NamedBundleCid {
 }
 
 /// The walk-or-archive rule for staged and installed release-closure checks.
-/// Component folder launch requires a successful walk instead.
+/// Component launch checks archive custody before it uses the archive identity.
 pub(crate) fn folder_or_archive_cid(
     folder: &Path,
     row: &crate::capsule_record::AdmittedRow,
@@ -1170,14 +1170,8 @@ fn row_past_walk_uses_archive(
     error: &BundleRefusal,
     row: &crate::capsule_record::AdmittedRow,
 ) -> bool {
-    matches!(
-        error,
-        BundleRefusal::WalkOverTotalBytes { .. }
-            | BundleRefusal::Walk {
-                code: "bundle_walk_file_over_leaf_limit",
-                ..
-            }
-    ) && row.info().size.is_some()
+    archive_walk_limit(error)
+        && row.info().size.is_some()
         && row
             .info()
             .checksum
@@ -1185,10 +1179,21 @@ fn row_past_walk_uses_archive(
             .is_some_and(|checksum| !checksum.is_empty())
 }
 
+pub(crate) fn archive_walk_limit(error: &BundleRefusal) -> bool {
+    matches!(
+        error,
+        BundleRefusal::WalkOverTotalBytes { .. }
+            | BundleRefusal::Walk {
+                code: "bundle_walk_file_over_leaf_limit",
+                ..
+            }
+    )
+}
+
 /// `folder` is the staged tree, before it is swapped into the data directory
 /// and before its install CID is recorded. A folder past the walk's byte
 /// or per-file leaf limit is named by the archive CID for release-closure checks.
-/// Component folder launch refuses these folders.
+/// Component launch verifies the cached archive and the installed tree.
 pub(crate) fn staged_folder_matches_record(
     pins: &crate::capsule_record::ReleasePins,
     folder: &Path,
