@@ -218,9 +218,19 @@ class TrialFailures(unittest.TestCase):
         tracker.sample({42: trial.Process(1, 42, "born", 9, None, "")}, 2, "idle")
         self.assertEqual(tracker.series[(42, "born")]["_executable"], "/bin/provider")
 
+    def test_disposable_install_parent_rejected_before_creating_directories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            with self.assertRaisesRegex(trial.Failure, "^disposable_install_parent$"):
+                trial.measure(None, root, {}, {})
+            self.assertEqual(list(root.iterdir()), [])
+
     def test_install_failure_does_not_publish_provider_results(self):
         receipt = {"host": {}}
         with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            # Allow this disposable root for the stubbed installer only.
+            stack.enter_context(patch.object(trial, "require_install_parent"))
             census = stack.enter_context(patch.object(trial, "Census")).return_value
             census.snapshot.return_value = {trial.os.getpid(): None}
             stack.enter_context(patch.object(trial.threading, "Thread"))
@@ -230,8 +240,9 @@ class TrialFailures(unittest.TestCase):
             stack.enter_context(patch.object(trial, "stop"))
             stack.enter_context(patch.object(trial, "install", side_effect=trial.Failure("install_failed")))
             with self.assertRaisesRegex(trial.Failure, "^install_failed$"):
-                trial.measure(None, Path.cwd(), {"space_bytes": 0}, receipt)
+                trial.measure(None, root, {"space_bytes": 0}, receipt)
         self.assertNotIn("startup", receipt)
+        self.assertFalse(root.exists())
 
     def test_provider_exit_after_spawn(self):
         with tempfile.TemporaryDirectory() as folder, \

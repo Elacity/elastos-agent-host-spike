@@ -730,17 +730,21 @@ def startup_evidence(data, report, manifest, arch, idle_end, census_s):
             "unattributed_local_exit_pids": helpers if exits & ambiguous else []}
 
 
+def require_install_parent(root):
+    require(os.fspath(root) not in ("/tmp", "/private/tmp") and
+            not any(p in root.parents for p in (Path("/tmp"), Path("/private/tmp"),
+                                                Path(tempfile.gettempdir()).resolve())) and
+            "target" not in root.parts, "disposable_install_parent")
+
+
 def measure(args, root, pin, receipt):
+    require_install_parent(root)
     env = private_env(root)
     data = (Path(env["HOME"]) / "Library/Application Support/elastos" if sys.platform == "darwin"
             else Path(env["XDG_DATA_HOME"]) / "elastos")
     binary = Path(env["HOME"]) / "bin/elastos"
     # The controller forwards these private paths when it clears the environment.
     census = Census(os.fsencode(f"{key}={env[key]}") for key in ("HOME", "XDG_DATA_HOME"))
-    require(os.fspath(root) not in ("/tmp", "/private/tmp") and
-            not any(p in root.parents for p in (Path("/tmp"), Path("/private/tmp"),
-                                                Path(tempfile.gettempdir()).resolve())) and
-            "target" not in root.parts, "disposable_install_parent")
     tracker = Processes()
     processes = []
     guard = threading.Lock()
