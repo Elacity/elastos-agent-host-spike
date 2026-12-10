@@ -2029,6 +2029,115 @@ mod tests {
         );
     }
 
+    /// `assemble_filter` builds every Linux plan, including the engine plan,
+    /// and it has no provider argument. The worker flag has to arrive from
+    /// the caller: `assemble` for a provider, `false` for the engine.
+    #[test]
+    fn assemble_filter_takes_the_worker_flag_from_its_callers() {
+        let installer = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/provider/preexec_installer.rs"),
+        )
+        .unwrap();
+        let filter_at = installer
+            .find("fn assemble_filter(")
+            .expect("assemble_filter");
+        let filter_end = installer[filter_at..]
+            .find("pub(super) fn prepare(")
+            .expect("prepare follows assemble_filter")
+            + filter_at;
+        let filter = &installer[filter_at..filter_end];
+        assert!(
+            filter.contains("worker: bool"),
+            "assemble_filter receives the worker flag"
+        );
+        assert!(
+            !filter.contains("provider"),
+            "assemble_filter has no provider in scope:\n{filter}"
+        );
+        let built = filter
+            .split("Ok(Prepared {")
+            .nth(1)
+            .expect("prepared value")
+            .split('}')
+            .next()
+            .unwrap();
+        assert!(
+            built.contains("worker,"),
+            "the prepared worker field is that parameter: {built}"
+        );
+        assert!(
+            !built.contains("matches!"),
+            "assemble_filter does not decide the worker flag: {built}"
+        );
+        let assemble_at = installer.find("fn assemble(").expect("assemble");
+        let assemble = &installer[assemble_at..filter_at];
+        assert!(
+            assemble.contains("matches!(provider, RuntimeProviderId::Worker)"),
+            "assemble marks only the worker"
+        );
+        let engine_at = installer
+            .find("pub(super) fn prepare_engine(")
+            .expect("prepare_engine");
+        let engine_end = installer[engine_at..]
+            .find("pub(super) fn prepare_model(")
+            .expect("prepare_model follows prepare_engine")
+            + engine_at;
+        let engine = &installer[engine_at..engine_end];
+        let call_at = engine
+            .find("assemble_filter(")
+            .expect("engine calls assemble_filter");
+        let call = &engine[call_at..];
+        let call = &call[..call.find(")?;").expect("call ends")];
+        assert!(
+            call.contains("false"),
+            "the engine plan is not a worker: {call}"
+        );
+        assert!(
+            !call.contains("RuntimeProviderId::Worker"),
+            "prepare_engine does not mark a worker: {call}"
+        );
+        let definitions = installer.matches("fn assemble_filter(").count();
+        let mentions = installer.matches("assemble_filter(").count();
+        assert_eq!(definitions, 1);
+        assert_eq!(
+            mentions - definitions,
+            2,
+            "only assemble and prepare_engine build a filter"
+        );
+    }
+
+    /// A credential change inside the private namespace clears
+    /// `PR_SET_PDEATHSIG`. The worker isolation block, including that signal,
+    /// follows the namespace and precedes the owner-death signal.
+    #[test]
+    fn worker_death_signal_follows_the_private_namespace() {
+        let launcher = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/provider/failure_record.rs"),
+        )
+        .unwrap();
+        let child = launcher.split("if pid == 0 {").nth(1).unwrap();
+        let child = child.split("drop(stderr_null);").next().unwrap();
+        let entered = child
+            .find("enter_private_netns(")
+            .expect("the child enters");
+        let armed = child
+            .find("libc::PR_SET_PDEATHSIG")
+            .expect("the child arms");
+        let installed = child
+            .find("preexec_installer::install(")
+            .expect("it installs");
+        assert!(
+            entered < armed && armed < installed,
+            "PR_SET_PDEATHSIG follows the namespace and precedes install"
+        );
+        let worker = child.find("if prepared.worker").expect("worker isolation");
+        let owner = child.find("if owner_death").expect("owner death");
+        assert!(
+            entered < worker && worker < owner && owner < installed,
+            "worker isolation follows the namespace and precedes the owner death signal"
+        );
+    }
+
     #[test]
     fn narrower_declaration_produces_a_narrower_plan() {
         let mut authority = committed_authority("did");

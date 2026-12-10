@@ -194,10 +194,15 @@ fn assemble(
     assemble_filter(
         plan,
         seccomp_program::program(provider, admitted, host_audit_arch()),
+        matches!(provider, RuntimeProviderId::Worker),
     )
 }
 
-fn assemble_filter(plan: landlock_plan::Plan, filter: Vec<[u32; 4]>) -> Result<Prepared, String> {
+fn assemble_filter(
+    plan: landlock_plan::Plan,
+    filter: Vec<[u32; 4]>,
+    worker: bool,
+) -> Result<Prepared, String> {
     // Refuse a NUL path before fork. The child never reads these strings.
     let _paths = plan
         .rules
@@ -215,7 +220,7 @@ fn assemble_filter(plan: landlock_plan::Plan, filter: Vec<[u32; 4]>) -> Result<P
         plan,
         filters,
         fds,
-        worker: matches!(provider, RuntimeProviderId::Worker),
+        worker,
         isolate_netns: None,
     })
 }
@@ -240,6 +245,7 @@ pub(super) fn prepare_engine(
     let mut prepared = assemble_filter(
         plan,
         seccomp_program::engine_program(&admitted, host_audit_arch()),
+        false,
     )?;
     // Abstract Unix sockets belong to a network namespace, and neither Landlock
     // nor the bind rule reaches them. Only the engine may bind and listen.

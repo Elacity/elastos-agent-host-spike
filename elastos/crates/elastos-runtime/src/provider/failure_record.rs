@@ -658,32 +658,6 @@ fn launch(
             }
             write_record_and_exit(pipe[1], &error_record(GROUP_TAG, errno));
         }
-        if prepared.worker {
-            let core = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            if unsafe { libc::chdir(c"/".as_ptr()) } != 0
-                || unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } != 0
-                || unsafe {
-                    libc::prctl(
-                        libc::PR_SET_PDEATHSIG,
-                        libc::SIGKILL as libc::c_ulong,
-                        0 as libc::c_ulong,
-                        0 as libc::c_ulong,
-                        0 as libc::c_ulong,
-                    )
-                } != 0
-            {
-                write_record_and_exit(
-                    pipe[1],
-                    &error_record(WORKER_TAG, unsafe { *libc::__errno_location() }),
-                );
-            }
-            if unsafe { libc::getppid() } != expected_parent {
-                write_record_and_exit(pipe[1], &error_record(WORKER_PARENT_TAG, 0));
-            }
-        }
         spawn_armed_grandchild(&armed_grandchild);
 
         unsafe {
@@ -722,6 +696,32 @@ fn launch(
             ) {
                 Ok(()) => {}
                 Err((tag, errno)) => write_record_and_exit(pipe[1], &error_record(tag, errno)),
+            }
+        }
+        if prepared.worker {
+            let core = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if unsafe { libc::chdir(c"/".as_ptr()) } != 0
+                || unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } != 0
+                || unsafe {
+                    libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGKILL as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    )
+                } != 0
+            {
+                write_record_and_exit(
+                    pipe[1],
+                    &error_record(WORKER_TAG, unsafe { *libc::__errno_location() }),
+                );
+            }
+            if unsafe { libc::getppid() } != expected_parent {
+                write_record_and_exit(pipe[1], &error_record(WORKER_PARENT_TAG, 0));
             }
         }
         if owner_death {
