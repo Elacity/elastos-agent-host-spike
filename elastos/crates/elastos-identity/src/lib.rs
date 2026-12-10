@@ -7,6 +7,9 @@
 //! - **WebAuthn/Passkey** — local user authentication. Credentials encrypted
 //!   with device key via AES-256-GCM.
 
+mod did_key_public;
+pub use did_key_public::{decode_did_key_public, encode_did_key_public, DidKeyError, DidKeyPublic};
+
 pub mod store;
 pub mod webauthn;
 

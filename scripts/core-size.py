@@ -9,8 +9,8 @@ lines hold only comments or lie inside a block comment. Blank lines are blank.
 
   core-size.py                   a short table
   core-size.py --json            {"total", "tests", "comments", "blank", "code"}
-  core-size.py --check           fail (exit 1) when code is above elastos/CORE-BUDGET or 50+ below it
-  core-size.py --report          print that verdict without failing on it
+  core-size.py --check           fail (exit 1) when code is above elastos/CORE-BUDGET, 50+ below it, or rustfmt::skip is above elastos/FMT-SKIP-BUDGET
+  core-size.py --report          print those verdicts without failing on them
   --base R                       with either, also show the change since the merge base of R and HEAD
 CORE_BUDGET_MODE=advisory turns a failed --check verdict into a ::warning:: annotation and a line in
 $GITHUB_STEP_SUMMARY, exiting 0; enforce (the default) exits 1. A construct the counter will not
@@ -33,6 +33,7 @@ except ImportError:  # before Python 3.11 the strict reader alone decides
 
 ROOT = Path(__file__).resolve().parent.parent
 CRATE, BUDGET = "elastos/crates/elastos-runtime", "elastos/CORE-BUDGET"
+ELASTOS, FMT_SKIP_BUDGET = "elastos", "elastos/FMT-SKIP-BUDGET"
 SLACK = 50  # the budget may sit at most this far above the code; further, the check fails
 MODES = ("enforce", "advisory")  # CORE_BUDGET_MODE: whether a failed budget verdict fails --check
 READ_NAMES = {"include", "mod", "cfg", "cfg_attr", "path", "test", "all", "any", "not", "macro_rules"}
@@ -491,11 +492,104 @@ def ref_files(root, ref):
             for path in filter(None, listed.split("\0"))}
 
 
-def read_budget(text):
+def read_budget(text, path=BUDGET):
     values = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     if len(values) != 1 or not values[0].isdigit():
-        raise Refusal(f"{BUDGET} must hold exactly one integer line besides # comments")
+        raise Refusal(f"{path} must hold exactly one integer line besides # comments")
     return int(values[0])
+
+
+def count_file_fmt_skips(text):
+    """Count unmarked #[rustfmt::skip] and #![rustfmt::skip] attributes in one Rust file.
+    A pure comment line containing 'fmt-skip: table' directly above excuses one skip."""
+    if "rustfmt" not in text or "skip" not in text:
+        return 0
+    tokens, starts = lex(text)
+    raw_lines = text.split("\n")
+    code = [t for t in tokens if t[1] != "comment"]
+    code_lines, comment_lines = {t[0] for t in code}, {t[0] for t in tokens if t[1] == "comment"}
+    vals, tok_lines = [t[2] for t in code] + [""] * 4, [t[0] for t in code]
+    used_markers, total, k = set(), 0, 0
+    while k < len(code):
+        open_ = k + 1 + (vals[k + 1] == "!")
+        if vals[k] == "#" and vals[open_] == "[":
+            close = closer(vals, open_)
+            matches = [j for j in range(open_ + 1, min(close, len(code)) - 3)
+                       if [v[2:] if v.startswith("r#") else v for v in vals[j:j + 4]] == ["rustfmt", ":", ":", "skip"]]
+            for idx, j in enumerate(matches):
+                prev = (tok_lines[k] if idx == 0 else tok_lines[j]) - 1
+                if (prev >= 0 and prev not in used_markers and prev not in code_lines and starts[prev] != "string"
+                        and (prev in comment_lines or starts[prev] == "comment") and "fmt-skip: table" in raw_lines[prev]):
+                    used_markers.add(prev)
+                else:
+                    total += 1
+            k = close + 1
+        else:
+            k += 1
+    return total
+
+
+def fmt_skip_counts(root):
+    """{repo-relative path: unmarked rustfmt::skip count} for elastos/**/*.rs, excluding target dirs."""
+    listed = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ELASTOS)
+    counts = {}
+    for path in sorted(set(filter(None, listed.split("\0")))):
+        if path.endswith(".rs") and "target" not in path.split("/")[:-1] and (root / path).is_file():
+            found = count_file_fmt_skips((root / path).read_text(encoding="utf-8", errors="replace"))
+            if found:
+                counts[path] = found
+    return counts
+
+
+def fmt_skip_growth(root, current, point):
+    """[(path, old, new)] for files in current whose unmarked skip count grew against a git baseline."""
+    candidates = [point] if point else []
+    if not point:
+        if os.environ.get("GITHUB_BASE_REF"):
+            try:
+                candidates.append(git(root, "merge-base", f"origin/{os.environ['GITHUB_BASE_REF']}", "HEAD").strip())
+            except subprocess.CalledProcessError:
+                pass
+        candidates.extend(["HEAD", "HEAD~1"])
+    for ref in candidates:
+        try:
+            commit = git(root, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+            existing = set(filter(None, git(root, "ls-tree", "-r", "-z", "--name-only", commit, "--", ELASTOS).split("\0")))
+        except subprocess.CalledProcessError:
+            continue
+        grew = []
+        for path, new in sorted(current.items()):
+            old = count_file_fmt_skips(git(root, "show", f"{commit}:{path}")) if path in existing else 0
+            if new > old:
+                grew.append((path, old, new))
+        if grew or point:
+            return grew
+    return []
+
+
+def check_fmt_skip(root, point=None):
+    """Return (failed, note) for unmarked rustfmt::skip uses under elastos/ against FMT_SKIP_BUDGET."""
+    budget_file = root / FMT_SKIP_BUDGET
+    if not budget_file.is_file():
+        raise Refusal(f"{FMT_SKIP_BUDGET} is missing")
+    budget = read_budget(budget_file.read_text(encoding="utf-8", errors="replace"), FMT_SKIP_BUDGET)
+    counts = fmt_skip_counts(root)
+    total = sum(counts.values())
+    if total > budget:
+        grew = fmt_skip_growth(root, counts, point)
+        if grew:
+            files = ", ".join(f"{p} ({old} -> {new})" for p, old, new in grew)
+            where = f"Files that grew: {files}."
+        else:
+            files = ", ".join(f"{p} ({c})" for p, c in sorted(counts.items()))
+            where = f"Files with unmarked skips: {files}."
+        return True, (f"FAIL: rustfmt::skip count is {total}, above the budget of {budget} in {FMT_SKIP_BUDGET}."
+                      f" {where} Remove them, or mark a data table with a comment containing 'fmt-skip: table'"
+                      " on the line directly above.")
+    if total < budget:
+        return False, (f"OK: rustfmt::skip count is {total}, below the budget of {budget} in {FMT_SKIP_BUDGET}:"
+                       f" lower {FMT_SKIP_BUDGET} to {total} in this change.")
+    return False, f"OK: rustfmt::skip count is {total}, at the budget of {budget} in {FMT_SKIP_BUDGET}."
 
 
 def table(totals):
@@ -504,10 +598,10 @@ def table(totals):
 
 
 def check(root, totals, base):
-    """Print the verdict against the budget and, with base, the change since base. Return the exit
-    status and the failing verdict, or None when the core is within its budget."""
+    """Print the verdicts against the budgets and, with base, the change since base. Return the exit
+    status and the failing verdict, or None when every budget passes."""
     code, budget = totals["code"], read_budget((root / BUDGET).read_text())
-    notes = []
+    notes, point = [], None
     if base:
         try:
             point = git(root, "merge-base", base, "HEAD").strip()
@@ -522,23 +616,30 @@ def check(root, totals, base):
                      f" ({before} -> {code}).")
         notes.append(f"{BUDGET}: " + ("absent at the base" if old is None else "unchanged" if old == budget
                                       else f"changed {old} -> {budget} ({budget - old:+d})") + ".")
-    failed = code > budget or budget - code > SLACK
+    failures = []
     if code > budget:
         notes.append(f"FAIL: core code is {code} lines, above the budget of {budget} in {BUDGET}. Move code out"
                      f" of the core, or raise {BUDGET} in this change so reviewers see it.")
+        failures.append(notes[-1])
     elif budget - code > SLACK:  # a ratchet: room freed in the core cannot be spent again
         notes.append(f"FAIL: core code is {code} lines, {budget - code} below the budget of {budget}:"
                      f" lower {BUDGET} to {code} in this change.")
+        failures.append(notes[-1])
     else:
         notes.append(f"OK: core code is {code} lines, within the budget of {budget} in {BUDGET}.")
+    fmt_failed, fmt_note = check_fmt_skip(root, point)
+    notes.append(fmt_note)
+    if fmt_failed:
+        failures.append(fmt_note)
     print("".join(f"\n- {note}" for note in notes))
-    return (1, notes[-1]) if failed else (0, None)
+    return (1, "; ".join(failures)) if failures else (0, None)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--json", action="store_true", help="print the totals as JSON")
-    parser.add_argument("--check", action="store_true", help=f"fail when code is above {BUDGET}")
+    parser.add_argument("--check", action="store_true",
+                        help=f"fail when code or rustfmt::skip exceeds {BUDGET} / {FMT_SKIP_BUDGET}")
     parser.add_argument("--report", action="store_true", help="print the --check verdict without failing on it")
     parser.add_argument("--base", metavar="REF", help="with --check or --report, show the change since this ref")
     parser.add_argument("--root", type=Path, default=ROOT, help=argparse.SUPPRESS)

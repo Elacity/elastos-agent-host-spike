@@ -167,20 +167,6 @@ pub(crate) fn read_without_migration_for_update(
     }
 }
 
-/// The installed signed components, before their support is admitted. Repair of a
-/// missing catalogue or a mismatched component trusts only these bytes. Launch
-/// selects the generation-authorized host-start reader.
-pub(crate) fn read_signed_components(
-    data: &Path,
-    binary: &Path,
-    source: &TrustedSource,
-    repair_version: bool,
-    for_host_start: bool,
-) -> Result<Vec<u8>> {
-    read_signed_release(data, binary, source, repair_version, for_host_start)
-        .map(|(_, components)| components)
-}
-
 /// The installed signed release envelope bytes and the components it binds.
 /// Host starts admit only the update controller's claimed generation while a journal is pending.
 pub(crate) fn read_signed_release(

@@ -73,6 +73,7 @@ impl RouteHome {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: dir.path().join("cache"),
             data_dir: dir.path().to_path_buf(),

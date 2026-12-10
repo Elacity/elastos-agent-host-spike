@@ -116,11 +116,12 @@ pub(crate) const CANNOT_READ: &str = "agent file cannot be read";
 pub(crate) const DOES_NOT_PARSE: &str = "agent file does not parse";
 pub(crate) const CANNOT_WRITE: &str = "agent file cannot be written";
 pub(crate) const SIGN_IN_CANNOT_READ: &str = "sign-in file cannot be read";
-const LOCK_NOT_FREE: &str = "agent file lock is not free";
+pub(crate) const LOCK_NOT_FREE: &str = "agent file lock is not free";
 #[cfg(unix)]
 pub(crate) const HEAL_LOCK_WAIT: Duration = Duration::from_millis(200);
 /// Charge, spend, and standing checks wait this long for the agent file lock.
 pub(crate) const CHARGE_LOCK_WAIT: Duration = Duration::from_secs(2);
+const RECHECK_LOCK_WAIT: Duration = Duration::from_millis(100);
 pub(crate) const NO_OWNER: &str = "agent record names no owner";
 const NOT_OUR_FORM: &str = "agent file holds a field or value this Runtime does not write";
 const UNKNOWN_SCHEMA: &str = "agent file schema is unknown";
@@ -587,7 +588,6 @@ static AGENT_WRITE: crate::auth_state_files::HomeMutexes = OnceLock::new();
 
 thread_local! {
     static AGENT_FILE_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
-    static CHARGE_LOCK_WAITED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn agent_file_lock_held() -> bool {
@@ -665,32 +665,6 @@ impl Drop for WriteLock {
     }
 }
 
-fn charge_lock_already_waited() -> bool {
-    CHARGE_LOCK_WAITED.with(Cell::get)
-}
-
-/// After the outside lock wait, a later take on this thread retries briefly.
-#[must_use]
-pub(crate) struct ChargeLockWaited;
-
-impl ChargeLockWaited {
-    fn idle() -> Self {
-        Self
-    }
-
-    #[cfg(unix)]
-    fn arm() -> Self {
-        CHARGE_LOCK_WAITED.with(|flag| flag.set(true));
-        Self
-    }
-}
-
-impl Drop for ChargeLockWaited {
-    fn drop(&mut self) {
-        CHARGE_LOCK_WAITED.with(|flag| flag.set(false));
-    }
-}
-
 /// Takes the agent lock for a writer of the agents file. The flock wait
 /// finishes before this process's agent mutex.
 fn lock_for_write(data_dir: &Path, wait: Option<Duration>) -> anyhow::Result<WriteLock> {
@@ -735,8 +709,9 @@ fn lock_the_agents_file(path: &Path, wait: Option<Duration>) -> anyhow::Result<F
     use std::os::unix::fs::MetadataExt;
     use std::time::Instant;
     let deadline = wait.map(|wait| Instant::now() + wait);
-    for _ in 0..AGENT_LOCK_IDENTITY_TRIES {
-        if deadline.is_some_and(|end| Instant::now() >= end) {
+    for attempt in 0..AGENT_LOCK_IDENTITY_TRIES {
+        // A zero wait still makes one immediate, identity-checked attempt.
+        if attempt != 0 && deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(Named(LOCK_NOT_FREE).into());
         }
         let file = open_agent_lock_file(path)?;
@@ -811,11 +786,6 @@ fn acquire_agent_lock_for(
     if let Some(parent) = path.parent() {
         crate::auth_state_files::ensure_regular_auth_parent(data_dir, parent)?;
     }
-    // The 2s wait ran outside the mutex. Retry briefly so another caller can leave the lock.
-    let wait = match (charge_lock_already_waited(), wait) {
-        (true, Some(_)) => Some(Duration::from_millis(500)),
-        (_, kept) => kept,
-    };
     let file = lock_the_agents_file(&path, wait)?;
     let temporary_lock = if absent && !create_when_absent {
         Some(path)
@@ -1157,13 +1127,22 @@ fn agent_of<'a>(
 
 /// Takes the agent file lock for at most [`CHARGE_LOCK_WAIT`] and releases it.
 /// This does not take the process mutex, so the wait cannot pin the file lock
-/// while another caller holds that mutex. The budget mutex is still free.
-pub(crate) fn wait_agent_file_lock(data_dir: &Path) -> Result<ChargeLockWaited, &'static str> {
+/// while another caller holds that mutex. The Home record mutex is still free.
+pub(crate) fn wait_agent_file_lock(data_dir: &Path) -> Result<(), &'static str> {
+    probe_agent_file_lock(data_dir, CHARGE_LOCK_WAIT)
+}
+
+pub(crate) fn try_agent_file_lock(data_dir: &Path) -> Result<(), &'static str> {
+    probe_agent_file_lock(data_dir, RECHECK_LOCK_WAIT)
+}
+
+fn probe_agent_file_lock(data_dir: &Path, wait: Duration) -> Result<(), &'static str> {
     if !build_allows_for_home(data_dir) {
-        return Ok(ChargeLockWaited::idle());
+        return Ok(());
     }
     #[cfg(not(unix))]
     {
+        let _ = wait;
         return Err(WINDOWS_AGENT_FILE);
     }
     #[cfg(unix)]
@@ -1174,10 +1153,9 @@ pub(crate) fn wait_agent_file_lock(data_dir: &Path) -> Result<ChargeLockWaited, 
             crate::auth_state_files::ensure_regular_auth_parent(data_dir, parent)
                 .map_err(|err| reason_of(&err))?;
         }
-        let lock =
-            lock_the_agents_file(&path, Some(CHARGE_LOCK_WAIT)).map_err(|err| reason_of(&err))?;
+        let lock = lock_the_agents_file(&path, Some(wait)).map_err(|err| reason_of(&err))?;
         release_probe_lock(&records, &path, lock);
-        Ok(ChargeLockWaited::arm())
+        Ok(())
     }
 }
 
@@ -1407,6 +1385,8 @@ fn write(
         return Ok(());
     }
     if operation == Operation::Charge {
+        #[cfg(all(test, unix))]
+        crate::model_budget::pause_charge_write_for_test();
         let bytes = serde_json::to_vec_pretty(after)?;
         let digest = hex::encode(Sha256::digest(&bytes));
         let total = after
@@ -1832,6 +1812,7 @@ fn create_in_any_build(
             proof_binding: binding,
             display_name: request.display_name.clone(),
             initial_profile_display_name: None,
+            passkey_added_from: None,
             role: RuntimePrincipalRole::Guest,
             localhost_root: root,
             kind: PrincipalKind::Agent,
@@ -2501,15 +2482,35 @@ pub(crate) fn set_owner_demoted_hook(hook: fn(&Path, &str)) {
         .unwrap_or_else(|err| err.into_inner()) = Some(hook);
 }
 
-/// Demote one admin passkey, then stop that owner's agents when this call
-/// is not the HTTP route. The route holds `OwnerDemotedHold` and stops them
-/// itself, so this notification stays quiet there.
+/// Demote one admin passkey with no approval step, then stop that owner's
+/// agents. Tests only: in the built server the one demote is the HTTP route,
+/// through `demote_passkey_and_stop_owner_approved` below.
+#[cfg(test)]
 pub(crate) fn demote_passkey_and_stop_owner(
     data_dir: &Path,
     proof_binding_id: &str,
     updated_at: u64,
 ) -> anyhow::Result<crate::auth::PrincipalRecord> {
     let demoted = crate::auth::demote_passkey_to_guest(data_dir, proof_binding_id, updated_at)?;
+    notify_owner_demoted(data_dir, &demoted.principal_id);
+    Ok(demoted)
+}
+
+/// The same demote with the caller's approval checked inside the one auth
+/// write (a wallet session's fresh passkey, for one). The HTTP route uses
+/// this; the approval runs before the role changes.
+pub(crate) fn demote_passkey_and_stop_owner_approved(
+    data_dir: &Path,
+    proof_binding_id: &str,
+    updated_at: u64,
+    approve: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<crate::auth::PrincipalRecord> {
+    let demoted = crate::auth::demote_passkey_to_guest_approved(
+        data_dir,
+        proof_binding_id,
+        updated_at,
+        approve,
+    )?;
     notify_owner_demoted(data_dir, &demoted.principal_id);
     Ok(demoted)
 }

@@ -18,45 +18,20 @@ use super::{rights::AdmittedRights, rights_table::RuntimeProviderId};
 ))]
 const HEAD: &[&str] = &["(version 1)", "(deny default)", "(deny network*)"];
 
-/// Runtime-owned model launch inputs. Each numbered socket is a bound literal;
-/// the later caller supplies the canonical paths before starting the child.
-#[cfg(all(not(elastos_unsupported_os_check), any(target_os = "macos", test)))]
-fn model_inputs() -> Vec<String> {
-    // Lab-only X1 layout: 19 ancestors and 64 reserved socket slots. The
-    // installer must derive these bounds from its verified launch inputs.
-    // X2 is process-fork; proposal rows 2, 4 and 5 cover the fixed inputs.
-    let fixed = [
-        "(allow process-fork)",
-        r#"(allow file-read* (literal (param "MODEL")))"#,
-        r#"(allow file-read* (literal "/dev/urandom"))"#,
-        r#"(allow file-read* file-write-data (literal "/dev/null"))"#,
-        r#"(allow process-exec (literal (param "ENGINE")))"#,
-        r#"(allow file-read* (subpath (param "ENGINE_BUNDLE")))"#,
-        r#"(allow file-read* (subpath "/usr/lib"))"#,
-    ];
-    let mut forms: Vec<String> = fixed.into_iter().map(str::to_string).collect();
-    // macOS probe X1: 19 measured canonical ancestors, each a bound literal.
-    for index in 0..19 {
-        forms.push(format!(
-            "(allow file-read-metadata (literal (param \"MODEL_ANCESTOR_{index}\")))"
-        ));
-    }
-    // Probe X3 is network-bind; proposal rows 6 and 7 cover the other paths.
-    for slot in 0..64 {
-        for (op, param) in [
-            ("network-outbound", "BROKER_SOCKET"),
-            ("file-read-metadata", "ENGINE_SOCKET"),
-            ("file-write*", "ENGINE_SOCKET"),
-            ("network-bind", "ENGINE_SOCKET"),
-        ] {
-            forms.push(format!("(allow {op} (literal (param \"{param}_{slot}\")))"));
-        }
-    }
-    // Proposal row 5: the guard signals only its engine child.
-    forms.push("(allow signal (target children))".to_string());
-    forms
+/// The watcher owns process lifetime only; the child installs its admitted profile.
+#[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
+pub(super) fn render_watch_profile(watcher: &std::path::Path) -> Result<String, String> {
+    let watcher = watcher
+        .to_str()
+        .filter(|path| !path.contains(['"', '\\', '\n', '\r']))
+        .ok_or("child watcher refused: unrepresentable executable path")?;
+    // Birth lookup targets the child; the lifetime handshake uses inherited pipes.
+    // FIFO access leaves regular files and network access under the default deny.
+    Ok(format!("{}\n(allow process-info-pidinfo (target children))\n(allow file-read-data file-write-data (vnode-type FIFO))\n(allow signal (target children))\n(allow file-read* (literal \"{watcher}\") (subpath \"/usr/lib\") (subpath \"/System/Library\"))\n(allow file-read-data (literal \"/\"))\n(allow sysctl-read)\n", HEAD.join("\n")))
 }
 
+/// Runtime-owned model launch inputs. Each numbered socket is a bound literal;
+/// the later caller supplies the canonical paths before starting the child.
 /// Render `rows` and the macOS process-start baseline in profile order.
 #[cfg(all(not(elastos_unsupported_os_check), any(target_os = "macos", test)))]
 pub(super) fn render_macos_profile(
@@ -82,18 +57,13 @@ pub(super) fn render_macos_profile(
         | RuntimeProviderId::Chain => "(allow file-read* (literal \"/\"))",
     });
     forms.push("(allow sysctl-read)");
-    for row in admitted
-        .rows()
-        .iter()
-        .filter(|row| row.id != "bound-executable")
-    {
+    for row in admitted.rows().iter().filter(|row| {
+        row.id != "bound-executable"
+            && !(matches!(provider, RuntimeProviderId::Model) && row.id == "model-gpu")
+    }) {
         forms.extend_from_slice(row.rules);
     }
     let mut rendered = forms.join("\n");
-    if matches!(provider, RuntimeProviderId::Model) {
-        rendered.push('\n');
-        rendered.push_str(&model_inputs().join("\n"));
-    }
     rendered.push('\n');
     rendered
 }
@@ -175,6 +145,27 @@ pub(super) fn render_path_allow_profile(
 mod tests {
     #[cfg(not(elastos_unsupported_os_check))]
     use super::*;
+
+    #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
+    #[test]
+    fn watcher_profile_owns_lifetime_without_process_creation() {
+        let profile = render_watch_profile(std::path::Path::new("/checked/runtime")).unwrap();
+        assert!(!profile.contains("process-fork"));
+        assert!(!profile.contains("process-exec"));
+        assert!(profile.contains("(allow signal (target children))"));
+        assert!(profile.contains("(vnode-type FIFO)"));
+    }
+
+    #[cfg(not(elastos_unsupported_os_check))]
+    #[test]
+    fn model_template_has_no_engine_inputs() {
+        let admitted = super::super::rights::admit_committed(RuntimeProviderId::Model);
+        let actual = render_macos_profile(RuntimeProviderId::Model, &admitted);
+        assert_eq!(actual, include_str!("tests/model-provider-slice1.sb"));
+        assert!(!actual.contains("BROKER_SOCKET_"));
+        assert!(!actual.contains("ENGINE_SOCKET_"));
+    }
+
     #[cfg(not(elastos_unsupported_os_check))]
     use std::collections::BTreeSet;
 
@@ -257,26 +248,8 @@ mod tests {
             }
             let shared = BTreeSet::from(["PROVIDER_EXECUTABLE", "STORAGE_PARENT", "STORAGE_ROOT"]);
             if name == "model-provider" {
-                let mut expected = shared.iter().copied().map(str::to_string).collect::<BTreeSet<_>>();
-                expected.extend(["MODEL", "ENGINE", "ENGINE_BUNDLE"].map(str::to_string));
-                for index in 0..19 {
-                    expected.insert(format!("MODEL_ANCESTOR_{index}"));
-                }
-                for slot in 0..64 {
-                    expected.insert(format!("BROKER_SOCKET_{slot}"));
-                    expected.insert(format!("ENGINE_SOCKET_{slot}"));
-                }
-                assert_eq!(
-                    parameters.iter().copied().map(str::to_string).collect::<BTreeSet<_>>(),
-                    expected,
-                    "{name} path parameters"
-                );
-                // The fixed paths and one GPU family regex. Another path fails this equality.
-                assert_eq!(
-                    literals,
-                    BTreeSet::from(["/dev/null", "/dev/urandom", "/usr/lib", r"^/System/Library/Extensions/AGXMetal[A-Za-z0-9_]+\\.bundle(/.*)?$"]),
-                    "{name} fixed paths"
-                );
+                assert_eq!(parameters, shared, "{name} path parameters");
+                assert!(literals.is_empty(), "{name} fixed paths");
             } else {
                 assert_eq!(parameters, shared, "{name} path parameters");
                 assert!(literals.is_empty(), "{name} fixed paths: {literals:?}");

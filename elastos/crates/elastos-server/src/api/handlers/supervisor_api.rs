@@ -252,7 +252,7 @@ fn supervisor_launch_principal_from_input(
         )
     })?;
     headers.insert("x-elastos-home-token", header_value);
-    let principal = crate::api::gateway::require_internal_shell_launch_grant_principal(
+    let (principal, _) = crate::api::gateway::require_internal_shell_launch_grant_principal(
         data_dir,
         &headers,
         &[walked_name],

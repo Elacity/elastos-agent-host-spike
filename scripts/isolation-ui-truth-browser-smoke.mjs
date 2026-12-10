@@ -106,6 +106,9 @@ const server = createServer(async (req, res) => {
       if (url.pathname === "/api/capsules/catalog") { json(catalog()); return; }
       if (url.pathname === "/api/capsules/interfaces") { json({ interfaces: [] }); return; }
       if (url.pathname === "/api/apps/home/state") { json({}); return; }
+      // The Marketplace reads its price tokens on load; this is the route's own
+      // answer when no table is configured.
+      if (url.pathname === "/api/apps/marketplace/pay-tokens") { json({ payTokens: [] }); return; }
       if (url.pathname === "/api/provider/model/offers_list") { json({ offers: [], remote_services: [] }); return; }
       if (url.pathname === "/api/provider/object/list_runtime_custody") {
         json({ schema: "elastos.library.runtime-custody-listings/v1", listings: [], truncated: false }); return;
@@ -130,7 +133,13 @@ try {
   browser = await chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce" });
   const pageErrors = []; page.on("pageerror", error => pageErrors.push(error.message));
-  const frame = () => page.frames().find(f => f !== page.mainFrame());
+  // The page's one app iframe. Name it when it is missing, rather than
+  // failing later on an undefined frame.
+  const frame = () => {
+    const child = page.frames().find(f => f !== page.mainFrame());
+    assert.ok(child, "the fixture page's app frame is attached");
+    return child;
+  };
   // Home ignores a close click on a new window until the window's own close
   // guard expires (capsules/home-gui/browser/shell-windows.js:711 writes
   // data-close-guard-until, :766 compares it with the page clock). Wait for
@@ -196,6 +205,7 @@ try {
   await frame().locator('.window[data-target="library"]').waitFor();
   const libraryApp = () => page.frames().find(f => f.url().includes("/fixture-app?target=library"));
   for (let i = 0; !libraryApp() && i < 50; i++) await page.waitForTimeout(100);
+  assert.ok(libraryApp(), "the Library window's app frame attaches");
   for (const load of ["first load", "reload"]) {
     if (load === "reload") await libraryApp().evaluate(() => location.reload());
     await libraryApp().waitForFunction(() => window.uiPreferences?.some(p => p.theme === "light"), null, { timeout: BROWSER_WAIT_TIMEOUT_MS })
@@ -254,18 +264,21 @@ try {
   for (const id of ["control-centre-focus", "control-centre-sounds", "control-centre-dock", "control-centre-desktop-icons"]) {
     const toggle = frame().locator(`#${id}`); const before = await toggle.getAttribute("aria-checked");
     await toggle.press("Space");
-    await page.waitForTimeout(50);
+    // The toggle answers through Home's preference round trip; wait for its
+    // own aria-checked to change instead of sleeping.
+    await frame().waitForFunction(([toggleId, was]) => document.getElementById(toggleId)?.getAttribute("aria-checked") !== was,
+      [id, before], { timeout: BROWSER_WAIT_TIMEOUT_MS }).catch(() => {});
     assert.notEqual(await toggle.getAttribute("aria-checked"), before, `${id} keyboard effect`);
     await toggle.click();
   }
   for (const option of await frame().locator('#control-centre-theme [data-theme-option]').all()) {
     await option.press("Enter");
-    await page.waitForTimeout(50);
+    await option.and(frame().locator('[aria-checked="true"]')).waitFor({ timeout: BROWSER_WAIT_TIMEOUT_MS }).catch(() => {});
     assert.equal(await option.getAttribute("aria-checked"), "true", "Theme radio takes effect");
   }
   for (const option of await frame().locator('#control-centre-accent [data-accent-option]').all()) {
     await option.click();
-    await page.waitForTimeout(50);
+    await option.and(frame().locator('[aria-checked="true"]')).waitFor({ timeout: BROWSER_WAIT_TIMEOUT_MS }).catch(() => {});
     assert.equal(await option.getAttribute("aria-checked"), "true", "Accent radio takes effect");
   }
   await frame().locator('#control-centre-accent-hex').fill('#123456');

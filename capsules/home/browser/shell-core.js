@@ -58,6 +58,13 @@ export function clearHomeAuthorityToken() {
   homeAuthorityContext = null;
 }
 
+export function getHomeAuthorityToken() { return homeAuthorityToken; }
+
+export function createHomeAuthorityCheck() {
+  const authority = homeAuthorityContext;
+  return () => Boolean(authority && authority === homeAuthorityContext && homeAuthorityToken);
+}
+
 export function hasHomeAuthorityToken() {
   return Boolean(homeAuthorityToken);
 }
@@ -82,7 +89,8 @@ export function createHomeBackgroundImageReader() {
 }
 
 export async function fetchJson(url, init) {
-  const requiresHomeAuthority = url.startsWith("/api/home/publisher-trust/")
+  const requiresHomeAuthority = url.startsWith("/api/apps/home/wallet-connector/")
+    || url.startsWith("/api/home/publisher-trust/")
     || url.startsWith("/api/auth/passkey-step-up/")
     || url === "/api/apps/home/launch"
     || url === "/api/apps/home/active-shell"
@@ -105,11 +113,15 @@ export async function fetchJson(url, init) {
     },
   });
   if (!response.ok) {
+    if ([401,403].includes(response.status) && url !== "/api/auth/sessions/refresh") {
+      window.dispatchEvent(new Event("home:session-check"));
+    }
     const detail = await response.text().catch(() => "");
     const error = new Error(
       `request failed: ${response.status} ${response.statusText}${detail ? ` ${detail}` : ""}`,
     );
     error.status = response.status;
+    error.retryAfter = Number(response.headers?.get("retry-after"));
     throw error;
   }
   return response.json();
