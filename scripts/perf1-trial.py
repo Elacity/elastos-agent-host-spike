@@ -199,7 +199,7 @@ class Census:
         rows = {}
         if not self.linux:
             raw = subprocess.check_output(
-                ["/bin/ps", "-axo", "pid=,ppid=,pgid=,rss=,state=,comm="],
+                ["/bin/ps", "-ww", "-axo", "pid=,ppid=,pgid=,rss=,state=,comm="],
                 timeout=2, stderr=subprocess.DEVNULL, text=True)
             for line in raw.splitlines():
                 fields = line.split(None, 5)
@@ -223,7 +223,10 @@ class Census:
                     continue
                 status = (entry / "status").read_text(errors="replace")
                 memory = dict(re.findall(r"^(VmRSS|VmHWM):\s+(\d+) kB$", status, re.M))
-                name = os.readlink(entry / "exe") if (entry / "exe").exists() else ""
+                try:
+                    name = os.readlink(entry / "exe").removesuffix(" (deleted)")
+                except OSError:
+                    name = ""
                 birth = f"linux:{self.boot}:{fields[19]}"
                 if self.trial_env:
                     # Linux can still recognize a descendant that changed

@@ -223,6 +223,20 @@ class BaselineTest(unittest.TestCase):
         with self.assertRaisesRegex(baseline.Failure, "^missing_provider_result: did-provider$"):
             self.merge()
 
+    def test_started_roles_need_separate_processes(self):
+        results = self.second["startup"]["provider_results"]
+        results["did-provider"] = copy.deepcopy(results["chain-provider"])
+        with self.assertRaisesRegex(baseline.Failure, "^missing_provider_sample: did-provider$"):
+            self.merge()
+
+    def test_home_process_cannot_prove_a_provider_role(self):
+        evidence = self.second["startup"]["provider_results"]["did-provider"]["processes"][0]
+        host = self.second["rss"]["processes"][0]
+        host.update(start_identity="host-birth", samples=[evidence["sample"]])
+        evidence.update(pid=host["pid"], start_identity=host["start_identity"])
+        with self.assertRaisesRegex(baseline.Failure, "^missing_provider_sample: did-provider$"):
+            self.merge()
+
     def test_unknown_state_is_refused_even_with_a_sample(self):
         self.second["startup"]["provider_results"]["did-provider"]["state"] = "unknown"
         with self.assertRaisesRegex(baseline.Failure, "^unknown_provider_state: did-provider$"):

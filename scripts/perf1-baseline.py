@@ -20,7 +20,6 @@ trial_spec = importlib.util.spec_from_file_location("perf1_trial", TRIAL)
 trial = importlib.util.module_from_spec(trial_spec)
 trial_spec.loader.exec_module(trial)
 Failure, require, load_pin = trial.Failure, trial.require, trial.load_pin
-PROVIDERS = trial.PROCESS_ROLES
 LANES = {("Darwin", "arm64"): "aarch64-darwin",
          ("Linux", "aarch64"): "aarch64-linux",
          ("Linux", "x86_64"): "x86_64-linux"}
@@ -75,7 +74,7 @@ def process_rows(receipt, coverage):
     processes = receipt["rss"]["processes"]
     sampled = [p for p in processes if any(number(s[2]) for s in p["samples"])]
     identities = {(p["pid"], p.get("start_identity")): p for p in sampled}
-    roles_by_identity = defaultdict(list)
+    roles_by_identity = {}
     profile_roles = trial.profile_process_roles(receipt["installed"]["components_manifest"])
     roles = set(trial.PROCESS_ROLES) | profile_roles | set(results)
     for role in sorted(roles):
@@ -85,7 +84,6 @@ def process_rows(receipt, coverage):
         reason = result.get("reason")
         row = coverage[role]
         if state == "started":
-            proven = set()
             evidence = result.get("processes")
             error = f"missing_provider_sample: {role}"
             require(isinstance(evidence, list) and evidence, error)
@@ -94,12 +92,12 @@ def process_rows(receipt, coverage):
                         and isinstance(item.get("start_identity"), str) and item["start_identity"], error)
                 key = (item["pid"], item["start_identity"])
                 sample = item.get("sample")
-                require(key in identities and key not in proven and isinstance(sample, list)
+                require(key in identities and key not in roles_by_identity
+                        and identities[key].get("role") is None and isinstance(sample, list)
                         and len(sample) == 4 and number(sample[0]) and sample[1] == "idle"
                         and sample[0] == startup.get("provider_census_s")
                         and number(sample[2]) and sample in identities[key]["samples"], error)
-                proven.add(key)
-                roles_by_identity[key].append(role)
+                roles_by_identity[key] = role
             row["sampled_trials"] += 1
         elif state in ("not_started_by_profile", "lazy_not_running"):
             exclusion = trial.provider_skip(
@@ -118,7 +116,7 @@ def process_rows(receipt, coverage):
     # siblings get separate slots in first-observed order.
     slots = Counter()
     for p in sorted(sampled, key=lambda p: p["samples"][0][0]):
-        role = p.get("role") or " / ".join(sorted(roles_by_identity[p["pid"], p.get("start_identity")]))
+        role = p.get("role") or roles_by_identity.get((p["pid"], p.get("start_identity")))
         if not role:
             role = "unattributed: " + " / ".join(p["names"] or ["unknown"])
         phase = p["phase"]

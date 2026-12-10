@@ -164,6 +164,50 @@ class TrialFailures(unittest.TestCase):
                 self.assertEqual(set(census.snapshot()), {42})
                 birth.assert_called_once_with(42)
 
+    def test_macos_census_attributes_long_checked_provider_path(self):
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(trial.sys, "platform", "darwin"),
+              patch.object(trial.ctypes, "CDLL")):
+            root = Path(folder).resolve()
+            data = root / ("long-trial-" * 12) / "Library/Application Support/elastos"
+            executable = data / "provider-copies/elastos-provider-fixture/provider"
+            executable.parent.mkdir(parents=True)
+            executable.write_bytes(b"provider fixture")
+            manifest = {"external": {"did-provider": {
+                "platforms": {"darwin-arm64": {"checksum": "sha256:" + trial.digest(executable)}}}}}
+            line = f"42 1 42 12 S {executable}"
+            census = trial.Census()
+
+            def ps(cmd, **kwargs):
+                return line if "-ww" in cmd else line[:79]
+
+            with (patch.object(census, "birth", return_value="born"),
+                  patch.object(trial.subprocess, "check_output", side_effect=ps)):
+                rows = census.snapshot()
+            tracker = trial.Processes()
+            tracker.roots[42] = "born"
+            tracker.sample(rows, 1, "idle")
+            trial.attribute_executables(tracker, trial.threading.Lock(), data, root, manifest, "arm64")
+            self.assertEqual(tracker.series[(42, "born")].get("component_candidates"), ["did-provider"])
+
+    def test_linux_census_reads_deleted_executable_link(self):
+        proc_fields = ["S", "1", "42"] + ["0"] * 16 + ["123", "0", "1"]
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            entry = proc / "42"
+            entry.mkdir()
+            (entry / "status").write_text("VmRSS: 5 kB\n")
+            executable = proc / "did-provider"
+            (entry / "exe").symlink_to(f"{executable} (deleted)")
+            boot_id = proc / "boot_id"
+            boot_id.write_text("boot")
+            paths = {"/proc": proc, "/proc/sys/kernel/random/boot_id": boot_id}
+            with (patch.object(trial, "Path", side_effect=paths.__getitem__),
+                  patch.object(trial.sys, "platform", "linux")):
+                census = trial.Census()
+                with patch.object(census, "linux_stat", return_value=proc_fields):
+                    self.assertEqual(census.snapshot()[42].name, str(executable))
+
     def test_provider_exit_after_spawn(self):
         with tempfile.TemporaryDirectory() as folder, \
                 subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE,
