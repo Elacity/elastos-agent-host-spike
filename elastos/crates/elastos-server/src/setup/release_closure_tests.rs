@@ -3193,6 +3193,59 @@ async fn browser_admission_reuses_a_snapshot_until_dependency_or_archive_changes
         .is_err());
 }
 
+/// A same-size edit that keeps file metadata must still be admitted again.
+/// Restoring mtime and copying the new timestamps onto the cache leaves the
+/// signed CID as the only thing that can see the byte change.
+#[tokio::test]
+async fn browser_admission_rereads_when_admitted_bytes_change() {
+    use std::os::unix::fs::FileExt;
+    let root = browser_archive(serde_json::json!([]));
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+    install_row(&home, &admission, "browser", &root, true).await;
+    let admitted = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    let cid = admitted
+        .snapshot
+        .identity
+        .as_ref()
+        .expect("signed admission")
+        .bundle_cid
+        .clone();
+    assert!(!cid.is_empty());
+    drop(admitted);
+
+    let page = home.data.join("capsules/browser/payload.bin");
+    let original = fs::read(&page).unwrap();
+    let before = fs::metadata(&page).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&page).unwrap();
+    file.write_at(&[original[0] ^ 1], 0).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap()))
+        .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(fs::metadata(&page).unwrap().len(), before.len());
+    assert!(align_browser_admission_metadata_for_test(
+        &home.data, "browser"
+    ));
+    let error = match admit_browser_capsule_folder(&home.data, "browser").await {
+        Ok(_) => panic!("changed bytes were admitted"),
+        Err(error) => error,
+    };
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("bundle_cid_mismatch") || text.contains("bundle_release_bytes"),
+        "{text}"
+    );
+
+    fs::write(&page, original).unwrap();
+    let repaired = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    assert_eq!(repaired.snapshot.identity.as_ref().unwrap().bundle_cid, cid);
+}
+
 pub(crate) async fn install_row(
     home: &crate::installed_release::tests::Fixture,
     admission: &crate::capsule_record::Admission,

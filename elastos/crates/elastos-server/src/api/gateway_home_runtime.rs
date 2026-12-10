@@ -1168,7 +1168,7 @@ async fn ensure_home_target_package(
     if !required && !crate::setup::capsule_component_has_release_identity(data_dir, target) {
         return crate::setup::verify_installed_launch_closure(data_dir, target)
             .await
-            .map_err(|err| crate::setup::CapsuleAdmissionRefused(err).into());
+            .map_err(crate::setup::capsule_admission_error);
     }
 
     crate::setup::ensure_capsule_component_for_home_launch(data_dir, target)

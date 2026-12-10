@@ -104,7 +104,7 @@ struct ReaderHome {
 /// Home-7: the Marketplace app signed in, its own store empty of the item.
 async fn reader_home() -> ReaderHome {
     let dir = tempfile::tempdir().unwrap();
-    seed_test_browser_capsules(dir.path());
+    seed_source_browser_capsules(dir.path());
     let content = Arc::new(HolderServesContent::default());
     let registry = Arc::new(ProviderRegistry::new());
     registry

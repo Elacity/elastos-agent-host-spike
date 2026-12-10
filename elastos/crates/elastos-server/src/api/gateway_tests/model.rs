@@ -51,7 +51,7 @@ async fn model_test_state(
     cache_dir: &std::path::Path,
     provider: RecordingModelProvider,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("model", Arc::new(provider))
@@ -1604,7 +1604,7 @@ async fn scripted_model_state(
     cache_dir: &std::path::Path,
     provider: ScriptedModelProvider,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("model", Arc::new(provider))

@@ -170,10 +170,10 @@ fn write_test_provider_capsule(
     .unwrap();
 }
 
-fn seed_test_browser_capsules(data_dir: &std::path::Path) {
-    // General gateway fixtures are mutable source trees. Release-launch tests
-    // seal their final capsule bytes separately with signed records.
-    std::fs::create_dir_all(data_dir).unwrap();
+/// The caller's opt-in to a mutable source Home. Seeding capsule bytes does
+/// not set it. An existing config is left alone so a test that wrote one
+/// keeps that file.
+fn opt_in_source_dev_mode(data_dir: &std::path::Path) {
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -186,6 +186,16 @@ fn seed_test_browser_capsules(data_dir: &std::path::Path) {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => panic!("create source Home configuration: {error}"),
     }
+}
+
+fn seed_source_browser_capsules(data_dir: &std::path::Path) {
+    seed_test_browser_capsules(data_dir);
+    opt_in_source_dev_mode(data_dir);
+}
+
+fn seed_test_browser_capsules(data_dir: &std::path::Path) {
+    // Capsule bytes only. The caller opts into source mode separately.
+    std::fs::create_dir_all(data_dir).unwrap();
     write_test_browser_capsule(
         data_dir,
         HOME_CAPSULE_ID,

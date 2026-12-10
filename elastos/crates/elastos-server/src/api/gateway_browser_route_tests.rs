@@ -4596,7 +4596,7 @@ async fn browser_wallet_read_timeout_test_state(
     wallet_provider: Arc<dyn Provider>,
     chain_provider: Arc<dyn Provider>,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("wallet", wallet_provider)
@@ -8649,7 +8649,7 @@ async fn test_browser_net_provider_fails_closed_without_adapter_provider() {
     let authority = passkey_authority(dir.path());
     let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
     let system_token = app_token_for_authority(dir.path(), SYSTEM_CAPSULE_ID, &authority);
-    seed_test_browser_capsules(dir.path());
+    seed_source_browser_capsules(dir.path());
     let app = gateway_router(GatewayState {
         provider_registry: Some(Arc::new(ProviderRegistry::new())),
         collaboration_chat_product_port: None,
@@ -11499,7 +11499,7 @@ async fn internet_stop_barrier(before: bool) {
     let inbox = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
     let inbox_revoke = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
     let mut state = internet_test_state(dir.path());
-    seed_test_browser_capsules(dir.path());
+    seed_source_browser_capsules(dir.path());
     install_browser_home_fixture(dir.path());
     let registry = Arc::new(ProviderRegistry::new());
     registry

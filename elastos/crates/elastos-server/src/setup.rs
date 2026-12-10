@@ -1832,6 +1832,17 @@ impl std::error::Error for CapsuleAdmissionRefused {
     }
 }
 
+/// Admission failures stay a named refusal, except a pre-records Home.
+/// Callers match `UpdateRequired` on the error they receive. Wrapping that
+/// type would hide it: `anyhow`'s downcast sees the outer error only.
+pub(crate) fn capsule_admission_error(err: anyhow::Error) -> anyhow::Error {
+    if err.is::<crate::capsule_record::UpdateRequired>() {
+        err
+    } else {
+        CapsuleAdmissionRefused(err).into()
+    }
+}
+
 pub(crate) async fn ensure_capsule_component_for_home_launch(
     data_dir: &Path,
     name: &str,
@@ -1847,7 +1858,7 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         Err(_) => {
             verify_installed_launch_closure(data_dir, name)
                 .await
-                .map_err(CapsuleAdmissionRefused)?;
+                .map_err(capsule_admission_error)?;
             return Ok(CapsuleComponentEnsure {
                 name: name.to_string(),
                 status: "skipped".to_string(),
@@ -1864,7 +1875,7 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     let Some(component) = manifest.external.get(name) else {
         verify_installed_launch_closure(data_dir, name)
             .await
-            .map_err(CapsuleAdmissionRefused)?;
+            .map_err(capsule_admission_error)?;
         return Ok(CapsuleComponentEnsure {
             name: name.to_string(),
             status: "skipped".to_string(),
@@ -1887,7 +1898,7 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     if matches!(install_state, InstallState::Installed) {
         verify_installed_launch_closure(data_dir, name)
             .await
-            .map_err(CapsuleAdmissionRefused)?;
+            .map_err(capsule_admission_error)?;
         if name == "browser" {
             browser_config::ensure_host_components(
                 data_dir,
@@ -1905,7 +1916,7 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     }
 
     let admitted = admit_installed_components(data_dir, FirstPartyCarrierContext::Runtime)
-        .map_err(CapsuleAdmissionRefused)?;
+        .map_err(capsule_admission_error)?;
 
     validate_capsule_package_identity(name, manifest.capsules.get(name), platform_info)?;
     if platform_info.strategy.as_deref() == Some("source-build") {
@@ -1927,7 +1938,7 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     );
 
     let row = admitted_row(data_dir, admitted.as_ref(), &manifest, name, platform_info)
-        .map_err(CapsuleAdmissionRefused)?;
+        .map_err(capsule_admission_error)?;
     let dest = data_dir.join(install_path);
     download_component(data_dir, &row, &dest, FirstPartyCarrierContext::Runtime).await?;
     write_cache_metadata(&manifest, Some(platform_info), &platform, name, &dest)?;
@@ -1936,7 +1947,7 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     // record, the same comparison an already-installed launch makes.
     verify_installed_launch_closure(data_dir, name)
         .await
-        .map_err(CapsuleAdmissionRefused)?;
+        .map_err(capsule_admission_error)?;
     drop(admitted);
 
     let installed_manifest = dest.join("capsule.json");
@@ -6613,6 +6624,16 @@ impl BrowserCapsuleAdmission {
                                 == expected,
                         "asset changed while reading"
                     );
+                    let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+                    let admitted = self
+                        .snapshot
+                        .digests
+                        .get(&path)
+                        .context("admitted asset has no content identity")?;
+                    anyhow::ensure!(
+                        digest == *admitted,
+                        "asset bytes differ from the admitted content"
+                    );
                     bytes
                 } else {
                     fs::read(path)?
@@ -6633,31 +6654,152 @@ impl BrowserCapsuleAdmission {
     }
 }
 
+/// The signed record this admission verified, bound to the bytes it read.
+#[cfg(unix)]
+struct VerifiedContentIdentity {
+    bundle_cid: String,
+    record_digest: [u8; 32],
+    binding: [u8; 32],
+}
+
+#[cfg(unix)]
+fn content_binding(
+    bundle_cid: &str,
+    record_digest: &[u8; 32],
+    digests: &HashMap<PathBuf, [u8; 32]>,
+) -> [u8; 32] {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(bundle_cid.as_bytes());
+    hasher.update([0]);
+    hasher.update(record_digest);
+    let mut paths: Vec<&PathBuf> = digests.keys().collect();
+    paths.sort();
+    for path in paths {
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        hasher.update([0]);
+        if let Some(digest) = digests.get(path) {
+            hasher.update(digest);
+        }
+    }
+    hasher.finalize().into()
+}
+
+#[cfg(unix)]
+fn content_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "content identity is not a file");
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[cfg(unix)]
+fn directory_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path)? {
+        names.push(entry?.file_name());
+    }
+    names.sort();
+    let mut hasher = sha2::Sha256::new();
+    for name in names {
+        hasher.update(name.as_encoded_bytes());
+        hasher.update([0]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[cfg(unix)]
+fn captured_digest(path: &Path) -> anyhow::Result<Option<[u8; 32]>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(content_digest(path)?)),
+        Ok(meta) if meta.is_dir() => Ok(Some(directory_digest(path)?)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[cfg(unix)]
 #[derive(Default)]
 struct BrowserAdmissionSnapshot {
     release: Option<(PathBuf, catalogue_release_cache::ReleaseKey)>,
+    identity: Option<VerifiedContentIdentity>,
     paths: HashMap<PathBuf, Option<catalogue_release_cache::FileState>>,
+    /// Content of each captured file, and the names in each captured directory.
+    digests: HashMap<PathBuf, [u8; 32]>,
 }
 
 #[cfg(unix)]
 impl BrowserAdmissionSnapshot {
     fn capture(&mut self, path: &Path) -> anyhow::Result<()> {
-        if !self.paths.contains_key(path) {
-            let state = catalogue_release_cache::file_state(path)
-                .context("browser admission input is unreadable or a symbolic link")?;
-            self.paths.insert(path.to_path_buf(), state);
+        if self.paths.contains_key(path) {
+            return Ok(());
         }
+        let state = catalogue_release_cache::file_state(path)
+            .context("browser admission input is unreadable or a symbolic link")?;
+        if let Some(digest) = captured_digest(path)? {
+            self.digests.insert(path.to_path_buf(), digest);
+        }
+        self.paths.insert(path.to_path_buf(), state);
         Ok(())
     }
 
-    fn is_current(&self) -> bool {
+    fn seal(&mut self, bundle_cid: String, record_digest: [u8; 32]) {
+        let binding = content_binding(&bundle_cid, &record_digest, &self.digests);
+        self.identity = Some(VerifiedContentIdentity {
+            bundle_cid,
+            record_digest,
+            binding,
+        });
+    }
+
+    fn metadata_current(&self) -> bool {
+        let files_match = self
+            .paths
+            .iter()
+            .all(|(path, state)| catalogue_release_cache::file_state(path).as_ref() == Some(state));
         self.release
             .as_ref()
             .is_none_or(|(_, key)| key.is_current())
-            && self.paths.iter().all(|(path, state)| {
-                catalogue_release_cache::file_state(path).as_ref() == Some(state)
-            })
+            && files_match
+    }
+
+    fn digests_match(&self) -> bool {
+        self.digests.iter().all(|(path, expected)| {
+            matches!(captured_digest(path), Ok(Some(digest)) if digest == *expected)
+        })
+    }
+
+    /// Reuse only while the bytes still match the CID `admit_capsule` verified.
+    /// Metadata alone is not that identity: a same-size edit can keep it.
+    fn is_current(&self) -> bool {
+        if !self.metadata_current() || !self.digests_match() {
+            return false;
+        }
+        match (&self.release, &self.identity) {
+            (None, None) => true,
+            (Some(_), Some(identity)) => {
+                !identity.bundle_cid.is_empty()
+                    && identity.binding
+                        == content_binding(
+                            &identity.bundle_cid,
+                            &identity.record_digest,
+                            &self.digests,
+                        )
+            }
+            _ => false,
+        }
     }
 
     fn tree(&mut self, root: PathBuf, budget: &mut usize) -> anyhow::Result<()> {
@@ -6742,31 +6884,73 @@ impl BrowserAdmissionSnapshot {
     }
 }
 
+#[cfg(unix)]
+const BROWSER_ADMISSION_SHARDS: usize = 16;
+#[cfg(unix)]
+const BROWSER_ADMISSION_PER_SHARD: usize = 8;
+#[cfg(unix)]
+type BrowserAdmissionKey = (PathBuf, String);
+#[cfg(unix)]
+type BrowserAdmissionMap = HashMap<BrowserAdmissionKey, std::sync::Arc<BrowserAdmissionSnapshot>>;
+#[cfg(unix)]
+type BrowserAdmissionShard = std::sync::Mutex<BrowserAdmissionMap>;
+#[cfg(unix)]
+type BrowserAdmissionCache = std::sync::LazyLock<[BrowserAdmissionShard; BROWSER_ADMISSION_SHARDS]>;
+#[cfg(unix)]
+static BROWSER_ADMISSION_CACHE: BrowserAdmissionCache =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| std::sync::Mutex::default()));
+
+#[cfg(unix)]
+fn browser_admission_shard(key: &BrowserAdmissionKey) -> usize {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    key.hash(&mut hash);
+    hash.finish() as usize % BROWSER_ADMISSION_SHARDS
+}
+
+/// Copy live metadata onto a cached admission and leave its content digests.
+/// Tests use this to show a same-size edit is refused when timestamps match.
+#[cfg(all(test, unix))]
+pub(crate) fn align_browser_admission_metadata_for_test(data_dir: &Path, app: &str) -> bool {
+    let Ok(data) = fs::canonicalize(data_dir) else {
+        return false;
+    };
+    let key = (data, app.to_owned());
+    let Ok(mut cache) = BROWSER_ADMISSION_CACHE[browser_admission_shard(&key)].lock() else {
+        return false;
+    };
+    let Some(snapshot) = cache.get_mut(&key) else {
+        return false;
+    };
+    let Some(snapshot) = std::sync::Arc::get_mut(snapshot) else {
+        return false;
+    };
+    for (path, state) in snapshot.paths.iter_mut() {
+        if let Some(live) = catalogue_release_cache::file_state(path) {
+            *state = live;
+        }
+    }
+    true
+}
+
 /// Admit the folder shared by the page, scripts and declared asset routes.
 /// Cache only stable, successful admissions. A shard lock coalesces concurrent
 /// requests for one app without putting filesystem work on the async executor.
+/// A hit is valid only while the admitted bytes still match the signed CID.
 pub(crate) async fn admit_browser_capsule_folder(
     data_dir: &Path,
     app: &str,
 ) -> anyhow::Result<BrowserCapsuleAdmission> {
     #[cfg(unix)]
     {
-        use std::sync::{Arc, Mutex};
-        type Entries = HashMap<(PathBuf, String), Arc<BrowserAdmissionSnapshot>>;
-        const SHARDS: usize = 16;
-        const PER_SHARD: usize = 8;
-        static CACHE: std::sync::LazyLock<[Mutex<Entries>; SHARDS]> =
-            std::sync::LazyLock::new(|| std::array::from_fn(|_| Mutex::default()));
+        use std::sync::Arc;
         let data = data_dir.to_path_buf();
         let app = app.to_owned();
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            use std::hash::{DefaultHasher, Hash, Hasher};
             let data = fs::canonicalize(data)?;
             let key = (data.clone(), app.clone());
-            let mut hash = DefaultHasher::new();
-            key.hash(&mut hash);
-            let mut cache = CACHE[hash.finish() as usize % SHARDS]
+            let mut cache = BROWSER_ADMISSION_CACHE[browser_admission_shard(&key)]
                 .lock()
                 .map_err(|_| anyhow::anyhow!("browser admission cache unavailable"))?;
             if let Some(snapshot) = cache.get(&key).filter(|snapshot| snapshot.is_current()) {
@@ -6792,6 +6976,10 @@ pub(crate) async fn admit_browser_capsule_folder(
                 let pins = installed_launch_release_pins(&data)?
                     .ok_or_else(missing_trusted_source_error)?;
                 let row = pins.resolve(&app, false)?;
+                let record = pins.record(&row)?;
+                let bundle_cid = record.bundle_cid.clone();
+                let record_digest: [u8; 32] =
+                    sha2::Sha256::digest(serde_json::to_vec(record)?.as_slice()).into();
                 let folder = data.join(
                     row.info()
                         .install_path
@@ -6801,13 +6989,14 @@ pub(crate) async fn admit_browser_capsule_folder(
                 snapshot.release = Some((folder, release));
                 snapshot.closure(&data, &app, &pins)?;
                 runtime.block_on(judge_installed_closure(&data, &row, &pins))?;
+                snapshot.seal(bundle_cid, record_digest);
             } else if !source_home_dev_mode(&data) {
                 return Err(missing_trusted_source_error());
             }
             anyhow::ensure!(snapshot.is_current(), "browser admission inputs changed");
             let snapshot = Arc::new(snapshot);
             if snapshot.release.is_some() {
-                if cache.len() >= PER_SHARD {
+                if cache.len() >= BROWSER_ADMISSION_PER_SHARD {
                     cache.clear();
                 }
                 cache.insert(key, Arc::clone(&snapshot));

@@ -216,7 +216,20 @@ fn granted_browser_internet(data: &std::path::Path) -> Arc<BrowserInternetServic
 }
 
 fn test_state(cache_dir: &std::path::Path) -> GatewayState {
+    gateway_state_from_seed(cache_dir, true)
+}
+
+/// Publisher-trust proves a refused approval writes no config. That caller
+/// does not opt the Home into source mode.
+fn test_state_without_source_mode(cache_dir: &std::path::Path) -> GatewayState {
+    gateway_state_from_seed(cache_dir, false)
+}
+
+fn gateway_state_from_seed(cache_dir: &std::path::Path, source_mode: bool) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
+    if source_mode {
+        opt_in_source_dev_mode(cache_dir);
+    }
     GatewayState {
         provider_registry: None,
         collaboration_chat_product_port: None,
@@ -513,7 +526,7 @@ async fn direct_delivery_profile_preflight_keeps_the_released_header_names_and_a
 }
 
 async fn documents_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     crate::provider_claims::replace_builtin(
         &registry,
@@ -548,7 +561,7 @@ async fn library_test_state_without_content(cache_dir: &std::path::Path) -> Gate
 }
 
 async fn library_external_provider_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("content", Arc::new(MockContentProvider))
@@ -578,7 +591,7 @@ async fn library_external_provider_test_state(cache_dir: &std::path::Path) -> Ga
 }
 
 async fn library_webspace_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider(
@@ -675,7 +688,7 @@ impl Provider for UnmountedWebSpaceProvider {
 }
 
 async fn library_unmounted_operator_webspace_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     crate::provider_claims::replace_builtin(&registry, "test", Arc::new(UnmountedWebSpaceProvider))
         .await
@@ -698,7 +711,7 @@ async fn library_test_state_with_content(
     cache_dir: &std::path::Path,
     with_content: bool,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     if with_content {
         registry
@@ -731,7 +744,7 @@ async fn library_test_state_with_content(
 }
 
 async fn chain_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("chain", Arc::new(MockChainProvider))
@@ -752,7 +765,7 @@ async fn chain_test_state(cache_dir: &std::path::Path) -> GatewayState {
 }
 
 async fn content_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("content", Arc::new(MockContentProvider))
@@ -773,7 +786,7 @@ async fn content_test_state(cache_dir: &std::path::Path) -> GatewayState {
 }
 
 async fn net_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -794,7 +807,7 @@ async fn net_test_state(cache_dir: &std::path::Path) -> GatewayState {
 }
 
 async fn net_exit_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -944,7 +957,7 @@ async fn browser_engine_reconciliation_test_state(
     BrowserCloseCallRecorder,
     BrowserReconciliationCallRecorder,
 ) {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1019,7 +1032,7 @@ async fn browser_engine_retrying_close_test_state(
     } else {
         None
     };
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1078,7 +1091,7 @@ async fn browser_engine_retrying_close_test_state(
 }
 
 async fn browser_engine_policy_blocked_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1130,7 +1143,7 @@ async fn browser_engine_remote_carrier_exit_test_state_with_close_failures(
     close_calls: BrowserCloseCallRecorder,
     close_failures: usize,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1189,7 +1202,7 @@ async fn rejecting_browser_engine_remote_carrier_exit_test_state_with_close_fail
     close_calls: BrowserCloseCallRecorder,
     close_failures: usize,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1235,7 +1248,7 @@ async fn rejecting_browser_engine_remote_carrier_exit_test_state_with_close_fail
 }
 
 async fn malformed_browser_summary_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     install_linux_arm64_browser_setup(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1272,7 +1285,7 @@ async fn browser_engine_attached_test_state_with_relay(
     relay_ipc_path: Option<String>,
     install_image: bool,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     if install_image {
         install_browser_home_fixture(cache_dir);
     }
@@ -1351,7 +1364,7 @@ async fn wallet_test_state_with_shared_provider(
     cache_dir: &std::path::Path,
     provider: Arc<dyn Provider>,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("wallet", provider)
@@ -1403,7 +1416,7 @@ async fn wallet_chain_test_state_with_shared_wallet_provider(
     cache_dir: &std::path::Path,
     wallet_provider: Arc<dyn Provider>,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     // The mock private store here cannot export a CAR, so a mint's public
     // metadata step is stood in; the `public_` creator-tail tests clear it.
     crate::public_metadata_publisher::test_seams::stand_in(cache_dir);

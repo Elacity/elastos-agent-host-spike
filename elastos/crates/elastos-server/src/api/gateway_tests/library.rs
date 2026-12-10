@@ -17035,7 +17035,7 @@ async fn adoption_buyer_with_own_pool(asset: &TwoRuntimeMarketAsset) -> Adoption
 async fn adoption_buyer_on(asset: &TwoRuntimeMarketAsset, pool: BuyerPool<'_>) -> AdoptionBuyer {
     let runtime = tempfile::tempdir().unwrap();
     crate::protected_content_runtime::tests::write_device_key(runtime.path(), 0x5b);
-    seed_test_browser_capsules(runtime.path());
+    seed_source_browser_capsules(runtime.path());
     let content = TwoRuntimeContentProvider::new(0x5b, asset.shared_content.clone());
     let wallet = std::sync::Arc::new(RecordingWalletProvider::new(MockWalletProvider::default()));
     let registry = std::sync::Arc::new(ProviderRegistry::new());

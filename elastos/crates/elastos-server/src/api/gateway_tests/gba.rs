@@ -996,9 +996,14 @@ async fn home_launch_refuses_a_tampered_gba_emulator_dependency_before_a_token()
         .await
         .unwrap();
     let text = String::from_utf8_lossy(&body);
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+    // A tampered dependency is an admission refusal, not a failed upstream.
+    // 502 was the old materialization error. The named 403 is the refusal.
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    let refusal: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(refusal["code"], "capsule_admission_refused");
+    let error = refusal["error"].as_str().unwrap_or("");
     assert!(
-        text.contains("object-provider") && text.contains("installed bytes differ"),
+        error.contains("object-provider") && error.contains("installed bytes differ"),
         "{text}"
     );
 }

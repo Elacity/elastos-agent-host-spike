@@ -1387,6 +1387,18 @@ mod tests {
         let (home, _) = signed_browser_fixture(serde_json::json!([
             {"name":"absent-dependency","kind":"capsule"}
         ]));
+        let error =
+            match crate::setup::admit_browser_capsule_folder(&home.data, "browser-fixture").await {
+                Ok(_) => panic!("unpinned requirement was admitted"),
+                Err(error) => error,
+            };
+        // A missing member is refused by the signed release before a pin code
+        // exists. The empty page and asset responses below are that refusal.
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("absent-dependency is not in the signed release"),
+            "{text}"
+        );
         assert_browser_admission_refusal(&home.data).await;
     }
 
