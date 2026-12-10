@@ -2268,23 +2268,135 @@ async fn r24_launch_checks_cancellation_during_artifact_verification() {
     owner.release(None).await.unwrap();
 }
 
-#[tokio::test]
+// Other engine_owner tests hash at the same time. Only this license carries the
+// marker, so only this admission pauses inside the hash.
+const ADMISSION_HASH_YIELD_MARKER: &[u8] = b"ELASTOS_ADMISSION_HASH_YIELD_PROBE_v1";
+
+struct AdmissionHashPause {
+    worker: std::thread::ThreadId,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+static ADMISSION_HASH_PAUSE: std::sync::Mutex<Option<AdmissionHashPause>> =
+    std::sync::Mutex::new(None);
+
+struct ClearAdmissionHashPause;
+
+impl Drop for ClearAdmissionHashPause {
+    fn drop(&mut self) {
+        if let Ok(mut pause) = ADMISSION_HASH_PAUSE.lock() {
+            *pause = None;
+        }
+    }
+}
+
+fn chunk_has_admission_hash_marker(chunk: &[u8]) -> bool {
+    let marker = ADMISSION_HASH_YIELD_MARKER;
+    chunk.len() >= marker.len() && chunk.windows(marker.len()).any(|window| window == marker)
+}
+
+fn pause_admission_hash_when_marked(chunk: &[u8]) {
+    if !chunk_has_admission_hash_marker(chunk) {
+        return;
+    }
+    let Some(pause) = ADMISSION_HASH_PAUSE
+        .lock()
+        .expect("admission hash pause")
+        .take()
+    else {
+        return;
+    };
+    // Same thread as the current_thread worker: blocking here would stall the
+    // probe. Leave the counter unchanged so the test fails instead of hanging.
+    if std::thread::current().id() == pause.worker {
+        return;
+    }
+    let _ = pause.entered.send(());
+    let _ = pause.release.recv();
+}
+
+fn stamp_admission_hash_marker(config: &mut ProviderConfig) {
+    let engine = std::path::PathBuf::from(
+        config.extra["offers"][0]["adapter"]["engine"]["path"]
+            .as_str()
+            .expect("engine path"),
+    );
+    let bundle = engine.parent().expect("engine bundle");
+    let license = bundle.join("licenses/vendor/LICENSE");
+    let receipt_path = bundle.join(".elastos-engine.json");
+    let engine_bytes = fs::read(&engine).expect("engine");
+    let receipt_bytes = fs::read(&receipt_path).expect("receipt");
+    assert!(
+        !chunk_has_admission_hash_marker(&engine_bytes)
+            && !chunk_has_admission_hash_marker(&receipt_bytes),
+        "yield marker must be unique to the license"
+    );
+    let mut license_bytes = fs::read(&license).expect("license");
+    assert!(
+        license_bytes.len() + ADMISSION_HASH_YIELD_MARKER.len() < 1024 * 1024,
+        "yield marker must sit in one hash chunk"
+    );
+    assert!(!chunk_has_admission_hash_marker(&license_bytes));
+    license_bytes.extend_from_slice(ADMISSION_HASH_YIELD_MARKER);
+    fs::write(&license, &license_bytes).expect("stamp license");
+    let mut receipt: serde_json::Value =
+        serde_json::from_slice(&receipt_bytes).expect("receipt json");
+    let license_digest = format!("sha256:{:x}", Sha256::digest(&license_bytes));
+    let mut stamped = false;
+    for entry in receipt["entries"].as_array_mut().expect("receipt entries") {
+        if entry["path"] == "licenses/vendor/LICENSE" {
+            entry["sha256"] = serde_json::json!(license_digest);
+            stamped = true;
+        }
+    }
+    assert!(stamped, "license receipt entry");
+    fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600)).expect("receipt mode");
+    fs::write(
+        &receipt_path,
+        serde_json::to_vec(&receipt).expect("receipt bytes"),
+    )
+    .expect("write receipt");
+    fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o400)).expect("receipt mode");
+    config.extra["runtime_engine_receipts"]["a"] = serde_json::json!(digest(&receipt_path));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn r24_offer_admission_yields_the_tokio_worker_while_hashing() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    stamp_admission_hash_marker(&mut fixture.config);
     let owner = fixture.owner(authority()).await;
-    let progressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let _clear = ClearAdmissionHashPause;
+    *ADMISSION_HASH_PAUSE.lock().expect("admission hash pause") = Some(AdmissionHashPause {
+        worker: std::thread::current().id(),
+        entered,
+        release: release_rx,
+    });
+    let _hook = elastos_common::local_engine::install_admission_hash_chunk_hook(
+        pause_admission_hash_when_marked,
+    );
+    let progressed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observer = progressed.clone();
-    let task = tokio::spawn(async move {
-        observer.store(true, std::sync::atomic::Ordering::Release);
+    let probe = tokio::spawn(async move {
+        if entered_rx.await.is_ok() {
+            observer.fetch_add(1, std::sync::atomic::Ordering::Release);
+            let _ = release_tx.send(());
+        }
     });
     let mut config = fixture.config.clone();
-    owner.prepare_refresh(&mut config, false).await.unwrap();
-    assert!(
+    owner
+        .prepare_refresh(&mut config, false)
+        .await
+        .expect("admission");
+    probe.await.expect("probe");
+    assert_eq!(
         progressed.load(std::sync::atomic::Ordering::Acquire),
+        1,
         "admission hashing held the Tokio worker"
     );
-    task.await.unwrap();
-    owner.release(None).await.unwrap();
+    owner.release(None).await.expect("release");
 }
 
 #[tokio::test]
