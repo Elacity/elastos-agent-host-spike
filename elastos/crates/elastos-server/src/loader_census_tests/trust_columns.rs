@@ -335,7 +335,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_installed_ipfs_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -375,7 +375,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_content_registry_with_local_ipfs_backend",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -385,7 +385,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_operator_ipfs_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -395,7 +395,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_tunnel_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -463,17 +463,15 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         // Upstream 2.0.2 moved these starts to protected_content_runtime/custody.rs.
-        // Both custody registrations call spawn_custody_provider; neither
-        // checks the binary itself (the boot path's caller does, through
-        // start_custody_provider_at_boot; ProviderPlane::register does not).
+        // Both custody registrations use the same start-time release gate.
         TrustColumn {
             file: "elastos-server/src/protected_content_runtime/custody.rs",
             function: "spawn_custody_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl through start_custody_provider_at_boot; not verified via ProviderPlane::register through register_custody_host_provider"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: "checked_native_provider_with_data_dir(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -481,7 +479,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_protect_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -491,7 +489,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_protected_content_decrypt_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -503,7 +501,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "launch_public_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["provider::ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -1087,7 +1085,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_site_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -1097,7 +1095,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_tunnel_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -1197,7 +1195,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_webspace_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
@@ -1628,19 +1626,9 @@ fn assert_caller_paths(sources: &BTreeMap<String, String>) {
             .into_iter()
             .find(|column| (column.file, column.function) == row)
             .unwrap();
-        let all_checked = paths
-            .iter()
-            .filter(|path| (path.row_file, path.row_function) == row)
-            .all(|path| path.check.is_some());
-        // These caller checks are inputs, not substitutes for admission
-        // performed by the row function itself.
-        assert_eq!(
-            column.trust_root == "components-json-in-data-dir",
-            all_checked,
-            "weakest caller path changed for {}::{}",
-            row.0,
-            row.1
-        );
+        // Caller checks are inputs. Each of these spawn functions admits
+        // against the release even when its caller does not check the path.
+        assert_eq!(column.trust_root, "release-signature");
     }
     for path in paths.iter().filter(|path| path.check.is_some()) {
         let check = path.check.as_ref().unwrap();
@@ -2036,7 +2024,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(classes.get("other"), Some(&47));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
-    assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
+    assert_eq!(roots.get("components-json-in-data-dir"), Some(&1));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
     assert_eq!(
@@ -2045,13 +2033,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&51));
-        assert_eq!(roots.get("release-signature"), Some(&52));
+        assert_eq!(roots.get("none"), Some(&50));
+        assert_eq!(roots.get("release-signature"), Some(&63));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&64));
-        assert_eq!(roots.get("release-signature"), Some(&39));
+        assert_eq!(roots.get("none"), Some(&63));
+        assert_eq!(roots.get("release-signature"), Some(&50));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2060,10 +2048,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("staged-cid"), Some(&8));
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&62));
+    assert_eq!(times.get("at-every-start"), Some(&63));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&49));
+        assert_eq!(times.get("at-every-start"), Some(&50));
         assert_eq!(
             times.get("signed capsule launch verification is unavailable"),
             Some(&3)
@@ -2074,7 +2062,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&51));
+    assert_eq!(times.get("never"), Some(&50));
     #[cfg(not(windows))]
     assert_eq!(to_gate, 30);
     #[cfg(windows)]

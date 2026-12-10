@@ -1014,6 +1014,17 @@ build_platform_independent_provider_capsule_metadata_assets() {
     mkdir -p "$stage_dir" || return
     updates_json='{}'
 
+    # The shell executable and its capsule contract are separate signed rows.
+    local shell_source shell_stage
+    shell_source=$(resolve_capsule_dir shell) || return
+    shell_stage="${TMPDIR}/shell-capsule-contract"
+    mkdir -p "${shell_stage}/shell" || return
+    copy_release_source_file "${shell_source}/capsule.json" "${shell_stage}/shell/capsule.json" || return
+    staged="${stage_dir}/shell-capsule-metadata.tar.gz"
+    create_capsule_tar "$staged" "$shell_stage" shell || return
+    updates_json=$(record_provider_capsule_metadata_asset \
+        "$updates_json" shell "$staged" capsules/shell shell-capsule-metadata.tar.gz shell) || return
+
     providers=$(provider_capsule_names) || return
     while IFS= read -r provider; do
         [[ -n "$provider" ]] || continue

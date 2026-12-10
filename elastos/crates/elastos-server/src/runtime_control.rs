@@ -617,7 +617,9 @@ fn managed_runtime_child_data_dir(child_home: &Path) -> PathBuf {
 /// owning Home keeps the capsule folders and archive cache.
 #[cfg(unix)]
 pub(crate) fn managed_native_capsule_owner<'a>(data: &'a Path, name: &str) -> Option<&'a Path> {
-    if !MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS.contains(&name) {
+    if !MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS.contains(&name)
+        && !MANAGED_RUNTIME_REQUIRED_COMPONENTS.contains(&name)
+    {
         return None;
     }
     let owner = data.ancestors().nth(6)?;

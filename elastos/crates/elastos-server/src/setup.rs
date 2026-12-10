@@ -2449,6 +2449,14 @@ fn installed_component_capsule_metadata_stale_reason(
             name, manifest.name
         ));
     }
+    if name == "shell" && component.provider_runtime.is_none() {
+        // The native shell lives in bin/. Its metadata archive carries the
+        // shell contract, not a second executable or a MicroVM image.
+        if manifest.role != elastos_common::CapsuleRole::Shell {
+            return Some("shell capsule metadata role must be shell".to_string());
+        }
+        return None;
+    }
     if component.provider_runtime.is_none() {
         // Content metadata describes bytes, not a provider or an execution grant.
         if !manifest.active_fields().is_empty() {
@@ -6569,11 +6577,9 @@ pub(crate) fn admit_installed_native_component(
         };
         let folder_node = present(&folder)?;
         let folder_link = folder_node.as_ref().is_some_and(fs::Metadata::is_symlink);
-        if is_release_capsule_member(component, &detect_platform())
-            || path.starts_with(&folder)
-            || folder_link
-            || present(&folder.join("capsule.json"))?.is_some()
-        {
+        // The release chooses capsule membership. A separate registry
+        // installation does not change a signed host executable's authority.
+        if is_release_capsule_member(component, &detect_platform()) {
             let row = pins.resolve(name, false)?;
             let store = if folder_node.is_none() {
                 crate::runtime_control::managed_native_capsule_owner(data_dir, name)
@@ -6584,6 +6590,11 @@ pub(crate) fn admit_installed_native_component(
             return futures_lite::future::block_on(judge_installed_closure(store, &row, &pins))
                 .map(Some);
         }
+        // An executable inside a capsule needs a signed capsule destination.
+        anyhow::ensure!(
+            !path.starts_with(&folder) && !folder_link,
+            "{name} is not in the signed release capsule destinations"
+        );
         pins.resolve(name, true)?;
         Ok(None)
     }

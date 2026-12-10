@@ -149,7 +149,7 @@ class PlatformArtifactExportTest(unittest.TestCase):
     def test_source_provider_metadata_archives_pass_admission(self):
         repo = PUBLISHER.parent.parent
         external = json.loads((repo / "components.json").read_text())["external"]
-        sources = {}
+        sources = {"shell": repo / "elastos/capsules/shell"}
         for name, component in external.items():
             if not isinstance(component.get("provider_runtime"), dict):
                 continue
@@ -175,11 +175,14 @@ class PlatformArtifactExportTest(unittest.TestCase):
                 with self.subTest(provider=name):
                     descriptor = records[name]["capsule_metadata"]["platforms"]["*"]
                     archive_path = Path(root) / "supported-provider-contracts-universal" / descriptor["release_path"]
-                    admission.check_archive(archive_path, name, provider=True)
+                    admission.check_archive(archive_path, name, provider=name != "shell",
+                                            shell_metadata=name == "shell")
                     self.assertEqual(descriptor["checksum"], "sha256:" + hashlib.sha256(archive_path.read_bytes()).hexdigest())
                     self.assertEqual(descriptor["size"], archive_path.stat().st_size)
                     manifest = json.loads((source / "capsule.json").read_text())
-                    members = ["capsule.json"] + [f'{manifest["icon"]}/icon-{size}.png' for size in (32, 64, 128, 256)]
+                    members = ["capsule.json"]
+                    if name != "shell":
+                        members += [f'{manifest["icon"]}/icon-{size}.png' for size in (32, 64, 128, 256)]
                     with tarfile.open(archive_path) as archive:
                         for member in members:
                             self.assertEqual(archive.extractfile(f"{name}/{member}").read(), (source / member).read_bytes())
