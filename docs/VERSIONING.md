@@ -282,16 +282,33 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    a worktree, takes Kubo from the Mac build, checks the public bootstrap against
    the independent delivery approval, copies the seed's
    current `publish-state.json` and runs `scripts/publish-release.sh
-   --prepare-only` in an isolated data directory. It then binds the Community
+   --prepare-only` in an isolated data directory. Before that, build the folder
+   identity helper from this clone:
+
+   ```sh
+   (cd elastos && cargo build --locked -p elastos-bundle-identity --bin bundle-cid)
+   ```
+
+   prepare checks `elastos/target/debug/bundle-cid` and copies its bytes into
+   the private `tools/bundle-cid` path under the version's work directory.
+   This executable copy has one link and owner-only access, including when Cargo
+   hard-links its build output. prepare pins the copy's path and SHA-256 and
+   passes it into the clean worktree as `ELASTOS_BUNDLE_CID_BIN`.
+   Set `ELASTOS_BUNDLE_CID_BIN` to select a reviewed source helper outside this
+   clone. prepare checks its ownership and permissions before creating work.
+   `publish-release.sh` requires the same helper before it attaches CIDs. Prepare then binds the Community
    network: with `RELEASE_COMMUNITY_DIR`, the custodian's pin must equal the
    source pin and name the exact startup-file bytes, network ID and signer set
    the release carries, and the package's own `aarch64-darwin` Runtime must
    accept the file with `elastos collaboration-config verify`; the signer
    refuses a pin whose file, network ID or signer set differ.
-3. **Sign.** `scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL`
-   writes the exact signer policy (with the current `develop` head and the
-   independent approval file's path and SHA-256) and prints the `release-signer.py`
-   command. The installed signer verifies W/tree/ref and that W's
+3. **Sign.** `scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL BUNDLE_CID`
+   writes the exact signer policy (with the current `develop` head, the
+   independent approval file's path and SHA-256, and `bundle_cid` as
+   `{path, sha256}`) and prints the `release-signer.py` command. `BUNDLE_CID`
+   is the helper prepare printed, the same file it passed as
+   `ELASTOS_BUNDLE_CID_BIN`. The signer refuses a policy without that pin, and
+   it refuses to invent a folder CID when the helper file is missing. The installed signer verifies W/tree/ref and that W's
    `release-package.yml` equals `develop`'s, the GitHub-hosted certificate
    identity, event, run and exact proof attempt, then binds each receipt to its
    selected native artifact ID, digest and name suffix and the frozen
@@ -314,20 +331,41 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    first release that carries `collaboration-network-release-v1.json` needs a
    seed Runtime with Community network admission, so run `seed-upgrade` from a
    package that has it before this import; an older seed Runtime's preflight
-   refuses the file before it imports anything. Releases from 0.8.0 list per-capsule records
-   (`capsule_records`, each `elastos.capsule.record/v1` signed under its own
-   domain `elastos.capsule.record.v1`). `release-signer.py` derives one record
-   per released archive from the verified components and signs it; a record
-   names the capsule's bytes and declared version, never the release version,
-   so it stays byte-identical while the capsule is unchanged. Seed Runtimes
-   before 0.8.0 accept these releases and do not check the records; a 0.8.0
-   seed checks each record against its components row. Homes check records when
-   a release lists them; the release after 0.8.0 makes them required.
+   refuses the file before it imports anything. A release lists paired capsule
+   records as described below.
 5. **Pin for CI.** Run `python3 scripts/update-hop-compare.py pin-previous-release`
    and merge the updated `scripts/update-hop-previous-release.json` into `develop`.
    It checks the signed head and release the seed now serves. Every pull
    request's CI update journey then starts from this release, and the next
    `prepare` refuses a source without it.
+
+### Capsule record compatibility
+
+The signed release contains two record lists for the same archives.
+`capsule_records` carries the nine-field `elastos.capsule.record/v1` payloads,
+signed under `elastos.capsule.record.v1`, so older supported Homes can update.
+`capsule_records_v2` carries `elastos.capsule.record/v2` payloads, signed under
+`elastos.capsule.record.v2`, with the installed folder's `bundle_cid`.
+Runtime requires v2 and verifies that v1 equals v2 after removing `bundle_cid`
+and changing the schema. Both lists have the same rows and signer identities.
+The v1 key can be removed after every supported Home is at or above the release
+that introduced the paired lists.
+
+The signer derives both lists from verified components. Records name the
+capsule's declared version and stay byte-identical while its bytes and identity
+stay unchanged. A folder beyond the 64 MiB walk budget or the 174-leaf per-file
+UnixFS limit installs and passes release-closure checks using the archive CID as
+its bundle CID. At launch, Runtime checks the cached archive against the signed
+size and SHA-256. For a raw CID, Runtime compares its digest with that SHA-256.
+For a dag-pb CID, Runtime rebuilds the CID with Kubo's balanced UnixFS layout.
+It uses 256 KiB chunks, up to 174 links per node, and dag-pb leaves for the
+release import's CIDv0. For CIDv1, it checks the raw-leaf and dag-pb leaf profiles.
+Runtime compares the result with the signed bundle CID and refuses other codecs. It compares the installed tree and its receipts with
+the archive, loads the component from the verified archive bytes, and checks
+its release dependencies with the walk budget left after counting the tree. Folders
+within the walk limits still launch through the folder walk. Two empty lists
+describe a release with zero capsule rows. A Home whose release lacks v2 records
+requires an update before capsule admission.
 
 **A final release** (`X.Y.Z`) uses the same steps and is published on
 `stable`; prereleases are published on `canary`. The seed serves one head, and
@@ -348,8 +386,8 @@ copy installed from this source.
 The seed only answers requests. It serves three Carrier ops: `release_head`
 (the signed head), `content_fetch` (any object by CID, from its Kubo pins) and
 `file` (a file by name, for older Homes and for parts without a CID). It keeps
-every published release pinned, so Undo and older Homes keep working. It does
-not push or notify anything. How Homes check and install is in
+every published release pinned, so supported Undo targets and upgrades from
+older Homes stay available. For the update procedure, see
 [INSTALL.md](INSTALL.md#how-updates-reach-your-home).
 
 Upgrading the seed Runtime itself is rare. Use the same independent approval and run the workflow with
@@ -412,6 +450,19 @@ with the URL built from the gateway the Home was installed from and quoted as
 one shell word. Older updaters (alpha.15 and earlier) say the publisher's signed
 release is not valid for this Home.
 
+## Verified executable starts
+
+Before a verified start, Runtime checks the executable bytes against the
+expected digest. Linux executes the open file. macOS checks a private copy
+before executing it. For recovery of an older macOS release, Runtime checks
+and uses the installed executable so the older release sees its installed
+path and mode.
+
+The digest check confirms the bytes that Runtime read. It does not make
+those bytes immutable. On Linux and macOS, another process with the same UID
+can change the bytes that exec reads after the check. Verified starts do not
+provide isolation from other processes that run under the same UID.
+
 ## Withdraw a bad release
 
 A published release cannot be taken back: Homes refuse a lower version unless
@@ -435,6 +486,12 @@ newer good one.
    return to the last good release before N+2 is out with
    `elastos update --rollback-to <last good head CID>` (see
    [Undo an update](INSTALL.md#undo-an-update)). It then updates to N+2 normally.
+   Undo can restore a release that predates v2 capsule records. The current
+   Runtime verifies the signed head and release, the target platform and
+   version, and the artifact digests before it commits the rollback. When you
+   start the restored Runtime, it applies its own capsule admission rules.
+   The current Runtime still requires v2 pins for a capsule launch or a
+   restart claimed by update or recovery.
    Add a comment on #93 when N+2 is published.
 
 The seed keeps N pinned, like every published release; nothing is unpinned.

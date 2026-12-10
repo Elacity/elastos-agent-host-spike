@@ -27,7 +27,15 @@ fn main() {
         std::env::set_var("LINKED_START_CONTROLLER", std::env::current_exe().unwrap());
         fixture_setting(option_env!("ELASTOS_LINKED_FIXTURE_CONTROLLER_TEST"))
     } else if std::env::var("ELASTOS_UPDATE_CONTROLLER_HOST").as_deref() == Ok("1") {
+        std::env::set_var(
+            "RESTART_FIXTURE_EXECUTABLE",
+            std::env::current_exe().unwrap(),
+        );
         std::env::set_var("RESTART_FIXTURE_VERSION", VERSION);
+        std::env::set_var(
+            "RESTART_FIXTURE_ROLE",
+            fixture_setting(option_env!("ELASTOS_LINKED_FIXTURE_ROLE")),
+        );
         // The real binary callback uses a recording opener in its test build.
         // A controller child has home --browser argv; only its owned marker
         // carries suppression, exactly as in the installed product.

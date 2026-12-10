@@ -11,9 +11,7 @@ not permission to add unnamed operations.
 
 The following decisions remain OPEN:
 
-- Short human-friendly numbers mapped to DIDs.
 - Whether call audio and live streams are WebSpace files or separate Carrier operations.
-- Whether typed DID invoke qualifies as a Carrier operation.
 - The provider edge-adapter boundary.
 
 A decision comes before implementation. Each newly required host operation gets
@@ -21,6 +19,33 @@ its own later slice under about 180 changed lines after that decision. Runtime
 enforces the v2 refusal before provider dispatch. Runtime-internal services retain
 their named local owner. New general provider calls, network locators, sockets and routing operations
 are outside the agreed capsule scope.
+
+## Addressing decision (8 December 2026)
+
+Sash and the CTO decided on 8 December 2026 how a Bus call is addressed.
+This closes the two former OPEN items on short numbers and on typed DID invoke.
+
+- A Bus call is addressed to a DID in the general sense: any issuer. Runtime
+  checks the DID's shape only (`did:`, a lowercase method, `:`, an id, at most
+  240 bytes), never its issuer.
+- One built-in carrier resolves the DID through a resolver chosen by the DID method.
+- v3 routes `did:key` only. Any other method is refused as unavailable before
+  any provider effect.
+- The Elastos Number is a later alias layer: a number resolves to a DID, and the
+  DID stays the address.
+- A DID-addressed call is a Carrier operation: the planned `carrier` / `call`
+  below. `providers.invoke` stays for WebSpace files.
+- Resolving a DID grants no authority. The resolver returns a key, and the
+  peer reached is checked against that key before the call proceeds (today's
+  check: `Route::endpoint_matches_peer` in
+  `elastos/crates/elastos-server/src/carrier_peer_route.rs`).
+- Routing addresses never reach the guest.
+  The capsule keeps the DID; grants and audit record it.
+- Agent ids are not Bus addresses in v3. An agent is reached through its
+  Home's DID.
+
+The WIT details (`type did = string`, `identity-context.principal-did`, and the
+refusing stubs for P2-8 and P2-12) are decided in the later slices P3-d and P3-f.
 
 ## Closed inventory
 
@@ -103,3 +128,16 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | mapped | legacy | 2026-12-03 v1 compatibility; Runtime tunnel lifecycle | tunnel | Admin | start stop status ping |
 | mapped | legacy | 2026-12-03 v1 compatibility; inspector provider | inspect | Read | capsules capsule self plan |
 | mapped | legacy | 2026-12-03 v1 compatibility; inspector provider | inspect | Write | submit_agent_plan revoke |
+
+## Planned operations
+
+Planned operations are decided but not shipped. They are not closed-inventory
+rows: neither the WIT nor the resource map carries them yet, and
+`bus_closed_list.rs` fails if one ships while still listed here. When one
+ships, it moves into the table above.
+
+- `carrier` / `call` (class `carrier`, decided 2026-12-08): call a service on
+  the peer named by a DID through the one built-in carrier, as
+  `call(to: did, service, operation, grant, params, body)`, answered in the same
+  shape as `providers.invoke`. Until it ships, v2 guests keep the `peer/*`
+  refusal above.

@@ -112,6 +112,7 @@ name = "bus2-photo-guest"
 version = "0.1.0"
 dependencies = [
  "bs58",
+ "capsule-kit-guest",
  "ed25519-dalek",
  "serde_json",
  "sha2 0.10.9",
@@ -122,6 +123,7 @@ dependencies = [
 name = "bus2-resident-guest"
 version = "0.1.0"
 dependencies = [
+ "capsule-kit-guest",
  "wit-bindgen",
 ]
 
@@ -130,6 +132,13 @@ name = "bus2-start-loop-guest"
 version = "0.1.0"
 dependencies = [
  "wit-bindgen",
+]
+
+[[package]]
+name = "capsule-kit-guest"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

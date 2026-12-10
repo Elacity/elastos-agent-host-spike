@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn module_record_refuses_changed_byte_changed_deps_or_untrusted_creator_did() {
+    fn module_record_refuses_changed_byte_and_changed_dependency_list() {
         accepts_a_signed_record();
         accepts_a_module_with_no_dependencies();
         accepts_the_dependency_cap();
@@ -410,6 +410,27 @@ mod tests {
             verify_module_record(&rewrite(&record, "name", "demo2"), &module, &deps, &trust),
             "bad signature",
         );
+        let (_, other_did) = creator(8);
+        refusal(
+            verify_module_record(
+                &rewrite(&record, "creator_did", &other_did),
+                &module,
+                &deps,
+                &[&did, &other_did],
+            ),
+            "bad signature",
+        );
+        let mut renamed: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        renamed["dependencies"][0]["name"] = "left2".into();
+        refusal(
+            verify_module_record(
+                &serde_json::to_vec(&renamed).unwrap(),
+                &module,
+                &deps,
+                &trust,
+            ),
+            "bad signature",
+        );
         let hash = parsed_string(&record, "module_sha256");
         let mut flipped = hash.into_bytes();
         flipped[0] = if flipped[0] == b'a' { b'b' } else { b'a' };
@@ -590,7 +611,7 @@ mod tests {
     fn signed_component_verifies_and_a_changed_byte_is_refused_by_name() {
         let (key, did) = creator(7);
         let core = b"\0asm\x01\0\0\0";
-        let component = super::super::componentize_core(core, None).unwrap();
+        let component = crate::encode::componentize_core(core, None).unwrap();
         let dep = b"left-bytes".to_vec();
         let deps = [ModuleDependency {
             name: "left",

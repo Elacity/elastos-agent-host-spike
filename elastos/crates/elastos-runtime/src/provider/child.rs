@@ -9,46 +9,115 @@ use elastos_provider_fence::ForkChild;
 use std::os::fd::OwnedFd;
 
 /// Runtime constructs this only after admission and directory checks.
-/// This seam has no model or engine caller in this slice.
+/// Runtime may supply an engine plan in place of the provider storage renderer.
 pub struct ChildSpec<'a> {
+    pub(super) model: Option<&'a super::model_plan::ModelInputs>,
+    pub(super) engine: Option<(
+        &'a elastos_common::ProviderAuthority,
+        &'a super::engine_plan::EngineInputs,
+        &'a super::engine_plan::StagedLibraries,
+    )>,
     pub(super) root: CheckedDirectory<'a>,
     pub(super) provider: RuntimeProviderId,
     pub(super) admitted: AdmittedRights,
     pub(super) executable: CheckedExecutable,
-    #[cfg(any(
-        test,
-        all(
-            not(elastos_unsupported_os_check),
-            any(
-                target_os = "macos",
-                all(
-                    target_os = "linux",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                )
-            )
-        )
-    ))]
     pub(super) args: Vec<std::ffi::CString>,
     pub(super) stdio: ChildStdio,
 }
 
 pub(super) struct Started {
     pub launched: Launched,
+    pub network: super::engine_plan::NetworkIsolation,
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     pub owner: OwnerGuard,
 }
 
 /// The process handle owns termination; its background task owns waitpid.
 pub struct Child {
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    stop_channel: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
     pub process: ForkChild,
+    pub payload_generation: (u32, u64),
+    /// Linux engines start only with a confirmed private network namespace.
+    pub network: super::engine_plan::NetworkIsolation,
     pub to_child: OwnedFd,
     pub from_child: OwnedFd,
 }
 
+impl Child {
+    #[cfg(test)]
+    pub(super) fn with_test_reaper(process: ForkChild, payload_generation: (u32, u64)) -> Self {
+        let null = std::fs::File::open("/dev/null").unwrap();
+        Self {
+            #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+            stop_channel: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            process,
+            payload_generation,
+            network: Default::default(),
+            to_child: null.try_clone().unwrap().into(),
+            from_child: null.into(),
+        }
+    }
+
+    /// The watcher retains its one reap on macOS; Linux signals its owned child.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn request_stop(&self) {
+        #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+        self.stop_channel
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        #[cfg(not(all(target_os = "macos", not(elastos_unsupported_os_check))))]
+        self.process.signal_kill();
+    }
+}
+
+#[cfg(test)]
+thread_local! { pub(in crate::provider) static CHECKED_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+fn note_checked_start() {
+    CHECKED_STARTS.with(|starts| starts.set(starts.get() + 1));
+}
+#[cfg(not(test))]
+fn note_checked_start() {}
+
 pub fn start(spec: ChildSpec<'_>) -> Result<Child, String> {
     tokio::runtime::Handle::try_current()
         .map_err(|_| "child start refused: a Runtime reaper is required")?;
+    if let Some(inputs) = spec.model {
+        inputs.check()?;
+    }
+    if let Some((_, inputs, _)) = spec.engine {
+        super::engine_plan::socket_path(&inputs.bind_dir)?;
+    }
+    note_checked_start();
     let started = os_entry::start_generic_child(spec)?;
+    let network = started.network;
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    let payload_generation = {
+        let (pid, birth) = started
+            .owner
+            .child
+            .ok_or("child start refused: payload generation unavailable")?;
+        (pid.get() as u32, birth)
+    };
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    let stop_channel = started.owner.pipe.clone();
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux"),
+        not(all(target_os = "macos", not(elastos_unsupported_os_check)))
+    ))]
+    let payload_generation = {
+        let pid = started.launched.pid as u32;
+        let Some(birth) = super::local_model_broker::process_birth(pid) else {
+            drop(ForkChild::start_with_guard(started.launched.pid, started));
+            return Err("child start refused: payload generation unavailable".into());
+        };
+        (pid, birth)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let payload_generation = (0, 0);
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(target_os = "linux", target_os = "macos")
@@ -64,7 +133,11 @@ pub fn start(spec: ChildSpec<'_>) -> Result<Child, String> {
     let process = ForkChild::start_with_guard(started.launched.pid, guard)
         .map_err(|error| error.to_string())?;
     Ok(Child {
+        #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+        stop_channel,
         process,
+        payload_generation,
+        network,
         to_child: started.launched.to_child,
         from_child: started.launched.from_child,
     })
@@ -107,6 +180,10 @@ pub(in crate::provider) mod tests {
         },
         path::{Path, PathBuf},
     };
+
+    /// The fence's reap hold is one process-wide slot, so its tests take turns.
+    pub(in crate::provider) static REAP_HOLD_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     #[test]
     fn watch_reexec_fixture() {
@@ -252,15 +329,19 @@ int main(int argc, char **argv) {
     int last = stay ? argc - 1 : argc;
     int extra = 0; struct stat st;
     if (fstat(0, &st) != 0 || !S_ISFIFO(st.st_mode)) _exit(91);
-    for (int fd = 3; fd < 65536; ++fd) if (fstat(fd, &st) == 0) ++extra;
-    char out[2048]; int n = snprintf(out, sizeof out, "%s,%s fds=%d", argv[1], argv[2], extra);
-    for (int i = 3; i < last; ++i) {
-        int fd = open(argv[i], O_RDONLY); int error = errno; char data[16] = {0};
-        int size = fd < 0 ? -1 : (int)read(fd, data, sizeof(data)-1);
-        if (fd >= 0) close(fd);
-        n += snprintf(out+n, sizeof(out)-n, " %s:%s:%d", i == 3 ? "inside" : "outside", size > 0 ? data : "denied", size < 0 ? error : 0);
+    if (stay) {
+        if (write(1, "READY\n", 6) != 6) _exit(92);
+    } else {
+        for (int fd = 3; fd < 65536; ++fd) if (fstat(fd, &st) == 0) ++extra;
+        char out[2048]; int n = snprintf(out, sizeof out, "%s,%s fds=%d", argv[1], argv[2], extra);
+        for (int i = 3; i < last; ++i) {
+            int fd = open(argv[i], O_RDONLY); int error = errno; char data[16] = {0};
+            int size = fd < 0 ? -1 : (int)read(fd, data, sizeof(data)-1);
+            if (fd >= 0) close(fd);
+            n += snprintf(out+n, sizeof(out)-n, " %s:%s:%d", i == 3 ? "inside" : "outside", size > 0 ? data : "denied", size < 0 ? error : 0);
+        }
+        out[n++] = '\n'; write(1, out, n);
     }
-    out[n++] = '\n'; write(1, out, n);
     char byte; while (read(0, &byte, 1) > 0) { if (write(1, &byte, 1) != 1) _exit(92); }
     if (stay) for (;;) poll(0, 0, 1000);
     _exit(0);
@@ -336,6 +417,8 @@ int main(int argc, char **argv) {
                 Sha256::digest(std::fs::read(&self.executable).unwrap())
             );
             ChildSpec {
+                model: None,
+                engine: None,
                 root: CheckedDirectory {
                     path: &self.root,
                     dev: meta.dev(),
@@ -363,28 +446,46 @@ int main(int argc, char **argv) {
         }
     }
 
-    fn line(fd: &OwnedFd) -> String {
-        let mut file = std::fs::File::from(fd.try_clone().unwrap());
-        let mut result = Vec::new();
+    fn poll_readable(fd: i32, deadline: std::time::Instant, label: &str) {
         loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "{label}: hang guard expired");
             let mut poll = libc::pollfd {
-                fd: file.as_raw_fd(),
+                fd,
                 events: libc::POLLIN,
                 revents: 0,
             };
-            assert!(
-                unsafe { libc::poll(&mut poll, 1, 5000) } > 0,
-                "child reply timed out"
-            );
+            let timeout = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let result = unsafe { libc::poll(&mut poll, 1, timeout) };
+            if result > 0 {
+                assert_eq!(poll.revents & libc::POLLNVAL, 0, "{label}: invalid fd");
+                return;
+            }
+            if result < 0 {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted,
+                    "{label}: {error}"
+                );
+            }
+        }
+    }
+
+    fn read_until_line(fd: &OwnedFd, needle: &str, hang_guard: std::time::Duration) -> String {
+        let deadline = std::time::Instant::now() + hang_guard;
+        let mut file = std::fs::File::from(fd.try_clone().unwrap());
+        let mut result = Vec::new();
+        loop {
+            poll_readable(file.as_raw_fd(), deadline, needle);
             let mut byte = [0];
-            assert_eq!(
-                file.read(&mut byte).unwrap(),
-                1,
-                "child exited before reply"
-            );
+            match file.read(&mut byte) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => assert_eq!(result.unwrap(), 1, "child exited before {needle}"),
+            }
             if byte[0] == b'\n' {
                 let text = String::from_utf8(result).unwrap();
-                if let Some(index) = text.find("a,b fds=") {
+                if let Some(index) = text.find(needle) {
                     return text[index..].to_string();
                 }
                 result = Vec::new();
@@ -393,6 +494,15 @@ int main(int argc, char **argv) {
             result.push(byte[0]);
             assert!(result.len() < 4096);
         }
+    }
+
+    fn line(fd: &OwnedFd) -> String {
+        read_until_line(fd, "a,b fds=", std::time::Duration::from_secs(60))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_ready(fd: &OwnedFd) {
+        read_until_line(fd, "READY", std::time::Duration::from_secs(60));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -407,7 +517,7 @@ int main(int argc, char **argv) {
             let mut spec = fixture.spec();
             spec.args.push(CString::new("stay").unwrap());
             let started = os_entry::start_generic_child(spec).unwrap();
-            line(&started.launched.from_child);
+            wait_ready(&started.launched.from_child);
             let watcher = started.launched.pid;
             #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
             let engine = started.owner.child.unwrap().0.get() as u32;
@@ -444,6 +554,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        let stderr = temp.path().join("owner.err");
         let process = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -451,24 +562,33 @@ int main(int argc, char **argv) {
                 "--nocapture",
             ])
             .env("ELASTOS_CHILD_OWNER_ROW", &receipt)
+            .stderr(std::process::Stdio::from(
+                std::fs::File::create(&stderr).unwrap(),
+            ))
             .spawn()
             .unwrap();
         let mut owner = Owner {
             process,
             engine: None,
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let record = loop {
             if let Ok(text) = std::fs::read_to_string(&receipt) {
                 break text;
             }
-            if owner.process.try_wait().unwrap().is_some() {
-                panic!("owner refused before the crash row");
+            if let Some(status) = owner.process.try_wait().unwrap() {
+                panic!(
+                    "owner refused before the crash row: {status}\n{}",
+                    std::fs::read_to_string(&stderr).unwrap()
+                );
             }
             if std::time::Instant::now() >= deadline {
                 owner.process.kill().unwrap();
-                owner.process.wait().unwrap();
-                panic!("owner receipt timed out");
+                let status = owner.process.wait().unwrap();
+                panic!(
+                    "owner receipt hang guard expired: {status}\n{}",
+                    std::fs::read_to_string(&stderr).unwrap()
+                );
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
@@ -565,14 +685,10 @@ int main(int argc, char **argv) {
         let pid = child.process.pid().get();
         let mut writer = std::fs::File::from(child.to_child);
         writer.write_all(b"x").unwrap();
-        let mut poll = libc::pollfd {
-            fd: child.from_child.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert!(
-            unsafe { libc::poll(&mut poll, 1, 5000) } > 0,
-            "stdin echo timed out"
+        poll_readable(
+            child.from_child.as_raw_fd(),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            "stdin echo",
         );
         let mut reader = std::fs::File::from(child.from_child.try_clone().unwrap());
         let mut echo = [0];
@@ -580,7 +696,7 @@ int main(int argc, char **argv) {
         assert_eq!(echo, *b"x");
         drop(writer);
         let status = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(60),
             child.process.status_mut(),
         )
         .await
@@ -600,6 +716,44 @@ int main(int argc, char **argv) {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn model_child_executes_verified_installed_inode() {
+        let mut fixture = Fixture::new();
+        let base = std::fs::canonicalize(fixture.dir.path()).unwrap();
+        std::fs::create_dir(base.join("bin")).unwrap();
+        let installed = base.join("bin/model-provider");
+        std::fs::rename(&fixture.executable, &installed).unwrap();
+        fixture.executable = installed.clone();
+        let config = super::super::bridge::ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"journal_dir":base.join("providers/model-provider/journal")}),
+            ..Default::default()
+        };
+        let inputs = super::super::model_plan::ModelInputs::new(&config, Vec::new()).unwrap();
+        let mut spec = fixture.spec();
+        spec.provider = RuntimeProviderId::Model;
+        spec.admitted = super::super::rights::admit_runtime_grant(RuntimeProviderId::Model);
+        spec.root = inputs.root();
+        spec.model = Some(&inputs);
+        spec.args.push(CString::new("stay").unwrap());
+        let mut child = start(spec).unwrap();
+        wait_ready(&child.from_child);
+        let actual =
+            std::fs::read_link(format!("/proc/{}/exe", child.process.pid().get())).unwrap();
+        child.request_stop();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            child.process.status_mut(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        child.process.mark_reaped();
+        assert_eq!(actual, std::fs::canonicalize(installed).unwrap());
+        assert!(!base.join("provider-copies").exists());
+    }
+
     #[tokio::test]
     async fn changed_digest_and_stale_directory_refuse_before_pid() {
         let fixture = Fixture::new();
@@ -617,7 +771,11 @@ int main(int argc, char **argv) {
         assert!(error.contains("checked directory"), "{error}");
     }
 
-    #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[tokio::test]
     async fn missing_landlock_and_old_abi_refuse_before_launch() {
         let fixture = Fixture::new();
@@ -666,14 +824,10 @@ int main(int argc, char **argv) {
     fn echo(child: &Child) {
         let mut writer = std::fs::File::from(child.to_child.try_clone().unwrap());
         writer.write_all(b"x").unwrap();
-        let mut poll = libc::pollfd {
-            fd: child.from_child.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert!(
-            unsafe { libc::poll(&mut poll, 1, 5000) } > 0,
-            "live child echo timed out"
+        poll_readable(
+            child.from_child.as_raw_fd(),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            "live child echo",
         );
         let mut reader = std::fs::File::from(child.from_child.try_clone().unwrap());
         let mut byte = [0];

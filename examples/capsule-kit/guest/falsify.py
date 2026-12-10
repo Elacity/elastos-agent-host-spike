@@ -8,8 +8,10 @@ once), rebuilds the tests (a mutant that does not compile proves nothing, so
 the run stops), runs every named test, and requires every one to FAIL. The
 file is restored from its saved bytes afterwards, also on error or Ctrl-C.
 The runner is the kit's own (examples/capsule-kit/falsify). The input-list
-cases run in the runner's exact-set mode: the whole test file must fail
-exactly the one test each names, so an undeclared failure cannot hide.
+and resident-loop cases run in the runner's exact-set mode: the whole test
+file must fail exactly the tests each names, so an undeclared failure cannot
+hide. The resident-loop cases break src/v2/resident.rs and are scored by
+tests/v2_resident.rs.
 
 The photo and documents viewers also break this crate's code in their own
 falsify scripts, where their own tests must notice (the image checks, the
@@ -165,8 +167,49 @@ LIST = [
 ]
 
 
+# The Bus v2 resident loop (`v2/resident.rs`), scored by tests/v2_resident.rs
+# in the exact-set mode. The Bus v2 proof's falsify.py breaks the same cleanup
+# call, where its host test must read "cleanup ran 0 time(s)".
+RESIDENT = [
+    ("the loop never runs the cleanup", "v2/resident.rs",
+     "        self.0.cleanup();\n",
+     "",
+     ["stream_close_runs_cleanup_exactly_once_and_returns_within_the_grace_period",
+      "a_handler_error_runs_cleanup_once_and_keeps_the_error",
+      "an_early_return_runs_cleanup_once",
+      "a_loop_dropped_by_the_guest_runs_cleanup_once_whatever_it_was_waiting_for"]),
+    ("the loop awaits after the close", "v2/resident.rs",
+     "    Ok(Ended::Closed)\n",
+     "    std::future::pending::<()>().await;\n    Ok(Ended::Closed)\n",
+     ["stream_close_runs_cleanup_exactly_once_and_returns_within_the_grace_period"]),
+]
+
+RESIDENT_TESTS = ["--test", "v2_resident"]
+
+
 def build():
     kit.cargo_compiles(HERE, ["--lib"])
+
+
+def build_resident():
+    kit.cargo_compiles(HERE, RESIDENT_TESTS)
+
+
+def resident_test_fails(name):
+    return kit.cargo_test_fails(HERE, RESIDENT_TESTS, name)
+
+
+def resident_test_failures():
+    """Every test in tests/v2_resident.rs that fails while a mutant is in place."""
+    result = kit.run(["cargo", "test", "--locked", *RESIDENT_TESTS], HERE)
+    if "test result:" not in result.stdout:
+        print(result.stdout[-3000:], result.stderr[-3000:])
+        raise SystemExit("a falsifier stops the tests")
+    return {
+        match.group(1)
+        for match in (re.match(r"^test (\S+)(?: - should panic)? \.\.\. FAILED$", line) for line in result.stdout.splitlines())
+        if match
+    }
 
 
 def test_fails(name):
@@ -190,12 +233,14 @@ def test_failures():
 def main():
     cases = [(name, HERE / "src" / relative, [(old, new)], tests) for name, relative, old, new, tests in CASES]
     list_cases = [(name, HERE / "src" / relative, [(old, new)], tests) for name, relative, old, new, tests in LIST]
+    resident_cases = [(name, HERE / "src" / relative, [(old, new)], tests) for name, relative, old, new, tests in RESIDENT]
     kit.main(
         [
             (cases, build, test_fails, None, True, test_failures),
             (list_cases, build, test_fails, None, True, test_failures),
+            (resident_cases, build_resident, resident_test_fails, None, True, resident_test_failures),
         ],
-        done=f"all {len(CASES) + len(LIST)} kit guest falsifiers caught",
+        done=f"all {len(CASES) + len(LIST) + len(RESIDENT)} kit guest falsifiers caught",
     )
 
 

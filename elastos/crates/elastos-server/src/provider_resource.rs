@@ -259,7 +259,15 @@ const fn localhost_op(
 const LOCALHOST_OPERATIONS: &[LocalhostOperation] = &[
     localhost_op(
         "read",
-        &["path", "encoding", "offset", "length", "check_revision"],
+        &[
+            "path",
+            "encoding",
+            "offset",
+            "length",
+            "check_revision",
+            "ranged",
+            "if_revision",
+        ],
         &["status", "data"],
         Action::Read,
         LocalhostConsequence::Observe,

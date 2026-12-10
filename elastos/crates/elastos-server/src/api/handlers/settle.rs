@@ -162,7 +162,7 @@ pub async fn settle_and_revoke(
     session_id: &str,
     cause: &str,
 ) -> Result<(), String> {
-    settle_and_revoke_guests(store, manager, data_dir, session_id, cause, None).await
+    settle_and_revoke_guests(store, manager, data_dir, session_id, cause, None, None).await
 }
 
 /// [`settle_and_revoke`], and it tells `guests` that each grant of this session is revoked.
@@ -172,6 +172,7 @@ pub(crate) async fn settle_and_revoke_guests(
     data_dir: Option<&Path>,
     session_id: &str,
     cause: &str,
+    host_state: Option<&elastos_compute::providers::HostState>,
     guests: Option<&elastos_compute::providers::ComponentProvider>,
 ) -> Result<(), String> {
     let reason = format!("instance ended: {cause}");
@@ -211,7 +212,10 @@ pub(crate) async fn settle_and_revoke_guests(
     let mut saved = Vec::new();
     let mut unsaved = None;
     for (request, token) in &grants {
-        crate::api::handlers::capability::tell_v2_grant_revoked(guests, session_id, token).await;
+        crate::api::handlers::capability::tell_v2_grant_revoked(
+            host_state, guests, session_id, token,
+        )
+        .await;
         match manager.revoke(*token.id(), &reason).await {
             Ok(()) => saved.push(*token.id()),
             Err(error) => {
@@ -377,6 +381,7 @@ mod tests {
                 Box::new(ShellPassthroughVerifier),
                 audit,
             )),
+            host_state: None,
             v2_guests: None,
         }
     }

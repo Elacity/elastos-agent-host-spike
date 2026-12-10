@@ -75,48 +75,45 @@ pub unsafe extern "C" fn elastos_module_record_guest_verify(
     }
 }
 
-#[cfg(all(target_arch = "wasm32", not(test)))]
+#[cfg(any(target_arch = "wasm32", test))]
 mod wasm_runtime {
     use core::alloc::{GlobalAlloc, Layout};
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    const HEAP_LEN: usize = 256 * 1024;
-
-    struct Bump;
-
-    // 16-byte aligned so an aligned offset is an aligned address (alignments above 16 are refused).
-    #[repr(align(16))]
-    struct SharedHeap(UnsafeCell<[u8; HEAP_LEN]>);
+    #[repr(C)]
+    struct Bump<const N: usize> {
+        heap: UnsafeCell<[u8; N]>,
+        offset: AtomicUsize,
+    }
 
     // The bump offset is atomic. Each successful allocation owns a disjoint range.
-    unsafe impl Sync for SharedHeap {}
+    unsafe impl<const N: usize> Sync for Bump<N> {}
 
-    static HEAP: SharedHeap = SharedHeap(UnsafeCell::new([0; HEAP_LEN]));
-    static OFFSET: AtomicUsize = AtomicUsize::new(0);
-
-    unsafe impl GlobalAlloc for Bump {
+    unsafe impl<const N: usize> GlobalAlloc for Bump<N> {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let align = layout.align().max(1);
-            if align > 16 {
-                return core::ptr::null_mut();
-            }
+            let base = self.heap.get().cast::<u8>();
+            let align = layout.align();
             let size = layout.size();
-            let mut current = OFFSET.load(Ordering::Relaxed);
+            let mut current = self.offset.load(Ordering::Relaxed);
             loop {
-                let aligned = (current + align - 1) & !(align - 1);
-                let next = aligned.saturating_add(size);
-                if next > HEAP_LEN {
+                let padding = base.wrapping_add(current).align_offset(align);
+                let Some(aligned) = current.checked_add(padding) else {
+                    return core::ptr::null_mut();
+                };
+                let Some(next) = aligned.checked_add(size) else {
+                    return core::ptr::null_mut();
+                };
+                if next > N {
                     return core::ptr::null_mut();
                 }
-                match OFFSET.compare_exchange_weak(
+                match self.offset.compare_exchange_weak(
                     current,
                     next,
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
-                        let base = HEAP.0.get() as *mut u8;
                         return unsafe { base.add(aligned) };
                     }
                     Err(observed) => current = observed,
@@ -127,12 +124,46 @@ mod wasm_runtime {
         unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
     }
 
+    #[cfg(all(target_arch = "wasm32", not(test)))]
     #[global_allocator]
-    static ALLOCATOR: Bump = Bump;
+    static ALLOCATOR: Bump<{ 256 * 1024 }> = Bump {
+        heap: UnsafeCell::new([0; 256 * 1024]),
+        offset: AtomicUsize::new(0),
+    };
 
+    #[cfg(all(target_arch = "wasm32", not(test)))]
     #[panic_handler]
     fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
         core::arch::wasm32::unreachable()
+    }
+
+    #[test]
+    fn bump_aligns_a_misaligned_heap_address() {
+        #[repr(C, align(64))]
+        struct Misaligned {
+            prefix: [u8; core::mem::align_of::<Bump<128>>()],
+            bump: Bump<128>,
+        }
+
+        let holder = Misaligned {
+            prefix: [0; core::mem::align_of::<Bump<128>>()],
+            bump: Bump {
+                heap: UnsafeCell::new([0; 128]),
+                offset: AtomicUsize::new(0),
+            },
+        };
+        let bump = &holder.bump;
+        let base = bump.heap.get().cast::<u8>();
+        let layout = Layout::from_size_align(16, 64).unwrap();
+        assert!(base.align_offset(layout.align()) != 0);
+        let allocated = unsafe { bump.alloc(layout) };
+        assert!(!allocated.is_null());
+        assert!(allocated.align_offset(layout.align()) == 0);
+        assert_eq!(
+            allocated.addr(),
+            base.addr() + base.align_offset(layout.align())
+        );
+        assert!(unsafe { bump.alloc(layout) }.is_null());
     }
 }
 

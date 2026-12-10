@@ -8,9 +8,10 @@
 #       publishes on stable, needs all three platforms, tag vX.Y.Z on the
 #       source, the source on main with main's tree, and that version in
 #       elastos/Cargo.toml. Canary Homes accept the stable head too.
-#   scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL
+#   scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL BUNDLE_CID
 #       Write the exact signer policy for that unsigned input and print the
 #       signing command. SIGNER is the installed release-signer.py copy.
+#       BUNDLE_CID is the private tools/bundle-cid copy printed by prepare.
 #   scripts/release-publish.sh seed VERSION SIGNED_DIR
 #       Print the seed import sequence for that signed set. It uses the seed's
 #       installed Runtime and provider.
@@ -49,6 +50,17 @@ need_seed_data() {
         || die "RELEASE_SEED_DATA must be an absolute path ending in /elastos, because the Runtime reads \$XDG_DATA_HOME/elastos"
 }
 sha() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+# The clean source worktree has no target directory. The helper is the one built
+# in this clone, unless ELASTOS_BUNDLE_CID_BIN names a copy installed outside it.
+bundle_cid_helper() {
+    local helper="${ELASTOS_BUNDLE_CID_BIN:-$ROOT/elastos/target/debug/bundle-cid}" canonical
+    [[ -f "$helper" && ! -L "$helper" && -x "$helper" ]] \
+        || die "bundle CID helper is missing: from this clone run '(cd elastos && cargo build --locked -p elastos-bundle-identity --bin bundle-cid)', or set ELASTOS_BUNDLE_CID_BIN to that executable"
+    canonical=$(realpath "$helper")
+    [[ -n "$canonical" && -f "$canonical" && ! -L "$canonical" && -x "$canonical" ]] \
+        || die "bundle CID helper is missing"
+    printf '%s\n' "$canonical"
+}
 # One shell word in printed commands, whatever the value holds.
 q() { printf '%q' "$1"; }
 artifact_prefix() {
@@ -249,7 +261,7 @@ work_dir() { printf '%s/%s\n' "$WORK_ROOT" "$1"; }
 
 prepare() {
     [[ $# -ge 2 && "$1" =~ ^[1-9][0-9]*$ ]] || die "usage: prepare RUN_ID VERSION [PLATFORM ...]"
-    local run="$1" version="$2" work id digest name commit="" tree="" did state platform input artifact_commit pair="" ci_run approval_json run_attempt artifact_attempt proof_id proof_digest proof_attempt receipts='[]' channel tag='null'
+    local run="$1" version="$2" work id digest name commit="" tree="" did state platform input artifact_commit pair="" ci_run approval_json run_attempt artifact_attempt proof_id proof_digest proof_attempt receipts='[]' channel tag='null' bundle_cid="" bundle_cid_sha="" source_helper=""
     channel=$(release_channel "$version")
     shift 2
     local platforms=("$@") args=() seen=" "
@@ -262,17 +274,24 @@ prepare() {
     [[ "$seen" == *" aarch64-darwin "* ]] || die "operator Mac inputs must include aarch64-darwin"
     [[ "$channel" == canary || ${#platforms[@]} == 3 ]] || die "stable $version needs all three platforms"
     need_env RELEASE_SEED RELEASE_SEED_DATA
+    source_helper=$(bundle_cid_helper)
     local community=()
     if [[ -n "${RELEASE_COMMUNITY_DIR:-}" ]]; then
         [[ -d "$RELEASE_COMMUNITY_DIR" ]] || die "RELEASE_COMMUNITY_DIR is not a directory: $RELEASE_COMMUNITY_DIR"
         community=(--community "$(realpath "$RELEASE_COMMUNITY_DIR")")
     fi
     approval_json=$(provenance approval) || die "independent approval refused"
+    provenance check-bundle-cid --source "$source_helper" || die "bundle CID source helper refused"
     checked_update_pin "$run" "$version" "$(jq -r .source.commit <<< "$approval_json")"
     run_attempt=$(provenance run --run "$run") || die "package producer refused"
     work=$(work_dir "$version")
     [[ ! -e "$work" ]] || die "$work exists; remove it to prepare again"
     mkdir -p "$work/state" "$work/data" "$work/relay-receipts"
+    local staged_helper
+    staged_helper=$(provenance stage-bundle-cid --source "$source_helper" --dest "$work/tools/bundle-cid") \
+        || die "bundle CID helper staging refused"
+    bundle_cid_sha=${staged_helper##* }
+    bundle_cid=${staged_helper% *}
     # Check the delivery identities first: seconds, while the platform inputs below
     # take hours to download (#319).
     curl -fsS --max-time 20 "$ORIGIN/.well-known/elastos/carrier-bootstrap.json?role=publisher" > "$work/bootstrap.json"
@@ -353,10 +372,13 @@ prepare() {
     printf '%s\n' "${platforms[@]}" | jq -Rn --arg run "$run" --arg name "$name" --argjson ci_run "$ci_run" \
         --argjson run_attempt "$run_attempt" --arg approval "$RELEASE_APPROVAL" --arg approval_sha256 "$(jq -r .sha256 <<< "$approval_json")" \
         --argjson receipts "$receipts" --arg channel "$channel" --argjson tag "$tag" \
+        --arg bundle_path "$bundle_cid" --arg bundle_sha "$bundle_cid_sha" \
         '{run: $run, run_attempt: $run_attempt, approval: {path: $approval, sha256: $approval_sha256}, receipts: $receipts,
-          ci_run: $ci_run, input: $name, platforms: [inputs], channel: $channel, tag: $tag}' > "$work/run.json"
+          ci_run: $ci_run, input: $name, platforms: [inputs], channel: $channel, tag: $tag,
+          bundle_cid: {path: $bundle_path, sha256: $bundle_sha}}' > "$work/run.json"
     (cd "$work/source" && env ELASTOS_DATA_DIR="$work/data" ELASTOS_PUBLISH_STATE_DIR="$work/state" \
         ELASTOS_IPFS_KUBO_PATH="$work/kubo/ipfs" \
+        ELASTOS_BUNDLE_CID_BIN="$bundle_cid" \
         ELASTOS_SOURCE_CONNECT_TICKET="$(jq -er .ticket "$work/bootstrap.json")" \
         ELASTOS_PUBLISHER_NODE_ID="$(jq -er .node_id "$work/bootstrap.json")" \
         ELASTOS_PUBLISHER_GATEWAY="$(jq -er .delivery.PUBLISHER_GATEWAY <<< "$approval_json")" \
@@ -371,11 +393,12 @@ prepare() {
         || die "Community network admission refused"
     provenance bind --work "$work" || die "unsigned input differs from approved source/delivery"
     echo "Unsigned input: $work/unsigned (signing-input.json sha256 $(sha "$work/unsigned/signing-input.json"))"
+    echo "Bundle CID helper: $bundle_cid (sha256 $bundle_cid_sha)"
 }
 
 policy() {
-    [[ $# == 4 ]] || die "usage: policy VERSION SIGNER KEY OPENSSL"
-    local work input python signer key openssl develop approval_json approval_sha256 tag
+    [[ $# == 5 ]] || die "usage: policy VERSION SIGNER KEY OPENSSL BUNDLE_CID"
+    local work input python signer key openssl develop approval_json approval_sha256 tag bundle_cid bundle_cid_sha
     work=$(work_dir "$1") input="$(work_dir "$1")/unsigned"
     [[ -f "$input/signing-input.json" ]] || die "prepare $1 first"
     # Bind is prepare's last step; an unbound input means prepare refused or stopped.
@@ -387,8 +410,14 @@ policy() {
     checked_prepared_relay "$work"
     publication_record "$work"
     python=$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')
-    signer=$(realpath "$2") key=$(realpath "$3") openssl=$(realpath "$4")
+    signer=$(realpath "$2") key=$(realpath "$3") openssl=$(realpath "$4") bundle_cid=$(realpath "$5")
     [[ "$signer" == "$2" && "$key" == "$3" ]] || die "SIGNER and KEY must be canonical absolute paths"
+    [[ "$bundle_cid" == "$5" && -f "$bundle_cid" && ! -L "$bundle_cid" && -x "$bundle_cid" ]] \
+        || die "BUNDLE_CID must be a canonical absolute executable"
+    bundle_cid_sha=$(provenance verify-bundle-cid --source "$bundle_cid" --work "$work") \
+        || die "BUNDLE_CID protection refused"
+    [[ "$(jq -r '[.bundle_cid.path, .bundle_cid.sha256] | join(" ")' "$work/run.json")" == "$bundle_cid $bundle_cid_sha" ]] \
+        || die "BUNDLE_CID differs from the helper prepare used"
     develop=$(gh api "repos/$REPO/git/ref/heads/develop" --jq .object.sha)
     tag=$(jq -c .tag "$work/run.json")
     if [[ "$(jq -r .channel "$work/run.json")" == stable ]]; then
@@ -402,7 +431,8 @@ policy() {
         --arg manifest_sha256 "$(sha "$input/signing-input.json")" --arg key "$key" \
         --arg signer "$signer" --arg signer_sha256 "$(sha "$signer")" \
         --arg python "$python" --arg python_sha256 "$(sha "$python")" \
-        --arg openssl "$openssl" --arg openssl_sha256 "$(sha "$openssl")" '
+        --arg openssl "$openssl" --arg openssl_sha256 "$(sha "$openssl")" \
+        --arg bundle_cid "$bundle_cid" --arg bundle_sha "$bundle_cid_sha" '
         $manifest[0] as $m | [$m.files[].size] as $sizes |
         {repository: $repo, commit: $m.source.commit, tree: $m.source.tree,
          version: $m.version, channel: $m.channel,
@@ -410,6 +440,7 @@ policy() {
          approval: {path: $approval, sha256: $approval_sha256},
          tool: {path: $signer, sha256: $signer_sha256}, python: {path: $python, sha256: $python_sha256},
          openssl: {path: $openssl, sha256: $openssl_sha256}, key_path: $key,
+         bundle_cid: {path: $bundle_cid, sha256: $bundle_sha},
          max_file_bytes: ($sizes | max), max_snapshot_bytes: ($sizes | add)}
         + if $tag == null then {develop_oid: $develop} else {tag: $tag.name, tag_oid: $tag.oid} end' > "$work/policy.json"
     echo "Policy: $work/policy.json (sha256 $(sha "$work/policy.json")). Sign, typing the DID when asked:"

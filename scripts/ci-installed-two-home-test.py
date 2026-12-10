@@ -20,6 +20,112 @@ ROOT = Path(__file__).resolve().parent.parent
 JOURNEY = runpy.run_path(str(ROOT / 'scripts/ci-installed-journeys.py'))
 
 
+class TwoHomeHandoffTests(unittest.TestCase):
+    def test_replaced_open_file_still_fails_ownership_check(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "request.json"
+            JOURNEY["private_json"](path, {"id": 1, "action": "stop_b"})
+            fstat = os.fstat
+
+            def replace(fd):
+                JOURNEY["private_json"](path, {"id": 2, "action": "start_b"})
+                self.assertEqual(fstat(fd).st_nlink, 0)
+                return fstat(fd)
+
+            with mock.patch.object(os, "fstat", side_effect=replace):
+                with self.assertRaisesRegex(RuntimeError, "finite journey control ownership differs"):
+                    JOURNEY["private_json"](path)
+
+    def test_two_home_consumes_once_before_action_proof_and_response(self):
+        handle = JOURNEY["handle_two_home_request"]
+        with tempfile.TemporaryDirectory() as temporary:
+            control = Path(temporary)
+            path, response = control / "request.json", control / "response.json"
+            reads, calls = [], []
+            fstat = os.fstat
+
+            def race_on_reread(fd):
+                inode = fstat(fd).st_ino
+                if inode in reads:
+                    JOURNEY["private_json"](path, {"id": 2, "action": "start_b"})
+                reads.append(inode)
+                return fstat(fd)
+
+            def action():
+                self.assertFalse(path.exists())
+                self.assertFalse(response.exists())
+                calls.append("action")
+                return {"ready": True}
+
+            def prove(stage):
+                self.assertFalse(path.exists())
+                self.assertFalse(response.exists())
+                calls.append(stage)
+
+            last = 0
+            # Retain the old inodes so filesystem inode reuse cannot mimic a reread.
+            held = []
+            try:
+                for ident, name in ((1, "stop_b"), (2, "start_b")):
+                    JOURNEY["private_json"](path, {"id": ident, "action": name})
+                    held.append(os.open(path, os.O_RDONLY))
+                    with mock.patch.object(os, "fstat", side_effect=race_on_reread):
+                        last = handle(control, last, {name: action}, {name: name}, prove)
+                        for _ in range(3):
+                            self.assertEqual(handle(control, last, {name: action}, {}, prove), last)
+                    self.assertEqual(last, ident)
+                    self.assertEqual(JOURNEY["private_json"](response),
+                                     {"id": ident, "status": "passed", "ready": True})
+                    response.unlink()
+            finally:
+                for fd in held:
+                    os.close(fd)
+            self.assertEqual(len(reads), 2)
+            self.assertEqual(calls, ["action", "stop_b", "action", "start_b"])
+
+    def test_two_home_rejects_replayed_or_malformed_requests(self):
+        handle = JOURNEY["handle_two_home_request"]
+        # The next id is last + 1. True == 1 and 1.0 == 1, so a bool or a
+        # float is refused only by the int type check when last is 0.
+        cases = (
+            ({"id": 1, "action": "stop_b"}, 1),
+            ({"id": True, "action": "stop_b"}, 1),
+            ({"id": 3, "action": "stop_b"}, 1),
+            ({"id": 2, "action": "unknown"}, 1),
+            ({"id": 2, "action": "stop_b", "extra": True}, 1),
+            ({"id": True, "action": "stop_b"}, 0),
+            ({"id": "1", "action": "stop_b"}, 0),
+            ({"id": 1.0, "action": "stop_b"}, 0),
+            ({"id": None, "action": "stop_b"}, 0),
+        )
+        for value, last in cases:
+            with self.subTest(value=value, last=last), tempfile.TemporaryDirectory() as temporary:
+                control = Path(temporary)
+                JOURNEY["private_json"](control / "request.json", value)
+                action = mock.Mock()
+                with self.assertRaises(AssertionError):
+                    handle(control, last, {"stop_b": action}, {}, mock.Mock())
+                action.assert_not_called()
+                self.assertFalse((control / "response.json").exists())
+
+    def test_two_home_preserves_and_refuses_non_object_requests(self):
+        handle = JOURNEY["handle_two_home_request"]
+        for value in (None, [], 1, "x", True):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary:
+                control = Path(temporary)
+                path = control / "request.json"
+                path.write_text(json.dumps(value))
+                path.chmod(0o600)
+                before = path.lstat()
+                action = mock.Mock()
+                with self.assertRaisesRegex(RuntimeError, "^finite journey control must be an object$"):
+                    handle(control, 0, {"stop_b": action}, {}, mock.Mock())
+                self.assertEqual(path.lstat(), before)
+                self.assertEqual(path.read_text(), json.dumps(value))
+                action.assert_not_called()
+                self.assertFalse((control / "response.json").exists())
+
+
 class TwoHomeReceiptTests(unittest.TestCase):
     def test_delivery_warning_count_covers_only_the_blocked_network_interval(self):
         observe = JOURNEY['observe_delivery_warnings']
@@ -65,7 +171,10 @@ class TwoHomeReceiptTests(unittest.TestCase):
             block = source.split('\n  '+job+':\n', 1)[1].split('\n  source-home-', 1)[0]
             self.assertIn('scripts/ci-installed-journeys.sh two-home-messages', block)
             summary = block.split('name: summarize installed model journey', 1)[1]
-            self.assertIn("CI_TWO_HOME_MESSAGES: 'true'", summary)
+            # The sharded Linux job requires the receipt in every row except core,
+            # which runs no two-Home journey: the two-home shard and the ARM row (all).
+            self.assertIn("CI_TWO_HOME_MESSAGES: 'true'" if job == 'source-home-macos'
+                          else "CI_TWO_HOME_MESSAGES: ${{ matrix.shard != 'core' }}", summary)
             self.assertNotIn('continue-on-error:', block.split('name: installed two-Home Community',1)[1].split('      - name:',1)[0])
 
     def test_matrix_entry_reaches_its_first_external_step_and_cleans_the_fixture(self):
@@ -88,6 +197,89 @@ class TwoHomeReceiptTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0][:2], ['openssl', 'req'])
             self.assertEqual(len(removed), 1)
             self.assertFalse(removed[0].exists())
+
+    def test_matrix_stages_once_before_unshare_and_cleans_after_all_arrangements(self):
+        import shutil
+        import types
+        function = JOURNEY['two_home_message_matrix']
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                checkout, operator = base/'checkout', base/'operator'
+                checkout.mkdir()
+                operator.mkdir()
+                (checkout/'carrier-relay-spki-sha256.txt').write_text('original pin\n')
+                calls, staged = [], []
+                def stage_helper(cleanup, *, parent):
+                    self.assertIn('install', calls)
+                    self.assertNotIn('unshare', calls)
+                    self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
+                    folder = parent/'helper'
+                    folder.mkdir(mode=0o700)
+                    path = folder/'bundle-cid'
+                    path.write_bytes(b'helper')
+                    staged.append(path)
+                    cleanup(shutil.rmtree, folder)
+                    return path
+                module = types.SimpleNamespace(bundle_helper=mock.Mock(side_effect=stage_helper))
+                spec = types.SimpleNamespace(loader=types.SimpleNamespace(exec_module=lambda _: None))
+                importer = types.SimpleNamespace(util=types.SimpleNamespace(
+                    spec_from_file_location=lambda *_: spec, module_from_spec=lambda _: module))
+                helpers = {'require_disk_space':lambda *_: {},
+                           'installed_message_identity':lambda *_: self.identity(),
+                           'two_home_receipt_valid':lambda *_: True}
+                def remove(path):
+                    self.assertFalse(staged[0].exists())
+                    shutil.rmtree(path)
+                helpers['remove_message_fixture'] = remove
+                def run(command, **kwargs):
+                    if command[0] == 'openssl':
+                        Path(command[command.index('-keyout')+1]).write_bytes(b'test key')
+                    elif 'scripts/install-source-home-runtime.py' in command:
+                        calls.append('install')
+                    elif command[0] == 'unshare':
+                        calls.append('unshare')
+                        self.assertTrue(staged[0].is_file())
+                        self.assertEqual(command[-2:], ['--bundle-cid-bin', str(staged[0])])
+                        if fail:
+                            return subprocess.CompletedProcess(command, 1)
+                    return subprocess.CompletedProcess(command, 0)
+                with mock.patch.dict(function.__globals__, {
+                        'runpy':types.SimpleNamespace(run_path=lambda _: helpers), 'importlib':importer,
+                        'certificate_spki_sha256':lambda _: 'a'*64, 'prepare_assets':lambda *_: None,
+                        'stage_runtime_input':lambda *args: args[1],
+                        'require_message_receipt':lambda _: {'relay_selection':'compiled_release_default'}}), \
+                     mock.patch.object(Path, 'cwd', return_value=checkout), \
+                     mock.patch.object(Path, 'home', return_value=operator), \
+                     mock.patch.object(JOURNEY['subprocess'], 'run', side_effect=run), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, 'installed message journey failed: two-nat'):
+                            function([], platform='linux')
+                    else:
+                        function([], platform='linux')
+                module.bundle_helper.assert_called_once()
+                self.assertEqual(calls.count('unshare'), 1 if fail else 4)
+                self.assertFalse(staged[0].exists())
+                self.assertEqual((checkout/'carrier-relay-spki-sha256.txt').read_text(), 'original pin\n')
+
+    def test_two_home_stage_forwards_the_pre_staged_helper(self):
+        function = JOURNEY['two_home_messages']
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base/'home'
+            data = home/'data'
+            data.mkdir(parents=True)
+            build = JOURNEY['InstalledBuild']('home', home, data, home, self.identity())
+            helper = base/'staged/bundle-cid'
+            sign = mock.Mock(side_effect=RuntimeError('stop at signing'))
+            with mock.patch.dict(JOURNEY['sign_fixture_install'].__globals__, {
+                    'require_disk_space':lambda *_: {}, 'fresh_fixture':lambda *_args, **_kw: data,
+                    'installed_message_identity':lambda *_: self.identity(), 'sign_fixture_install':sign,
+                    'finish_message_fixture':lambda *_: None}):
+                with self.assertRaisesRegex(RuntimeError, 'stop at signing'):
+                    function(build, base/'evidence', fixture_root=base/'fixture', bundle_cid_bin=helper)
+            self.assertEqual(sign.call_args.kwargs, {'bundle_cid_bin':helper})
 
     def test_missing_matrix_summary_reports_the_journey_failure(self):
         with tempfile.TemporaryDirectory() as directory:
