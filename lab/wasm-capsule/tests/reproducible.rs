@@ -7,7 +7,9 @@ use common::build::{
     copy_lane_source, lane_dir, run_build, run_build_with_env, sha256_file, spawn_build, TempDir,
     SYSTEM_BASH,
 };
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 #[test]
@@ -101,15 +103,19 @@ const TRAP_WITNESS_ENV: &str = "WC_TRAP_WITNESS";
 /// Every bash this machine can run for `tools/build`: [`SYSTEM_BASH`], then
 /// any other `bash` on `PATH`. The trap-status check runs on each of them.
 fn lab_bashes() -> Vec<PathBuf> {
+    lab_bashes_on(std::env::var_os("PATH").as_deref())
+}
+
+fn lab_bashes_on(path: Option<&OsStr>) -> Vec<PathBuf> {
     let mut bashes = Vec::new();
     let system = PathBuf::from(SYSTEM_BASH);
-    if system.is_file() {
+    if is_executable_file(&system) {
         bashes.push(system);
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
+    if let Some(path) = path {
+        for dir in std::env::split_paths(path) {
             let candidate = dir.join("bash");
-            if candidate.is_file() && !same_bash(&bashes, &candidate) {
+            if is_executable_file(&candidate) && !same_bash(&bashes, &candidate) {
                 bashes.push(candidate);
             }
         }
@@ -119,6 +125,32 @@ fn lab_bashes() -> Vec<PathBuf> {
         "the lab has no bash ({SYSTEM_BASH}, or a bash on PATH)"
     );
     bashes
+}
+
+#[test]
+fn bash_discovery_skips_non_executable_files_and_directories() {
+    let tmp = TempDir::new("bash-discovery");
+    let dirs = ["non-executable", "directory", "executable"].map(|name| tmp.path().join(name));
+    for dir in &dirs {
+        fs::create_dir(dir).expect("create PATH directory");
+    }
+    let [shadow, directory, executable] = dirs.each_ref().map(|dir| dir.join("bash"));
+    fs::write(&shadow, b"").expect("write non-executable bash");
+    fs::set_permissions(&shadow, fs::Permissions::from_mode(0o644)).expect("chmod shadow");
+    fs::create_dir(&directory).expect("create directory named bash");
+    fs::write(&executable, b"#!/bin/sh\nexit 0\n").expect("write executable bash stand-in");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+
+    let path = std::env::join_paths(dirs).expect("join test PATH");
+    let found = lab_bashes_on(Some(&path));
+    assert!(!found.contains(&shadow), "{found:?}");
+    assert!(!found.contains(&directory), "{found:?}");
+    assert!(found.contains(&executable), "{found:?}");
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 /// Whether `candidate` is one of `found`, by canonical path when both resolve.
