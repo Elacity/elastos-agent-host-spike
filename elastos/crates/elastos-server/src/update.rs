@@ -5308,18 +5308,26 @@ mod tests {
     #[tokio::test]
     async fn pre_v2_rollback_checks_archive_records_before_check_or_binary_fetch() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        for records in [
-            serde_json::Value::Null,
-            serde_json::json!([{}]),
-            serde_json::json!([
-                serde_json::from_slice::<serde_json::Value>(&signed_envelope(
-                    9,
-                    serde_json::json!({}),
-                    "elastos.capsule.record.v1"
-                ))
-                .unwrap()
-            ]),
-        ] {
+        let cases =
+            [
+                (
+                    serde_json::Value::Null,
+                    "Release capsule records must be a list",
+                ),
+                (serde_json::json!([{}]), "Capsule record envelope refused"),
+                (
+                    serde_json::json!([serde_json::from_slice::<serde_json::Value>(
+                        &signed_envelope(9, serde_json::json!({}), "elastos.capsule.record.v1")
+                    )
+                    .unwrap()]),
+                    "Capsule record is not signed by an accepted publisher",
+                ),
+                (
+                    serde_json::json!([]),
+                    &crate::capsule_record::UpdateRequired.to_string(),
+                ),
+            ];
+        for (records, expected) in cases {
             for check in [true, false] {
                 let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
                 let before = release_files(&data, &binary);
@@ -5348,8 +5356,9 @@ mod tests {
                     ApplyMode::Normal,
                 )
                 .await;
-                let error = result.expect_err("invalid archive records passed rollback");
+                let error = result.expect_err("pre-v2 release passed rollback");
                 assert!(error.is::<ReleaseRefused>(), "--check={check}: {error:#}");
+                assert_eq!(error.to_string(), expected, "--check={check}");
                 assert_eq!(
                     requests.load(Ordering::SeqCst),
                     0,
@@ -5648,6 +5657,8 @@ mod tests {
                     error.to_string(),
                     crate::capsule_record::UpdateRequired.to_string()
                 );
+            } else if records == "bad v1" {
+                assert_eq!(error.to_string(), "Capsule record envelope refused");
             }
             assert_eq!(release_files(&data, &binary), before, "{records}");
             assert_eq!(
