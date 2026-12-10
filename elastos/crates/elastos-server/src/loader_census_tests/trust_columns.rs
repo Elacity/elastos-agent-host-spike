@@ -603,8 +603,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_local_admitted_mode",
             call: "folder start",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: [".run_s", "igner("].concat(),
             os_path: "",
         },
@@ -613,8 +613,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_local_with_signer",
             call: "folder start",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: [".run_s", "igner("].concat(),
             os_path: "",
         },
@@ -643,8 +643,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_signer",
             call: "provider.load",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: ["provid", "er.load"].concat(),
             os_path: "",
         },
@@ -673,8 +673,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_loaded",
             call: "provider.start",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: ["provide", "r.start"].concat(),
             os_path: "",
         },
@@ -683,8 +683,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_local_with_signer",
             call: "folder start",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: [".run_s", "igner("].concat(),
             os_path: "",
         },
@@ -773,8 +773,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "load_serve_microvm",
             call: "provider.load",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: [".load(capsule_", "dir, manifest)"].concat(),
             os_path: "",
         },
@@ -783,8 +783,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_serve",
             call: "vm_provider.start",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: [".start(", "&handle)"].concat(),
             os_path: "",
         },
@@ -2013,32 +2013,33 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&53));
+        assert_eq!(roots.get("none"), Some(&46));
         assert_eq!(roots.get("release-signature"), Some(&46));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&63));
+        assert_eq!(roots.get("none"), Some(&56));
         assert_eq!(roots.get("release-signature"), Some(&36));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
         Some(&1)
     );
+    assert_eq!(roots.get("signed-capsule-folder"), Some(&7));
     assert_eq!(roots.get("staged-cid"), Some(&8));
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&57));
+    assert_eq!(times.get("at-every-start"), Some(&64));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&47));
+        assert_eq!(times.get("at-every-start"), Some(&54));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&53));
+    assert_eq!(times.get("never"), Some(&46));
     #[cfg(not(windows))]
     assert_eq!(to_gate, 30);
     #[cfg(windows)]
@@ -2051,7 +2052,7 @@ fn slice_4b_vm_image_rows_are_still_unchecked_at_load() {
         .into_iter()
         .filter(|row| row.kind == "VM capsule; image check pending 4b-2")
         .collect();
-    assert_eq!(vm_rows.len(), 4);
+    assert_eq!(vm_rows.len(), 2);
     let columns = columns();
     for row in vm_rows {
         let column = columns

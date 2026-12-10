@@ -180,16 +180,22 @@ pub async fn run_open(uri: String, browser: bool, port: Option<u16>) -> anyhow::
         elastos_server::content::prepare_capsule_from_content_provider(&content_registry, &cid)
             .await?;
     let addr = crate::choose_local_open_addr(port)?;
-    open_capsule_dir(capsule_dir, &addr, browser).await
+    open_capsule_dir(capsule_dir, &addr, browser, cid.parse().ok().as_ref()).await
 }
 
 /// Serves a fetched shared capsule on Runtime storage under the Home.
-async fn open_capsule_dir(capsule_dir: PathBuf, addr: &str, browser: bool) -> anyhow::Result<()> {
+async fn open_capsule_dir(
+    capsule_dir: PathBuf,
+    addr: &str,
+    browser: bool,
+    expected_cid: Option<&elastos_bundle_identity::LabCid>,
+) -> anyhow::Result<()> {
     let data_dir = crate::default_data_dir();
     let _host_lock =
         elastos_server::host_lock::acquire_host_process_lock(&data_dir, "share", addr)?;
-    let runtime = crate::create_runtime(data_dir.join("storage")).await?;
-    crate::serve_web_capsule(runtime, capsule_dir, addr, browser, None).await
+    let runtime = crate::create_folder_runtime(data_dir.join("storage")).await?;
+    let folders = crate::admitted_web_folders(&runtime, &capsule_dir, expected_cid).await?;
+    crate::serve_web_capsule(runtime, folders, addr, browser, None).await
 }
 
 async fn open_release_object_if_applicable(
@@ -301,6 +307,74 @@ fn print_json_field(label: &str, value: Option<&serde_json::Value>) {
 mod tests {
     use crate::home_cmd::{tests::HOME_CMD_ENV_LOCK, ScopedEnvVar};
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetched_folder_refuses_before_open() {
+        let _guard = HOME_CMD_ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let _home = ScopedEnvVar::set("HOME", home.clone());
+        let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", home.join(".local/share"));
+        let store = crate::default_data_dir();
+        let trusted = ed25519_dalek::SigningKey::from_bytes(&[29; 32]);
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(
+            store.join("config.toml"),
+            format!(
+                "trusted_keys = [\"{}\"]\n",
+                hex::encode(trusted.verifying_key().to_bytes())
+            ),
+        )
+        .unwrap();
+        let folder = temp.path().join("fetched");
+        std::fs::create_dir(&folder).unwrap();
+        let mut manifest = serde_json::json!({
+            "schema":"elastos.capsule/v1", "version":"0.1.0", "name":"share-fixture",
+            "role":"content", "type":"data", "entrypoint":"entry"
+        });
+        let mut cid = None;
+        for (plant, code) in [
+            (0, "bundle_walk_no_manifest"),
+            (1, "bundle_unsigned"),
+            (2, "bundle_signature_not_accepted"),
+            (3, "bundle_cid_mismatch"),
+            (4, "bundle_requirement_unpinned"),
+        ] {
+            if plant == 4 {
+                manifest["requires"] = serde_json::json!([{"name":"dep","kind":"capsule"}]);
+            }
+            if plant > 0 {
+                std::fs::write(
+                    folder.join("capsule.json"),
+                    serde_json::to_vec(&manifest).unwrap(),
+                )
+                .unwrap();
+                std::fs::write(folder.join("entry"), b"a").unwrap();
+            }
+            match plant {
+                2 => {
+                    crate::tests::sign_folder(
+                        &store,
+                        &folder,
+                        &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+                    );
+                }
+                3 => {
+                    cid = Some(crate::tests::sign_folder(&store, &folder, &trusted));
+                    std::fs::write(folder.join("entry"), b"b").unwrap();
+                }
+                4 => {
+                    cid = Some(crate::tests::sign_folder(&store, &folder, &trusted));
+                }
+                _ => {}
+            }
+            let error = super::open_capsule_dir(folder.clone(), "127.0.0.1:0", false, cid.as_ref())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(code), "plant {plant}: {error}");
+        }
+    }
+
     /// `elastos open` must fetch the capsule through ipfs-provider first, so
     /// this enters at the step that opens storage, with HOME in a temp dir and
     /// a file where the Home storage directory belongs.
@@ -321,7 +395,7 @@ mod tests {
         let storage = home.join(".local/share/elastos/storage");
         std::fs::create_dir_all(storage.parent().unwrap()).unwrap();
         std::fs::write(&storage, b"not a directory").unwrap();
-        let open = super::open_capsule_dir(temp.path().to_path_buf(), "127.0.0.1:0", false);
+        let open = super::open_capsule_dir(temp.path().to_path_buf(), "127.0.0.1:0", false, None);
         let deadline = std::time::Duration::from_secs(60);
         // A spawned task turns any panic past the storage step into an outcome.
         let outcome = tokio::time::timeout(deadline, tokio::spawn(open)).await;

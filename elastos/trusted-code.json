@@ -9,6 +9,8 @@
     "elastos/crates/elastos-server/src/runtime.rs",
     "elastos/crates/elastos-server/src/supervisor.rs",
     "elastos/crates/elastos-server/src/run_cmd.rs",
+    "elastos/crates/elastos-server/src/serve_cmd.rs",
+    "elastos/crates/elastos-server/src/share_cmd.rs",
     "elastos/crates/elastos-server/src/capsule_cmd.rs",
     "elastos/crates/elastos-server/src/resource_bridge.rs",
     "elastos/crates/elastos-server/src/provider_resource.rs",

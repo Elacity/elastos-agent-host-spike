@@ -442,8 +442,13 @@ async fn admit_capsule_refuses_unsigned_changed_unpinned_and_wrong_publisher_slo
         if expected == "bundle_missing" {
             fs::remove_dir_all(&slot).unwrap();
         }
-        let verdict =
-            admit_capsule((&cid).into(), pins, &row, BUNDLE_WALK_BUDGET, data.path()).await;
+        let verdict = admit_capsule(
+            (&cid).into(),
+            crate::bundle_admission::AdmissionPolicy::Release { pins, row: &row },
+            BUNDLE_WALK_BUDGET,
+            data.path(),
+        )
+        .await;
         if expected == "accepted" {
             verdict.unwrap();
         } else {

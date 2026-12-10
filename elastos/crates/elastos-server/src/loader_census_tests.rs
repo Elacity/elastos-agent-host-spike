@@ -553,7 +553,7 @@ fn rows() -> Vec<Row> {
             "run_local_admitted_mode",
             "folder start",
             "folder capsule",
-            "none",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -562,7 +562,7 @@ fn rows() -> Vec<Row> {
             "run_local_with_signer",
             "folder start",
             "folder capsule",
-            "none",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -589,7 +589,7 @@ fn rows() -> Vec<Row> {
             "run_signer",
             "provider.load",
             "capsule compute",
-            "none",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -616,7 +616,7 @@ fn rows() -> Vec<Row> {
             "start_loaded",
             "provider.start",
             "capsule compute",
-            "none",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -625,7 +625,7 @@ fn rows() -> Vec<Row> {
             "start_local_with_signer",
             "folder start",
             "folder capsule",
-            "none",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -705,8 +705,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/serve_cmd.rs",
             "load_serve_microvm",
             "provider.load",
-            "VM capsule; image check pending 4b-2",
-            "none",
+            "MicroVM folder",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -714,8 +714,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/serve_cmd.rs",
             "run_serve",
             "vm_provider.start",
-            "VM capsule; image check pending 4b-2",
-            "none",
+            "MicroVM folder",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -1629,7 +1629,10 @@ struct Bind {
 fn binds() -> Vec<Bind> {
     let mut binds = Vec::new();
     for row in rows() {
-        if row.checks == "CID+DID+closure" && row.function != "run_signer" {
+        if row.checks == "CID+DID+closure"
+            && row.function != "start_loaded"
+            && !(row.function == "run_signer" && row.call == "component.load_admitted")
+        {
             let agent_host = ["verify_agent_host"];
             let release_artifact = [
                 "ensure_home_target_package",
@@ -1641,6 +1644,16 @@ fn binds() -> Vec<Bind> {
             ];
             let needle = if row.function == "verify_capsule_signature" {
                 "verify_installed_release_capsule("
+            } else if matches!(
+                row.function,
+                "run_local_admitted_mode"
+                    | "run_local_with_signer"
+                    | "start_local_with_signer"
+                    | "run_signer"
+            ) {
+                "admit_folder_with_signer("
+            } else if matches!(row.function, "load_serve_microvm" | "run_serve") {
+                ".admit_folder("
             } else if agent_host.contains(&row.function) {
                 "verify_bundle_closure("
             } else if release_artifact.contains(&row.function) {
@@ -1680,6 +1693,26 @@ fn binds() -> Vec<Bind> {
             function,
             call: String::new(),
             needle: needle.to_string(),
+        });
+    }
+    for (file, function, needle) in [
+        ("run_cmd.rs", "run_capsule", ".admit_folder("),
+        ("share_cmd.rs", "open_capsule_dir", "admitted_web_folders("),
+        ("run_cmd.rs", "run_capsule", "admitted_web_folders("),
+        ("main.rs", "admitted_web_folders", ".admit_folder("),
+        ("runtime.rs", "admit_folder_on_unix", "admit_capsule("),
+    ] {
+        let file = match file {
+            "run_cmd.rs" => "elastos-server/src/run_cmd.rs",
+            "share_cmd.rs" => "elastos-server/src/share_cmd.rs",
+            "main.rs" => "elastos-server/src/main.rs",
+            _ => "elastos-server/src/runtime.rs",
+        };
+        binds.push(Bind {
+            file,
+            function,
+            call: String::new(),
+            needle: needle.to_owned(),
         });
     }
     // Folder walk, the unpinned-requirement name, the publisher DID check,
@@ -1793,7 +1826,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 20, "a closure row was added or dropped");
+    assert_eq!(closure, 21, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1801,7 +1834,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        20,
+        21,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1809,7 +1842,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
             .iter()
             .filter(|row| row.function == "run_signer" && row.checks == "CID+DID+closure")
             .count(),
-        1
+        2
     );
     assert_eq!(
         rows()
@@ -1861,7 +1894,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        30,
+        41,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

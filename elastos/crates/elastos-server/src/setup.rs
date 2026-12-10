@@ -6530,12 +6530,12 @@ async fn judge_installed_closure(
     );
     crate::bundle_admission::admit_capsule(
         crate::bundle_admission::CapsuleSource::ReleaseFolder(&folder),
-        pins,
-        row,
+        crate::bundle_admission::AdmissionPolicy::Release { pins, row },
         crate::bundle_admission::BUNDLE_WALK_BUDGET,
         store,
     )
     .await
+    .map(|_| ())
     .map_err(anyhow::Error::new)
 }
 
