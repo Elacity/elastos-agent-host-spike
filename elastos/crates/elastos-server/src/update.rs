@@ -1026,7 +1026,8 @@ async fn run_update_with_restart(
     apply_mode: ApplyMode,
     restart_owner: Option<&mut dyn RestartOwner>,
 ) -> anyhow::Result<()> {
-    if !check_only {
+    let explicit_rollback = force && head_cid_override.is_some();
+    if !check_only && !explicit_rollback {
         recover_pending_installation(data_dir)?;
     }
     let sources = load_trusted_sources(data_dir)?;
@@ -1057,8 +1058,6 @@ async fn run_update_with_restart(
         );
     }
     println!();
-
-    let explicit_rollback = force && head_cid_override.is_some();
 
     // 2. Resolve release head
     let mut resolved_head_cid: Option<String> = None;
@@ -1441,29 +1440,27 @@ async fn run_upgrade_with_restart(
             "Signed release {version} is older than installed release {installed_version}; use an explicit rollback command if intended"
         )));
     }
-    // Only an explicit CLI Undo may return to a release that predates v2 records.
-    let pre_records_rollback = explicit_rollback
-        && !repair_invalid_version
-        && version_order == Ordering::Less
-        && restart_owner.is_none();
-    // Admission still precedes same-version success and every download or write.
-    refused(
-        crate::capsule_record::CapsuleRecords::from_release(
-            &release["payload"],
-            &source.publisher_dids,
-        )
-        .or_else(|error| {
-            if pre_records_rollback && error.is::<crate::capsule_record::UpdateRequired>() {
-                crate::capsule_record::validate_rollback_archive_records(
-                    &release["payload"],
-                    &source.publisher_dids,
-                )?;
-                Ok(None)
-            } else {
-                Err(error)
-            }
-        }),
-    )?;
+    // Refuse before check-only success or any artifact download. Keep the
+    // malformed-v1 refusal for explicit Undo, but never use v1 for admission.
+    refused((|| {
+        let payload = &release["payload"];
+        let records =
+            crate::capsule_record::CapsuleRecords::from_release(payload, &source.publisher_dids);
+        if explicit_rollback
+            && !repair_invalid_version
+            && version_order == Ordering::Less
+            && restart_owner.is_none()
+            && records
+                .as_ref()
+                .is_err_and(|error| error.is::<crate::capsule_record::UpdateRequired>())
+        {
+            crate::capsule_record::validate_rollback_archive_records(
+                payload,
+                &source.publisher_dids,
+            )?;
+        }
+        records
+    })())?;
     if version_order == Ordering::Equal && !force && !repair_version {
         if !check_only && apply_mode == ApplyMode::Normal {
             on_heap(|| repair_current_release(data_dir, source, fetch_fn, carrier_context)).await?;
@@ -1653,32 +1650,12 @@ async fn run_upgrade_with_restart(
     })())?;
     // Every row of the next release, replaced or kept, has exactly its record.
     // This is an understood check too, so its refusal wins over the installer.
-    let (_, next_admission) = refused(
-        crate::capsule_record::admit_release(
-            &release_bytes,
-            &source.publisher_dids,
-            &comp_data,
-            release_platform,
-        )
-        .or_else(|error| {
-            if pre_records_rollback && error.is::<crate::capsule_record::UpdateRequired>() {
-                crate::capsule_record::admit_pre_records_rollback(
-                    &release_bytes,
-                    &source.publisher_dids,
-                    &comp_data,
-                    release_platform,
-                )
-            } else {
-                Err(error)
-            }
-        }),
-    )?;
-    if pre_records_rollback
-        && release["payload"].get("capsule_records").is_none()
-        && release["payload"].get("capsule_records_v2").is_none()
-    {
-        println!("  The older version {version} predates capsule records.");
-    }
+    let (_, next_admission) = refused(crate::capsule_record::admit_release(
+        &release_bytes,
+        &source.publisher_dids,
+        &comp_data,
+        release_platform,
+    ))?;
     installer_required(
         source,
         version,
@@ -1691,6 +1668,12 @@ async fn run_upgrade_with_restart(
             ))
         },
     )?;
+
+    // An explicit rollback can recover an earlier transaction only after
+    // the target passes admission. Recovery still takes the offline host lock.
+    if explicit_rollback {
+        recover_pending_installation(data_dir)?;
+    }
 
     let mut next_admission = Some(next_admission);
     let (support_plan, download_total) = if let Some(owner) = restart_owner.as_ref() {
@@ -1815,6 +1798,20 @@ async fn run_upgrade_with_restart(
         let changed_capsules =
             changed_capsule_names(old_components.as_deref(), &comp_data).unwrap_or_default();
         let new_manifest: crate::setup::ComponentsManifest = serde_json::from_slice(&comp_data)?;
+        #[cfg(unix)]
+        if explicit_rollback {
+            crate::setup::verify_rollback_support(
+                data_dir,
+                old_components
+                    .as_deref()
+                    .context("installed components are missing")?,
+                &new_manifest,
+                &component_platform,
+                &records,
+                carrier_context,
+            )
+            .await?;
+        }
         let catalog_stage = tempfile::tempdir_in(data_dir)?;
         let catalog = on_heap(|| {
             crate::setup::stage_model_catalog(
@@ -2046,6 +2043,23 @@ async fn run_upgrade_with_restart(
     } else {
         None
     };
+    #[cfg(unix)]
+    if explicit_rollback && restart_owner.is_none() {
+        let records = crate::capsule_record::UpdateRecords::new(
+            &previous.release,
+            next_admission.context("rollback admission is missing")?,
+            &source.publisher_dids,
+        );
+        crate::setup::verify_rollback_support(
+            data_dir,
+            &old_components,
+            &manifest,
+            &component_platform,
+            &records,
+            carrier_context,
+        )
+        .await?;
+    }
     if restart_owner.is_none() {
         frozen_support_snapshot(
             data_dir,
@@ -4247,11 +4261,11 @@ mod tests {
         // The signed record names this archive's folder after the receipts
         // setup writes. Carrier transport is replaced; the transaction,
         // archive and closure checks all run through the normal update path.
-        let archive = |payload: &[u8]| {
+        let archive = |name: &str, payload: &[u8], requires: serde_json::Value| {
             let manifest = serde_json::to_vec(&serde_json::json!({
-                "schema":"elastos.capsule/v1", "name":"system", "version":"0.1.0",
+                "schema":"elastos.capsule/v1", "name":name, "version":"0.1.0",
                 "role":"content", "type":"data", "entrypoint":"payload.bin",
-                "projections":["content"], "requires":[]
+                "projections":["content"], "requires":requires
             }))
             .unwrap();
             let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -4268,38 +4282,69 @@ mod tests {
             }
             tar.into_inner().unwrap().finish().unwrap()
         };
-        let old = archive(b"previous release support");
+        let dep = archive("dep", b"signed dependency", serde_json::json!([]));
         // Same receipts `write_recorded_receipts` adds before the folder walk.
-        let folder_cid = {
+        let folder_cid = |archive: &[u8], installed: bool| {
             let scratch = tempfile::tempdir().unwrap();
-            tar::Archive::new(flate2::read::GzDecoder::new(old.as_slice()))
+            tar::Archive::new(flate2::read::GzDecoder::new(archive))
                 .unpack(scratch.path())
                 .unwrap();
             let folder = scratch.path().join("pkg");
-            let cid = raw_cid(&old);
-            let sha = hex::encode(sha2::Sha256::digest(&old));
-            std::fs::write(folder.join(".elastos-cid"), format!("{cid}\n")).unwrap();
-            std::fs::write(folder.join(".elastos-artifact-sha256"), format!("{sha}\n")).unwrap();
+            if installed {
+                let cid = raw_cid(archive);
+                let sha = hex::encode(sha2::Sha256::digest(archive));
+                std::fs::write(folder.join(".elastos-cid"), format!("{cid}\n")).unwrap();
+                std::fs::write(folder.join(".elastos-artifact-sha256"), format!("{sha}\n"))
+                    .unwrap();
+            }
             crate::stage_cmd::bundle_cid(&folder).unwrap()
         };
-        let components = |bytes: &[u8]| {
+        // The explicit requirement names the unpacked bundle. The release
+        // record separately binds the installed folder with its receipts.
+        let dep_bundle = folder_cid(&dep, false);
+        let old = archive(
+            "system",
+            b"previous release support",
+            serde_json::json!([
+                {"name":"dep", "kind":"capsule", "cid":dep_bundle}
+            ]),
+        );
+        let component = |name: &str, bytes: &[u8]| {
+            let path = format!("capsules/{name}");
+            serde_json::json!({
+                "type":"data", "install_path":path, "platforms":{(crate::setup::detect_platform()):{
+                    "release_path":format!("{name}.tar.gz"), "install_path":path,
+                    "extract_path":"pkg", "cid":raw_cid(bytes), "size":bytes.len(),
+                    "checksum":format!("sha256:{}",hex::encode(sha2::Sha256::digest(bytes))),
+                    "bundle_cid":folder_cid(bytes, true)
+                }}
+            })
+        };
+        let components = |dependency: &[u8]| {
             serde_json::to_vec(&serde_json::json!({
-                "schema":"elastos.components/v1", "external":{"system":{
-                    "type":"data", "install_path":"capsules/system", "platforms":{(crate::setup::detect_platform()):{
-                        "release_path":"system.tar.gz", "install_path":"capsules/system",
-                        "extract_path":"pkg", "cid":raw_cid(bytes), "size":bytes.len(),
-                        "checksum":format!("sha256:{}",hex::encode(sha2::Sha256::digest(bytes))),
-                        "bundle_cid": folder_cid
-                    }}
-                }}, "capsules":{}, "profiles":{"home":{"components":["system"]}}
+                "schema":"elastos.components/v1",
+                "external":{"system":component("system", &old), "dep":component("dep", dependency)},
+                "capsules":{}, "profiles":{"home":{"components":["system", "dep"]}}
             }))
             .unwrap()
         };
-        let previous_components = components(&old);
-        let (_fixture, data, binary, _) = default_apply_fixture(&previous_components);
+        let previous_components = components(&dep);
+        let other_dep = archive("dep", b"changed dependency", serde_json::json!([]));
+        // A correctly signed archive still cannot satisfy a different
+        // bundle CID in the root's requirement.
+        let changed_components = components(&other_dep);
+        let (fixture, data, binary, _) = default_apply_fixture(&previous_components);
         let previous_binary = std::fs::read(&binary).unwrap();
         std::fs::write(data.join("owner-data"), b"keep owner data").unwrap();
-        let served = std::collections::HashMap::from([(raw_cid(&old), old)]);
+        let dep_cid = raw_cid(&dep);
+        let served = std::collections::HashMap::from([
+            (raw_cid(&old), old),
+            (dep_cid.clone(), dep),
+            (raw_cid(&other_dep), other_dep),
+        ]);
+        let mut changed = served.clone();
+        let changed_dep = changed.get_mut(&dep_cid).unwrap();
+        changed_dep[0] ^= 1;
         crate::setup::release_closure_tests::transport::FILES
             .scope(served, async {
                 apply_signed_fixture_serving(
@@ -4319,6 +4364,52 @@ mod tests {
                     std::fs::read(data.join("components.json")).unwrap(),
                     EMPTY_COMPONENTS
                 );
+                let before = installer::files(fixture.path(), false);
+                let dep_payload = data.join("capsules/dep/payload.bin");
+                let before_dep = std::fs::read(&dep_payload).ok();
+                let error = crate::setup::release_closure_tests::transport::FILES
+                    .scope(
+                        changed,
+                        apply_signed_fixture_with_version(
+                            &data,
+                            &previous_binary,
+                            &previous_components,
+                            ApplyMode::Normal,
+                            "0.7.0",
+                            false,
+                            true,
+                        ),
+                    )
+                    .await
+                    .expect_err("rollback admitted a changed dependency archive");
+                let text = format!("{error:#}");
+                assert!(
+                    text.contains("dep") && text.to_ascii_lowercase().contains("checksum"),
+                    "{text}"
+                );
+                assert!(!text.contains("original release files restored"), "{text}");
+                assert_eq!(installer::files(fixture.path(), false), before);
+                assert_eq!(std::fs::read(&dep_payload).ok(), before_dep);
+
+                let error = apply_signed_fixture_with_version(
+                    &data,
+                    &previous_binary,
+                    &changed_components,
+                    ApplyMode::Normal,
+                    "0.7.0",
+                    false,
+                    true,
+                )
+                .await
+                .expect_err("rollback accepted a dependency that changed the root's CID");
+                let text = format!("{error:#}");
+                assert!(
+                    text.contains("bundle_cid_mismatch") && text.contains("dep"),
+                    "{text}"
+                );
+                assert!(!text.contains("original release files restored"), "{text}");
+                assert_eq!(installer::files(fixture.path(), false), before);
+
                 // The explicit rollback flag follows `update --rollback-to`.
                 apply_signed_fixture_serving(
                     &data,
@@ -4348,7 +4439,14 @@ mod tests {
             b"keep owner data"
         );
         assert!(!InstallTransaction::has_pending_recovery(&binary));
+        assert_eq!(
+            std::fs::read(data.join("capsules/dep/payload.bin")).unwrap(),
+            b"signed dependency"
+        );
         admit_installed(&data, &binary);
+        crate::setup::verify_installed_launch_closure(&data, "system")
+            .await
+            .unwrap();
     }
 
     #[cfg(unix)]
@@ -5128,7 +5226,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn pre_v2_undo_preserves_named_release_refusals() {
+    async fn undo_preserves_named_release_refusals() {
         for (case, expected) in [
             ("wrong-signer-head", "Signer DID mismatch"),
             ("wrong-signer-release", "Signer DID mismatch"),
@@ -5146,7 +5244,14 @@ mod tests {
             )
             .unwrap();
             let mut payload = release["payload"].clone();
-            payload.as_object_mut().unwrap().remove("capsule_records");
+            if case.starts_with("wrong-signer") {
+                payload.as_object_mut().unwrap().remove("capsule_records");
+            } else {
+                // These gates follow record admission. Use a v2 target to
+                // exercise them independently of the pre-v2 refusal.
+                payload["capsule_records"] = serde_json::json!([]);
+                payload["capsule_records_v2"] = serde_json::json!([]);
+            }
             match case {
                 "wrong-platform" => payload["platforms"] = serde_json::json!({}),
                 "wrong-version" => payload["version"] = serde_json::json!("0.6.8"),
@@ -5257,7 +5362,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn pre_v2_normal_rollback_installs_unpinned_requires_only_with_rollback_admission() {
+    async fn pre_v2_normal_rollback_refuses_without_changing_installed_files() {
         use sha2::Digest as _;
         let scratch = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -5295,7 +5400,7 @@ mod tests {
                 "platforms":{(crate::setup::detect_platform()):info}}}
         }))
         .unwrap();
-        let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+        let (fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
         let dest = data.join("capsules/system");
         std::fs::create_dir_all(&dest).unwrap();
         std::fs::write(dest.join("payload.bin"), b"newer support").unwrap();
@@ -5325,12 +5430,13 @@ mod tests {
                     std::fs::read(dest.join("payload.bin")).unwrap(),
                     b"newer support"
                 );
+                let whole_tree = installer::files(fixture.path(), false);
                 let publication = pre_v2_fixture(&components, None);
                 let fetch: FetchFn = Box::new(move |cid| {
                     let bytes = publication.content.get(&cid).unwrap().clone();
                     Box::pin(async move { Ok(bytes) })
                 });
-                run_update_for_data_dir_with_mode(
+                let error = run_update_for_data_dir_with_mode(
                     &data,
                     &fetch,
                     None,
@@ -5344,21 +5450,20 @@ mod tests {
                     ApplyMode::Normal,
                 )
                 .await
-                .unwrap();
+                .unwrap_err();
+                assert!(error.is::<ReleaseRefused>(), "{error:#}");
+                assert_eq!(
+                    error.to_string(),
+                    crate::capsule_record::UpdateRequired.to_string()
+                );
+                assert_eq!(installer::files(fixture.path(), false), whole_tree);
             })
             .await;
         assert_eq!(
             std::fs::read(dest.join("payload.bin")).unwrap(),
-            b"older support"
+            b"newer support"
         );
-        assert_eq!(
-            std::fs::read(&binary).unwrap(),
-            b"#!/bin/sh\nprintf 'elastos 0.6.9\\n'\n"
-        );
-        assert_eq!(
-            std::fs::read(data.join("components.json")).unwrap(),
-            components
-        );
+        assert_eq!(release_files(&data, &binary), before);
         assert_eq!(
             std::fs::read(data.join("owner-data")).unwrap(),
             b"owner data"
@@ -5452,30 +5557,30 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn pre_v2_release_requires_explicit_older_rollback() {
-        for (version, rollback, repair, records, succeeds) in [
-            ("0.6.9", false, false, "missing v2", false),
-            ("0.7.0", false, false, "missing v2", false),
-            ("0.7.1", false, false, "missing v2", false),
-            ("0.6.9", true, false, "missing v2", true),
-            ("0.7.0", true, false, "missing v2", false),
-            ("0.7.1", true, false, "missing v2", false),
-            ("0.6.9", false, true, "missing v2", false),
-            ("0.7.0", false, true, "missing v2", false),
-            ("0.7.1", false, true, "missing v2", false),
-            ("0.6.9", true, false, "tampered v2", false),
-            ("0.7.0", false, false, "tampered v2", false),
-            ("0.7.1", false, false, "tampered v2", false),
-            ("0.6.9", true, false, "bad v1", false),
-            ("0.6.9", true, false, "no records", true),
-            ("0.6.9", false, false, "no records", false),
-            ("0.7.0", false, false, "no records", false),
-            ("0.7.1", false, false, "no records", false),
-            ("0.7.0", true, false, "no records", false),
-            ("0.7.1", true, false, "no records", false),
-            ("0.6.9", false, true, "no records", false),
-            ("0.7.0", false, true, "no records", false),
-            ("0.7.1", false, true, "no records", false),
+    async fn pre_v2_release_is_refused_even_for_explicit_older_rollback() {
+        for (version, rollback, repair, records) in [
+            ("0.6.9", false, false, "missing v2"),
+            ("0.7.0", false, false, "missing v2"),
+            ("0.7.1", false, false, "missing v2"),
+            ("0.6.9", true, false, "missing v2"),
+            ("0.7.0", true, false, "missing v2"),
+            ("0.7.1", true, false, "missing v2"),
+            ("0.6.9", false, true, "missing v2"),
+            ("0.7.0", false, true, "missing v2"),
+            ("0.7.1", false, true, "missing v2"),
+            ("0.6.9", true, false, "tampered v2"),
+            ("0.7.0", false, false, "tampered v2"),
+            ("0.7.1", false, false, "tampered v2"),
+            ("0.6.9", true, false, "bad v1"),
+            ("0.6.9", true, false, "no records"),
+            ("0.6.9", false, false, "no records"),
+            ("0.7.0", false, false, "no records"),
+            ("0.7.1", false, false, "no records"),
+            ("0.7.0", true, false, "no records"),
+            ("0.7.1", true, false, "no records"),
+            ("0.6.9", false, true, "no records"),
+            ("0.7.0", false, true, "no records"),
+            ("0.7.1", false, true, "no records"),
         ] {
             let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
             let before = release_files(&data, &binary);
@@ -5531,33 +5636,20 @@ mod tests {
                 ApplyMode::FrozenOffline,
             )
             .await;
-            if succeeds {
-                result.unwrap();
-                assert_eq!(std::fs::read(&binary).unwrap(), executable.as_bytes());
-                assert_eq!(
-                    load_trusted_sources(&data)
-                        .unwrap()
-                        .default_source()
-                        .unwrap()
-                        .installed_version,
-                    version
+            let error = result.unwrap_err();
+            assert!(error.is::<ReleaseRefused>(), "{records}: {error:#}");
+            if version == "0.6.9" && !rollback {
+                assert!(
+                    error.to_string().contains("older than installed release"),
+                    "{error:#}"
                 );
-            } else {
-                let error = result.unwrap_err();
-                assert!(error.is::<ReleaseRefused>(), "{records}: {error:#}");
-                if version == "0.6.9" && !rollback {
-                    assert!(
-                        error.to_string().contains("older than installed release"),
-                        "{error:#}"
-                    );
-                } else if matches!(records, "missing v2" | "no records") {
-                    assert_eq!(
-                        error.to_string(),
-                        crate::capsule_record::UpdateRequired.to_string()
-                    );
-                }
-                assert_eq!(release_files(&data, &binary), before, "{records}");
+            } else if matches!(records, "missing v2" | "no records") {
+                assert_eq!(
+                    error.to_string(),
+                    crate::capsule_record::UpdateRequired.to_string()
+                );
             }
+            assert_eq!(release_files(&data, &binary), before, "{records}");
             assert_eq!(
                 std::fs::read(data.join("owner-data")).unwrap(),
                 b"owner data"
@@ -6375,6 +6467,44 @@ mod tests {
             assert!(InstallTransaction::has_pending_recovery(binary));
         }
 
+        #[tokio::test]
+        async fn pre_v2_rollback_leaves_an_existing_recovery_journal_untouched() {
+            let (fixture, data, binary) = empty();
+            let current = candidate(fixture.path(), &binary, "0.7.0", 7);
+            install(&data, &binary, &current).unwrap();
+            let staged = candidate(fixture.path(), &binary, "0.7.1", 7);
+            interrupt(&data, &binary, &staged, false);
+            let before = files(fixture.path(), false);
+            let publication = pre_v2_fixture(EMPTY_COMPONENTS, None);
+            let fetch: FetchFn = Box::new(move |cid| {
+                let bytes = publication.content[&cid].clone();
+                Box::pin(async move { Ok(bytes) })
+            });
+
+            let error = run_update_for_data_dir_with_mode(
+                &data,
+                &fetch,
+                None,
+                false,
+                Some(publication.head_cid),
+                "0.7.0",
+                true,
+                true,
+                false,
+                crate::setup::FirstPartyCarrierContext::Setup,
+                ApplyMode::Normal,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.is::<ReleaseRefused>(), "{error:#}");
+            assert_eq!(
+                error.to_string(),
+                crate::capsule_record::UpdateRequired.to_string()
+            );
+            assert_eq!(files(fixture.path(), false), before);
+            assert!(InstallTransaction::has_pending_recovery(&binary));
+        }
+
         fn empty() -> (tempfile::TempDir, PathBuf, PathBuf) {
             let fixture = tempfile::tempdir().unwrap();
             let data = fixture.path().join("data");
@@ -6385,7 +6515,7 @@ mod tests {
         }
 
         /// Every file's mode and bytes; unchanged means identical.
-        fn files(root: &Path, skip_locks: bool) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+        pub(super) fn files(root: &Path, skip_locks: bool) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
             let mut files = BTreeMap::new();
             let mut pending = vec![root.to_path_buf()];
             while let Some(directory) = pending.pop() {
