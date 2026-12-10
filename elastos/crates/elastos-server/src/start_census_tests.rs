@@ -24,9 +24,8 @@
 //!   including command builders for host process starts;
 //! - `.register_capsule`.
 //!
-//! VM launches and native provider spawns use the `P2-2` gate phrase. Other
-//! zero-argument spawns name their actual role. The list is the tree as it is
-//! today; slice 5 tightens the folder gate after this one.
+//! Each row names the gate that applies at that start. The P2-2 phrase
+//! marks starts that still await that authority check.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -224,14 +223,14 @@ fn places() -> Vec<Place> {
             "serve_web_capsule",
             "spawn()".to_string(),
             1,
-            "shell capsule: verified installed binary; P2-2",
+            "shell host tool: CID+DID via verify_installed_component_start",
         ),
         place(
             "elastos-server/src/serve_cmd.rs",
             "run_serve",
             "spawn()".to_string(),
             1,
-            "shell capsule: verified installed binary; P2-2",
+            "shell host tool: CID+DID via verify_installed_component_start",
         ),
         place(
             "elastos-server/src/setup/browser_linux.rs",
@@ -361,7 +360,7 @@ fn places() -> Vec<Place> {
             // Upstream 2.0.2 removed the four legacy drm, rights, key and
             // decrypt starts here.
             8,
-            P2_2,
+            "native resolver: CID+DID, plus closure for capsule members",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -382,21 +381,21 @@ fn places() -> Vec<Place> {
             "register_ipfs_provider_plane_with_role",
             spawn.clone(),
             1,
-            P2_2,
+            "CID+DID+closure via checked_native_provider_with_data_dir",
         ),
         place(
             "elastos-server/src/server_infra.rs",
             "register_availability_provider_plane",
             spawn.clone(),
             1,
-            P2_2,
+            "CID+DID+closure via checked_native_provider_with_data_dir",
         ),
         place(
             "elastos-server/src/server_infra.rs",
             "register_chain_provider_plane",
             spawn.clone(),
             1,
-            P2_2,
+            "CID+DID+closure via AdmittedProvider::admit_path",
         ),
         place(
             "elastos-server/src/provider_install.rs",

@@ -367,7 +367,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "release-component",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
+            evidence: "verify_installed_component_start(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -427,7 +427,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "release-component",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["find_installed_prov", "ider_binary(\"shell\")"].concat(),
+            evidence: "verify_installed_component_start(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -765,7 +765,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "release-component",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["find_installed_prov", "ider_binary(\"shell\")"].concat(),
+            evidence: "verify_installed_component_start(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -803,9 +803,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_availability_provider_plane",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via ProviderPlane::register"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: "checked_native_provider_with_data_dir(".into(),
             os_path: "",
         },
         // Unix is spawn_path_allow. Windows is ProviderBridge::spawn.
@@ -843,7 +843,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "n/a",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: "AdmittedProvider::admit_path(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -851,9 +851,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_ipfs_provider_plane_with_role",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via register_ipfs_provider_plane through ProviderPlane::register"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: "checked_native_provider_with_data_dir(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -861,9 +861,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "setup_server_infrastructure_impl",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: "resolve_verified_native_provider_binary(".into(),
             os_path: "",
         },
         // start_did_provider admits the exact binary through
@@ -1632,6 +1632,8 @@ fn assert_caller_paths(sources: &BTreeMap<String, String>) {
             .iter()
             .filter(|path| (path.row_file, path.row_function) == row)
             .all(|path| path.check.is_some());
+        // These caller checks are inputs, not substitutes for admission
+        // performed by the row function itself.
         assert_eq!(
             column.trust_root == "components-json-in-data-dir",
             all_checked,
@@ -2023,7 +2025,9 @@ fn trust_column_counts_and_chokepoint_queue() {
     // unsupported custody instead of never: none 63, release-signature 36,
     // at-every-start 47, never 53, and to_gate 35.
     // CORE-1 S7 adds three signed native launch doors. Windows refuses
-    // installed native starts before folder verification.
+    // installed native starts before folder verification. The provider
+    // spawn rows move two none roots and one components-json root to
+    // release-signature, and two never rows to at-every-start.
     assert_eq!(columns.len(), 134);
     assert_eq!(roots.get("fixed-os-tool"), Some(&5));
     assert_eq!(times.get("fixed-absolute-path"), Some(&5));
@@ -2032,7 +2036,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(classes.get("other"), Some(&47));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
-    assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
+    assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
     assert_eq!(
@@ -2041,13 +2045,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&53));
-        assert_eq!(roots.get("release-signature"), Some(&49));
+        assert_eq!(roots.get("none"), Some(&51));
+        assert_eq!(roots.get("release-signature"), Some(&52));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&66));
-        assert_eq!(roots.get("release-signature"), Some(&36));
+        assert_eq!(roots.get("none"), Some(&64));
+        assert_eq!(roots.get("release-signature"), Some(&39));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2056,10 +2060,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("staged-cid"), Some(&8));
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&60));
+    assert_eq!(times.get("at-every-start"), Some(&62));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&47));
+        assert_eq!(times.get("at-every-start"), Some(&49));
         assert_eq!(
             times.get("signed capsule launch verification is unavailable"),
             Some(&3)
@@ -2070,7 +2074,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&53));
+    assert_eq!(times.get("never"), Some(&51));
     #[cfg(not(windows))]
     assert_eq!(to_gate, 30);
     #[cfg(windows)]

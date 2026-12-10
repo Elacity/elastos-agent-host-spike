@@ -336,13 +336,14 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // verify_installed_component_start admits the signed home-cli folder.
         row(
             "elastos-server/src/home_cmd.rs",
             "run_home_cli_renderer",
             "command",
             "host process",
-            "none",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -390,13 +391,14 @@ fn rows() -> Vec<Row> {
             "P2-8",
             2,
         ),
+        // verify_installed_component_start pins shell to a signed host row.
         row(
             "elastos-server/src/main.rs",
             "serve_web_capsule",
             "spawn()",
             "host process",
-            "checksum",
-            "P2-8",
+            "CID+DID",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -692,13 +694,14 @@ fn rows() -> Vec<Row> {
             "P2-2",
             1,
         ),
+        // verify_installed_component_start pins shell to a signed host row.
         row(
             "elastos-server/src/serve_cmd.rs",
             "run_serve",
             "spawn()",
             "host process",
-            "checksum",
-            "P2-8",
+            "CID+DID",
+            "CORE-1 S7",
             1,
         ),
         row(
@@ -728,42 +731,47 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // checked_native_provider_with_data_dir admits the signed availability capsule.
         row(
             "elastos-server/src/server_infra.rs",
             "register_availability_provider_plane",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
+        // AdmittedProvider::admit_path admits the signed chain capsule.
         row(
             "elastos-server/src/server_infra.rs",
             "register_chain_provider_plane",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
+        // checked_native_provider_with_data_dir admits the signed IPFS capsule.
         row(
             "elastos-server/src/server_infra.rs",
             "register_ipfs_provider_plane_with_role",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
-            "P2-8",
+            "CID+DID+closure",
+            "CORE-1 S7",
             1,
         ),
         // Upstream 2.0.2 removed the four legacy drm, rights, key and decrypt
         // starts from this function (12 -> 8).
+        // The native resolver and checked_native_provider_with_data_dir require signed rows.
+        // Capsule members also check closure. Media is a host-only release row.
         row(
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
             "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
-            "P2-8",
+            "native provider; closure for capsule members",
+            "CID+DID",
+            "CORE-1 S7",
             8,
         ),
         // Unix calls spawn_path_allow. Windows calls ProviderBridge::spawn.
@@ -1651,7 +1659,9 @@ struct Bind {
 fn binds() -> Vec<Bind> {
     let mut binds = Vec::new();
     for row in rows() {
-        if row.checks == "CID+DID+closure" && row.function != "run_signer" {
+        if row.check_id == "CORE-1 S7"
+            || (row.checks == "CID+DID+closure" && row.function != "run_signer")
+        {
             let agent_host = ["verify_agent_host"];
             let release_artifact = [
                 "ensure_home_target_package",
@@ -1663,6 +1673,12 @@ fn binds() -> Vec<Bind> {
             ];
             let needle = if row.call == "native release start" {
                 "admit_installed_native_component("
+            } else if row.check_id == "CORE-1 S7" {
+                if row.checks == "CID+DID+closure" {
+                    "judge_installed_closure("
+                } else {
+                    "launch_pins_from_release("
+                }
             } else if row.function == "verify_capsule_signature" {
                 "verify_installed_release_capsule("
             } else if agent_host.contains(&row.function) {
@@ -1824,7 +1840,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 24, "a closure row was added or dropped");
+    assert_eq!(closure, 28, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1832,7 +1848,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        24,
+        28,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1892,7 +1908,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        34,
+        41,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
