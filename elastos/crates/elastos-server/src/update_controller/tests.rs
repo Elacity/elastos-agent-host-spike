@@ -4766,6 +4766,7 @@ async fn assert_recovered(
         .unwrap()
         .is_none());
     assert!(!fixture.directory.join(ACTIVE_REQUEST).exists());
+    assert!(!fixture.directory.join(RECOVERY_ATTEMPTS).exists());
     assert_eq!(
         fs::read_to_string(fixture.data.join("previous-starts"))
             .unwrap()
@@ -4907,49 +4908,59 @@ fn home_starts_when_record_started_replaces_its_open_journal() {
     result.unwrap();
 }
 
+#[test]
+fn recovery_attempt_budget_persists_and_is_scoped_to_a_request() {
+    let fixture = PrivateFixture::new();
+    let controller = download_progress_controller(&fixture);
+    let id = "a".repeat(32);
+    for _ in 0..PREVIOUS_START_ATTEMPTS {
+        controller.reserve_previous_start(&id).unwrap();
+    }
+    drop(controller);
+    let mut controller = fixture_controller_from_receipt(&fixture);
+    let error = controller.reserve_previous_start(&id).unwrap_err();
+    assert!(error.to_string().contains("PreviousStartLimitExceeded"));
+    assert_eq!(controller.previous_start_count(&"b".repeat(32)).unwrap(), 0);
+    controller.finish_request().unwrap();
+    assert!(!fixture.directory.join(RECOVERY_ATTEMPTS).exists());
+}
+
 #[tokio::test]
 async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let (fixture, old) = dead_previous_start(&_heavy).await;
     let mut controller = retained_controller(&fixture);
     let error = format!("{:#}", controller.reconcile_pending().await.unwrap_err());
-    assert!(
-        error
-            .contains("The previous Home did not start after 2 attempts. Recovery files are kept.")
-            && error.contains("`elastos home --browser`"),
-        "{error}"
-    );
+    assert!(error.contains("PreviousStartLimitExceeded"), "{error}");
+    assert!(controller.child.is_none());
+    assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
+    assert!(fixture.directory.join(ACTIVE_REQUEST).exists());
+
+    // A fresh controller cannot spend the same request's budget again.
+    fs::remove_file(fixture.data.join("previous-fail")).unwrap();
+    let mut controller = retained_controller(&fixture);
+    let error = format!("{:#}", controller.reconcile_pending().await.unwrap_err());
+    assert!(error.contains("PreviousStartLimitExceeded"), "{error}");
     assert!(controller.child.is_none());
     assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
     assert!(fixture.directory.join(ACTIVE_REQUEST).exists());
     let log = fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap();
-    let entries = fs::read_to_string(fixture.data.join("previous-starts"))
-        .unwrap_or_else(|error| panic!("{error}; child log:\n{log}"))
-        .lines()
-        .count();
-    if entries != 3 {
-        eprintln!("Fixture entered {entries} of 3 controller attempts. Child log:\n{log}");
-    }
-    // The controller logs each spawn attempt. The fixture writes its entry marker
-    // only after authorize_host_start and the host-lock assert have succeeded.
     assert_eq!(
         log.matches("=== Home 0.7.0 rollback start;").count(),
-        3,
+        PREVIOUS_START_ATTEMPTS,
         "{log}"
     );
     assert_eq!(
-        entries,
-        log.matches("fixture previous start refused").count(),
+        fs::read_to_string(fixture.data.join("previous-starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        PREVIOUS_START_ATTEMPTS,
         "{log}"
     );
-    assert_eq!(entries, 3, "{log}");
     for (path, bytes) in &old {
         assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
     }
-    // Not a dead end: once the cause is gone, the next run recovers.
-    fs::remove_file(fixture.data.join("previous-fail")).unwrap();
-    let controller = retained_controller(&fixture);
-    assert_recovered(&_heavy, &fixture, controller, &old, entries + 1).await;
 }
 
 /// Image `restart_home_fixture` admits. The shell wrapper exports `$0` after the
@@ -5103,7 +5114,18 @@ async fn restart_home_fixture() {
     #[cfg(not(target_os = "macos"))]
     let running = data.join("installed-runtime");
     #[cfg(target_os = "macos")]
-    assert!(crate::setup::verified_executable::private_exec_dir(&running).is_some());
+    if restarting && journal.exists() && role == "previous" {
+        let installed = data.join("installed-runtime");
+        assert!(
+            running.file_name() == installed.file_name()
+                && fs::canonicalize(running.parent().unwrap()).unwrap()
+                    == fs::canonicalize(installed.parent().unwrap()).unwrap()
+                && fs::metadata(&running).unwrap().permissions().mode() & 0o7777 == 0o755,
+            "Home start differs from the installation retained for recovery."
+        );
+    } else {
+        assert!(crate::setup::verified_executable::private_exec_dir(&running).is_some());
+    }
     crate::install_transaction::authorize_host_start(&data, &running).unwrap();
     // DID admission reads release signers while the update journal still owns
     // this Home. This restart fixture has no DID row, so it starts no helper.
@@ -8393,6 +8415,51 @@ async fn release_without_records_is_refused_at_both_launch_entries() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn rollback_launch_keeps_the_legacy_images_installed_path_and_mode() {
+    let fixture = PrivateFixture::new();
+    let wrapper = br#"#!/bin/sh
+set -eu
+printf 'attempt\n' >> rollback-attempts
+installed_dir=$(pwd -P)
+running_dir=$(cd "$(/usr/bin/dirname "$0")" && pwd -P)
+if [ "$running_dir" != "$installed_dir" ] ||
+   [ "$(/usr/bin/basename "$0")" != installed-runtime ] ||
+   [ "$(/usr/bin/stat -f '%Lp' "$0")" != 755 ]; then
+    echo 'Home start differs from the installation retained for recovery.' >&2
+    exit 1
+fi
+exit 0
+"#;
+    fs::write(&fixture.binary, wrapper).unwrap();
+    let mut controller = download_progress_controller(&fixture);
+    let expected = digest(wrapper);
+    let (generation, purpose) = ("a".repeat(32), "legacy rollback test");
+    controller
+        .spawn(&generation, true, true, &expected, purpose)
+        .unwrap();
+    let child = controller.child.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while child.observed_exit().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        child.observed_exit().unwrap().unwrap().code(),
+        Some(0),
+        "{}",
+        fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap()
+    );
+    controller.stop_child().await.unwrap();
+    assert_eq!(
+        fs::read(fixture.data.join("rollback-attempts")).unwrap(),
+        b"attempt\n"
+    );
+}
+
 #[tokio::test]
 async fn restart_refuses_runtime_replaced_after_admission_before_child_effect() {
     let fixture = PrivateFixture::new();
@@ -8420,7 +8487,7 @@ async fn restart_refuses_runtime_replaced_after_admission_before_child_effect() 
         test_readiness: None,
     };
     let error = controller
-        .spawn(&"a".repeat(32), true, &expected, "replacement test")
+        .spawn(&"a".repeat(32), true, false, &expected, "replacement test")
         .unwrap_err();
     assert!(error.to_string().contains("digest"), "{error:#}");
     assert!(controller.child.is_none());
@@ -8684,6 +8751,10 @@ fn macos_controller_run_holds_and_cleans_private_exec_copy() {
 fn download_progress_controller(fixture: &PrivateFixture) -> Controller {
     fixture.publish_installed_release();
     publish_retained_receipt(fixture);
+    fixture_controller_from_receipt(fixture)
+}
+
+fn fixture_controller_from_receipt(fixture: &PrivateFixture) -> Controller {
     Controller {
         receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
         directory: fixture.directory.clone(),
