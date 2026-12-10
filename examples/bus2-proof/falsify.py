@@ -17,6 +17,8 @@ ROOT = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent / "capsule-kit" / "falsify"))
 import falsify_kit as kit  # noqa: E402
 
+# The photo guest's bounded read is the capsule kit's, built into the guest.
+KIT_V2 = "../capsule-kit/guest/src/v2.rs"
 GUESTS = ["-p", "bus2-photo-guest", "-p", "bus2-resident-guest", "-p", "bus2-busy-guest", "-p", "bus2-start-loop-guest"]
 
 # (name, file, [(old, new)], [(test target, test name)])
@@ -116,10 +118,28 @@ CASES = [
         [("lifecycle", "a_guest_that_returns_before_the_close_is_recorded_as_returned")],
     ),
     (
+        "a trapped guest is recorded as a clean stop",
+        "host/src/run.rs",
+        [("    Ending::Trapped(format!(\"{error:#}\"))\n", "    Ending::Stopped\n")],
+        [("lifecycle", "an_abort_style_guest_panic_is_a_named_internal_failure_and_releases_its_session")],
+    ),
+    (
+        "a trapped guest keeps its session",
+        "host/src/run.rs",
+        [("        release_session(&mut state);\n", "")],
+        [("lifecycle", "an_abort_style_guest_panic_is_a_named_internal_failure_and_releases_its_session")],
+    ),
+    (
         "the guest stops on stop-requested",
         "guests/resident/src/lib.rs",
-        [("                Event::Pressed(_)\n                | Event::StopRequested\n                | Event::GrantRevoked(_)\n                | Event::Opened\n                | Event::Closed => {}", "                Event::StopRequested => return Ok(()),\n                Event::Pressed(_) | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}")],
+        [("            Event::Pressed(_)\n            | Event::StopRequested\n            | Event::GrantRevoked(_)\n            | Event::Opened\n            | Event::Closed => {}", "            Event::StopRequested => return Ok(Flow::Return),\n            Event::Pressed(_) | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}")],
         [("lifecycle", "stop_requested_adds_nothing_the_close_cannot_do")],
+    ),
+    (
+        "the kit loop never runs the cleanup",
+        "../capsule-kit/guest/src/v2/resident.rs",
+        [("        self.0.cleanup();\n", "")],
+        [("lifecycle", "closing_the_stream_runs_the_resident_cleanup_once_within_the_grace_period")],
     ),
     (
         "a trap during instantiation is returned as a bare error",
@@ -204,14 +224,14 @@ CASES = [
     ),
     (
         "the guest uses the bytes without waiting for the trailing future",
-        "guests/photo/src/lib.rs",
+        KIT_V2,
         [("    trailer.await?;\n", "    let _ = trailer;\n")],
         [("streaming", "an_object_that_grows_past_the_cap_is_refused_and_nothing_partial_is_used")],
     ),
     (
         "the guest does not count what arrives",
-        "guests/photo/src/lib.rs",
-        [("        if bytes.len() + chunk.len() > MAX_PHOTO_BYTES {", "        if false && bytes.len() + chunk.len() > MAX_PHOTO_BYTES {")],
+        KIT_V2,
+        [("        if part.len() > cap - bytes.len() {", "        if false && part.len() > cap - bytes.len() {")],
         [("streaming", "a_guest_refuses_more_bytes_than_it_asked_for_even_if_they_arrive")],
     ),
     # Proof 3: ui.present, one typed document.
@@ -322,7 +342,8 @@ CASES = [
 
 def build(relative):
     # kit.build stops the run unless Cargo compiled the crate of the mutant in place.
-    if relative.startswith("guests/"):
+    # The capsule kit's guest crate is built into the resident guest.
+    if relative.startswith(("guests/", "../capsule-kit/")):
         kit.build(["cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown", *GUESTS], ROOT)
     else:
         kit.build(["cargo", "test", "--locked", "-p", "bus2-host", "--no-run"], ROOT)

@@ -277,7 +277,7 @@ async function repairJourney(assistant, offer) {
   await configureTokens(assistant, 1024);
   const owner = await stopInstalledModelRun({ assistant, resourceAction, startTurn: () => startResourceTurn(assistant, offer,
     "Write a numbered list from 1 to 1000. Each item must say hello and give one detail. Continue the list without an introduction or conclusion.", 1024) });
-  modelRepair.stop = { run_id: owner.run.run_id, status: "cancelled", production_guard: true, whole_engine_exit: true };
+  modelRepair.stop = { run_id: owner.run.run_id, status: "cancelled", runtime_owned_engine: true, whole_engine_exit: true };
   await page.screenshot({ path: join(evidence, "repair-stop.png"), fullPage: true });
   subcheck = "get_other_model";
   await returnInstalledHome(page, assistant, evidence);

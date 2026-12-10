@@ -1891,6 +1891,7 @@ dependencies = [
  "wasmparser 0.254.2",
  "wat",
  "webpki-roots 1.0.10",
+ "wit-component 0.247.0",
  "x-wing",
  "x25519-dalek",
  "x509-parser 0.18.1",

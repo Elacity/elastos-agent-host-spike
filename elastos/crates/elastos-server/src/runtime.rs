@@ -287,9 +287,33 @@ struct FolderStart {
     manifest_bytes: Vec<u8>,
     #[cfg(unix)]
     left: Budget,
-    cid: LabCid,
+    cid: FolderIdentity,
     entrypoint: Vec<u8>,
     data_dir: Option<PathBuf>,
+}
+
+enum FolderIdentity {
+    Walk(LabCid),
+    #[cfg(unix)]
+    Archive(String),
+}
+
+impl FolderIdentity {
+    fn archive_verified(&self) -> bool {
+        match self {
+            Self::Walk(_) => false,
+            #[cfg(unix)]
+            Self::Archive(_) => true,
+        }
+    }
+
+    fn cid_text(&self) -> String {
+        match self {
+            Self::Walk(cid) => cid.to_string(),
+            #[cfg(unix)]
+            Self::Archive(cid) => cid.clone(),
+        }
+    }
 }
 
 /// The signer that admitted a capsule: the trusted key that verified it, the
@@ -4279,10 +4303,16 @@ impl Runtime {
                 "Entrypoint must be a relative path within the capsule directory".into(),
             ));
         }
-        // The same rule for what is on disk, before anything opens it.
+        let archive_verified = folder_start
+            .as_ref()
+            .is_some_and(|start| start.cid.archive_verified());
+        // The archive path already compared the installed files and retains
+        // the authenticated entrypoint. Other starts keep their disk check.
         #[cfg(test)]
         self.live_run_await("entrypoint").await;
-        check_entrypoint_file(path, &manifest.entrypoint).await?;
+        if !archive_verified {
+            check_entrypoint_file(path, &manifest.entrypoint).await?;
+        }
 
         tracing::info!(
             "Loading capsule '{}' ({:?})",
@@ -4301,16 +4331,16 @@ impl Runtime {
         // one walk read otherwise outside dev mode.
         #[cfg(unix)]
         let folder_left = folder_start.as_ref().map(|start| start.left);
-        let (folder_cid, folder_data_dir) = match &folder_start {
-            Some(start) => (Some(start.cid), start.data_dir.clone()),
-            None => (None, None),
+        let (folder_cid, folder_data_dir, folder_entrypoint) = match folder_start {
+            Some(start) => (Some(start.cid), start.data_dir, Some(start.entrypoint)),
+            None => (None, None, None),
         };
         // `dev_unsigned` marks the one case with no walk: a dev mode folder
         // start. Its load is the dev-only one, not the checked one.
         let (admitted_bytes, dev_unsigned) = if manifest.is_component_capsule() {
-            match (walked, folder_start) {
+            match (walked, folder_entrypoint) {
                 (Some(bytes), _) => (Some(bytes), false),
-                (None, Some(start)) => (Some(start.entrypoint), false),
+                (None, Some(entrypoint)) => (Some(entrypoint), false),
                 (None, None) => (
                     Some(crate::component::read_admitted_entrypoint(path, &manifest).await?),
                     true,
@@ -4326,39 +4356,57 @@ impl Runtime {
         };
 
         // Verify signature if verifier is configured
-        let signer = self
-            .verify_capsule_signature(
+        let signer = if archive_verified
+            && manifest.signature.is_none()
+            && manifest.agent.is_none()
+            && matches!(
+                *self.unsigned_capsules.read().await,
+                UnsignedCapsules::InstalledRelease(_)
+            ) {
+            Signer::InstalledRelease
+        } else {
+            self.verify_capsule_signature(
                 &manifest,
                 path,
                 admitted_bytes.as_deref(),
                 Some(&manifest_bytes),
             )
-            .await?;
+            .await?
+        };
         // A release folder resolves its dependencies against the installed release.
         // Other folder starts keep the pinned-bundle admission rule.
         #[cfg(unix)]
         let closed_release = if let (Some(data), Some(cid), Some(left)) =
-            (folder_data_dir.as_deref(), folder_cid, folder_left)
+            (folder_data_dir.as_deref(), folder_cid.as_ref(), folder_left)
         {
             let pins = crate::setup::installed_launch_release_pins(data)
                 .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
             if let Some(pins) = pins.filter(|pins| pins.member(data, path)) {
-                let row = pins
-                    .resolve(&manifest.name, false)
-                    .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+                let row = if archive_verified {
+                    pins.resolve_installed_path(data, path)
+                        .filter(|row| row.name() == manifest.name)
+                        .ok_or_else(|| {
+                            ElastosError::InvalidManifest(
+                                "archive_launch_not_release_member".into(),
+                            )
+                        })?
+                } else {
+                    pins.resolve(&manifest.name, false)
+                        .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?
+                };
                 let expected = pins
                     .record(&row)
                     .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?
                     .bundle_cid
                     .clone();
-                if cid.to_string() != expected {
+                if cid.cid_text() != expected {
                     return Err(ElastosError::InvalidManifest(format!(
                         "installed folder differs from the signed capsule record bundle CID for {}",
                         manifest.name
                     )));
                 }
                 bundle_admission::judge_release_closure(
-                    &cid.to_string(),
+                    &cid.cid_text(),
                     &manifest.name,
                     &manifest_bytes,
                     &pins
@@ -4393,9 +4441,18 @@ impl Runtime {
         // signed bundle, or the CID the Home's own install record holds for
         // this folder. The signature check above names the signer; this names
         // the bytes.
-        if let Some(cid) = folder_cid {
-            self.accept_folder_start(path, &manifest, &cid, folder_data_dir.as_deref())
-                .await?;
+        match &folder_cid {
+            Some(FolderIdentity::Walk(cid)) => {
+                self.accept_folder_start(path, &manifest, cid, folder_data_dir.as_deref())
+                    .await?;
+            }
+            #[cfg(unix)]
+            Some(FolderIdentity::Archive(_)) if !closed_release => {
+                return Err(ElastosError::InvalidManifest(
+                    "archive_launch_not_release_member".into(),
+                ));
+            }
+            _ => {}
         }
 
         // A manifest that declares an agent runs only through a launch that
@@ -4454,7 +4511,7 @@ impl Runtime {
         {
             self.bind_component_context(
                 &handle,
-                admitted_cid.or_else(|| folder_cid.map(|cid| cid.to_string())),
+                admitted_cid.or_else(|| folder_cid.as_ref().map(FolderIdentity::cid_text)),
                 folder_data_dir.as_deref(),
             )
             .await?;
@@ -4516,14 +4573,36 @@ impl Runtime {
             }
         };
         before_walk(path);
-        let walked = bundle_admission::walk_folder(path, bundle_admission::BUNDLE_WALK_BUDGET)
-            .map_err(|refusal| {
-                ElastosError::InvalidManifest(format!(
+        let walked = match bundle_admission::walk_folder(path, bundle_admission::BUNDLE_WALK_BUDGET)
+        {
+            Ok(walked) => walked,
+            #[cfg(unix)]
+            Err(refusal) if bundle_admission::archive_walk_limit(&refusal) => {
+                let folder = path.to_owned();
+                let data = data_dir.clone();
+                let archive = tokio::task::spawn_blocking(move || {
+                    crate::release_closure::installed_archive_component(data.as_deref(), &folder)
+                })
+                .await
+                .map_err(|error| ElastosError::Io(std::io::Error::other(error)))?
+                .map_err(|error| ElastosError::InvalidManifest(format!("{refusal}: {error:#}")))?;
+                return Ok(Some(FolderStart {
+                    manifest: archive.manifest,
+                    manifest_bytes: archive.manifest_bytes,
+                    left: archive.remaining_closure_budget,
+                    cid: FolderIdentity::Archive(archive.cid),
+                    entrypoint: archive.entrypoint,
+                    data_dir,
+                }));
+            }
+            Err(refusal) => {
+                return Err(ElastosError::InvalidManifest(format!(
                     "Folder {} is not a bundle a folder start accepts: {}",
                     path.display(),
                     refusal
-                ))
-            })?;
+                )));
+            }
+        };
         #[cfg(unix)]
         let left =
             bundle_admission::budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report);
@@ -4553,7 +4632,7 @@ impl Runtime {
             manifest_bytes: manifest_bytes.to_vec(),
             #[cfg(unix)]
             left,
-            cid: bundle.cid(),
+            cid: FolderIdentity::Walk(bundle.cid()),
             entrypoint: entrypoint.to_vec(),
             data_dir,
         }))

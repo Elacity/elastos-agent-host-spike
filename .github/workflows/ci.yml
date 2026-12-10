@@ -533,7 +533,7 @@ jobs:
       - name: unsupported operating system arm
         working-directory: elastos
         run: |
-          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo check -p elastos-runtime --lib
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo check -p elastos-runtime --lib --tests
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported -- os_refusal 2>&1 | tee unsupported-os-refusal.log
           # The refusal tests live in the elastos binary (server_infra); a filter that matches nothing must fail.
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-refusal.log
@@ -876,6 +876,20 @@ jobs:
           cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
           grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
           free -m
+      - name: prove stock Ubuntu AppArmor refusal then allow confined engine tests
+        if: runner.environment == 'github-hosted'
+        working-directory: elastos
+        run: |
+          set -euo pipefail
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+          log="${RUNNER_TEMP}/stock-ubuntu-apparmor-refusal.log"
+          cargo test --workspace --locked --lib -- provider::engine_owner::tests::stock_ubuntu_apparmor_refuses_engine_start --exact --color never 2>&1 | tee "$log"
+          test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$log")" -eq 1
+          if grep -qF 'FAILED' "$log"; then echo "::error::refusal test reported FAILED"; exit 1; fi
+          # Ubuntu's documented per-boot setting enables the full confined suite.
+          # https://documentation.ubuntu.com/release-notes/24.04/
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: cargo test
         working-directory: elastos
         env:

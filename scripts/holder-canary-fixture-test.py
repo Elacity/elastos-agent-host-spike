@@ -25,6 +25,12 @@ CANONICAL_SOURCE_DID = "did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe
 CANONICAL_SIGNER_DID = "did:key:z6MkvDqGT54cXesYGvABpF1UapVNwjCqRcafi4Px6Thv5T3Z"
 
 
+def unchanged_metadata(info):
+    # Reads and directory traversal can change access time.
+    return (info.st_ino, info.st_dev, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns, info.st_nlink, info.st_uid, info.st_gid)
+
+
 class HolderFixtureTests(unittest.TestCase):
     def setUp(self):
         # These tests mock Runtime signing. Folder naming is independently
@@ -420,17 +426,17 @@ class HolderFixtureTests(unittest.TestCase):
             capsule = data / "capsules/kubo"
 
             def snapshot():
-                return {p.relative_to(data): (p.read_bytes(), p.stat())
+                return {p.relative_to(data): (p.read_bytes(), unchanged_metadata(p.stat()))
                         for p in [data / "components.json", capsule, *capsule.rglob("*")]
                         if p.is_file()}
 
             before = snapshot()
-            capsule_stat = capsule.stat()
+            capsule_stat = unchanged_metadata(capsule.stat())
             with patch.object(fixture.subprocess, "run", side_effect=self._sign_reply), \
                  patch.object(fixture, "component_platform", return_value="linux-amd64"):
                 fixture.sign_install(home, data, runtime, lambda path: {})
             self.assertEqual(snapshot(), before)
-            self.assertEqual(capsule.stat(), capsule_stat)
+            self.assertEqual(unchanged_metadata(capsule.stat()), capsule_stat)
             marker = capsule / ".elastos-executable-sha256"
             expected = (fixture.sha(data / "bin/kubo") + "\n").encode()
             self.assertEqual(marker.read_bytes(), expected)
@@ -460,7 +466,7 @@ class HolderFixtureTests(unittest.TestCase):
                         os.link(target, marker)
                     else:
                         marker.write_bytes(b"0" * 64 + b"\n" if case == "tampered" else b"x" * 129)
-                    before = marker.read_bytes(), marker.lstat()
+                    before = marker.read_bytes(), unchanged_metadata(marker.lstat())
                     result = seed("--verify-installed")
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     message = {"tampered": "Installed Kubo executable receipt differs from its recipe",
@@ -468,7 +474,7 @@ class HolderFixtureTests(unittest.TestCase):
                                "hardlink": "single-link regular file",
                                "oversized": "executable receipt exceeds its size bound"}[case]
                     self.assertIn(message, result.stderr)
-                    self.assertEqual((marker.read_bytes(), marker.lstat()), before)
+                    self.assertEqual((marker.read_bytes(), unchanged_metadata(marker.lstat())), before)
                     self.assertEqual(target.read_bytes(), expected)
             self.assertFalse(list(marker.parent.glob(".elastos-executable-sha256-*")))
 

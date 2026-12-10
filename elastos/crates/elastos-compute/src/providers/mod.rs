@@ -14,7 +14,8 @@ use std::sync::Arc;
 pub use component::TestGate;
 pub use component::{
     ActivationOrder, ActivationOutcome, ComponentProvider, LaunchRead, ResidentActivation,
-    SEALED_BRIDGE, STOPPED_BEFORE_RUN, STOPPED_DURING_START, V2_FRAME_ROUTE_DEADLINE,
+    COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
+    V2_FRAME_ROUTE_DEADLINE,
 };
 
 /// Synchronous request/response bridge from a Component into the Runtime Bus.
