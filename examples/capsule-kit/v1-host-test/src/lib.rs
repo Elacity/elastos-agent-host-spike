@@ -307,12 +307,16 @@ pub mod measure {
 
     use super::Bridge;
     use serde_json::{json, Value};
-    use wasmtime::component::{bindgen, Component, HasSelf, Linker};
-    use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+    use wasmtime::component::{bindgen, Access, Component, HasSelf, Linker};
+    use wasmtime::{AsContext, Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
     bindgen!({
         path: "../../../elastos/wit",
         world: "product-capsule-v1",
+        imports: {
+            "elastos:bus/capabilities.request": store,
+            "elastos:bus/providers.invoke": store,
+        },
     });
 
     use elastos::bus::types::{
@@ -322,10 +326,19 @@ pub mod measure {
 
     pub const RUNTIME_FUEL: u64 = 100_000_000;
 
+    /// Guest fuel for a run and each write from its grant to its invocation.
+    #[derive(Debug)]
+    pub struct RunFuel {
+        pub total: u64,
+        pub write_steps: Vec<u64>,
+    }
+
     struct State {
         bridge: Bridge,
         capsule: String,
         limits: StoreLimits,
+        after_write_grant: Option<u64>,
+        write_steps: Vec<u64>,
     }
 
     fn bus_error(response: &Value) -> BusError {
@@ -344,6 +357,7 @@ pub mod measure {
 
     impl elastos::bus::runtime::Host for State {
         fn info(&mut self) -> RuntimeInfo {
+            self.after_write_grant = None;
             RuntimeInfo {
                 abi: "elastos.component/v1".into(),
                 runtime_version: "host-test".into(),
@@ -353,6 +367,7 @@ pub mod measure {
 
     impl elastos::bus::identity::Host for State {
         fn context(&mut self) -> IdentityContext {
+            self.after_write_grant = None;
             IdentityContext {
                 principal: Some("person:local:test".into()),
                 capsule: self.capsule.clone(),
@@ -362,28 +377,56 @@ pub mod measure {
         }
     }
 
-    impl elastos::bus::capabilities::Host for State {
-        fn request(&mut self, request: CapabilityRequest) -> Result<CapabilityGrant, BusError> {
-            let response = self.bridge.capability(&json!({
+    impl elastos::bus::capabilities::Host for State {}
+
+    impl elastos::bus::capabilities::HostWithStore<State> for HasSelf<State> {
+        fn request(
+            mut host: Access<'_, State, Self>,
+            request: CapabilityRequest,
+        ) -> Result<CapabilityGrant, BusError> {
+            host.get().after_write_grant = None;
+            let response = host.get().bridge.capability(&json!({
                 "resource": request.resource,
                 "action": request.actions[0],
             }));
             match response["token"].as_str() {
-                Some(token) => Ok(CapabilityGrant {
-                    id: token.into(),
-                    resource: request.resource,
-                    actions: request.actions,
-                    expires_at_ms: None,
-                }),
+                Some(token) => {
+                    if request.actions.first().map(String::as_str) == Some("write") {
+                        let remaining = host.as_context().get_fuel().unwrap();
+                        host.get().after_write_grant = Some(remaining);
+                    }
+                    Ok(CapabilityGrant {
+                        id: token.into(),
+                        resource: request.resource,
+                        actions: request.actions,
+                        expires_at_ms: None,
+                    })
+                }
                 None => Err(bus_error(&response)),
             }
         }
     }
 
-    impl elastos::bus::providers::Host for State {
-        fn invoke(&mut self, request: InvokeRequest) -> Result<InvokeResponse, BusError> {
+    impl elastos::bus::providers::Host for State {}
+
+    impl elastos::bus::providers::HostWithStore<State> for HasSelf<State> {
+        fn invoke(
+            mut host: Access<'_, State, Self>,
+            request: InvokeRequest,
+        ) -> Result<InvokeResponse, BusError> {
+            // Every hostcall ends the pending interval. Only the immediately
+            // following write invocation is a write step.
+            if let ("write", Some(before)) = (
+                request.operation.as_str(),
+                host.get().after_write_grant.take(),
+            ) {
+                let remaining = host.as_context().get_fuel().unwrap();
+                host.get()
+                    .write_steps
+                    .push(before.checked_sub(remaining).expect("fuel is monotonic"));
+            }
             let body: Value = serde_json::from_slice(&request.body).unwrap();
-            let response = self.bridge.invoke(&json!({
+            let response = host.get().bridge.invoke(&json!({
                 "uri": request.resource,
                 "operation": request.operation,
                 "body": body,
@@ -415,6 +458,20 @@ pub mod measure {
         capsule: &str,
         fuel: u64,
     ) -> (Result<(), String>, u64) {
+        let (outcome, fuel) = run_detailed(bridge, component, capsule, fuel);
+        (outcome, fuel.total)
+    }
+
+    /// Like `run`, with guest fuel between a successful write grant and the
+    /// immediately following write invocation. A missing write has no entry.
+    /// Host work consumes no guest fuel; lowering and lifting at the Bus
+    /// boundary are included. Any intervening hostcall clears the interval.
+    pub fn run_detailed(
+        bridge: Bridge,
+        component: &Path,
+        capsule: &str,
+        fuel: u64,
+    ) -> (Result<(), String>, RunFuel) {
         let mut config = Config::new();
         config.wasm_component_model(true);
         config.consume_fuel(true);
@@ -436,6 +493,8 @@ pub mod measure {
                 bridge,
                 capsule: capsule.to_string(),
                 limits,
+                after_write_grant: None,
+                write_steps: Vec::new(),
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -449,7 +508,14 @@ pub mod measure {
             Err(trap) => Err(format!("{:?}", trap.root_cause())),
         };
         let used = fuel - store.get_fuel().unwrap();
-        (outcome, used)
+        let write_steps = std::mem::take(&mut store.data_mut().write_steps);
+        (
+            outcome,
+            RunFuel {
+                total: used,
+                write_steps,
+            },
+        )
     }
 }
 

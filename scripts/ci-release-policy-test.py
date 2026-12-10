@@ -4837,6 +4837,217 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
             "pidfd_exited": lambda _, timeout=0: False,
         })
 
+    def test_request_observers_consume_once_across_idle_polls(self):
+        for kind in ("FiniteRuntime", "RepairRuntime"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                finite = kind == "FiniteRuntime"
+                if not finite:
+                    owner = self.journey[kind].__new__(self.journey[kind])
+                    owner.control, owner.home, owner.data = Path(temp), Path(temp), Path(temp)
+                    owner.record, owner.stop, owner.error = {"actions": []}, mock.Mock(), None
+                path, response = owner.control / "request.json", owner.control / "response.json"
+                writer = self.journey["private_json"]
+                writer(path, {"id": 1, "action": "engine_running"})
+                held = [os.open(path, os.O_RDONLY)]
+                reads, turns, polls = [], [], []
+                fstat = os.fstat
+                request_inodes = {fstat(held[0]).st_ino}
+
+                def race_on_reread(fd):
+                    inode = fstat(fd).st_ino
+                    if inode not in request_inodes:
+                        return fstat(fd)
+                    if inode in reads:
+                        writer(path, {"id": 2, "action": "engine_stopped"})
+                    reads.append(inode)
+                    return fstat(fd)
+
+                def stage():
+                    # Save the boundary for assertion outside observe's exception handler.
+                    turns.append((path.exists(), response.exists()))
+                    return {}
+
+                if finite:
+                    owner.started = time.monotonic()
+                    owner.observe_once = mock.Mock(return_value={})
+                    owner.engines = mock.Mock(return_value=[103])
+                    owner.known = {103: {"start_ticks": 803}}
+                    owner.engine, owner.engine_members, owner.fds = 103, {103}, {103: 1103}
+                    # Keep the production action and its ID validation; supply engine observations.
+                    original = owner.action
+                    def action(request):
+                        stage()
+                        owner.observe_once = mock.Mock(return_value={103: {"group": 103}})
+                        owner.engines.return_value = [103] if request["id"] == 1 else []
+                        original(request)
+                    owner.action = action
+                    owner.stop.is_set.side_effect = lambda: len(polls) >= 6
+                else:
+                    owner.engine_running = stage
+                    owner.engine_stopped = stage
+
+                def wait(_):
+                    polls.append(1)
+                    if len(polls) == 4:
+                        self.assertEqual(writer(response)["id"], 1)
+                        response.unlink()
+                        writer(path, {"id": 2, "action": "engine_stopped"})
+                        held.append(os.open(path, os.O_RDONLY))
+                        request_inodes.add(fstat(held[-1]).st_ino)
+                    return len(polls) >= 6
+
+                owner.stop.wait.side_effect = wait
+                try:
+                    with mock.patch.object(os, "fstat", side_effect=race_on_reread), \
+                            mock.patch.dict(self.globals, {"pidfd_exited": lambda _: True}):
+                        owner.observe()
+                    self.assertIsNone(owner.error, getattr(owner, "failure", None))
+                    self.assertEqual(len(reads), 2)
+                    self.assertEqual(turns, [(False, False), (False, False)])
+                    self.assertEqual(writer(response)["id"], 2)
+                    self.assertEqual(writer(response)["status"], "passed")
+                finally:
+                    for fd in held:
+                        os.close(fd)
+
+    def test_request_observers_reject_replay_and_keep_failed_action_id(self):
+        for kind in ("FiniteRuntime", "RepairRuntime"):
+            for fault in ("replay", "failure", "bool", "null", "list", "number", "string", "true"):
+                with self.subTest(kind=kind, fault=fault), tempfile.TemporaryDirectory() as temp:
+                    finite = kind == "FiniteRuntime"
+                    owner, _ = self.finite_owner(Path(temp))
+                    if finite:
+                        owner.started = time.monotonic()
+                        rows = self.process_rows(owner)
+                        # Stub the census, not the SEC-CON-1 engine checks.
+                        owner.observe_once = mock.Mock(return_value=rows)
+                        owner.known = rows
+                    else:
+                        owner = self.journey[kind].__new__(self.journey[kind])
+                        owner.control, owner.home, owner.data = Path(temp), Path(temp), Path(temp)
+                        owner.record, owner.stop, owner.error = {"actions": []}, mock.Mock(), None
+                    path = owner.control / "request.json"
+                    response = owner.control / "response.json"
+                    writer = self.journey["private_json"]
+                    non_objects = {"null": None, "list": [], "number": 1, "string": "x", "true": True}
+                    value = (non_objects[fault] if fault in non_objects else
+                             {"id": True if fault == "bool" else 1, "action": "engine_running"})
+                    path.write_text(json.dumps(value))
+                    path.chmod(0o600)
+                    before = path.lstat()
+                    calls = []
+
+                    def stage():
+                        calls.append((path.exists(), response.exists()))
+                        if fault == "failure":
+                            raise RuntimeError("finite journey engine stage deadline")
+                        return {}
+
+                    if finite:
+                        original = owner.action
+                        def action(request):
+                            stage()
+                            original(request)
+                        owner.action = action
+                    else:
+                        owner.engine_running = stage
+                    polls = []
+
+                    def wait(_):
+                        polls.append(1)
+                        if len(polls) == (1 if finite else 2):
+                            self.assertEqual(writer(response)["status"], "passed")
+                            writer(path, value)
+                        if len(polls) > 4:
+                            raise AssertionError("replayed request was silently skipped")
+                        return False
+
+                    owner.stop.wait.side_effect = wait
+                    owner.observe()
+                    saved = writer(response)
+                    self.assertEqual(saved, {"id": 2 if fault == "replay" else 1, "status": "failed"})
+                    self.assertIsNotNone(owner.error)
+                    self.assertEqual(owner.failure["type"], "RuntimeError")
+                    if fault in non_objects:
+                        self.assertEqual(owner.failure["message"], "finite journey control must be an object")
+                        self.assertEqual(path.lstat(), before)
+                        self.assertEqual(path.read_text(), json.dumps(value))
+                        self.assertEqual(calls, [])
+                    elif fault != "failure":
+                        self.assertEqual(owner.failure["message"],
+                                         "finite journey stage binding differs" if finite
+                                         else "repair journey control binding differs")
+                    if finite:
+                        self.assertEqual(owner.last_action, 1 if fault == "replay" else 0)
+                    else:
+                        self.assertEqual(owner.record["actions"], ["engine_running"] if fault == "replay" else [])
+                    self.assertEqual(path.exists(), fault in non_objects)
+                    if fault == "failure":
+                        self.assertEqual(calls, [(False, False)])
+
+    def test_take_private_json_preserves_unsafe_files_and_unlink_failure(self):
+        take = self.journey["take_private_json"]
+        for fault in ("symlink", "mode", "hardlink", "json"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "request.json"
+                if fault == "symlink":
+                    path.symlink_to(Path(temp) / "absent")
+                else:
+                    self.journey["private_json"](path, {"id": 1})
+                    if fault == "mode":
+                        path.chmod(0o644)
+                    elif fault == "hardlink":
+                        os.link(path, Path(temp) / "other")
+                    else:
+                        path.write_text("invalid json")
+                before = path.lstat()
+                with self.assertRaises((OSError, RuntimeError, ValueError)):
+                    take(path)
+                self.assertEqual(path.lstat(), before)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "request.json"
+            self.assertIs(take(path), self.journey["NO_PRIVATE_JSON"])
+            self.journey["private_json"](path, {"id": 1})
+            with mock.patch.object(os, "unlink", side_effect=FileNotFoundError("lost ownership")):
+                with self.assertRaises(FileNotFoundError):
+                    take(path)
+
+    def test_take_private_json_refuses_non_objects_after_private_checks(self):
+        take = self.journey["take_private_json"]
+        for value in (None, [], 1, "x", True):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "request.json"
+                path.write_text(json.dumps(value))
+                path.chmod(0o600)
+                before = path.lstat()
+                with self.assertRaisesRegex(RuntimeError, "^finite journey control must be an object$"):
+                    take(path)
+                self.assertEqual(path.lstat(), before)
+                self.assertEqual(path.read_text(), json.dumps(value))
+        for fault in ("mode", "hardlink", "symlink"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "request.json"
+                path.write_text("null")
+                path.chmod(0o600)
+                if fault == "mode":
+                    path.chmod(0o644)
+                elif fault == "hardlink":
+                    os.link(path, Path(temp) / "other")
+                else:
+                    target = Path(temp) / "target.json"
+                    path.rename(target)
+                    path.symlink_to(target)
+                before = path.lstat()
+                if fault == "symlink":
+                    with self.assertRaises(OSError) as caught:
+                        take(path)
+                    self.assertEqual(caught.exception.errno, errno.ELOOP)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "^finite journey control ownership differs$"):
+                        take(path)
+                self.assertEqual(path.lstat(), before)
+
     def test_finite_engine_ownership_and_artifact_binding(self):
         for fault, message in (
             (None, None), ("old_chain", "retired guard process"),

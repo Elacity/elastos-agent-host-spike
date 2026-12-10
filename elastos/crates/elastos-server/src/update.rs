@@ -1058,6 +1058,8 @@ async fn run_update_with_restart(
     }
     println!();
 
+    let explicit_rollback = force && head_cid_override.is_some();
+
     // 2. Resolve release head
     let mut resolved_head_cid: Option<String> = None;
     let mut discovered_head_bytes: Option<Vec<u8>> = None;
@@ -1153,6 +1155,7 @@ async fn run_update_with_restart(
             auto_confirm,
             force,
             repair_invalid_version,
+            explicit_rollback,
             discovery_method,
             carrier_context,
             apply_mode,
@@ -1286,6 +1289,7 @@ async fn run_upgrade_from_head(
         auto_confirm,
         force,
         false,
+        force && resolved_head_cid.is_some(),
         discovery_method,
         carrier_context,
         apply_mode,
@@ -1364,6 +1368,7 @@ async fn run_upgrade_with_restart(
     auto_confirm: bool,
     force: bool,
     repair_invalid_version: bool,
+    explicit_rollback: bool,
     discovery_method: &str,
     carrier_context: crate::setup::FirstPartyCarrierContext,
     apply_mode: ApplyMode,
@@ -1437,11 +1442,10 @@ async fn run_upgrade_with_restart(
         )));
     }
     // Only an explicit CLI Undo may return to a release that predates v2 records.
-    let pre_records_rollback = force
+    let pre_records_rollback = explicit_rollback
         && !repair_invalid_version
         && version_order == Ordering::Less
-        && restart_owner.is_none()
-        && resolved_head_cid.is_some();
+        && restart_owner.is_none();
     // Admission still precedes same-version success and every download or write.
     refused(
         crate::capsule_record::CapsuleRecords::from_release(
@@ -4167,6 +4171,7 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
                 "fixture",
                 crate::setup::FirstPartyCarrierContext::Setup,
                 ApplyMode::FrozenOffline,
@@ -5123,6 +5128,79 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn pre_v2_undo_preserves_named_release_refusals() {
+        for (case, expected) in [
+            ("wrong-signer-head", "Signer DID mismatch"),
+            ("wrong-signer-release", "Signer DID mismatch"),
+            ("tampered-binary", "Binary SHA-256 mismatch"),
+            ("wrong-platform", "No binary CID for platform"),
+            ("wrong-version", "Installed binary version mismatch"),
+        ] {
+            let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+            let before = release_files(&data, &binary);
+            let mut publication = pre_v2_fixture(EMPTY_COMPONENTS, None);
+            let head: serde_json::Value =
+                serde_json::from_slice(&publication.content[&publication.head_cid]).unwrap();
+            let release: serde_json::Value = serde_json::from_slice(
+                &publication.content[head["payload"]["latest_release_cid"].as_str().unwrap()],
+            )
+            .unwrap();
+            let mut payload = release["payload"].clone();
+            payload.as_object_mut().unwrap().remove("capsule_records");
+            match case {
+                "wrong-platform" => payload["platforms"] = serde_json::json!({}),
+                "wrong-version" => payload["version"] = serde_json::json!("0.6.8"),
+                "tampered-binary" => {
+                    let cid = payload["platforms"][detect_release_platform()]["binary"]["cid"]
+                        .as_str()
+                        .unwrap();
+                    publication.content.get_mut(cid).unwrap().push(b'\n');
+                }
+                _ => {}
+            }
+            let version = payload["version"].clone();
+            let release = signed_envelope(
+                if case == "wrong-signer-release" { 9 } else { 7 },
+                payload,
+                "elastos.release.v1",
+            );
+            let mut head = binding_head(&release);
+            head["version"] = version;
+            let head = signed_envelope(
+                if case == "wrong-signer-head" { 9 } else { 7 },
+                head,
+                "elastos.release.head.v1",
+            );
+            let head_cid = raw_cid(&head);
+            publication.content.insert(raw_cid(&release), release);
+            publication.content.insert(head_cid.clone(), head);
+            let fetch: FetchFn = Box::new(move |cid| {
+                let bytes = publication.content[&cid].clone();
+                Box::pin(async move { Ok(bytes) })
+            });
+            let error = run_update_for_data_dir_with_mode(
+                &data,
+                &fetch,
+                None,
+                false,
+                Some(head_cid),
+                "0.7.0",
+                true,
+                true,
+                false,
+                crate::setup::FirstPartyCarrierContext::Setup,
+                ApplyMode::Normal,
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
+            assert_eq!(release_files(&data, &binary), before, "{case}");
+            assert!(!InstallTransaction::has_pending_recovery(&binary), "{case}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn pre_v2_rollback_checks_archive_records_before_check_or_binary_fetch() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         for records in [
@@ -5311,7 +5389,12 @@ mod tests {
             std::fs::write(metadata.join("capsule.json"), b"native provider metadata").unwrap();
             std::os::unix::fs::symlink("capsule.json", metadata.join("metadata-link")).unwrap();
             let before = release_files(&data, &binary);
-            let publication = pre_v2_fixture(EMPTY_COMPONENTS, None);
+            let publication = published_release_with_version(
+                b"#!/bin/sh\nprintf 'elastos 0.6.9\\n'\n",
+                EMPTY_COMPONENTS,
+                None,
+                "0.6.9",
+            );
             let head = publication.head_cid.clone();
             let fetch: FetchFn = Box::new(move |cid| {
                 let bytes = publication.content.get(&cid).unwrap().clone();
