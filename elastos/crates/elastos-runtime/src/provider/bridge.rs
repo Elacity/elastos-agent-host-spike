@@ -3650,6 +3650,60 @@ mod tests {
     // Every delayed-reap test owns the same process-global fence hook.
     use super::super::child::tests::REAP_HOLD_LOCK as REAP_TEST_LOCK;
 
+    /// The bridge refuses a custody root that is not `inactive` or
+    /// `pools/<64 lowercase hex>` before it admits, verifies, or starts a child.
+    /// Deleting that check lets these roots reach executable verification.
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_custody_provision_refuses_an_invalid_root_before_a_child() {
+        const REFUSAL: &str = "custody-provider provisioning refused: invalid custody root";
+        let uppercase = format!("pools/{}", "A".repeat(64));
+        let pool = format!("pools/{}", "ab".repeat(32));
+        for root_path in [
+            "../outside",
+            "/tmp",
+            "pools/short",
+            uppercase.as_str(),
+            "../../identity",
+        ] {
+            let error = custody_provision_refusal(root_path).await;
+            assert_eq!(error, REFUSAL, "{root_path}");
+        }
+        for root_path in ["inactive", pool.as_str()] {
+            let error = custody_provision_refusal(root_path).await;
+            assert!(
+                error != REFUSAL
+                    && (error.contains("test refusal")
+                        || error.contains("this operating system has no confinement")),
+                "{root_path}: {error}"
+            );
+        }
+    }
+
+    async fn custody_provision_refusal(root_path: &str) -> String {
+        let home = tempfile::tempdir().unwrap();
+        let binary = home.path().join("custody-provider-must-not-start");
+        let executable = CheckedExecutable::refused(&binary, "test refusal".into());
+        let error = ProviderBridge::spawn_custody_provision(
+            &executable,
+            home.path(),
+            root_path,
+            "0x00",
+            64,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect_err("custody provisioning returns a refusal");
+        let written: Vec<_> = std::fs::read_dir(home.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            written.is_empty() && !binary.exists(),
+            "{root_path}: a refused root starts no child, left {written:?}"
+        );
+        error
+    }
+
     fn sleeping_reap_child() -> libc::pid_t {
         // Resolve the bound before fork: only signal-safe syscalls run in the child.
         let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };

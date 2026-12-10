@@ -5,7 +5,9 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use elastos_runtime::provider::{CheckedExecutable, ProviderBridge, CUSTODY_STATE_ROOT_RELATIVE};
+use elastos_runtime::provider::{
+    CheckedExecutable, ProviderBridge, CUSTODY_FENCE_ROOT_RELATIVE, CUSTODY_STATE_ROOT_RELATIVE,
+};
 use k256::sha2::{Digest, Sha256};
 
 /// Prepare exactly the state directory that the product fence admits.
@@ -28,10 +30,22 @@ pub(super) fn checked(binary: &Path, data_dir: &Path) -> CheckedExecutable {
         .with_home_data_dir(data_dir)
 }
 
-/// A separate thread also permits use inside an existing async test runtime.
-pub fn provision(binary: &Path, state: &Path, issuer: &str) -> Vec<u8> {
+/// Data directory and root name for `state`. The root name is `state` relative
+/// to the custody fence, which is what `spawn_custody_provision` joins.
+pub(super) fn product_root(state: &Path) -> (&Path, &str) {
     let data_dir = state.ancestors().nth(3).expect("custody data directory");
     assert_eq!(state_root(data_dir), state, "use the product custody root");
+    let root_path = state
+        .strip_prefix(data_dir.join(CUSTODY_FENCE_ROOT_RELATIVE))
+        .expect("custody state is under the fence")
+        .to_str()
+        .expect("custody root is unicode");
+    (data_dir, root_path)
+}
+
+/// A separate thread also permits use inside an existing async test runtime.
+pub fn provision(binary: &Path, state: &Path, issuer: &str) -> Vec<u8> {
+    let (data_dir, root_path) = product_root(state);
     let executable = checked(binary, data_dir);
     std::thread::scope(|scope| {
         scope
@@ -43,6 +57,7 @@ pub fn provision(binary: &Path, state: &Path, issuer: &str) -> Vec<u8> {
                     .block_on(ProviderBridge::spawn_custody_provision(
                         &executable,
                         data_dir,
+                        root_path,
                         issuer,
                         8 * 1024,
                         Duration::from_secs(5),

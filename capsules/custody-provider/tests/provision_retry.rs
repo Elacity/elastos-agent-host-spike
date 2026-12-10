@@ -25,16 +25,22 @@ fn issuer() -> String {
     format!("0x{hex}")
 }
 
-fn fenced_provision(data_dir: &Path, issuer: &str) -> Result<Vec<u8>, String> {
+fn fenced_provision(data_dir: &Path, state: &Path, issuer: &str) -> Result<Vec<u8>, String> {
+    let (root_dir, root_path) = custody_test_support::product_root(state);
+    assert_eq!(
+        root_dir, data_dir,
+        "provision the canonical custody data directory"
+    );
     let executable =
-        custody_test_support::checked(Path::new(env!("CARGO_BIN_EXE_custody-provider")), data_dir);
+        custody_test_support::checked(Path::new(env!("CARGO_BIN_EXE_custody-provider")), root_dir);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(ProviderBridge::spawn_custody_provision(
             &executable,
-            data_dir,
+            root_dir,
+            root_path,
             issuer,
             8 * 1024,
             Duration::from_secs(5),
@@ -68,7 +74,7 @@ fn a_fenced_write_failure_leaves_the_root_empty_and_a_retry_succeeds() {
         rlim_max: saved.rlim_max,
     };
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limited) }, 0);
-    let failed = fenced_provision(&data_dir, &issuer);
+    let failed = fenced_provision(&data_dir, &state, &issuer);
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &saved) }, 0);
     unsafe { libc::signal(libc::SIGXFSZ, previous) };
 
