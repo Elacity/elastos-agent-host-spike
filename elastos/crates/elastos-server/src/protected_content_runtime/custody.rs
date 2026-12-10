@@ -1717,16 +1717,45 @@ async fn spawn_custody_provider(
     #[cfg(windows)]
     require_isolated_provider("custody")?;
 
-    let bridge = Arc::new(
-        // Admit against the signed release of the Home whose custody state
-        // this provider serves, not whichever Home the default path names.
-        elastos_runtime::provider::ProviderBridge::spawn(
-            &checked_native_provider_with_data_dir(data_dir, binary_path),
-            bridge_config,
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("failed to spawn inactive custody provider: {error}"))?,
-    );
+    // Admit against the signed release of the Home whose custody state
+    // this provider serves, not whichever Home the default path names.
+    let bridge = {
+        #[cfg(unix)]
+        {
+            let authority = elastos_common::ProviderAuthority {
+                reason: "runtime grant".to_string(),
+                capabilities: Vec::new(),
+                audit_events: Vec::new(),
+                rights: Vec::new(),
+                engine_rights: Vec::new(),
+            };
+            let confined = elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+                "custody-provider",
+                &authority,
+                &checked_native_provider_with_data_dir(data_dir, binary_path),
+                data_dir,
+                bridge_config,
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("failed to spawn inactive custody provider: {error}")
+            })?;
+            Arc::clone(confined.bridge())
+        }
+        #[cfg(windows)]
+        {
+            Arc::new(
+                elastos_runtime::provider::ProviderBridge::spawn(
+                    &checked_native_provider_with_data_dir(data_dir, binary_path),
+                    bridge_config,
+                )
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("failed to spawn inactive custody provider: {error}")
+                })?,
+            )
+        }
+    };
     let startup = async {
         let status =
             request_protected_provider_startup_status(&bridge, "inactive custody provider").await?;

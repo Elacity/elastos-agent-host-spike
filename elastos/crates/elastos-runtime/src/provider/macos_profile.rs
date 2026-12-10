@@ -54,7 +54,8 @@ pub(super) fn render_macos_profile(
         | RuntimeProviderId::Wallet
         | RuntimeProviderId::Localhost
         | RuntimeProviderId::Object
-        | RuntimeProviderId::Chain => "(allow file-read* (literal \"/\"))",
+        | RuntimeProviderId::Chain
+        | RuntimeProviderId::Custody => "(allow file-read* (literal \"/\"))",
     });
     forms.push("(allow sysctl-read)");
     for row in admitted.rows().iter().filter(|row| {
@@ -159,7 +160,8 @@ mod tests {
     #[cfg(not(elastos_unsupported_os_check))]
     #[test]
     fn model_template_has_no_engine_inputs() {
-        let admitted = super::super::rights::admit_committed(RuntimeProviderId::Model);
+        let admitted = super::super::rights::admit_committed(RuntimeProviderId::Model)
+            .expect("committed capsule authority");
         let actual = render_macos_profile(RuntimeProviderId::Model, &admitted);
         assert_eq!(actual, include_str!("tests/model-provider-slice1.sb"));
         assert!(!actual.contains("BROKER_SOCKET_"));
@@ -222,7 +224,8 @@ mod tests {
         ] {
             let rendered = render_macos_profile(
                 provider,
-                &super::super::rights::admit_committed(provider),
+                &super::super::rights::admit_committed(provider)
+                    .expect("committed capsule authority"),
             );
             let mut parameters = BTreeSet::new();
             let mut literals = BTreeSet::new();
@@ -288,8 +291,11 @@ mod tests {
         );
         for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet] {
             assert!(!provider.rights().contains(&"model-gpu"));
-            let rendered =
-                render_macos_profile(provider, &super::super::rights::admit_committed(provider));
+            let rendered = render_macos_profile(
+                provider,
+                &super::super::rights::admit_committed(provider)
+                    .expect("committed capsule authority"),
+            );
             assert!(!rendered.contains("iokit-open-user-client"));
             assert!(!rendered.contains("MTLCompilerService"));
         }

@@ -12,6 +12,8 @@
 //! `mod tests;` declaration and a file included only from a test module are
 //! never read. This module is not reachable from those roots, and every needle
 //! below is built from parts at run time, so this file never counts itself.
+//! The custody row also reads test modules and integration tests directly,
+//! including the shared test helper, and refuses an unfenced custody start.
 //!
 //! A capsule load or spawn is one of:
 //!
@@ -32,6 +34,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "start_census_tests/custody.rs"]
+pub(super) mod custody;
 pub(super) mod vm_host_tools;
 
 /// A listed caller: the file, the function that makes the call, the call as a
@@ -264,9 +268,9 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/protected_content_config.rs",
             "provision_custody_node_with_installed_provider",
-            "spawn()".to_string(),
+            spawn.clone(),
             1,
-            "provisioning: verified custody provider binary",
+            "custody provisioning: signed executable, custody rights and state root",
         ),
         place(
             "elastos-server/src/publish.rs",
@@ -417,8 +421,8 @@ fn places() -> Vec<Place> {
             "elastos-server/src/protected_content_runtime/custody.rs",
             "spawn_custody_provider",
             spawn.clone(),
-            1,
-            P2_2,
+            2,
+            "custody path allow-list; Windows P2-11 parked",
         ),
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
@@ -1164,6 +1168,10 @@ mod tests {
     const EXAMPLE: &str = r#"{"#;
     fn hidden() { component.start_resident(&handle); }
 }
+#[cfg(feature = "test-hooks")]
+mod fixture_support;
+#[cfg(all(unix, feature = "test-hooks"))]
+mod unix_fixture_support;
 fn production() { component.start_resident(&handle); }
 "##;
     let filtered = without_test_items(source);
@@ -1171,6 +1179,8 @@ fn production() { component.start_resident(&handle); }
     assert!(filtered.contains("fn production()"));
     assert!(!filtered.contains("test_count: usize"));
     assert!(!filtered.contains("fn hidden()"));
+    assert!(filtered.contains("mod fixture_support"));
+    assert!(filtered.contains("mod unix_fixture_support"));
     assert_eq!(sites("sample.rs", &filtered).len(), 1);
 
     let sources = production_sources();

@@ -7,6 +7,11 @@ use std::fs;
 
 use crate::start_census_tests as source;
 
+#[test]
+fn custody_test_loaders_use_the_product_fence() {
+    source::custody::assert_fenced();
+}
+
 struct Row {
     file: &'static str,
     function: &'static str,
@@ -434,21 +439,15 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/protected_content_config.rs",
             "provision_custody_node_with_installed_provider",
-            "command",
+            "ProviderBridge::spawn",
             "host process",
             "checksum",
-            "P2-8",
+            "P2-4",
             1,
         ),
-        row(
-            "elastos-server/src/protected_content_config.rs",
-            "provision_custody_node_with_installed_provider",
-            "spawn()",
-            "host process",
-            "checksum",
-            "P2-8",
-            1,
-        ),
+        // Unix calls spawn_path_allow. Windows calls ProviderBridge::spawn.
+        // The scanner labels both ProviderBridge::spawn, because
+        // spawn_path_allow starts with that prefix.
         // Upstream 2.0.2 split the custody, protect and decrypt starts into
         // protected_content_runtime/custody.rs; the custody spawn is now
         // spawn_custody_provider, which both custody registrations call.
@@ -458,8 +457,8 @@ fn rows() -> Vec<Row> {
             "ProviderBridge::spawn",
             "native provider",
             "checksum",
-            "P2-8",
-            1,
+            "P2-4",
+            2,
         ),
         row(
             "elastos-server/src/protected_content_runtime/custody.rs",
@@ -1244,7 +1243,7 @@ fn every_executable_loader_has_an_authority_row() {
     for row in rows() {
         assert!(matches!(
             row.check_id,
-            "P2-2" | "P2-8" | "B3 S10" | "P2-10 S4"
+            "P2-2" | "P2-4" | "P2-8" | "B3 S10" | "P2-10 S4"
         ));
         assert!(matches!(
             row.checks,

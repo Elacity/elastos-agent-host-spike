@@ -802,29 +802,63 @@ pub(super) fn provision_custody_node_public_receipt(
     state_root: &Path,
     runtime_issuer_seed: u8,
 ) -> ProvisionedCustodyProviderPublicKeys {
-    let output = Command::new(binary)
-        .args([
-            "provision",
-            "--base-path",
-            state_root.to_str().unwrap(),
-            "--trusted-runtime-issuer",
-            &runtime_issuer_hex(runtime_issuer_seed),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "status={:?} stdout={} stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let stdout = fenced_custody_provision_stdout(
+        binary,
+        state_root,
+        &runtime_issuer_hex(runtime_issuer_seed),
     );
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let response: Value = serde_json::from_slice(&stdout).unwrap();
     parse_and_verify_provisioning_output(
         &response,
         runtime_operation_issuer_for_seed(runtime_issuer_seed),
     )
     .unwrap()
+}
+
+#[cfg(unix)]
+fn fenced_custody_provision_stdout(binary: &Path, state_root: &Path, issuer_hex: &str) -> Vec<u8> {
+    let fence = Path::new(elastos_runtime::provider::CUSTODY_FENCE_ROOT_RELATIVE);
+    let fence_root = state_root
+        .ancestors()
+        .skip(1)
+        .find(|path| path.ends_with(fence))
+        .expect("custody fence root");
+    let data_dir = fence_root
+        .ancestors()
+        .nth(fence.components().count())
+        .expect("custody data directory");
+    let root_path = state_root
+        .strip_prefix(fence_root)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let checksum = format!(
+        "sha256:{}",
+        hex::encode(sha2::Sha256::digest(std::fs::read(binary).unwrap()))
+    );
+    let executable = elastos_runtime::provider::CheckedExecutable::pinned(binary, &checksum)
+        .unwrap()
+        .with_home_data_dir(data_dir);
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(ProviderBridge::spawn_custody_provision(
+                        &executable,
+                        data_dir,
+                        root_path,
+                        issuer_hex,
+                        8 * 1024,
+                        std::time::Duration::from_secs(5),
+                    ))
+                    .unwrap_or_else(|error| panic!("fenced custody provisioning: {error}"))
+            })
+            .join()
+            .unwrap()
+    })
 }
 
 pub(super) fn node_signing_key(seed: u8) -> SigningKey {
@@ -2824,24 +2858,8 @@ pub(super) fn provision_custody_node_public_receipt_for_issuer(
     runtime_issuer: RuntimeOperationIssuerKeyV1,
 ) -> ProvisionedCustodyProviderPublicKeys {
     let issuer_hex = format!("0x{}", hex::encode(runtime_issuer.as_bytes()));
-    let output = Command::new(binary)
-        .args([
-            "provision",
-            "--base-path",
-            state_root.to_str().unwrap(),
-            "--trusted-runtime-issuer",
-            &issuer_hex,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "status={:?} stdout={} stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let stdout = fenced_custody_provision_stdout(binary, state_root, &issuer_hex);
+    let response: Value = serde_json::from_slice(&stdout).unwrap();
     parse_and_verify_provisioning_output(&response, runtime_issuer).unwrap()
 }
 
@@ -3512,27 +3530,242 @@ impl ProtectedStartupProvider {
     }
 }
 
+/// One native probe for the custody fence. A shell fixture cannot exec inside
+/// `spawn_path_allow`: Linux refuses a non-ELF interpreter, and macOS would
+/// exec `/bin/sh`, which is not the provider executable.
+///
+/// The probe answers the compiled custody status unless `base_path` holds
+/// `mock-custody-provider.status`. When `mock-custody-provider.block-status`
+/// is present, the status reply waits until `mock-custody-provider.status.release`
+/// contains a byte, after writing `mock-custody-provider.status.signal`.
+/// The wait is `poll` with a timeout. The custody filter denies `nanosleep`.
 #[cfg(unix)]
-pub(super) fn write_mock_custody_provider(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    write_mock_custody_provider_with_status(root, &ProtectedStartupProvider::Custody.status())
+pub(super) fn custody_probe_binary() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(compile_custody_probe).clone()
+}
+
+#[cfg(unix)]
+fn compile_custody_probe() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("elastos-custody-probe-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let source_path = dir.join("probe.rs");
+    let binary = dir.join("custody-probe");
+    let status = rust_string_literal(&ProtectedStartupProvider::Custody.status().to_string());
+    let source = format!(
+        r#"use std::io::{{BufRead, Write}};
+const STATUS: &str = {status};
+fn own_pid() -> u32 {{
+    #[cfg(target_os = "linux")]
+    unsafe {{
+        extern "C" {{
+            fn syscall(number: isize, ...) -> isize;
+        }}
+        let number: isize = if cfg!(target_arch = "aarch64") {{ 96 }} else {{ 218 }};
+        let tid = syscall(number, std::ptr::null_mut::<u8>());
+        if tid > 0 {{
+            return tid as u32;
+        }}
+    }}
+    std::process::id()
+}}
+fn base_path(line: &str) -> Option<String> {{
+    let key = "\"base_path\":\"";
+    let start = line.find(key)? + key.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}}
+fn status_body(root: &std::path::Path) -> String {{
+    let path = root.join("mock-custody-provider.status");
+    if let Ok(text) = std::fs::read_to_string(path) {{
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if !trimmed.is_empty() {{
+            return trimmed.to_string();
+        }}
+    }}
+    STATUS.to_string()
+}}
+fn block_for_status(root: &std::path::Path) {{
+    let marker = root.join("mock-custody-provider.block-status");
+    if !marker.exists() {{
+        return;
+    }}
+    let signal = root.join("mock-custody-provider.status.signal");
+    let _ = std::fs::write(&signal, b"x");
+    let release = root.join("mock-custody-provider.status.release");
+    loop {{
+        let ready = std::fs::read(&release)
+            .ok()
+            .is_some_and(|bytes| !bytes.is_empty());
+        if ready {{
+            break;
+        }}
+        let waited = unsafe {{
+            extern "C" {{
+                fn poll(fds: *mut u8, nfds: usize, timeout: i32) -> i32;
+            }}
+            poll(std::ptr::null_mut(), 0, 10)
+        }};
+        if waited < 0 {{
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {{
+                panic!("custody probe poll: {{err}}");
+            }}
+        }}
+    }}
+}}
+fn main() {{
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    let mut log = None;
+    let mut root_path = None;
+    for line in stdin.lock().lines() {{
+        let Ok(line) = line else {{ break }};
+        if log.is_none() {{
+            if let Some(path) = base_path(&line) {{
+                let root = std::path::Path::new(&path);
+                let pid_path = root.join("mock-custody-provider.pid");
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&pid_path)
+                {{
+                    let _ = writeln!(file, "{{}}", own_pid());
+                }}
+                log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("mock-custody-provider.requests"))
+                    .ok();
+                root_path = Some(path);
+            }}
+        }}
+        if let Some(file) = log.as_mut() {{
+            let _ = writeln!(file, "{{line}}");
+            let _ = file.flush();
+        }}
+        let response = if line.contains("\"op\":\"shutdown\"") {{
+            "{{\"status\":\"ok\"}}".to_string()
+        }} else if line.contains("\"unexpected\"") {{
+            "{{\"status\":\"error\",\"code\":\"invalid_request\"}}".to_string()
+        }} else if line.contains("\"op\":\"status\"") {{
+            if let Some(path) = root_path.as_deref() {{
+                let root = std::path::Path::new(path);
+                block_for_status(root);
+                status_body(root)
+            }} else {{
+                STATUS.to_string()
+            }}
+        }} else if line.contains("\"op\":\"release_contribution\"") {{
+            "{{\"status\":\"ok\",\"data\":{{\"echo\":\"custody\"}}}}".to_string()
+        }} else {{
+            "{{\"status\":\"ok\",\"data\":{{\"echo\":\"init\"}}}}".to_string()
+        }};
+        if writeln!(out, "{{response}}").is_err() || out.flush().is_err() {{
+            break;
+        }}
+        if line.contains("\"op\":\"shutdown\"") {{
+            break;
+        }}
+    }}
+}}
+"#
+    );
+    fs::write(&source_path, source).unwrap();
+    let built = Command::new("rustc")
+        .args(["--edition", "2021", "-o"])
+        .arg(&binary)
+        .arg(&source_path)
+        .output()
+        .unwrap_or_else(|err| panic!("rustc: {err}"));
+    assert!(
+        built.status.success(),
+        "custody probe did not compile: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    binary
+}
+
+#[cfg(unix)]
+fn compile_custody_probe_source(name: &str, source: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("elastos-custody-probe-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let source_path = dir.join(format!("{name}.rs"));
+    let binary = dir.join(name);
+    fs::write(&source_path, source).unwrap();
+    let built = Command::new("rustc")
+        .args(["--edition", "2021", "-o"])
+        .arg(&binary)
+        .arg(&source_path)
+        .output()
+        .unwrap_or_else(|err| panic!("rustc: {err}"));
+    assert!(
+        built.status.success(),
+        "custody probe {name} did not compile: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    binary
+}
+
+#[cfg(unix)]
+fn rust_string_literal(value: &str) -> String {
+    let mut literal = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '\\' | '"' => {
+                literal.push('\\');
+                literal.push(ch);
+            }
+            _ => literal.push(ch),
+        }
+    }
+    literal.push('"');
+    literal
+}
+
+#[cfg(unix)]
+fn custody_mock_artifacts(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    (
+        custody_probe_binary(),
+        base.join("mock-custody-provider.pid"),
+        base.join("mock-custody-provider.requests"),
+    )
+}
+
+/// `base` is the `base_path` the provider's init will name. The probe can
+/// write its pid and request log only inside that grant.
+#[cfg(unix)]
+pub(super) fn write_mock_custody_provider(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    write_mock_custody_provider_with_status(base, &ProtectedStartupProvider::Custody.status())
 }
 
 #[cfg(unix)]
 pub(super) fn write_mock_custody_provider_with_status(
-    root: &Path,
+    base: &Path,
     status: &Value,
 ) -> (PathBuf, PathBuf, PathBuf) {
-    let binary = root.join("mock-custody-provider.sh");
-    let request_log = root.join("mock-custody-provider.requests");
-    let pid_file = root.join("mock-custody-provider.pid");
-    let script = format!(
-        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" >> '{}'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  case \"$line\" in\n    *'\"op\":\"shutdown\"'*) printf '%s\\n' '{{\"status\":\"ok\"}}'; exit 0 ;;\n    *'\"unexpected\"'* ) printf '%s\\n' '{{\"status\":\"error\",\"code\":\"invalid_request\"}}' ;;\n    *'\"op\":\"status\"'*) printf '%s\\n' '{}' ;;\n    *'\"op\":\"release_contribution\"'*) printf '%s\\n' '{{\"status\":\"ok\",\"data\":{{\"echo\":\"custody\"}}}}' ;;\n    *) printf '%s\\n' '{{\"status\":\"ok\",\"data\":{{\"echo\":\"init\"}}}}' ;;\n  esac\ndone\n",
-        pid_file.display(),
-        request_log.display(),
-        status,
-    );
-    crate::test_support::write_from_child(&binary, &script, 0o700);
-    (binary, pid_file, request_log)
+    fs::create_dir_all(base).unwrap();
+    fs::write(
+        base.join("mock-custody-provider.status"),
+        status.to_string(),
+    )
+    .unwrap();
+    custody_mock_artifacts(base)
+}
+
+#[cfg(unix)]
+pub(super) fn custody_blocking_probe(base: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    fs::create_dir_all(base).unwrap();
+    fs::write(base.join("mock-custody-provider.block-status"), b"1").unwrap();
+    let (binary, pid_file, request_log) = custody_mock_artifacts(base);
+    (
+        binary,
+        pid_file,
+        request_log,
+        base.join("mock-custody-provider.status.signal"),
+        base.join("mock-custody-provider.status.release"),
+    )
 }
 
 #[cfg(unix)]
@@ -3549,6 +3782,27 @@ pub(super) fn write_mock_protected_startup_provider(
     )
 }
 
+/// Custody cannot exec the shell stand-in. The other two providers still can:
+/// they start through `ProviderBridge::spawn`, outside the path allow-list.
+#[cfg(unix)]
+pub(super) fn protected_startup_stand_in(
+    provider: ProtectedStartupProvider,
+    root: &Path,
+    data_dir: &Path,
+    status: &str,
+) -> (PathBuf, PathBuf, PathBuf) {
+    if matches!(provider, ProtectedStartupProvider::Custody) {
+        let base = custody_provider_base(data_dir);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("mock-custody-provider.status"), status).unwrap();
+        return (
+            custody_probe_binary(),
+            base.join("mock-custody-provider.pid"),
+            base.join("mock-custody-provider.requests"),
+        );
+    }
+    write_mock_protected_startup_provider(root, provider.name(), status)
+}
 #[cfg(unix)]
 pub(super) fn write_mock_protected_startup_provider_with_shutdown(
     root: &Path,
@@ -3901,6 +4155,35 @@ impl std::ops::Deref for CustodyWrapperForTest {
 }
 
 #[cfg(unix)]
+fn custody_runtime_grant() -> elastos_common::ProviderAuthority {
+    elastos_common::ProviderAuthority {
+        reason: "runtime grant".to_string(),
+        capabilities: Vec::new(),
+        audit_events: Vec::new(),
+        rights: Vec::new(),
+        engine_rights: Vec::new(),
+    }
+}
+
+#[cfg(unix)]
+async fn spawn_fenced_custody(
+    binary: &Path,
+    data_dir: &Path,
+    config: ProviderConfig,
+) -> Arc<ProviderBridge> {
+    let confined = crate::test_support::on_provider_runtime(ProviderBridge::spawn_path_allow(
+        "custody-provider",
+        &custody_runtime_grant(),
+        &crate::test_support::fixture_executable(binary),
+        data_dir,
+        config,
+    ))
+    .await
+    .unwrap();
+    Arc::clone(confined.bridge())
+}
+
+#[cfg(unix)]
 pub(super) async fn spawn_custody_wrapper_for_test(
     temp: &Arc<tempfile::TempDir>,
     binary: &Path,
@@ -3909,16 +4192,15 @@ pub(super) async fn spawn_custody_wrapper_for_test(
     let _permit = crate::test_support::enter_heavy_test().await;
     _permit.keep_until_released(Arc::clone(temp));
     let state_root = inactive_custody_state_root(data_dir);
-    let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
-        &crate::test_support::fixture_executable(binary),
+    let bridge = spawn_fenced_custody(
+        binary,
+        data_dir,
         ProviderConfig {
             base_path: state_root.to_str().unwrap().to_owned(),
             ..Default::default()
         },
-    ))
-    .await
-    .unwrap();
-    let bridge = Arc::new(bridge);
+    )
+    .await;
     let settling = bridge.clone();
     _permit.on_release(async move {
         settling.shutdown().await.expect("test provider cleanup");
@@ -3934,39 +4216,160 @@ pub(super) async fn spawn_custody_wrapper_for_test(
 }
 
 #[cfg(unix)]
-pub(super) fn write_scripted_custody_provider(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    let binary = root.join("scripted-custody-provider.sh");
-    let request_log = root.join("scripted-custody-provider.requests");
-    let prepare_refusal = root.join("scripted-custody-provider.prepare-refusal");
-    // `prepare_evidence` is refused with the code written in the refusal
-    // file while it exists, and accepted otherwise.
-    let script = r#"#!/bin/sh
-set -eu
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> '@LOG@'
-  case "$line" in
-    *'"op":"shutdown"'*) printf '%s\n' '{"status":"ok"}'; exit 0 ;;
-    *'"op":"status"'*) printf '%s\n' '@STATUS@' ;;
-    *'"op":"prepare_evidence"'*)
-      if [ -e '@REFUSAL@' ]; then
-        printf '{"status":"error","code":"%s","message":"refused"}\n' "$(cat '@REFUSAL@')"
-      else
-        printf '%s\n' '{"status":"ok","data":{"op":"@CHAIN_OP@"}}'
-      fi ;;
-    *'"op":"settle_evidence"'*) printf '%s\n' '{"status":"ok","data":{"settled":true}}' ;;
-    *) printf '%s\n' '{"status":"ok","data":{"echo":"custody"}}' ;;
-  esac
-done
+fn scripted_custody_probe_binary() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let status = rust_string_literal(&ProtectedStartupProvider::Custody.status().to_string());
+        let chain = rust_string_literal(CHAIN_RIGHTS_EVIDENCE_OP);
+        compile_custody_probe_source(
+            "scripted-custody-probe",
+            &format!(
+                r#"use std::io::{{BufRead, Write}};
+const STATUS: &str = {status};
+const CHAIN: &str = {chain};
+fn base_path(line: &str) -> Option<String> {{
+    let key = "\"base_path\":\"";
+    let start = line.find(key)? + key.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}}
+fn main() {{
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    let mut root_path = None;
+    for line in stdin.lock().lines() {{
+        let Ok(line) = line else {{ break }};
+        if root_path.is_none() {{
+            root_path = base_path(&line);
+        }}
+        if let Some(path) = root_path.as_deref() {{
+            let log = std::path::Path::new(path).join("scripted-custody-provider.requests");
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {{
+                let _ = writeln!(file, "{{line}}");
+            }}
+        }}
+        let response = if line.contains("\"op\":\"shutdown\"") {{
+            "{{\"status\":\"ok\"}}".to_string()
+        }} else if line.contains("\"op\":\"status\"") {{
+            STATUS.to_string()
+        }} else if line.contains("\"op\":\"prepare_evidence\"") {{
+            let refusal = root_path.as_deref().and_then(|path| {{
+                let file = std::path::Path::new(path).join("scripted-custody-provider.prepare-refusal");
+                std::fs::read_to_string(file).ok()
+            }});
+            match refusal {{
+                Some(code) => format!("{{{{\"status\":\"error\",\"code\":\"{{}}\",\"message\":\"refused\"}}}}", code.trim()),
+                None => format!("{{{{\"status\":\"ok\",\"data\":{{{{\"op\":\"{{}}\"}}}}}}}}", CHAIN),
+            }}
+        }} else if line.contains("\"op\":\"settle_evidence\"") {{
+            "{{\"status\":\"ok\",\"data\":{{\"settled\":true}}}}".to_string()
+        }} else {{
+            "{{\"status\":\"ok\",\"data\":{{\"echo\":\"custody\"}}}}".to_string()
+        }};
+        if writeln!(out, "{{response}}").is_err() || out.flush().is_err() {{
+            break;
+        }}
+        if line.contains("\"op\":\"shutdown\"") {{
+            break;
+        }}
+    }}
+}}
 "#
-    .replace("@LOG@", &request_log.display().to_string())
-    .replace("@REFUSAL@", &prepare_refusal.display().to_string())
-    .replace("@CHAIN_OP@", CHAIN_RIGHTS_EVIDENCE_OP)
-    .replace(
-        "@STATUS@",
-        &ProtectedStartupProvider::Custody.status().to_string(),
-    );
-    crate::test_support::write_from_child(&binary, &script, 0o700);
-    (binary, request_log, prepare_refusal)
+            ),
+        )
+    })
+    .clone()
+}
+
+/// `prepare_evidence` is refused with the code written in the refusal file
+/// while that file exists, and accepted otherwise. The log and the refusal
+/// file live in the init base path, inside the custody grant.
+#[cfg(unix)]
+pub(super) fn write_scripted_custody_provider(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    fs::create_dir_all(base).unwrap();
+    (
+        scripted_custody_probe_binary(),
+        base.join("scripted-custody-provider.requests"),
+        base.join("scripted-custody-provider.prepare-refusal"),
+    )
+}
+
+#[cfg(all(unix, feature = "product-bundle"))]
+fn pool_share_probe_binary() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let status = rust_string_literal(&ProtectedStartupProvider::Custody.status().to_string());
+        compile_custody_probe_source(
+            "pool-share-probe",
+            &format!(
+                r#"use std::io::{{BufRead, Write}};
+const STATUS: &str = {status};
+fn base_path(line: &str) -> Option<String> {{
+    let key = "\"base_path\":\"";
+    let start = line.find(key)? + key.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}}
+fn wait_ms(total: u64) {{
+    let mut left = total;
+    while left > 0 {{
+        let slice = left.min(1000) as i32;
+        let waited = unsafe {{
+            extern "C" {{
+                fn poll(fds: *mut u8, nfds: usize, timeout: i32) -> i32;
+            }}
+            poll(std::ptr::null_mut(), 0, slice)
+        }};
+        if waited < 0 {{
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {{
+                panic!("pool share probe poll: {{err}}");
+            }}
+        }}
+        left = left.saturating_sub(slice as u64);
+    }}
+}}
+fn main() {{
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    let mut root_path = None;
+    for line in stdin.lock().lines() {{
+        let Ok(line) = line else {{ break }};
+        if root_path.is_none() {{
+            root_path = base_path(&line);
+        }}
+        let response = if line.contains("\"op\":\"shutdown\"") {{
+            "{{\"status\":\"ok\"}}".to_string()
+        }} else if line.contains("\"op\":\"status\"") {{
+            STATUS.to_string()
+        }} else if line.contains("\"op\":\"provision_pool_node_share\"") {{
+            let root = std::path::Path::new(root_path.as_deref().unwrap_or("."));
+            let delay = std::fs::read_to_string(root.join("pool-share-delay"))
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            wait_ms(delay.saturating_mul(1000));
+            std::fs::read_to_string(root.join("pool-share-answer.json"))
+                .unwrap_or_else(|err| panic!("pool share answer: {{err}}"))
+        }} else {{
+            "{{\"status\":\"ok\",\"data\":{{}}}}".to_string()
+        }};
+        let response = response.trim_end_matches(['\r', '\n']);
+        if writeln!(out, "{{response}}").is_err() || out.flush().is_err() {{
+            break;
+        }}
+        if line.contains("\"op\":\"shutdown\"") {{
+            break;
+        }}
+    }}
+}}
+"#
+            ),
+        )
+    })
+    .clone()
 }
 
 /// M0R1-F3: the custody wrapper over `data_dir`, as a member Home runs it,
@@ -3990,46 +4393,29 @@ impl PoolShareWrapperForTest {
         let _permit = crate::test_support::enter_heavy_test().await;
         let temp = Arc::new(tempfile::tempdir().unwrap());
         _permit.keep_until_released(Arc::clone(&temp));
-        let state_root = temp.path().join("state");
+        // Seatbelt grants the canonical custody directory. Send the probe
+        // that path in Init so it does not have to resolve /var on macOS.
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let state_root = inactive_custody_state_root(&home);
         owner_only_dir(&state_root);
-        let binary = temp.path().join("pool-share-provider.sh");
-        let answer_path = temp.path().join("pool-share-answer.json");
+        let answer_path = state_root.join("pool-share-answer.json");
         fs::write(
             &answer_path,
             format!("{}\n", json!({ "status": "ok", "data": answer })),
         )
         .unwrap();
-        let script = r#"#!/bin/sh
-set -eu
-while IFS= read -r line; do
-  case "$line" in
-    *'"op":"shutdown"'*) printf '%s\n' '{"status":"ok"}'; exit 0 ;;
-    *'"op":"status"'*) printf '%s\n' '@STATUS@' ;;
-    *'"op":"provision_pool_node_share"'*)
-      sleep @DELAY@
-      cat '@ANSWER@' ;;
-    *) printf '%s\n' '{"status":"ok","data":{}}' ;;
-  esac
-done
-"#
-        .replace("@DELAY@", &delay_secs.to_string())
-        .replace("@ANSWER@", &answer_path.display().to_string())
-        .replace(
-            "@STATUS@",
-            &ProtectedStartupProvider::Custody.status().to_string(),
-        );
-        crate::test_support::write_from_child(&binary, &script, 0o700);
+        fs::write(state_root.join("pool-share-delay"), delay_secs.to_string()).unwrap();
+        let binary = pool_share_probe_binary();
         let registry = Arc::new(ProviderRegistry::new());
-        let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
-            &crate::test_support::fixture_executable(&binary),
+        let bridge = spawn_fenced_custody(
+            &binary,
+            &home,
             ProviderConfig {
                 base_path: state_root.to_str().unwrap().to_owned(),
                 ..Default::default()
             },
-        ))
-        .await
-        .unwrap();
-        let bridge = Arc::new(bridge);
+        )
+        .await;
         let settling = bridge.clone();
         _permit.on_release(async move {
             settling.shutdown().await.expect("test provider cleanup");
@@ -4117,7 +4503,7 @@ impl ScriptedCustodyWrapper {
         owner_only_dir(&data_dir);
         let state_root = inactive_custody_state_root(&data_dir);
         owner_only_dir(&state_root);
-        let (binary, request_log, prepare_refusal) = write_scripted_custody_provider(temp.path());
+        let (binary, request_log, prepare_refusal) = write_scripted_custody_provider(&state_root);
         let registry = Arc::new(ProviderRegistry::new());
         let chain = RecordingProvider::new(
             CHAIN_PROVIDER_ID,
@@ -4127,16 +4513,15 @@ impl ScriptedCustodyWrapper {
             .register_sub_provider(CHAIN_PROVIDER_ID, chain.clone())
             .await
             .unwrap();
-        let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
-            &crate::test_support::fixture_executable(&binary),
+        let bridge = spawn_fenced_custody(
+            &binary,
+            &data_dir,
             ProviderConfig {
                 base_path: state_root.to_str().unwrap().to_owned(),
                 ..Default::default()
             },
-        ))
-        .await
-        .unwrap();
-        let bridge = Arc::new(bridge);
+        )
+        .await;
         let settling = bridge.clone();
         _permit.on_release(async move {
             settling.shutdown().await.expect("test provider cleanup");
@@ -4294,24 +4679,15 @@ impl HostShareWriteFixture {
         let state_root = inactive_custody_state_root(&data_dir);
         owner_only_dir(state_root.parent().unwrap());
         let provisioned = provision_custody_node_public_receipt(&binary, &state_root, 0x21);
-        let wrapper = temp_root.join("custody-provider.sh");
         let pid_file = temp_root.join("custody-provider.pid");
-        crate::test_support::write_from_child(
-            &wrapper,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nexec '{}' \"$@\"\n",
-                pid_file.display(),
-                binary.display(),
-            ),
-            0o700,
-        );
-        let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
-            &crate::test_support::fixture_executable(&wrapper),
+        let bridge = spawn_fenced_custody(
+            &binary,
+            &data_dir,
             super::super::custody_provider_roots_config(&data_dir).unwrap(),
-        ))
-        .await
-        .unwrap();
-        let bridge = Arc::new(bridge);
+        )
+        .await;
+        let pid = bridge.launched_pid().await.expect("custody provider pid");
+        fs::write(&pid_file, format!("{pid}\n")).unwrap();
         let settling = bridge.clone();
         _permit.on_release(async move {
             settling.shutdown().await.expect("test provider cleanup");
@@ -6406,8 +6782,9 @@ pub(super) fn object_listing_package_for_test(
 /// Exercise the shipping consumer against Runtime-produced rows, rather
 /// than copying a JSON fixture whose values could drift from the producer.
 pub(crate) fn marketplace_listing_consumer_for_test(payload: &Value) -> Value {
-    use std::io::{Read as _, Write as _};
-    let mut child = Command::new("node").args(["--input-type=module","-e",r#"
+    run_node_module_consumer(
+        payload,
+        r#"
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -6420,9 +6797,21 @@ for (let index = 0; index < parsed.listings.length; index++) {
   assert.equal(parsed.listings[index].publishedAt, payload.listings[index].published_at, 'unknown publication time stays null');
 }
 console.log(JSON.stringify(parsed));
-"#]).arg(concat!(env!("CARGO_MANIFEST_DIR"),"/../../.."))
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped()).spawn().unwrap();
+"#,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."),
+    )
+}
+
+fn run_node_module_consumer(payload: &Value, script: &str, workspace: &str) -> Value {
+    use std::io::{Read as _, Write as _};
+    let mut child = Command::new("node")
+        .args(["--input-type=module", "-e", script])
+        .arg(workspace)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
     let input = serde_json::to_vec(payload).unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let writer = std::thread::spawn(move || stdin.write_all(&input));
@@ -8027,47 +8416,146 @@ pub(super) fn custody_status_with_roots(node_public_key_hex: &str) -> Value {
 
 /// A custody provider stand-in that answers `init` and `status` alike with a
 /// status listing one configured root per `"path"` in the last init it was
-/// sent, and logs every frame.
+/// sent, and logs every frame inside that init's base path.
 #[cfg(unix)]
-pub(super) fn write_mock_root_set_custody_provider(root: &Path) -> (PathBuf, PathBuf) {
-    let binary = root.join("mock-root-set-custody-provider.sh");
-    let request_log = root.join("mock-root-set-custody-provider.requests");
-    let base = ProtectedStartupProvider::Custody.status();
-    let data = base["data"].clone();
-    let script = format!(
-        "#!/bin/sh\nset -eu\nroots='[]'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{log}'\n  case \"$line\" in\n    *'\"op\":\"shutdown\"'*) printf '%s\\n' '{{\"status\":\"ok\"}}'; exit 0 ;;\n    *'\"op\":\"init\"'*) roots=$(printf '%s' \"$line\" | sed -n 's/.*\"roots\":\\(\\[[^]]*\\]\\).*/\\1/p' | sed 's/{{\"path\":\\(\"[^\"]*\"\\)}}/{{\"path\":\\1,\"node_public_key\":null,\"configured\":true,\"shares_held\":0}}/g'); [ -n \"$roots\" ] || roots='[]' ;;\n  esac\n  case \"$line\" in\n    *'\"op\":\"init\"'*|*'\"op\":\"status\"'*) printf '{{\"status\":\"ok\",\"data\":{{\"provider\":\"{provider}\",\"version\":\"{version}\",\"configured\":true,\"supported_operations\":%s,\"request_schema\":\"{request}\",\"response_schema\":\"{response}\",\"roots\":%s}}}}\\n' '{ops}' \"$roots\" ;;\n    *) printf '%s\\n' '{{\"status\":\"ok\",\"data\":{{}}}}' ;;\n  esac\ndone\n",
-        log = request_log.display(),
-        provider = data["provider"].as_str().unwrap(),
-        version = data["version"].as_str().unwrap(),
-        request = data["request_schema"].as_str().unwrap(),
-        response = data["response_schema"].as_str().unwrap(),
-        ops = data["supported_operations"],
-    );
-    crate::test_support::write_from_child(&binary, &script, 0o700);
-    (binary, request_log)
+pub(super) fn write_mock_root_set_custody_provider(base: &Path) -> (PathBuf, PathBuf) {
+    fs::create_dir_all(base).unwrap();
+    (
+        root_set_probe_binary(),
+        base.join("mock-root-set-custody-provider.requests"),
+    )
 }
 
-/// S2-F1: the mock root-set provider, where `init` answers an error while
-/// `refuse_init` exists, and `shutdown` exits with `shutdown_exit`.
+/// `init` answers an error while `base/refuse-init` exists. `shutdown` exits
+/// with the code in `base/shutdown-exit` when that file is present.
 #[cfg(unix)]
-pub(super) fn write_failing_root_set_custody_provider(
-    root: &Path,
-    refuse_init: &Path,
-    shutdown_exit: u8,
-) -> PathBuf {
-    let (plain, _) = write_mock_root_set_custody_provider(root);
-    let script = fs::read_to_string(&plain).unwrap();
-    let log_line_end = script.find("\n  case ").unwrap();
-    let mut script = format!(
-        "{}\n  case \"$line\" in *'\"op\":\"init\"'*) if [ -e '{}' ]; then printf '%s\\n' '{{\"status\":\"error\",\"code\":\"init_failed\",\"message\":\"refused\"}}'; continue; fi ;; esac{}",
-        &script[..log_line_end],
-        refuse_init.display(),
-        &script[log_line_end..],
-    );
-    script = script.replacen("exit 0 ;;", &format!("exit {shutdown_exit} ;;"), 1);
-    let binary = root.join("failing-root-set-custody-provider.sh");
-    crate::test_support::write_from_child(&binary, &script, 0o700);
-    binary
+pub(super) fn write_failing_root_set_custody_provider(base: &Path, shutdown_exit: u8) -> PathBuf {
+    fs::create_dir_all(base).unwrap();
+    fs::write(base.join("shutdown-exit"), shutdown_exit.to_string()).unwrap();
+    root_set_probe_binary()
+}
+
+#[cfg(unix)]
+fn root_set_probe_binary() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let status = rust_string_literal(&ProtectedStartupProvider::Custody.status().to_string());
+        compile_custody_probe_source(
+            "root-set-probe",
+            &format!(
+                r#"use std::io::{{BufRead, Write}};
+const STATUS: &str = {status};
+fn base_path(line: &str) -> Option<String> {{
+    let key = "\"base_path\":\"";
+    let start = line.find(key)? + key.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}}
+fn roots_from(line: &str) -> String {{
+    let Some(at) = line.find("\"roots\":") else {{
+        return "[]".to_string();
+    }};
+    let rest = &line[at + "\"roots\":".len()..];
+    let Some(open) = rest.find('[') else {{
+        return "[]".to_string();
+    }};
+    let mut depth = 0usize;
+    let mut end = open;
+    for (index, ch) in rest[open..].char_indices() {{
+        match ch {{
+            '[' => depth += 1,
+            ']' => {{
+                depth -= 1;
+                if depth == 0 {{
+                    end = open + index;
+                    break;
+                }}
+            }}
+            _ => {{}}
+        }}
+    }}
+    let array = &rest[open..=end];
+    let mut out = String::from("[");
+    let mut search = array;
+    let mut first = true;
+    while let Some(at) = search.find("\"path\":\"") {{
+        let rest = &search[at + "\"path\":\"".len()..];
+        let Some(end) = rest.find('"') else {{
+            break;
+        }};
+        if !first {{
+            out.push(',');
+        }}
+        first = false;
+        out.push_str(&format!(
+            "{{{{\"path\":\"{{}}\",\"node_public_key\":null,\"configured\":true,\"shares_held\":0}}}}",
+            &rest[..end]
+        ));
+        search = &rest[end + 1..];
+    }}
+    out.push(']');
+    out
+}}
+fn status_with_roots(roots: &str) -> String {{
+    let mut status = STATUS.to_string();
+    if let Some(end) = status.rfind("}}}}") {{
+        status.insert_str(end, &format!(",\"roots\":{{roots}}"));
+    }}
+    status
+}}
+fn main() {{
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    let mut root_path = None;
+    let mut roots = "[]".to_string();
+    for line in stdin.lock().lines() {{
+        let Ok(line) = line else {{ break }};
+        if root_path.is_none() {{
+            root_path = base_path(&line);
+        }}
+        if let Some(path) = root_path.as_deref() {{
+            let log = std::path::Path::new(path).join("mock-root-set-custody-provider.requests");
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {{
+                let _ = writeln!(file, "{{line}}");
+            }}
+        }}
+        let root = std::path::Path::new(root_path.as_deref().unwrap_or("."));
+        if line.contains("\"op\":\"init\"") && root.join("refuse-init").exists() {{
+            if writeln!(out, "{{{{\"status\":\"error\",\"code\":\"init_failed\",\"message\":\"refused\"}}}}").is_err()
+                || out.flush().is_err()
+            {{
+                break;
+            }}
+            continue;
+        }}
+        if line.contains("\"op\":\"init\"") {{
+            roots = roots_from(&line);
+        }}
+        let response = if line.contains("\"op\":\"shutdown\"") {{
+            "{{\"status\":\"ok\"}}".to_string()
+        }} else if line.contains("\"op\":\"init\"") || line.contains("\"op\":\"status\"") {{
+            status_with_roots(&roots)
+        }} else {{
+            "{{\"status\":\"ok\",\"data\":{{}}}}".to_string()
+        }};
+        if writeln!(out, "{{response}}").is_err() || out.flush().is_err() {{
+            break;
+        }}
+        if line.contains("\"op\":\"shutdown\"") {{
+            let code = std::fs::read_to_string(root.join("shutdown-exit"))
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+                .unwrap_or(0);
+            std::process::exit(code);
+        }}
+    }}
+}}
+"#
+            ),
+        )
+    })
+    .clone()
 }
 
 #[cfg(unix)]

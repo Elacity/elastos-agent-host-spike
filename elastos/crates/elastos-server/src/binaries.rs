@@ -910,6 +910,52 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn sign_harness_release(
+        script: &std::path::Path,
+        data: &std::path::Path,
+        temp: &std::path::Path,
+        remove_records: bool,
+    ) {
+        let mut command = std::process::Command::new("python3");
+        command.arg("-I").env("TMPDIR", temp);
+        if remove_records {
+            // Re-sign release, head and source pin, so admission reaches the named refusal.
+            command.args([
+                "-c",
+                r#"import runpy, sys
+ns = runpy.run_path(sys.argv[1])
+original = ns['Publisher'].envelope
+def envelope(self, payload, domain):
+    if domain == 'elastos.release.v1':
+        payload.pop('capsule_records', None)
+        payload.pop('capsule_records_v2', None)
+    return original(self, payload, domain)
+ns['Publisher'].envelope = envelope
+sys.argv = sys.argv[1:]
+ns['main']()
+"#,
+            ]);
+        }
+        let output = command
+            .arg(script)
+            .arg("--data-root")
+            .arg(data)
+            .arg("--platform")
+            .arg(crate::update::detect_release_platform())
+            .args(["--version", "9.8.7"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     // The custody harness is signed only inside the Linux custody-host image
     // (deploy/custody-host/Dockerfile), where OpenSSL 3 is present; a stock Mac
     // ships LibreSSL, so this proof runs where the harness runs.
@@ -949,40 +995,7 @@ mod tests {
         .unwrap();
         let script = root.join("deploy/custody-host/sign-harness-release.py");
         let sign = |remove_records: bool| {
-            let mut command = std::process::Command::new("python3");
-            command.arg("-I").env("TMPDIR", temp.path());
-            if remove_records {
-                // Re-sign release, head and source pin, so admission reaches the named refusal.
-                command.args([
-                    "-c",
-                    r#"import runpy, sys
-ns = runpy.run_path(sys.argv[1])
-original = ns['Publisher'].envelope
-def envelope(self, payload, domain):
-    if domain == 'elastos.release.v1':
-        payload.pop('capsule_records', None)
-        payload.pop('capsule_records_v2', None)
-    return original(self, payload, domain)
-ns['Publisher'].envelope = envelope
-sys.argv = sys.argv[1:]
-ns['main']()
-"#,
-                ]);
-            }
-            let output = command
-                .arg(&script)
-                .arg("--data-root")
-                .arg(&data)
-                .arg("--platform")
-                .arg(crate::update::detect_release_platform())
-                .args(["--version", "9.8.7"])
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            sign_harness_release(&script, &data, temp.path(), remove_records);
         };
         sign(false);
         let path = data.join("bin/chain-provider");

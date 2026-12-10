@@ -19,7 +19,6 @@ use elastos_model_contract::{model_input_hash, model_run_id, RuntimeCreateBindin
 
 #[cfg(test)]
 use elastos_provider_fence::process_group::test_hooks::*;
-#[cfg(test)]
 use elastos_provider_fence::{signal_provider_tree, ProviderPid};
 use elastos_provider_fence::{ForkChild, GroupChild};
 use serde::Serialize;
@@ -35,6 +34,26 @@ use super::registry::{
     ResourceResponse,
 };
 use super::CheckedExecutable;
+
+// Protocol fixtures own raw pipes; this export retains the product admission gate.
+// Feature-gated exports count as core code, including in production builds.
+#[cfg(feature = "test-hooks")]
+pub use super::os_entry::{ChildStdio, Launched};
+
+/// The same admission and path-allow launch the product bridge uses.
+/// Custody's process tests hold the pipes and speak the protocol themselves.
+#[cfg(feature = "test-hooks")]
+pub fn start_path_allow(
+    component_key: &str,
+    authority: &ProviderAuthority,
+    executable: &CheckedExecutable,
+    data_dir: &Path,
+    stdio: ChildStdio,
+) -> Result<Launched, String> {
+    let admission = super::os_entry::admit_path_allow(component_key, authority)?;
+    let prepared = executable.verify_at_spawn()?;
+    super::os_entry::start_path_allow(admission, executable, prepared, data_dir, stdio)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -213,6 +232,22 @@ impl Drop for BrokerTasks {
         for task in &self.0 {
             task.abort();
         }
+    }
+}
+
+/// A provisioning provider that exited with a failure code. A provider that
+/// exits before the launcher's check gets this same line, so the outcome does
+/// not depend on which side of that check the exit lands.
+fn provision_exit_failure(code: i32) -> String {
+    format!("custody provider state provisioning failed: the provider exited with status {code}")
+}
+
+/// A refused provisioning start. Exit 0 before the check stays the empty
+/// report refusal: output from an unchecked child is never accepted.
+fn provision_start_refusal(refusal: super::os_entry::StartRefusal) -> String {
+    match refusal.exited {
+        Some(code) if code != 0 => provision_exit_failure(code),
+        _ => format!("custody-provider provisioning refused: {}", refusal.reason),
     }
 }
 
@@ -1253,6 +1288,9 @@ impl ProviderBridge {
         child: &mut GroupChild,
         shutdown_timeout: std::time::Duration,
     ) -> Result<(), BridgeError> {
+        if let Some(pid) = ProviderPid::from_child_id(child.id()) {
+            signal_provider_tree(pid);
+        }
         child.start_kill().map_err(BridgeError::Io)?;
         match tokio::time::timeout(shutdown_timeout, child.wait()).await {
             Ok(Ok(_)) => Ok(()),
@@ -1287,6 +1325,12 @@ impl ProviderBridge {
         config: ProviderConfig,
     ) -> Result<Self, BridgeError> {
         Self::spawn_with_timeouts(binary_path, config, INIT_TIMEOUT, SHUTDOWN_TIMEOUT).await
+    }
+
+    /// The pid of a provider this bridge forked. Custody tests signal that process.
+    #[cfg(feature = "test-hooks")]
+    pub async fn launched_pid(&self) -> Option<i32> {
+        self.fork.lock().await.as_ref().map(|fork| fork.pid().get())
     }
 
     fn bridge_from_launch(launched: super::os_entry::Launched) -> Result<Self, BridgeError> {
@@ -1505,7 +1549,7 @@ impl ProviderBridge {
         Ok(())
     }
 
-    /// Start localhost, object, or chain on that provider's path allow-list.
+    /// Start localhost, object, chain, or custody on that provider's path allow-list.
     ///
     /// There is no single storage root. A refusal starts nothing. Chain keeps
     /// the start inputs beside this bridge so a resolver change can start the
@@ -1529,6 +1573,114 @@ impl ProviderBridge {
         .await
     }
 
+    /// Provision custody inside its Runtime fence. The fixed state root and
+    /// rights are identical to `spawn_path_allow`. Dropping this future kills
+    /// the child's process group and reaps the child before its verified
+    /// executable copy is released.
+    ///
+    /// `--launcher-handshake` makes the provider read stdin to its end before
+    /// it provisions. `to_child` stays open through the launcher's check and
+    /// is dropped right after it, so a provider whose work is instant still
+    /// cannot exit before that check. Every refused start kills or reaps the
+    /// child before `to_child` is dropped.
+    pub async fn spawn_custody_provision(
+        binary_path: &CheckedExecutable,
+        data_dir: &Path,
+        root_path: &str,
+        issuer_hex: &str,
+        output_limit: usize,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, String> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use tokio::io::AsyncReadExt;
+
+        let data_dir = std::fs::canonicalize(data_dir).map_err(|err| err.to_string())?;
+        if root_path != "inactive"
+            && !root_path.strip_prefix("pools/").is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+        {
+            return Err("custody-provider provisioning refused: invalid custody root".into());
+        }
+        let state = data_dir
+            .join(super::CUSTODY_FENCE_ROOT_RELATIVE)
+            .join(root_path);
+        let state = CString::new(state.as_os_str().as_bytes()).map_err(|err| err.to_string())?;
+        let issuer = CString::new(issuer_hex).map_err(|err| err.to_string())?;
+        let authority = ProviderAuthority {
+            reason: "runtime grant".to_string(),
+            capabilities: Vec::new(),
+            audit_events: Vec::new(),
+            rights: Vec::new(),
+            engine_rights: Vec::new(),
+        };
+        let admission = super::os_entry::admit_path_allow("custody-provider", &authority)
+            .map_err(|err| format!("custody-provider provisioning refused: {err}"))?;
+        let prepared = super::os_entry::prepare_executable(binary_path)
+            .await
+            .map_err(|err| format!("custody-provider provisioning refused: {err}"))?;
+        let stdio = Self::protocol_pipes().map_err(|err| err.to_string())?;
+        let launched = super::os_entry::start_path_allow_args(
+            admission,
+            binary_path,
+            prepared,
+            &data_dir,
+            stdio,
+            &[
+                c"provision",
+                c"--base-path",
+                &state,
+                c"--trusted-runtime-issuer",
+                &issuer,
+                c"--launcher-handshake",
+            ],
+        )
+        .map_err(provision_start_refusal)?;
+        #[cfg(all(
+            not(elastos_unsupported_os_check),
+            any(target_os = "macos", target_os = "linux")
+        ))]
+        let held = Some(launched.prepared);
+        #[cfg(not(all(
+            not(elastos_unsupported_os_check),
+            any(target_os = "macos", target_os = "linux")
+        )))]
+        let held: Option<PreparedExecutable> = None;
+        let mut child =
+            ForkChild::start_with_guard(launched.pid, held).map_err(|err| err.to_string())?;
+        drop(launched.to_child);
+        let reader = tokio::fs::File::from_std(std::fs::File::from(launched.from_child));
+        let failed = || "custody provider state provisioning failed".to_string();
+        let result = tokio::time::timeout(timeout, async {
+            let mut stdout = Vec::new();
+            reader
+                .take(output_limit.saturating_add(1) as u64)
+                .read_to_end(&mut stdout)
+                .await
+                .map_err(|_| failed())?;
+            if stdout.len() > output_limit {
+                return Err("custody provider provisioning output is invalid".to_string());
+            }
+            let status = child.status_mut().await.map_err(|_| failed())?;
+            child.mark_reaped();
+            if !libc::WIFEXITED(status) {
+                return Err(failed());
+            }
+            if libc::WEXITSTATUS(status) != 0 {
+                return Err(provision_exit_failure(libc::WEXITSTATUS(status)));
+            }
+            Ok(stdout)
+        })
+        .await
+        .map_err(|_| failed())?;
+        drop(child);
+        result
+    }
+
     /// `attach_resolver` is set for the bridge the caller holds. A restart
     /// passes false: the replacement stays beside that bridge and does not
     /// watch the file again.
@@ -1546,7 +1698,22 @@ impl ProviderBridge {
         // A symlinked data directory is the real directory it names. The fence
         // and the helper both use that directory, so a read matches the grant.
         let data_dir = &std::fs::canonicalize(data_dir).map_err(BridgeError::Io)?;
-        config.base_path = data_dir.to_string_lossy().into_owned();
+        let provider = super::rights_table::RuntimeProviderId::path_allow(component_key)
+            .ok_or_else(|| {
+                BridgeError::Refused(
+                    "provider start is refused: component key has no path allow-list".to_string(),
+                )
+            })?;
+        // Custody callers pass the inactive root or the provider folder.
+        // An empty base path still receives the inactive state directory.
+        let caller_set_custody_base =
+            matches!(provider, super::rights_table::RuntimeProviderId::Custody)
+                && !config.base_path.is_empty();
+        if !caller_set_custody_base {
+            config.base_path = super::init_base_path(provider, data_dir)
+                .to_string_lossy()
+                .into_owned();
+        }
         if component_key == "chain-provider" {
             // A refused chain directory is refused before any executable work.
             Self::ensure_chain_provider_root(data_dir)?;
@@ -2211,6 +2378,7 @@ impl ProviderBridge {
         stderr: std::process::Stdio,
         own_helpers: bool,
     ) -> Result<Self, BridgeError> {
+        use std::os::unix::process::CommandExt as _;
         #[cfg(unix)]
         let helper_owner = if own_helpers {
             let owner = elastos_common::process_lifetime::ParentLifetime::new()
@@ -2226,9 +2394,9 @@ impl ProviderBridge {
         let _ = own_helpers;
         #[cfg(target_os = "linux")]
         prepared.configure_command(&mut command);
-        swap_after_verify();
-        use std::os::unix::process::CommandExt as _;
+        // The child leads its own group, so a timeout can signal its children.
         command.as_std_mut().process_group(0);
+        swap_after_verify();
         let mut child = GroupChild::new(
             command
                 .stdin(std::process::Stdio::piped())
@@ -2300,6 +2468,9 @@ impl ProviderBridge {
                             // Dropping a bridge ends its provider. Hold the copy
                             // until the child is reaped, even across that drop.
                             if Arc::strong_count(&child) == 1 {
+                                if let Some(pid) = ProviderPid::from_child_id(process.id()) {
+                                    signal_provider_tree(pid);
+                                }
                                 let _ = process.start_kill();
                             }
                             matches!(process.try_wait(), Ok(Some(_)))
@@ -3479,6 +3650,60 @@ mod tests {
     // Every delayed-reap test owns the same process-global fence hook.
     use super::super::child::tests::REAP_HOLD_LOCK as REAP_TEST_LOCK;
 
+    /// The bridge refuses a custody root that is not `inactive` or
+    /// `pools/<64 lowercase hex>` before it admits, verifies, or starts a child.
+    /// Deleting that check lets these roots reach executable verification.
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_custody_provision_refuses_an_invalid_root_before_a_child() {
+        const REFUSAL: &str = "custody-provider provisioning refused: invalid custody root";
+        let uppercase = format!("pools/{}", "A".repeat(64));
+        let pool = format!("pools/{}", "ab".repeat(32));
+        for root_path in [
+            "../outside",
+            "/tmp",
+            "pools/short",
+            uppercase.as_str(),
+            "../../identity",
+        ] {
+            let error = custody_provision_refusal(root_path).await;
+            assert_eq!(error, REFUSAL, "{root_path}");
+        }
+        for root_path in ["inactive", pool.as_str()] {
+            let error = custody_provision_refusal(root_path).await;
+            assert!(
+                error != REFUSAL
+                    && (error.contains("test refusal")
+                        || error.contains("this operating system has no confinement")),
+                "{root_path}: {error}"
+            );
+        }
+    }
+
+    async fn custody_provision_refusal(root_path: &str) -> String {
+        let home = tempfile::tempdir().unwrap();
+        let binary = home.path().join("custody-provider-must-not-start");
+        let executable = CheckedExecutable::refused(&binary, "test refusal".into());
+        let error = ProviderBridge::spawn_custody_provision(
+            &executable,
+            home.path(),
+            root_path,
+            "0x00",
+            64,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect_err("custody provisioning returns a refusal");
+        let written: Vec<_> = std::fs::read_dir(home.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            written.is_empty() && !binary.exists(),
+            "{root_path}: a refused root starts no child, left {written:?}"
+        );
+        error
+    }
+
     fn sleeping_reap_child() -> libc::pid_t {
         // Resolve the bound before fork: only signal-safe syscalls run in the child.
         let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
@@ -4542,56 +4767,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn try_read_pid(path: &Path) -> Option<libc::pid_t> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let pid_text = text.trim();
-        let digits = !pid_text.is_empty() && pid_text.bytes().all(|byte| byte.is_ascii_digit());
-        if !digits {
-            return None;
-        }
-        let pid = pid_text.parse::<libc::pid_t>().ok()?;
-        (pid > 0).then_some(pid)
-    }
-
-    /// A child can create the file before the pid bytes land. The macOS
-    /// launcher also sweeps descriptors before exec, so the wait covers that.
-    #[cfg(unix)]
-    fn read_pid_when_written(path: &Path) -> libc::pid_t {
-        for _ in 0..500 {
-            if let Some(pid) = try_read_pid(path) {
-                return pid;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        panic!("pid file {} was not written", path.display());
-    }
-
-    /// Same as `read_pid_when_written`, yielding to the runtime on each poll so
-    /// a `current_thread` `start_paused` test always drives the spawning task
-    /// while waiting for the child's pid file, without advancing mock time.
-    #[cfg(unix)]
-    async fn read_pid_when_written_yielding(path: &Path) -> libc::pid_t {
-        for _ in 0..500 {
-            tokio::task::yield_now().await;
-            if let Some(pid) = try_read_pid(path) {
-                return pid;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        panic!("pid file {} was not written", path.display());
-    }
-
-    /// Advance the paused clock past `INIT_TIMEOUT`, yield so the waiting
-    /// `init_provider` task observes the timeout and enters `shutdown`, then
-    /// resume real time so shutdown settle stages race real OS child events.
-    #[cfg(unix)]
-    async fn trigger_init_timeout_and_resume() {
-        tokio::time::advance(INIT_TIMEOUT + std::time::Duration::from_millis(1)).await;
-        tokio::task::yield_now().await;
-        tokio::time::resume();
-    }
-
-    #[cfg(unix)]
     fn assert_pid_reaped(pid: libc::pid_t, role: &str) {
         let mut errno = 0;
         for _ in 0..100 {
@@ -4652,6 +4827,56 @@ mod tests {
                 sigkill(grandchild, false);
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn try_read_pid(path: &Path) -> Option<libc::pid_t> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let pid_text = text.trim();
+        let digits = !pid_text.is_empty() && pid_text.bytes().all(|byte| byte.is_ascii_digit());
+        if !digits {
+            return None;
+        }
+        let pid = pid_text.parse::<libc::pid_t>().ok()?;
+        (pid > 0).then_some(pid)
+    }
+
+    /// A child can create the file before the pid bytes land. The macOS
+    /// launcher also sweeps descriptors before exec, so the wait covers that.
+    #[cfg(unix)]
+    fn read_pid_when_written(path: &Path) -> libc::pid_t {
+        for _ in 0..500 {
+            if let Some(pid) = try_read_pid(path) {
+                return pid;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("pid file {} was not written", path.display());
+    }
+
+    /// Same as `read_pid_when_written`, yielding to the runtime on each poll so
+    /// a `current_thread` `start_paused` test always drives the spawning task
+    /// while waiting for the child's pid file, without advancing mock time.
+    #[cfg(unix)]
+    async fn read_pid_when_written_yielding(path: &Path) -> libc::pid_t {
+        for _ in 0..500 {
+            tokio::task::yield_now().await;
+            if let Some(pid) = try_read_pid(path) {
+                return pid;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("pid file {} was not written", path.display());
+    }
+
+    /// Advance the paused clock past `INIT_TIMEOUT`, yield so the waiting
+    /// `init_provider` task observes the timeout and enters `shutdown`, then
+    /// resume real time so shutdown settle stages race real OS child events.
+    #[cfg(unix)]
+    async fn trigger_init_timeout_and_resume() {
+        tokio::time::advance(INIT_TIMEOUT + std::time::Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
     }
 
     #[cfg(all(
@@ -8024,6 +8249,55 @@ int main(void) {
             .unwrap();
         let body = &function[..function.find("\nfn ").unwrap_or(function.len())];
         assert!(!body.contains("tracing") && !body.contains("eprintln") && !body.contains("log::"));
+    }
+
+    /// A provider that exits 61 gets one provisioning line on either side of
+    /// the launcher's check: the wait status after it, or the code the
+    /// launcher's refusal carries before it. Exit 0 before the check, 127,
+    /// and a signal stay the empty-report refusal. The statuses are real.
+    #[test]
+    fn provision_exit_line_is_the_same_on_both_sides_of_the_check() {
+        // A forked child that only exits or kills itself: async-signal-safe calls.
+        let status = |exit: Option<i32>| {
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                unsafe {
+                    if let Some(code) = exit {
+                        libc::_exit(code);
+                    }
+                    libc::raise(libc::SIGKILL);
+                    libc::_exit(1);
+                }
+            }
+            let mut raw = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut raw, 0) }, pid);
+            raw
+        };
+        let empty =
+            "seccomp install report refused: the child reported 0 bytes and one record is 12";
+        let refused = |raw| {
+            provision_start_refusal(super::super::os_entry::StartRefusal {
+                reason: empty.to_string(),
+                exited: super::super::os_entry::exit_code_after_exec(raw),
+            })
+        };
+        let failed = status(Some(61));
+        assert!(libc::WIFEXITED(failed));
+        assert_eq!(
+            refused(failed),
+            provision_exit_failure(libc::WEXITSTATUS(failed))
+        );
+        assert_eq!(
+            refused(failed),
+            "custody provider state provisioning failed: the provider exited with status 61"
+        );
+        for raw in [status(Some(0)), status(Some(127)), status(None)] {
+            assert_eq!(
+                refused(raw),
+                format!("custody-provider provisioning refused: {empty}")
+            );
+        }
     }
 
     #[test]

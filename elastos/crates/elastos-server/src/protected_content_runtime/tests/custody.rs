@@ -71,27 +71,43 @@ async fn protected_provider_startup_timeout_sends_shutdown_and_reaps_child() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("data");
         provider.prepare_private_config(&data_dir);
-        let (binary, pid_file, request_log, status_signal, status_release) =
-            write_blocking_protected_status_provider(temp.path(), provider);
+        let custody = matches!(provider, ProtectedStartupProvider::Custody);
+        let (binary, pid_file, request_log, status_signal, status_release) = if custody {
+            custody_blocking_probe(&custody_provider_base(&data_dir))
+        } else {
+            write_blocking_protected_status_provider(temp.path(), provider)
+        };
         let registry = Arc::new(ProviderRegistry::new());
         let registration = provider.register_on_current_runtime(&registry, &binary, &data_dir);
         tokio::pin!(registration);
 
-        let mut signal = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&status_signal)
-            .unwrap();
         let mut marker = [0u8; 1];
         let status_seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                match signal.read(&mut marker) {
-                    Ok(1) => break,
-                    Ok(0) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                    result => panic!("{provider:?}: status signal read failed: {result:?}"),
+            if custody {
+                loop {
+                    let signaled = fs::read(&status_signal)
+                        .ok()
+                        .is_some_and(|bytes| bytes.first() == Some(&b'x'));
+                    if signaled {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            } else {
+                let mut signal = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&status_signal)
+                    .unwrap();
+                loop {
+                    match signal.read(&mut marker) {
+                        Ok(1) => break,
+                        Ok(0) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        result => panic!("{provider:?}: status signal read failed: {result:?}"),
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
             }
         });
         tokio::select! {
@@ -104,24 +120,36 @@ async fn protected_provider_startup_timeout_sends_shutdown_and_reaps_child() {
             }
         }
         .unwrap_or_else(|_| panic!("{provider:?}: child did not signal its status request"));
-        assert_eq!(marker, [b'x']);
-        let mut release = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                match fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&status_release)
-                {
-                    Ok(release) => break release,
-                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        if !custody {
+            assert_eq!(marker, [b'x']);
+        }
+        let mut release = if custody {
+            None
+        } else {
+            Some(
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        match fs::OpenOptions::new()
+                            .write(true)
+                            .custom_flags(libc::O_NONBLOCK)
+                            .open(&status_release)
+                        {
+                            Ok(release) => break release,
+                            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                            Err(error) => {
+                                panic!("{provider:?}: status release open failed: {error}")
+                            }
+                        }
                     }
-                    Err(error) => panic!("{provider:?}: status release open failed: {error}"),
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{provider:?}: child did not open its status release pipe"));
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{provider:?}: child did not open its status release pipe")
+                }),
+            )
+        };
         // The child has received status and is blocked on the FIFO. Both the
         // status deadline and this clock now belong to the test executor.
         tokio::time::pause();
@@ -134,7 +162,15 @@ async fn protected_provider_startup_timeout_sends_shutdown_and_reaps_child() {
         let premature = futures_lite::future::poll_once(registration.as_mut()).await;
         // Shutdown must use real time while the child is released and reaped.
         tokio::time::resume();
-        release.write_all(b"x").unwrap();
+        if custody {
+            fs::write(&status_release, b"x").unwrap();
+        } else {
+            release
+                .take()
+                .expect("status release pipe")
+                .write_all(b"x")
+                .unwrap();
+        }
         drop(release);
         if let Some(result) = premature {
             if result.is_ok() {
@@ -903,7 +939,8 @@ async fn custody_registration_passes_the_root_set_from_disk() {
     owner_only_dir(&data_dir);
     let state_root = inactive_custody_state_root(&data_dir);
     owner_only_dir(&state_root);
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -979,7 +1016,8 @@ async fn custody_wrapper_rejects_public_private_op_and_evidence_injection() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -1072,7 +1110,8 @@ async fn custody_wrapper_status_surface_matches_public_dispatch() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, _pid_file, _request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, _request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -1139,7 +1178,8 @@ async fn custody_wrapper_accepts_local_and_carrier_envelopes() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) =
+        write_mock_custody_provider(&inactive_custody_state_root(&data_dir));
     let provider = spawn_custody_wrapper_for_test(&temp, &binary, &data_dir).await;
 
     for transport in ["runtime-local-provider-plane", "carrier-provider-plane"] {
@@ -1178,7 +1218,8 @@ async fn custody_wrapper_rejects_invalid_transport_and_injected_carrier_data() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, _pid_file, _request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, _request_log) =
+        write_mock_custody_provider(&inactive_custody_state_root(&data_dir));
     let provider = spawn_custody_wrapper_for_test(&temp, &binary, &data_dir).await;
 
     let invalid_transport = provider
@@ -2851,7 +2892,8 @@ async fn custody_boot_start_skips_only_a_home_that_never_provisioned_custody() {
     let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("fresh");
     owner_only_dir(&data_dir);
-    let (binary, pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, pid_file, request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -2991,7 +3033,8 @@ async fn inactive_custody_registry_unregisters_shutdowns_and_restarts_bridge() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, pid_file, _request_log) = write_mock_custody_provider(temp.path());
+    let (binary, pid_file, _request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3051,7 +3094,8 @@ async fn inactive_custody_duplicate_registration_rejects_and_settles_rejected_ch
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, pid_file, _request_log) = write_mock_custody_provider(temp.path());
+    let (binary, pid_file, _request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3525,7 +3569,8 @@ async fn existing_roots_shares_replay_and_journals_are_untouched() {
     owner_only_dir(&state_root);
     fs::write(state_root.join("existing-share.bin"), b"share bytes").unwrap();
     let before = fs::read(state_root.join("existing-share.bin")).unwrap();
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3587,7 +3632,7 @@ async fn custody_host_registration_passes_one_legacy_root() {
     owner_only_dir(&data_dir);
     let state_root = inactive_custody_state_root(&data_dir);
     owner_only_dir(&state_root);
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) = write_mock_custody_provider(&state_root);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3703,8 +3748,10 @@ async fn public_status_never_lists_roots() {
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
     let key = format!("0x{}", "5a".repeat(32));
-    let (binary, _pid_file, _request_log) =
-        write_mock_custody_provider_with_status(temp.path(), &custody_status_with_roots(&key));
+    let (binary, _pid_file, _request_log) = write_mock_custody_provider_with_status(
+        &custody_provider_base(&data_dir),
+        &custody_status_with_roots(&key),
+    );
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3752,7 +3799,8 @@ async fn custody_registration_names_an_unsafe_root_and_starts_the_others() {
     let unsafe_root = state_root.parent().unwrap().join(&pool);
     owner_only_dir(&unsafe_root);
     fs::set_permissions(&unsafe_root, fs::Permissions::from_mode(0o755)).unwrap();
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3795,7 +3843,7 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     owner_only_dir(&data_dir);
     let state_root = inactive_custody_state_root(&data_dir);
     owner_only_dir(&state_root);
-    let (binary, request_log) = write_mock_root_set_custody_provider(temp.path());
+    let (binary, request_log) = write_mock_root_set_custody_provider(state_root.parent().unwrap());
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3873,8 +3921,8 @@ async fn stop_serving_reports_a_failed_refresh_and_a_retry_finishes() {
         owner_only_dir(&base.join(format!("pools/{hex}")));
         plant_served_entry(&data_dir, hex);
     }
-    let refuse = temp.path().join("refuse-init");
-    let binary = write_failing_root_set_custody_provider(temp.path(), &refuse, 0);
+    let refuse = base.join("refuse-init");
+    let binary = write_failing_root_set_custody_provider(&base, 0);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3950,8 +3998,7 @@ async fn stop_serving_the_last_root_reports_a_failed_unregister_and_a_retry_fini
     let root = base.join(format!("pools/{only}"));
     owner_only_dir(&root);
     plant_served_entry(&data_dir, &only);
-    let binary =
-        write_failing_root_set_custody_provider(temp.path(), &temp.path().join("never"), 1);
+    let binary = write_failing_root_set_custody_provider(&base, 1);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -4041,8 +4088,8 @@ async fn remove_reports_a_failed_refresh_and_a_retry_finishes() {
     crate::custody_pool_setup::tests::write_local_node(&data_dir, "Home", "Paris");
     let node_file = crate::custody_pool_setup::local_node_path(&data_dir);
     assert!(node_file.exists());
-    let refuse = temp.path().join("refuse-init");
-    let binary = write_failing_root_set_custody_provider(temp.path(), &refuse, 0);
+    let refuse = base.join("refuse-init");
+    let binary = write_failing_root_set_custody_provider(&base, 0);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -4092,8 +4139,7 @@ async fn interrupted_removal_is_not_complete_while_the_provider_is_settling() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let (temp, data_dir, node_file, tombstone) = interrupted_removal_home(false);
     let temp = Arc::new(temp);
-    let binary =
-        write_failing_root_set_custody_provider(temp.path(), &temp.path().join("never"), 1);
+    let binary = write_failing_root_set_custody_provider(&custody_provider_base(&data_dir), 1);
     // Boot saw the own root, so the provider runs; then the removal set the
     // root aside and the provider's shutdown did not finish.
     let own = tombstone.with_file_name("d".repeat(64));
@@ -4209,7 +4255,8 @@ async fn serves_only_pools_roots_and_still_starts_the_provider() {
     let pool = format!("pools/{}", "d".repeat(64));
     owner_only_dir(&base.join(&pool));
     assert!(!inactive_custody_state_root(&data_dir).exists());
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -4265,7 +4312,8 @@ async fn inactive_custody_wrapper_refuses_in_a_fixed_order_with_fixed_texts() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, _pid_file, _request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, _request_log) =
+        write_mock_custody_provider(&inactive_custody_state_root(&data_dir));
     let provider = spawn_custody_wrapper_for_test(&temp, &binary, &data_dir).await;
 
     // Each request also breaks every later rule, so the first refusal wins.

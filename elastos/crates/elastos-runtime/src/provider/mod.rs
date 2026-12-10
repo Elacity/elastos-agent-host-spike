@@ -86,6 +86,27 @@ pub use bridge_protocol::{provider_scheme_interned, reserve_provider_scheme};
 pub use checked_executable::recover_verified_copies;
 pub use checked_executable::{CheckedExecutable, PreparedExecutable};
 pub use registry::STAGED_CONTENT_PUBLISH_OP;
+/// Inactive custody state, relative to the Home data directory.
+/// Provisioning passes this path as `--base-path`.
+pub const CUSTODY_STATE_ROOT_RELATIVE: &str = "protected-content/custody-provider/inactive";
+/// Path-allow root for the custody provider. It covers the inactive state
+/// directory and the pool roots under the same parent.
+pub const CUSTODY_FENCE_ROOT_RELATIVE: &str = "protected-content/custody-provider";
+
+/// The base path Init receives when the caller did not set one. Custody's
+/// default is its inactive state directory. Every other path-allow provider
+/// receives the data directory.
+#[cfg(unix)]
+fn init_base_path(
+    provider: rights_table::RuntimeProviderId,
+    data_dir: &std::path::Path,
+) -> std::path::PathBuf {
+    match provider {
+        rights_table::RuntimeProviderId::Custody => data_dir.join(CUSTODY_STATE_ROOT_RELATIVE),
+        _ => data_dir.to_path_buf(),
+    }
+}
+
 pub use registry::{
     decode_provider_stream_payload, scheme_is_reserved, EntryType, LocalIpfsCapacityObservation,
     ModelRefreshError, Provider, ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute,

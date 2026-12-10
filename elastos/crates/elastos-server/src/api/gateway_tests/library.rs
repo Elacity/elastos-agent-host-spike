@@ -13344,6 +13344,28 @@ async fn first_segment_requires_durable_play_receipt() {
 }
 
 #[cfg(unix)]
+fn rerun_receipt_segment_test(
+    root: &std::path::Path,
+    principal: &str,
+    mint: &str,
+    stop_after_write: bool,
+) -> std::process::Output {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "api::gateway::gateway_tests::library::first_segment_requires_durable_play_receipt",
+            "--nocapture",
+        ])
+        .env("P27_RECEIPT_RESTART_ROOT", root)
+        .env("P27_RECEIPT_RESTART_PRINCIPAL", principal)
+        .env("P27_RECEIPT_RESTART_MINT", mint);
+    if stop_after_write {
+        command.env("P27_RECEIPT_STOP_AFTER_WRITE", "1");
+    }
+    command.output().unwrap()
+}
+
 async fn first_segment_requires_durable_play_receipt_journey() {
     use crate::protected_content_play_receipt::{verify, SignedPlayReceipt};
     use std::os::unix::fs::PermissionsExt;
@@ -13795,18 +13817,7 @@ async fn first_segment_requires_durable_play_receipt_journey() {
     };
     // A process can die after this write and before cursor commit or response.
     // A backward clock at initial mint is clamped to the release creation.
-    let crash = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "api::gateway::gateway_tests::library::first_segment_requires_durable_play_receipt",
-            "--nocapture",
-        ])
-        .env("P27_RECEIPT_RESTART_ROOT", dir.path())
-        .env("P27_RECEIPT_RESTART_PRINCIPAL", &buyer.principal_id)
-        .env("P27_RECEIPT_RESTART_MINT", &mint_id_hex)
-        .env("P27_RECEIPT_STOP_AFTER_WRITE", "1")
-        .output()
-        .unwrap();
+    let crash = rerun_receipt_segment_test(dir.path(), &buyer.principal_id, &mint_id_hex, true);
     assert_eq!(
         crash.status.code(),
         Some(73),
@@ -13825,17 +13836,8 @@ async fn first_segment_requires_durable_play_receipt_journey() {
     assert_eq!(std::fs::read(&prepared_path).unwrap(), prepared_bytes);
 
     // Reopen with fresh process state, rather than an in-memory dedup cache.
-    let restarted = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "api::gateway::gateway_tests::library::first_segment_requires_durable_play_receipt",
-            "--nocapture",
-        ])
-        .env("P27_RECEIPT_RESTART_ROOT", dir.path())
-        .env("P27_RECEIPT_RESTART_PRINCIPAL", &buyer.principal_id)
-        .env("P27_RECEIPT_RESTART_MINT", &mint_id_hex)
-        .output()
-        .unwrap();
+    let restarted =
+        rerun_receipt_segment_test(dir.path(), &buyer.principal_id, &mint_id_hex, false);
     assert!(
         restarted.status.success(),
         "{} {}",
