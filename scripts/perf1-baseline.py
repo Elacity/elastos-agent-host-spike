@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter, defaultdict
 import hashlib
-import importlib
+import importlib.util
 import json
 import math
 import os
@@ -15,10 +15,12 @@ import statistics
 import subprocess
 import sys
 
-trial = importlib.import_module("perf1-trial")
-Failure, require, load_pin = trial.Failure, trial.require, trial.load_pin
-PROVIDERS = (*trial.PROVIDERS, "localhost-provider")
 TRIAL = Path(__file__).resolve().with_name("perf1-trial.py")
+trial_spec = importlib.util.spec_from_file_location("perf1_trial", TRIAL)
+trial = importlib.util.module_from_spec(trial_spec)
+trial_spec.loader.exec_module(trial)
+Failure, require, load_pin = trial.Failure, trial.require, trial.load_pin
+PROVIDERS = trial.PROCESS_ROLES
 LANES = {("Darwin", "arm64"): "aarch64-darwin",
          ("Linux", "aarch64"): "aarch64-linux",
          ("Linux", "x86_64"): "x86_64-linux"}
@@ -77,8 +79,9 @@ def process_rows(receipt, coverage):
     for role, pids in by_role.items():
         for pid in set(pids) & sampled_pids:
             roles_by_pid[pid].append(role)
-    roles = (set(PROVIDERS) | set(startup["default_profile"]) | set(by_role)
-             | set(startup["skip_or_missing"]))
+    # The install profile also lists capsules that run in the Home host.
+    profile_roles = trial.profile_process_roles(receipt["installed"]["components_manifest"])
+    roles = set(PROVIDERS) | profile_roles | set(by_role) | set(startup["skip_or_missing"])
     for role in sorted(roles):
         pids = set(by_role.get(role, []))
         observed = pids & sampled_pids
@@ -86,8 +89,8 @@ def process_rows(receipt, coverage):
         row = coverage[role]
         if observed and observed == pids:
             row["sampled_trials"] += 1
-        elif isinstance(reason, str) and reason.strip() and not reason.strip().lower().startswith("unresolved"):
-            row["skips"][reason.strip()] += 1
+        elif not pids and isinstance(reason, str) and reason in trial.PROVIDER_SKIPS:
+            row["skips"][reason] += 1
         else:
             raise Failure(f"missing_provider_sample: {role}")
     # Pair recurring process roles across trials, never OS PIDs. Same-role
@@ -146,7 +149,7 @@ def merge(receipts, lane, pin=None):
         deltas.append(delta)
         require(all(number(receipt["timing"].get(k)) for k in TIMINGS), "missing_timing_metric")
         require(all(number(receipt["rss"].get(k)) for k in RSS_TOTALS), "missing_total_rss")
-        home = installed["components_manifest"].get("profiles", {}).get("home", {}).get("components", [])
+        home = trial.home_profile(installed["components_manifest"])
         require(receipt["startup"]["default_profile"] == home, "mismatched_provider_profile")
         for key, p in process_rows(receipt, coverage):
             require(number(p.get("peak_rss")) and all(

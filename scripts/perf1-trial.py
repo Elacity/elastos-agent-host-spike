@@ -41,6 +41,19 @@ PROVIDERS = (
     "walletconnect-local-exit", "exit-provider", "browser-engine-adapter",
     "wallet-provider",
 )
+PROCESS_ROLES = (*PROVIDERS, "localhost-provider", "content-block-graph-provider", "media-provider",
+                 "protected-content-decrypt-provider", "protected-content-protect-provider",
+                 "custody-provider", "availability-provider", "kubo")
+SKIP_CONTROL_PLANE = "control-plane lc_check, no native process"
+SKIP_PLATFORM = "Browser platform gate"
+SKIP_BROWSER_CONFIG = "Browser local Exit helper is not configured"
+SKIP_WALLETCONNECT_CONFIG = "WalletConnect connector configuration missing"
+SKIP_PROFILE = "not started by this profile"
+SKIP_LAZY = "lazy: not running during sample"
+SKIP_RUNTIME = "runtime reported a skip"
+PROVIDER_SKIPS = frozenset((SKIP_CONTROL_PLANE, SKIP_PLATFORM, SKIP_BROWSER_CONFIG,
+                            SKIP_WALLETCONNECT_CONFIG, SKIP_PROFILE, SKIP_LAZY, SKIP_RUNTIME))
+
 Process = collections.namedtuple("Process", "parent group birth rss hwm name")
 
 
@@ -595,6 +608,16 @@ def attribute_executables(tracker, guard, data, root, manifest, arch):
             continue
 
 
+def home_profile(manifest):
+    return manifest.get("profiles", {}).get("home", {}).get("components", [])
+
+
+def profile_process_roles(manifest):
+    external = manifest.get("external", {})
+    return {role for role in home_profile(manifest)
+            if role in PROCESS_ROLES or external.get(role, {}).get("provider_runtime")}
+
+
 def startup_evidence(data, generation, report, manifest, arch):
     # Only record known markers. Raw logs can contain private Home data.
     log = data / "update-controller/runtime.log"
@@ -606,10 +629,9 @@ def startup_evidence(data, generation, report, manifest, arch):
         segments = re.split(r"^=== .*?; generation (.*?); unix time \d+ ===\s*$", raw, flags=re.M)
         raw = next((body for gen, body in zip(segments[1::2], segments[2::2])
                     if gen == generation), "")
-    home = manifest.get("profiles", {}).get("home", {}).get("components", [])
-    all_roles = (*PROVIDERS, "localhost-provider", "content-block-graph-provider", "media-provider",
-                 "protected-content-decrypt-provider", "protected-content-protect-provider",
-                 "custody-provider", "availability-provider", "kubo")
+    home = home_profile(manifest)
+    all_roles = sorted(set(PROCESS_ROLES) | profile_process_roles(manifest),
+                       key=lambda role: (-len(role), role))
     skipped = {}
     seen = collections.defaultdict(list)
     helpers = []
@@ -617,7 +639,7 @@ def startup_evidence(data, generation, report, manifest, arch):
         for name in (*series.get("component_candidates", []), *series["names"]):
             # Verified executables can use synthesized paths. Treat executable
             # names as attribution hints, never as ownership evidence.
-            role = next((r for r in sorted(all_roles, key=len, reverse=True) if r in name), None)
+            role = next((r for r in all_roles if r in name), None)
             if role == "browser-local-exit":
                 if series not in helpers:
                     helpers.append(series)
@@ -647,19 +669,26 @@ def startup_evidence(data, generation, report, manifest, arch):
     for role in all_roles:
         if seen[role]:
             continue
-        if role == "localhost-provider":
-            skipped[role] = "control-plane lc_check, no native process"
-        elif re.search(rf"(Skipping|Failed to spawn) {re.escape(role)}\b", raw):
-            skipped[role] = "runtime reported a skip or a start failure"
+        name = re.escape(role)
+        if re.search(rf"Failed to spawn {name}(?![\w-])|"
+                     rf"Skipping {name}(?![\w-])[^\n]*startup failed", raw, re.I):
+            skipped[role] = "unresolved: runtime reported a start failure"
+        elif role == "localhost-provider":
+            skipped[role] = SKIP_CONTROL_PLANE
+        elif re.search(rf"Skipping {name}(?![\w-])", raw):
+            skipped[role] = SKIP_RUNTIME
         elif role == "browser-engine-adapter" and arch not in ("arm64", "aarch64"):
-            skipped[role] = "Browser platform gate"
+            skipped[role] = SKIP_PLATFORM
         elif role == "browser-local-exit" and not (data / "config/browser-local-exit.json").is_file():
-            skipped[role] = "Browser local Exit helper is not configured"
+            skipped[role] = SKIP_BROWSER_CONFIG
         elif role == "walletconnect-local-exit" and not any((data / p).is_file() for p in (
                 "ElastOS/SystemServices/WalletConnect/config.json", "capsules/wallet-walletconnect/vendor/connector.json")):
-            skipped[role] = "WalletConnect connector configuration missing"
+            skipped[role] = SKIP_WALLETCONNECT_CONFIG
         elif role not in home and role not in PROVIDERS:
-            skipped[role] = "outside default Home profile and not observed"
+            skipped[role] = SKIP_PROFILE
+        elif role == "kubo":
+            # Isolated Home has no eager peering. Kubo starts on demand.
+            skipped[role] = SKIP_LAZY
         else:
             skipped[role] = "unresolved: no PID sample"
     return {"default_profile": home, "startup_order": list(PROVIDERS),
