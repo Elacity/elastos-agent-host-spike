@@ -311,6 +311,12 @@ enum LaunchMode {
     Detached,
 }
 
+#[derive(Clone, Copy)]
+enum FolderLaunchPolicy<'a> {
+    RuntimeDefault,
+    RequireSigned { expected_cid: Option<&'a LabCid> },
+}
+
 /// One admitted agent's model identity and ceiling for one activation.
 #[derive(Clone)]
 struct AgentModelCeiling {
@@ -2831,6 +2837,30 @@ impl Runtime {
         self.run_local_with_principal(path, args, None).await
     }
 
+    /// Start a non-Component from the CLI under the signed folder policy.
+    pub async fn run_signed_folder(
+        &self,
+        path: &Path,
+        args: Vec<String>,
+        expected_cid: Option<&LabCid>,
+    ) -> Result<CapsuleHandle> {
+        self.run_signer(
+            path,
+            args,
+            (
+                None,
+                None,
+                None,
+                FolderLaunchPolicy::RequireSigned { expected_cid },
+            ),
+            None,
+            LaunchMode::Bounded,
+            (|_| {}, |_| {}),
+        )
+        .await
+        .map(|(handle, _)| handle)
+    }
+
     /// Explicit unsigned Component start for a source or CI Home. An installed
     /// signed release never enters this mode, even if config.toml enables it.
     pub async fn run_unsigned_development_component(
@@ -2891,7 +2921,7 @@ impl Runtime {
         self.run_signer(
             path,
             args,
-            (principal_id, None, None),
+            (principal_id, None, None, FolderLaunchPolicy::RuntimeDefault),
             None,
             LaunchMode::Bounded,
             (|_| {}, |_| {}),
@@ -2915,7 +2945,7 @@ impl Runtime {
         self.run_signer(
             path,
             args,
-            (None, None, None),
+            (None, None, None, FolderLaunchPolicy::RuntimeDefault),
             None,
             LaunchMode::Bounded,
             (before_folder_walk, after_folder_walk),
@@ -2938,7 +2968,12 @@ impl Runtime {
         self.run_signer(
             path,
             args,
-            (principal_id, grant_name, document_uri),
+            (
+                principal_id,
+                grant_name,
+                document_uri,
+                FolderLaunchPolicy::RuntimeDefault,
+            ),
             None,
             LaunchMode::Detached,
             (|_| {}, |_| {}),
@@ -4188,7 +4223,7 @@ impl Runtime {
         self.run_signer(
             path,
             args,
-            (Some(actor), None, None),
+            (Some(actor), None, None, FolderLaunchPolicy::RuntimeDefault),
             Some(AdmittedComponentStart {
                 manifest,
                 entrypoint,
@@ -4211,7 +4246,12 @@ impl Runtime {
         &self,
         path: &Path,
         args: Vec<String>,
-        launch: (Option<BridgePrincipal>, Option<&str>, Option<String>),
+        launch: (
+            Option<BridgePrincipal>,
+            Option<&str>,
+            Option<String>,
+            FolderLaunchPolicy<'_>,
+        ),
         admitted: Option<AdmittedComponentStart>,
         mode: LaunchMode,
         walk_hooks: (
@@ -4219,7 +4259,12 @@ impl Runtime {
             impl FnOnce(&CheckedBundle) + Send,
         ),
     ) -> Result<(CapsuleHandle, Signer)> {
-        let (principal_id, grant_name, document_uri) = launch;
+        let (principal_id, grant_name, document_uri, folder_policy) = launch;
+        let force_signed = matches!(folder_policy, FolderLaunchPolicy::RequireSigned { .. });
+        let expected_cid = match folder_policy {
+            FolderLaunchPolicy::RuntimeDefault => None,
+            FolderLaunchPolicy::RequireSigned { expected_cid } => expected_cid,
+        };
         let (before_folder_walk, after_folder_walk) = walk_hooks;
         let admitted_launch = admitted.is_some();
         let source_home = matches!(
@@ -4293,6 +4338,11 @@ impl Runtime {
         // folder here. The manifest the checks below, the gate and the load
         // use is the `capsule.json` that walk read, never a second read of
         // the file. Dev mode walks nothing and keeps the manifest read above.
+        if force_signed && manifest.is_component_capsule() {
+            return Err(ElastosError::InvalidManifest(
+                "Component folders must use the staged Component start".into(),
+            ));
+        }
         let folder_start = if manifest.is_component_capsule() && !admitted_launch {
             self.walk_folder_start(path, before_folder_walk, after_folder_walk)
                 .await?
@@ -4339,9 +4389,11 @@ impl Runtime {
         self.live_run_await("entrypoint").await;
         check_entrypoint_file(path, &manifest.entrypoint).await?;
 
-        let folder_signer = if !admitted_launch && !manifest.is_component_capsule() && !source_home
+        let folder_signer = if !admitted_launch
+            && !manifest.is_component_capsule()
+            && (!source_home || force_signed)
         {
-            let (bytes, signer) = self.admit_folder_with_signer(path, None).await?;
+            let (bytes, signer) = self.admit_folder_with_signer(path, expected_cid).await?;
             if bytes != manifest_bytes {
                 return Err(ElastosError::InvalidManifest(
                     "bundle_cid_mismatch: folder manifest changed before admission".into(),
@@ -7826,6 +7878,34 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signed_folder_start_checks_the_selected_cid_even_on_a_dev_home() {
+        let (runtime, temp) = test_runtime().await;
+        runtime
+            .configure_capsule_admission(temp.path(), &[], true)
+            .await
+            .unwrap();
+        let folder = temp.path().join("fixture");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("capsule.json"),
+            r#"{"schema":"elastos.capsule/v1","version":"1.0.0","name":"fixture","role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin"}"#,
+        ).unwrap();
+        let entry = folder.join("payload.bin");
+        std::fs::write(&entry, b"before").unwrap();
+        let selected = bundle_admission::walk_folder(&folder, bundle_admission::BUNDLE_WALK_BUDGET)
+            .unwrap()
+            .bundle
+            .cid();
+        std::fs::write(&entry, b"after").unwrap();
+        let error = runtime
+            .run_signed_folder(&folder, Vec::new(), Some(&selected))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
+    }
+
     /// Row 5d at the folder entrance: an agent's own principal is refused by
     /// name before any manifest is read, and the same call with a person's
     /// principal or none still reaches the manifest.
@@ -7856,7 +7936,7 @@ pub(crate) mod tests {
         assert!(
             absent
                 .to_string()
-                .starts_with("Invalid manifest: capsule.json not found in "),
+                .starts_with("Invalid manifest: bundle_walk_no_manifest:"),
             "{absent}"
         );
     }

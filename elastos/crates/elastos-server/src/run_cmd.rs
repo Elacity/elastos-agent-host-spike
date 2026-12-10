@@ -144,10 +144,9 @@ pub async fn run_capsule(
     }
 
     let runtime = crate::create_folder_runtime(crate::default_data_dir().join("storage")).await?;
-    runtime
-        .admit_folder(&capsule_dir, expected_cid.as_ref())
+    let handle = runtime
+        .run_signed_folder(&capsule_dir, capsule_args, expected_cid.as_ref())
         .await?;
-    let handle = runtime.run_local(&capsule_dir, capsule_args).await?;
 
     match handle.manifest.capsule_type {
         elastos_common::CapsuleType::Wasm => {}

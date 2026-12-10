@@ -79,6 +79,7 @@ impl<'a> Session<'a> {
         &mut self,
         row: &AdmittedRow,
         budget: Budget,
+        walked_installed: Option<&WalkedBundle>,
     ) -> anyhow::Result<(Vec<u8>, usize)> {
         anyhow::ensure!(
             budget.max_entries > 0,
@@ -103,9 +104,15 @@ impl<'a> Session<'a> {
         );
         let (expected, entries) = artifact_files(&folder, budget, None)?;
         if self.fetch.is_none() {
-            let installed = self.data.join(row.info().install_path.as_ref().unwrap());
+            let receipts = marker_receipts(row);
+            let actual = if let Some(walked) = walked_installed {
+                artifact_files_from_walk(walked, budget, &receipts)?
+            } else {
+                let installed = self.data.join(row.info().install_path.as_ref().unwrap());
+                artifact_files(&installed, budget, Some(&receipts))?.0
+            };
             anyhow::ensure!(
-                expected == artifact_files(&installed, budget, Some(&marker_receipts(row)))?.0,
+                expected == actual,
                 "installed bytes differ from the signed release archive"
             );
         } else {
@@ -392,6 +399,62 @@ fn check_markers(
     Ok(())
 }
 
+/// Reuse the installed tree already checked for its bundle CID.
+fn artifact_files_from_walk(
+    walked: &WalkedBundle,
+    budget: Budget,
+    receipts: &MarkerReceipts,
+) -> anyhow::Result<ArtifactFiles> {
+    use sha2::{Digest, Sha256};
+
+    let reject_marker_directory = |path: &str| {
+        anyhow::ensure!(
+            !marker_name(path.split('/').next().unwrap_or(path)),
+            "artifact marker is not a regular file: {path}"
+        );
+        Ok(())
+    };
+    for folder in &walked.report.empty_folders {
+        reject_marker_directory(folder)?;
+    }
+    let mut files = ArtifactFiles::new();
+    let mut markers = std::collections::BTreeMap::new();
+    let mut payload_bytes = 0u64;
+    for entry in walked.bundle.entries() {
+        let len = entry.content.len() as u64;
+        if marker_name(&entry.path) {
+            anyhow::ensure!(
+                len <= MARKER_MAX_BYTES,
+                "artifact marker exceeds its bound: {}",
+                entry.path
+            );
+            markers.insert(entry.path.clone(), entry.content.clone());
+        } else {
+            reject_marker_directory(&entry.path)?;
+            payload_bytes = payload_bytes.saturating_add(len);
+            files.insert(
+                entry.path.clone(),
+                (len, Sha256::digest(&entry.content).into()),
+            );
+        }
+    }
+    let entries = walked
+        .report
+        .entries
+        .saturating_sub(markers.len())
+        .saturating_add(RELEASE_CAPSULE_RECEIPT_ENTRIES);
+    anyhow::ensure!(
+        entries <= budget.max_entries.min(RELEASE_CAPSULE_MAX_ENTRIES),
+        "bundle_walk_over_budget: artifact passes the entries limit"
+    );
+    anyhow::ensure!(
+        payload_bytes.saturating_add(RELEASE_CAPSULE_RECEIPT_BYTES) <= RELEASE_CAPSULE_MAX_BYTES,
+        "bundle_walk_over_budget: artifact passes the total bytes limit"
+    );
+    check_markers(&markers, receipts, &files)?;
+    Ok(files)
+}
+
 pub(crate) fn artifact_files(
     root: &Path,
     budget: Budget,
@@ -532,6 +595,44 @@ mod tests {
             cid: "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu".into(),
             sha256: "ab".repeat(32),
         }
+    }
+
+    #[test]
+    fn artifact_parity_reuses_the_checked_files_and_validates_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let receipts = receipts();
+        let manifest = root.path().join("capsule.json");
+        std::fs::write(
+            &manifest,
+            r#"{"schema":"elastos.capsule/v1","version":"1.0.0","name":"fixture","role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join(".elastos-cid"),
+            format!("{}\n", receipts.cid),
+        )
+        .unwrap();
+        let sha = root.path().join(".elastos-artifact-sha256");
+        std::fs::write(&sha, format!("{}\n", receipts.sha256)).unwrap();
+        let expected = artifact_files(root.path(), BUNDLE_WALK_BUDGET, Some(&receipts))
+            .unwrap()
+            .0;
+        let walked = crate::bundle_admission::walk_folder(root.path(), BUNDLE_WALK_BUDGET).unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::remove_file(&sha).unwrap();
+        let actual =
+            super::artifact_files_from_walk(&walked, BUNDLE_WALK_BUDGET, &receipts).unwrap();
+        assert_eq!(actual, expected);
+        let wrong = MarkerReceipts {
+            sha256: "cd".repeat(32),
+            ..receipts
+        };
+        let error =
+            super::artifact_files_from_walk(&walked, BUNDLE_WALK_BUDGET, &wrong).unwrap_err();
+        assert!(
+            error.to_string().contains("differs from the signed record"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -859,9 +859,11 @@ mod tests {
         // walks the signed bundle once before it confines the executable.
         // Update comparison makes one counted walk site for the stored old
         // and new authority surfaces.
-        assert_eq!(walks, 10, "the walks the server makes");
+        // The CLI share regression fixture also computes the CID to sign.
+        // That bounded walk is test setup, not a second walk at launch.
+        assert_eq!(walks, 11, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all eighteen calls: the bundle verifiers,
+        // The same budget binds all nineteen calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
@@ -870,7 +872,8 @@ mod tests {
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
-        assert_eq!(closure_walks, 18, "the closure walks the server makes");
+        // Trusted standalone admission adds its one root walk.
+        assert_eq!(closure_walks, 19, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,

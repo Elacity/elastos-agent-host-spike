@@ -894,7 +894,7 @@ pub(crate) async fn admit_capsule(
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         _ => check_signature(&file, &cid)?,
                     }
-                    Some(walked.report)
+                    Some(walked)
                 }
                 FolderIdentity::Archive(cid) => {
                     compare_cid(&cid, "signed archive CID")?;
@@ -906,7 +906,7 @@ pub(crate) async fn admit_capsule(
             // archive check for oversized release artifacts.
             let mut session = crate::release_closure::Session::new(store, None);
             let (manifest, entries) =
-                session.open_artifact(row, budget).await.map_err(|error| {
+                session.open_artifact(row, budget, walked.as_ref()).await.map_err(|error| {
                     release_refusal(
                         name,
                         &error.context(format!(
@@ -914,7 +914,7 @@ pub(crate) async fn admit_capsule(
                         )),
                     )
                 })?;
-            let report = walked.unwrap_or(WalkReport {
+            let report = walked.map(|walked| walked.report).unwrap_or(WalkReport {
                 entries,
                 bytes: manifest.len() as u64,
                 ..WalkReport::default()
@@ -1046,7 +1046,7 @@ async fn close_release(
                 // the bounded bundle walk and its separate identity check.
                 if closed.bundle_cid.is_none() {
                     let (manifest, entries) = session
-                        .open_artifact(&row, *budget)
+                        .open_artifact(&row, *budget, None)
                         .await
                         .map_err(|error| release_refusal(&name, &error))?;
                     budget.max_entries = budget.max_entries.saturating_sub(entries);

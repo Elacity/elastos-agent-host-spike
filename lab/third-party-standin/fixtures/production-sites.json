@@ -160,12 +160,18 @@
       "count": 1,
       "file": "elastos/crates/elastos-server/src/main.rs",
       "function": "create_runtime",
+      "label": "create_runtime_with_vm"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/main.rs",
+      "function": "create_runtime_with_vm",
       "label": "configure_capsule_admission"
     },
     {
       "count": 1,
       "file": "elastos/crates/elastos-server/src/main.rs",
-      "function": "create_runtime",
+      "function": "create_runtime_with_vm",
       "label": "with_providers_and_component"
     },
     {
