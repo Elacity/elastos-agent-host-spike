@@ -5180,6 +5180,41 @@ fn is_release_capsule_member(component: &Component, platform: &str) -> bool {
         })
 }
 
+/// Upstream host tools install under `libexec/` and attach passive content
+/// metadata for that same archive. Browser setup installs the host tree.
+/// Their start binds the signed host row, not an absent `capsules/<name>` folder.
+#[cfg(unix)]
+fn passive_libexec_content(component: &Component, platform: &str) -> bool {
+    if component.provider_runtime.is_some() {
+        return false;
+    }
+    let Some(metadata) = component.capsule_metadata.as_ref() else {
+        return false;
+    };
+    let passive = metadata
+        .extra
+        .get("role")
+        .and_then(serde_json::Value::as_str)
+        == Some("content")
+        && metadata
+            .extra
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            == Some("data");
+    if !passive {
+        return false;
+    }
+    let Some(info) = resolve_platform_info(component, platform) else {
+        return false;
+    };
+    resolve_install_path(component, Some(info)).is_some_and(|path| {
+        Path::new(path)
+            .components()
+            .next()
+            .is_some_and(|part| part.as_os_str() == "libexec")
+    })
+}
+
 /// Only the archive cache and the release's own capsule directories are
 /// linked. Store slots and other folders under `capsules/` are not read by the
 /// kept-closure check, so they are left out.
@@ -6579,7 +6614,10 @@ pub(crate) fn admit_installed_native_component(
         let folder_link = folder_node.as_ref().is_some_and(fs::Metadata::is_symlink);
         // The release chooses capsule membership. A separate registry
         // installation does not change a signed host executable's authority.
-        if is_release_capsule_member(component, &detect_platform()) {
+        // Passive content on a libexec host tool is that host row.
+        if is_release_capsule_member(component, &detect_platform())
+            && !passive_libexec_content(component, &detect_platform())
+        {
             let row = pins.resolve(name, false)?;
             let store = if folder_node.is_none() {
                 crate::runtime_control::managed_native_capsule_owner(data_dir, name)

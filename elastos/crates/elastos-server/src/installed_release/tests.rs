@@ -2119,3 +2119,79 @@ fn installed_node_requires_signed_executable_bytes_and_owned_alias() {
         crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap_err();
     assert!(error.to_string().contains("signed digest"), "{error:#}");
 }
+
+/// Upstream `node` carries passive content metadata (`role` content, `type`
+/// data, destination `capsules/node`) on the same component whose executable
+/// is installed under `libexec/`. Browser setup does not install that content
+/// folder. Start still binds the signed host row. A non-content role keeps
+/// the folder refusal, and a replaced executable keeps the digest refusal.
+#[test]
+fn installed_node_with_passive_content_metadata_uses_its_host_row() {
+    let (fixture, binary, alias) = node_with_content_metadata(true);
+    assert!(
+        !fixture.data.join("capsules/node").exists(),
+        "the content folder is not installed"
+    );
+    assert_eq!(
+        crate::setup::admit_installed_native_component(&fixture.data, "node", &alias, None)
+            .unwrap(),
+        None
+    );
+    crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap();
+    fs::write(&binary, b"replaced node executable").unwrap();
+    let error =
+        crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("signed release digest"),
+        "{error:#}"
+    );
+
+    let (fixture, _binary, alias) = node_with_content_metadata(false);
+    let error = crate::setup::admit_installed_native_component(&fixture.data, "node", &alias, None)
+        .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("capsule.json") || text.contains("bundle"),
+        "{text}"
+    );
+}
+
+fn node_with_content_metadata(passive: bool) -> (Fixture, std::path::PathBuf, std::path::PathBuf) {
+    let mut fixture = Fixture::new();
+    let binary = fixture.data.join("libexec/browser/node/fixture/bin/node");
+    let alias = fixture.data.join("bin/node");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    fs::write(&binary, b"signed node executable").unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&binary, &alias).unwrap();
+    let platform = crate::setup::detect_platform();
+    let role = if passive { "content" } else { "app" };
+    let executable = format!("sha256:{:x}", Sha256::digest(b"signed node executable"));
+    let mut components = json!({
+        "schema":"elastos.components/v1", "capsules":{}, "profiles":{},
+        "external":{"node":{"platforms":{(platform.clone()):{
+            "install_path":"libexec/browser/node/fixture", "binary_path":"bin/node",
+            "extract_path":"node-fixture", "checksum":format!("sha256:{}", "a".repeat(64)),
+            "release_path":"node-fixture.tar.gz", "cid":raw_cid(b"node archive"), "size":12,
+            "executable_checksum": executable
+        }}}}
+    });
+    components["external"]["node"]["capsule_metadata"] = json!({
+        "role": role,
+        "type": "data",
+        "install_path": "capsules/node",
+        "platforms": {(platform):{
+            "install_path":"capsules/node", "extract_path":"node-fixture",
+            "checksum":format!("sha256:{}", "b".repeat(64)),
+            "release_path":"node-content.tar.gz", "cid":raw_cid(b"node content"), "size":12
+        }}
+    });
+    fs::write(
+        fixture.data.join("components.json"),
+        serde_json::to_vec(&components).unwrap(),
+    )
+    .unwrap();
+    fixture.bind_native_records();
+    (fixture, binary, alias)
+}

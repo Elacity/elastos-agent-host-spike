@@ -151,7 +151,7 @@ class PlatformInputTest(unittest.TestCase):
                          "profiles": {"home": {"components": ["home", "shell"]}},
                          "external": {
                              "home": {"platforms": {"*": {"install_path": "capsules/home", "release_path": "home.tar.gz"}}},
-                             "shell": {"provider_runtime": {}, "platforms": {
+                             "shell": {"platforms": {
                                  setup: {"install_path": "bin/shell", "release_path": f"shell-{setup}"}
                                  for setup, _, _ in inputs.PLATFORMS.values()}},
                          }}
@@ -1076,25 +1076,41 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
             self.assertFalse(list((stage / "artifacts").glob("components-*.json")))
 
     def test_runtime_only_provider_metadata_follows_source_contract(self):
+        # `shell` always requires metadata, so it cannot prove `runtime_only`.
+        # A separate provider does: only the exact boolean True may omit it.
         root = self.bundles["aarch64-darwin"]
         template = json.loads((root / "components-template.json").read_text())
         manifest = json.loads((root / "components.json").read_text())
-        del manifest["external"]["shell"]["capsule_metadata"]
-        (root / "artifacts/shell-metadata.tar.gz").unlink()
-        for value in (False, True, 1, "true"):
-            template["external"]["shell"]["provider_runtime"]["runtime_only"] = value
-            manifest["external"]["shell"]["provider_runtime"]["runtime_only"] = value
+        setup = inputs.PLATFORMS["aarch64-darwin"][0]
+        name = "custody-provider"
+        artifact = root / "artifacts" / f"{name}-{setup}"
+        artifact.write_bytes(binary("aarch64-darwin"))
+        artifact.chmod(0o755)
+        source_row = {"install_path": f"bin/{name}", "release_path": artifact.name}
+        prepared = {"release_path": artifact.name, "install_path": f"bin/{name}",
+                    "checksum": "sha256:" + inputs.digest(artifact),
+                    "size": artifact.stat().st_size}
+
+        def write(template_value, manifest_value):
+            template["external"][name] = {
+                "provider_runtime": {"runtime_only": template_value},
+                "platforms": {setup: source_row}}
+            manifest["external"][name] = {
+                "provider_runtime": {"runtime_only": manifest_value},
+                "platforms": {setup: prepared}}
             self.write_json(root / "components-template.json", template)
             self.write_json(root / "components.json", manifest)
             self.refresh(root)
+
+        for value in (False, True, 1, "true"):
+            write(value, value)
             with self.subTest(runtime_only=value):
-                with self.assertRaisesRegex(ValueError, "capsule metadata is missing"):
-                    inputs.verify(root)
-        template["external"]["shell"]["provider_runtime"]["runtime_only"] = False
-        manifest["external"]["shell"]["provider_runtime"]["runtime_only"] = True
-        self.write_json(root / "components-template.json", template)
-        self.write_json(root / "components.json", manifest)
-        self.refresh(root)
+                if value is True:
+                    self.assertEqual(inputs.verify(root)["platform"], "aarch64-darwin")
+                else:
+                    with self.assertRaisesRegex(ValueError, f"{name}: capsule metadata is missing"):
+                        inputs.verify(root)
+        write(False, True)
         with self.assertRaisesRegex(ValueError, "component contract differs from source template"):
             inputs.verify(root)
 
