@@ -36,7 +36,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use wasm_capsule_audit::{audit, memories, MemoryLimits, Refusal as AuditRefusal};
 use wasm_capsule_tools::bundle::{
@@ -5297,71 +5297,101 @@ const LIVE_WAIT: Duration = Duration::from_secs(10);
 /// Task 045: the most a cancelled run may take to answer after `cancel()`.
 const CANCEL_ANSWER: Duration = Duration::from_secs(5);
 
+/// How many times [`cancel_once_live`] may see a run finish with no live
+/// engine process before it fails [`ENGINE_NOT_LIVE`]. Each finish is one
+/// observed state, and the next setup starts from that state. The bound is
+/// this count, not a sleep.
+const QUIET_FINISH_LIMIT: u32 = 4;
+
+/// The failure name when a cancel test never cancels a live engine.
+const ENGINE_NOT_LIVE: &str = "engine-not-live";
+
 /// Task 045: run `call` on a thread, wait (at most [`LIVE_WAIT`], polling
 /// `live_processes(work_root)`) for a live process of its run, then fire
 /// `handle` and wait at most [`CANCEL_ANSWER`] for the answer. It returns the
-/// answer and how long after `cancel()` it came. If the run has already
-/// answered because its process exited, that answer is returned and nothing
-/// is cancelled after the fact: a cancel seen before the runner reaps an
-/// already-exited process would report `Cancelled` for a run that had ended.
-/// If the wait fails another way (a `pgrep` error, or no process within 10 s
-/// while the run is still going) or no answer comes within 5 s of the cancel,
-/// [`stop_run_engines`] stops every engine of the run, the thread is joined,
-/// and only then does the test fail.
-fn cancel_once_live<T: Send + 'static>(
-    work_root: &Path,
-    handle: &CancelHandle,
-    call: impl FnOnce() -> T + Send + 'static,
-) -> (T, Duration) {
-    let runner = std::thread::spawn(move || {
-        let answer = call();
-        (answer, Instant::now())
-    });
-    let deadline = Instant::now() + LIVE_WAIT;
+/// answer and how long after `cancel()` it came, and only after that
+/// `cancel()` of a process it has seen live.
+///
+/// If the run finishes with no live process observed, that answer is dropped
+/// and `call` starts again. After [`QUIET_FINISH_LIMIT`] such finishes the
+/// helper fails [`ENGINE_NOT_LIVE`], and `cancel()` has not been called. A
+/// `pgrep` error, no process within [`LIVE_WAIT`] while the run is still
+/// going, or no answer within [`CANCEL_ANSWER`] of the cancel stops the run's
+/// engines ([`stop_run_engines`]), joins the thread, and only then fails.
+fn cancel_once_live<T, F>(work_root: &Path, handle: &CancelHandle, call: F) -> (T, Duration)
+where
+    T: Send + std::fmt::Debug + 'static,
+    F: FnMut() -> T + Send + 'static,
+{
+    let call = Arc::new(Mutex::new(call));
+    let mut quiet_finishes = 0u32;
     loop {
-        match live_processes(work_root) {
-            Ok(pids) if !pids.is_empty() => break,
-            Ok(_) if runner.is_finished() => {
-                let (answer, _) = runner.join().expect("the runner thread panicked");
-                return (answer, Duration::ZERO);
+        let call = Arc::clone(&call);
+        let runner = std::thread::spawn(move || {
+            let answer = {
+                let mut run = call.lock().expect("the run lock");
+                run()
+            };
+            (answer, Instant::now())
+        });
+        let deadline = Instant::now() + LIVE_WAIT;
+        let saw_live = loop {
+            match live_processes(work_root) {
+                Ok(pids) if !pids.is_empty() && !runner.is_finished() => break true,
+                Ok(_) if runner.is_finished() => break false,
+                Ok(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                Ok(_) => {
+                    let stopped = stop_run_engines(work_root, &runner);
+                    let joined = runner.join();
+                    panic!(
+                        "{ENGINE_NOT_LIVE}: no engine process showed up within {LIVE_WAIT:?}; \
+                         then stopped the run's engines (problems: {stopped:?}) and joined the \
+                         runner (it panicked: {})",
+                        joined.is_err()
+                    );
+                }
+                Err(error) => {
+                    let stopped = stop_run_engines(work_root, &runner);
+                    let joined = runner.join();
+                    panic!(
+                        "{ENGINE_NOT_LIVE}: {error}; then stopped the run's engines (problems: \
+                         {stopped:?}) and joined the runner (it panicked: {})",
+                        joined.is_err()
+                    );
+                }
             }
-            Ok(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            Ok(_) => {
-                let stopped = stop_run_engines(work_root, &runner);
-                let joined = runner.join();
+        };
+        // A run that has already finished was not cancelled while its engine
+        // was live. Drop that answer and start the setup again.
+        if !saw_live || runner.is_finished() {
+            let (answer, _) = runner.join().expect("the runner thread panicked");
+            quiet_finishes += 1;
+            if quiet_finishes >= QUIET_FINISH_LIMIT {
                 panic!(
-                    "no engine process showed up within 10 s; then stopped the run's engines \
-                     (problems: {stopped:?}) and joined the runner (it panicked: {})",
-                    joined.is_err()
+                    "{ENGINE_NOT_LIVE}: the run finished {quiet_finishes} times with no live \
+                     engine process, so cancel() was not called; last answer: {answer:?}"
                 );
             }
-            Err(error) => {
-                let stopped = stop_run_engines(work_root, &runner);
-                let joined = runner.join();
-                panic!(
-                    "{error}; then stopped the run's engines (problems: {stopped:?}) and joined \
-                     the runner (it panicked: {})",
-                    joined.is_err()
-                );
-            }
+            continue;
         }
+        handle.cancel();
+        let cancelled = Instant::now();
+        while !runner.is_finished() && cancelled.elapsed() < CANCEL_ANSWER {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !runner.is_finished() {
+            let stopped = stop_run_engines(work_root, &runner);
+            let joined = runner.join();
+            panic!(
+                "cancel-unanswered: no answer within {CANCEL_ANSWER:?} of cancel(); then stopped \
+                 the run's engines (problems: {stopped:?}) and joined the runner (it panicked: \
+                 {})",
+                joined.is_err()
+            );
+        }
+        let (answer, answered) = runner.join().expect("the runner thread panicked");
+        return (answer, answered.saturating_duration_since(cancelled));
     }
-    handle.cancel();
-    let cancelled = Instant::now();
-    while !runner.is_finished() && cancelled.elapsed() < CANCEL_ANSWER {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if !runner.is_finished() {
-        let stopped = stop_run_engines(work_root, &runner);
-        let joined = runner.join();
-        panic!(
-            "no answer within {CANCEL_ANSWER:?} of cancel(); then stopped the run's engines \
-             (problems: {stopped:?}) and joined the runner (it panicked: {})",
-            joined.is_err()
-        );
-    }
-    let (answer, answered) = runner.join().expect("the runner thread panicked");
-    (answer, answered.saturating_duration_since(cancelled))
 }
 
 /// Task 045: `refusal` is `Cancelled` for `engine_kind` at `program`, with its

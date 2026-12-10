@@ -8,7 +8,7 @@ use common::build::{
     SYSTEM_BASH,
 };
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[test]
 fn two_clean_builds_in_different_paths_are_byte_identical() {
@@ -59,11 +59,10 @@ const TARGET_PROBE_PREFIX: &str = "wc-probe target dir: ";
 /// of a variable the test removes from the build's environment.
 const UNSET_PROBE_LINE: &str = ": \"$WC_UNSET_PROBE\"\n";
 
-/// `script` with a line that prints `$TARGET_DIR` after [`TARGET_PROBE_PREFIX`],
-/// then [`UNSET_PROBE_LINE`], inserted right after the line that arms the
-/// cleanup trap: the one line starting with `trap ` before the `cargo build`
-/// line. Panics unless that line is found exactly once.
-fn with_unset_probe_after_the_trap(script: &str) -> String {
+/// `script` with `extra` inserted right after the line that arms the cleanup
+/// trap: the one line starting with `trap ` before the `cargo build` line.
+/// Panics unless that line is found exactly once.
+fn insert_after_armed_trap(script: &str, extra: &str) -> String {
     let lines: Vec<&str> = script.split_inclusive('\n').collect();
     let build = lines
         .iter()
@@ -82,11 +81,118 @@ fn with_unset_probe_after_the_trap(script: &str) -> String {
     for (index, line) in lines.iter().enumerate() {
         planted.push_str(line);
         if index == traps[0] {
-            planted.push_str(&format!("echo \"{TARGET_PROBE_PREFIX}$TARGET_DIR\" >&2\n"));
-            planted.push_str(UNSET_PROBE_LINE);
+            planted.push_str(extra);
         }
     }
     planted
+}
+
+/// `script` with a line that prints `$TARGET_DIR` after [`TARGET_PROBE_PREFIX`],
+/// then [`UNSET_PROBE_LINE`], inserted right after the armed cleanup trap.
+fn with_unset_probe_after_the_trap(script: &str) -> String {
+    let mut extra = format!("echo \"{TARGET_PROBE_PREFIX}$TARGET_DIR\" >&2\n");
+    extra.push_str(UNSET_PROBE_LINE);
+    insert_after_armed_trap(script, &extra)
+}
+
+/// Where the exit-0 plant records `$TARGET_DIR`, outside the build's TMPDIR.
+const TRAP_WITNESS_ENV: &str = "WC_TRAP_WITNESS";
+
+/// Every bash this machine can run for `tools/build`: [`SYSTEM_BASH`], then
+/// any other `bash` on `PATH`. The trap-status check runs on each of them.
+fn lab_bashes() -> Vec<PathBuf> {
+    let mut bashes = Vec::new();
+    let system = PathBuf::from(SYSTEM_BASH);
+    if system.is_file() {
+        bashes.push(system);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("bash");
+            if candidate.is_file() && !same_bash(&bashes, &candidate) {
+                bashes.push(candidate);
+            }
+        }
+    }
+    assert!(
+        !bashes.is_empty(),
+        "the lab has no bash ({SYSTEM_BASH}, or a bash on PATH)"
+    );
+    bashes
+}
+
+/// Whether `candidate` is one of `found`, by canonical path when both resolve.
+fn same_bash(found: &[PathBuf], candidate: &Path) -> bool {
+    let Ok(candidate) = fs::canonicalize(candidate) else {
+        return found.iter().any(|path| path.as_path() == candidate);
+    };
+    found
+        .iter()
+        .any(|path| fs::canonicalize(path).is_ok_and(|canonical| canonical == candidate))
+}
+
+/// Run a copy of `script` under `bash` that exits 0 immediately after the
+/// armed trap, and require that trap to turn that 0 into a failed exit and
+/// to delete the target directory it just made. The witness file is written
+/// before `exit 0`, so a failure earlier in the script is not mistaken for
+/// the trap. A plain `rm -rf` trap leaves the exit status at 0.
+fn assert_exit_zero_hits_the_armed_trap(script: &str, bash: &Path) {
+    let tmp = TempDir::new("trap-zero");
+    let lane = tmp.path().join("lane");
+    fs::create_dir_all(lane.join("tools")).expect("create the copy's tools/");
+    let plant = format!("printf '%s\\n' \"$TARGET_DIR\" > \"${TRAP_WITNESS_ENV}\"\nexit 0\n");
+    fs::write(
+        lane.join("tools").join("build"),
+        insert_after_armed_trap(script, &plant),
+    )
+    .expect("write the exit 0 tools/build");
+    let tmpdir = tmp.path().join("tmpdir");
+    let out = tmp.path().join("out");
+    let witness = tmp.path().join("witness");
+    fs::create_dir_all(&tmpdir).expect("create the build's TMPDIR");
+    fs::create_dir_all(&out).expect("create OUT_DIR");
+    let bash_text = bash.to_str().expect("a UTF-8 bash path");
+    let tmpdir_env = tmpdir.to_str().expect("a UTF-8 temp path");
+    let witness_env = witness.to_str().expect("a UTF-8 witness path");
+    let output = spawn_build(
+        bash_text,
+        &lane,
+        &out,
+        &[("TMPDIR", tmpdir_env), (TRAP_WITNESS_ENV, witness_env)],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let recorded = fs::read_to_string(&witness).unwrap_or_else(|error| {
+        panic!(
+            "{bash_text}: exit 0 after the armed trap did not run ({error}), so the trap was not \
+             exercised:\n{stderr}"
+        )
+    });
+    let target = recorded.trim_end_matches(['\n', '\r']);
+    assert!(
+        !target.is_empty(),
+        "{bash_text}: exit 0 after the armed trap recorded no target dir"
+    );
+    let target_path = Path::new(target);
+    assert_eq!(
+        target_path.parent(),
+        Some(tmpdir.as_path()),
+        "{bash_text}: tools/build made its target dir {target} outside the TMPDIR it was given"
+    );
+    assert!(
+        !output.status.success(),
+        "{bash_text}: tools/build's cleanup trap kept status 0 after exit 0 ({});\n{stderr}",
+        output.status
+    );
+    assert!(
+        !target_path.exists(),
+        "{bash_text}: the cleanup trap left the target dir {target}"
+    );
+    let left = entries(&tmpdir);
+    assert!(
+        left.is_empty(),
+        "{bash_text}: the cleanup trap left {left:?} in the build's TMPDIR after exit 0"
+    );
 }
 
 /// The names left in `dir`.
@@ -106,6 +212,13 @@ fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
 /// that failed exit and the variable's name. Task 036: the build makes its
 /// target folder in that TMPDIR (the planted line prints it), so the empty
 /// check at the end watches the folder the trap deletes.
+///
+/// The same test then exercises that armed trap directly, on every bash this
+/// machine has ([`lab_bashes`]). A second copy exits 0 immediately after the
+/// trap, before the script's last line re-arms a plain one. Status 0 reaches
+/// the trap on Bash 3.2 and on a later bash, so the trap must turn it into a
+/// failed exit and remove the target folder. A plain `rm -rf` trap keeps
+/// status 0, and this test fails. That is F-WC1-TRAP-STATUS.
 #[test]
 fn build_script_fails_closed_after_an_unbound_variable() {
     let real =
@@ -162,6 +275,10 @@ fn build_script_fails_closed_after_an_unbound_variable() {
         left.is_empty(),
         "the cleanup trap left {left:?} in the build's TMPDIR"
     );
+
+    for bash in lab_bashes() {
+        assert_exit_zero_hits_the_armed_trap(&real, &bash);
+    }
 }
 
 /// Task 036 (P11): a finished build removes its target folder too. One real

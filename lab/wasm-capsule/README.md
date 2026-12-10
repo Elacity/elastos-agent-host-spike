@@ -124,7 +124,8 @@ fresh isolated target dir, and `--remap-path-prefix` for the source tree,
 `-Clink-arg=--max-memory=67108864`, so the capsule declares its own memory
 maximum, 1024 pages ("Module memory maximum discovery (wc-010d0)", "The capsule
 declares its maximum (task 032)"). A failing build exits non-zero even after
-its cleanup trap, also for a `set -u` error on this Mac's `/bin/bash` 3.2.57
+its cleanup trap: a `set -u` error on this Mac's `/bin/bash` 3.2.57, and an
+exit 0 while that failure trap is still armed, on any bash the lab can run
 (task 035, `build_script_fails_closed_after_an_unbound_variable`). The fresh
 target dir is made inside `$TMPDIR` (`/tmp` when it is unset) from an explicit
 `mktemp -d` template, since macOS `mktemp -d` alone ignores `TMPDIR`; both the
@@ -2115,7 +2116,13 @@ Limits, not claimed:
   receipt. On Bash 3.2 a plain `rm -rf` trap would exit 0 here, so removing
   the trap's failed-exit rule fails the test; a later bash already exits
   non-zero after `set -u`, and the same checks still require that failure and
-  the variable's name. Task 036: the planted copy also prints its target dir,
+  the variable's name. The same test then runs a second copy that exits 0
+  immediately after the armed trap, on every bash this machine has
+  (`/bin/bash` and any other `bash` on `PATH`). That exit reaches the trap
+  with status 0, so the trap must fail the process and leave the build's
+  TMPDIR empty. A plain `rm -rf` trap keeps status 0 on Bash 3.2 and on a
+  later bash, and the test fails ("cleanup trap kept status 0 after exit 0").
+  Task 036: the planted copy also prints its target dir,
   which must be inside the TMPDIR the test gives it, so the check that this
   TMPDIR is left empty watches the folder the trap deletes.
 - `finished_build_leaves_its_tmpdir_empty` — task 036: one real build with
@@ -2698,8 +2705,13 @@ Task 044, the refusal receipt (`tests/run.rs`; README "Run receipt
 Task 045, cancel (`tests/run.rs`; README "Cancel (M1 A10 lab half)" and
 "Cleanup census (M1 A12)"). A test that cancels a live run waits at most 10 s
 for its engine process (`live_processes`), then calls `cancel()`, then waits at
-most 5 s for the answer (`cancel_once_live`); on any failed wait it runs
-`stop_run_engines`, joins the thread, and only then fails (task 042's rule).
+most 5 s for the answer (`cancel_once_live`). If that run finishes before a
+live process is seen, the helper drops the answer and starts the setup again.
+The bound is four such finishes, not a sleep. The fourth fails
+`engine-not-live`, and `cancel()` has not been called. The helper returns
+only after `cancel()` on a process it has seen live. On any other failed
+wait it runs `stop_run_engines`, joins the thread, and only then fails (task
+042's rule).
 
 - `cancelled_run_settles_as_cancelled_and_leaves_nothing_on_both_engines` —
   per real engine, `run_engine` on a `digest` that loops forever, with a
@@ -3387,9 +3399,11 @@ LOG.md, task 035). Its anchor is `tools/build`'s cleanup trap line, and its
 named test fails at its exit-status assertion:
 
 - F-WC1-TRAP-STATUS — the trap goes back to `trap 'rm -rf "$TARGET_DIR"'
-  EXIT`, so on `/bin/bash` 3.2.57 a `set -u` error after it exits 0
+  EXIT`. On `/bin/bash` 3.2.57 a `set -u` error after it exits 0
   (`build_script_fails_closed_after_an_unbound_variable`, "tools/build exited
-  exit status: 0 after an unbound variable past its cleanup trap").
+  exit status: 0 after an unbound variable past its cleanup trap"). On any
+  bash, the same test's `exit 0` right after that trap stays 0 ("cleanup trap
+  kept status 0 after exit 0").
 
 The trap is armed to fail: `/bin/bash` 3.2.57 hands it `$?` 0 after a `set -u`
 error, the same as at the script's end (LOG.md, task 035, has the probes), so
@@ -3420,14 +3434,16 @@ Before task 036 the empty-TMPDIR check watched nothing: with `rm -rf
 (still caught) and re-anchors F-WC-README-COUNT to the new total, the same bug
 as before.
 
-Task 036's `/bin/bash` 3.2 version gate is retired. The status test runs under
-this machine's `/bin/bash` and fails closed: a non-zero exit, the name
-`WC_UNSET_PROBE` on the unbound-variable line, no capsule or receipt, and an
-empty TMPDIR. On Bash 3.2 that non-zero exit is the trap turning status 0
-into 1, so F-WC1-TRAP-STATUS still fails the test there. A later bash already
-exits non-zero after `set -u`, so the same plain-trap plant does not change
-its exit status; the test still requires the failed exit and the variable's
-name. The old gate (the test failed unless `--version` named 3.2) is no
+Task 036's `/bin/bash` 3.2 version gate is retired. The status test runs the
+unbound-variable copy under this machine's `/bin/bash` and fails closed: a
+non-zero exit, the name `WC_UNSET_PROBE` on the unbound-variable line, no
+capsule or receipt, and an empty TMPDIR. On Bash 3.2 that non-zero exit is
+the trap turning status 0 into 1. A later bash already exits non-zero after
+`set -u`, so that copy alone does not catch a plain trap there. The same test
+also exits 0 immediately after the armed trap, on every bash this machine
+has, and requires the failed exit and an empty TMPDIR. Status 0 reaches that
+trap on Bash 3.2 and on a later bash, so F-WC1-TRAP-STATUS fails the test on
+either. The old gate (the test failed unless `--version` named 3.2) is no
 longer a separate hand proof.
 
 Task 038's five, runner-caught (the canonical runner's summary line is in
