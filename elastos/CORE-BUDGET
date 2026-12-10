@@ -138,10 +138,122 @@
 # +35: slice 1 round 3 checks prepared storage names before fork and enables the
 # shared directory pin check on Linux. Measured 4 Dec 2026; watcher permissions
 # and unsupported-OS test guards add no production lines.
+# +219: B3-R/C0-R slice 2 admits the signed engine row and renders separate engine plans; measured 4 Dec 2026.
+# +11: slice 2 round 2 checks the bind parent chain and renders one fixed engine socket; measured 4 Dec 2026.
+# +1: slice 2 round 3 grants the measured root-directory read so an engine image can start. Measured 4 Dec 2026.
+# +378: slice 3 draft moves engine ownership into Runtime's checked child and broker,
+# with separate provider roots and engine plans; measured 4 Dec 2026. The actor,
+# held plan installation and generation checks exceed the 200-line slice target.
+# +46: slice 3 round 2 retains health checks across actor ticks, revokes
+# queued ensures after provider exit, and keeps release retries safe after reap.
+# Measured with the unchanged counter over filesystem input; tests are excluded.
+# Merge of slice 1 round 3 into slice 2 (4 Dec 2026): measured on the merged tree.
+# The slice-1/2 merged budget before this cutover was 14,702.
+# Slice 3 round 3 preserves merged storage refusals, validates engine sockets before
+# checked launch, and removes process creation from engine and provider payloads.
+# Measured with the unchanged filesystem counter; Git enumeration is user-forbidden.
+
+# +4: slice 3 round 4 grants inbound accept only at the validated engine socket.
+# The signed engine row stays unchanged; the macOS watcher profile no longer grants
+# process-fork/exec (the watcher forks before installing its fence), which is stricter. Measured 5 Dec 2026.
+# +54: slice 3 round 6. The server unit-test harness re-execs itself as the
+# macOS watcher and uses the same report wait as Runtime's own debug tests.
+# The installed binary keeps the five-second report bound. Engine stop removes
+# the socket path when the payload generation is gone and still reaps the
+# watcher. Measured 5 Dec 2026.
+
+# CTO 5 Dec 05:10: number set to the measured 15253 (scripts/core-size.py at slice 3 round 6, after merging slice 2 round 3); the +4 and +54 notes above describe the growth inside it.
+# +23: slice 3 round 8 carries typed admission refusals, gates hosted IPC by OS,
+# and admits engine GPU rules from signed provider rights. Reap/cleanup is retry-safe.
+# The macOS watcher copy uses the checked Home independently of the IPC parent.
+
+# +193: slice 3 round 9 stages Init admission, keeps launch preparation off the
+# owner actor, retains cancellation ownership and pins explicit model/engine roots.
+
+# +37: slice 3 round 10 retains refresh transaction ownership through provider
+# acceptance and owner/socket commit, serializes model dispatch, and secures
+# storage ancestors. Measured 15,469 -> 15,506; round 11 adds zero core lines.
+# +31: slice 3 round 12 gives model dispatch, refresh and registration a dedicated
+# slot lock so other providers remain available; shutdown retries remember the
+# reaped fork and complete engine settlement. Measured 15,506 -> 15,537 with
+# python3 scripts/core-size.py --check on 5 Dec 2026; tests are excluded.
+# +11: round 16 bounds the model Init refresh with a timeout and shutdown, publishes the admitted projection only after Init acceptance, and restarts a warm engine that dies during its probe. Measured 5 Dec 2026.
+# +5: slice 3 round 18 bounds deferred ensures, drops closed requests, and retries warm engines only for live waiters; measured 5 Dec 2026.
+# +20: round 19 locks library staging, drops it after start, and retains lost-reaper failures.
+# -58: round 21 defers bundled-library loading, removes staging, and explicitly refuses library offers. Measured 5 Dec 2026.
+# +93: round 22 restores held-descriptor bundle copies and hardlink aliases in the engine private directory, carries Linux loader input, and awaits the refresh transaction once. Measured 5 Dec 2026.
+# +91: round 23 shares broker connection and byte limits across slots, streams bodies through 8 KiB, and closes started responses on failure. Measured 5 Dec 2026.
+# +193: slice 3 round 24 isolates engine outbound syscalls, validates broker
+# headers, cancels chunked artifact hashing, reconciles retired engines, and
+# keeps warm engines through busy probes. It bounds launch retries, checks idle
+# pressure, narrows the macOS socket grant, escalates watcher stop, and clears
+# revoked model ownership. Measured 15,699 -> 15,892 on 5 Dec 2026; tests excluded.
+# Round 25 starts idle pressure timing at readiness and bounds watcher work
+# with a fork-local descriptor snapshot and fixed 64 KiB hash reads.
+# Round 27 keeps partial admission metadata and slots consistent, returns reconcile
+# failures to projection owners, and distinguishes warm health failures from timeouts.
+# +96: round 30 admits accepted HTTP socket operations with argument checks,
+# bounds closing-engine retry work, and gates unsupported Unix methods.
+# Measured 6 Dec 2026; test code excluded.
+# Rounds 31-34 measured 6 Dec 2026: 16,098 -> 16,081 code lines (-17).
+# Round 31 changes only slow-probe fixtures and tests; production is unchanged.
+# Round 32 moves server startup settlement outside the DID census slice;
+# the Runtime core is unchanged. Round 33 narrows local-only admission refusal
+# so hosted offers survive drift, removes the unused macOS bundle wrapper and
+# server startup check, and updates the live caller census. Round 34 restores
+# rejected-slot assertions and fixtures; production is unchanged from round 33.
+# Tests excluded; lower the core budget to the measured total.
+# Round 36 measured 6 Dec 2026 with python3 scripts/core-size.py --check:
+# 16,081 -> 16,081 code lines (zero change). Plant-driver safety and bounded
+# release-acknowledgement tests add no production core lines; tests excluded.
+# Round 37 measured 6 Dec 2026 with python3 scripts/core-size.py --check:
+# 16,081 -> 16,081 code lines (zero core change). Owner-test coverage,
+# delayed C probes and the macOS bind plant change test inputs only.
+# Round 38 measured 6 Dec 2026 with python3 scripts/core-size.py --check:
+# 16,081 -> 16,081 code lines (zero core change). The drifted-offer prune and
+# hosted save/remove restore live in elastos-server; Runtime changes are tests
+# and the plant driver only.
+# Round 39 measured 6 Dec 2026 with python3 scripts/core-size.py --report:
+# 16,081 -> 16,293 code lines (+212). The Linux engine starts in its own user
+# and network namespace (child step, id maps, parent read of the namespace,
+# typed status and refusal text, operator switch), and the engine owner polls
+# a stop from its loop instead of awaiting it. Measured 6 Dec 2026 with
+# scripts/core-size.py: 16,081 -> 16,293 (+212; CTO approved).
+# Round 41 measured 7 Dec 2026 with python3 scripts/core-size.py --check:
+# 16,293 -> 16,304 code lines (+11). Shared queued-waiter refusal keeps
+# retirement, release and provider-exit replies explicit; actor stop signals
+# leave blocking reap ownership with the provider fence's background task.
+# Round 42 measured 7 Dec 2026 with python3 scripts/core-size.py --report:
+# 16,304 -> 16,312 code lines (+8). The engine owner carries cold-health
+# expiry through stop completion and returns the typed timeout to its waiters.
+# +60: B3-R slice 3 round 43 merges one-shot Runtime prune IDs in engine_owner
+# and distinguishes provider refusal from post-accept refresh failure in registry.
+# Measured 16312 -> 16372 with nice -n 10 python3 scripts/core-size.py --report
+# --base HEAD, 7 Dec 2026.
+# +7: B3-R slice 3 round 45: the engine hold opens with O_PATH only on Linux
+# (cfg-gated; macOS opens read-only, since 0x200000 is O_SYMLINK there) and the
+# last-hosted-offer disconnect beside drifted local offers. Measured 16372 ->
+# 16379 with nice -n 10 python3 scripts/core-size.py --report --base HEAD, 7 Dec 2026.
 
 # +28: B3-R slice 1 round 4 (CTO 5 Dec 07:42): OwnerGuard holds a pid only after the watcher report is validated, and the watcher pin uses the running Runtime's identity. Measured with scripts/core-size.py.
 # Merge 3: retain upstream sync and newer main slices; measured on the merged tree.
+
+# B3-R slice 3 refresh onto origin/spike/agent-host: measured 16827 code lines
+# (14916 upstream + 1911 slice/merge growth); preserves both histories and watcher validation.
+# B3-R slice 3 refresh round 2: measured 16827 -> 16829 (+2) with
+# python3 scripts/core-size.py --check, 8 Dec 2026. Unconditional child argv
+# removes cfg duplication; Linux engine seccomp guards also select supported arches.
 # +41: blocking-work slice A keeps executable verification off the executor and
 # ahead of dispatch locks. Round 2 folds duplicate admission, preparation, and
 # restart checks. Measured 6 Dec 2026: 14,916 -> 14,957 (84 below round 1).
-14957
+# Merge of B3-R slices 2-3 with main (8 Dec 2026): measured 16874 with scripts/core-size.py on the merged tree.
+# +1: restores main's #[cfg(any(test, not(elastos_unsupported_os_check)))] on close_step, removed by
+# branch parent 26159cd40 and inherited by the refresh merge. Measured 9 Dec 2026: 16875.
+# #2044: 16875 -> 16864 (-11, fix 3) -> 16882 (+18, fix 4), measured with
+# scripts/core-size.py --check, 9 Dec 2026; fix 4 classifies host namespace refusals and logs once per refused launch.
+# #2044 fix c: 16882 -> 16911 (+29), measured with scripts/core-size.py --check,
+# 9 Dec 2026. Linux keeps the verified installed executable inode and owns a
+# separate locked library staging directory until the child is reaped.
+# #2044 fix d: 16911 -> 16921 (+10) from explicit platform and architecture
+# cfg gates on checked-executable helpers. Measured with scripts/core-size.py --check.
+16921

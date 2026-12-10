@@ -44,6 +44,10 @@ PY
             bash scripts/ci-two-home-namespace-preflight.sh
             scripts/test-behaviour.sh inputs
             inputs="${BEHAVIOUR_INPUTS:-${RUNNER_TEMP:-${HOME}/.cache/elastos-runtime}/behaviour}"
+            if [[ "${PLAYWRIGHT_SYSTEM_DEPS:-}" == installed ]]; then
+                python3 -I scripts/ci-playwright-deps-check.py "$inputs/browser/node_modules/.bin/playwright" chromium
+                python3 -I scripts/ci-playwright-deps-check.py --node "$inputs/core/node_modules/node/bin/node" "$inputs/core/node_modules/playwright-core/cli.js" chromium
+            fi
             export NODE_PATH="$inputs/browser/node_modules"
             export BROWSER_OPERATOR_PLAYWRIGHT_CORE="$inputs/core/node_modules/playwright-core"
             python3 scripts/ci-installed-journeys.py --two-home-matrix --evidence-dir "$EVIDENCE/two-home-messages"
