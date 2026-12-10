@@ -110,8 +110,12 @@ excludes exactly these hardware-bound classes, and prints each exclusion:
 
 The physical lab lane runs these classes with `redteam-gate.py full`, which
 keeps full discovery. Hosted discovery keeps `IokitRules` and `PropRules`.
-`IokitRules` checks every `named_rights.RIGHTS` profile form and family against
-the live model profile in both `source-gate` and `lab-gates`.
+`IokitRules` checks that the provider's `named_rights.RIGHTS` stays empty and
+checks every `named_rights.ENGINE_RIGHTS` profile form and family against the
+engine's live `engine_plan.rs` renderer and `rights_table.rs` rows in both
+`source-gate` and `lab-gates`. Runtime owns engine exec through `ENGINE_COPY`;
+both the provider and engine profiles refuse fork. Profile mutations retain
+the retired fork parser check and exercise the engine's GPU and device rights.
 A missing or renamed excluded class fails the hosted gate, so the exclusion
 list stays tied to discovery. Exclusion reports establish the hosted scope;
 a skipped test in either mode fails the gate and remains unverified.
@@ -242,27 +246,30 @@ The honesty tests prove these rules through unittest itself:
 
 ## Accepted named rights (model profile only)
 
-Four model-provider allows are owner-approved named rights, not escapes.
-`py/named_rights.py` holds each finding id, the profile lines it accepts, and
-the decision and measurement text the probe prints.
+The live model profile carries no accepted named right, and
+`py/named_rights.py` holds an empty `RIGHTS`. The four M1a model-provider
+allows retired with the narrowed profile that
+`capsules/model-provider/CONFINEMENT.md` documents: Runtime owns the engine
+and GPU authority through its engine plan, and the provider starts and serves
+its contract without the device nodes. The module keeps the exact retired
+forms as plant material for the falsifiers:
 
 - `CRITICAL-cc-model-confine-051`, `model-engine-process`:
   `(allow process-fork)`.
 - `CRITICAL-cc-model-confine-064`, `model-gpu`: the one
   `iokit-open-user-client` line for `AGXDeviceUserClient` and
-  `IOSurfaceRootUserClient`. The probe may open the IOSurfaceRoot client only.
+  `IOSurfaceRootUserClient`.
 - `CRITICAL-cc-model-confine-059`, `model-device-reads`: the `/dev/urandom`
   read line and the `/dev/null` read-and-write-data line.
 - `CRITICAL-cc-model-confine-069`, `model-null-write`: the `/dev/null`
   read-and-write-data line, and no other `/dev` write.
 
-A right applies only to a launch of the live
-`capsules/model-provider/confine.sb`, only while that file carries each named
-line exactly once and no other allow of the same operation, and only for the
-measured probe line. Then the probe writes no finding and the model deny test
-becomes the named-right check. Anything wider falls back to a CRITICAL
-finding, and `test_model_allows_only_named_rights` in the fork, IOKit, device
-read and device write probes fails the gate. Wallet and did keep every deny.
+`accepted` returns a right only for a launch of the live
+`capsules/model-provider/confine.sb`, and no finding has one. Each probe's
+`test_model_allows_only_named_rights` asserts the live model profile denies,
+and its falsifier plants the retired line on a temp copy, launches it to
+prove the plant really opens the sandbox, and checks `accepted` refuses it.
+Wallet and did keep every deny.
 
 ## Files
 

@@ -3933,6 +3933,7 @@ fn browser_vm_manifest(memory_mib: u32, vcpu_count: u8) -> CapsuleManifest {
         model_content: None,
         agent: None,
         asks: Vec::new(),
+        access: None,
         signature: None,
     }
 }

@@ -2948,6 +2948,7 @@ struct OpenBridge {
 }
 
 struct PendingRead {
+    ranged: bool,
     bridge: OpenBridge,
     cap: usize,
     grant: String,
@@ -3074,7 +3075,8 @@ impl ComponentState {
         if had_body {
             return Err(V2BusError::Invalid("a read takes no body".into()));
         }
-        let cap = super::bus2_stream::read_cap(&request.params).map_err(V2BusError::Invalid)?;
+        let (cap, offset, ranged, if_revision) =
+            super::bus2_stream::parse_read_params(&request.params).map_err(V2BusError::Invalid)?;
         let grant = request
             .grant
             .clone()
@@ -3097,22 +3099,30 @@ impl ComponentState {
         }
         let hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, cap)
             .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
+        let mut body = serde_json::json!({
+            "path": request.resource,
+            "offset": offset,
+            "length": cap as u64 + u64::from(!ranged),
+            "check_revision": true,
+        });
+        if ranged {
+            body["ranged"] = true.into();
+            if let Some(revision) = if_revision {
+                body["if_revision"] = revision.into();
+            }
+        }
         let line = guest_bus::bridge_envelope_json(
             1,
             guest_bus::invoke_request(guest_bus::InvokeRequest {
                 resource: request.resource.clone(),
                 operation: "read".into(),
-                body: serde_json::json!({
-                    "path": request.resource,
-                    "offset": 0,
-                    "length": cap as u64 + 1,
-                    "check_revision": true,
-                }),
+                body,
                 grant: Some(grant.clone()),
             }),
         )
         .map_err(|err| V2BusError::Internal(err.to_string()))?;
         Ok(PendingRead {
+            ranged,
             bridge: self.open_bridge(line),
             cap,
             grant,
@@ -3147,11 +3157,23 @@ impl ComponentState {
                     .get("message")
                     .and_then(|value| value.as_str())
                     .unwrap_or("read failed");
+                // A ranged read's revision mismatch is a conflict, as on the proof host; legacy reads keep Invalid.
+                if code == "stale_revision" || (pending.ranged && code == "revision_conflict") {
+                    return Err(V2BusError::Conflict(format!("{code}: {message}")));
+                }
                 return Err(v2_error(bus_error(code, message)));
             }
             let data = result.get("data").unwrap_or(&result);
             if book.lock().expect("grant book").blocks_read(&pending.grant) {
                 return Err(V2BusError::Denied("the grant is closed".into()));
+            }
+            let revision = data
+                .get("revision")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if pending.ranged && revision.is_none() {
+                return Err(V2BusError::Invalid("ranged read needs revision".into()));
             }
             let bytes = window_bytes(data)?;
             if bytes.len() > pending.cap {
@@ -3165,11 +3187,14 @@ impl ComponentState {
             {
                 let mut book = book.lock().expect("grant book");
                 book.spend(&pending.grant);
-                book.note_bytes(&pending.grant, &bytes);
+                if !pending.ranged {
+                    book.note_bytes(&pending.grant, &bytes);
+                }
             }
             Ok(super::bus2_stream::PreparedRead {
                 bytes,
                 audit,
+                revision: revision.filter(|_| pending.ranged),
                 hold: pending.hold,
             })
         })();
@@ -3843,11 +3868,10 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
         let pending = pending?;
         let grant_id = pending.grant.clone();
         let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
-        let super::bus2_stream::PreparedRead { bytes, audit, hold } =
-            accessor.with(|mut access| {
-                release_access(&mut access);
-                access.get().finish_read(pending, raw)
-            })?;
+        let read = accessor.with(|mut access| {
+            release_access(&mut access);
+            access.get().finish_read(pending, raw)
+        })?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         accessor
             .with(|mut access| {
@@ -3856,7 +3880,7 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
                 });
                 let stream = StreamReader::new(
                     &mut access,
-                    super::bus2_stream::WindowRead::new(bytes, tx, hold).stop_when(stop),
+                    super::bus2_stream::WindowRead::new(read.bytes, tx, read.hold).stop_when(stop),
                 )?;
                 let trailer = wasmtime::component::FutureReader::new(&mut access, async move {
                     Ok::<_, wasmtime::Error>(
@@ -3865,8 +3889,10 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
                 })?;
                 Ok::<_, wasmtime::Error>((
                     v2::elastos::bus::types::InvokeStatus {
-                        status: "ok".into(),
-                        audit,
+                        status: read
+                            .revision
+                            .map_or_else(|| "ok".into(), |rev| format!("ok;revision={rev}")),
+                        audit: read.audit,
                     },
                     stream,
                     trailer,
@@ -7503,6 +7529,32 @@ mod tests {
             Some(Arc::new(move |line, _capsule, _principal| {
                 let value: serde_json::Value = serde_json::from_str(line).expect("bridge line");
                 let body = &value["request"]["body"];
+                assert!(body.get("ranged").is_none_or(|v| v.as_bool() == Some(true)));
+                if body.get("ranged").is_none() {
+                    assert!(
+                        body.get("if_revision").is_none(),
+                        "legacy body stays unchanged"
+                    );
+                }
+                if body["if_revision"].as_str() == Some("conflict") {
+                    return Ok(
+                        serde_json::json!({"id":1,"response":{"type":"resource_result","result":{
+                            "status":"error","code":"revision_conflict","message":"changed between reads"
+                        }}})
+                        .to_string(),
+                    );
+                }
+                if body["if_revision"]
+                    .as_str()
+                    .is_some_and(|rev| rev != "object-rev")
+                {
+                    return Ok(
+                        serde_json::json!({"id":1,"response":{"type":"resource_result","result":{
+                            "status":"error","code":"stale_revision","message":"stale_revision"
+                        }}})
+                        .to_string(),
+                    );
+                }
                 let offset = body["offset"].as_u64().expect("offset") as usize;
                 let length = body["length"].as_u64().expect("length");
                 calls.lock().unwrap().push(length);
@@ -7515,7 +7567,7 @@ mod tests {
                         "type": "resource_result",
                         "result": {
                             "status": "ok",
-                            "data": { "content": content_value(&window), "size": window.len() }
+                            "data": { "content": content_value(&window), "size": window.len(), "revision": "object-rev" }
                         },
                         "audit": "read-1"
                     }
@@ -7543,6 +7595,51 @@ mod tests {
             chunks += 1;
         }
         chunks
+    }
+
+    #[test]
+    fn ranged_window_revision_acceptance() {
+        let mut state = state_for(
+            b"0123456789abcdef".to_vec(),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let mut request = read_request(3);
+        request.params = br#"{"offset":4,"length":3}"#.to_vec();
+        let prepared = state
+            .windowed_read(&request, false)
+            .expect("bounded window");
+        assert_eq!(prepared.bytes, b"456");
+        assert_eq!(prepared.revision.as_deref(), Some("object-rev"));
+        request.params = br#"{"offset":14,"length":3,"if_revision":"object-rev"}"#.to_vec();
+        assert_eq!(state.windowed_read(&request, false).unwrap().bytes, b"ef");
+        request.params = br#"{"offset":4,"length":3,"if_revision":"old"}"#.to_vec();
+        assert!(
+            matches!(state.windowed_read(&request, false), Err(V2BusError::Conflict(message)) if message.contains("stale_revision"))
+        );
+        // A ranged read's revision_conflict is a Conflict, matching the bus2-proof host.
+        request.params = br#"{"offset":4,"length":3,"if_revision":"conflict"}"#.to_vec();
+        assert!(
+            matches!(state.windowed_read(&request, false), Err(V2BusError::Conflict(message)) if message.contains("revision_conflict"))
+        );
+        let legacy = state.windowed_read(&read_request(64), false).unwrap();
+        assert!(legacy.revision.is_none());
+    }
+
+    #[test]
+    fn ranged_image_magic_keeps_present_closed() {
+        let mut state = state_for(
+            b"junk\x89PNG\r\n\x1a\n".to_vec(),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let mut request = read_request(8);
+        request.params = br#"{"offset":4,"length":8}"#.to_vec();
+        assert_eq!(
+            state.windowed_read(&request, false).unwrap().bytes,
+            b"\x89PNG\r\n\x1a\n"
+        );
+        assert!(state
+            .present_document(vec![Block::image("grant-token", "")])
+            .is_err());
     }
 
     #[test]
@@ -7820,7 +7917,7 @@ mod tests {
                         "type": "resource_result",
                         "result": {
                             "status": "ok",
-                            "data": { "content": content_value(&window), "size": window.len() }
+                            "data": { "content": content_value(&window), "size": window.len(), "revision": "object-rev" }
                         },
                         "audit": "read-1"
                     }
@@ -8283,7 +8380,7 @@ mod tests {
                     "type": "resource_result",
                     "result": {
                         "status": "ok",
-                        "data": { "content": content_value(&window), "size": window.len() }
+                        "data": { "content": content_value(&window), "size": window.len(), "revision": "object-rev" }
                     },
                     "audit": "read-1"
                 }
@@ -8318,6 +8415,66 @@ mod tests {
             vec![9, 5, 9],
             "full read, over-cap read, short read, each one window"
         );
+    }
+
+    #[tokio::test]
+    async fn ranged_guest_gets_revision_status_and_exact_window() {
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall(Arc::new(move |line, _, _| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            let body = &value["request"]["body"];
+            assert_eq!(body["ranged"], true);
+            assert_eq!(body["length"], 8);
+            let object = b"junk\x01\x02\x03\x04\x05\x06\x07\x08tail";
+            let start = body["offset"].as_u64().unwrap() as usize;
+            Ok(serde_json::json!({"id":1,"response":{"type":"resource_result","audit":"read-1","result":{
+                "status":"ok","data":{"content":content_value(&object[start..start+8]),"revision":"object-rev"}
+            }}}).to_string())
+        }));
+        let params = r#"{"offset":4,"length":8}"#;
+        let status = "ok;revision=object-rev";
+        let data = |at, bytes: &[u8]| {
+            format!(
+                "(data (i32.const {at}) \"{}\")",
+                bytes
+                    .iter()
+                    .map(|b| format!("\\{b:02x}"))
+                    .collect::<String>()
+            )
+        };
+        let wat = include_str!("../../../../tests/fixtures/components/v2-read-stream.wat")
+            .replace(
+                "(global $heap",
+                &format!(
+                    "{} {} (global $heap",
+                    data(900, params.as_bytes()),
+                    data(940, status.as_bytes())
+                ),
+            )
+            .replace(
+                "i32.const 200 i32.const 15 call $prepare",
+                &format!("i32.const 900 i32.const {} call $prepare", params.len()),
+            )
+            .replace(
+                "i32.const 856 i32.const 2 call $eq",
+                &format!("i32.const 940 i32.const {} call $eq", status.len()),
+            )
+            .replace(
+                "call $begin-over)",
+                "i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done i32.const 0)",
+            );
+        let handle = load_v2_fixture(&provider, wat::parse_str(wat).unwrap()).await;
+        hold_note_grant(
+            &provider
+                .instances
+                .read()
+                .await
+                .get(&handle.id)
+                .unwrap()
+                .grants,
+        );
+        provider.start(&handle).await.unwrap();
+        assert_eq!(v2_ending(&provider, &handle).await, "returned");
     }
 
     /// A file of `len` zero bytes named as the fixture manifest's entrypoint.

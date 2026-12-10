@@ -995,8 +995,8 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual(code, 0, result)
         self.assertEqual(result["proof_scope"], "production-positive")
         self.assertEqual([argv[1:] for argv, _ in calls if argv[1] == "update"],
-                         [["update", "--check"], ["update"], ["update"]])
-        self.assertEqual(set(result["paths"]["m2-discovery"]["checks"]), {"check", "apply", "repeat"})
+                         [["update", "--check"], ["update"], ["update"], ["update"]])
+        self.assertEqual(set(result["paths"]["m2-discovery"]["checks"]), {"check", "apply", "repeat", "repeat-noop"})
 
     def test_disposable_package_cannot_enter_real_positive_admission(self):
         observer.os.environ["ELASTOS_CI_FIXTURE_SCOPE"] = "production-positive"
@@ -2386,6 +2386,17 @@ class CliFixtureTests(unittest.TestCase):
         self.assert_generated_signed_fixture(foreign_build=True)
 
     def assert_generated_signed_fixture(self, local_rehearsal=None, foreign_build=False, metadata=False):
+        spec = importlib.util.spec_from_file_location("fixture_records_test", Path(__file__).with_name("release-fixture-records.py"))
+        records_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(records_module)
+        helper = self.root / "bundle-cid-unit-fixture"
+        helper.write_text("#!/bin/sh\nprintf '%s\\n' '" + ("b" + base64.b32encode(b"\x01\x55\x12\x20" + hashlib.sha256(b"folder").digest()).decode().lower().rstrip("=")) + "'\n")
+        helper.chmod(0o700)
+        records_module.bundle_helper = lambda: helper
+        context = patch.object(observer, "fixture_records_module", return_value=records_module, create=True)
+        context.start()
+        self.addCleanup(context.stop)
+
         # Fake command delivery exercises generation; existing RFC 8032 test
         # signing supplies valid signatures to the actual installer verifier.
         # This proves observer admission only, and reports harness-self-test.
@@ -2468,6 +2479,22 @@ class CliFixtureTests(unittest.TestCase):
         self.assertTrue(all(not path.exists() for path in key_paths))
         self.assertFalse((generated / "generator").exists())
         generated_manifest = observer.cli_json(generated / "manifest.json")
+        for phase, publication in generated_manifest["publications"].items():
+            if phase == "old":
+                continue
+            release = observer.cli_json(generated / publication["release"])
+            components = observer.cli_json(generated / publication["components"])
+            actual = release["payload"]["capsule_records_v2"]
+            expected = records_module.signer().capsule_record_payloads(
+                components, release["signer_did"], release["payload"]["version"])
+            self.assertEqual([record["payload"] for record in actual], list(expected))
+            self.assertEqual([record["payload"] for record in release["payload"]["capsule_records"]],
+                             [records_module.signer().v1_capsule_record_payload(payload) for payload in expected])
+            self.assertTrue(actual)
+            for record in actual:
+                self.assertEqual(record["signer_did"], release["signer_did"])
+                self.assertEqual(record["payload"]["schema"], "elastos.capsule.record/v2")
+                self.assertTrue(record["payload"]["bundle_cid"])
         observer.cli_admit_model_fixture(generated, generated_manifest)
         model_fixture = generated_manifest["model_fixture"]
         if local_rehearsal is not None:
@@ -2501,7 +2528,7 @@ class CliFixtureTests(unittest.TestCase):
         if metadata:
             selected = observer.cli_localhost_metadata_info(components["external"]["localhost-provider"], "darwin-arm64")
             original = observer.cli_localhost_metadata_info(qualified["external"]["localhost-provider"], "darwin-arm64")
-            self.assertEqual({key: value for key, value in selected.items() if key != "cid"}, original)
+            self.assertEqual({key: value for key, value in selected.items() if key not in ("cid", "bundle_cid")}, original)
             relative = generated_manifest["setup"]["artifacts"][observer.CLI_LOCALHOST_METADATA]
             self.assertEqual((generated / relative).read_bytes(), metadata_path.read_bytes())
             expected = observer.cli_localhost_metadata_files(metadata_path.read_bytes(), original)
@@ -3628,6 +3655,7 @@ class CliFixtureTests(unittest.TestCase):
         self.assertNotEqual(coordination["m1-install"]["pid"], coordination["m2-apply"]["pid"])
         self.assertEqual(coordination["m2-apply"]["pid"], result["paths"]["m2-discovery"]["checks"]["apply"]["pid"])
         self.assertEqual(coordination["m2-repeat"], coordination["m2-apply"])
+        self.assertEqual(coordination["m2-repeat-noop"], coordination["m2-repeat"])
         holder_config = self.root / "results/homes/holder" / observer.CLI_DATA / "config.toml"
         self.assertRegex(holder_config.read_text(), r'^carrier_bind_addr = "127\.0\.0\.1:[1-9][0-9]*"\ngateway_public_publisher_bootstrap = true\n$')
         self.assertEqual(holder_config.stat().st_mode & 0o777, 0o600)
@@ -3635,7 +3663,7 @@ class CliFixtureTests(unittest.TestCase):
         first_gateway = next(index for index, (argv, _) in enumerate(calls) if argv[1] == "gateway")
         self.assertLess(holder_identity, first_gateway)
         updates = [argv[1:] for argv, _ in calls if argv[1] == "update"]
-        self.assertEqual(updates, [["update", "--check"], ["update"], ["update"], ["update", "--check"], ["update"], ["update", "--check"], ["update"], *([["update"]] * 4)])
+        self.assertEqual(updates, [["update", "--check"], ["update"], ["update"], ["update"], ["update", "--check"], ["update"], ["update", "--check"], ["update"], *([["update"]] * 4)])
         self.assertTrue(all("XDG_DATA_HOME" not in env for _, env in calls))
         self.assertTrue(all("--gateway" not in argv and "source" not in argv for argv, _ in calls))
         for selector in ("m1-install", "m2-discovery"):
@@ -3772,6 +3800,75 @@ class CliFixtureTests(unittest.TestCase):
                          self.manifest["files"][self.manifest["publications"]["old"]["binary"]]["sha256"])
         self.assertTrue(result["cleanup"]["passed"])
         self.assertEqual(result["transport"]["m2_http_fallback_requests"], 0)
+
+    def test_repeat_custody_uses_release_archives_and_exact_ledger(self):
+        home = self.root / "consumer"
+        directory = home / observer.CLI_DATA
+        external, records, expected, ledger = {}, [], {}, {}
+        for name, metadata in (("home", False), ("localhost-provider", True)):
+            folder = directory / "capsules" / name
+            folder.mkdir(parents=True)
+            sha = hashlib.sha256(name.encode()).hexdigest()
+            bundle_cid = "bundle-" + name
+            info = {"install_path": "capsules/" + name, "checksum": "sha256:" + sha,
+                    "cid": "archive-" + name, "bundle_cid": bundle_cid, "release_path": name + ".tar.gz"}
+            descriptor = {"platforms": {"darwin-arm64": info}}
+            external[name] = {"install_path": "bin/" + name, "capsule_metadata": descriptor} if metadata else descriptor
+            records.append({"payload": {"name": name, "sha256": sha, "cid": info["cid"],
+                                        "bundle_cid": bundle_cid, "release_path": info["release_path"]}})
+            expected["capsules/.archives/" + sha] = sha
+            expected["capsules/." + name + ".elastos-install-cid"] = hashlib.sha256((bundle_cid + "\n").encode()).hexdigest()
+            ledger[str(folder.resolve())] = bundle_cid
+        # Native support is outside archive and install-CID custody.
+        external["native"] = {"install_path": "bin/native", "platforms": {"*": {"cid": "native"}}}
+        pub = self.manifest["publications"]["new"]
+        pub["components"] = self.add("repeat-components", {"external": external})
+        pub["release"] = self.add("repeat-release", {"payload": {"capsule_records_v2": records}})
+        expected["capsules/.install-cids.lock"] = hashlib.sha256(b"").hexdigest()
+        expected["capsules/install-cids.json"] = hashlib.sha256(json.dumps(ledger, indent=2, sort_keys=True).encode()).hexdigest()
+        self.assertEqual(observer.cli_repeat_custody(self.root, self.manifest, home), expected)
+        before = {"user-data": "unchanged", "capsules/home/capsule.json": "same"}
+        after = before | expected
+        self.assertEqual(observer.cli_verify_repeat_custody(before, after, expected), sorted(expected))
+        self.assertEqual(observer.cli_verify_repeat_custody(after, after, expected), [])
+        # Exact snapshots admit neither missing custody nor unrelated changes.
+        for path in expected:
+            with self.subTest(missing=path):
+                missing = dict(after)
+                del missing[path]
+                with self.assertRaisesRegex(ValueError, "beyond the release custody"):
+                    observer.cli_verify_repeat_custody(before, missing, expected)
+        for path in ("user-data", "capsules/home/capsule.json", "capsules/.archives/unexpected", "capsules/install-cids.json"):
+            with self.subTest(changed=path), self.assertRaisesRegex(ValueError, "beyond the release custody"):
+                observer.cli_verify_repeat_custody(before, after | {path: "changed"}, expected)
+        with self.assertRaisesRegex(ValueError, "custody differs before"):
+            observer.cli_verify_repeat_custody(before | {"capsules/install-cids.json": "wrong"}, after, expected)
+        records[0]["payload"]["sha256"] = "0" * 64
+        pub["release"] = self.add("bad-repeat-release", {"payload": {"capsule_records_v2": records}})
+        with self.assertRaisesRegex(ValueError, "record differs"):
+            observer.cli_repeat_custody(self.root, self.manifest, home)
+
+    def test_second_repeat_refuses_support_fetch_even_with_unchanged_files(self):
+        observer.cli_repeat_did_not_fetch("Discovery: Carrier\nFetching release: cid\nInstalled release is up to date.")
+        for text in ("Resolving home from elastos://cid...", "Trying elastos://cid via trusted source over Carrier...",
+                     "Downloading home", "Repaired installed support from this release: home"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "second repeat fetched"):
+                observer.cli_repeat_did_not_fetch(text)
+
+    def test_repeat_failure_diagnostics_keep_stdout_and_stderr(self):
+        output = self.root / "repeat-output"
+        output.mkdir()
+        (output / "m2-repeat.stdout").write_text("Installed release is up to date.\n")
+        (output / "m2-repeat.stderr").write_text("repeat repair detail\n")
+        (output / "m2-repeat-noop.stderr").write_text("second repeat detail\n")
+        diagnostics = observer.cli_failure_diagnostics(SimpleNamespace(output=output), self.manifest, [], "repeat")
+        self.assertEqual(diagnostics["errors"], [])
+        self.assertEqual(set(diagnostics["files"]), {
+            "diagnostics/repeat/output/m2-repeat.stdout", "diagnostics/repeat/output/m2-repeat.stderr",
+            "diagnostics/repeat/output/m2-repeat-noop.stderr"})
+        self.assertEqual((output / "diagnostics/repeat/output/m2-repeat.stdout").read_text(),
+                         "Installed release is up to date.\n")
+        self.assertEqual((output / "diagnostics/repeat/output/m2-repeat.stderr").read_text(), "repeat repair detail\n")
 
     def test_failure_keeps_redacted_controller_state_log_tails_and_support_listing(self):
         planted = "planted-attach-secret-0123456789"
