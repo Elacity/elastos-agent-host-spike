@@ -55,7 +55,7 @@ async function browserSignal(root, eventName, selector, act, timeout, label, { t
   try {
     await root.evaluate((anchor, options) => {
       const signals = window.__browserSmokeSignals ??= new Map();
-      let finish;
+      let finish, timer, settled = false;
       const result = new Promise(resolve => {
         let observer;
         const ready = () => {
@@ -76,8 +76,9 @@ async function browserSignal(root, eventName, selector, act, timeout, label, { t
             finish("ready");
           }
         };
-        const timer = setTimeout(() => finish("timeout"), options.timeout);
         finish = status => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
           if (options.eventName) document.removeEventListener(options.eventName, onEvent);
           observer?.disconnect();
@@ -99,11 +100,19 @@ async function browserSignal(root, eventName, selector, act, timeout, label, { t
           });
         }
       });
-      signals.set(options.id, { result, finish });
+      signals.set(options.id, {
+        result, finish,
+        armTimeout() {
+          if (!settled) timer = setTimeout(() => finish("timeout"), options.timeout);
+        },
+      });
     }, { id, eventName, selector, text, detail, requestId, next: Boolean(act), timeout }, { timeout });
     if (act) await act();
-    const result = await root.evaluate((_root, id) =>
-      window.__browserSmokeSignals?.get(id)?.result, id, { timeout: timeout + 1000 });
+    const result = await root.evaluate((_root, id) => {
+      const signal = window.__browserSmokeSignals?.get(id);
+      signal?.armTimeout();
+      return signal?.result;
+    }, id, { timeout: timeout + 1000 });
     if (result === "timeout") throw new Error(`Timed out waiting for ${label}`);
     if (result !== "ready") throw new Error(`Lost readiness signal ${label} before it settled`);
   } finally {

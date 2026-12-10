@@ -67,7 +67,7 @@ test("whenReady unsubscribes after a synchronous notification", async () => {
 
 // Match Playwright's Locator.evaluate(element, argument) contract. Run the
 // page callback in an isolated document so these checks need no browser or port.
-function signalDocument() {
+function signalDocument({ setTimeout: pageTimeout = setTimeout, clearTimeout: pageClear = clearTimeout } = {}) {
   let window = {};
   const document = new EventTarget();
   const node = { hidden: true, getClientRects: () => [1] };
@@ -87,9 +87,9 @@ function signalDocument() {
       return {
         evaluate(callback, argument, { timeout } = {}) {
           evaluateTimeouts.push(timeout);
-          const evaluate = Function("window", "document", "MutationObserver", "getComputedStyle", "element", "argument",
+          const evaluate = Function("window", "document", "MutationObserver", "getComputedStyle", "element", "argument", "setTimeout", "clearTimeout",
             `return (${callback})(element, argument)`);
-          const result = evaluate(window, document, MutationObserver, () => ({ visibility: "visible" }), {}, argument);
+          const result = evaluate(window, document, MutationObserver, () => ({ visibility: "visible" }), {}, argument, pageTimeout, pageClear);
           if (argument?.eventName) armed();
           return Promise.resolve(result);
         },
@@ -183,4 +183,23 @@ test("the timeout result has more RPC time than the in-page deadline", async () 
   await assert.rejects(afterBrowserSignal(fixture.target, "fixture-settled", "#ready", () => {}, { timeout }),
     /Timed out waiting for fixture-settled/);
   assert.ok(fixture.evaluateTimeouts[1] > timeout);
+});
+
+test("a slow action does not spend the in-page readiness timeout", async () => {
+  const timers = new Map();
+  let nextTimer = 0;
+  const fixture = signalDocument({
+    setTimeout: callback => { timers.set(++nextTimer, callback); return nextTimer; },
+    clearTimeout: id => timers.delete(id),
+  });
+  await afterBrowserSignal(fixture.target, "fixture-settled", "#ready", () => {
+    // Advance the page clock through the readiness budget while the action runs.
+    for (const callback of [...timers.values()]) callback();
+    setImmediate(() => {
+      // Feedback arrives after the action, before the post-action deadline.
+      fixture.node.hidden = false;
+      fixture.signal();
+    });
+  }, { timeout: 10 });
+  assert.equal(timers.size, 0);
 });

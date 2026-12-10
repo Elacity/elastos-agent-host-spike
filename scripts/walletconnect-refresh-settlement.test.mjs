@@ -13,6 +13,7 @@ test('a background WalletConnect read cannot consume a named refresh settlement'
   const retryStarted = Promise.withResolvers();
   const refresh = runInNewContext(source.slice(start, end) + '\nrefreshWalletState', {
     frameHomeToken: 'fixture',
+    launchExpired: false,
     CONNECTOR_ID: 'wallet-walletconnect',
     walletStateRevision: 0,
     accountsLoaded: true,
@@ -53,3 +54,40 @@ test('a background WalletConnect read cannot consume a named refresh settlement'
     ['elastos-walletconnect-connection-settled', 'action', 3, true, 2],
   ]);
 });
+
+for (const scenario of ['retry limit', 'expired launch', 'missing token']) {
+  test(`a superseded WalletConnect refresh stops at the ${scenario}`, async () => {
+    const start = source.indexOf('let requestedWalletRefresh');
+    const end = source.indexOf('async function loadWalletState', start);
+    assert.ok(start >= 0 && end > start);
+    const events = [], reads = [];
+    const state = {
+      frameHomeToken: 'fixture',
+      launchExpired: false,
+      walletStateRevision: 0,
+      linkedAccounts: [],
+      loadWalletState: generation => new Promise(resolve => {
+        reads.push(() => resolve(generation === state.walletStateRevision));
+      }),
+      document: {dispatchEvent: event => events.push(event.detail)},
+      CustomEvent,
+    };
+    const refresh = runInNewContext(source.slice(start, end) + '\nrefreshWalletState', state);
+    const named = refresh('named');
+    await Promise.resolve();
+    async function overtake(index) {
+      const background = refresh();
+      reads[index + 1]();
+      await background;
+      if (scenario === 'expired launch') state.launchExpired = true;
+      if (scenario === 'missing token') state.frameHomeToken = '';
+      reads[index]();
+      await Promise.resolve();
+    }
+    await overtake(0);
+    if (scenario === 'retry limit') await overtake(2);
+    assert.equal(reads.length, scenario === 'retry limit' ? 4 : 2);
+    await named;
+    assert.deepEqual(events.filter(event => event.requestId === 'named').map(event => event.applied), [false]);
+  });
+}

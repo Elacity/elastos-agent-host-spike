@@ -251,10 +251,13 @@ async function performWalletRefresh(requestId) {
   if (!frameHomeToken) {launchExpired=true;draw();return;}
   let generation, applied = false;
   try {
-    do {
+    // Give an overtaken named request one retry before releasing the queue.
+    for (let attempt = 0; attempt < (requestId ? 2 : 1); attempt++) {
+      if (!frameHomeToken || launchExpired) break;
       generation = ++walletStateRevision;
       applied = await loadWalletState(generation);
-    } while (requestId && !applied);
+      if (applied) break;
+    }
   } finally {
     document.dispatchEvent(new CustomEvent("elastos-walletconnect-connection-settled", {
       detail: { requestId, generation, applied, accounts: linkedAccounts.length },

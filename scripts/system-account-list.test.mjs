@@ -64,7 +64,53 @@ test("a superseded wallet change cannot settle a newer account refresh", async (
   assert.deepEqual(events, ["render", ["elastos-system-accounts-settled", "new-refresh", 2]]);
 });
 
-for (const recovery of ["capture loss", "detachment after capture failure", "release after capture failure"]) {
+for (const scenario of ["retry", "retry limit", "shell access lost"]) {
+  test(`a background refresh overtakes a named System refresh: ${scenario}`, async () => {
+    const reads = [], events = [];
+    let access = true;
+    const refresh = runInNewContext(
+      functions("function refreshAccountList(", "async function loadAccountList(") + "\nrefreshAccountList",
+      {
+        accountListNode: {},
+        hasShellAccess: () => access,
+        requestedAccountRefresh: Promise.resolve(),
+        walletSigninListVersion: 0,
+        loadAccountList: generation => new Promise(resolve => reads.push({ generation, resolve })),
+        document: { dispatchEvent: event => events.push(event.detail) },
+        CustomEvent,
+      },
+    );
+    const named = refresh("named");
+    await new Promise(resolve => setImmediate(resolve));
+    async function overtake(index) {
+      const background = refresh();
+      reads[index + 1].resolve();
+      await background;
+      reads[index].resolve();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    // Start the background refresh while access is still valid, then revoke it
+    // before the superseded named read completes.
+    const background = refresh();
+    reads[1].resolve();
+    await background;
+    if (scenario === "shell access lost") access = false;
+    reads[0].resolve();
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(reads.length, scenario === "shell access lost" ? 2 : 3);
+    if (scenario === "retry") reads[2].resolve();
+    if (scenario === "retry limit") {
+      await overtake(2);
+      assert.equal(reads.length, 4, "a second overtake must not start another retry");
+    }
+    await named;
+    assert.deepEqual(events.filter(event => event.requestId === "named").map(event => event.generation),
+      scenario === "retry" ? [3] : []);
+  });
+}
+
+for (const recovery of ["capture loss", "silent capture loss", "detachment after capture failure", "release after capture failure"]) {
   test(`the account list resumes after ${recovery}`, async () => {
     const accountControls = new EventTarget();
     const document = new EventTarget();
@@ -77,7 +123,7 @@ for (const recovery of ["capture loss", "detachment after capture failure", "rel
       isConnected: true,
       closest: selector => selector === "#account-list" ? root : control,
       setPointerCapture() {
-        if (recovery !== "capture loss") throw new Error("Pointer is no longer active");
+        if (!recovery.endsWith("capture loss")) throw new Error("Pointer is no longer active");
       },
     });
     const press = new Event("pointerdown");
@@ -108,6 +154,9 @@ for (const recovery of ["capture loss", "detachment after capture failure", "rel
     if (recovery === "detachment after capture failure") {
       control.isConnected = false;
       for (const callback of observers) callback();
+    } else if (recovery === "silent capture loss") {
+      captured = false;
+      wait(); // No observer callback or release event wakes the pending redraw.
     } else {
       captured = false;
       const event = new Event(recovery === "capture loss" ? "lostpointercapture" : "pointercancel");

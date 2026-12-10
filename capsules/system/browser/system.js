@@ -2738,9 +2738,9 @@ function refreshAccountList(requestId) {
 }
 
 async function performAccountRefresh(requestId) {
-  if (!accountListNode || !hasShellAccess()) return;
-  // A named request needs its own render even if a background refresh overtakes it.
-  do {
+  // Give an overtaken named request one retry without holding the queue indefinitely.
+  for (let attempt = 0; attempt < (requestId ? 2 : 1); attempt++) {
+    if (!accountListNode || !hasShellAccess()) return;
     const generation = ++walletSigninListVersion;
     await loadAccountList(generation);
     if (generation === walletSigninListVersion) {
@@ -2749,7 +2749,7 @@ async function performAccountRefresh(requestId) {
       }));
       return;
     }
-  } while (requestId);
+  }
 }
 
 async function loadAccountList(version) {
