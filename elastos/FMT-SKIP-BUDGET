@@ -1,0 +1,2 @@
+# Allowed unmarked #[rustfmt::skip] / #![rustfmt::skip] count under elastos/; only lower this number as skips are removed, or mark a new data table with a comment containing "fmt-skip: table" on the line directly above.
+46

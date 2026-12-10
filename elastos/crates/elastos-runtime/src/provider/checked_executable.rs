@@ -21,9 +21,9 @@ pub struct PreparedExecutable {
     /// after exec, because its interpreter reopens `/proc/self/fd/N`.
     #[cfg(target_os = "linux")]
     script: bool,
-    /// Removing this directory removes the only path to the verified copy.
-    /// The provider bridge owns it until the provider process is reaped, so a
-    /// provider that resolves `current_exe()` after Init still finds itself.
+    /// Owns the private executable copy or the Linux engine library staging.
+    /// The provider bridge keeps these paths until the child is reaped, so a
+    /// running child can still resolve its executable copy and libraries.
     /// The bridge keeps the lock until it reaps the provider. The lock is
     /// close-on-exec so the provider and its descendants receive no access to it.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -282,6 +282,30 @@ impl PreparedExecutable {
         Ok(owner)
     }
 
+    /// Hold private library copies while executing the verified installed inode.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn attach_private_staging_dir(
+        &mut self,
+        data_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        let root = private_copy_root(data_dir, true)?.unwrap();
+        let private_dir = tempfile::Builder::new()
+            .prefix(COPY_PREFIX)
+            .tempdir_in(&root)
+            .map_err(|error| error.to_string())?;
+        std::fs::set_permissions(private_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+        let lock = create_copy_lock(private_dir.path())?;
+        let path = std::fs::canonicalize(private_dir.path()).map_err(|error| error.to_string())?;
+        self._private_dir = Some(private_dir);
+        self._liveness_lock = Some(lock);
+        Ok(path)
+    }
+
     pub fn exec_path(&self) -> &Path {
         &self.exec_path
     }
@@ -292,7 +316,7 @@ impl PreparedExecutable {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn configure_command(&self, command: &mut tokio::process::Command) {
+    pub fn configure_command(&self, command: &mut tokio::process::Command) {
         use std::os::unix::process::CommandExt as _;
         // The kernel loads a native executable from /proc/self/fd/N before
         // close-on-exec runs, so an ELF provider inherits no extra descriptor.
@@ -354,6 +378,22 @@ impl CheckedExecutable {
             home_data_dir: None,
             private_copy_required: false,
         }
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    pub(super) fn home_data_dir(&self) -> Result<&Path, String> {
+        self.home_data_dir
+            .as_deref()
+            .ok_or_else(|| "child watcher refused: Home data directory unavailable".into())
     }
 
     /// Bind the verified provider's private copy to the Home it serves.
@@ -427,7 +467,15 @@ impl CheckedExecutable {
         })
     }
 
+    pub(super) async fn verify_at_spawn_blocking(&self) -> Result<PreparedExecutable, String> {
+        let executable = self.duplicate();
+        tokio::task::spawn_blocking(move || executable.verify_at_spawn())
+            .await
+            .map_err(|_| "provider executable verification worker failed".to_string())?
+    }
+
     pub fn verify_at_spawn(&self) -> Result<PreparedExecutable, String> {
+        pause_verification(&self.path);
         if let Some(reason) = &self.refusal {
             return Err(reason.clone());
         }
@@ -811,8 +859,105 @@ impl CheckedExecutable {
     }
 }
 
+#[cfg(test)]
+type VerifyGate = (
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+);
+#[cfg(test)]
+static VERIFY_GATES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, VerifyGate>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+struct ArmedVerifyGate(PathBuf);
+
+#[cfg(test)]
+impl Drop for ArmedVerifyGate {
+    fn drop(&mut self) {
+        VERIFY_GATES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+fn arm_verify_gate(
+    path: &Path,
+) -> (
+    ArmedVerifyGate,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (entered, receiver) = std::sync::mpsc::sync_channel(1);
+    let (release, waiter) = std::sync::mpsc::sync_channel(1);
+    VERIFY_GATES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(
+            path.to_path_buf(),
+            (entered, std::sync::Arc::new(std::sync::Mutex::new(waiter))),
+        );
+    (ArmedVerifyGate(path.to_path_buf()), receiver, release)
+}
+
+/// A watcher on an OS thread releases the file step even if the executor stalls.
+#[cfg(test)]
+pub(super) async fn assert_verification_progress<F: std::future::Future>(
+    path: &Path,
+    work: F,
+    progress: impl FnOnce(),
+) -> F::Output {
+    let (_armed, entered, release) = arm_verify_gate(path);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        let reached = entered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        let _ = ready_tx.send(());
+        let progressed = progress_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok();
+        let _ = release.send(());
+        reached && progressed
+    });
+    let (result, ()) = tokio::join!(work, async {
+        ready_rx.await.unwrap();
+        progress();
+        let _ = progress_tx.send(());
+    });
+    assert!(
+        watcher.join().unwrap(),
+        "sibling must progress during file verification"
+    );
+    result
+}
+
+#[cfg(test)]
+fn pause_verification(path: &Path) {
+    let gate = VERIFY_GATES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(path)
+        .cloned();
+    if let Some((entered, release)) = gate {
+        let _ = entered.send(());
+        release
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("bounded verification release");
+    }
+}
+
+#[cfg(not(test))]
+fn pause_verification(_path: &Path) {}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+
     use super::*;
 
     #[test]
@@ -1055,5 +1200,22 @@ mod copy_gate {
                 .any(|line| line.trim() == ["if !self.private_copy_required", " {"].concat()),
             "Linux keeps every native provider inode unless the bundle flag is set"
         );
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    #[tokio::test(flavor = "current_thread")]
+    async fn verification_leaves_the_executor_free() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("unused");
+        let executable = super::CheckedExecutable::refused(&path, "test refusal".into());
+        assert!(super::assert_verification_progress(
+            &path,
+            executable.verify_at_spawn_blocking(),
+            || {}
+        )
+        .await
+        .is_err());
     }
 }

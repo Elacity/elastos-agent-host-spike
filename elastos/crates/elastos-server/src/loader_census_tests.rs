@@ -109,23 +109,26 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Both model wrappers delegate to spawn_model_checked. Keep the retired
+        // command rows at zero: a direct Command builder makes them fail. The
+        // checked OS launch sites retain their own rows below and above.
         row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_linux",
             "command",
             "host process",
-            "CID+DID",
-            "P2-8",
-            1,
+            "admitted rights+checked directory+bound executable",
+            "B3 S10",
+            0,
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
+            "spawn_confined_model",
             "command",
             "host process",
-            "CID+DID",
-            "P2-8",
-            1,
+            "admitted rights+checked directory+bound executable",
+            "B3 S10",
+            0,
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
@@ -173,6 +176,42 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // macos_start checks the storage root identity and spec.executable via
+        // verify_at_spawn, renders the Seatbelt plan from admitted rights, and
+        // re-execs a private copy pinned to a fresh hash of current_exe() on
+        // disk. The owner-pipe watcher has copy integrity, without a separately
+        // trusted Runtime identity.
+        row(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "command",
+            "Runtime watcher re-exec; no capsule bytes",
+            "none",
+            "B3 S10",
+            1,
+        ),
+        row(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "spawn()",
+            "Runtime watcher re-exec; no capsule bytes",
+            "none",
+            "B3 S10",
+            1,
+        ),
+        // The re-execed elastos watcher installs its own Seatbelt profile and
+        // execs /usr/bin/sandbox-exec with the Seatbelt plan and verified
+        // CheckedExecutable copy built by macos_start. watch itself does not
+        // verify the executable bytes.
+        row(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "watch",
+            "command",
+            "confined provider",
+            "none",
+            "B3 S10",
+            1,
+        ),
         row(
             "elastos-server/src/agent_admission.rs",
             "verify_agent_host",
@@ -218,6 +257,26 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // `elastos build-capsule` runs cargo from PATH without byte admission.
+        row(
+            "elastos-server/src/build_cmd.rs",
+            "cargo",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
+        // The same command asks rustc for its sysroot, also from PATH.
+        row(
+            "elastos-server/src/build_cmd.rs",
+            "rustc_sysroot",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
         row(
             "elastos-server/src/carrier.rs",
             "start_carrier_node_with_network",
@@ -232,7 +291,7 @@ fn rows() -> Vec<Row> {
             "send_raw_blocking",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -241,7 +300,7 @@ fn rows() -> Vec<Row> {
             "spawn",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -250,7 +309,7 @@ fn rows() -> Vec<Row> {
             "spawn",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -390,9 +449,12 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Upstream 2.0.2 split the custody, protect and decrypt starts into
+        // protected_content_runtime/custody.rs; the custody spawn is now
+        // spawn_custody_provider, which both custody registrations call.
         row(
-            "elastos-server/src/protected_content_runtime.rs",
-            "register_inactive_custody_provider",
+            "elastos-server/src/protected_content_runtime/custody.rs",
+            "spawn_custody_provider",
             "ProviderBridge::spawn",
             "native provider",
             "checksum",
@@ -400,7 +462,7 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
-            "elastos-server/src/protected_content_runtime.rs",
+            "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protect_provider",
             "ProviderBridge::spawn",
             "native provider",
@@ -409,8 +471,19 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
-            "elastos-server/src/protected_content_runtime.rs",
+            "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protected_content_decrypt_provider",
+            "ProviderBridge::spawn",
+            "native provider",
+            "checksum",
+            "P2-8",
+            1,
+        ),
+        // Upstream 2.0.2's public metadata IPFS store starts its own
+        // ipfs-provider from the checked, held executable.
+        row(
+            "elastos-server/src/public_ipfs_store.rs",
+            "launch_public_provider",
             "ProviderBridge::spawn",
             "native provider",
             "checksum",
@@ -653,7 +726,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/serve_cmd.rs",
-            "load_microvm_capsule",
+            "load_serve_microvm",
             "provider.load",
             "VM capsule; image check pending 4b-2",
             "none",
@@ -705,6 +778,8 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Upstream 2.0.2 removed the four legacy drm, rights, key and decrypt
+        // starts from this function (12 -> 8).
         row(
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
@@ -712,7 +787,7 @@ fn rows() -> Vec<Row> {
             "native provider",
             "checksum",
             "P2-8",
-            12,
+            8,
         ),
         // Unix calls spawn_path_allow. Windows calls ProviderBridge::spawn.
         // The scanner labels both ProviderBridge::spawn, because
@@ -746,6 +821,9 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // The local Exit helpers: spawn_browser_local_exit checks the signed
+        // digest (verify_at_spawn) and builds the command from the prepared
+        // executable (merge 6 keeps main's S6 command shape).
         row(
             "elastos-server/src/server_infra.rs",
             "spawn_browser_local_exit",
@@ -976,7 +1054,7 @@ fn rows() -> Vec<Row> {
             "verify_installed_binary_version",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -985,7 +1063,7 @@ fn rows() -> Vec<Row> {
             "verify_installed_binary_version",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -994,7 +1072,7 @@ fn rows() -> Vec<Row> {
             "command",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -1003,16 +1081,16 @@ fn rows() -> Vec<Row> {
             "exec_controller",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
         row(
             "elastos-server/src/update_controller/child.rs",
-            "spawn",
+            "spawn_inner",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -1215,37 +1293,62 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_linux",
+            "Self::spawn_model_checked(binary, config).await?",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_confined_model",
+            "Self::spawn_model_checked(binary, config).await?",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_model_checked",
+            "super::child::start(super::child::ChildSpec {",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_model_checked",
+            "let executable = binary.duplicate();",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_model_checked",
+            "tokio::task::spawn_blocking(",
+        ),
+        (
+            "elastos-runtime/src/provider/child.rs",
+            "start",
+            "os_entry::start_generic_child(spec)?",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_generic_child",
+            "failure_record::start_generic(spec)",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_generic_child",
+            "super::child::macos_start(spec)",
+        ),
+        (
+            "elastos-runtime/src/provider/failure_record.rs",
+            "start_generic",
+            "preexec_installer::prepare_model(&admitted, inputs, verified.exec_path())",
+        ),
+        (
+            "elastos-runtime/src/provider/failure_record.rs",
+            "start_generic",
             "verify_at_spawn()",
         ),
         (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_linux",
-            "Command::new(prepared.exec_path())",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_linux",
-            "Self::spawn_command(",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
-            "verify_at_spawn()",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
-            "command.arg(\"-p\").arg(policy).arg(prepared.exec_path())",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
-            "Self::spawn_command(",
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "spec.executable.verify_at_spawn()?",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_owned_helpers",
-            "verify_at_spawn()",
+            "verify_at_spawn_blocking()",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1260,7 +1363,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_timeouts",
-            "verify_at_spawn()",
+            "verify_at_spawn_blocking()",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1325,9 +1428,41 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "checked_executable(data_dir)",
         ),
         (
-            "elastos-server/src/protected_content_runtime.rs",
-            "register_inactive_custody_provider",
+            "elastos-server/src/protected_content_runtime/custody.rs",
+            "spawn_custody_provider",
             "checked_native_provider_with_data_dir(data_dir, binary_path)",
+        ),
+        (
+            "elastos-server/src/public_ipfs_store.rs",
+            "launch_public_provider",
+            "checked_native_provider_with_data_dir(data_dir, &binary)",
+        ),
+        // Both local Exit helpers start from a checked, held executable: the
+        // digest is checked again at spawn and the child runs those bytes.
+        (
+            "elastos-server/src/server_infra.rs",
+            "spawn_browser_local_exit",
+            ".verify_at_spawn()",
+        ),
+        (
+            "elastos-server/src/server_infra.rs",
+            "spawn_browser_local_exit",
+            "Command::new(prepared.exec_path())",
+        ),
+        (
+            "elastos-server/src/server_infra.rs",
+            "spawn_browser_local_exit",
+            "prepared.configure_command(&mut command)",
+        ),
+        (
+            "elastos-runtime/src/provider/checked_executable.rs",
+            "verify_at_spawn_blocking",
+            ".verify_at_spawn()",
+        ),
+        (
+            "elastos-runtime/src/provider/checked_executable.rs",
+            "verify_at_spawn_blocking",
+            "tokio::task::spawn_blocking(",
         ),
     ] {
         let text = &sources[file];
@@ -1842,10 +1977,32 @@ fn check_vm_host_tools(sources: &BTreeMap<String, String>) {
         );
     }
     let index = function_index(sources);
+    // The function index masks string literals. Check the production file's
+    // original text so a bare-name path cannot disappear from this assertion.
+    let stop = &sources["elastos-crosvm/src/vm.rs"];
+    assert!(
+        !stop.contains("Path::new(\"crosvm\")"),
+        "crosvm stop regained a bare-name fallback"
+    );
     let unix = "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs";
+    for (function, argument) in [
+        ("start", "program"),
+        ("preflight_vz_launch", "turn_program"),
+    ] {
+        let body = choose(&index, function, unix).unwrap();
+        assert!(
+            body.contains(&format!("require_absolute_turn_program(&{argument})?")),
+            "{function} lost its TURN absolute-path guard"
+        );
+    }
     let finder = choose(&index, "find_debugfs_bin", unix).unwrap();
     assert!(finder.contains(".map_err("));
     assert!(finder.contains("debugfs_bin_at(Path::new(&explicit))"));
+    assert_eq!(
+        finder.matches("Path::new(").count(),
+        1,
+        "debugfs finder gained another path"
+    );
     for search in ["for ", "unwrap_or", "or_else", "[", "Command::"] {
         assert!(
             !finder.contains(search),
@@ -1854,6 +2011,10 @@ fn check_vm_host_tools(sources: &BTreeMap<String, String>) {
     }
     let validate = choose(&index, "debugfs_bin_at", unix).unwrap();
     assert!(validate.contains("path.is_absolute()"));
+    assert!(
+        !validate.contains("Path::new("),
+        "debugfs validator gained a fallback path"
+    );
     assert!(validate.contains("metadata.permissions().mode() & 0o111"));
     let linux = "elastos-vz/src/bin/browser-vz-engine-supervisor/linux.rs";
     let text = &sources[linux];
@@ -1874,6 +2035,18 @@ fn check_vm_host_tools(sources: &BTreeMap<String, String>) {
             "fixed OS-tool path changed in {function}: {path}"
         );
     }
+    let path = "trusted_program(Path::new(\"/usr/bin/bwrap\"))?";
+    assert!(
+        text.match_indices(path)
+            .any(|(at, _)| source::enclosing_fn(&code, at) == "transport_for_mode"),
+        "fixed bwrap OS-tool path changed"
+    );
+    let python = "trusted_program(Path::new(\"/usr/bin/python3\"))?";
+    assert!(
+        text.match_indices(python)
+            .any(|(at, _)| source::enclosing_fn(&code, at) == "setup_check"),
+        "fixed python3 OS-tool path changed"
+    );
 }
 
 fn vm_command_at(text: &str, function: &str, label: &str) -> usize {
@@ -1926,9 +2099,49 @@ fn vm_host_tools_refuse_each_bare_name_and_debugfs_fallback_plant() {
         std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err(),
         "setup_check Python PATH-lookup plant passed"
     );
+    let mut planted = clean.clone();
+    let text = planted.get_mut("elastos-crosvm/src/vm.rs").unwrap();
+    let needle = "let mut command = tokio::process::Command::new(crosvm);";
+    assert!(
+        text.contains(needle),
+        "crosvm fallback plant needs its production command"
+    );
+    *text = text.replace(
+        needle,
+        "let crosvm = self.crosvm_bin.as_deref().unwrap_or_else(|| std::path::Path::new(\"crosvm\")); let mut command = tokio::process::Command::new(crosvm);",
+    );
+    assert!(
+        std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err(),
+        "crosvm fallback plant passed"
+    );
     let file = "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs";
+    for argument in ["program", "turn_program"] {
+        let mut planted = clean.clone();
+        let text = planted.get_mut(file).unwrap();
+        let guard = format!("require_absolute_turn_program(&{argument})?;");
+        assert!(text.contains(&guard));
+        *text = text.replace(&guard, "");
+        assert!(
+            std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err(),
+            "removing the {argument} TURN guard passed"
+        );
+    }
+    let linux = "elastos-vz/src/bin/browser-vz-engine-supervisor/linux.rs";
+    let mut planted = clean.clone();
+    let text = planted.get_mut(linux).unwrap();
+    let fixed = "trusted_program(Path::new(\"/usr/bin/python3\"))?";
+    assert!(
+        text.contains(fixed),
+        "python3 plant needs the fixed setup path"
+    );
+    *text = text.replace(fixed, "std::path::PathBuf::from(\"python3\")");
+    assert!(
+        std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err(),
+        "bare python3 plant passed"
+    );
     for plant in [
         "for candidate in [\"/sbin/debugfs\", \"/usr/sbin/debugfs\"] { let _ = candidate; }",
+        "let fallback = Path::new(\"/sbin/debugfs\");",
         "let fallback = [\"/sbin/debugfs\", \"/usr/sbin/debugfs\"];",
     ] {
         let mut planted = clean.clone();
@@ -2020,4 +2233,19 @@ fn each_vm_helper_admission_spawn_and_bind_removal_is_refused() {
             }
         }
     }
+}
+
+#[test]
+fn vm_host_tools_refuse_debugfs_validator_fixed_path_plant() {
+    let mut planted = source::production_sources();
+    let text = planted
+        .get_mut("elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs")
+        .unwrap();
+    let original = "fn debugfs_bin_at(path: &Path) -> Result<PathBuf, String> {";
+    assert!(text.contains(original));
+    *text = text.replace(
+        original,
+        &format!("{original} let path = Path::new(\"/sbin/debugfs\");"),
+    );
+    assert!(std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err());
 }

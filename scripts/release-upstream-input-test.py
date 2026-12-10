@@ -68,6 +68,36 @@ class UpstreamTest(unittest.TestCase):
                 self.assertEqual(record["size"], len(data))
             self.assertTrue(all(entry.mtime == 0 and entry.uid == 0 and entry.gid == 0 for entry in archive.getmembers()))
 
+    def test_missing_binary_path_is_refused_before_publication(self):
+        recipe = self.recipe()
+        recipe["binary_path"] = "missing"
+        with self.assertRaisesRegex(ValueError, "recorded executable"):
+            self.package(recipe)
+        self.assertFalse(list(self.output.glob("*.tar.gz")))
+
+    def test_unselected_binary_path_is_refused_before_publication(self):
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode="w:gz") as archive:
+            for name in ["bin/node", "bin/other"]:
+                entry = tarfile.TarInfo("fixture/" + name)
+                entry.size = 1
+                entry.mode = 0o755
+                archive.addfile(entry, io.BytesIO(b"x"))
+        recipe = self.recipe(payload.getvalue())
+        recipe.update(component="node", format="tar.gz", entrypoint="bin/node",
+                      extract_path="fixture", binary_path="bin/other",
+                      payload_members=["bin/node"])
+        with self.assertRaisesRegex(ValueError, "recorded executable"):
+            self.package(recipe)
+        self.assertFalse(list(self.output.glob("*.tar.gz")))
+
+    def test_archive_executable_digest_names_the_packaged_bytes(self):
+        recipe = self.recipe()
+        recipe['binary_path'] = 'binary'
+        result = self.package(recipe)
+        self.assertEqual(result['executable_checksum'],
+                         'sha256:' + hashlib.sha256(b'inert binary bytes').hexdigest())
+
     def test_cache_fetches_pinned_network_input_once_and_checks_tampering(self):
         source = {"url": "https://software.example.test/input", "checksum": "sha256:" + hashlib.sha256(b"payload").hexdigest(), "max_bytes": 7}
         with patch.object(upstream, "response", return_value=io.BytesIO(b"payload")) as fetch:

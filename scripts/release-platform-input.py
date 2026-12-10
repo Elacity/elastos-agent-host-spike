@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from urllib.parse import urlsplit
 
 
 SCRIPT_ROOT = Path(__file__).resolve().parent
@@ -445,6 +446,7 @@ def public_upstream_recipe(recipe):
 def check_upstream_archive(path, recipe, receipt, platform):
     root = recipe["root"]
     records, metadata, headers, seen = {}, {}, {}, set()
+    tree_paths = set()
     metadata_names = {"capsule.json", "PROVENANCE.json", "_elastos_object.json"}
     if recipe.get("build", {}).get("kind") == "python-standalone-v1":
         metadata_names.add("PYTHON-BUILD.json")
@@ -456,17 +458,25 @@ def check_upstream_archive(path, recipe, receipt, platform):
                                   *[(d["root"], d["source"]) for d in recipe["build"]["dependencies"]]]:
             notices["sources/" + root_name + ".tar.gz"] = {"source": source}
     total = 0
-    with tarfile.open(path, "r|gz") as archive:
+    with gzip.open(path, "rb") as compressed, tarfile.open(
+            fileobj=signer.CapsuleArchiveStream(compressed), mode="r|") as archive:
         for member in archive:
-            name = member.name
-            if (not member.isfile() or member.pax_headers or "\\" in name or name in seen
-                    or not name.startswith(root + "/") or any(part in {"", ".", ".."} for part in name.split("/"))):
+            name = member.name.rstrip("/")
+            if (not (member.isfile() or member.isdir()) or member.pax_headers or "\\" in name or name in seen
+                    or (name != root and not name.startswith(root + "/"))
+                    or (name == root and not member.isdir())
+                    or any(part in {"", ".", ".."} for part in name.split("/"))):
                 raise ValueError("upstream capsule contains unsafe, duplicate or nonregular members")
             seen.add(name)
+            tree_paths.update(signer.capsule_member_paths(member, root))
+            if len(tree_paths) + signer.CAPSULE_RECEIPT_ENTRIES > signer.MAX_CAPSULE_ENTRIES:
+                raise ValueError("bundle archive member limit: capsule")
+            if member.size < 0:
+                raise ValueError("upstream capsule has a negative member size")
+            if member.isdir():
+                continue
             short = name[len(root) + 1:]
             total += member.size
-            if member.size < 0 or total > recipe["max_unpacked_bytes"] + 64 * 1024**2 or len(seen) > 4131:
-                raise ValueError("upstream capsule exceeds its reviewed unpacked bound")
             stream = archive.extractfile(member)
             header = stream.read(64)
             value, license_hash = hashlib.sha256(header), None
@@ -498,8 +508,12 @@ def check_upstream_archive(path, recipe, receipt, platform):
             headers[short] = (header, member.mode)
             if short != "_elastos_object.json":
                 records[short] = {"path": short, "sha256": value.hexdigest(), "size": member.size}
+    signer.check_capsule_usage(len(tree_paths) + signer.CAPSULE_RECEIPT_ENTRIES,
+                               total + signer.CAPSULE_RECEIPT_BYTES)
     if not metadata_names <= set(metadata) or not set(notices) <= set(records):
         raise ValueError("upstream capsule metadata, licence or notice is missing")
+    if "binary_path" in recipe and recipe["binary_path"] not in records:
+        raise ValueError("upstream capsule executable is missing")
     if "payload_members" in recipe and set(records) != (
             set(recipe["payload_members"]) | set(notices) | (metadata_names - {"_elastos_object.json"})):
         raise ValueError("Node runtime capsule differs from its selected executable and notices")
@@ -559,15 +573,20 @@ def check_upstream_archive(path, recipe, receipt, platform):
                       "content_digest": "sha256:" + closure.hexdigest()}
     if metadata["_elastos_object.json"] != expected_index or receipt.get("object_manifest") != expected_index:
         raise ValueError("upstream capsule object closure differs from its actual files")
+    pin_errors = []
     if "binary_path" in recipe:
         executable = recipe["extract_path"] + "/" + recipe["binary_path"]
         short = executable[len(root) + 1:]
         if (short not in records or not headers[short][1] & 0o111
                 or receipt.get("executable_checksum") != "sha256:" + records[short]["sha256"]):
-            raise ValueError("upstream executable pin differs from its packaged bytes")
+            pin_errors.append("upstream executable pin differs from its packaged bytes")
     entrypoint = recipe["entrypoint"]
     if entrypoint not in headers:
         raise ValueError("upstream capsule entrypoint is missing")
+    if "binary_path" in recipe and receipt.get("executable_checksum") != "sha256:" + records[recipe["binary_path"]]["sha256"]:
+        pin_errors.append("upstream executable digest differs from its actual bytes")
+    if pin_errors:
+        raise ValueError("; ".join(pin_errors))
     header, mode = headers[entrypoint]
     if recipe.get("model_content"):
         if header[:4] != b"GGUF":
@@ -762,6 +781,28 @@ def source_identity(commit, tree, env=None):
             "lockfiles": {p: digest(SOURCE_ROOT / p) for p in locks}}
 
 
+def relay_identity(origin, pins):
+    if (not isinstance(origin, str) or not isinstance(pins, list) or not 1 <= len(pins) <= 2
+            or any(not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", pin) for pin in pins)):
+        raise ValueError("meeting point requires its origin and repository SPKI identity")
+    parsed = urlsplit(origin)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.path not in ("", "/") or parsed.query or parsed.fragment
+            or any(character.isspace() for character in origin)):
+        raise ValueError("meeting point requires an HTTPS origin")
+    _ = parsed.port
+    return {"origin": origin, "spki_sha256": [pin.lower() for pin in pins]}
+
+
+def relay_build_identity(environment):
+    origin = environment.get("ELASTOS_RELEASE_RELAY_URL")
+    if origin is None:
+        return None
+    pins = [line.split("#", 1)[0].strip() for line in
+            (SOURCE_ROOT / "carrier-relay-spki-sha256.txt").read_text().splitlines()]
+    return relay_identity(origin, [pin for pin in pins if pin])
+
+
 def record(args, env=None):
     root = args.root.resolve()
     if (args.root.is_symlink() or not root.is_dir()
@@ -804,6 +845,7 @@ def record(args, env=None):
     receipt = {"schema": SCHEMA, "created_at": datetime.now(timezone.utc).isoformat(),
                "source": source, "version": args.version, "platform": args.platform,
                "target": args.target, "omitted_platform_components": omissions,
+               "carrier_relay": relay_build_identity(os.environ),
                "tools": {"rustc": run("rustc", "--version"), "cargo": run("cargo", "--version"),
                          "python": host_platform.python_version()},
                "build_command": ["scripts/prepare-release-platform.sh", "--version", args.version,
@@ -826,6 +868,12 @@ def record(args, env=None):
 def verify_receipt_header(receipt):
     if not isinstance(receipt, dict):
         raise ValueError("platform receipt must be an object")
+    if receipt.get("carrier_relay") is not None:
+        relay = receipt["carrier_relay"]
+        if not isinstance(relay, dict) or set(relay) != {"origin", "spki_sha256"}:
+            raise ValueError("invalid meeting point build identity")
+        if relay_identity(relay["origin"], relay["spki_sha256"]) != relay:
+            raise ValueError("invalid meeting point build identity")
     platform = receipt.get("platform")
     if receipt.get("schema") != SCHEMA or not isinstance(platform, str) or platform not in PLATFORMS:
         raise ValueError("unsupported platform input")
@@ -1248,7 +1296,9 @@ def prepared_components_bytes(stage, record, cids):
     if set(cids) != set(record["files"]) or any(
             not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9]+", cid) for cid in cids.values()):
         raise ValueError("upload results must bind every admitted artifact to a nonempty CID")
-    manifest = signer.bind_component_cids(json.loads((stage / "components.json").read_text()), cids)
+    manifest = signer.bind_bundle_cids(
+        signer.bind_component_cids(json.loads((stage / "components.json").read_text()), cids),
+        lambda name: regular_file(stage / "artifacts", name).read_bytes())
     # Each selected platform gets the same complete manifest. Descriptors were
     # replaced as units during staging; each release descriptor names admitted bytes.
     output_bytes = (json.dumps(manifest, indent=2) + "\n").encode()

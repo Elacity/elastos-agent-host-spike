@@ -200,7 +200,7 @@ impl ProviderCoordinator {
                             ProviderFault::invalid_request("invalid model provider init config")
                         })?;
                     provider.begin_retirement(&refresh);
-                    if let Some(id) = &refresh.retire_offer {
+                    for id in &refresh.retire_offers {
                         provider
                             .adapters()
                             .close_local_model_offer(id)
@@ -234,7 +234,10 @@ impl ProviderCoordinator {
                     provider.confirm_history_recovery(&refresh, execution_owned, &workers)?;
                     provider
                         .adapters()
-                        .update_local_model_sockets(runtime_sockets.runtime_local_sockets)
+                        .update_local_model_sockets(
+                            runtime_sockets.runtime_local_sockets,
+                            runtime_sockets.runtime_local_aliases,
+                        )
                         .await;
                     provider.apply_refresh(refresh);
                     return self.status_response();
@@ -248,6 +251,7 @@ impl ProviderCoordinator {
                     self.handle.clone(),
                     self.update_tx.clone(),
                     runtime_sockets.runtime_local_sockets,
+                    runtime_sockets.runtime_local_aliases,
                     runtime_sockets.runtime_hosted_socket,
                 );
                 let mut provider = ModelProviderState::from_init(init.config, adapter)?;
@@ -1019,6 +1023,13 @@ mod tests {
     }
 
     fn init_request(root: &str, offers: Vec<ConfiguredOffer>) -> ProviderEnvelope {
+        #[cfg(unix)]
+        let (sockets, aliases) = crate::local_llama::runtime_fixture_maps(&offers);
+        #[cfg(not(unix))]
+        let (sockets, aliases) = (
+            std::collections::BTreeMap::<String, String>::new(),
+            std::collections::BTreeMap::<String, String>::new(),
+        );
         ProviderEnvelope {
             operation: ProviderOperation::Init,
             value: json!({
@@ -1027,6 +1038,8 @@ mod tests {
                     "base_path": root,
                     "extra": {
                         "provider_id": "model-provider",
+                        "runtime_local_sockets": sockets,
+                        "runtime_local_aliases": aliases,
                         "offers": offers,
                     }
                 }
@@ -1376,6 +1389,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn coordinator_retirement_close_error_preserves_ownership_and_other_offers() {
+        retirement_close_error_fixture(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn r43_runtime_prune_failed_close_disables_all_and_keeps_hosted_change_pending() {
+        retirement_close_error_fixture(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn retirement_close_error_fixture(runtime_prune: bool) {
         async fn request(
             coordinator: &mut ProviderCoordinator,
             envelope: ProviderEnvelope,
@@ -1425,11 +1449,20 @@ mod tests {
             updates,
             update_tx,
         };
+        let mut second = admitted.clone();
+        second.id = "second-local".into();
         let initial = || {
-            let mut init = init_request(&root, vec![admitted.clone(), operator.clone()]);
-            init.value["config"]["extra"]["runtime_admitted_offers"] = json!([{
-                "offer_id":admitted.id,
-            }]);
+            let offers = if runtime_prune {
+                vec![admitted.clone(), operator.clone(), second.clone()]
+            } else {
+                vec![admitted.clone(), operator.clone()]
+            };
+            let mut init = init_request(&root, offers);
+            init.value["config"]["extra"]["runtime_admitted_offers"] = if runtime_prune {
+                json!([{"offer_id":admitted.id}, {"offer_id":second.id}])
+            } else {
+                json!([{"offer_id":admitted.id}])
+            };
             init
         };
         assert_eq!(request(&mut coordinator, initial()).await["status"], "ok");
@@ -1454,24 +1487,27 @@ mod tests {
         };
         let terminal = request(&mut coordinator, history()).await;
         assert_eq!(terminal["data"]["status"], "completed");
-        let pid: i32 = fake_llama_events(&events)
-            .iter()
-            .find_map(|line| line.strip_prefix("start:")?.parse().ok())
-            .unwrap();
-        // The same real ECHILD injection as the engine-owner test. Reap the
-        // exact fixture child outside Tokio; the coordinator must retain uncertainty.
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-        let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
-        loop {
-            let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
-            if result == pid {
-                break;
+        // Runtime owns the engine and its reap. Inject a refused Runtime
+        // release response; the provider must retain uncertain ownership.
+        let refusal = events.with_extension("release-error");
+        std::fs::write(&refusal, b"refuse fixture release").unwrap();
+        let mut hosted = operator.clone();
+        hosted.id = "new-hosted".into();
+        hosted.adapter = AdapterConfig::OpenAiCompatibleText {
+            api_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+            api_key: Some("fixture-key".into()),
+            model: "fixture/model".into(),
+            hosted: crate::config::test_hosted_disclosure(),
+        };
+        let retire = || {
+            if !runtime_prune {
+                return init_request(&root, vec![operator.clone()]);
             }
-            assert_eq!(result, 0);
-            assert!(Instant::now() < deadline, "fixture child did not exit");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let retire = || init_request(&root, vec![operator.clone()]);
+            let mut init = init_request(&root, vec![operator.clone(), hosted.clone()]);
+            init.value["config"]["extra"]["runtime_pruned_offers"] =
+                json!([admitted.id, second.id]);
+            init
+        };
         let failed = request(&mut coordinator, retire()).await;
         assert_eq!(failed["code"], "selection_unavailable");
         assert_eq!(failed["message"], "model offer is not available");
@@ -1517,7 +1553,7 @@ mod tests {
             other["data"]["terminal"]["output"]["text"],
             "operator unaffected"
         );
-        // ECHILD cannot confirm the original owner's close, so retries stay pending.
+        // Runtime still refuses close, so retries keep ownership pending.
         let retried = request(&mut coordinator, retire()).await;
         assert_eq!(retried["code"], "selection_unavailable");
         assert_eq!(retried["message"], "model offer is not available");
@@ -1541,6 +1577,13 @@ mod tests {
             request(&mut coordinator, history()).await["data"]["terminal"],
             terminal["data"]["terminal"]
         );
+        assert!(
+            std::fs::read_to_string(events.with_extension("release-refusals"))
+                .unwrap()
+                .lines()
+                .all(|reason| reason == "stop")
+        );
+        std::fs::remove_file(refusal).unwrap();
         coordinator.shutdown().await;
     }
 
@@ -4486,6 +4529,10 @@ mod tests {
                 enable_thinking: false,
             },
         };
+        let runtime_socket = std::env::var("ELASTOS_MODEL_EVAL_SOCKET")
+            .expect("set the admitted Runtime broker socket for this isolated evaluation offer");
+        let runtime_alias = std::env::var("ELASTOS_MODEL_EVAL_ALIAS")
+            .expect("set the Runtime-generated alias for this isolated evaluation offer");
         let mut provider = ProviderCoordinatorHandle::start();
         let init = provider
             .request(ProviderEnvelope {
@@ -4496,6 +4543,8 @@ mod tests {
                         "base_path": evaluation_root,
                         "extra": {
                             "provider_id": "model-provider",
+                            "runtime_local_sockets": {offer.id.clone(): runtime_socket},
+                            "runtime_local_aliases": {offer.id.clone(): runtime_alias},
                             "journal_dir": journal,
                             "offers": [offer.clone()],
                         }

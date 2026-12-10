@@ -31,11 +31,13 @@ impl TlsPaths {
 
 /// Load or create the TLS configuration.
 ///
-/// Returns an `axum_server::tls_rustls::RustlsConfig` ready to use.
-/// On first boot, generates a CA and leaf cert. On subsequent boots,
-/// reuses the CA and regenerates the leaf cert if IPs changed.
+/// Returns an `axum_server::tls_rustls::RustlsConfig` built with `provider`
+/// rather than the process-wide global default. On first boot, generates a CA
+/// and leaf cert. On subsequent boots, reuses the CA and regenerates the leaf
+/// cert if IPs changed.
 pub async fn load_or_create_tls_config(
     data_dir: &Path,
+    provider: std::sync::Arc<tokio_rustls::rustls::crypto::CryptoProvider>,
 ) -> anyhow::Result<axum_server::tls_rustls::RustlsConfig> {
     fs::create_dir_all(data_dir)?;
     let paths = TlsPaths::new(data_dir);
@@ -72,11 +74,33 @@ pub async fn load_or_create_tls_config(
         tracing::info!("Reusing existing TLS leaf certificate");
     }
 
-    // Build rustls config from PEM files
+    // Build rustls config from PEM files with the explicit provider.
+    let mut server_config = build_server_config(&paths.leaf_cert, &paths.leaf_key, provider)?;
+    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let config =
-        axum_server::tls_rustls::RustlsConfig::from_pem_file(&paths.leaf_cert, &paths.leaf_key)
-            .await?;
+        axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(server_config));
 
+    Ok(config)
+}
+
+fn build_server_config(
+    cert_path: &Path,
+    key_path: &Path,
+    provider: std::sync::Arc<tokio_rustls::rustls::crypto::CryptoProvider>,
+) -> anyhow::Result<tokio_rustls::rustls::ServerConfig> {
+    use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| anyhow::anyhow!("failed to read cert PEM {}: {e}", cert_path.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("failed to parse cert PEM: {e}"))?;
+    let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| anyhow::anyhow!("failed to read/parse key PEM {}: {e}", key_path.display()))?;
+
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
     Ok(config)
 }
 
@@ -296,119 +320,6 @@ pub fn regenerate_leaf(data_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// TLS-terminating reverse proxy.
-///
-/// Accepts HTTPS connections on `listen_port` and forwards plaintext TCP
-/// to `target_addr` (the VM's guest IP:port). This allows the browser to
-/// access the VM over HTTPS without the VM knowing about TLS.
-pub async fn start_tls_proxy(
-    listen_port: u16,
-    target_ip: &str,
-    target_port: u16,
-    cert_path: &Path,
-    key_path: &Path,
-) -> anyhow::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-    use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer};
-    use tokio_rustls::TlsAcceptor;
-
-    // PEM parsing stays within the active Rustls type stack. The wire format is
-    // identical PEM; the returned types are the same ones we previously
-    // constructed manually.
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
-        .map_err(|e| anyhow::anyhow!("failed to read cert PEM {}: {e}", cert_path.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("failed to parse cert PEM: {e}"))?;
-    let key: PrivatePkcs8KeyDer<'static> = PrivatePkcs8KeyDer::from_pem_file(key_path)
-        .map_err(|e| anyhow::anyhow!("failed to read/parse key PEM {}: {e}", key_path.display()))?;
-
-    let config = tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            certs,
-            tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(key),
-        )?;
-
-    let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
-    let listener = TcpListener::bind(format!("0.0.0.0:{}", listen_port)).await?;
-    let target_addr: std::net::SocketAddr = format!("{}:{}", target_ip, target_port).parse()?;
-
-    tracing::info!(
-        "TLS proxy started: https://0.0.0.0:{} -> {}:{}",
-        listen_port,
-        target_ip,
-        target_port
-    );
-
-    tokio::spawn(async move {
-        loop {
-            let (stream, peer) = match listener.accept().await {
-                Ok(conn) => conn,
-                Err(e) => {
-                    tracing::warn!("TLS proxy accept error: {}", e);
-                    continue;
-                }
-            };
-
-            let acceptor = acceptor.clone();
-            tokio::spawn(async move {
-                let tls_stream = match acceptor.accept(stream).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::debug!("TLS handshake failed from {}: {}", peer, e);
-                        return;
-                    }
-                };
-
-                let mut vm_stream = match TcpStream::connect(target_addr).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::debug!("Failed to connect to VM: {}", e);
-                        return;
-                    }
-                };
-
-                let (mut tls_read, mut tls_write) = tokio::io::split(tls_stream);
-                let (mut vm_read, mut vm_write) = vm_stream.split();
-
-                let c2v = async {
-                    let mut buf = [0u8; 8192];
-                    loop {
-                        let n = tls_read.read(&mut buf).await?;
-                        if n == 0 {
-                            break;
-                        }
-                        vm_write.write_all(&buf[..n]).await?;
-                    }
-                    vm_write.shutdown().await?;
-                    Ok::<_, std::io::Error>(())
-                };
-
-                let v2c = async {
-                    let mut buf = [0u8; 8192];
-                    loop {
-                        let n = vm_read.read(&mut buf).await?;
-                        if n == 0 {
-                            break;
-                        }
-                        tls_write.write_all(&buf[..n]).await?;
-                    }
-                    tls_write.shutdown().await?;
-                    Ok::<_, std::io::Error>(())
-                };
-
-                tokio::select! {
-                    r = c2v => { if let Err(e) = r { tracing::trace!("c2v: {}", e); } }
-                    r = v2c => { if let Err(e) = r { tracing::trace!("v2c: {}", e); } }
-                }
-            });
-        }
-    });
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,5 +376,31 @@ mod tests {
         // Should reuse same CA
         assert_eq!(pem1, pem2);
         assert_eq!(key1, key2);
+    }
+
+    #[tokio::test]
+    async fn test_load_or_create_tls_config_creates_then_reloads_same_cert() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = TlsPaths::new(dir.path());
+        let provider =
+            std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+
+        let _first = load_or_create_tls_config(dir.path(), std::sync::Arc::clone(&provider))
+            .await
+            .expect("create initial TLS config");
+        let ca_pem = fs::read_to_string(&paths.ca_cert).unwrap();
+        let ca_key = fs::read_to_string(&paths.ca_key).unwrap();
+        let leaf_pem = fs::read_to_string(&paths.leaf_cert).unwrap();
+        let leaf_key = fs::read_to_string(&paths.leaf_key).unwrap();
+        assert!(ca_pem.contains("BEGIN CERTIFICATE"));
+        assert_eq!(leaf_pem.matches("BEGIN CERTIFICATE").count(), 2);
+
+        let _reloaded = load_or_create_tls_config(dir.path(), provider)
+            .await
+            .expect("reload existing TLS config");
+        assert_eq!(fs::read_to_string(&paths.ca_cert).unwrap(), ca_pem);
+        assert_eq!(fs::read_to_string(&paths.ca_key).unwrap(), ca_key);
+        assert_eq!(fs::read_to_string(&paths.leaf_cert).unwrap(), leaf_pem);
+        assert_eq!(fs::read_to_string(&paths.leaf_key).unwrap(), leaf_key);
     }
 }

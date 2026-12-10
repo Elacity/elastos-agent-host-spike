@@ -159,14 +159,14 @@ fn places() -> Vec<Place> {
             "spawn",
             "spawn()".to_string(),
             1,
-            P2_2,
+            "signed installed-component start gate",
         ),
         place(
             "elastos-server/src/carrier_service.rs",
             "send_raw_blocking",
             "spawn()".to_string(),
             1,
-            P2_2,
+            "signed installed-component start gate",
         ),
         place(
             "elastos-runtime/src/provider/bridge.rs",
@@ -189,6 +189,15 @@ fn places() -> Vec<Place> {
             1,
             "B3 S10: admitted rights, checked root identity, bound executable",
         ),
+        // The macOS watcher re-execs the running elastos binary itself; the
+        // child runs only CheckedExecutable bytes under the admitted Seatbelt plan.
+        place(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "spawn()".to_string(),
+            1,
+            "self-pinned elastos watcher re-exec; no capsule bytes",
+        ),
         place(
             "elastos-runtime/src/provider/chain_resolver.rs",
             "restart_once",
@@ -201,7 +210,7 @@ fn places() -> Vec<Place> {
             "attach_std",
             "libc::fexecve".to_string(),
             1,
-            "P2-8 slice 2: held descriptor matched the signed release digest at start",
+            "held descriptor; signed release or explicit source Home dev image",
         ),
         place(
             "elastos-server/src/carrier.rs",
@@ -233,10 +242,10 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/update_controller/child.rs",
-            "spawn",
+            "spawn_inner",
             "spawn()".to_string(),
             1,
-            "owned update child process; outside capsule start",
+            "held signed executable and owned update child process",
         ),
         place(
             "elastos-server/src/api/gateway_home_terminal.rs",
@@ -308,10 +317,11 @@ fn places() -> Vec<Place> {
             1,
             "update version probe; outside capsule start",
         ),
-        // The load moved into load_microvm_capsule, which checks the entrypoint first.
+        // The load moved into load_serve_microvm (upstream 2.0.2's name), which
+        // checks the entrypoint first.
         place(
             "elastos-server/src/serve_cmd.rs",
-            "load_microvm_capsule",
+            "load_serve_microvm",
             label_of("provider", &load),
             1,
             "entrypoint file checked before MicroVM load; P2-2 authority pending",
@@ -348,7 +358,9 @@ fn places() -> Vec<Place> {
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
             spawn.clone(),
-            12,
+            // Upstream 2.0.2 removed the four legacy drm, rights, key and
+            // decrypt starts here.
+            8,
             P2_2,
         ),
         place(
@@ -400,23 +412,31 @@ fn places() -> Vec<Place> {
             1,
             "Wallet: admitted binary, OS gate, confined storage",
         ),
+        // Upstream 2.0.2 moved these starts to protected_content_runtime/custody.rs.
         place(
-            "elastos-server/src/protected_content_runtime.rs",
-            "register_inactive_custody_provider",
+            "elastos-server/src/protected_content_runtime/custody.rs",
+            "spawn_custody_provider",
             spawn.clone(),
             1,
             P2_2,
         ),
         place(
-            "elastos-server/src/protected_content_runtime.rs",
+            "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protect_provider",
             spawn.clone(),
             1,
             P2_2,
         ),
         place(
-            "elastos-server/src/protected_content_runtime.rs",
+            "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protected_content_decrypt_provider",
+            spawn.clone(),
+            1,
+            P2_2,
+        ),
+        place(
+            "elastos-server/src/public_ipfs_store.rs",
+            "launch_public_provider",
             spawn.clone(),
             1,
             P2_2,
@@ -597,7 +617,7 @@ fn census_preload_checks_run_before_their_loads() {
     let sources = production_sources();
     let required_orders = [(
         "elastos-server/src/serve_cmd.rs",
-        "load_microvm_capsule",
+        "load_serve_microvm",
         "check_entrypoint_file(",
         "provider.load",
     )];

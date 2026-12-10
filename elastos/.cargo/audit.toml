@@ -3,25 +3,39 @@
 # risk, and what removes it.
 [advisories]
 ignore = [
-  # Reviewed 2026-10-20. webpki-roots 0.26.11 (via ureq 2.12.1 in elastos and the
-  # availability, content-block-graph, exit and ipfs provider capsules) has no 0.26.x patch:
-  # it is a shim whose only item is `pub use parent::TLS_SERVER_ROOTS` from webpki-roots 1,
-  # which every lock now pins to the patched 1.0.10 (emSign ECC Root CA - G3 removed), and
-  # path checks run in rustls-webpki 0.103.16, which rejects the distrusted intermediates.
-  # Remove when ureq 2 leaves these locks (ureq 3 depends on webpki-roots 1 directly).
-  # The advisory does not reach this tree: ureq at elastos/capsules/shell/src/main.rs:280 loads webpki-roots 0.26.11, a re-export of the patched webpki-roots 1.0.10 named at elastos/Cargo.lock:6700.
-  # re-review by 2026-12-09 at the latest.
+  # Reviewed 2026-10-20; checked again for the v2.0.2 sync on 2026-12-01.
+  # webpki-roots 0.26.11 exports only `pub use parent::TLS_SERVER_ROOTS` from webpki-roots 1.
+  # ureq 2.12.1 pulls in the shim in elastos and the availability, content-block-graph,
+  # exit and ipfs provider locks. The workspace ureq consumer is shell's `fn agent`
+  # in elastos/capsules/shell/src/main.rs. tokio-tungstenite 0.24.0 pulls in the shim in
+  # elastos, object-provider and the archive-viewer, capsule-kit (v1), docs-viewer and
+  # photo-viewer host-test locks. Its default WebPKI connector uses the shim, while the
+  # WalletConnect relay supplies a Rustls connector that uses webpki-roots 1 directly.
+  # These are the only direct parents of the shim. The four host-test locks pin
+  # webpki-roots 1.0.12 and rustls-webpki 0.103.17. The other six pin webpki-roots
+  # 1.0.10 (see elastos/Cargo.lock:6798) and rustls-webpki 0.103.16. These versions
+  # omit emSign ECC Root CA - G3 and reject the distrusted intermediates.
+  # Remove when webpki-roots 0.26 leaves every tracked lock.
+  # Reviewed 2026-12-10 (checked ten locks, the cached re-export, and ureq and WebSocket TLS paths).
+  # re-review by 2027-01-08 at the latest.
   "RUSTSEC-2026-0381",
-  # Reviewed 2026-10-23 and 2026-11-25. crypto-bigint 0.5.5 still reaches signing code
-  # through elliptic-curve 0.13. k256 0.13.4 and p256 0.13.2 depend on elliptic-curve 0.13.8
-  # in these locks.
-  # The 0.5 line has no fix. Accepted: a timing side channel. The 23 Oct review already
-  # accepted that the zero-counting, division and Montgomery-multiplication counterparts in
-  # 0.5.5 are not proven constant-time, and already said that the subtraction branch, UintRef,
-  # BoxedMontyForm and ctutils items are not in 0.5.5. A 0.7 copy in these locks is 0.7.6, or
-  # 0.7.11 in the example host-test locks. That review named 0.7.6 as the fix. k256 0.14.0 and
-  # p256 0.14.0 (July 2026) are stable. Remove this entry when the upgrade of k256 and p256
-  # replaces 0.13 in these locks. That upgrade is a change of its own.
-  # re-review by 2026-12-09 at the latest.
+  # Reviewed 2026-10-23, 2026-11-23 (upstream) and 2026-11-25; checked again for the v2.0.2
+  # sync on 2026-12-01. crypto-bigint 0.5.5 reaches elliptic-curve 0.13.8 in every
+  # affected lock, including signing paths through k256 0.13.4 and p256 0.13.2.
+  # Both curves occur in elastos, the chain, custody, media, object, protected-content-decrypt,
+  # protected-content-protect and wallet provider locks, and the four host-test locks above.
+  # p256 alone occurs in did-provider, model-provider, docs-viewer/bundle-test, photo-viewer/bundle,
+  # and the agent-conformance, capsule-identity, plan-approval and wasm-capsule labs.
+  # k256 alone occurs in lab/third-party-standin. ecdsa 0.16.9 and, in the p256 locks,
+  # primeorder 0.13.6 also depend on elliptic-curve 0.13.8.
+  # The 0.5 line has no fix. Accepted: a timing side channel. The 23 Oct review accepted
+  # that the zero-counting, division and Montgomery-multiplication counterparts in 0.5.5
+  # lack constant-time proof. UintRef, BoxedMontyForm, ctutils and the advisory's specific
+  # subtraction branch are outside the 0.5.5 implementation.
+  # The separate patched 0.7 copies are 0.7.6 in elastos, custody, object,
+  # protected-content-decrypt and protected-content-protect and 0.7.11 in the four host-test
+  # locks. They do not replace the 0.5.5 copies. Remove when 0.5.5 leaves every tracked lock.
+  # Reviewed 2026-12-10 (checked all 0.5.5 and 0.7 pins, cached arithmetic, and reverse paths against the prior review tree).
+  # re-review by 2027-01-08 at the latest.
   "RUSTSEC-2026-0387",
 ]

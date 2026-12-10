@@ -2091,6 +2091,13 @@ fn turn_peer_policy(relay_host: &str) -> Result<String, String> {
     ))
 }
 
+fn require_absolute_turn_program(program: &Path) -> Result<(), String> {
+    if !program.is_absolute() {
+        return Err("ELASTOS_BROWSER_VM_TURN_PROGRAM must be an absolute executable path".into());
+    }
+    Ok(())
+}
+
 impl LaunchTurn {
     fn start(
         paths: &LaunchPaths,
@@ -2098,6 +2105,7 @@ impl LaunchTurn {
     ) -> Result<Self, LaunchTurnStartError> {
         let program = env_path("ELASTOS_BROWSER_VM_TURN_PROGRAM")
             .ok_or_else(|| "ELASTOS_BROWSER_VM_TURN_PROGRAM is required".to_string())?;
+        require_absolute_turn_program(&program)?;
         let metadata = fs::metadata(&program)
             .map_err(|err| format!("Browser VZ TURN program is unavailable: {err}"))?;
         if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
@@ -2499,6 +2507,7 @@ fn preflight_vz_launch(
     }
     let turn_program = env_path("ELASTOS_BROWSER_VM_TURN_PROGRAM")
         .ok_or_else(|| "ELASTOS_BROWSER_VM_TURN_PROGRAM is required".to_string())?;
+    require_absolute_turn_program(&turn_program)?;
     let turn_metadata = fs::metadata(&turn_program)
         .map_err(|err| format!("Browser VZ TURN program preflight failed: {err}"))?;
     if !turn_metadata.is_file() || turn_metadata.permissions().mode() & 0o111 == 0 {
@@ -3352,7 +3361,7 @@ fn prepare_launch_rootfs_overlay(paths: &LaunchPaths) -> Result<PreparedLaunchRo
         overlay: true,
     };
     recheck_verified_rootfs(paths)?;
-    linux::create_rootfs_overlay(&linux::crosvm_binary(), &paths.rootfs_path, &prepared.path)
+    linux::create_rootfs_overlay(&linux::crosvm_binary()?, &paths.rootfs_path, &prepared.path)
         .map_err(|error| format!("failed to prepare the Browser VM rootfs overlay: {error}"))?;
     Ok(prepared)
 }
@@ -3397,7 +3406,7 @@ const GUEST_SELKIES_START: &str = "/opt/elastos/bin/browser-vm-selkies-start";
 #[cfg(any(not(target_os = "linux"), test))]
 fn find_debugfs_bin() -> Result<PathBuf, String> {
     let explicit = std::env::var("ELASTOS_DEBUGFS_BIN").map_err(|_| {
-        "Set ELASTOS_DEBUGFS_BIN to the absolute debugfs install path from this Home's signed release".to_string()
+        "Set ELASTOS_DEBUGFS_BIN to the absolute debugfs install path from this Home's signed release. Close Home, run elastos setup to save ELASTOS_DEBUGFS_BIN as one absolute debugfs executable path, then start Home again".to_string()
     })?;
     debugfs_bin_at(Path::new(&explicit))
 }
@@ -3993,6 +4002,7 @@ fn browser_vm_manifest(memory_mib: u32, vcpu_count: u8) -> CapsuleManifest {
         model_content: None,
         agent: None,
         asks: Vec::new(),
+        access: None,
         signature: None,
     }
 }
@@ -8086,13 +8096,101 @@ mod tests {
     }
 
     #[test]
+    fn turn_program_requires_absolute_path() {
+        // Isolate cwd, environment and private stdin from the parallel test runner.
+        const CHILD: &str = "ELASTOS_TEST_TURN_ABSOLUTE_PATH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let program = root.path().join("turnserver");
+            fs::write(&program, "#!/bin/sh\nexit 17\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            let request = root.path().join("request");
+            fs::write(&request, b"{}").unwrap();
+            fs::set_permissions(&request, fs::Permissions::from_mode(0o600)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::turn_program_requires_absolute_path",
+                    "--nocapture",
+                ])
+                .current_dir(root.path())
+                .env_clear()
+                .env(CHILD, "1")
+                .env("PATH", root.path())
+                .stdin(File::open(request).unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let root = std::env::current_dir().unwrap();
+        fs::write(root.join("kernel"), b"fixture").unwrap();
+        fs::write(root.join("rootfs"), b"fixture").unwrap();
+        let paths = LaunchPaths {
+            verified_rootfs: None,
+            kernel_path: root.join("kernel"),
+            rootfs_path: root.join("rootfs"),
+            initramfs_path: None,
+            state_dir: root.join("state"),
+            rootfs_cache_dir: root.join("cache"),
+            session_dir: root.join("session"),
+            socket_dir: root.join("socket"),
+            control_socket_path: root.join("socket/control.sock"),
+            runtime_stream_path: root.join("runtime.sock"),
+            control_port: DEFAULT_CONTROL_PORT,
+            memory_mib: 2048,
+            vcpu_count: 2,
+        };
+        let transport = transport_fixture('a');
+        let expected = "ELASTOS_BROWSER_VM_TURN_PROGRAM must be an absolute executable path";
+        for value in ["turnserver", "./turnserver", "../turnserver"] {
+            std::env::set_var("ELASTOS_BROWSER_VM_TURN_PROGRAM", value);
+            assert_eq!(
+                require_absolute_turn_program(Path::new(value)).unwrap_err(),
+                expected
+            );
+            let error = match LaunchTurn::start(&paths, &transport) {
+                Ok(_) => panic!("relative TURN program started: {value}"),
+                Err(error) => error,
+            };
+            assert_eq!(error.message, expected, "LaunchTurn::start: {value}");
+            assert!(error.child_absent);
+            assert_eq!(
+                preflight_vz_launch(&paths, &transport, true).unwrap_err(),
+                expected,
+                "preflight_vz_launch: {value}"
+            );
+        }
+        assert!(require_absolute_turn_program(Path::new("/host/turnserver")).is_ok());
+        assert!(!paths.session_dir.exists());
+        assert!(!paths.socket_dir.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn crosvm_program_requires_absolute_path() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _restore = EnvVarRestore::capture("ELASTOS_BROWSER_VM_CROSVM_BIN");
+        std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", "crosvm");
+        assert!(linux::crosvm_binary().unwrap_err().contains("absolute"));
+        std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", "/host/crosvm");
+        assert_eq!(linux::crosvm_binary().unwrap(), Path::new("/host/crosvm"));
+    }
+
+    #[test]
     fn debugfs_requires_one_absolute_executable_file() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
         std::env::remove_var("ELASTOS_DEBUGFS_BIN");
         assert!(find_debugfs_bin()
             .unwrap_err()
-            .contains("Set ELASTOS_DEBUGFS_BIN"));
+            .contains("Close Home, run elastos setup to save ELASTOS_DEBUGFS_BIN"));
         std::env::set_var("ELASTOS_DEBUGFS_BIN", "debugfs");
         assert!(find_debugfs_bin().unwrap_err().contains("absolute"));
         let tmp = tempfile::tempdir().unwrap();
@@ -8275,6 +8373,32 @@ mod tests {
         assert_eq!(fs::read(&seed).unwrap(), b"immutable guest image");
     }
 
+    /// Linux stamps ctime from a coarse clock tick (about 1-4 ms), and the
+    /// seed identity detects a same-size rewrite in place by ctime. A real
+    /// later write lands in a later tick; wait until a probe on the same
+    /// filesystem gets one. The probe has no name, stays one byte, and the
+    /// wait gives up after 5 s.
+    fn wait_for_later_ctime(file: &Path) {
+        use std::os::unix::fs::FileExt as _;
+        let stamp = |meta: fs::Metadata| (meta.ctime(), meta.ctime_nsec());
+        let newest = stamp(fs::symlink_metadata(file).unwrap());
+        let dir = file.parent().expect("the file has a parent directory");
+        let probe = tempfile::tempfile_in(dir).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            probe.write_all_at(b"x", 0).unwrap();
+            if stamp(probe.metadata().unwrap()) > newest {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no ctime later than {newest:?} in {} within 5 s; did the clock step back?",
+                dir.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn launch_refuses_seed_changed_after_runtime_admission() {
         for setting in ["0", "1"] {
@@ -8313,6 +8437,7 @@ mod tests {
             };
             fs::create_dir_all(&paths.session_dir).unwrap();
 
+            wait_for_later_ctime(&seed);
             fs::write(&seed, vec![0x78; 64 * 1024]).unwrap();
             let error = prepare_launch_rootfs(&paths).unwrap_err();
             assert!(error.contains("changed after Runtime admission"), "{error}");

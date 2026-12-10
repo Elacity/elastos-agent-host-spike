@@ -970,6 +970,7 @@ async fn home_launch_refuses_a_tampered_gba_emulator_dependency_before_a_token()
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
         cache_dir: home.data.clone(),
         data_dir: home.data.clone(),

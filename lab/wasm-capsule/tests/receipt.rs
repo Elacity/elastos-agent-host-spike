@@ -34,7 +34,6 @@ fn the_receipt_names_the_exact_toolchain() {
 #[test]
 fn the_receipt_names_an_overridden_compiler() {
     use common::build::run_build_with_env;
-    use std::os::unix::fs::PermissionsExt;
 
     const MARKER: &str = "rustc 1.91.0 (wc001-override-marker)";
 
@@ -44,7 +43,7 @@ fn the_receipt_names_an_overridden_compiler() {
     // A stand-in rustc: report MARKER for --version, delegate all else (-vV,
     // --print sysroot, real compiles) to the true rustc so the build succeeds.
     let fake_rustc = tmp.path().join("fake-rustc");
-    std::fs::write(
+    common::build::write_executable(
         &fake_rustc,
         format!(
             "#!/usr/bin/env bash\n\
@@ -54,10 +53,7 @@ fn the_receipt_names_an_overridden_compiler() {
              fi\n\
              exec rustc \"$@\"\n"
         ),
-    )
-    .expect("write fake rustc");
-    std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod fake rustc");
+    );
 
     let out = tmp.path().join("out");
     run_build_with_env(

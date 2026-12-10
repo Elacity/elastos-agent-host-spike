@@ -59,6 +59,7 @@ pub(crate) const COMMANDS: &[HostCommand] = &[
         expression: "Command::new(sandbox)",
         // The outer /usr/bin/bwrap is fixed, but /backend is an unchecked
         // vhost-device-vsock release payload. This is an unchecked loader.
+        // bwrap executes the backend; its digest is still owed by slice 4.
         os_path: "",
     },
     HostCommand {
