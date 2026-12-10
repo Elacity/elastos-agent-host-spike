@@ -546,3 +546,43 @@ test("a composer keeps a failed draft, bounds bytes, and discards another sign-i
   paint(2, () => true);
   assert.equal(editor().value, "");
 });
+
+for (const scope of ["same app and sign-in", "another app", "another sign-in"]) {
+  test(`after two failed polls, Home restores the draft only for the same app and sign-in (${scope})`, async () => {
+    const panel = root();
+    panel.dataset.app = "notes";
+    let hidden = true;
+    let authority = 1;
+    let tick;
+    let reads = 0;
+    const editor = () => panel.children[1].children[0].children[0].children[0];
+    startHomeFrame(panel, async () => {
+      reads += 1;
+      if (reads === 2 || reads === 3) throw new Error("down");
+      return {
+        revision: 1,
+        nodes: [{ kind: "composer", action: "save", spans: [], disabled: false }],
+      };
+    }, 2000, {
+      hidden: () => hidden,
+      setInterval(callback) { tick = callback; },
+      checkAuthority() {
+        const initial = authority;
+        return () => authority === initial;
+      },
+      submit: async () => {},
+    });
+    hidden = false;
+    await tick();
+    editor().value = "keep this draft";
+    editor().oninput();
+    await tick();
+    assert.equal(editor().value, "keep this draft");
+    await tick();
+    assert.equal(panel.hidden, "");
+    if (scope === "another app") panel.dataset.app = "other";
+    if (scope === "another sign-in") authority += 1;
+    await tick();
+    assert.equal(editor().value, scope === "same app and sign-in" ? "keep this draft" : "");
+  });
+}

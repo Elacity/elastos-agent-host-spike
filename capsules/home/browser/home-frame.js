@@ -5,6 +5,7 @@
 
 // What each panel last painted, and the picture URLs that paint showed.
 const painted = new WeakMap();
+const unavailableFrame = { nodes: [] };
 
 export function paintFrame(root, frame, readImage, press, authorized, submit) {
   const doc = root.ownerDocument;
@@ -13,16 +14,24 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
   // The same document from the same app is not painted again, so focus and
   // a screen reader's place stay where they were.
   const revision = frame?.revision;
-  const seen = JSON.stringify([app, revision, nodes]);
+  const unavailable = frame === unavailableFrame;
+  const seen = JSON.stringify([app, revision, nodes, unavailable]);
   const last = painted.get(root);
   if (last && last.seen === seen && (!last.authorized || last.authorized())) return;
   if (last) for (const url of last.urls) forgetUrl(url);
   const urls = [];
-  const drafts = new Map();
   const previousDrafts = last?.app === app && (!last.authorized || last.authorized())
     ? last.drafts : null;
-  const focus = previousDrafts && Array.from(previousDrafts).find(([, draft]) =>
-    draft.editor === doc.activeElement);
+  // A failed read hides the panel but does not replace the app's document.
+  const drafts = new Map(unavailable ? previousDrafts : null);
+  if (unavailable) {
+    for (const draft of drafts.values()) {
+      draft.editor = null;
+      draft.refresh = () => {};
+    }
+  }
+  const focus = !unavailable && previousDrafts && Array.from(previousDrafts).find(([, draft]) =>
+    draft.editor && draft.editor === doc.activeElement);
   const selection = focus && [doc.activeElement.selectionStart, doc.activeElement.selectionEnd];
   const paint = { seen, urls, authorized, app, drafts };
   painted.set(root, paint);
@@ -307,7 +316,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       paintFrame(root, frame, options.readImage, options.press, authorized, options.submit);
     } catch {
       failures += 1;
-      if (failures >= 2) paintFrame(root, { nodes: [] }, options.readImage);
+      if (failures >= 2) paintFrame(root, unavailableFrame, options.readImage, undefined, authorized);
     } finally {
       clearDeadline(timer);
       busy = false;

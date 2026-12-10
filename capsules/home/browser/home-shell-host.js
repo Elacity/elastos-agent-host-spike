@@ -27,7 +27,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-submit-1";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-submit-2";
 import {
   addAccountPasskey,
   bindHomeUnlock,
