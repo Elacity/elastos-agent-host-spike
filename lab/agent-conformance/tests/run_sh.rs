@@ -654,6 +654,7 @@ fn run_sh_prints_failed_probe_child_stderr() {
     let body = "\
 hidden-child-output: do not print this
 SKIPPED sample_probe: probe build failed before launch: exit status: 101
+NOT_APPLICABLE sample: Darwin-only operator fixture
 error: missing wasm32-unknown-unknown
 probe build stderr: error: missing wasm32-unknown-unknown
 probe build stderr: note: second line
@@ -669,6 +670,7 @@ probe clean stdout: removed
     let lines: Vec<&str> = stdout.lines().collect();
     for kept in [
         "SKIPPED sample_probe: probe build failed before launch: exit status: 101",
+        "NOT_APPLICABLE sample: Darwin-only operator fixture",
         "probe build stderr: error: missing wasm32-unknown-unknown",
         "probe build stderr: note: second line",
         "probe clean stderr: cargo clean: package missing",

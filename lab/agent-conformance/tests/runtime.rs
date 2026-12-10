@@ -21,7 +21,11 @@ fn not_applicable_refuses_and_names_the_reason() {
         .args([
             "--exact",
             "not_applicable_refuses_and_names_the_reason",
-            "--nocapture",
+            "--format",
+            "pretty",
+            "--color",
+            "never",
+            "--show-output",
             "--test-threads=1",
         ])
         .env("AC_NOT_APPLICABLE_CHILD", "1")
@@ -36,19 +40,25 @@ fn not_applicable_refuses_and_names_the_reason() {
         !output.status.success(),
         "not_applicable must refuse; output {combined}"
     );
+    let stdout = String::from_utf8(output.stdout).expect("libtest stdout must be UTF-8");
+    let (table, passed) = agent_conformance::report::table(
+        "not_applicable_refuses_and_names_the_reason: test\n",
+        &stdout,
+        output.status.success(),
+        Some(""),
+    );
+    assert!(!passed, "not applicable must not pass the suite: {table}");
+    assert!(
+        table.lines().any(|line| line
+            == "not_applicable_refuses_and_names_the_reason | NOT_APPLICABLE (Darwin-only operator fixture)"),
+        "{table}"
+    );
     let marker =
         "NOT_APPLICABLE not_applicable_refuses_and_names_the_reason: Darwin-only operator fixture";
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(|line| {
-                line.strip_prefix("test not_applicable_refuses_and_names_the_reason ... ")
-                    .unwrap_or(line)
-            })
-            .filter(|line| *line == marker)
-            .count(),
+        stdout.lines().filter(|line| *line == marker).count(),
         1,
-        "the marker must be the one line Cargo grades; output {combined}"
+        "the marker must be a standalone line; output {combined}"
     );
     assert!(
         combined.contains("operator fixture is not applicable on this platform"),
