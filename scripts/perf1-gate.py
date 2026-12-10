@@ -12,11 +12,18 @@ BUDGETS = Path(__file__).resolve().with_name("perf1-budgets.json")
 TIMING = ("home_ready_s", "app_launch_to_result_s", "home_start_to_result_s")
 DISK = ("post_use_non_fixture_allocated_bytes", "fixture_delta_allocated_bytes")
 PROCESS = dict(zip(("peak_rss", "idle_median_rss"), baseline.RSS_TOTALS))
-IDENTITY = ("lane", "host", "installed", "cache")
+IDENTITY = ("lane", "host", "installed", "cache", "provider_coverage")
+
+
+def reject_json_constant(_constant):
+    raise ValueError("non-finite JSON constant")
 
 
 def read(path):
-    return baseline.trial.obj(path.read_bytes())
+    value = json.loads(path.read_bytes(), parse_constant=reject_json_constant)
+    if not isinstance(value, dict):
+        raise ValueError("expected an object")
+    return value
 
 
 def policy():
@@ -26,6 +33,7 @@ def policy():
             type(rules["trials_per_batch"]) is int and rules["trials_per_batch"] >= 3 and
             rules["trials_per_batch"] % 2 == 1 and
             type(rules["margin_percent"]) is int and 0 < rules["margin_percent"] < 100 and
+            isinstance(rules["limits"], dict) and
             set(rules["limits"]) == set((*TIMING, *baseline.RSS_TOTALS, *DISK)) and
             all(type(v) is int and v > 0 for v in rules["limits"].values()),
             "invalid_budget_policy")
@@ -119,8 +127,8 @@ def main(argv=None):
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Use the slice 2 runner to collect five installed app trials. Pass its
 baseline.json and trial-*.json files as shown below. Receipts must match
-the baseline build, host, fixture and cache mode. The baseline identifies
-what was measured. The budget file sets the limits.
+the baseline build, host, fixture, cache mode and provider coverage.
+The baseline identifies what was measured. The budget file sets the limits.
 
   python3 -B scripts/perf1-gate.py batch/baseline.json batch/trial-*.json
 
@@ -137,12 +145,12 @@ Report-only mode prints the verdict and returns zero. After the lab
 records and reviews a passing installed batch on the 2 GiB Linux aarch64
 NAS, review the ceilings with at least 25% headroom where the device
 allows it. Then change mode to enforce in perf1-budgets.json. Under
-enforcement only the reference lane returns 1 on a failed or unconfirmed
-verdict. Comparison lanes still report and return zero.
+enforcement the reference lane and unknown lanes return 1 on a failed
+or unconfirmed verdict. Comparison lanes still report and return zero.
 """)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("receipts", type=Path, nargs="+")
-    parser.add_argument("--retry", type=Path, nargs="+")
+    parser.add_argument("--retry", type=Path, nargs="+", action="append")
     args = parser.parse_args(argv)
     try:
         rules = policy()
@@ -151,9 +159,11 @@ verdict. Comparison lanes still report and return zero.
     lane = None
     try:
         reference = read(args.baseline)
-        lane = reference.get("lane")
+        if isinstance(reference.get("lane"), str):
+            lane = reference["lane"]
+        require(not args.retry or len(args.retry) == 1, "unexpected_retry_batch")
         report = evaluate(reference, [read(path) for path in args.receipts], rules,
-                          [read(path) for path in args.retry] if args.retry else None)
+                          [read(path) for path in args.retry[0]] if args.retry else None)
     except baseline.Failure as exc:
         report = dict(state="fail", failures=[str(exc)])
     except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
