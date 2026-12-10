@@ -640,7 +640,10 @@ async fn community_core_real_more_than_120_rebuilds_release_owned_resources() {
     // The rebuild loop and the socket bound run in a child that has only
     // this test, so the count is the sockets this fixture's process owns.
     if std::env::var_os(COMMUNITY_CORE_OWNED_SOCKETS).is_none() {
-        run_owned_socket_measurement();
+        run_owned_socket_test(
+            "community_core_real_more_than_120_rebuilds_release_owned_resources",
+            matches!(std::env::consts::OS, "linux" | "macos"),
+        );
         return;
     }
     let f = Fixture::start().await;
@@ -875,11 +878,8 @@ async fn community_core_real_log_rate_keeps_the_reason_without_private_text() {
     assert!(logs.lines().all(|line| line.len() < 256));
 }
 
-fn run_owned_socket_measurement() {
-    let test = format!(
-        "{}::community_core_real_more_than_120_rebuilds_release_owned_resources",
-        module_path!().split_once("::").unwrap().1
-    );
+fn run_owned_socket_test(name: &str, need_measure: bool) {
+    let test = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .env(COMMUNITY_CORE_OWNED_SOCKETS, "1")
         .args(["--exact", test.as_str(), "--nocapture", "--test-threads=1"])
@@ -896,7 +896,6 @@ fn run_owned_socket_measurement() {
     if let Some(line) = measured {
         println!("{line}");
     }
-    let need_measure = matches!(std::env::consts::OS, "linux" | "macos");
     assert!(
         output.status.success() && passed && (!need_measure || measured.is_some()),
         "owned-socket child {test} failed: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -935,6 +934,21 @@ fn assert_owned_socket_growth(before: Option<usize>, after: Option<usize>) {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn community_core_socket_count_tracks_one_open_socket() {
+    if std::env::var_os(COMMUNITY_CORE_OWNED_SOCKETS).is_none() {
+        run_owned_socket_test("community_core_socket_count_tracks_one_open_socket", false);
+        return;
+    }
+
+    let before = host_open_socket_count().expect("read the child process's socket count");
+    let socket = std::os::unix::net::UnixDatagram::unbound().unwrap();
+    assert_eq!(host_open_socket_count(), Some(before + 1));
+    drop(socket);
+    assert_eq!(host_open_socket_count(), Some(before));
+}
+
 fn open_socket_count(platform: &str) -> Option<usize> {
     if platform != std::env::consts::OS {
         return None;
@@ -955,19 +969,31 @@ fn host_open_socket_count() -> Option<usize> {
 
 #[cfg(target_os = "macos")]
 fn host_open_socket_count() -> Option<usize> {
-    use std::os::unix::fs::FileTypeExt;
-    let mut count = 0usize;
-    let mut saw_fd = false;
-    for entry in std::fs::read_dir("/dev/fd").ok()?.flatten() {
-        saw_fd = true;
-        if entry
-            .metadata()
-            .is_ok_and(|meta| meta.file_type().is_socket())
-        {
+    let mut count = 0;
+    for entry in std::fs::read_dir("/dev/fd").ok()? {
+        let fd = entry
+            .ok()?
+            .file_name()
+            .to_str()?
+            .parse::<libc::c_int>()
+            .ok()?;
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fstat takes a descriptor number and a writable stat buffer.
+        let result = unsafe { libc::fstat(fd, stat.as_mut_ptr()) };
+        if result != 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF) {
+                // A descriptor can close between enumeration and inspection.
+                continue;
+            }
+            return None;
+        }
+        // SAFETY: a successful fstat initialized the buffer.
+        let mode = unsafe { stat.assume_init() }.st_mode;
+        if mode & libc::S_IFMT == libc::S_IFSOCK {
             count += 1;
         }
     }
-    saw_fd.then_some(count)
+    Some(count)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
