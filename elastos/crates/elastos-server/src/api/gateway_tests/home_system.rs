@@ -18780,7 +18780,8 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         crate::installed_release::tests::Fixture::new()
     };
     let state = test_state(&fixture.data);
-    fixture.bind_components();
+    // Documents is installed locally below, not shipped by this release.
+    fixture.bind_components_with_records(true);
     let dir = fixture.data.as_path();
     let child_data_dir = crate::runtime_control::managed_home_child_data_dir(dir);
     std::fs::create_dir_all(&child_data_dir).unwrap();
