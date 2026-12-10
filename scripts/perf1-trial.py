@@ -915,13 +915,14 @@ def measure(args, root, pin, receipt):
             time.sleep(min(POLL, max(0, idle_end - time.monotonic())))
         with guard:
             rows = census.snapshot()
-            provider_census_s = round(time.monotonic() - started, 6)
-            final_rows = tracker.sample(rows, provider_census_s, "idle", census.tagged)
+            census_s = round(time.monotonic() - started, 6)
+            final_rows = tracker.sample(rows, census_s, "idle", census.tagged)
             coords = obj((data / "gateway-runtime-coords.json").read_bytes())
             require(host_pid in final_rows and final_rows[host_pid].birth == host_birth and
                     (coords.get("pid"), coords.get("process_start"), coords.get("generation")) ==
                     (host_pid, host_birth, generation), "home_generation_changed_during_trial")
             idle_end_processes = {(pid, p.birth) for pid, p in final_rows.items()}
+            provider_census_s = census_s
             phase = "post_use"
         attribute_executables(tracker, guard, data, root,
                               receipt["installed"]["components_manifest"], platform.machine())
@@ -995,9 +996,10 @@ def measure(args, root, pin, receipt):
                 if controller and identity == (controller.pid, born):
                     series["role"] = "home_controller"
             try:
-                receipt["startup"] = startup_evidence(
-                    data, receipt["rss"], receipt.get("installed", {}).get("components_manifest", {}),
-                    platform.machine(), idle_end_processes, provider_census_s)
+                if provider_census_s is not None:
+                    receipt["startup"] = startup_evidence(
+                        data, receipt["rss"], receipt["installed"]["components_manifest"],
+                        platform.machine(), idle_end_processes, provider_census_s)
             finally:
                 for sig, handler in handlers.items():
                     signal.signal(sig, handler)

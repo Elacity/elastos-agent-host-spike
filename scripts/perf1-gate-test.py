@@ -285,14 +285,33 @@ class GateTest(unittest.TestCase):
                                 self.assertEqual(report["state"], "fail")
                                 self.assertEqual(report["failures"], [reason])
 
-    def test_failed_trial_preserves_named_provider_failure(self):
+    def test_pre_census_failure_preserves_trial_reason(self):
+        for failure in ("install_failed", "home_ready_timeout", "app_result_timeout",
+                        "controller_exited_during_idle", "home_generation_changed_during_trial"):
+            with self.subTest(failure=failure):
+                row = self.rows[0]
+                row.update(status="failed", failure=failure)
+                # Older producers emitted failed starts with no census.
+                row["startup"]["provider_census_s"] = (
+                    32 if failure == "home_generation_changed_during_trial" else None)
+                row["startup"]["provider_results"]["chain-provider"] = dict(
+                    state="failed", reason="no_confirmed_process_at_idle_end")
+                with self.assertRaisesRegex(gate.baseline.Failure, f"^failed_trial: {failure}$"):
+                    self.check()
+
+    def test_post_census_failure_preserves_both_causes(self):
         row = self.rows[0]
-        row.update(status="failed", failure="app_result_timeout")
-        row["startup"]["provider_results"]["chain-provider"] = dict(
-            state="failed", reason="process_exited_before_idle_end")
-        with self.assertRaisesRegex(gate.baseline.Failure,
-                "^provider_start_failed: chain-provider: process_exited_before_idle_end$"):
-            self.check()
+        row.update(status="failed", failure="trial_root_cleanup_failed")
+        for state, provider_failure in (
+                ("failed", "provider_start_failed: chain-provider: process_exited_before_idle_end"),
+                ("unknown", "unknown_provider_state: chain-provider")):
+            with self.subTest(state=state):
+                row["startup"]["provider_results"]["chain-provider"] = dict(
+                    state=state, reason="process_exited_before_idle_end")
+                with self.assertRaises(gate.baseline.Failure) as error:
+                    self.check()
+                self.assertEqual(str(error.exception),
+                                 f"failed_trial: trial_root_cleanup_failed ({provider_failure})")
 
     def test_only_confirmed_provider_processes_are_budgeted(self):
         for role in ("localhost-provider", "browser-local-exit"):

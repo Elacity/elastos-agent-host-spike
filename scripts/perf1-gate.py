@@ -55,14 +55,21 @@ def app_identity(batch):
 def measure(reference, rows, rules, seen):
     for row in rows:
         if row.get("status") != "passed":
-            # A trial can fail after it records a provider census. Retain
-            # the named start verdict when that evidence is available.
+            failure = row.get("failure") or "unknown_failure"
+            reason = f"failed_trial: {failure}"
             startup = row.get("startup")
-            results = startup.get("provider_results") if isinstance(startup, dict) else None
-            if isinstance(results, dict):
-                for role, result in sorted(results.items()):
-                    baseline.provider_state(role, result)
-            raise baseline.Failure(f"failed_trial: {row.get('failure') or 'unknown_failure'}")
+            # Old receipts could record a census time before checking Home's
+            # generation. That failure invalidates the census as well.
+            if (failure != "home_generation_changed_during_trial" and
+                    isinstance(startup, dict) and baseline.number(startup.get("provider_census_s"))):
+                results = startup.get("provider_results")
+                if isinstance(results, dict):
+                    try:
+                        for role, result in sorted(results.items()):
+                            baseline.provider_state(role, result)
+                    except baseline.Failure as exc:
+                        raise baseline.Failure(f"{reason} ({exc})") from None
+            raise baseline.Failure(reason)
         require(not any(row.get(key) for key in
                         ("cleanup_failure", "fixture_cleanup_failure", "private_root_retained")),
                 "trial_cleanup_failed")

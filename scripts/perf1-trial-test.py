@@ -218,6 +218,21 @@ class TrialFailures(unittest.TestCase):
         tracker.sample({42: trial.Process(1, 42, "born", 9, None, "")}, 2, "idle")
         self.assertEqual(tracker.series[(42, "born")]["_executable"], "/bin/provider")
 
+    def test_install_failure_does_not_publish_provider_results(self):
+        receipt = {"host": {}}
+        with ExitStack() as stack:
+            census = stack.enter_context(patch.object(trial, "Census")).return_value
+            census.snapshot.return_value = {trial.os.getpid(): None}
+            stack.enter_context(patch.object(trial.threading, "Thread"))
+            stack.enter_context(patch.object(trial.shutil, "disk_usage")).return_value.free = trial.RESERVE
+            stack.enter_context(patch.object(trial, "mem_bytes", return_value=0))
+            stack.enter_context(patch.object(trial, "filesystem_type", return_value="fixture"))
+            stack.enter_context(patch.object(trial, "stop"))
+            stack.enter_context(patch.object(trial, "install", side_effect=trial.Failure("install_failed")))
+            with self.assertRaisesRegex(trial.Failure, "^install_failed$"):
+                trial.measure(None, Path.cwd(), {"space_bytes": 0}, receipt)
+        self.assertNotIn("startup", receipt)
+
     def test_provider_exit_after_spawn(self):
         with tempfile.TemporaryDirectory() as folder, \
                 subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE,
