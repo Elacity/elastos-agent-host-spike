@@ -305,8 +305,11 @@ impl VerifiedExecutable {
                 let path = std::ffi::CString::new(self.exec_path.as_os_str().as_bytes())?;
                 let file = file.try_clone()?;
                 let expected = expected.clone();
+                let mut digest = [0u8; 32];
+                hex::decode_to_slice(&self.content_sha256, &mut digest)?;
                 unsafe {
                     command.pre_exec(move || {
+                        check_launch_digest(file.as_raw_fd(), expected.size(), &digest)?;
                         let mut held = std::mem::MaybeUninit::uninit();
                         let mut named = std::mem::MaybeUninit::uninit();
                         if libc::fstat(file.as_raw_fd(), held.as_mut_ptr()) != 0
@@ -319,6 +322,9 @@ impl VerifiedExecutable {
                         {
                             return Err(std::io::Error::from_raw_os_error(libc::EACCES));
                         }
+                        // Darwin exec still resolves the path after this hook.
+                        // Another process with the same UID can change the file
+                        // or path between the last check and kernel lookup.
                         Ok(())
                     });
                 }
@@ -361,6 +367,37 @@ fn check_held_path(path: &Path, file: &File, expected: &fs::Metadata) -> Result<
             && matches(&fs::symlink_metadata(path)?, expected),
         "verified executable identity changed"
     );
+    Ok(())
+}
+
+// Called after fork. Use stack buffers and positional reads so the child
+// neither allocates nor changes the parent file description's read offset.
+#[cfg(target_os = "macos")]
+fn check_launch_digest(fd: libc::c_int, size: u64, expected: &[u8; 32]) -> std::io::Result<()> {
+    let mut hash = sha2::Sha256::new();
+    let mut buffer = [0u8; 8192];
+    let mut offset = 0;
+    while offset < size {
+        let len = (size - offset).min(buffer.len() as u64) as usize;
+        let count =
+            unsafe { libc::pread(fd, buffer.as_mut_ptr().cast(), len, offset as libc::off_t) };
+        if count < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(error);
+        }
+        if count == 0 {
+            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        }
+        hash.update(&buffer[..count as usize]);
+        offset += count as u64;
+    }
+    let actual: [u8; 32] = hash.finalize().into();
+    if actual != *expected {
+        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+    }
     Ok(())
 }
 
@@ -542,6 +579,42 @@ mod tests {
                 Some(libc::EACCES)
             );
         }
+    }
+
+    #[test]
+    fn launch_digest_recheck_rejects_changed_contents() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+
+        let file = tempfile::tempfile().unwrap();
+        file.write_at(b"first", 0).unwrap();
+        let digest: [u8; 32] = sha2::Sha256::digest(b"first").into();
+        check_launch_digest(file.as_raw_fd(), 5, &digest).unwrap();
+        file.write_at(b"later", 0).unwrap();
+        assert_eq!(
+            check_launch_digest(file.as_raw_fd(), 5, &digest)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EACCES)
+        );
+    }
+
+    #[test]
+    fn checked_rollback_refuses_an_edit_after_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime");
+        let original = b"#!/bin/sh\n# first\nexit 0\n";
+        fs::write(&path, original).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(original)));
+        let held = VerifiedExecutable::prepare_in_place(&path, &checksum).unwrap();
+        let mut command = std::process::Command::new(held.exec_path());
+        held.attach_std(&mut command, false).unwrap();
+        fs::write(&path, b"#!/bin/sh\n# later\nexit 0\n").unwrap();
+        assert_eq!(
+            command.status().unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
     }
 
     #[test]
