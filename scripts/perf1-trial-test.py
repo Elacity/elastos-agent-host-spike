@@ -7,6 +7,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
@@ -165,9 +166,10 @@ class TrialFailures(unittest.TestCase):
                 birth.assert_called_once_with(42)
 
     def test_macos_census_attributes_long_checked_provider_path(self):
-        with (tempfile.TemporaryDirectory() as folder,
-              patch.object(trial.sys, "platform", "darwin"),
-              patch.object(trial.ctypes, "CDLL")):
+        with ExitStack() as stack:
+            folder = stack.enter_context(tempfile.TemporaryDirectory())
+            stack.enter_context(patch.object(trial.sys, "platform", "darwin"))
+            stack.enter_context(patch.object(trial.ctypes, "CDLL"))
             root = Path(folder).resolve()
             data = root / ("long-trial-" * 12) / "Library/Application Support/elastos"
             executable = data / "provider-copies/elastos-provider-fixture/provider"
@@ -181,9 +183,9 @@ class TrialFailures(unittest.TestCase):
             def ps(cmd, **kwargs):
                 return line if "-ww" in cmd else line[:79]
 
-            with (patch.object(census, "birth", return_value="born"),
-                  patch.object(trial.subprocess, "check_output", side_effect=ps)):
-                rows = census.snapshot()
+            with patch.object(census, "birth", return_value="born"):
+                with patch.object(trial.subprocess, "check_output", side_effect=ps):
+                    rows = census.snapshot()
             tracker = trial.Processes()
             tracker.roots[42] = "born"
             tracker.sample(rows, 1, "idle")
@@ -202,11 +204,19 @@ class TrialFailures(unittest.TestCase):
             boot_id = proc / "boot_id"
             boot_id.write_text("boot")
             paths = {"/proc": proc, "/proc/sys/kernel/random/boot_id": boot_id}
-            with (patch.object(trial, "Path", side_effect=paths.__getitem__),
-                  patch.object(trial.sys, "platform", "linux")):
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(trial, "Path", side_effect=paths.__getitem__))
+                stack.enter_context(patch.object(trial.sys, "platform", "linux"))
                 census = trial.Census()
-                with patch.object(census, "linux_stat", return_value=proc_fields):
-                    self.assertEqual(census.snapshot()[42].name, str(executable))
+                stack.enter_context(patch.object(census, "linux_stat", return_value=proc_fields))
+                self.assertEqual(census.snapshot()[42].name, str(executable))
+
+    def test_missing_executable_sample_keeps_last_known_path(self):
+        tracker = trial.Processes()
+        tracker.roots[42] = "born"
+        tracker.sample({42: trial.Process(1, 42, "born", 9, None, "/bin/provider")}, 1, "idle")
+        tracker.sample({42: trial.Process(1, 42, "born", 9, None, "")}, 2, "idle")
+        self.assertEqual(tracker.series[(42, "born")]["_executable"], "/bin/provider")
 
     def test_provider_exit_after_spawn(self):
         with tempfile.TemporaryDirectory() as folder, \

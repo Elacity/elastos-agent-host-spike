@@ -27,9 +27,9 @@ HASHES = dict.fromkeys(("source_commit", "source_tree"), 40) | dict.fromkeys(
     ("binary_sha256", "release_sha256", "head_sha256", "components_sha256",
      "capsule_tree_sha256"), 64)
 PIN_FIELDS = ("version", *(key for key in HASHES if key != "head_sha256"))
-CATEGORIES = ("runtime_controller", "providers", "capsules", "caches", "other_state")
+CATEGORIES = trial.CATEGORIES
 SIZES = ("allocated", "logical")
-DELTA_BASIS = "post-use minus setup; includes Home startup"
+DELTA_BASIS = trial.DELTA_BASIS
 TIMINGS = ("controller_marker_s", "first_delivery_s", "home_ready_s",
            "app_launch_to_result_s", "home_start_to_result_s")
 RSS_TOTALS = ("peak_simultaneous_rss", "idle_median_simultaneous_rss")

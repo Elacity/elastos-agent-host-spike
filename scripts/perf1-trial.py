@@ -30,6 +30,8 @@ if os.name == "posix":
     import fcntl
 
 PORT = 8090
+CATEGORIES = ("runtime_controller", "providers", "capsules", "caches", "other_state")
+DELTA_BASIS = "post-use minus setup; includes Home startup"
 POLL = 0.1
 IDLE = 30
 RESERVE = 2 * 1024**3
@@ -283,7 +285,8 @@ class Processes:
             name = Path(p.name).name
             if name and name not in series["names"]:
                 series["names"].append(name)
-            series["_executable"] = p.name
+            if p.name:
+                series["_executable"] = p.name
             series["samples"].append([elapsed, phase, p.rss, p.hwm])
         return owned
 
@@ -475,8 +478,7 @@ def filesystem_type(root):
 
 
 def disk_usage(root):
-    totals = {name: {"allocated": 0, "logical": 0} for name in
-              ("runtime_controller", "providers", "capsules", "caches", "other_state")}
+    totals = {name: {"allocated": 0, "logical": 0} for name in CATEGORIES}
     seen = set()
     for path in sorted(root.rglob("*")):
         try:
@@ -747,7 +749,7 @@ def measure(args, root, pin, receipt):
     owned = {}
     phase = "prepare"
     started = None
-    controller = born = trust = generation = host_pid = None
+    controller = born = trust = generation = host_pid = host_birth = None
     delivery_time = None
     previous = None
     idle_end_processes = set()
@@ -927,7 +929,7 @@ def measure(args, root, pin, receipt):
         if args.mode == "app":
             # This includes Home startup and idle growth. Slice 2 can
             # subtract the matched idle lane to isolate first app use.
-            receipt["disk"]["app_delta_basis"] = "post-use minus setup; includes Home startup"
+            receipt["disk"]["app_delta_basis"] = DELTA_BASIS
             receipt["disk"]["app_delta_by_category"] = {
                 name: {key: receipt["disk"]["use"][name][key] -
                        receipt["disk"]["setup"][name][key] for key in sizes}
@@ -987,9 +989,10 @@ def measure(args, root, pin, receipt):
             receipt["rss"] = tracker.report()
             for series in receipt["rss"]["processes"]:
                 series.pop("_executable", None)
-                if series["pid"] == host_pid:
+                identity = series["pid"], series["start_identity"]
+                if identity == (host_pid, host_birth):
                     series["role"] = "home_host_including_carrier"
-                if controller and series["pid"] == controller.pid:
+                if controller and identity == (controller.pid, born):
                     series["role"] = "home_controller"
             try:
                 receipt["startup"] = startup_evidence(
