@@ -317,6 +317,39 @@ pub(crate) fn installed_archive_component(
 }
 
 #[cfg(unix)]
+struct ArchiveHashReader<R> {
+    inner: R,
+    hash: sha2::Sha256,
+    unixfs: Option<crate::content::FileCidReducer>,
+}
+
+#[cfg(unix)]
+impl<R> ArchiveHashReader<R> {
+    fn new(inner: R, cid: &cid::Cid) -> Self {
+        Self {
+            inner,
+            hash: sha2::Sha256::default(),
+            // Use the same Kubo importer as Carrier, with the leaf profile
+            // selected by the requested CID. Raw CIDs use the archive SHA-256.
+            unixfs: (cid.codec() == 0x70).then(|| crate::content::FileCidReducer::new(cid)),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<R: std::io::Read> std::io::Read for ArchiveHashReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.inner.read(buf)?;
+        self.hash.update(&buf[..n]);
+        if let Some(reducer) = &mut self.unixfs {
+            reducer.push(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn verify_installed_archive_component(
     data: &Path,
     folder: &Path,
@@ -327,24 +360,6 @@ pub(crate) fn verify_installed_archive_component(
     use sha2::{Digest, Sha256};
     use std::io::{BufRead, BufReader, Read, Seek};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    struct HashReader<R> {
-        inner: R,
-        hash: Sha256,
-        unixfs: Option<elastos_bundle_identity::FileCidBuilder>,
-    }
-    impl<R: Read> Read for HashReader<R> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.inner.read(buf)?;
-            self.hash.update(&buf[..n]);
-            if let Some(builder) = &mut self.unixfs {
-                builder
-                    .update(&buf[..n])
-                    .map_err(|_| std::io::Error::other("archive_launch_unixfs_cid_mismatch"))?;
-            }
-            Ok(n)
-        }
-    }
 
     ensure!(
         !record.bundle_cid.is_empty(),
@@ -371,11 +386,10 @@ pub(crate) fn verify_installed_archive_component(
         "archive_launch_digest_mismatch"
     );
     let cid = cid::Cid::try_from(record.cid.as_str()).context("archive_launch_cid_invalid")?;
-    let unixfs = match cid.codec() {
-        0x55 => None,
-        0x70 => Some(elastos_bundle_identity::FileCidBuilder::default()),
+    match cid.codec() {
+        0x55 | 0x70 => {}
         codec => anyhow::bail!("archive_launch_unsupported_cid_codec: {codec:#x}"),
-    };
+    }
     ensure!(
         cid.hash().code() == 0x12 && cid.hash().size() == 32,
         "archive_launch_cid_invalid"
@@ -402,11 +416,7 @@ pub(crate) fn verify_installed_archive_component(
     // alone prevents replacement, but does not prevent writes to that inode.
     const TAR_LIMIT: u64 =
         RELEASE_CAPSULE_MAX_BYTES + RELEASE_CAPSULE_MAX_ENTRIES as u64 * 4096 + 10240;
-    let mut reader = HashReader {
-        inner: (&mut file).take(size + 1),
-        hash: Sha256::new(),
-        unixfs,
-    };
+    let mut reader = ArchiveHashReader::new((&mut file).take(size + 1), &cid);
     let mut compressed = BufReader::new(&mut reader);
     let mut tar =
         tar::Archive::new(flate2::bufread::GzDecoder::new(&mut compressed).take(TAR_LIMIT + 1));
@@ -445,11 +455,8 @@ pub(crate) fn verify_installed_archive_component(
         hex::encode(digest) == record.sha256,
         "archive_launch_digest_mismatch"
     );
-    if let Some(builder) = reader.unixfs {
-        ensure!(
-            builder.finish().0 == cid.to_bytes(),
-            "archive_launch_unixfs_cid_mismatch"
-        );
+    if let Some(reducer) = reader.unixfs {
+        ensure!(reducer.matches(&cid), "archive_launch_unixfs_cid_mismatch");
     } else {
         ensure!(
             cid.hash().digest() == digest,
@@ -855,10 +862,12 @@ fn artifact_tree(
             .ok_or_else(|| anyhow::anyhow!("artifact path is not UTF-8"))?;
         let metadata = std::fs::symlink_metadata(path)?;
         if marker_name(relative) {
-            markers.insert(
-                relative.to_owned(),
-                read_bounded_marker(path, &metadata, relative)?,
-            );
+            let marker = read_bounded_marker(path, &metadata, relative)?;
+            if usage.include_directories {
+                usage.entries += 1;
+                usage.bytes = usage.bytes.saturating_add(marker.len() as u64);
+            }
+            markers.insert(relative.to_owned(), marker);
             return Ok(());
         }
         usage.entries += 1;
@@ -930,10 +939,19 @@ fn artifact_tree(
     );
     let mut files = ArtifactFiles::new();
     let mut markers = std::collections::BTreeMap::new();
-    // Reserve all receipt slots for both the archive and installed tree.
+    // Installation reserves receipt space. Launch accounts for the installed
+    // tree like a folder walk: each directory and each actual receipt once.
+    let (entries, bytes) = if include_directories {
+        (0, 0)
+    } else {
+        (
+            RELEASE_CAPSULE_RECEIPT_ENTRIES,
+            RELEASE_CAPSULE_RECEIPT_BYTES,
+        )
+    };
     let mut usage = Usage {
-        entries: RELEASE_CAPSULE_RECEIPT_ENTRIES,
-        bytes: RELEASE_CAPSULE_RECEIPT_BYTES,
+        entries,
+        bytes,
         include_directories,
     };
     let mut buffer = [0u8; 65536];
@@ -959,19 +977,11 @@ fn artifact_tree(
     if let Some(receipts) = receipts {
         check_markers(&markers, receipts, &files)?;
     }
-    let mut report = elastos_bundle_identity::WalkReport {
+    let report = elastos_bundle_identity::WalkReport {
         entries: usage.entries,
         bytes: usage.bytes,
         ..Default::default()
     };
-    if include_directories {
-        // Launch charges the same on-disk entries as the regular bundle walk.
-        report.entries += markers.len();
-        report.bytes += markers
-            .values()
-            .map(|marker| marker.len() as u64)
-            .sum::<u64>();
-    }
     Ok((files, report))
 }
 
@@ -1042,6 +1052,55 @@ mod tests {
             ..budget
         };
         assert_eq!(artifact_files(root.path(), budget, None).unwrap().1, 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_launch_stream_matches_pinned_kubo_file_imports() {
+        use std::io::{self, Read};
+
+        // All-zero vectors from content.rs Kubo parity tests. The larger
+        // CIDv0 opens a second link layer. The CIDv1 uses raw leaves.
+        for (size, expected) in [
+            (1, "QmS9JArPwa55ePgDnyg6TzX24mYTS1b1vLqWNebyVotKxQ"),
+            (
+                174 * 262_144 + 1,
+                "QmehMASWcBsX7VcEQqs6rpR5AHoBfKyBVEgmkJHjpPg8jq",
+            ),
+            (
+                64 * 1024 * 1024 + 1,
+                "bafybeifky37h74hoftm3v3ecyfh5bg6ozwbplp7bavvbjf2ari2jbqtuyu",
+            ),
+        ] {
+            let cid = cid::Cid::try_from(expected).unwrap();
+            let mut reader = super::ArchiveHashReader::new(io::repeat(0).take(size), &cid);
+            assert_eq!(io::copy(&mut reader, &mut io::sink()).unwrap(), size);
+            assert!(reader.unixfs.unwrap().matches(&cid), "{expected}");
+        }
+    }
+
+    #[test]
+    fn archive_launch_charges_only_installed_entries_and_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("bin")).unwrap();
+        std::fs::write(root.path().join("bin/tool"), b"payload").unwrap();
+        let expected = receipts();
+        let cid = format!("{}\n", expected.cid);
+        let sha256 = format!("{}\n", expected.sha256);
+        std::fs::write(root.path().join(".elastos-cid"), &cid).unwrap();
+        std::fs::write(root.path().join(".elastos-artifact-sha256"), &sha256).unwrap();
+        let (_, report) =
+            super::artifact_tree(root.path(), BUNDLE_WALK_BUDGET, Some(&expected), true).unwrap();
+        let exact = elastos_bundle_identity::Budget {
+            max_entries: 4,
+            max_total_bytes: (7 + cid.len() + sha256.len()) as u64,
+            ..BUNDLE_WALK_BUDGET
+        };
+        let remainder = crate::bundle_admission::budget_after(exact, &report);
+        assert_eq!(report.entries, exact.max_entries);
+        assert_eq!(report.bytes, exact.max_total_bytes);
+        assert_eq!(remainder.max_entries, 0);
+        assert_eq!(remainder.max_total_bytes, 0);
     }
 
     #[test]

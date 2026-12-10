@@ -4263,42 +4263,6 @@ async fn a_native_only_provider_still_refuses_a_capsule_requirement() {
     assert!(!home.data.join("capsules/root").exists());
 }
 
-fn unixfs_archive_cid(bytes: &[u8]) -> String {
-    fn varint(out: &mut Vec<u8>, mut n: usize) {
-        while n >= 128 {
-            out.push((n as u8 & 127) | 128);
-            n >>= 7;
-        }
-        out.push(n as u8);
-    }
-    fn field(out: &mut Vec<u8>, tag: u8, data: &[u8]) {
-        out.push(tag);
-        varint(out, data.len());
-        out.extend_from_slice(data);
-    }
-    assert!(bytes.len() > 262_144);
-    let mut block = Vec::new();
-    let mut data = vec![8, 2, 24];
-    varint(&mut data, bytes.len());
-    for chunk in bytes.chunks(262_144) {
-        let leaf = cid::Cid::try_from(catalog_head_cid(chunk).unwrap()).unwrap();
-        let mut link = Vec::new();
-        field(&mut link, 10, &leaf.to_bytes());
-        link.extend_from_slice(&[18, 0, 24]);
-        varint(&mut link, chunk.len());
-        field(&mut block, 18, &link);
-        data.push(32);
-        varint(&mut data, chunk.len());
-    }
-    field(&mut block, 10, &data);
-    let digest = sha2::Sha256::digest(block);
-    cid::Cid::new_v1(
-        0x70,
-        cid::multihash::Multihash::wrap(0x12, &digest).unwrap(),
-    )
-    .to_string()
-}
-
 #[tokio::test]
 async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
     let _heavy = crate::test_support::enter_heavy_test().await;
@@ -4355,7 +4319,8 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
         }
         let archive = pack_manifest(&serde_json::to_value(&manifest).unwrap(), &files);
         let archive_cid = if unixfs {
-            unixfs_archive_cid(&archive)
+            assert!(archive.len() > 262_144);
+            crate::content::file_cid(&archive, cid::Version::V0, false).to_string()
         } else {
             catalog_head_cid(&archive).unwrap()
         };
@@ -4484,7 +4449,8 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
         if unixfs {
             let mut other_archive = archive.clone();
             other_archive[0] ^= 1;
-            let wrong_cid = unixfs_archive_cid(&other_archive);
+            let wrong_cid =
+                crate::content::file_cid(&other_archive, cid::Version::V0, false).to_string();
             let mut record = admission
                 .pins
                 .as_ref()

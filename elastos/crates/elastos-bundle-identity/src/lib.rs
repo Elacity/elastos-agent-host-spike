@@ -957,70 +957,20 @@ fn file_root(path: &str, content: &[u8]) -> Result<(Vec<u8>, u64), Refusal> {
             length: content.len(),
         });
     }
-    let mut builder = FileCidBuilder::default();
-    debug_assert!(content.len() > CHUNK_SIZE);
-    builder.update(content).expect("file length checked above");
-    Ok(builder.finish())
-}
-
-/// Incrementally names a file with the same raw leaves and balanced UnixFS
-/// root as the folder encoder. Keeps one chunk hasher and at most 174 links.
-#[derive(Default)]
-pub struct FileCidBuilder {
-    leaves: Vec<Link<'static>>,
-    hash: Sha256,
-    length: usize,
-}
-
-impl FileCidBuilder {
-    /// Feed file bytes in any split. A file needing a second level is refused.
-    pub fn update(&mut self, mut bytes: &[u8]) -> Result<(), Refusal> {
-        let length = self.length.saturating_add(bytes.len());
-        if length > MAX_FILE_LINKS * CHUNK_SIZE {
-            return Err(Refusal::FileOverLeafLimit {
-                path: ".".into(),
-                length,
-            });
-        }
-        while !bytes.is_empty() {
-            let n = bytes.len().min(CHUNK_SIZE - self.length % CHUNK_SIZE);
-            let (head, tail) = bytes.split_at(n);
-            self.hash.update(head);
-            self.length += n;
-            bytes = tail;
-            if self.length.is_multiple_of(CHUNK_SIZE) {
-                self.push_leaf(CHUNK_SIZE);
+    let leaves: Vec<Link<'_>> = content
+        .chunks(CHUNK_SIZE)
+        .map(|chunk| {
+            let (cid, tsize) = raw_leaf(&naming_hash(chunk), chunk.len() as u64);
+            Link {
+                name: "",
+                cid,
+                tsize,
             }
-        }
-        Ok(())
-    }
-
-    fn push_leaf(&mut self, size: usize) {
-        let (cid, tsize) = raw_leaf(&self.hash.finalize_reset().into(), size as u64);
-        self.leaves.push(Link {
-            name: "",
-            cid,
-            tsize,
-        });
-    }
-
-    /// Return the CIDv1 bytes of the file node and its cumulative DAG size.
-    pub fn finish(mut self) -> (Vec<u8>, u64) {
-        if self.length < CHUNK_SIZE {
-            return raw_leaf(&self.hash.finalize().into(), self.length as u64);
-        }
-        let tail = self.length % CHUNK_SIZE;
-        if tail != 0 {
-            self.push_leaf(tail);
-        }
-        if self.leaves.len() == 1 {
-            let leaf = self.leaves.pop().expect("one leaf");
-            return (leaf.cid, leaf.tsize);
-        }
-        let block = file_root_block(&self.leaves, self.length as u64);
-        let tsize = block.len() as u64 + self.length as u64;
-        (cid_bytes(DAG_PB_CODEC, &naming_hash(&block)), tsize)
-    }
+        })
+        .collect();
+    let block = file_root_block(&leaves, content.len() as u64);
+    let tsize = block.len() as u64 + leaves.iter().map(|leaf| leaf.tsize).sum::<u64>();
+    Ok((cid_bytes(DAG_PB_CODEC, &naming_hash(&block)), tsize))
 }
 
 /// The one naming hash: the SHA-256 of a leaf, of a file root block or of a
