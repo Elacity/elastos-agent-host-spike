@@ -86,9 +86,9 @@ def process_rows(receipt, coverage):
         pids = set(by_role.get(role, []))
         observed = pids & sampled_pids
         reason = startup["skip_or_missing"].get(role)
-        require(reason != trial.PROVIDER_START_FAILED,
-                f"provider_start_failed: {role}")
         row = coverage[role]
+        if reason == trial.START_FAILURE:
+            raise Failure(f"missing_provider_sample: {role}")
         if observed and observed == pids:
             row["sampled_trials"] += 1
         elif not pids and isinstance(reason, str) and reason in trial.PROVIDER_SKIPS:
@@ -107,6 +107,12 @@ def process_rows(receipt, coverage):
         yield (role, phase, slots[role, phase]), p
 
 
+def receipt_object(receipt, key, error):
+    value = receipt.get(key)
+    require(isinstance(value, dict), error)
+    return value
+
+
 def merge(receipts, lane, pin=None):
     require(bool(receipts), "no_trial_receipts")
     identity = host = fixture = cache = None
@@ -115,33 +121,40 @@ def merge(receipts, lane, pin=None):
     snapshots = defaultdict(list)
     deltas = []
     for receipt in receipts:
-        require(receipt.get("schema") == "elastos.perf1.trial/v1" and
+        require(isinstance(receipt, dict) and receipt.get("schema") == "elastos.perf1.trial/v1" and
                 receipt.get("status") == "passed" and receipt.get("mode") == "app",
                 "invalid_or_failed_trial_receipt")
-        installed = receipt["installed"]
+        installed = receipt_object(receipt, "installed", "missing_build_identity")
         require(all(isinstance(installed.get(k), str) and re.fullmatch(
             f"[0-9a-f]{{{n}}}", installed[k]) for k, n in HASHES.items())
-            and bool(installed.get("version")), "missing_build_identity")
-        this_identity = {k: installed[k] for k in (*HASHES, "version", "release_platform",
+            and isinstance(installed.get("version"), str) and installed["version"], "missing_build_identity")
+        require(isinstance(installed.get("components_manifest"), dict),
+                "mismatched_provider_profile")
+        this_identity = {k: installed.get(k) for k in (*HASHES, "version", "release_platform",
                                                     "components_manifest")}
-        require(installed["release_platform"] == lane and
+        require(installed.get("release_platform") == lane and
                 (identity is None or this_identity == identity) and
                 (pin is None or all(installed[k] == pin[k] for k in PIN_FIELDS)),
                 "mismatched_build")
         identity = this_identity
-        this_host = {k: receipt["host"][k] for k in (
+        host_fields = receipt_object(receipt, "host", "mismatched_host")
+        this_host = {k: host_fields.get(k) for k in (
             "os", "architecture", "release", "filesystem", "ram_bytes", "network_mode")}
-        require(LANES.get((this_host["os"], this_host["architecture"])) == lane and
+        require(all(isinstance(this_host[k], str) and this_host[k] for k in this_host
+                    if k != "ram_bytes") and type(this_host["ram_bytes"]) is int and
+                this_host["ram_bytes"] > 0 and LANES.get((this_host["os"], this_host["architecture"])) == lane and
                 (host is None or host == this_host), "mismatched_host")
         host = this_host
-        this_fixture = {k: receipt["fixture"][k] for k in ("cid", "name")}
+        fixture_fields = receipt_object(receipt, "fixture", "mismatched_app")
+        this_fixture = {k: fixture_fields.get(k) for k in ("cid", "name")}
         require(all(isinstance(v, str) and v for v in this_fixture.values()) and
                 (fixture is None or fixture == this_fixture), "mismatched_app")
         fixture = this_fixture
-        require(receipt["cache"] in ("uncontrolled", "warm", "reboot-first") and
-                (cache is None or cache == receipt["cache"]), "mismatched_cache_mode")
-        cache = receipt["cache"]
-        disk = receipt["disk"]
+        this_cache = receipt.get("cache")
+        require(this_cache in ("uncontrolled", "warm", "reboot-first") and
+                (cache is None or cache == this_cache), "mismatched_cache_mode")
+        cache = this_cache
+        disk = receipt_object(receipt, "disk", "missing_app_disk_delta")
         require(disk.get("app_delta_basis") == DELTA_BASIS, "missing_app_disk_delta")
         delta = disk_rows(disk.get("app_delta_by_category"), "missing_app_disk_delta", signed=True)
         for point in ("setup", "staging", "use"):
@@ -149,10 +162,16 @@ def merge(receipts, lane, pin=None):
         require(all(delta[c][s] == snapshots["use"][-1][c][s] - snapshots["setup"][-1][c][s]
                     for c in CATEGORIES for s in SIZES), "inconsistent_app_disk_delta")
         deltas.append(delta)
-        require(all(number(receipt["timing"].get(k)) for k in TIMINGS), "missing_timing_metric")
-        require(all(number(receipt["rss"].get(k)) for k in RSS_TOTALS), "missing_total_rss")
+        timing = receipt_object(receipt, "timing", "missing_timing_metric")
+        require(all(number(timing.get(k)) for k in TIMINGS), "missing_timing_metric")
+        rss = receipt_object(receipt, "rss", "missing_total_rss")
+        require(all(number(rss.get(k)) for k in RSS_TOTALS), "missing_total_rss")
+        require(isinstance(rss.get("processes"), list), "invalid_process_rss")
+        startup = receipt_object(receipt, "startup", "mismatched_provider_profile")
         home = trial.home_profile(installed["components_manifest"])
-        require(receipt["startup"]["default_profile"] == home, "mismatched_provider_profile")
+        require(startup.get("default_profile") == home and all(
+            isinstance(startup.get(k), dict) for k in ("pids_by_role", "skip_or_missing")),
+            "mismatched_provider_profile")
         for key, p in process_rows(receipt, coverage):
             require(number(p.get("peak_rss")) and all(
                 p.get(k) is None or number(p[k]) for k in RSS_PROCESS), "invalid_process_rss")

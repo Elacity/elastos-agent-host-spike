@@ -51,6 +51,11 @@ def measure(reference, rows, rules, seen):
         require(not any(row.get(key) for key in
                         ("cleanup_failure", "fixture_cleanup_failure", "private_root_retained")),
                 "trial_cleanup_failed")
+        startup = row.get("startup")
+        reasons = startup.get("skip_or_missing") if isinstance(startup, dict) else None
+        if isinstance(reasons, dict):
+            for role, reason in sorted(reasons.items()):
+                require(reason != baseline.trial.START_FAILURE, f"provider_start_failed: {role}")
     require(len(rows) == rules["trials_per_batch"], "wrong_trial_count")
     result = baseline.merge(rows, reference["lane"])
     for key in IDENTITY:

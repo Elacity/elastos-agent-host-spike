@@ -210,7 +210,7 @@ class GateTest(unittest.TestCase):
                     self.rows = batch()
                     candidate = batch("retry") if is_retry else self.rows
                     candidate[0]["startup"]["skip_or_missing"]["did-provider"] = (
-                        "provider_start_failed")
+                        gate.baseline.trial.START_FAILURE)
                     extra = []
                     if is_retry:
                         self.set_timing(self.rows, 105)
@@ -219,10 +219,12 @@ class GateTest(unittest.TestCase):
                             path = root / f"retry-{i}.json"
                             path.write_text(json.dumps(row))
                             extra.append(str(path))
-                    code, report = self.cli_report(root, "report-only", self.reference, extra)
-                    self.assertEqual(code, 0)
-                    self.assertEqual(report["state"], "fail")
-                    self.assertEqual(report["failures"], ["provider_start_failed: did-provider"])
+                    for mode, expected_code in (("report-only", 0), ("enforce", 1)):
+                        with self.subTest(mode=mode):
+                            code, report = self.cli_report(root, mode, self.reference, extra)
+                            self.assertEqual(code, expected_code)
+                            self.assertEqual(report["state"], "fail")
+                            self.assertEqual(report["failures"], ["provider_start_failed: did-provider"])
 
     def test_provider_coverage_matches_reference_in_either_batch(self):
         for is_retry in (False, True):
@@ -231,8 +233,8 @@ class GateTest(unittest.TestCase):
                 candidate = batch("retry") if is_retry else self.rows
                 if is_retry:
                     self.set_timing(self.rows, 105)
-                candidate[0]["startup"]["skip_or_missing"]["did-provider"] = (
-                    gate.baseline.trial.SKIP_PROFILE)
+                candidate[0]["startup"]["skip_or_missing"]["localhost-provider"] = (
+                    gate.baseline.trial.SKIP_CONTROL_PLANE)
                 with self.assertRaisesRegex(gate.baseline.Failure,
                                             "baseline_mismatch: provider_coverage"):
                     self.check(candidate if is_retry else None)
