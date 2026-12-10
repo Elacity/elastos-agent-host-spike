@@ -35,6 +35,12 @@ impl VerifiedExecutable {
         Self::hold(path, Some(checksum), true)
     }
 
+    /// The retained update controller verifies its running image through procfs.
+    /// Other Runtime starts may require the installed executable identity.
+    pub(crate) fn prepare_controller(path: &Path, checksum: &str) -> Result<Self> {
+        Self::hold_with_policy(path, Some(checksum), true, true)
+    }
+
     /// Older releases admit a recovery start only at their installed path.
     pub(crate) fn prepare_in_place(path: &Path, checksum: &str) -> Result<Self> {
         #[cfg(not(target_os = "macos"))]
@@ -87,6 +93,17 @@ impl VerifiedExecutable {
     }
 
     fn hold(path: &Path, checksum: Option<&str>, durable_copy: bool) -> Result<Self> {
+        Self::hold_with_policy(path, checksum, durable_copy, false)
+    }
+
+    fn hold_with_policy(
+        path: &Path,
+        checksum: Option<&str>,
+        durable_copy: bool,
+        seal_controller: bool,
+    ) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = seal_controller;
         #[cfg(target_os = "macos")]
         if durable_copy {
             reap_dead_exec_copies();
@@ -102,6 +119,10 @@ impl VerifiedExecutable {
             file.metadata()?.is_file(),
             "installed executable is not a regular file"
         );
+        #[cfg(target_os = "linux")]
+        if seal_controller {
+            file = sealed_controller_image(&mut file)?;
+        }
         let content_sha256 = sha256_hex(&mut file)?;
         if let Some(checksum) = checksum {
             anyhow::ensure!(
@@ -323,8 +344,8 @@ impl VerifiedExecutable {
                             return Err(std::io::Error::from_raw_os_error(libc::EACCES));
                         }
                         // Darwin exec still resolves the path after this hook.
-                        // Another process with the same UID can change the file
-                        // or path between the last check and kernel lookup.
+                        // A same-UID process can rewrite that inode or replace
+                        // the path after the last check and before kernel lookup.
                         Ok(())
                     });
                 }
@@ -342,6 +363,61 @@ impl VerifiedExecutable {
     ) -> Result<()> {
         self.attach_std(command.as_std_mut(), clear_env)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn sealed_controller_image(source: &mut File) -> Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::PermissionsExt;
+
+    let fd = unsafe {
+        libc::memfd_create(
+            c"elastos-update-controller".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("memfd_create for update controller");
+    }
+    let mut image = unsafe { File::from_raw_fd(fd) };
+    std::io::copy(source, &mut image).context("copy update controller into memfd")?;
+    image
+        .set_permissions(std::fs::Permissions::from_mode(0o500))
+        .context("set update controller memfd permissions")?;
+    const SEALS: libc::c_int =
+        libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    // Seal before hashing so digest admission observes the final immutable bytes.
+    if unsafe { libc::fcntl(image.as_raw_fd(), libc::F_ADD_SEALS, SEALS) } < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("F_ADD_SEALS for update controller memfd");
+    }
+    Ok(image)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn sealed_controller_executes_the_checked_bytes_after_a_rewrite() {
+    use std::fs;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("controller");
+    let original = b"#!/bin/sh\nexit 17\n";
+    fs::write(&path, original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let inode = fs::metadata(&path).unwrap().ino();
+    let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(original)));
+    let held = VerifiedExecutable::prepare_controller(&path, &checksum).unwrap();
+    let mut command = std::process::Command::new(held.exec_path());
+    held.attach_std(&mut command, false).unwrap();
+    fs::write(&path, b"#!/bin/sh\nexit 23\n").unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(command.status().unwrap().code(), Some(17));
+    let seals = unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GET_SEALS) };
+    let required = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    assert!(seals >= 0);
+    assert_eq!(seals & required, required);
 }
 
 #[cfg(target_os = "macos")]
@@ -610,6 +686,7 @@ mod tests {
         let held = VerifiedExecutable::prepare_in_place(&path, &checksum).unwrap();
         let mut command = std::process::Command::new(held.exec_path());
         held.attach_std(&mut command, false).unwrap();
+        assert!(command.status().unwrap().success());
         fs::write(&path, b"#!/bin/sh\n# later\nexit 0\n").unwrap();
         assert_eq!(
             command.status().unwrap_err().raw_os_error(),
