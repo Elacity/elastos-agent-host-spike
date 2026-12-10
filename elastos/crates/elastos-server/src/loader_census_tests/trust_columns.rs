@@ -114,6 +114,9 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["prepared.configure_", "command(&mut command)"].concat(),
             os_path: "",
         },
+        // The retired direct-command rows keep their launch classes and zero
+        // inventory counts. Their evidence binds each wrapper to the checked
+        // delegate; macOS reaches the OS tool through the child watcher.
         TrustColumn {
             file: "elastos-runtime/src/provider/bridge.rs",
             function: "spawn_confined_model_linux",
@@ -121,8 +124,22 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
+            evidence: ["Self::spawn_model_", "checked(binary, config).await?"].concat(),
             os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-runtime/src/provider/bridge.rs",
+            function: "spawn_confined_model",
+            call: "command",
+            class: "os-tool",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: [
+                "Self::spawn_model_",
+                "checked(binary, config).await?; child::start -> macos_start -> watch -> /usr/bin/sandbox-exec",
+            ]
+            .concat(),
+            os_path: "/usr/bin/sandbox-exec",
         },
         TrustColumn {
             file: "elastos-runtime/src/provider/bridge.rs",
@@ -1707,6 +1724,15 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             "empty source evidence: {:?}",
             (column.file, column.function, column.call)
         );
+        // This historical row keeps its former trust columns and proves that
+        // the removed wrapper stays absent instead of binding a live call.
+        if column.file == "elastos-runtime/src/provider/bridge.rs"
+            && column.function == "spawn_confined_model_with_engine_bundle"
+            && column.call == "command"
+        {
+            assert!(!code.contains(column.function), "retired wrapper returned");
+            continue;
+        }
         let expression = column.evidence.split(';').next().unwrap();
         assert!(
             text.match_indices(expression).any(|(at, _)| {
@@ -2029,11 +2055,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Resident bundle starts add one staged-cid component.load_admitted row.
     // `elastos build-capsule` adds two unchecked PATH rows: cargo and rustc
     // (the latter supplies the sysroot for path remapping).
-    assert_eq!(columns.len(), 134);
+    // Keep the retired macOS model wrapper as one historical trust row.
+    assert_eq!(columns.len(), 135);
     assert_eq!(roots.get("fixed-os-tool"), Some(&5));
     assert_eq!(times.get("fixed-absolute-path"), Some(&5));
     assert_eq!(classes.get("n/a"), Some(&65));
-    assert_eq!(classes.get("os-tool"), Some(&7));
+    assert_eq!(classes.get("os-tool"), Some(&8));
     assert_eq!(classes.get("other"), Some(&49));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
@@ -2047,12 +2074,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&55));
-        assert_eq!(roots.get("release-signature"), Some(&46));
+        assert_eq!(roots.get("release-signature"), Some(&47));
     }
     #[cfg(windows)]
     {
         assert_eq!(roots.get("none"), Some(&65));
-        assert_eq!(roots.get("release-signature"), Some(&36));
+        assert_eq!(roots.get("release-signature"), Some(&37));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2061,10 +2088,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("staged-cid"), Some(&9));
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&57));
+    assert_eq!(times.get("at-every-start"), Some(&58));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&47));
+        assert_eq!(times.get("at-every-start"), Some(&48));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

@@ -66,6 +66,9 @@ fn a_resident_guest_handles_events_and_stops_when_they_close() {
     );
     assert_eq!(outcome.ending, Ending::Stopped);
     assert_eq!(outcome.ending.reason(), "stopped");
+    assert_eq!(outcome.ending.failure(), None);
+    // A clean stop leaves the session to the guest: the host releases nothing.
+    assert_eq!(outcome.state.sessions_released, 0);
     assert_eq!(texts(&outcome), ["event 1: 2 bytes", "event 2: 3 bytes"]);
 }
 
@@ -201,6 +204,14 @@ fn a_guest_that_uses_up_a_slice_of_fuel_is_ended() {
     assert!(outcome.started, "start-up used its own budget");
     assert_eq!(outcome.ending, Ending::FuelExhausted);
     assert_eq!(outcome.ending.reason(), "fuel-exhausted");
+    // A limit is a trap too: a named Internal failure, its session released once.
+    assert_eq!(
+        outcome.ending.failure(),
+        Some(BusError::Internal(
+            "the guest trapped: fuel-exhausted".into()
+        ))
+    );
+    assert_eq!(outcome.state.sessions_released, 1);
 }
 
 #[test]
@@ -375,5 +386,66 @@ fn resident_transport_preserves_a_runtime_refusal() {
         outcome.ending,
         Ending::ReturnedError(BusError::Invalid("Runtime refused this frame".into()))
     );
+    assert!(outcome.state.frames.is_empty());
+}
+
+#[test]
+fn closing_the_stream_runs_the_resident_cleanup_once_within_the_grace_period() {
+    let events = vec![
+        Event::Message(b"report-cleanup".to_vec()),
+        Event::UserInput(b"hi".to_vec()),
+    ];
+    let (outcome, _) = run(
+        "bus2_resident_guest",
+        Limits::default(),
+        events,
+        Duration::ZERO,
+    );
+    // Stopped, not cancelled-after-grace: it returned within the grace period.
+    assert_eq!(outcome.ending, Ending::Stopped);
+    assert_eq!(
+        texts(&outcome),
+        ["event 1: 2 bytes", "cleanup ran 1 time(s)"]
+    );
+}
+
+#[test]
+fn an_abort_style_guest_panic_is_a_named_internal_failure_and_releases_its_session() {
+    // The guest takes a grant, then panics. Its release build has
+    // panic = "abort", so the panic is a trap: no unwinding, and neither its
+    // handler nor the kit's cleanup runs again. The events close at once, so
+    // the trap comes after the close, where a clean return would be "stopped".
+    let outcome = common::within(WATCHDOG, async {
+        let engine = bus2_host::engine().unwrap();
+        let _ticker = Ticker::start(&engine, TICK);
+        let component = Component::new(&engine, common::guest("bus2_resident_guest")).unwrap();
+        let mut state = HostState::default();
+        state.policy = vec![("stub:resident-session".into(), vec!["read".into()])];
+        run_resident(
+            &engine,
+            &component,
+            state,
+            Limits::default(),
+            async |events| events.send(Event::Message(b"panic".to_vec())),
+        )
+        .await
+        .unwrap()
+    });
+    let Ending::Trapped(cause) = &outcome.ending else {
+        panic!("a panic must end as trapped, got {:?}", outcome.ending);
+    };
+    assert!(cause.contains("unreachable"), "{cause}");
+    assert_eq!(outcome.ending.reason(), "trapped");
+    match outcome.ending.failure() {
+        Some(BusError::Internal(why)) => {
+            assert!(why.starts_with("the guest trapped: "), "{why}");
+            assert!(why.contains(cause.as_str()), "{why}");
+        }
+        other => panic!("expected a named Internal failure, got {other:?}"),
+    }
+    // Its session is released once: the grant it held is revoked, no longer held.
+    assert_eq!(outcome.state.sessions_released, 1);
+    assert!(outcome.state.grants.is_empty());
+    assert_eq!(outcome.state.revoked, ["grant:1"]);
     assert!(outcome.state.frames.is_empty());
 }

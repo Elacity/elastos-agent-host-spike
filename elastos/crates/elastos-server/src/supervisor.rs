@@ -147,9 +147,8 @@ pub struct Supervisor {
     capability_manager: Option<Arc<elastos_runtime::capability::CapabilityManager>>,
     /// Pending capability request store for shell-mediated approval.
     pending_store: Option<Arc<elastos_runtime::capability::pending::PendingRequestStore>>,
-    /// The Runtime's v2 guests. Capacity retirement on the shared pending store
-    /// consults their GrantBooks, same as the Runtime and CapabilityState paths.
-    v2_guests: Option<Arc<elastos_compute::providers::ComponentProvider>>,
+    /// Home's grant projection, shared with Runtime and capability handlers.
+    host_state: Option<Arc<elastos_compute::providers::HostState>>,
     /// Optional running gateway server task.
     gateway: Arc<RwLock<Option<RunningGateway>>>,
 }
@@ -358,7 +357,7 @@ impl Supervisor {
             collaboration_discovery_service: None,
             capability_manager: None,
             pending_store: None,
-            v2_guests: None,
+            host_state: None,
             gateway: Arc::new(RwLock::new(None)),
         }
     }
@@ -437,17 +436,17 @@ impl Supervisor {
         self.pending_store = Some(pending_store);
     }
 
-    /// Attach the Runtime's v2 guests so microVM capacity retirement leaves a
+    /// Attach Home's grant projection so microVM capacity retirement leaves a
     /// grant a live guest still holds listed and revocable.
-    pub fn set_v2_guests(
+    pub fn set_host_state(
         &mut self,
-        v2_guests: Option<Arc<elastos_compute::providers::ComponentProvider>>,
+        host_state: Option<Arc<elastos_compute::providers::HostState>>,
     ) {
-        self.v2_guests = v2_guests;
+        self.host_state = host_state;
     }
 
     /// Bridge context for a supervised microVM. Shares the Runtime's pending
-    /// store and its v2 guests view with CapabilityState.
+    /// store and its Home grant projection with CapabilityState.
     pub(crate) fn microvm_bridge_context(
         &self,
         registry: Arc<ProviderRegistry>,
@@ -470,7 +469,7 @@ impl Supervisor {
                 model_token_ceiling: None,
                 model_budget: None,
                 stop: None,
-                v2_guests: self.v2_guests.clone(),
+                host_state: self.host_state.clone(),
                 plan_book: None,
             }),
             _ => None,
