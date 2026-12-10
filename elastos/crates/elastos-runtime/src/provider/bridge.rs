@@ -3515,19 +3515,46 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     #[tokio::test]
     async fn stdio_provider_plans_confine_the_native_child() {
         probe_plain_provider_plans(&["net", "decrypt"]).await;
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     #[tokio::test]
     async fn webspace_provider_plan_confines_the_native_child() {
         probe_plain_provider_plans(&["webspace"]).await;
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     async fn probe_plain_provider_plans(roles: &[&str]) {
         use std::fmt::Write as _;
         let home = tempfile::tempdir().unwrap();
@@ -3541,6 +3568,9 @@ mod tests {
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #ifdef __APPLE__
 extern int sandbox_check(int, const char *, int, ...);
@@ -3603,6 +3633,11 @@ int main(void) {
                          #ifdef __linux__\n\
                          if (mkdir({storage:?}, 0777) != -1 || errno != EEXIST) return 89;\n\
                          if (mkdirat(AT_FDCWD, {storage:?}, 0777) != -1 || errno != EEXIST) return 91;\n\
+                         #if defined(SYS_stat) && defined(SYS_lstat)\n\
+                         struct stat metadata;\n\
+                         if (syscall(SYS_stat, {storage:?}, &metadata) || !S_ISDIR(metadata.st_mode)) return 93;\n\
+                         if (syscall(SYS_lstat, {storage:?}, &metadata) || !S_ISDIR(metadata.st_mode)) return 94;\n\
+                         #endif\n\
                          if (mkdir({denied_dir:?}, 0700) != -1 || errno != EACCES) return 90;\n\
                          #endif\n\
                          FILE *table = fopen({table:?}, \"w\");\n\
@@ -3671,7 +3706,16 @@ int main(void) {
 
     // The capable-host lane supplies a directory of native provider builds.
     // Both Linux lanes use their own target's binaries (glibc or musl).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     #[tokio::test]
     async fn real_stdio_and_webspace_provider_journeys() {
         use serde_json::json;

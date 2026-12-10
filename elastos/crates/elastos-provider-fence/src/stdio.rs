@@ -212,12 +212,15 @@ mod tests {
         let leaf = home.0.join("ElastOS/SystemServices/WebSpaces");
         let table = leaf.join("mounts.json");
         std::fs::write(&table, b"[]").unwrap();
-        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o2775)).unwrap();
-        let upgraded = WebSpaceRoot::open(&home.0).unwrap();
-        let metadata = upgraded.directory.metadata().unwrap();
-        assert_eq!(metadata.mode() & 0o7777, 0o700);
-        assert_eq!(metadata.ino(), root.directory.metadata().unwrap().ino());
-        assert_eq!(std::fs::read(table).unwrap(), b"[]");
+        let inode = root.directory.metadata().unwrap().ino();
+        for mode in [0o755, 0o775, 0o2775] {
+            std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(mode)).unwrap();
+            let upgraded = WebSpaceRoot::open(&home.0).unwrap();
+            let metadata = upgraded.directory.metadata().unwrap();
+            assert_eq!(metadata.mode() & 0o7777, 0o700, "legacy mode {mode:o}");
+            assert_eq!(metadata.ino(), inode);
+            assert_eq!(std::fs::read(&table).unwrap(), b"[]");
+        }
     }
 
     #[test]

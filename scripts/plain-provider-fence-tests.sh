@@ -4,7 +4,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 build_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-umask 0002
+umask 0077
 fixture="$(mktemp -d "$build_root/plain-provider-fence.XXXXXXXX")"
 trap 'rm -rf -- "$fixture"' EXIT
 target_args=(--release)
@@ -22,6 +22,12 @@ for name in net-provider protected-content-decrypt-provider webspace-provider; d
   )
   test -x "$binary_dir/$name"
 done
+
+# The release directory is also the checked executable's private-copy root.
+if [ -n "$(find "$binary_dir" -prune \( -perm -020 -o -perm -002 \))" ]; then
+  printf '%s\n' 'Native provider fixture directory permits group or other writes.' >&2
+  exit 1
+fi
 
 cd "$root/elastos"
 cargo test --locked -p elastos-provider-fence --features test-hooks webspace_
