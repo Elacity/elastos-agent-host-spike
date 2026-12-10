@@ -14,7 +14,7 @@ const NUMBERS: &str = concat!(
     "lseek:8:62 mkdir:83:- mkdirat:258:34 mmap:9:222 mprotect:10:226 munmap:11:215 ",
     // `set_tid_address` is musl 1.2.5 `__init_tp` on both arches. It stores this
     // thread's clear_child_tid and returns the thread id. Localhost, object, and
-    // chain list it. Did, wallet, and model do not, so their goldens stay put.
+    // chain list it. Model also needs it for release musl startup; Did and Wallet keep their goldens.
     "set_tid_address:218:96 ",
     "newfstatat:262:79 openat:257:56 openat2:437:437 poll:7:- ppoll:271:73 pread64:17:67 ",
     "prlimit64:302:261 pwrite64:18:68 read:0:63 readlinkat:267:78 readv:19:65 rename:82:- ",
@@ -23,7 +23,7 @@ const NUMBERS: &str = concat!(
     "clone:56:220 clone3:435:435 ",
     // Linux probe rows. The measured x86-only dup2, getpgrp, and readlink
     // have no AArch64 syscall or libc::SYS_* constant; '-' excludes each there.
-    "accept4:288:242 bind:49:200 connect:42:203 dup2:33:- getpgrp:111:- getpid:39:172 getsockopt:55:209 kill:62:129 listen:50:201 pipe2:293:59 readlink:89:- recvfrom:45:207 rt_sigprocmask:14:135 sendto:44:206 setpgid:109:154 socket:41:198 waitid:247:95 ",
+    "accept:43:202 shutdown:48:210 accept4:288:242 bind:49:200 connect:42:203 dup2:33:- getpgrp:111:- getpid:39:172 getsockopt:55:209 kill:62:129 listen:50:201 pipe2:293:59 readlink:89:- recvfrom:45:207 rt_sigprocmask:14:135 sendto:44:206 setpgid:109:154 socket:41:198 waitid:247:95 ",
     // Chain network stack. `sendmmsg` is glibc DNS; `setsockopt` is argument-checked.
     // `open`, `stat`, and `lstat` are the x86_64 musl 1.2.5 forms of `openat`,
     // `statx`, and `newfstatat`. aarch64 musl has none of those three.
@@ -85,16 +85,15 @@ pub(super) fn program(
         let nr = number(name, arch).expect("listed syscall needs an architecture number");
         code.extend([jump(0x15, nr, 0, 1), stmt(6, ALLOW)]);
     }
-    // Localhost, object, and chain already allow `openat`. x86_64 musl issues
-    // `open` for the same calls. Did, wallet, and model do not get this row.
+    // These providers allow `openat`; x86_64 musl uses `open` for the same calls.
     if matches!(
         provider,
-        RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain
+        RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain | RuntimeProviderId::Model
     ) {
         code.extend(musl_open_rule(arch));
     }
     if matches!(provider, RuntimeProviderId::Model) {
-        code.extend(measured_argument_rules(arch));
+        code.extend(thread_argument_rules(arch));
     } else if matches!(provider, RuntimeProviderId::Chain) {
         code.extend(chain_argument_rules(arch));
     } else {
@@ -109,6 +108,126 @@ pub(super) fn program(
         code.push(stmt(6, DENY));
     }
     code
+}
+
+/// The engine keeps its frozen measured names independently of provider policy.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(elastos_unsupported_os_check)
+    ),
+    test
+))]
+pub(super) fn engine_program(admitted: &AdmittedRights, arch: AuditArch) -> Vec<Instruction> {
+    let audit = match arch {
+        AuditArch::X86_64 => 0xc000_003e,
+        AuditArch::Aarch64 => 0xc000_00b7,
+    };
+    let mut code = vec![
+        stmt(0x20, 4),
+        jump(0x15, audit, 1, 0),
+        stmt(6, DENY),
+        stmt(0x20, 0),
+        jump(0x35, 0x4000_0000, 0, 1),
+        stmt(6, DENY),
+    ];
+    let mut names: Vec<_> = super::seccomp_list::BASELINE
+        .split_whitespace()
+        .chain(super::seccomp_list::ENGINE_ONLY.split_whitespace())
+        .chain(
+            admitted
+                .rows()
+                .iter()
+                .flat_map(|row| row.linux_syscalls.split_whitespace()),
+        )
+        .filter_map(|name| number(name, arch))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    for nr in names {
+        code.extend([jump(0x15, nr, 0, 1), stmt(6, ALLOW)]);
+    }
+    // Socketpair is a measured provider rule, not engine authority.
+    code.extend([
+        jump(0x15, number("socketpair", arch).unwrap(), 0, 1),
+        stmt(6, DENY),
+    ]);
+    // libc send/recv use sendto/recvfrom with no peer address.
+    for name in ["sendto", "recvfrom"] {
+        code.extend(null_peer_rule(number(name, arch).unwrap()));
+    }
+    // SOL_SOCKET: SO_ERROR for connection state; the four server options
+    // cover address reuse and receive/send deadlines.
+    code.extend([
+        jump(0x15, number("getsockopt", arch).unwrap(), 0, 6),
+        stmt(0x20, 24),
+        jump(0x15, 1, 0, 3),
+        stmt(0x20, 32),
+        jump(0x15, 4, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
+    code.extend([
+        jump(0x15, number("setsockopt", arch).unwrap(), 0, 9),
+        stmt(0x20, 24),
+        jump(0x15, 1, 0, 6),
+        stmt(0x20, 32),
+        jump(0x15, 2, 3, 0),
+        jump(0x15, 15, 2, 0),
+        jump(0x15, 20, 1, 0),
+        jump(0x15, 21, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
+    // Only a Unix stream socket can bind the admitted engine endpoint.
+    // Reload the syscall number before the frozen thread/domain rules.
+    code.extend([
+        jump(0x15, number("socket", arch).unwrap(), 0, 6),
+        stmt(0x20, 24),
+        stmt(0x54, !0x80800),
+        jump(0x15, 1, 0, 2),
+        stmt(0x20, 32),
+        jump(0x15, 0, 1, 0),
+        stmt(6, DENY),
+        stmt(0x20, 0),
+    ]);
+    code.extend(thread_argument_rules(arch));
+    code
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(elastos_unsupported_os_check)
+    ),
+    test
+))]
+fn null_peer_rule(nr: u32) -> Vec<Instruction> {
+    let mut code = vec![jump(0x15, nr, 0, 13)];
+    for offset in [48, 52, 56, 60] {
+        code.extend([stmt(0x20, offset), jump(0x15, 0, 1, 0), stmt(6, DENY)]);
+    }
+    code.push(stmt(6, ALLOW));
+    code
+}
+
+fn thread_argument_rules(arch: AuditArch) -> Vec<Instruction> {
+    let mut rules = measured_argument_rules(arch);
+    // Replace the entire measured clone block, including its vfork alternative.
+    // Every jump stays within this block; later argument blocks keep their offsets.
+    rules.splice(
+        2..9,
+        [
+            jump(0x15, number("clone", arch).unwrap(), 0, 4),
+            stmt(0x20, 16),
+            jump(0x45, 0x10000, 0, 1),
+            stmt(6, ALLOW),
+            stmt(6, DENY),
+        ],
+    );
+    rules
 }
 
 /// `fcntl` commands glibc `fdopendir` uses for Rust `remove_dir_all`.
@@ -293,6 +412,100 @@ mod tests {
     use super::*;
     use super::super::rights::admit_committed;
 
+    #[test]
+    fn s3_f_engine_filter_owns_bind_but_both_programs_deny_network_domains_and_kill() {
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap();
+        let engine = super::super::rights::admit_engine(&manifest.authority.unwrap()).unwrap();
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            let engine = engine_program(&engine, arch);
+            let provider = program(RuntimeProviderId::Model, &admit_committed(RuntimeProviderId::Model), arch);
+            for name in ["bind", "listen", "accept", "accept4", "setpgid", "waitid", "getpgrp", "dup2", "pipe2"] {
+                if let Some(nr) = number(name, arch) { assert_eq!(interpret(&provider, nr, [0;6], audit), DENY, "provider {name}"); }
+            }
+            for name in ["dup2", "getpgrp", "pipe2", "setpgid", "waitid", "rename", "renameat"] {
+                if let Some(nr) = number(name, arch) { assert_eq!(interpret(&engine, nr, [0;6], audit), DENY, "engine {name}"); }
+            }
+            for code in [&provider, &engine] {
+                for domain in [2, 10, 16] { assert_eq!(interpret(code, number("socket", arch).unwrap(), [domain,1,0,0,0,0], audit), DENY); }
+                assert_eq!(interpret(code, number("socket", arch).unwrap(), [1,1,0,0,0,0], audit), ALLOW);
+                assert_eq!(interpret(code, number("kill", arch).unwrap(), [0;6], audit), DENY);
+                assert_eq!(interpret(code, number("clone", arch).unwrap(), [0x4111,0,0,0,0,0], audit), DENY);
+            }
+            assert_eq!(interpret(&engine, number("bind", arch).unwrap(), [0;6], audit), ALLOW);
+        }
+    }
+
+    #[test]
+    fn s3_c_engine_and_provider_allow_threads_and_refuse_process_creation() {
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap();
+        let admitted = super::super::rights::admit_engine(&manifest.authority.unwrap()).unwrap();
+        for (arch, audit, fork, vfork) in [(AuditArch::X86_64, 0xc000_003e, Some(57), Some(58)), (AuditArch::Aarch64, 0xc000_00b7, None, None)] {
+            for code in [engine_program(&admitted, arch), program(RuntimeProviderId::Model, &admit_committed(RuntimeProviderId::Model), arch)] {
+                for nr in [fork, vfork].into_iter().flatten() { assert_eq!(interpret(&code, nr, [0;6], audit), DENY); }
+                for flags in [0, 17, 0x4111, 0x1000_0011, 0x1000_4011] {
+                    assert_eq!(interpret(&code, number("clone", arch).unwrap(), [flags,0,0,0,0,0], audit), DENY);
+                }
+                assert_eq!(interpret(&code, number("clone3", arch).unwrap(), [0;6], audit), 0x0005_0026);
+                assert_eq!(interpret(&code, number("clone", arch).unwrap(), [0x3d_0f00,0,0,0,0,0], audit), ALLOW);
+            }
+        }
+    }
+
+    #[test]
+    fn r24_engine_has_no_outbound_socket_authority() {
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap();
+        let admitted = super::super::rights::admit_engine(&manifest.authority.unwrap()).unwrap();
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            let code = engine_program(&admitted, arch);
+            for name in ["connect", "socketpair", "recvmsg"] {
+                assert_eq!(interpret(&code, number(name, arch).unwrap(), [1, 1, 0, 0, 0, 0], audit), DENY, "{name}");
+            }
+            assert!(code.len() <= 256, "{arch:?}: {}", code.len());
+            let sendmsg = match arch { AuditArch::X86_64 => 46, AuditArch::Aarch64 => 211 };
+            assert_eq!(interpret(&code, sendmsg, [0;6], audit), DENY);
+            for name in ["accept", "accept4", "shutdown"] {
+                if let Some(nr) = number(name, arch) {
+                    assert_eq!(interpret(&code, nr, [0;6], audit), ALLOW);
+                }
+            }
+            for option in [2,15,20,21] {
+                assert_eq!(interpret(&code, number("setsockopt", arch).unwrap(), [1,1,option,0,0,0], audit), ALLOW);
+            }
+            for (level, option) in [(1,26),(6,1)] {
+                assert_eq!(interpret(&code, number("setsockopt", arch).unwrap(), [1,level,option,0,0,0], audit), DENY);
+            }
+            assert_eq!(interpret(&code, number("getsockopt", arch).unwrap(), [1,1,4,0,0,0], audit), ALLOW);
+            for (level, option) in [(1,2),(6,4)] {
+                assert_eq!(interpret(&code, number("getsockopt", arch).unwrap(), [1,level,option,0,0,0], audit), DENY);
+            }
+            for kind in [1, 1|0x800|0x80000] {
+                assert_eq!(interpret(&code, number("socket", arch).unwrap(), [1,kind,0,0,0,0], audit), ALLOW);
+            }
+            assert_eq!(interpret(&code, number("socket", arch).unwrap(), [1,2,0,0,0,0], audit), DENY);
+            assert_eq!(interpret(&code, number("socket", arch).unwrap(), [1,1,1,0,0,0], audit), DENY);
+            for name in ["sendto", "recvfrom"] {
+            let sendto = number(name, arch).unwrap();
+            assert_eq!(interpret(&code, sendto, [0;6], audit), ALLOW);
+            for index in [4,5] { for value in [1, 1 << 32] {
+                let mut args = [0;6]; args[index] = value;
+                assert_eq!(interpret(&code, sendto, args, audit), DENY, "{name} destination word {index} {value}");
+            } }
+            }
+        }
+    }
+
+    #[test]
+    fn r9_model_musl_startup_and_file_calls_are_admitted() {
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            let code = program(RuntimeProviderId::Model, &admit_committed(RuntimeProviderId::Model), arch);
+            for name in ["set_tid_address", "openat", "newfstatat", "open", "stat", "lstat"] {
+                if let Some(nr) = number(name, arch) {
+                    assert_eq!(interpret(&code, nr, [0;6], audit), ALLOW, "{arch:?} {name}");
+                }
+            }
+        }
+    }
+
     fn golden(text: &str) -> Vec<Instruction> {
         text.lines().filter(|line| !line.starts_with('#') && !line.is_empty()).map(|line| {
             let fields: Vec<u32> = line.split('#').next().unwrap().split_whitespace().map(|word| {
@@ -329,8 +542,8 @@ mod tests {
     fn model_whole_goldens_match_reviewed_pins() {
         use sha2::{Digest as _, Sha256};
         for (golden, expected) in [
-            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-x86_64.golden").as_slice(), "4fae5d0743d35c1650c6453d6f5bc9541ce67fb4237a99563dd9cafef8bcaf6a"),
-            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-aarch64.golden").as_slice(), "4debc431452131f50261d7fd2a9561503fcb6f9b934222770a35862c5271530c"),
+            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-x86_64.golden").as_slice(), "5f8f9213d3436ab25eb371b81315aae95c4c4c54e8e04cc1c95e46f6a205392a"),
+            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-aarch64.golden").as_slice(), "1c4ea6701a61a3a7f4f2bac98d900d92be8959694ccc439f5b12b3ea24a24119"),
         ] {
             assert_eq!(format!("{:x}", Sha256::digest(golden)), expected);
         }
@@ -350,7 +563,7 @@ mod tests {
         // label, syscall, args, allow
         let cases: [(&str, &str, [u64; 6], bool); 19] = [
             ("thread clone", "clone", [0x3d_0f00, 0, 0, 0, 0, 0], true),
-            ("measured vfork", "clone", [0x4111, 0, 0, 0, 0, 0], true),
+            ("measured vfork", "clone", [0x4111, 0, 0, 0, 0, 0], false),
             ("plain fork", "clone", [0x11, 0, 0, 0, 0, 0], false),
             ("clone newuser", "clone", [0x1000_0011, 0, 0, 0, 0, 0], false),
             ("clone newuser vfork", "clone", [0x1000_4011, 0, 0, 0, 0, 0], false),
@@ -464,7 +677,7 @@ mod tests {
         const POST_PIN: &[&str] = &[
             "rename", "renameat", "accept4", "bind", "connect", "dup2", "getpgrp", "getpid",
             "getsockopt", "listen", "pipe2", "readlink", "recvfrom", "rt_sigprocmask",
-            "sendto", "setpgid", "waitid",
+            "sendto", "setpgid", "waitid", "set_tid_address", "stat", "lstat", "open",
         ];
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
         for arch in ["x86_64", "aarch64"] {
@@ -487,7 +700,11 @@ mod tests {
             let body = line.split('#').next().unwrap().trim();
             if body.is_empty() || line.trim_start().starts_with('#') { index += 1; continue; }
             let name = line.split("# SYS_").nth(1).map(str::trim);
-            if name.is_some_and(|name| drop_names.contains(&name)) { index += 2; continue; }
+            if name.is_some_and(|name| drop_names.contains(&name)) {
+                // The Model open row now checks flags before its allow/deny pair.
+                index += if name == Some("open") && line.split_whitespace().nth(2) == Some("5") { 6 } else { 2 };
+                continue;
+            }
             let fields: Vec<u32> = body.split_whitespace().map(|word| match word.strip_prefix("0x") {
                 Some(hex) => u32::from_str_radix(hex, 16).unwrap(),
                 None => word.parse().unwrap(),
@@ -681,12 +898,12 @@ mod tests {
         }
     }
 
-    /// x86_64 musl `open` for the three helpers. `O_PATH` and `__O_TMPFILE`
+    /// x86_64 musl `open` for the four helpers. `O_PATH` and `__O_TMPFILE`
     /// stay denied. `O_CREAT` stays allowed because Landlock checks it.
     /// aarch64 has no `open`. Did does not get the row. `stat` and `lstat`
     /// are the older metadata calls and are not on Did.
     #[test]
-    fn musl_open_stat_and_lstat_are_only_the_three_helpers() {
+    fn musl_open_stat_and_lstat_are_only_the_four_helpers() {
         const O_CLOEXEC: u64 = 0x80000;
         const O_CREAT: u64 = 0x40;
         const O_PATH: u64 = 0x200000;
@@ -708,6 +925,7 @@ mod tests {
             RuntimeProviderId::Localhost,
             RuntimeProviderId::Object,
             RuntimeProviderId::Chain,
+            RuntimeProviderId::Model,
         ] {
             let admitted = super::super::rights::admit_runtime_grant(provider);
             let prog = program(provider, &admitted, AuditArch::X86_64);
@@ -746,12 +964,10 @@ mod tests {
     }
 
     /// `set_tid_address` records this thread's id. `munmap` returns this
-    /// process's mappings. Both are localhost, object, and chain, on both
-    /// arches. Deleting either name from those three `measured_syscalls`
-    /// turns the allow red. Did, wallet, and model goldens do not gain
-    /// `set_tid_address`. Model already has `munmap`.
+    /// process's mappings. Localhost, Object, Chain and Model need both
+    /// on both architectures. DID and Wallet retain their smaller grants.
     #[test]
-    fn helper_set_tid_address_and_munmap_are_only_the_three_helpers() {
+    fn helper_set_tid_address_and_munmap_follow_the_four_helper_grants() {
         for arch in [AuditArch::X86_64, AuditArch::Aarch64] {
             let audit = match arch {
                 AuditArch::X86_64 => 0xc000_003e,
@@ -767,13 +983,14 @@ mod tests {
                 RuntimeProviderId::Localhost,
                 RuntimeProviderId::Object,
                 RuntimeProviderId::Chain,
+                RuntimeProviderId::Model,
             ] {
                 let admitted = super::super::rights::admit_runtime_grant(provider);
                 let prog = program(provider, &admitted, arch);
                 assert_eq!(interpret(&prog, tid, [0; 6], audit), super::ALLOW, "{provider:?} set_tid_address");
                 assert_eq!(interpret(&prog, unmap, [0; 6], audit), super::ALLOW, "{provider:?} munmap");
             }
-            for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet, RuntimeProviderId::Model] {
+            for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet] {
                 let admitted = super::super::rights::admit_runtime_grant(provider);
                 let prog = program(provider, &admitted, arch);
                 assert_eq!(interpret(&prog, tid, [0; 6], audit), super::DENY, "{provider:?} set_tid_address");

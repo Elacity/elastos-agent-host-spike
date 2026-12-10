@@ -1476,11 +1476,6 @@
     },
     {
       "file": "elastos/crates/elastos-server/src/custody_pool_descriptor.rs",
-      "name": "custody-provider",
-      "slice": 3
-    },
-    {
-      "file": "elastos/crates/elastos-server/src/custody_pool_descriptor.rs",
       "name": "protected-content",
       "slice": 3
     },

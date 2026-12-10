@@ -887,10 +887,31 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/model_provider_config.rs",
-        "save_hosted_offer",
+        "restore_hosted_offer_after_failed_save",
+        "read_hosted_secret",
+        1,
+        mark("home-own", "hosted key", "model provider", "Home reads the hosted key on disk so a failed save never puts an earlier key over a later rotation"),
+    ),
+    row(
+        "elastos-server/src/api/model_provider_config.rs",
+        "restore_hosted_offer_after_failed_save",
         "write_hosted_secret",
         1,
-        mark("home-own", "hosted key custody", "model provider", "Home stores the key for a hosted offer"),
+        mark("home-own", "hosted key custody", "model provider", "Home puts back the earlier key when a hosted save fails before Init"),
+    ),
+    row(
+        "elastos-server/src/api/model_provider_config.rs",
+        "save_hosted_offer",
+        "read_hosted_secret",
+        1,
+        mark("home-own", "hosted key", "model provider", "Home keeps the earlier key of a hosted offer so a failed save can put it back"),
+    ),
+    row(
+        "elastos-server/src/api/model_provider_config.rs",
+        "save_hosted_offer",
+        "write_hosted_secret",
+        2,
+        mark("home-own", "hosted key custody", "model provider", "Home stores the key for a hosted offer, and on a failed config persist puts the earlier key back before restoring the prior offers"),
     ),
     row(
         "elastos-server/src/api/model_provider_config.rs",

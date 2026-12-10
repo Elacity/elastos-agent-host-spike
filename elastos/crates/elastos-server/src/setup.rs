@@ -1613,8 +1613,17 @@ async fn ensure_browser_vm_image_in_context_for_platform(
     if !source_home_dev_mode(data_dir) || installed_release_source(data_dir)?.is_some() {
         // Read and admit the installed signed release before accepting even a
         // cached image. Its components bytes are checked on every local launch.
-        let admitted = admit_installed_components(data_dir, context)?
-            .context("Browser local Engine requires an installed signed release")?;
+        // A pre-records release still supplies this image; capsule launch stays refused.
+        let admitted = match admit_installed_components(data_dir, context) {
+            Ok(Some(admitted)) => admitted,
+            Ok(None) => {
+                anyhow::bail!("Browser local Engine requires an installed signed release");
+            }
+            Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
+                admit_pre_records_browser_image(data_dir, context)?
+            }
+            Err(error) => return Err(error),
+        };
         let info = browser_vm_image::component_info(&admitted.manifest, &platform)
             .map_err(BrowserVmImageInvalid::new)?;
         match browser_vm_image::signed_image(info) {
@@ -1731,6 +1740,36 @@ pub(crate) fn admit_installed_components(
     }))
 }
 
+/// The Browser image from a signed release that predates capsule records.
+/// The signature is still checked. Capsule launch does not use this reader.
+fn admit_pre_records_browser_image(
+    data_dir: &Path,
+    context: FirstPartyCarrierContext,
+) -> anyhow::Result<AdmittedComponents> {
+    let source = installed_release_source(data_dir)?
+        .context("Browser local Engine requires an installed signed release")?;
+    let writer = match context {
+        FirstPartyCarrierContext::Runtime => Some(
+            crate::install_transaction::acquire_installed_writer(data_dir)?.ok_or_else(|| {
+                anyhow::anyhow!("capsule acquisition requires its installation writer")
+            })?,
+        ),
+        FirstPartyCarrierContext::Setup => None,
+    };
+    let binary = fs::canonicalize(&source.install_path)?;
+    let (_release, bytes) =
+        crate::installed_release::read_signed_release(data_dir, &binary, &source, false, false)
+            .context(crate::installed_release::REPAIR)?;
+    let manifest: ComponentsManifest = serde_json::from_slice(&bytes)?;
+    let admission = crate::capsule_record::Admission::pre_records_browser_image(&manifest)?;
+    Ok(AdmittedComponents {
+        bytes,
+        manifest,
+        admission,
+        _writer: writer,
+    })
+}
+
 /// Each component of the installed signed release whose row for this platform
 /// matches its capsule record, with the publisher DID that signed the record.
 /// Empty for a Home without a signed release (a source or CI Home) and for a
@@ -1743,15 +1782,26 @@ pub(crate) fn installed_release_signers(
     };
     let binary = fs::canonicalize(&source.install_path)?;
     // The confined DID start reads the signers during a claimed update restart
-    // too (#1750), through #1816's host-start reader.
+    // too (#1750), through #1816's host-start reader. That restart of a
+    // pre-records Home names no signer; an ordinary read stays refused.
+    let claimed = claimed_update_restart(data_dir, &binary)?;
     let (release, components) =
         crate::installed_release::read_signed_release(data_dir, &binary, &source, false, true)?;
-    let (manifest, admission) = crate::capsule_record::admit_release(
+    let (manifest, admission) = match crate::capsule_record::admit_release(
         &release,
         &source.publisher_dids,
         &components,
         crate::update::detect_release_platform(),
-    )?;
+    ) {
+        Ok(admitted) => admitted,
+        Err(error)
+            if error.is::<crate::capsule_record::UpdateRequired>()
+                && (claimed || !components_list_release_rows(&components)) =>
+        {
+            return Ok(Default::default());
+        }
+        Err(error) => return Err(error),
+    };
     let Some(records) = admission.records() else {
         return Ok(Default::default());
     };
@@ -1871,6 +1921,9 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     download_component(data_dir, &row, &dest, FirstPartyCarrierContext::Runtime).await?;
     write_cache_metadata(&manifest, Some(platform_info), &platform, name, &dest)?;
     record_install_cid(data_dir, &dest, &dest);
+    // A first install is admitted only when the folder matches the signed
+    // record, the same comparison an already-installed launch makes.
+    verify_installed_launch_closure(data_dir, name).await?;
     drop(admitted);
 
     let installed_manifest = dest.join("capsule.json");
@@ -2062,14 +2115,16 @@ pub(crate) fn capsule_component_has_release_identity(data_dir: &Path, name: &str
 
 /// Admit an unsigned capsule at `dir` only when setup installed it there from
 /// this Home's signed release: `components.json` matches the publisher-signed
-/// release, and the capsule's CID and archive receipts match its entry.
+/// release, and its folder walk CID matches its signed capsule record.
 pub(crate) fn verify_installed_release_capsule(
     data_dir: &Path,
     name: &str,
     dir: &Path,
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
-    if let Some(pins) = installed_launch_release_pins(data_dir)? {
+    {
+        let pins = installed_launch_release_pins(data_dir)?
+            .context("The installed release has no signed capsule records or launch pins")?;
         let row = pins.resolve(name, false)?;
         let signed = data_dir.join(row.info().install_path.as_ref().unwrap());
         let signed = crate::capsule_record::canonical_install_path(&signed).map_err(|error| {
@@ -2083,43 +2138,12 @@ pub(crate) fn verify_installed_release_capsule(
         futures_lite::future::block_on(judge_installed_closure(
             data_dir, name, &row, &pins, &trust,
         ))?;
-        return Ok(());
+        Ok(())
     }
-    let source = installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
-    let binary = fs::canonicalize(&source.install_path)?;
-    let components =
-        crate::installed_release::read_signed_components(data_dir, &binary, &source, false, true)?;
-    let manifest: ComponentsManifest = serde_json::from_slice(&components)?;
-    let (Some(component), Some(entry)) = (manifest.external.get(name), manifest.capsules.get(name))
-    else {
-        anyhow::bail!("'{name}' is not a capsule of the installed signed release");
-    };
-    let platform_info = resolve_platform_info(component, &detect_platform());
-    let install_path = resolve_install_path(component, platform_info)
-        .ok_or_else(|| anyhow::anyhow!("capsule '{name}' has no install path"))?;
-    anyhow::ensure!(
-        !entry.cid.trim().is_empty()
-            && fs::canonicalize(data_dir.join(install_path))? == fs::canonicalize(dir)?,
-        "capsule '{name}' is not at its signed release install path"
-    );
-    installed_as_signed(&manifest, data_dir, name, component, platform_info)
-}
-
-/// Whether the folder setup installed for `name` is the signed release's, by
-/// its receipts and manifest.
-fn installed_as_signed(
-    manifest: &ComponentsManifest,
-    data_dir: &Path,
-    name: &str,
-    component: &Component,
-    platform_info: Option<&PlatformInfo>,
-) -> anyhow::Result<()> {
-    match component_install_state_for_name(manifest, data_dir, name, component, platform_info) {
-        InstallState::Installed => Ok(()),
-        InstallState::Missing => anyhow::bail!("capsule '{name}' is not installed"),
-        InstallState::Stale(reason) => {
-            anyhow::bail!("capsule '{name}' differs from the signed release: {reason}")
-        }
+    #[cfg(not(unix))]
+    {
+        let _ = (data_dir, name, dir);
+        anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
     }
 }
 
@@ -2974,6 +2998,16 @@ pub(crate) async fn ensure_local_model_engine(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    // URL-only engines are refused before record admission. A release that
+    // lists a record for a path this row does not use is a different fault.
+    info.release_path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "llama-server must come from the signed release; URL-only engines are refused"
+            )
+        })?;
     let writer = crate::install_transaction::acquire_installed_writer(data_dir)?;
     let installed = if let Some(source) = installed_release_source(data_dir)? {
         let guard = writer.as_ref().ok_or_else(|| {
@@ -2992,14 +3026,6 @@ pub(crate) async fn ensure_local_model_engine(
     } else {
         None
     };
-    info.release_path
-        .as_deref()
-        .filter(|path| !path.trim().is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "llama-server must come from the signed release; URL-only engines are refused"
-            )
-        })?;
     // Source-checkout Homes build the engine during setup; only signed releases
     // carry a prebuilt bundle that Assistant can fetch on demand.
     if let Some(refusal) = local_model_engine_acquisition_refusal(info) {
@@ -3350,6 +3376,102 @@ pub(crate) fn write_install_cid(
     _dir: &Path,
 ) -> anyhow::Result<()> {
     Err(windows_unsupported("installed capsule identity ledger"))
+}
+
+/// Receipts the signed bundle CID hashes, written on the staged tree before
+/// it is swapped into place. A crash before the swap leaves the installed
+/// folder unchanged. A `capsule_metadata` row gets the companion executable
+/// receipt the signer hashes, and `home-cli` then gets `bin/home-cli`.
+#[cfg(unix)]
+pub(crate) fn write_recorded_receipts(
+    row: &crate::capsule_record::AdmittedRow,
+    dest: &Path,
+    pins: Option<&crate::capsule_record::ReleasePins>,
+) -> anyhow::Result<()> {
+    if !dest.is_dir() {
+        return Ok(());
+    }
+    write_platform_cache_metadata(row.info(), dest)?;
+    if let Some(pins) = pins {
+        write_metadata_executable_receipt(pins, row, dest)?;
+    }
+    if row.name() != "home-cli" {
+        return Ok(());
+    }
+    let executable = dest.join("bin/home-cli");
+    anyhow::ensure!(
+        executable.is_file(),
+        "Home CLI executable missing from signed archive"
+    );
+    fs::write(
+        dest.join(CACHED_EXECUTABLE_SHA_FILE),
+        format!("{}\n", bare_sha256(&compute_sha256_checksum(&executable)?)),
+    )?;
+    Ok(())
+}
+
+/// The signer hashes one `.elastos-executable-sha256` into a metadata folder
+/// when a component platform has no `binary_path`, the same checksum, and an
+/// extract path under the metadata extract path. One distinct hash is written.
+/// Several distinct hashes are a refusal, the same rule the signer uses.
+#[cfg(unix)]
+fn write_metadata_executable_receipt(
+    pins: &crate::capsule_record::ReleasePins,
+    row: &crate::capsule_record::AdmittedRow,
+    dest: &Path,
+) -> anyhow::Result<()> {
+    let Some(component) = pins.component(row.name()) else {
+        return Ok(());
+    };
+    let Some(metadata) = component.capsule_metadata.as_ref() else {
+        return Ok(());
+    };
+    let info = row.info();
+    let metadata_row = metadata.platforms.values().any(|platform| {
+        platform.release_path == info.release_path
+            && platform.extract_path == info.extract_path
+            && platform.checksum == info.checksum
+            && platform.cid == info.cid
+    });
+    if !metadata_row {
+        return Ok(());
+    }
+    let prefix = format!("{}/", info.extract_path.as_deref().unwrap_or(""));
+    let checksum = info.checksum.as_deref().unwrap_or("");
+    let mut hashes = std::collections::BTreeSet::new();
+    for binary in component.platforms.values() {
+        if binary.binary_path.is_some() || binary.checksum.as_deref() != Some(checksum) {
+            continue;
+        }
+        let Some(path) = binary.extract_path.as_deref() else {
+            continue;
+        };
+        if !path.starts_with(&prefix) {
+            continue;
+        }
+        let relative = Path::new(&path[prefix.len()..]);
+        anyhow::ensure!(
+            !relative.as_os_str().is_empty()
+                && relative
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "archive executable path is not inside the metadata folder"
+        );
+        let executable = dest.join(relative);
+        anyhow::ensure!(
+            fs::symlink_metadata(&executable)?.file_type().is_file(),
+            "archive executable {} is not a regular file",
+            executable.display()
+        );
+        hashes.insert(bare_sha256(&compute_sha256_checksum(&executable)?).to_owned());
+    }
+    if hashes.len() > 1 {
+        anyhow::bail!("metadata executable receipts differ across platforms");
+    }
+    if let Some(hash) = hashes.iter().next() {
+        fs::write(dest.join(CACHED_EXECUTABLE_SHA_FILE), format!("{hash}\n"))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_platform_cache_metadata(
@@ -4011,14 +4133,16 @@ pub(crate) async fn repair_installed_support(
             }
         }
     }
-    // Admission requires the Home profile on every installation, so repair does too.
+    // Repair keeps this installation's Home profile selection. A signed release
+    // can also belong to an installation that has no Home document.
+    let home = crate::api::browser_capsules::installed_home_document(data_dir).is_some();
     // Boxed: the update state machine already carries the target's own refresh.
     let repaired = Box::pin(refresh_support(
         data_dir,
         &manifest,
         &manifest,
         &detect_platform(),
-        true,
+        home,
         &records,
         carrier_context,
     ))
@@ -4523,8 +4647,7 @@ fn plan_update_support<'a>(
         // An interrupted Undo can leave another release's bytes under an unchanged
         // description; those are replaced like a changed component. So are
         // installed bytes that differ from the cached signed archive.
-        let missing = release_archive_missing(&records.next, data_dir, name)
-            || installed_bytes_differ(&records.next, data_dir, name);
+        let missing = installed_support_needs_repair(&records.next, data_dir, name);
         let artifact = !matches!(state, InstallState::Installed)
             || component_signature(old_component, platform)
                 != component_signature(Some(component), platform)
@@ -4628,8 +4751,7 @@ fn repair_kept_closures<'a>(
                     .is_file();
                 let stale = installed
                     && !intact.contains(dep)
-                    && (release_archive_missing(&records.next, data_dir, dep)
-                        || installed_bytes_differ(&records.next, data_dir, dep));
+                    && installed_support_needs_repair(&records.next, data_dir, dep);
                 if installed && !stale {
                     intact.insert(dep.to_owned());
                     continue;
@@ -4791,8 +4913,10 @@ pub(crate) async fn refresh_installed_components_for_update_in_context(
         return Ok(Vec::new());
     };
     let old_manifest: ComponentsManifest = serde_json::from_slice(old_bytes)?;
-    // An operator or bootstrap-only installation has no Home to complete.
-    let home = crate::api::browser_capsules::installed_home_document(data_dir).is_some();
+    // A records-bearing release requires its Home profile in admission, staging
+    // and repair, including before its first Home document has been installed.
+    let home = records.next.records().is_some()
+        || crate::api::browser_capsules::installed_home_document(data_dir).is_some();
     refresh_support(
         data_dir,
         &old_manifest,
@@ -4814,6 +4938,7 @@ fn admit_planned_records(
 ) -> anyhow::Result<()> {
     for item in plan {
         if item.artifact && matches!(item.info.strategy.as_deref(), None | Some("prebuilt")) {
+            required_release_path(item.name, item.info)?;
             records.next.row(item.name, item.info)?;
         }
         if let Some(info) = item
@@ -4825,6 +4950,7 @@ fn admit_planned_records(
                 resolve_component_capsule_metadata_platform_info(metadata, platform)
             })
         {
+            required_release_path(item.name, info)?;
             records.next.row(item.name, info)?;
         }
     }
@@ -4849,8 +4975,8 @@ async fn refresh_support(
         home,
         records,
     )?;
-    admit_planned_records(&plan, platform, records)?;
     refuse_unwritable_plan(&plan, platform)?;
+    admit_planned_records(&plan, platform, records)?;
     // A refresh writes in place, so with capsule records (on Unix) the kept
     // roots and the staged capsule metadata are judged before the first write,
     // and a refusal leaves the data directory as it was. Without records, or
@@ -5035,6 +5161,22 @@ fn merge_hardlinked_files(source: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A release capsule has a platform row and capsule metadata or a capsule
+/// destination. Missing destinations still reach strict signed-row resolution.
+#[cfg(unix)]
+fn is_release_capsule_member(component: &Component, platform: &str) -> bool {
+    let Some(info) = resolve_platform_info(component, platform) else {
+        return false;
+    };
+    component.capsule_metadata.is_some()
+        || resolve_install_path(component, Some(info)).is_none_or(|path| {
+            Path::new(path)
+                .components()
+                .next()
+                .is_some_and(|part| part.as_os_str() == "capsules")
+        })
+}
+
 /// Only the archive cache and the release's own capsule directories are
 /// linked. Store slots and other folders under `capsules/` are not read by the
 /// kept-closure check, so they are left out.
@@ -5056,9 +5198,12 @@ fn copy_capsule_layer(
             merge_hardlinked_files(&entry.path(), &into)?;
             continue;
         }
-        let member = name.to_str().is_some_and(|name| {
-            release.external.contains_key(name) || release.capsules.contains_key(name)
-        });
+        let member =
+            name.to_str().is_some_and(|name| {
+                release.external.get(name).is_some_and(|component| {
+                    is_release_capsule_member(component, &detect_platform())
+                }) || release.capsules.contains_key(name)
+            });
         if !member {
             continue;
         }
@@ -5121,6 +5266,15 @@ async fn verify_kept_release_closures(
         if !manifest.is_file() {
             continue;
         }
+        // Native-only components can have metadata folders on disk. Only the
+        // release's capsule members need strict signed capsule resolution here.
+        if new
+            .external
+            .get(name)
+            .is_none_or(|component| !is_release_capsule_member(component, &detect_platform()))
+        {
+            continue;
+        }
         let row = pins.resolve(name, false)?;
         judge_installed_closure(store, name, &row, pins, &trust)
             .await
@@ -5174,6 +5328,7 @@ async fn verify_kept_closures_before_refresh(
                 let row = records.next.row(name, info)?;
                 stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context).await?;
                 write_cache_metadata(new, Some(info), platform, name, &dest)?;
+                judge_staged_capsule(stage.path(), name, &row, install_path, records).await?;
             }
         }
         if !item.metadata {
@@ -5190,6 +5345,7 @@ async fn verify_kept_closures_before_refresh(
         write_platform_cache_metadata(info, &dest)?;
         write_archive_executable_receipt(component, platform, info, &dest)?;
         refuse_stale_capsule_metadata(name, component, &dest)?;
+        judge_staged_capsule(stage.path(), name, &row, path, records).await?;
     }
     let artifacts = plan
         .iter()
@@ -5488,6 +5644,10 @@ pub(crate) async fn stage_planned_update_support(
             } else {
                 write_cache_metadata(&plan.manifest, Some(info), platform, name, &dest)?;
             }
+            let install_path = relative
+                .to_str()
+                .context("support install path is not Unicode")?;
+            judge_staged_capsule(stage.path(), name, &row, install_path, records).await?;
             if !metadata && info.binary_path.is_some() {
                 let alias = PathBuf::from("bin").join(name);
                 crate::install_transaction::validate_support_path(&alias)?;
@@ -6201,6 +6361,22 @@ async fn installed_closure_differs(
     }
 }
 
+/// The installed capsule of `name` is there, and its signed archive is cached,
+/// but the folder is not the record: its bytes differ, a receipt the record
+/// hashes is absent, or the folder CID is not the signed bundle CID. A missing
+/// folder or archive is judged by the caller. Fetch is absent, so nothing is
+/// published. Repair and update both use this, so a crash between receipt
+/// writes is replaced instead of failing closed on the next start.
+fn installed_support_needs_repair(
+    admission: &crate::capsule_record::Admission,
+    data: &Path,
+    name: &str,
+) -> bool {
+    release_archive_missing(admission, data, name)
+        || installed_bytes_differ(admission, data, name)
+        || installed_bundle_cid_differs(admission, data, name)
+}
+
 /// The installed capsule of `name` is there, its signed archive is cached, and
 /// the two hold different bytes. A missing folder or archive is judged by the
 /// caller. Fetch is absent, so the comparison publishes nothing.
@@ -6227,6 +6403,112 @@ fn installed_bytes_differ(
     }
 }
 
+/// The installed folder's bundle CID is not the signed record's. An absent
+/// receipt changes that CID, because the record hashes the receipts setup
+/// writes. A folder past the walk's byte budget is named by its archive CID.
+fn installed_bundle_cid_differs(
+    admission: &crate::capsule_record::Admission,
+    data: &Path,
+    name: &str,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(pins) = admission.pins.as_deref() else {
+            return false;
+        };
+        let Ok(row) = pins.resolve(name, false) else {
+            return false;
+        };
+        folder_record_cid_differs(data, &row, pins)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (admission, data, name);
+        false
+    }
+}
+
+/// True when the installed folder is not the record's bundle CID.
+#[cfg(unix)]
+fn folder_record_cid_differs(
+    store: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+    pins: &crate::capsule_record::ReleasePins,
+) -> bool {
+    let Some(install) = row.info().install_path.as_deref() else {
+        return false;
+    };
+    let folder = store.join(install);
+    if !folder.join("capsule.json").is_file() {
+        return false;
+    }
+    let Ok(record) = pins.record(row) else {
+        return true;
+    };
+    match crate::bundle_admission::folder_or_archive_cid(&folder, row) {
+        Ok(named) => named.cid() != record.bundle_cid,
+        Err(_) => true,
+    }
+}
+
+/// A host destination belongs to the exact external row in the signed release.
+/// Its archive digest is checked before extraction; capsule folder identities
+/// belong to the separate capsule-store rows, including shared upstream archives.
+#[cfg(unix)]
+fn judge_host_destination(
+    data: &Path,
+    dest: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+    pins: &crate::capsule_record::ReleasePins,
+) -> anyhow::Result<()> {
+    pins.record(row)?;
+    let signed = pins.resolve(row.name(), true)?;
+    let path = signed
+        .info()
+        .install_path
+        .as_deref()
+        .context("signed host row has no destination")?;
+    refuse_unsafe_install_path(row.name(), path)?;
+    anyhow::ensure!(
+        serde_json::to_value(row.with_install_path(path).info())?
+            == serde_json::to_value(signed.info())?
+            && row
+                .info()
+                .install_path
+                .as_deref()
+                .is_none_or(|actual| actual == path)
+            && crate::capsule_record::canonical_install_path(dest)?
+                == crate::capsule_record::canonical_install_path(&data.join(path))?,
+        "{} differs from its signed host row or destination",
+        row.name()
+    );
+    Ok(())
+}
+
+/// A staged capsule is admitted only when its folder matches the signed record.
+/// The signed capsule destinations define this check's members. Host tools
+/// keep their archive checks even when their libexec tree has capsule.json.
+#[cfg(unix)]
+async fn judge_staged_capsule(
+    stage: &Path,
+    name: &str,
+    row: &crate::capsule_record::AdmittedRow,
+    install_path: &str,
+    records: &crate::capsule_record::UpdateRecords,
+) -> anyhow::Result<()> {
+    let Some(pins) = records.next.pins.as_deref() else {
+        return Ok(());
+    };
+    if !pins.member(stage, &stage.join(install_path)) {
+        return judge_host_destination(stage, &stage.join(install_path), row, pins);
+    }
+    let row = row.with_install_path(install_path);
+    let trust = pins.trust()?;
+    judge_installed_closure(stage, name, &row, pins, &trust)
+        .await
+        .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
+}
+
 /// An installed root is opened only when its signed archive and every
 /// dependency still match. Fetch is absent, so this publishes nothing and
 /// takes no installation writer.
@@ -6235,6 +6517,8 @@ pub(crate) async fn verify_installed_launch_closure(
     data_dir: &Path,
     name: &str,
 ) -> anyhow::Result<()> {
+    // Signed pre-records installs return UpdateRequired during admission.
+    // A source Home keeps its separate development trust path.
     let Some(pins) = installed_launch_release_pins(data_dir)? else {
         return Ok(());
     };
@@ -6254,6 +6538,31 @@ async fn judge_installed_closure(
     pins: &crate::capsule_record::ReleasePins,
     trust: &elastos_runtime::signature::SignatureVerifier,
 ) -> anyhow::Result<()> {
+    let folder = store.join(
+        row.info()
+            .install_path
+            .as_deref()
+            .context("signed capsule has no install path")?,
+    );
+    // The folder walk and the over-budget archive CID are one rule, shared
+    // with staging. A placeholder archive CID does not pass.
+    match crate::bundle_admission::folder_or_archive_cid(&folder, row) {
+        Ok(crate::bundle_admission::NamedBundleCid::Folder(actual)) => {
+            anyhow::ensure!(
+                actual == pins.record(row)?.bundle_cid,
+                "installed folder differs from the signed capsule record bundle CID for {name}"
+            );
+        }
+        Ok(crate::bundle_admission::NamedBundleCid::Archive(archive_cid)) => {
+            let signed = &pins.record(row)?.bundle_cid;
+            anyhow::ensure!(
+                signed == &archive_cid,
+                "signed capsule record bundle CID for {name} differs from \
+                 the signed archive CID: record {signed}, archive {archive_cid}"
+            );
+        }
+        Err(error) => return Err(anyhow::anyhow!("{error}")),
+    }
     let mut session = crate::release_closure::Session::new(store, None);
     let (manifest, entries) = session
         .open_artifact(row, crate::bundle_admission::BUNDLE_WALK_BUDGET)
@@ -6263,7 +6572,7 @@ async fn judge_installed_closure(
                 "capsule '{name}' closure cannot be verified; open Home to repair signed archives"
             )
         })?;
-    session.publish()?;
+    session.publish(None)?;
     crate::bundle_admission::judge_release_closure(
         row.info()
             .checksum
@@ -6287,8 +6596,16 @@ async fn judge_installed_closure(
 }
 
 #[cfg(not(unix))]
-async fn verify_installed_launch_closure(_data_dir: &Path, _name: &str) -> anyhow::Result<()> {
-    Ok(())
+pub(crate) async fn verify_installed_launch_closure(
+    data_dir: &Path,
+    _name: &str,
+) -> anyhow::Result<()> {
+    // A source Home has no signed release and keeps its development launch path.
+    // A signed release has no closure walk on this platform.
+    if installed_release_source(data_dir)?.is_none() {
+        return Ok(());
+    }
+    anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
 }
 
 /// Pins are admitted from the installed release's signed capsule records.
@@ -6312,15 +6629,56 @@ pub(crate) fn installed_launch_release_pins(
         return Ok(None);
     };
     let binary = fs::canonicalize(&source.install_path)?;
+    // A claimed update restart may open a pre-records Home so the journal can
+    // finish. Every other launch keeps the update refusal.
+    let claimed = claimed_update_restart(data, &binary)?;
     let (release, components) =
         crate::installed_release::read_signed_release(data, &binary, &source, false, true)?;
-    let (_, admission) = crate::capsule_record::admit_release(
+    match crate::capsule_record::admit_release(
         &release,
         &source.publisher_dids,
         &components,
         crate::update::detect_release_platform(),
-    )?;
-    Ok(admission.pins)
+    ) {
+        Ok((_, admission)) => Ok(admission.pins),
+        Err(error) if claimed && error.is::<crate::capsule_record::UpdateRequired>() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// A components document lists a row a record would have to cover.
+fn components_list_release_rows(components: &[u8]) -> bool {
+    let Ok(manifest) = serde_json::from_slice::<ComponentsManifest>(components) else {
+        return true;
+    };
+    manifest.external.values().any(|component| {
+        let metadata = component
+            .capsule_metadata
+            .iter()
+            .flat_map(|metadata| metadata.platforms.values());
+        component.platforms.values().chain(metadata).any(|info| {
+            info.release_path
+                .as_deref()
+                .is_some_and(|path| !path.is_empty())
+        })
+    })
+}
+
+/// True when this process is the update controller's claimed host start.
+#[cfg(unix)]
+fn claimed_update_restart(data: &Path, binary: &Path) -> anyhow::Result<bool> {
+    crate::install_transaction::claimed_host_start_with_generation(
+        data,
+        binary,
+        std::env::var("ELASTOS_UPDATE_GENERATION").ok().as_deref(),
+        std::process::id(),
+    )
+}
+
+/// Windows has no update-controller restart journal. An ordinary read stays refused.
+#[cfg(not(unix))]
+fn claimed_update_restart(_data: &Path, _binary: &Path) -> anyhow::Result<bool> {
+    Ok(false)
 }
 
 #[cfg(unix)]
@@ -6342,6 +6700,18 @@ pub(crate) fn release_trust(
     Ok(trust)
 }
 
+/// No release records apply only to a source Home: no release pins, the owner's
+/// `dev_mode = true`, and no installed signed release. Always asked of the Home
+/// (`store`), never of a staging folder. An unpinned name is then not a closure
+/// member; an explicit CID is still a store pin. Every other Home refuses it.
+#[cfg(unix)]
+fn unsigned_source_home_records_absent(
+    store: &Path,
+    pins: Option<&crate::capsule_record::ReleasePins>,
+) -> anyhow::Result<bool> {
+    Ok(pins.is_none() && source_home_dev_mode(store) && installed_release_source(store)?.is_none())
+}
+
 /// The closure check both legacy registry unpacks use. A recorded release
 /// resolves every requirement, including an explicit CID. A release without
 /// records still refuses an explicit CID whose store slot is missing.
@@ -6351,7 +6721,7 @@ pub(crate) fn verify_acquired_capsule_closure(
     folder: &Path,
 ) -> anyhow::Result<()> {
     let pins = installed_release_pins(data_dir)?;
-    let records_absent = pins.is_none() && !crate::capsule_record::REQUIRED;
+    let records_absent = unsigned_source_home_records_absent(data_dir, pins.as_deref())?;
     let trust = match pins.as_deref() {
         Some(pins) => pins.trust()?,
         None => release_trust(data_dir)?,
@@ -6405,7 +6775,13 @@ fn publish_checked_dir(
     dest: &Path,
     budget: elastos_bundle_identity::Budget,
 ) -> anyhow::Result<()> {
-    let pins = installed_release_pins(data_dir)?;
+    let pins = match installed_release_pins(data_dir) {
+        Ok(pins) => pins,
+        Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
+            return refuse_pre_records_publication(data_dir, folder, budget);
+        }
+        Err(error) => return Err(error),
+    };
     let trust = match pins.as_deref() {
         Some(pins) => pins.trust()?,
         None => release_trust(data_dir)?,
@@ -6416,9 +6792,35 @@ fn publish_checked_dir(
         folder,
         dest,
         budget,
-        (pins.as_deref(), trust),
+        (pins.as_deref(), trust, false),
         None,
     ))
+}
+
+/// Closure budgeting still runs for a pre-records Home. A walk that would
+/// install is refused as an update, and nothing is copied.
+#[cfg(unix)]
+fn refuse_pre_records_publication(
+    data_dir: &Path,
+    folder: &Path,
+    budget: elastos_bundle_identity::Budget,
+) -> anyhow::Result<()> {
+    let trust = release_trust(data_dir)?;
+    let checked = futures_lite::future::block_on(verify_release_folder(
+        data_dir,
+        data_dir,
+        folder,
+        budget,
+        &trust,
+        crate::bundle_admission::RequirementRelease::RecordsAbsent,
+        None,
+    ));
+    match checked {
+        // Closure budgeting stays a budget refusal. Every other outcome of
+        // publishing a pre-records Home is the update refusal, and nothing is copied.
+        Err(error) if format!("{error:#}").contains("bundle_walk_over_budget") => Err(error),
+        Err(_) | Ok(()) => Err(crate::capsule_record::UpdateRequired.into()),
+    }
 }
 
 #[cfg(unix)]
@@ -6431,11 +6833,12 @@ async fn publish_release_dir(
     authority: (
         Option<&crate::capsule_record::ReleasePins>,
         elastos_runtime::signature::SignatureVerifier,
+        bool,
     ),
     fetch: Option<&crate::update::FetchFn>,
 ) -> anyhow::Result<()> {
-    let (pins, trust) = authority;
-    let records_absent = pins.is_none() && !crate::capsule_record::REQUIRED;
+    let (pins, trust, pre_records_rollback) = authority;
+    let records_absent = pre_records_rollback || unsigned_source_home_records_absent(store, pins)?;
     let pins = pins.filter(|pins| pins.member(data_dir, dest));
     match fs::symlink_metadata(folder.join("capsule.json")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -6490,18 +6893,64 @@ async fn extract_release_tarball(
         "bundle_walk_over_budget: release artifact passes the archive bytes limit"
     );
     verify_release_bytes(row.name(), data, row.info())?;
+    let host = row
+        .pins
+        .as_deref()
+        .filter(|pins| !pins.member(data_dir, dest));
+    if let Some(pins) = host {
+        judge_host_destination(data_dir, dest, row, pins)?;
+    }
     let (_temp, extracted) = crate::release_closure::unpack(data, row)?;
     // Inputs without a declared size and checksum keep the file-byte walk.
     let legacy =
         row.info().size.is_none() || row.info().checksum.as_deref().is_none_or(str::is_empty);
     if extracted.is_dir() {
+        if host.is_some() {
+            // The signed host row owns this archive and destination. Its
+            // capsule.json is upstream payload, rather than a capsule closure.
+            return atomic_copy_dir(&extracted, dest);
+        }
+        // Receipts land in the staged tree before the swap, so the installed
+        // folder and the signed bundle CID appear together. The archive cache
+        // is written after the swap: a crash there is a missing archive, which
+        // repair replaces.
+        if let Some(pins) = row
+            .pins
+            .as_deref()
+            .filter(|pins| pins.member(data_dir, dest))
+        {
+            write_recorded_receipts(row, &extracted, Some(pins))?;
+            // The staged folder is refused before any swap into `dest` and
+            // before the caller records an install CID.
+            crate::bundle_admission::staged_folder_matches_record(pins, &extracted, row)
+                .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+        }
         if legacy && extracted.join("capsule.json").try_exists()? {
-            let legacy_pins = if row.pins.is_none() && fetch.is_none() {
-                installed_release_pins(data_dir)?
-            } else {
-                row.pins.clone()
-            };
-            let records_absent = legacy_pins.is_none() && !crate::capsule_record::REQUIRED;
+            let (legacy_pins, records_absent) =
+                if row.pins.is_none() && fetch.is_none() && !row.is_pre_records_rollback() {
+                    match installed_release_pins(data_dir) {
+                        Ok(pins) => {
+                            let records_absent =
+                                unsigned_source_home_records_absent(store, pins.as_deref())?;
+                            (pins, records_absent)
+                        }
+                        Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
+                            // Same refusal as publish_checked_dir: budget stays a
+                            // budget error, and nothing is copied.
+                            return refuse_pre_records_publication(
+                                data_dir,
+                                &extracted,
+                                crate::bundle_admission::BUNDLE_WALK_BUDGET,
+                            );
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    let pins = row.pins.clone();
+                    let records_absent = row.is_pre_records_rollback()
+                        || unsigned_source_home_records_absent(store, pins.as_deref())?;
+                    (pins, records_absent)
+                };
             let pins = legacy_pins
                 .as_deref()
                 .filter(|pins| pins.member(data_dir, dest));
@@ -6526,7 +6975,7 @@ async fn extract_release_tarball(
             .await
             .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
             atomic_copy_dir(&extracted, dest)?;
-        } else if row.pins.is_none() && fetch.is_none() {
+        } else if row.pins.is_none() && fetch.is_none() && !row.is_pre_records_rollback() {
             publish_checked_dir(
                 data_dir,
                 &extracted,
@@ -6544,7 +6993,7 @@ async fn extract_release_tarball(
                 &extracted,
                 dest,
                 crate::bundle_admission::BUNDLE_WALK_BUDGET,
-                (row.pins.as_deref(), trust),
+                (row.pins.as_deref(), trust, row.is_pre_records_rollback()),
                 fetch,
             )
             .await?;
@@ -10681,16 +11130,19 @@ pub(crate) mod tests {
         assert!(packed.success());
         let bytes = fs::read(&archive).unwrap();
         let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&bytes)));
+        let archive_cid = catalog_head_cid(&bytes).unwrap();
         let manifest = serde_json::json!({
             "schema": "elastos.components/v1",
             "external": {"kubo": {
                 "platforms": {platform.clone(): {
                     "release_path": "kubo.tar.gz", "extract_path": "kubo/ipfs",
-                    "install_path": "bin/kubo", "checksum": checksum.clone()
+                    "install_path": "bin/kubo", "checksum": checksum.clone(),
+                    "size": bytes.len(), "cid": archive_cid.clone()
                 }},
                 "capsule_metadata": {"install_path": "capsules/kubo", "platforms": {platform.clone(): {
                     "release_path": "kubo.tar.gz", "extract_path": "kubo",
-                    "install_path": "capsules/kubo", "checksum": checksum
+                    "install_path": "capsules/kubo", "checksum": checksum,
+                    "size": bytes.len(), "cid": archive_cid
                 }}}
             }},
             "capsules": {},
@@ -10865,7 +11317,33 @@ pub(crate) mod tests {
                     serde_json::json!(cid);
                 cid
             } else {
-                "release-path:kubo.tar.gz".to_string()
+                catalog_head_cid(&bytes).unwrap()
+            };
+            let record_key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
+            let record_did = crate::crypto::encode_signing_key_did(&record_key);
+            let record = crate::capsule_record::signed_record_v2(
+                &record_key,
+                serde_json::json!({
+                    "schema": "elastos.capsule.record/v2",
+                    "name": "kubo",
+                    "platform": platform,
+                    "capsule_version": null,
+                    "sha256": hex::encode(sha2::Sha256::digest(&bytes)),
+                    "size": bytes.len(),
+                    "cid": expected_key.clone(),
+                    "bundle_cid": expected_key.clone(),
+                    "release_path": "kubo.tar.gz",
+                    "signer_did": record_did.clone(),
+                }),
+            );
+            let listed = crate::capsule_record::record_release_fields(&record_key, vec![record]);
+            let records =
+                crate::capsule_record::CapsuleRecords::from_release(&listed, &[record_did])
+                    .unwrap()
+                    .unwrap();
+            let update = crate::capsule_record::UpdateRecords {
+                installed: None,
+                next: crate::capsule_record::Admission::listing(Some(records)),
             };
             let components = serde_json::to_vec(&components).unwrap();
             let fetch: crate::update::FetchFn = Box::new(move |key| {
@@ -10882,7 +11360,7 @@ pub(crate) mod tests {
                 &components,
                 &components,
                 &platform,
-                &crate::capsule_record::UpdateRecords::default(),
+                &update,
                 &fetch,
                 &mut Owner,
             )
@@ -11328,7 +11806,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn update_fetches_only_rows_whose_signed_record_changed_and_admits_them_first() {
-        use crate::capsule_record::{signed_record, CapsuleRecords, UpdateRecords};
+        use crate::capsule_record::{signed_record_v2, CapsuleRecords, UpdateRecords};
         use sha2::Digest as _;
         use std::future::Future;
         use std::pin::Pin;
@@ -11378,13 +11856,16 @@ pub(crate) mod tests {
         let (key, _) = elastos_runtime::signature::generate_keypair();
         let did = crate::crypto::encode_signing_key_did(&key);
         let records = |row: &serde_json::Value, version: Option<&str>| {
-            let payload = serde_json::json!({"schema": "elastos.capsule.record/v1",
+            let payload = serde_json::json!({"schema": "elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu",
                 "name": "fixture-provider", "platform": "darwin-arm64", "capsule_version": version,
                 "sha256": &row["checksum"].as_str().unwrap()["sha256:".len()..],
                 "size": row["size"], "cid": row["cid"], "release_path": row["release_path"],
                 "signer_did": did});
             CapsuleRecords::from_release(
-                &serde_json::json!({"capsule_records": [signed_record(&key, payload)]}),
+                &crate::capsule_record::record_release_fields(
+                    &key,
+                    vec![signed_record_v2(&key, payload)],
+                ),
                 std::slice::from_ref(&did),
             )
             .unwrap()
@@ -11439,14 +11920,7 @@ pub(crate) mod tests {
                 records(&wrong_size, None),
                 "differs from the release components",
             ),
-            (
-                CapsuleRecords::from_release(
-                    &serde_json::json!({"capsule_records": []}),
-                    std::slice::from_ref(&did),
-                )
-                .unwrap(),
-                "no signed capsule record for fixture-provider",
-            ),
+            (None, "The release lists no capsule records"),
         ];
         for (next_records, refusal) in refusals {
             let update = UpdateRecords {
@@ -11526,14 +12000,10 @@ pub(crate) mod tests {
             .unwrap()
         };
         fs::create_dir_all(temp.path().join("capsules/fixture-app")).unwrap();
-        let empty = CapsuleRecords::from_release(
-            &serde_json::json!({"capsule_records": []}),
-            std::slice::from_ref(&did),
-        )
-        .unwrap();
+        let listing = records(&next, None);
         let update = UpdateRecords {
             installed: None,
-            next: crate::capsule_record::Admission::listing(empty),
+            next: crate::capsule_record::Admission::listing(listing),
         };
         let error = stage_update_support(
             temp.path(),
@@ -11595,12 +12065,12 @@ pub(crate) mod tests {
             let mut row = next.clone();
             row["install_path"] = serde_json::json!(path);
             row["release_path"] = serde_json::json!(format!("{name}-darwin-arm64"));
-            let payload = serde_json::json!({"schema": "elastos.capsule.record/v1",
+            let payload = serde_json::json!({"schema": "elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu",
                 "name": name, "platform": "darwin-arm64", "capsule_version": null,
                 "sha256": &row["checksum"].as_str().unwrap()["sha256:".len()..],
                 "size": row["size"], "cid": row["cid"], "release_path": row["release_path"],
                 "signer_did": did});
-            (row, signed_record(&key, payload))
+            (row, signed_record_v2(&key, payload))
         };
         for _ in 0..4 {
             for install_path in ["model-catalog.json", "capsules", "bin"] {
@@ -11616,7 +12086,10 @@ pub(crate) mod tests {
                             "platforms": {"darwin-arm64": tool}}}}))
                 .unwrap();
                 let listed = CapsuleRecords::from_release(
-                    &serde_json::json!({"capsule_records": [first_record, tool_record]}),
+                    &crate::capsule_record::record_release_fields(
+                        &key,
+                        vec![first_record, tool_record],
+                    ),
                     std::slice::from_ref(&did),
                 )
                 .unwrap();
@@ -12326,6 +12799,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
         let mut bytes = archive.into_inner().unwrap().finish().unwrap();
+        let archive_cid = catalog_head_cid(&bytes).unwrap();
         let platform = detect_platform();
         // A `version:<v>` fault pins the engine at version `<v>`.
         let version = fault.strip_prefix("version:").unwrap_or("fixture");
@@ -12348,23 +12822,20 @@ pub(crate) mod tests {
                 serde_json::json!(fault);
         }
         // A release listing records binds the row's CID, as every signed release does.
-        let records_listed = fault.starts_with("record-");
-        if records_listed {
-            components["external"]["llama-server"]["platforms"][&platform]["cid"] =
-                serde_json::json!(catalog_head_cid(&bytes).unwrap());
-        }
+        components["external"]["llama-server"]["platforms"][&platform]["cid"] =
+            serde_json::json!(archive_cid.clone());
         let publisher = ed25519_dalek::SigningKey::from_bytes(&[217; 32]);
         let record = |key: &ed25519_dalek::SigningKey, size: usize| {
-            crate::capsule_record::signed_record(
+            crate::capsule_record::signed_record_v2(
                 key,
-                serde_json::json!({"schema":"elastos.capsule.record/v1", "name":"llama-server",
-                    "platform":platform, "capsule_version":"fixture",
+                serde_json::json!({"schema":"elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu", "name":"llama-server",
+                    "platform":platform, "capsule_version":version,
                     "sha256":format!("{:x}", sha2::Sha256::digest(&bytes)), "size":size,
-                    "cid":catalog_head_cid(&bytes).unwrap(), "release_path":"llama-fixture.tar.gz",
+                    "cid":archive_cid.clone(), "release_path":"llama-fixture.tar.gz",
                     "signer_did":crate::crypto::encode_signing_key_did(key)}),
             )
         };
-        let capsule_records = match fault {
+        let mut capsule_records = match fault {
             "record-size" => serde_json::json!([record(&publisher, bytes.len() + 1)]),
             "record-missing" => serde_json::json!([]),
             "record-signer" => serde_json::json!([record(
@@ -12376,8 +12847,35 @@ pub(crate) mod tests {
                 forged["payload"]["size"] = serde_json::json!(bytes.len() + 1);
                 serde_json::json!([forged])
             }
-            _ => serde_json::Value::Null,
+            _ => serde_json::json!([record(&publisher, bytes.len())]),
         };
+        // Other fixture support rows also carry their own publisher records.
+        for (name, component) in components["external"].as_object_mut().unwrap() {
+            if name == "llama-server" {
+                continue;
+            }
+            let capsule_version = component
+                .get("version")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            for (label, info) in component["platforms"].as_object_mut().unwrap() {
+                if info.get("release_path").is_none() {
+                    continue;
+                }
+                if info.get("cid").is_none() {
+                    info["cid"] = serde_json::json!(catalog_head_cid(b"fixture support").unwrap());
+                }
+                let payload = serde_json::json!({"schema":"elastos.capsule.record/v2",
+                    "name":name, "platform":label, "capsule_version":capsule_version,
+                    "sha256":info["checksum"].as_str().unwrap().strip_prefix("sha256:").unwrap(),
+                    "size":info["size"], "cid":info["cid"], "bundle_cid":info["cid"],
+                    "release_path":info["release_path"], "signer_did":crate::crypto::encode_signing_key_did(&publisher)});
+                capsule_records
+                    .as_array_mut()
+                    .unwrap()
+                    .push(crate::capsule_record::signed_record_v2(&publisher, payload));
+            }
+        }
         let mut components = serde_json::to_vec(&components).unwrap();
         let binary = data.join("elastos");
         fs::write(&binary, b"signed fixture runtime").unwrap();
@@ -12394,9 +12892,13 @@ pub(crate) mod tests {
                 "components":descriptor(&components)
             }}
         });
-        if records_listed {
-            release_payload["capsule_records"] = capsule_records;
-        }
+        release_payload = crate::capsule_record::with_record_fields(
+            release_payload,
+            crate::capsule_record::record_release_fields(
+                &publisher,
+                capsule_records.as_array().unwrap().clone(),
+            ),
+        );
         let release = signed_setup_fixture_envelope(release_payload, "elastos.release.v1", 217);
         let head = signed_setup_fixture_envelope(
             serde_json::json!({
@@ -12470,7 +12972,9 @@ pub(crate) mod tests {
                         .await
                         .unwrap();
                     let request: serde_json::Value = serde_json::from_str(&request).unwrap();
-                    assert_eq!(request["path"], "llama-fixture.tar.gz");
+                    assert_eq!(request["op"], "content_fetch");
+                    assert_eq!(request["cid"].as_str(), Some(archive_cid.as_str()));
+                    assert!(request.get("path").is_none());
                     assert!(crate::install_transaction::InstallationGuard::acquire(&data).is_err());
                     requests += 1;
                     send.write_all(&(bytes.len() as u64).to_be_bytes())
@@ -12526,11 +13030,7 @@ pub(crate) mod tests {
             ("pending", "A signed update requires recovery", 0),
             ("tampered", "Checksum mismatch for llama-server", 1),
             ("record-size", "differs from the release components", 0),
-            (
-                "record-missing",
-                "no signed capsule record for llama-server",
-                0,
-            ),
+            ("record-missing", "no signed capsule record", 0),
             ("record-signer", "not signed by an accepted publisher", 0),
             ("record-forged", "Capsule record signature refused", 0),
             (
@@ -12775,12 +13275,13 @@ pub(crate) mod tests {
         let mut components = format!(
             "{{\n \"publisher_extension\":true, \"external\":{{\"effect\":{{
             \"install_path\":\"bin/effect\",\"platforms\":{{\"*\":{{
-                \"release_path\":\"effect\", \"cid\":\"{}\", \"checksum\":\"sha256:{:x}\"
+                \"release_path\":\"effect\", \"cid\":\"{}\", \"checksum\":\"sha256:{:x}\", \"size\":{}
             }}}}
         }}}},\"profiles\":{{\"home\":{{\"components\":[\"effect\"]}}}},
         \"model_catalog\":{{\"head_cid\":\"{}\",\"publisher_dids\":[\"{}\"]}}\n}}\n",
             catalog_head_cid(b"Carrier component").unwrap(),
             sha2::Sha256::digest(b"Carrier component"),
+            b"Carrier component".len(),
             catalog_head_cid(&catalog).unwrap(),
             publisher
         )
@@ -12801,13 +13302,34 @@ pub(crate) mod tests {
                 "sha256": hex::encode(sha2::Sha256::digest(bytes)), "size": bytes.len()
             })
         };
-        let release = signed_setup_fixture_envelope(
+        let record_key = ed25519_dalek::SigningKey::from_bytes(&[217; 32]);
+        let effect_record = crate::capsule_record::signed_record_v2(
+            &record_key,
             serde_json::json!({
-                "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
-                "platforms":{(crate::update::detect_release_platform()):{
-                    "binary":descriptor(b"signed fixture runtime"), "components":descriptor(&components)
-                }}
+                "schema": "elastos.capsule.record/v2",
+                "name": "effect",
+                "platform": "*",
+                "capsule_version": null,
+                "sha256": format!("{:x}", sha2::Sha256::digest(b"Carrier component")),
+                "size": b"Carrier component".len(),
+                "cid": catalog_head_cid(b"Carrier component").unwrap(),
+                "bundle_cid": catalog_head_cid(b"Carrier component").unwrap(),
+                "release_path": "effect",
+                "signer_did": crate::crypto::encode_signing_key_did(&record_key),
             }),
+        );
+        let mut release_payload = serde_json::json!({
+            "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
+            "platforms":{(crate::update::detect_release_platform()):{
+                "binary":descriptor(b"signed fixture runtime"), "components":descriptor(&components)
+            }}
+        });
+        release_payload = crate::capsule_record::with_record_fields(
+            release_payload,
+            crate::capsule_record::record_release_fields(&record_key, vec![effect_record]),
+        );
+        let release = signed_setup_fixture_envelope(
+            release_payload,
             "elastos.release.v1",
             if case == "release signer" { 218 } else { 217 },
         );
@@ -13893,6 +14415,107 @@ pub(crate) mod tests {
         )
     }
 
+    fn release_publisher() -> elastos_runtime::signature::SigningKey {
+        elastos_runtime::signature::SigningKey::from_bytes(&[71; 32])
+    }
+
+    fn signed_release_envelope(payload: serde_json::Value, domain: &str) -> Vec<u8> {
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let (signature, signer_did) =
+            crate::crypto::domain_separated_sign(&release_publisher(), domain, &bytes);
+        serde_json::to_vec(&serde_json::json!({
+            "payload": payload,
+            "signature": signature,
+            "signer_did": signer_did
+        }))
+        .unwrap()
+    }
+
+    /// Publish one v2 record for `folder` on this Home. `bundle_cid` is that
+    /// folder's walk, and the archive fields are a pack of the same folder.
+    /// The record's install path is `capsules/{name}`. Closure pins apply only
+    /// when the extract destination is that path, so a dependency test can
+    /// record `pinned-dep` and still prove a store pin on another root.
+    fn publish_recorded_member(
+        home: &mut crate::installed_release::tests::Fixture,
+        name: &str,
+        folder: &Path,
+        bundle_cid: &str,
+    ) {
+        let archive = pack_tree(folder, "pkg");
+        let platform = detect_platform();
+        let sha = hex::encode(sha2::Sha256::digest(&archive));
+        let content_cid = catalog_head_cid(&archive).unwrap();
+        let components = serde_json::json!({
+            "schema": "elastos.components/v1",
+            "external": {
+                name: {
+                    "platforms": {
+                        platform.clone(): {
+                            "release_path": format!("{name}.tar.gz"),
+                            "install_path": format!("capsules/{name}"),
+                            "extract_path": "pkg",
+                            "checksum": format!("sha256:{sha}"),
+                            "size": archive.len(),
+                            "cid": content_cid,
+                        }
+                    }
+                }
+            },
+            "capsules": {},
+            "profiles": {}
+        });
+        let component_bytes = serde_json::to_vec(&components).unwrap();
+        fs::write(home.data.join("components.json"), &component_bytes).unwrap();
+        let manifest_path = elastos_common::localhost::publisher_release_manifest_path(&home.data);
+        let mut release: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        let release_platform = crate::update::detect_release_platform();
+        release["payload"]["platforms"][release_platform]["components"] = serde_json::json!({
+            "cid": catalog_head_cid(&component_bytes).unwrap(),
+            "sha256": hex::encode(sha2::Sha256::digest(&component_bytes)),
+            "size": component_bytes.len(),
+        });
+        let did = crate::crypto::encode_signing_key_did(&release_publisher());
+        let record = crate::capsule_record::signed_record_v2(
+            &release_publisher(),
+            serde_json::json!({
+                "schema": crate::capsule_record::SCHEMA_V2,
+                "name": name,
+                "platform": platform,
+                "capsule_version": null,
+                "sha256": sha,
+                "size": archive.len(),
+                "cid": content_cid,
+                "bundle_cid": bundle_cid,
+                "release_path": format!("{name}.tar.gz"),
+                "signer_did": did,
+            }),
+        );
+        release["payload"] = crate::capsule_record::with_record_fields(
+            release["payload"].clone(),
+            crate::capsule_record::record_release_fields(&release_publisher(), vec![record]),
+        );
+        let release_bytes =
+            signed_release_envelope(release["payload"].take(), "elastos.release.v1");
+        let head_bytes = signed_release_envelope(
+            serde_json::json!({
+                "schema": "elastos.release.head/v1",
+                "version": "0.7.0",
+                "channel": "stable",
+                "latest_release_cid": catalog_head_cid(&release_bytes).unwrap(),
+                "release_sha256": hex::encode(sha2::Sha256::digest(&release_bytes)),
+            }),
+            "elastos.release.head.v1",
+        );
+        home.publish_exact("0.7.0", head_bytes, release_bytes);
+        let pins = installed_release_pins(&home.data)
+            .expect("recorded release admits")
+            .expect("release lists a capsule record");
+        let row = pins.resolve(name, false).unwrap();
+        assert_eq!(pins.record(&row).unwrap().bundle_cid, bundle_cid);
+    }
+
     /// Archive replacement keeps the old release bytes and caller permissions.
     #[test]
     fn support_archive_rollback_restores_bytes_and_private_modes() {
@@ -13901,13 +14524,18 @@ pub(crate) mod tests {
         const CHILD_MASK: &str = "ELASTOS_TEST_SUPPORT_ARCHIVE_MASK";
         if let Ok(mask) = std::env::var(CHILD_MASK) {
             let mask = u32::from_str_radix(&mask, 8).unwrap();
-            let home = crate::installed_release::tests::Fixture::new();
+            let mut home = crate::installed_release::tests::Fixture::new();
             // Only this isolated child changes its mask; the parent test suite
             // and its parallel tests retain their own creation permissions.
             unsafe { libc::umask(mask as libc::mode_t) };
             let old = home_manifest();
             let mut new = old.clone();
             new["version"] = serde_json::json!("99.0.0");
+            let recorded = tempfile::tempdir().unwrap();
+            let folder = recorded.path().join("home");
+            write_home_tree(&folder, &old);
+            let bundle_cid = crate::stage_cmd::bundle_cid(&folder).unwrap();
+            publish_recorded_member(&mut home, "home", &folder, &bundle_cid);
             let (old_bytes, dest, old_row) = install_tree(&home.data, &old);
             let (new_bytes, _, new_row) = install_tree(&home.data, &new);
             for (bytes, row, manifest) in [
@@ -13955,8 +14583,11 @@ pub(crate) mod tests {
     /// A real Home manifest, which a start refuses, installs with a pin.
     #[test]
     fn a_real_release_tarball_with_a_pinned_dependency_installs() {
-        let home = crate::installed_release::tests::Fixture::new();
+        let mut home = crate::installed_release::tests::Fixture::new();
         let cid = stage_dependency(&home.data, b"pinned", 71);
+        let parsed = elastos_bundle_identity::LabCid::from_str(&cid).unwrap();
+        let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
+        publish_recorded_member(&mut home, "pinned-dep", &slot, &cid);
         let mut manifest = home_manifest();
         manifest["requires"] = serde_json::json!([{
             "name": "pinned-dep",
@@ -13981,10 +14612,11 @@ pub(crate) mod tests {
     /// refusal by that name, and the Home is left as it was.
     #[test]
     fn a_dependency_changed_after_its_pin_is_refused_by_name_and_writes_nothing() {
-        let home = crate::installed_release::tests::Fixture::new();
+        let mut home = crate::installed_release::tests::Fixture::new();
         let cid = stage_dependency(&home.data, b"original", 71);
         let parsed = elastos_bundle_identity::LabCid::from_str(&cid).unwrap();
         let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
+        publish_recorded_member(&mut home, "pinned-dep", &slot, &cid);
         fs::write(slot.join("payload.bin"), b"changed").unwrap();
         let mut manifest = home_manifest();
         manifest["requires"] = serde_json::json!([{
@@ -14111,8 +14743,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_legacy_root_and_dependency_share_one_walk_budget() {
-        let home = crate::installed_release::tests::Fixture::new();
+        let mut home = crate::installed_release::tests::Fixture::new();
         let cid = stage_dependency(&home.data, &vec![b'd'; 10 * 1024 * 1024], 71);
+        let parsed = elastos_bundle_identity::LabCid::from_str(&cid).unwrap();
+        let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
+        publish_recorded_member(&mut home, "pinned-dep", &slot, &cid);
         let manifest = serde_json::json!({
             "schema":"elastos.capsule/v1", "name":"root", "version":"0.1.0",
             "role":"content", "type":"data", "projections":["content"],
@@ -14270,7 +14905,7 @@ pub(crate) mod tests {
         assert!(!data.path().join("config.toml").exists());
     }
 
-    pub(super) fn pack_manifest(manifest: &serde_json::Value, files: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn pack_manifest(manifest: &serde_json::Value, files: &[(&str, &[u8])]) -> Vec<u8> {
         let scratch = tempfile::tempdir().unwrap();
         let folder = scratch.path().join("pkg");
         fs::create_dir_all(&folder).unwrap();

@@ -347,6 +347,7 @@ fn ack(
 }
 
 #[cfg(all(test, unix))]
+#[cfg(feature = "product-bundle")]
 pub(super) async fn check_expiry_during_part(
     data_dir: &Path,
     registry: &Arc<ProviderRegistry>,

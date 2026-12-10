@@ -11,6 +11,7 @@ const pictures=process.env.WALLET_ROUND5_PICTURES;
 // redrawn, and renderAccounts moves the button into the wallets list. A click
 // before then can land on a button being moved and never reach Home.
 const ADD_READY='#account-list .system-signin-wallets #wallet-signin-add:not([aria-busy])';
+async function assertEventually(check,ms=5000){const deadline=Date.now()+ms;for(;;){try{return check();}catch(error){if(Date.now()>=deadline)throw error;await new Promise(resolve=>setTimeout(resolve,10));}}}
 async function shot(page,name){if(pictures){await mkdir(pictures,{recursive:true});await page.screenshot({path:join(pictures,name+'.png'),animations:'disabled'});}}
 for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(const kind of ['MetaMask','UniSat','WalletConnect'])test(`round5 new ${kind}: one Add signature, sign in and Remove in ${engine} at ${width}`,windowTestOptions(engine,30000),async()=>{
  const f=await signinFixture(),browser=await requireProductSmokePlaywright()[engine].launch({headless:true});
@@ -56,8 +57,8 @@ for(const engine of ['chromium','webkit'])test(`round5 cancel new WalletConnect 
   await page.locator('.signin-dialog .connection-option').filter({hasText:'WalletConnect'}).click();
   await page.locator('.signin-dialog[data-state=pairing]').getByRole('button',{name:'Cancel',exact:true}).click();
   await page.locator('.signin-dialog').waitFor({state:'detached'});assert.equal(await page.locator('iframe[title=WalletConnect]').count(),0);
+  await assertEventually(()=>assert(f.state.calls.some(c=>c.path==='/api/auth/wallet/cancel'&&c.status===200)));
   assert.equal(f.state.methods.length,0);assert.equal(f.state.connected.length,0);assert.equal(f.state.calls.filter(c=>c.path==='/api/fixture-sdk'&&c.body.method==='personal_sign').length,0);
-  assert(f.state.calls.some(c=>c.path==='/api/auth/wallet/cancel'));
  }finally{await context.close();await browser.close();await f.close();}
 });
 test('round5 a saved sign-in method without a payment connection keeps WalletConnect pairing available',{timeout:20000},async()=>{
