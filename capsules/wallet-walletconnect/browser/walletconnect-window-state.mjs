@@ -6,7 +6,7 @@ export const connectorId = 'wallet-walletconnect';
 export const sameAccount = (a,b) => String(a || '').toLowerCase() === String(b || '').toLowerCase();
 export const networkLabel = value => ({'eip155:1':'Ethereum','eip155:20':'Elastos Smart Chain','eip155:8453':'Base','eip155:11155111':'Sepolia test network'}[value] || `Unsupported network (${String(value || '').slice(0,60)})`);
 export const signableRequest = request => request?.connector_id === connectorId && !['managed_evm','managed_btc_p2wpkh'].includes(request.proof_type) && request.intent !== 'bitcoin_bip322_proof' && ['siwe','siwe_erc1271'].includes(request.proof_type);
-export const sessionLinked = (session, accounts) => Boolean(session && accounts.some(account => account.chain_namespace === session.chain && sameAccount(account.address, session.address)));
+export const sessionLinked = (session, accounts) => Boolean(session?.address && accounts.some(account => account.chain_namespace === session.chain && sameAccount(account.address, session.address)));
 export const sendable = (request, now) => request.status === 'pending' && isWalletConnectNetwork(request.chain_namespace) && request.intent !== 'browser_typed_data_sign' && request.expires_at - now >= (request.intent === 'transaction_intent' ? 300 : 1);
 
 // Presentation uses the clock supplied by the window. It grants no authority.
@@ -18,7 +18,7 @@ export function windowPresentation(state, nowSeconds) {
   const completed = ['request-done','request-next','transaction-done'].includes(outcome);
   const walletDeclined=request?.wallet_outcome==='declined';
   const answered = completed || walletDeclined || ['request-declined','transaction-declined'].includes(outcome);
-  const linked = sessionLinked(session, accounts) || Boolean(outcome === 'linked' && session && state.proofAccount && sameAccount(session.address,state.proofAccount.address) && session.chain === state.proofAccount.chain);
+  const linked = sessionLinked(session, accounts) || Boolean(outcome === 'linked' && session?.address && state.proofAccount && sameAccount(session.address,state.proofAccount.address) && session.chain === state.proofAccount.chain);
   // Once dispatched, a payment owns this window until its answer is known.
   // QR, launch, access and connection changes cannot turn it into a new send.
   const unresolvedPayment = request?.intent === 'transaction_intent' && sent && !answered;
@@ -45,11 +45,11 @@ export function windowPresentation(state, nowSeconds) {
   else if (qrData) stage = 'qr-shown';
   else if (busy) {stage = state.checking ? 'checking-response' : phase === 'ownership' ? 'link-wait' : phase === 'signature' ? 'request-phone' : phase === 'transaction' ? 'transaction-phone' : phase === 'disconnecting' ? 'disconnecting' : state.action?.kind === 'approve' ? 'preparing-request' : phase === 'confirming' || state.action?.fresh === false ? 'preparing-connection' : 'preparing-qr';}
   else if (!sent && request?.status === 'pending' && request.expires_at <= nowSeconds) stage='request-expired';
-  else if (state.walletChanged && session && !linked && !sent && ['linked','link-error','request-wallet-error','request-unsendable','request-unavailable'].includes(outcome)) stage = 'account-changed';
+  else if (state.walletChanged && session && !linked && !sent && ['linked','account-already-linked','link-error','request-wallet-error','request-unsendable','request-unavailable'].includes(outcome)) stage = 'account-changed';
   else if (connection?.removed && outcome !== 'disconnected') stage = request ? sent ? request.intent === 'transaction_intent' ? 'transaction-wallet-removed' : 'request-sent-wallet-removed' : 'request-wallet-removed' : 'wallet-removed';
   else if (connection?.expired && outcome !== 'disconnected') stage = request ? sent ? request.intent === 'transaction_intent' ? 'transaction-wallet-error' : 'request-unavailable' : 'request-connection-expired' : 'connection-expired';
   else if (state.walletChanged && sent && request?.intent !== 'transaction_intent' && outcome === 'request-unavailable') stage='request-busy';
-  else if (outcome) stage = outcome;
+  else if (outcome && (outcome !== 'linked' || linked) && (outcome !== 'account-already-linked' || Boolean(session?.address))) stage = outcome;
   else if (session && !linked && !sent && (!request || !sameAccount(session.address,request.address) || session.chain !== request.chain_namespace)) stage = state.walletChanged ? 'account-changed' : 'saved-unlinked';
   else if (request) {
     if (request.status === 'rejected' || request.status === 'dismissed') stage = request.status === 'dismissed' || Number.isSafeInteger(request.approved_at) ? 'request-dismissed' : 'request-rejected';
