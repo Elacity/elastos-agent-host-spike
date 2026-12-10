@@ -204,12 +204,8 @@ fn filter(writes: bool, role: &Role) -> Vec<libc::sock_filter> {
     }
     let domains = socket_domains(role);
     if !domains.is_empty() {
-        for call in [
+        let mut calls = vec![
             libc::SYS_connect,
-            libc::SYS_bind,
-            libc::SYS_listen,
-            libc::SYS_accept,
-            libc::SYS_accept4,
             libc::SYS_sendto,
             libc::SYS_recvfrom,
             libc::SYS_sendmsg,
@@ -219,7 +215,19 @@ fn filter(writes: bool, role: &Role) -> Vec<libc::sock_filter> {
             libc::SYS_shutdown,
             libc::SYS_setsockopt,
             libc::SYS_getsockopt,
-        ] {
+        ];
+        // Loopback HTTP connects. It does not listen. Classic BPF still
+        // cannot see the destination address, so other hosts stay possible
+        // on Linux until a later network ABI.
+        if role.network != Network::Loopback {
+            calls.extend([
+                libc::SYS_bind,
+                libc::SYS_listen,
+                libc::SYS_accept,
+                libc::SYS_accept4,
+            ]);
+        }
+        for call in calls {
             program.extend([bpf(0x15, 0, 1, call as u32), allow]);
         }
         for call in [libc::SYS_sendmmsg, libc::SYS_recvmmsg] {
@@ -373,7 +381,10 @@ fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
     for dir in &role.read_dirs {
         grant(set, dir, READ_FILE | READ_DIR, false)?;
     }
-    if role.network != Network::None {
+    for file in &role.read_files {
+        grant(set, file, READ_FILE, true)?;
+    }
+    if matches!(role.network, Network::Exit | Network::Ipfs) {
         for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
             grant(set, Path::new(path), READ_FILE, false)?;
         }
@@ -424,20 +435,41 @@ mod tests {
         let empty = Role::default();
         jumps_stay_inside(&filter(false, &empty));
         jumps_stay_inside(&filter(true, &empty));
-        let mut exit = Role::default();
-        exit.network = Network::Exit;
+        let mut exit = Role {
+            network: Network::Exit,
+            ..Role::default()
+        };
         exit.sockets.push(Path::new("/tmp/exit.sock").to_path_buf());
         exit.socket_dirs.push(Path::new("/tmp").to_path_buf());
         jumps_stay_inside(&filter(true, &exit));
-        let mut ipfs = Role::default();
-        ipfs.network = Network::Ipfs;
-        ipfs.children = true;
+        let ipfs = Role {
+            network: Network::Ipfs,
+            children: true,
+            ..Role::default()
+        };
         jumps_stay_inside(&filter(true, &ipfs));
-        let mut browser = Role::default();
-        browser.children = true;
+        let mut browser = Role {
+            children: true,
+            ..Role::default()
+        };
         browser
             .sockets
             .push(Path::new("/tmp/browser.sock").to_path_buf());
         jumps_stay_inside(&filter(true, &browser));
+        let loopback = Role {
+            network: Network::Loopback,
+            ..Role::default()
+        };
+        jumps_stay_inside(&filter(false, &loopback));
+        let media = Role {
+            children: true,
+            ..Role::default()
+        };
+        jumps_stay_inside(&filter(true, &media));
+        let availability = Role {
+            network: Network::Exit,
+            ..Role::default()
+        };
+        jumps_stay_inside(&filter(false, &availability));
     }
 }

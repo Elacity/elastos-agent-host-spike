@@ -94,6 +94,9 @@ fn places() -> Vec<Place> {
     let exit_spawn = [joined(SPAWN).as_str(), "_exit"].concat();
     let ipfs_spawn = [joined(SPAWN).as_str(), "_ipfs"].concat();
     let browser_spawn = [joined(SPAWN).as_str(), "_browser_engine"].concat();
+    let graph_spawn = [joined(SPAWN).as_str(), "_content_block_graph"].concat();
+    let media_spawn = [joined(SPAWN).as_str(), "_media"].concat();
+    let availability_spawn = [joined(SPAWN).as_str(), "_availability"].concat();
     let load = joined(LOAD);
     let start = joined(START);
     let resident = joined(START_RESIDENT);
@@ -363,10 +366,24 @@ fn places() -> Vec<Place> {
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
             spawn.clone(),
-            // Upstream 2.0.2 removed the four legacy drm, rights, key and
-            // decrypt starts here. Exit and the browser engine now have plans.
-            4,
-            "required confinement plan; remaining plans in the next migration round",
+            // The two model starts use spawn_confined_model. The scanner
+            // still labels that prefix as the plain spawn.
+            2,
+            "model: confined macOS and Linux starts",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            graph_spawn,
+            1,
+            "content-block-graph: coord file read and loopback HTTP",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            media_spawn,
+            1,
+            "media: staging root, ffprobe and ffmpeg, no network",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -420,9 +437,9 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/server_infra.rs",
             "register_availability_provider_plane",
-            spawn.clone(),
+            availability_spawn,
             1,
-            P2_2,
+            "availability: outbound HTTP/HTTPS and DNS, no Home writes",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -708,10 +725,13 @@ pub(super) fn sites(file: &str, text: &str) -> Vec<Site> {
     for (at, _) in code.match_indices(&spawn) {
         let suffix = &code[at + spawn.len()..];
         let label = [
+            "_content_block_graph",
             "_browser_engine",
+            "_availability",
             "_webspace",
             "_stdio",
             "_confined",
+            "_media",
             "_ipfs",
             "_exit",
         ]

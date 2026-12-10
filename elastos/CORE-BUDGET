@@ -265,4 +265,9 @@
 # plans. The runtime keeps path extraction, the three spawn wrappers and the
 # Windows refusal stubs. The fence profiles stay outside this budget.
 # Measured with python3 scripts/core-size.py --report, 10 Dec 2026.
-17213
+# SEC-CON-2 S1h: 17213 -> 17287 (+74) for the content-block-graph, media and
+# availability plans. The runtime keeps path extraction, the three spawn
+# wrappers and the Windows refusal stubs. The fence profiles stay outside
+# this budget.
+# Measured with python3 scripts/core-size.py --report, 11 Dec 2026.
+17287

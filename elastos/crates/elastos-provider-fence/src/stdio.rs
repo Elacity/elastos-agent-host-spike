@@ -20,6 +20,8 @@ pub(super) enum Network {
     None,
     /// TCP and UDP egress, plus the host resolver. No listening socket.
     Exit,
+    /// TCP to loopback only. No DNS, no bind, and no other hosts.
+    Loopback,
     /// Loopback and swarm TCP/UDP, including QUIC. No Unix sockets.
     Ipfs,
 }
@@ -37,6 +39,8 @@ pub(super) struct Role {
     pub writable_dirs: Vec<PathBuf>,
     pub read_dirs: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
+    /// Regular files the role may read and may not create or replace.
+    pub read_files: Vec<PathBuf>,
     pub denies: Vec<PathBuf>,
     pub deny_trees: Vec<PathBuf>,
     /// Directories created for the role and not granted as writable trees.
@@ -62,6 +66,20 @@ pub struct BrowserEnginePlan {
 }
 
 #[derive(Debug)]
+pub struct ContentBlockGraphPlan {
+    home: PathBuf,
+    coord: PathBuf,
+    coord_tmp: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct MediaPlan {
+    staging: PathBuf,
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+}
+
+#[derive(Debug)]
 pub enum FencePlan {
     StdioOnly,
     /// The canonical Home path also sent to the provider in Init.
@@ -69,6 +87,10 @@ pub enum FencePlan {
     Exit(ExitPlan),
     Ipfs(IpfsPlan),
     BrowserEngine(BrowserEnginePlan),
+    ContentBlockGraph(ContentBlockGraphPlan),
+    Media(MediaPlan),
+    /// Outbound HTTP, HTTPS and DNS. No Home path is granted.
+    Availability,
 }
 
 impl FencePlan {
@@ -127,6 +149,68 @@ impl FencePlan {
             sockets: accepted_sockets,
             roots: accepted_roots,
         }))
+    }
+
+    /// The canonical Home. The plan reads the Kubo coord file and its
+    /// replacement inode, and it may open TCP only to loopback.
+    pub fn content_block_graph(home: PathBuf) -> Result<Self, &'static str> {
+        if home
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+            || !home.exists()
+        {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        let home = home.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?;
+        accept_directory(&home)?;
+        let coord = home.join("ipfs-coords.json");
+        let coord_tmp = home.join("ipfs-coords.tmp");
+        for path in [&coord, &coord_tmp] {
+            if path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(CONFINEMENT_REFUSAL);
+            }
+            if path.exists() && !is_real_file(path)? {
+                return Err(CONFINEMENT_REFUSAL);
+            }
+        }
+        Ok(Self::ContentBlockGraph(ContentBlockGraphPlan {
+            home,
+            coord,
+            coord_tmp,
+        }))
+    }
+
+    /// The staging directory plus the two named media tools. The tools stay
+    /// outside the staging tree, and the plan grants no network.
+    pub fn media(
+        staging: PathBuf,
+        ffmpeg: PathBuf,
+        ffprobe: PathBuf,
+    ) -> Result<Self, &'static str> {
+        accept_writable_root(&staging)?;
+        if !is_real_dir(&staging)? {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        let staging = staging.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?;
+        let ffmpeg = existing_helper(&ffmpeg)?;
+        let ffprobe = existing_helper(&ffprobe)?;
+        if ffmpeg.starts_with(&staging) || ffprobe.starts_with(&staging) {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        Ok(Self::Media(MediaPlan {
+            staging,
+            ffmpeg,
+            ffprobe,
+        }))
+    }
+
+    /// Outbound HTTP and HTTPS, including the host resolver. No path is named,
+    /// so the Home and its device key stay outside the grant.
+    pub fn availability() -> Self {
+        Self::Availability
     }
 
     /// Build a fresh command around the checked executable. The caller adds
@@ -189,6 +273,22 @@ impl FencePlan {
                 role.sockets = plan.sockets.clone();
                 role.socket_dirs = parent_dirs(&plan.sockets)?;
                 role.writable_dirs = plan.roots.clone();
+            }
+            Self::ContentBlockGraph(plan) => {
+                role.network = Network::Loopback;
+                role.read_files = vec![plan.coord.clone(), plan.coord_tmp.clone()];
+                role.denies
+                    .push(plan.home.join("identity").join("device.key"));
+                role.deny_trees
+                    .push(plan.home.join("ElastOS/SystemServices/Wallet"));
+            }
+            Self::Media(plan) => {
+                role.children = true;
+                role.executables = vec![plan.ffmpeg.clone(), plan.ffprobe.clone()];
+                role.writable_dirs = vec![plan.staging.clone()];
+            }
+            Self::Availability => {
+                role.network = Network::Exit;
             }
         }
         Ok(role)
@@ -253,6 +353,14 @@ fn accept_helper(path: &Path) -> Result<PathBuf, &'static str> {
         return Err(CONFINEMENT_REFUSAL);
     }
     Ok(path.to_path_buf())
+}
+
+fn existing_helper(path: &Path) -> Result<PathBuf, &'static str> {
+    let path = accept_helper(path)?;
+    if !is_real_file(&path)? {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    path.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)
 }
 
 fn accept_directory(path: &Path) -> Result<(), &'static str> {
@@ -395,7 +503,7 @@ pub(super) fn materialize(role: &Role) -> Result<(), &'static str> {
             return Err(CONFINEMENT_REFUSAL);
         }
     }
-    for file in &role.files {
+    for file in role.files.iter().chain(role.read_files.iter()) {
         ensure_private_file(file)?;
     }
     Ok(())
@@ -745,5 +853,101 @@ mod tests {
         assert_eq!(role.read_dirs.contains(&home.0), cfg!(target_os = "macos"));
         assert!(role.files.contains(&home.0.join("ipfs-coords.json")));
         assert!(role.denies.contains(&home.0.join("identity/device.key")));
+    }
+
+    #[test]
+    fn content_block_graph_reads_only_the_coord_inodes_and_loopback() {
+        let home = TestHome::new();
+        let link = home.0.join("link");
+        std::os::unix::fs::symlink(&home.0, &link).unwrap();
+        assert_eq!(
+            FencePlan::content_block_graph(link).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        assert_eq!(
+            FencePlan::content_block_graph(home.0.join("missing")).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        std::os::unix::fs::symlink("elsewhere", home.0.join("ipfs-coords.json")).unwrap();
+        assert_eq!(
+            FencePlan::content_block_graph(home.0.clone()).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        std::fs::remove_file(home.0.join("ipfs-coords.json")).unwrap();
+        let plan = FencePlan::content_block_graph(home.0.clone()).unwrap();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::Loopback);
+        assert!(role.read_files.contains(&home.0.join("ipfs-coords.json")));
+        assert!(role.read_files.contains(&home.0.join("ipfs-coords.tmp")));
+        assert!(!role.files.contains(&home.0.join("ipfs-coords.json")));
+        assert!(!role.writable_dirs.contains(&home.0));
+        assert!(role.read_dirs.is_empty());
+        assert!(role.denies.contains(&home.0.join("identity/device.key")));
+        assert!(role
+            .deny_trees
+            .contains(&home.0.join("ElastOS/SystemServices/Wallet")));
+    }
+
+    #[test]
+    fn media_plan_keeps_the_tools_outside_staging_and_off_the_network() {
+        let home = TestHome::new();
+        let staging = home.0.join("staging");
+        let tools = home.0.join("tools");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        let ffmpeg = tools.join("ffmpeg");
+        let ffprobe = tools.join("ffprobe");
+        std::fs::write(&ffmpeg, b"tool").unwrap();
+        std::fs::write(&ffprobe, b"tool").unwrap();
+        assert_eq!(
+            FencePlan::media(PathBuf::from("staging"), ffmpeg.clone(), ffprobe.clone()).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        for root in ["/", "/tmp", "/private/tmp"] {
+            assert_eq!(
+                FencePlan::media(PathBuf::from(root), ffmpeg.clone(), ffprobe.clone()).err(),
+                Some(CONFINEMENT_REFUSAL),
+                "{root}"
+            );
+        }
+        std::fs::create_dir_all(home.0.join("identity")).unwrap();
+        std::fs::write(home.0.join("identity/device.key"), b"private").unwrap();
+        assert_eq!(
+            FencePlan::media(home.0.clone(), ffmpeg.clone(), ffprobe.clone()).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        let inside = staging.join("ffmpeg");
+        std::fs::write(&inside, b"tool").unwrap();
+        assert_eq!(
+            FencePlan::media(staging.clone(), inside, ffprobe.clone()).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        assert_eq!(
+            FencePlan::media(staging.clone(), ffmpeg.clone(), tools.join("missing")).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        let plan = FencePlan::media(staging.clone(), ffmpeg.clone(), ffprobe.clone()).unwrap();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::None);
+        assert!(role.children);
+        assert!(role.executables.contains(&ffmpeg.canonicalize().unwrap()));
+        assert!(role.executables.contains(&ffprobe.canonicalize().unwrap()));
+        assert_eq!(role.writable_dirs, vec![staging.canonicalize().unwrap()]);
+        assert!(role.read_files.is_empty());
+        assert!(role.sockets.is_empty());
+    }
+
+    #[test]
+    fn availability_plan_is_outbound_network_without_a_home_path() {
+        let plan = FencePlan::availability();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::Exit);
+        assert!(!role.children);
+        assert!(role.writable_dirs.is_empty());
+        assert!(role.read_dirs.is_empty());
+        assert!(role.files.is_empty());
+        assert!(role.read_files.is_empty());
+        assert!(role.sockets.is_empty());
+        assert!(role.executables.is_empty());
     }
 }

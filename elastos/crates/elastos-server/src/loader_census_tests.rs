@@ -772,9 +772,9 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/server_infra.rs",
             "register_availability_provider_plane",
-            "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
+            "ProviderBridge::spawn_availability",
+            "confined provider",
+            "checksum and availability outbound HTTP/HTTPS and DNS",
             "P2-8",
             1,
         ),
@@ -806,7 +806,25 @@ fn rows() -> Vec<Row> {
             "native provider",
             "checksum",
             "P2-8",
-            4,
+            2,
+        ),
+        row(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            "ProviderBridge::spawn_content_block_graph",
+            "confined provider",
+            "checksum and content-block-graph coord read plus loopback HTTP",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            "ProviderBridge::spawn_media",
+            "confined provider",
+            "checksum and media staging root, ffprobe and ffmpeg",
+            "P2-8",
+            1,
         ),
         row(
             "elastos-server/src/server_infra.rs",
@@ -1315,6 +1333,9 @@ fn every_executable_loader_has_an_authority_row() {
                 | "checksum and Exit sockets plus TCP/UDP/DNS egress"
                 | "checksum and IPFS repos, kubo and swarm"
                 | "checksum and Browser helper tree, roots and sockets"
+                | "checksum and content-block-graph coord read plus loopback HTTP"
+                | "checksum and media staging root, ffprobe and ffmpeg"
+                | "checksum and availability outbound HTTP/HTTPS and DNS"
                 | "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home"
                 | "managed Runtime process ownership is unsupported on Windows"
                 | "admitted binary+OS gate+confined storage"
@@ -1388,6 +1409,21 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_browser_engine",
             "Self::spawn_planned(binary_path, config, plan, true).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_content_block_graph",
+            "Self::spawn_planned(binary_path, config, plan, false).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_media",
+            "Self::spawn_planned(binary_path, config, plan, false).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_availability",
+            "Self::spawn_planned(binary_path, config, plan, false).await",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",

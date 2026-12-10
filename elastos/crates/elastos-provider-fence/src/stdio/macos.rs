@@ -110,13 +110,21 @@ fn quote(path: &Path) -> Result<String, &'static str> {
 }
 
 fn extend_profile(profile: &mut String, role: &Role) -> Result<(), &'static str> {
-    if role.network != Network::None {
+    if matches!(role.network, Network::Exit | Network::Ipfs) {
         // The same two lines the chain provider measured on this Mac.
         profile.push_str(
             "(allow network-outbound (remote unix-socket (literal \"/private/var/run/mDNSResponder\")) (remote ip))\n",
         );
         profile
             .push_str("(allow file-read* (literal \"/var\") (literal \"/var/run/resolv.conf\"))\n");
+    }
+    if role.network == Network::Loopback {
+        // TCP to the loopback name and to 127.0.0.1. The ip filter is what
+        // connect() to a numeric address matches. UDP stays denied: the deny
+        // is last, and Seatbelt keeps the last matching rule.
+        profile.push_str("(allow network-outbound (remote tcp \"localhost:*\"))\n");
+        profile.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+        profile.push_str("(deny network-outbound (remote udp \"*:*\"))\n");
     }
     if role.network == Network::Ipfs {
         profile.push_str("(allow network-bind (local ip \"*:*\"))\n");
@@ -152,6 +160,10 @@ fn extend_profile(profile: &mut String, role: &Role) -> Result<(), &'static str>
         profile.push_str(&format!(
             "(allow file-read* file-write-data file-write-create file-write-unlink (literal {path}))\n"
         ));
+    }
+    for path in &role.read_files {
+        let path = quote(path)?;
+        profile.push_str(&format!("(allow file-read* (literal {path}))\n"));
     }
     for path in &role.sockets {
         let path = quote(path)?;
@@ -192,5 +204,38 @@ mod tests {
         super::extend_profile(&mut profile, &super::Role::default()).unwrap();
         assert_eq!(profile, super::PROFILE);
         assert!(!profile.contains("(allow network*)"));
+    }
+
+    #[test]
+    fn loopback_profile_is_tcp_to_localhost_without_dns_or_bind() {
+        let role = super::Role {
+            network: super::Network::Loopback,
+            ..super::Role::default()
+        };
+        let mut profile = super::PROFILE.to_owned();
+        super::extend_profile(&mut profile, &role).unwrap();
+        assert!(profile.contains("(allow network-outbound (remote tcp \"localhost:*\"))"));
+        assert!(profile.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
+        assert!(profile.contains("(deny network-outbound (remote udp \"*:*\"))"));
+        assert!(!profile.contains("mDNSResponder"));
+        assert!(!profile.contains("(remote ip))"));
+        assert!(!profile.contains("network-bind"));
+        assert!(!profile.contains("file-write"));
+    }
+
+    #[test]
+    fn availability_profile_keeps_measured_egress_and_does_not_bind() {
+        let role = super::Role {
+            network: super::Network::Exit,
+            ..super::Role::default()
+        };
+        let mut profile = super::PROFILE.to_owned();
+        super::extend_profile(&mut profile, &role).unwrap();
+        assert!(profile.contains(
+            "(allow network-outbound (remote unix-socket (literal \"/private/var/run/mDNSResponder\")) (remote ip))"
+        ));
+        assert!(!profile.contains("network-bind"));
+        assert!(!profile.contains("file-write"));
+        assert!(!profile.contains("localhost:*"));
     }
 }

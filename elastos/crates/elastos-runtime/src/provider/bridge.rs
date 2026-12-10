@@ -1309,6 +1309,21 @@ fn push_config_path(
     Ok(())
 }
 
+fn one_config_path(
+    extra: &serde_json::Value,
+    key: &str,
+) -> Result<std::path::PathBuf, &'static str> {
+    let mut paths = Vec::new();
+    push_config_path(&mut paths, extra.get(key))?;
+    let Some(path) = paths.pop() else {
+        return Err(CONFINEMENT_REFUSAL);
+    };
+    if !paths.is_empty() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(path)
+}
+
 fn exit_socket_paths(extra: &serde_json::Value) -> Result<Vec<std::path::PathBuf>, &'static str> {
     let Some(backends) = extra.get("backends") else {
         return Ok(Vec::new());
@@ -1512,6 +1527,54 @@ impl ProviderBridge {
         let plan = FencePlan::browser_engine(paths.helpers, paths.sockets, paths.roots)
             .map_err(|_| refusal())?;
         Self::spawn_planned(binary_path, config, plan, true).await
+    }
+
+    /// The block graph reads the Kubo coord file and opens loopback HTTP.
+    pub async fn spawn_content_block_graph(
+        binary_path: &CheckedExecutable,
+        mut config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        let refusal = || BridgeError::Refused(CONFINEMENT_REFUSAL.into());
+        elastos_provider_fence::check_test_confinement_available().map_err(|_| refusal())?;
+        let home = std::path::Path::new(&config.base_path);
+        let home = if home
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(refusal());
+        } else if home.exists() {
+            std::fs::canonicalize(home).map_err(|_| refusal())?
+        } else {
+            return Err(refusal());
+        };
+        config.base_path = home.to_str().ok_or_else(refusal)?.to_owned();
+        let plan = FencePlan::content_block_graph(home).map_err(|_| refusal())?;
+        Self::spawn_planned(binary_path, config, plan, false).await
+    }
+
+    /// Media may use its staging root and the named ffprobe and ffmpeg.
+    pub async fn spawn_media(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        let refusal = || BridgeError::Refused(CONFINEMENT_REFUSAL.into());
+        elastos_provider_fence::check_test_confinement_available().map_err(|_| refusal())?;
+        let staging = one_config_path(&config.extra, "staging_root").map_err(|_| refusal())?;
+        let ffmpeg = one_config_path(&config.extra, "ffmpeg_path").map_err(|_| refusal())?;
+        let ffprobe = one_config_path(&config.extra, "ffprobe_path").map_err(|_| refusal())?;
+        let plan = FencePlan::media(staging, ffmpeg, ffprobe).map_err(|_| refusal())?;
+        Self::spawn_planned(binary_path, config, plan, false).await
+    }
+
+    /// Availability may open outbound HTTP, HTTPS and DNS. It gets no Home files.
+    pub async fn spawn_availability(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        let refusal = || BridgeError::Refused(CONFINEMENT_REFUSAL.into());
+        elastos_provider_fence::check_test_confinement_available().map_err(|_| refusal())?;
+        let plan = FencePlan::availability();
+        Self::spawn_planned(binary_path, config, plan, false).await
     }
 
     /// The directory ipfs-provider would use when its caller passes no Home.
@@ -3818,6 +3881,77 @@ mod tests {
         AFTER_VERIFY_SWAP.with(|slot| assert!(slot.borrow_mut().take().is_some()));
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn content_block_graph_plan_refusal_creates_no_child() {
+        if in_refusal_child("content_block_graph_plan_refusal_creates_no_child") {
+            return;
+        }
+        let (home, executable) = refusal_probe("content-block-graph-provider");
+        let _forced = elastos_provider_fence::test_hooks::force_confinement_unavailable();
+        let result = ProviderBridge::spawn_content_block_graph(
+            &executable,
+            ProviderConfig {
+                base_path: home.path().display().to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
+        const REFUSAL: &str = "provider start is refused: confinement cannot be applied, so the provider binary does not start";
+        assert!(matches!(result, Err(BridgeError::Refused(reason)) if reason == REFUSAL));
+        assert!(!home.path().join("ipfs-coords.json").exists());
+        assert!(!home.path().join("ipfs-coords.tmp").exists());
+        AFTER_VERIFY_SWAP.with(|slot| assert!(slot.borrow_mut().take().is_some()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn media_plan_refusal_creates_no_child() {
+        if in_refusal_child("media_plan_refusal_creates_no_child") {
+            return;
+        }
+        let (home, executable) = refusal_probe("media-provider");
+        let staging = home.path().join("staging");
+        let tools = home.path().join("tools");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::copy("/usr/bin/true", tools.join("ffmpeg")).unwrap();
+        std::fs::copy("/usr/bin/true", tools.join("ffprobe")).unwrap();
+        let _forced = elastos_provider_fence::test_hooks::force_confinement_unavailable();
+        let result = ProviderBridge::spawn_media(
+            &executable,
+            ProviderConfig {
+                extra: serde_json::json!({
+                    "staging_root": &staging,
+                    "ffmpeg_path": tools.join("ffmpeg"),
+                    "ffprobe_path": tools.join("ffprobe"),
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+        const REFUSAL: &str = "provider start is refused: confinement cannot be applied, so the provider binary does not start";
+        assert!(matches!(result, Err(BridgeError::Refused(reason)) if reason == REFUSAL));
+        assert!(!staging.join("made-by-plan").exists());
+        AFTER_VERIFY_SWAP.with(|slot| assert!(slot.borrow_mut().take().is_some()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn availability_plan_refusal_creates_no_child() {
+        if in_refusal_child("availability_plan_refusal_creates_no_child") {
+            return;
+        }
+        let (home, executable) = refusal_probe("availability-provider");
+        let _forced = elastos_provider_fence::test_hooks::force_confinement_unavailable();
+        let result =
+            ProviderBridge::spawn_availability(&executable, ProviderConfig::default()).await;
+        const REFUSAL: &str = "provider start is refused: confinement cannot be applied, so the provider binary does not start";
+        assert!(matches!(result, Err(BridgeError::Refused(reason)) if reason == REFUSAL));
+        assert!(!home.path().join("made-by-plan").exists());
+        AFTER_VERIFY_SWAP.with(|slot| assert!(slot.borrow_mut().take().is_some()));
+    }
+
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(
@@ -4190,6 +4324,420 @@ int main(void) {
             _ => unreachable!(),
         }
         .unwrap_or_else(|error| panic!("{role} did not complete Init under confinement: {error}"));
+        #[cfg(target_os = "linux")]
+        {
+            let reply = bridge
+                .send_raw(&serde_json::json!({"op": "status"}))
+                .await
+                .unwrap();
+            let pid = reply["data"]["pid"].as_u64().unwrap();
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+            assert!(
+                status.lines().any(|line| line == "NoNewPrivs:\t1"),
+                "{role}: {status}"
+            );
+            assert!(
+                status.lines().any(|line| line == "Seccomp:\t2"),
+                "{role}: {status}"
+            );
+        }
+        bridge.shutdown().await.unwrap();
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    #[tokio::test]
+    async fn content_block_graph_plan_confines_the_native_child() {
+        probe_narrow_provider_plan("graph").await;
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    #[tokio::test]
+    async fn media_plan_confines_the_native_child() {
+        probe_narrow_provider_plan("media").await;
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    #[tokio::test]
+    async fn availability_plan_confines_the_native_child() {
+        probe_narrow_provider_plan("availability").await;
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    async fn probe_narrow_provider_plan(role: &str) {
+        use std::fmt::Write as _;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
+        let mut template = std::ffi::CString::new("/tmp/ela-plan-XXXXXX")
+            .unwrap()
+            .into_bytes_with_nul();
+        assert!(
+            !unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null(),
+            "mkdtemp"
+        );
+        template.pop();
+        let root = std::path::PathBuf::from(std::ffi::OsString::from_vec(template));
+        let root = std::fs::canonicalize(root).unwrap();
+        struct RemoveHome(std::path::PathBuf);
+        impl Drop for RemoveHome {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _home = RemoveHome(root.clone());
+        for relative in ["identity/device.key", "ElastOS/SystemServices/Wallet/key"] {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"private").unwrap();
+        }
+        let coord = root.join("ipfs-coords.json");
+        let coord_tmp = root.join("ipfs-coords.tmp");
+        let outside = root.join("outside.txt");
+        let staging = root.join("staging");
+        let tools = root.join("tools");
+        if role == "graph" {
+            std::fs::write(&coord, b"v1\n").unwrap();
+        }
+        if role == "media" {
+            std::fs::create_dir_all(&staging).unwrap();
+            std::fs::create_dir_all(&tools).unwrap();
+            for name in ["ffmpeg", "ffprobe", "other"] {
+                let tool = tools.join(name);
+                std::fs::copy("/usr/bin/true", &tool).unwrap();
+                std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let mut source = String::from(
+            r#"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __APPLE__
+extern int sandbox_check(int, const char *, int, ...);
+#endif
+static int denied(int fd) {
+    return fd < 0 && (errno == EACCES || errno == EPERM);
+}
+static int run_tool(const char *path, int expect) {
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (child == 0) {
+        execl(path, "tool", (char *)0);
+        _exit(50);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) < 0 || !WIFEXITED(status)) return 1;
+    return WEXITSTATUS(status) == expect ? 0 : 1;
+}
+int main(void) {
+    char request[4096];
+    if (!fgets(request, sizeof(request), stdin)) return 80;
+#ifdef __APPLE__
+    if (sandbox_check(getpid(), NULL, 0) != 1) return 81;
+#endif
+"#,
+        );
+        for relative in ["identity/device.key", "ElastOS/SystemServices/Wallet/key"] {
+            writeln!(
+                source,
+                "if (!denied(open({:?}, O_RDONLY))) return 82;",
+                root.join(relative).to_str().unwrap()
+            )
+            .unwrap();
+        }
+        match role {
+            "graph" => {
+                writeln!(
+                    source,
+                    "FILE *coord = fopen({:?}, \"r\");",
+                    coord.to_str().unwrap()
+                )
+                .unwrap();
+                source.push_str("if (!coord) return 83;\n");
+                source.push_str("char buf[4];\n");
+                source.push_str("if (fread(buf, 1, 3, coord) != 3) return 83;\n");
+                source.push_str("if (memcmp(buf, \"v1\\n\", 3) != 0) return 83;\n");
+                source.push_str("if (fclose(coord)) return 83;\n");
+                writeln!(
+                    source,
+                    "FILE *tmp = fopen({:?}, \"r\");",
+                    coord_tmp.to_str().unwrap()
+                )
+                .unwrap();
+                source.push_str("if (!tmp || fclose(tmp)) return 84;\n");
+                writeln!(
+                    source,
+                    "FILE *rewrite = fopen({:?}, \"w\");",
+                    coord.to_str().unwrap()
+                )
+                .unwrap();
+                source.push_str("if (rewrite || (errno != EACCES && errno != EPERM)) return 85;\n");
+                writeln!(
+                    source,
+                    "FILE *created = fopen({:?}, \"w\");",
+                    outside.to_str().unwrap()
+                )
+                .unwrap();
+                source.push_str("if (created || (errno != EACCES && errno != EPERM)) return 85;\n");
+                source.push_str(
+                    r#"
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    if (tcp < 0) return 86;
+    struct sockaddr_in peer;
+    memset(&peer, 0, sizeof(peer));
+    peer.sin_family = AF_INET;
+    peer.sin_port = htons(1);
+    peer.sin_addr.s_addr = htonl(0x7f000001);
+    if (connect(tcp, (struct sockaddr *)&peer, sizeof(peer)) == 0
+        || errno != ECONNREFUSED) return 86;
+    close(tcp);
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) {
+        if (!denied(listener)) return 87;
+    } else {
+        struct sockaddr_in local;
+        memset(&local, 0, sizeof(local));
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = htonl(0x7f000001);
+        if (bind(listener, (struct sockaddr *)&local, sizeof(local)) == 0
+            || (errno != EACCES && errno != EPERM)) return 87;
+        close(listener);
+    }
+#ifdef __APPLE__
+    int udp = socket(AF_INET, SOCK_DGRAM, 0);
+    if (udp < 0) {
+        if (!denied(udp)) return 88;
+    } else {
+        peer.sin_port = htons(9);
+        char byte = 0;
+        if (sendto(udp, &byte, 1, 0, (struct sockaddr *)&peer, sizeof(peer)) >= 0
+            || (errno != EPERM && errno != EACCES)) return 88;
+        close(udp);
+    }
+    int wide = socket(AF_INET, SOCK_STREAM, 0);
+    if (wide < 0) return 89;
+    struct sockaddr_in far;
+    memset(&far, 0, sizeof(far));
+    far.sin_family = AF_INET;
+    far.sin_port = htons(9);
+    far.sin_addr.s_addr = htonl(0xcb007101);
+    if (connect(wide, (struct sockaddr *)&far, sizeof(far)) == 0
+        || (errno != EPERM && errno != EACCES)) return 89;
+    close(wide);
+#endif
+    if (fork() >= 0 || (errno != EPERM && errno != EACCES)) return 90;
+"#,
+                );
+            }
+            "media" => {
+                let note = staging.join("probe.txt");
+                writeln!(
+                    source,
+                    "FILE *note = fopen({:?}, \"w\");",
+                    note.to_str().unwrap()
+                )
+                .unwrap();
+                source
+                    .push_str("if (!note || fputs(\"ok\", note) < 0 || fclose(note)) return 83;\n");
+                writeln!(
+                    source,
+                    "FILE *created = fopen({:?}, \"w\");",
+                    outside.to_str().unwrap()
+                )
+                .unwrap();
+                source.push_str("if (created || (errno != EACCES && errno != EPERM)) return 84;\n");
+                writeln!(
+                    source,
+                    "if (run_tool({:?}, 0)) return 86;",
+                    tools.join("ffmpeg").to_str().unwrap()
+                )
+                .unwrap();
+                writeln!(
+                    source,
+                    "if (run_tool({:?}, 0)) return 87;",
+                    tools.join("ffprobe").to_str().unwrap()
+                )
+                .unwrap();
+                writeln!(
+                    source,
+                    "if (run_tool({:?}, 50)) return 88;",
+                    tools.join("other").to_str().unwrap()
+                )
+                .unwrap();
+                source.push_str("if (run_tool(\"/usr/bin/true\", 50)) return 89;\n");
+                source.push_str(
+                    r#"
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    if (tcp >= 0) {
+        struct sockaddr_in local;
+        memset(&local, 0, sizeof(local));
+        local.sin_family = AF_INET;
+        local.sin_port = htons(1);
+        local.sin_addr.s_addr = htonl(0x7f000001);
+        if (connect(tcp, (struct sockaddr *)&local, sizeof(local)) == 0
+            || errno == ECONNREFUSED) return 91;
+        if (errno != EPERM && errno != EACCES) return 91;
+        local.sin_port = 0;
+        if (bind(tcp, (struct sockaddr *)&local, sizeof(local)) == 0
+            || (errno != EACCES && errno != EPERM)) return 92;
+        close(tcp);
+    } else if (!denied(tcp)) return 91;
+"#,
+                );
+            }
+            "availability" => {
+                writeln!(
+                    source,
+                    "FILE *created = fopen({:?}, \"w\");",
+                    outside.to_str().unwrap()
+                )
+                .unwrap();
+                source.push_str("if (created || (errno != EACCES && errno != EPERM)) return 83;\n");
+                source.push_str(
+                    r#"
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    if (tcp < 0) return 86;
+    struct sockaddr_in peer;
+    memset(&peer, 0, sizeof(peer));
+    peer.sin_family = AF_INET;
+    peer.sin_port = htons(1);
+    peer.sin_addr.s_addr = htonl(0x7f000001);
+    if (connect(tcp, (struct sockaddr *)&peer, sizeof(peer)) == 0
+        || errno != ECONNREFUSED) return 86;
+    close(tcp);
+#ifdef __APPLE__
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) return 87;
+    struct sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(0x7f000001);
+    if (bind(listener, (struct sockaddr *)&local, sizeof(local)) == 0
+        || (errno != EACCES && errno != EPERM)) return 87;
+    close(listener);
+#endif
+    int udp = socket(AF_INET, SOCK_DGRAM, 0);
+    if (udp < 0) return 88;
+    peer.sin_port = htons(9);
+    char byte = 0;
+    if (sendto(udp, &byte, 1, 0, (struct sockaddr *)&peer, sizeof(peer)) < 0
+        && (errno == EPERM || errno == EACCES)) return 89;
+    close(udp);
+    if (fork() >= 0 || (errno != EPERM && errno != EACCES)) return 90;
+"#,
+                );
+            }
+            _ => panic!("unknown role"),
+        }
+        source.push_str(
+            r#"
+    do {
+        printf("{\"status\":\"ok\",\"data\":{\"pid\":%d}}\n", getpid());
+        fflush(stdout);
+        if (strstr(request, "shutdown")) break;
+    } while (fgets(request, sizeof(request), stdin));
+    return 0;
+}
+"#,
+        );
+        let probe = root.join("probe.c");
+        std::fs::write(&probe, &source).unwrap();
+        let binary = root.join(format!("{role}-provider"));
+        let compiled = std::process::Command::new("cc")
+            .arg(&probe)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{role} probe failed to compile: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let executable = CheckedExecutable::for_test(&binary);
+        let bridge = match role {
+            "graph" => {
+                ProviderBridge::spawn_content_block_graph(
+                    &executable,
+                    ProviderConfig {
+                        base_path: root.display().to_string(),
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
+            "media" => {
+                ProviderBridge::spawn_media(
+                    &executable,
+                    ProviderConfig {
+                        extra: serde_json::json!({
+                            "staging_root": &staging,
+                            "ffmpeg_path": tools.join("ffmpeg"),
+                            "ffprobe_path": tools.join("ffprobe"),
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
+            "availability" => {
+                ProviderBridge::spawn_availability(&executable, ProviderConfig::default()).await
+            }
+            _ => unreachable!(),
+        }
+        .unwrap_or_else(|error| panic!("{role} did not complete Init under confinement: {error}"));
+        if role == "graph" {
+            assert_eq!(std::fs::read(&coord).unwrap(), b"v1\n");
+            assert!(!outside.exists());
+        }
+        if role == "media" {
+            assert_eq!(std::fs::read(staging.join("probe.txt")).unwrap(), b"ok");
+            assert!(!outside.exists());
+        }
+        if role == "availability" {
+            assert!(!outside.exists());
+        }
         #[cfg(target_os = "linux")]
         {
             let reply = bridge

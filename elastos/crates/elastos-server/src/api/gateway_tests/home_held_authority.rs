@@ -2393,7 +2393,12 @@ fn localhost_object_and_chain_start_on_the_path_allow_list() {
         !plane[0].contains("ProviderBridge::spawn("),
         "the chain plane has an unconfined spawn"
     );
-    assert!(setup[0].contains("ProviderBridge::spawn("));
+    assert!(setup[0].contains("ProviderBridge::spawn_content_block_graph("));
+    assert!(setup[0].contains("ProviderBridge::spawn_media("));
+    assert!(
+        !setup[0].contains("ProviderBridge::spawn("),
+        "setup still has an unplanned provider spawn"
+    );
     let spawn = "ProviderBridge::spawn(";
     let mut from = 0;
     while let Some(at) = raw[from..].find(spawn) {

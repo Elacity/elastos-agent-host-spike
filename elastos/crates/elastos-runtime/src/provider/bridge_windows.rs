@@ -92,6 +92,27 @@ impl ProviderBridge {
         Self::spawn(binary_path, config).await
     }
 
+    pub async fn spawn_content_block_graph(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_media(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_availability(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
     pub fn inherited_data_dir() -> std::path::PathBuf {
         super::bridge_protocol::inherited_data_dir()
     }

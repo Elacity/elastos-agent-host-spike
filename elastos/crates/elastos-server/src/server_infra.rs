@@ -1326,7 +1326,7 @@ pub(crate) async fn register_availability_provider_plane(
     config: serde_json::Value,
     data_dir: &Path,
 ) -> anyhow::Result<()> {
-    let bridge = provider::ProviderBridge::spawn(
+    let bridge = provider::ProviderBridge::spawn_availability(
         &checked_native_provider_with_data_dir(data_dir, binary_path),
         provider::BridgeProviderConfig {
             extra: config,
@@ -1775,7 +1775,9 @@ async fn setup_server_infrastructure_impl(
                 }),
                 ..Default::default()
             };
-            match provider::ProviderBridge::spawn(&path, block_graph_config).await {
+            match provider::ProviderBridge::spawn_content_block_graph(&path, block_graph_config)
+                .await
+            {
                 Ok(bridge) => {
                     let block_graph_provider: Arc<dyn provider::Provider> = Arc::new(
                         provider::CapsuleProvider::with_scheme(Arc::new(bridge), "block-graph"),
@@ -1903,7 +1905,7 @@ async fn setup_server_infrastructure_impl(
         match binaries::resolve_verified_native_provider_binary(MEDIA_PROVIDER_ID) {
         Ok(Some(path)) => match media_provider_bridge_config(&data_dir) {
             Ok(Some(media_config)) => {
-                match provider::ProviderBridge::spawn(&path, media_config).await {
+                match provider::ProviderBridge::spawn_media(&path, media_config).await {
                     Ok(bridge) => {
                         let bridge = Arc::new(bridge);
                         match start_media_provider(
