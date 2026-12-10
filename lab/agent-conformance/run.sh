@@ -235,7 +235,30 @@ elif [ -n "$installed_binary" ] && [ -n "$installed_data" ]; then
     fi
 fi
 printf 'launch record: %s\n' "$launch_note"
-sed -n '/^version identity:/p; /^given Runtime changed:/p; /^operator census:/p; /^cleanup census:/p; /^probe refusal effect:/p; /^parallel process isolation:/p; /^instance overlap:/p; /^cancel settlement:/p; /^kill settlement:/p; /^absent-policy settlement:/p; /^fixture controller:/p; /^fixture read:/p; /^session grant/p; /^host key read:/p; /^agent-host /p; /^FAILURE /p; /^SKIPPED /p; /^NOT_APPLICABLE /p' "$run_dir/results"
+sed -n \
+    -e '/^version identity:/p' \
+    -e '/^given Runtime changed:/p' \
+    -e '/^operator census:/p' \
+    -e '/^cleanup census:/p' \
+    -e '/^probe refusal effect:/p' \
+    -e '/^parallel process isolation:/p' \
+    -e '/^instance overlap:/p' \
+    -e '/^cancel settlement:/p' \
+    -e '/^kill settlement:/p' \
+    -e '/^absent-policy settlement:/p' \
+    -e '/^fixture controller:/p' \
+    -e '/^fixture read:/p' \
+    -e '/^session grant/p' \
+    -e '/^host key read:/p' \
+    -e '/^agent-host /p' \
+    -e '/^FAILURE /p' \
+    -e '/^SKIPPED /p' \
+    -e '/^NOT_APPLICABLE /p' \
+    -e '/^probe clean stderr: /p' \
+    -e '/^probe build stderr: /p' \
+    -e '/^probe clean stdout: /p' \
+    -e '/^probe build stdout: /p' \
+    "$run_dir/results"
 if [ -n "$launch_record" ]; then
     mode=$(stat -c %a "$launch_record" 2>/dev/null || stat -f %Lp "$launch_record")
     printf 'launch record file: %s (%s record(s), mode %s)\n' "$launch_record" "$(awk 'END {print NR}' "$launch_record")" "$mode"

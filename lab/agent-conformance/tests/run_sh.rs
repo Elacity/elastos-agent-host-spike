@@ -28,6 +28,7 @@ struct Lane {
     tmp: PathBuf,
     linger: bool,
     rewrite_reporter: bool,
+    results_file: Option<PathBuf>,
 }
 
 impl Lane {
@@ -82,6 +83,7 @@ impl Lane {
             tmp,
             linger: false,
             rewrite_reporter: false,
+            results_file: None,
         }
     }
 
@@ -136,6 +138,9 @@ impl Lane {
         }
         if self.rewrite_reporter {
             command.env("TEST_REWRITE_REPORTER", "1");
+        }
+        if let Some(results) = &self.results_file {
+            command.env("TEST_RESULTS_FILE", results);
         }
         command.output().unwrap()
     }
@@ -246,6 +251,13 @@ WRAPPER
     test)
         env > "$TEST_SUITE_ENV"
         : > "$TEST_SUITE_MARKER"
+        last=
+        for arg in "$@"; do
+            last=$arg
+        done
+        if [ "$last" != "--list" ] && [ -n "${TEST_RESULTS_FILE:-}" ]; then
+            cat "$TEST_RESULTS_FILE"
+        fi
         if [ -n "${TEST_REWRITE_REPORTER:-}" ]; then
             cat >"$target/debug/report" <<'REPLACEMENT'
 #!/bin/sh
@@ -633,4 +645,48 @@ fn a_clean_run_executes_the_verified_report_copy_from_a_private_folder() {
         receipt.display()
     );
     assert!(stdout.contains("A14 rows result: PASS\n"), "{stdout:?}");
+}
+
+#[test]
+fn run_sh_prints_failed_probe_child_stderr() {
+    let mut lane = Lane::new();
+    lane.install(ANSWERING.as_bytes());
+    let body = "\
+hidden-child-output: do not print this
+SKIPPED sample_probe: probe build failed before launch: exit status: 101
+error: missing wasm32-unknown-unknown
+probe build stderr: error: missing wasm32-unknown-unknown
+probe build stderr: note: second line
+probe clean stderr: cargo clean: package missing
+probe build stdout: compiling
+probe clean stdout: removed
+";
+    let path = lane.tmp.join("probe-results");
+    fs::write(&path, body).unwrap();
+    lane.results_file = Some(path);
+    let output = lane.run();
+    let stdout = lane.stdout(&output);
+    let lines: Vec<&str> = stdout.lines().collect();
+    for kept in [
+        "SKIPPED sample_probe: probe build failed before launch: exit status: 101",
+        "probe build stderr: error: missing wasm32-unknown-unknown",
+        "probe build stderr: note: second line",
+        "probe clean stderr: cargo clean: package missing",
+        "probe build stdout: compiling",
+        "probe clean stdout: removed",
+    ] {
+        assert!(
+            lines.contains(&kept),
+            "missing {kept} in {stdout:?}; stderr {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(
+        !lines.contains(&"error: missing wasm32-unknown-unknown"),
+        "unprefixed child stderr must stay off the console: {stdout:?}"
+    );
+    assert!(
+        !lines.contains(&"hidden-child-output: do not print this"),
+        "{stdout:?}"
+    );
 }

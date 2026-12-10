@@ -37,6 +37,42 @@ pub fn not_applicable(reason: &'static str) -> ! {
     panic!("operator fixture is not applicable on this platform");
 }
 
+#[test]
+fn not_applicable_refuses_and_names_the_reason() {
+    if std::env::var("AC_NOT_APPLICABLE_CHILD").is_ok() {
+        not_applicable(agent_conformance::report::DARWIN_ONLY_OPERATOR_FIXTURE);
+    }
+    let output = Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            "common::not_applicable_refuses_and_names_the_reason",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("AC_NOT_APPLICABLE_CHILD", "1")
+        .output()
+        .expect("re-run not_applicable");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "not_applicable must refuse; output {combined}"
+    );
+    let marker = "NOT_APPLICABLE common::not_applicable_refuses_and_names_the_reason: Darwin-only operator fixture";
+    assert_eq!(
+        combined.matches(marker).count(),
+        1,
+        "the marker must be the one line Cargo grades; output {combined}"
+    );
+    assert!(
+        combined.contains("operator fixture is not applicable on this platform"),
+        "not_applicable must panic; output {combined}"
+    );
+}
+
 pub fn admit_operator_platform() -> &'static str {
     match operator_platform() {
         Ok(label) => label,
