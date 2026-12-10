@@ -25,7 +25,6 @@ import tempfile
 import threading
 import time
 import urllib.request
-import uuid
 from pathlib import Path
 
 PORT = 8090
@@ -117,6 +116,11 @@ def require_free_port(port=PORT):
     try:
         for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
             try:
+                # Darwin can allow a specific bind beside a wildcard listener.
+                with socket.socket(family) as probe_socket:
+                    probe_socket.settimeout(0.25)
+                    if probe_socket.connect_ex((address, port)) == 0:
+                        raise Failure("listening_impostor")
                 sock = socket.socket(family)
                 sockets.append(sock)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -147,8 +151,8 @@ def port_busy():
 
 
 class Census:
-    def __init__(self, trial_tag=None):
-        self.trial_tag = trial_tag
+    def __init__(self, trial_env=()):
+        self.trial_env = frozenset(trial_env)
         self.tagged = set()
         self.linux = sys.platform == "linux"
         if self.linux:
@@ -183,9 +187,12 @@ class Census:
                 ["/bin/ps", "-axo", "pid=,ppid=,pgid=,rss=,state=,comm="],
                 timeout=2, stderr=subprocess.DEVNULL, text=True)
             for line in raw.splitlines():
-                pid, parent, group, rss, state, name = line.split(None, 5)
+                fields = line.split(None, 5)
+                if len(fields) < 6 or fields[4].startswith("Z"):
+                    continue
+                pid, parent, group, rss, _, name = fields
                 birth = self.birth(int(pid))
-                if birth and not state.startswith("Z"):
+                if birth:
                     rows[int(pid)] = Process(int(parent), int(group), birth,
                                              int(rss) * 1024, None, name)
             return rows
@@ -203,11 +210,12 @@ class Census:
                 memory = dict(re.findall(r"^(VmRSS|VmHWM):\s+(\d+) kB$", status, re.M))
                 name = os.readlink(entry / "exe") if (entry / "exe").exists() else ""
                 birth = f"linux:{self.boot}:{fields[19]}"
-                if self.trial_tag:
+                if self.trial_env:
                     # Linux can still recognize a descendant that changed
                     # both ancestry and group before the first poll.
                     try:
-                        if self.trial_tag in (entry / "environ").read_bytes().split(b"\0"):
+                        environ = (entry / "environ").read_bytes().split(b"\0")
+                        if not self.trial_env.isdisjoint(environ):
                             self.tagged.add((pid, birth))
                     except PermissionError:
                         pass
@@ -327,8 +335,8 @@ def scrub_survivors(census, tracker, processes):
     return False
 
 
-def request(host, path, limit, payload=None):
-    client = http.client.HTTPConnection(host, PORT, timeout=0.25)
+def request(host, port, path, limit, payload=None):
+    client = http.client.HTTPConnection(host, port, timeout=0.25)
     timer = None
     try:
         client.connect()
@@ -363,6 +371,21 @@ def request(host, path, limit, payload=None):
         client.close()
 
 
+def controller_ready(data, pid, birth, version):
+    # The controller publishes this status after its own readiness proof.
+    try:
+        status = obj((data / "update-controller/status.json").read_bytes())
+    except (FileNotFoundError, ValueError):
+        return None
+    host = status.get("host_pid")
+    generation = status.get("generation")
+    if (status.get("phase") == "ready" and status.get("current_version") == version and
+            status.get("controller_pid") == pid and status.get("controller_start") == birth and
+            type(host) is int and host > 0 and isinstance(generation, str) and generation):
+        return host, generation
+    return None
+
+
 def probe(data, owned, pin, page, asset, asset_name):
     coords = obj((data / "gateway-runtime-coords.json").read_bytes())
     metadata = obj((data / "host-process.lock").read_bytes())
@@ -383,21 +406,24 @@ def probe(data, owned, pin, page, asset, asset_name):
             break
     else:
         raise Failure("foreign_coordinates")
-    require(coords.get("api_url", "").rstrip("/") in
-            {f"http://127.0.0.1:{PORT}", f"http://[::1]:{PORT}", f"http://localhost:{PORT}"},
-            "foreign_coordinates")
+    api_url = coords.get("api_url")
+    require(isinstance(api_url, str), "foreign_coordinates")
+    api = re.fullmatch(r"http://(127\.0\.0\.1|\[::1\]):([0-9]{1,5})/?", api_url)
+    require(api and 1 <= int(api[2]) <= 65535, "foreign_coordinates")
+    api_host, api_port = api[1].strip("[]"), int(api[2])
+    health = obj(request(api_host, api_port, "/api/health", 4096))
+    require(health.get("version") == pin["version"], "delivery_version_mismatch")
+    attached = obj(request(api_host, api_port, "/api/auth/attach", 16384,
+                           json.dumps({"secret": coords["attach_secret"], "scope": "client"})))
+    require(bool(attached.get("token")), "delivery_attach_failed")
     for host in hosts:
         try:
-            health = obj(request(host, "/api/health", 4096))
+            page_bytes = request(host, PORT, "/home/", 2 * 1024**2)
         except ConnectionRefusedError:
             continue
-        require(health.get("version") == pin["version"], "delivery_version_mismatch")
-        attached = obj(request(host, "/api/auth/attach", 16384,
-                               json.dumps({"secret": coords["attach_secret"], "scope": "client"})))
-        require(bool(attached.get("token")), "delivery_attach_failed")
-        for path, expected in (("/home/", page), ("/home/" + asset_name, asset)):
-            require(hashlib.sha256(request(host, path, 2 * 1024**2)).hexdigest() == expected,
-                    "delivery_bytes_mismatch")
+        require(hashlib.sha256(page_bytes).hexdigest() == page and
+                hashlib.sha256(request(host, PORT, "/home/" + asset_name, 2 * 1024**2)).hexdigest() == asset,
+                "delivery_bytes_mismatch")
         require(obj((data / "gateway-runtime-coords.json").read_bytes()) == coords,
                 "coordinates_changed")
         return pid, coords["generation"]
@@ -435,7 +461,10 @@ def disk_usage(root):
               ("runtime_controller", "providers", "capsules", "caches", "other_state")}
     seen = set()
     for path in sorted(root.rglob("*")):
-        st = path.lstat()
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            continue
         key = st.st_dev, st.st_ino
         if key not in seen:
             seen.add(key)
@@ -683,9 +712,8 @@ def measure(args, root, pin, receipt):
     data = (Path(env["HOME"]) / "Library/Application Support/elastos" if sys.platform == "darwin"
             else Path(env["XDG_DATA_HOME"]) / "elastos")
     binary = Path(env["HOME"]) / "bin/elastos"
-    tag = uuid.uuid4().hex
-    env["PERF1_TRIAL_ID"] = tag
-    census = Census(f"PERF1_TRIAL_ID={tag}".encode())
+    # The controller forwards these private paths when it clears the environment.
+    census = Census(os.fsencode(f"{key}={env[key]}") for key in ("HOME", "XDG_DATA_HOME"))
     require(os.fspath(root) not in ("/tmp", "/private/tmp") and
             not any(p in root.parents for p in (Path("/tmp"), Path("/private/tmp"),
                                                 Path(tempfile.gettempdir()).resolve())) and
@@ -699,7 +727,7 @@ def measure(args, root, pin, receipt):
     phase = "prepare"
     started = None
     controller = born = trust = generation = host_pid = None
-    marker_time = delivery_time = None
+    delivery_time = None
     previous = None
 
     def sample():
@@ -794,23 +822,22 @@ def measure(args, root, pin, receipt):
                                      out, err, subprocess.DEVNULL, "home")
             require(born, "controller_birth_unavailable")
             deadline = started + 130  # Operational timeout, not a PERF budget.
-            future = None
+            future = last_marker = None
             last_probe = "fresh_coordinates_missing"
             while time.monotonic() < deadline:
                 require(not background_error, "process_census_unavailable")
-                if marker_time is None:
-                    with (root / "controller.stdout").open("rb") as stream:
-                        lines = stream.read(1024**2).splitlines()
-                    if f"Home: http://localhost:{PORT}/home/".encode() in lines:
-                        marker_time = time.monotonic() - started
-                        receipt["timing"]["controller_marker_s"] = marker_time
+                marker = controller_ready(data, controller.pid, born, pin["version"])
+                if marker != last_marker:
+                    last_marker = marker
+                    if marker is not None:
+                        receipt["timing"]["controller_marker_s"] = time.monotonic() - started
                 if future is not None and future.done():
                     try:
                         pid, generation, delivered = future.result()
                         if delivery_time is None:
                             delivery_time = delivered
                             receipt["timing"]["first_delivery_s"] = delivered
-                        if marker_time is not None:
+                        if marker == (pid, generation):
                             with guard:
                                 ready = owned.get(pid)
                             coords = obj((data / "gateway-runtime-coords.json").read_bytes())
