@@ -21,7 +21,7 @@ use elastos_model_contract::{model_input_hash, model_run_id, RuntimeCreateBindin
 use elastos_provider_fence::process_group::test_hooks::*;
 #[cfg(test)]
 use elastos_provider_fence::{signal_provider_tree, ProviderPid};
-use elastos_provider_fence::{ForkChild, GroupChild};
+use elastos_provider_fence::{FencePlan, ForkChild, GroupChild, CONFINEMENT_REFUSAL};
 use serde::Serialize;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -53,6 +53,43 @@ fn swap_after_verify() {
 
 #[cfg(not(test))]
 fn swap_after_verify() {}
+
+enum BridgeCommand {
+    Provider(Option<FencePlan>),
+    #[cfg(test)]
+    TransportFixture(Box<Command>),
+}
+
+impl BridgeCommand {
+    fn prepare_provider(
+        plan: Option<FencePlan>,
+        executable: &Path,
+    ) -> Result<Command, BridgeError> {
+        let refusal = || BridgeError::Refused(CONFINEMENT_REFUSAL.into());
+        if cfg!(elastos_unsupported_os_check) {
+            return Err(refusal());
+        }
+        let command = plan
+            .ok_or_else(refusal)?
+            .command(executable)
+            .map_err(|_| refusal())?;
+        Ok(Command::from(command))
+    }
+
+    #[cfg(not(test))]
+    fn prepare(self, executable: &Path) -> Result<Command, BridgeError> {
+        let Self::Provider(plan) = self;
+        Self::prepare_provider(plan, executable)
+    }
+
+    #[cfg(test)]
+    fn prepare(self, executable: &Path) -> Result<Command, BridgeError> {
+        match self {
+            Self::TransportFixture(command) => Ok(*command),
+            Self::Provider(plan) => Self::prepare_provider(plan, executable),
+        }
+    }
+}
 
 /// Timeout for provider requests (30 seconds)
 pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1289,6 +1326,27 @@ impl ProviderBridge {
         Self::spawn_with_timeouts(binary_path, config, INIT_TIMEOUT, SHUTDOWN_TIMEOUT).await
     }
 
+    /// Start a provider whose only authority is its protocol pipes.
+    pub async fn spawn_stdio(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        let prepared = binary_path
+            .verify_at_spawn_blocking()
+            .await
+            .map_err(BridgeError::Refused)?;
+        Self::spawn_command(
+            prepared,
+            BridgeCommand::Provider(Some(FencePlan::StdioOnly)),
+            config,
+            INIT_TIMEOUT,
+            SHUTDOWN_TIMEOUT,
+            std::process::Stdio::inherit(),
+            false,
+        )
+        .await
+    }
+
     fn bridge_from_launch(launched: super::os_entry::Launched) -> Result<Self, BridgeError> {
         #[cfg(target_os = "macos")]
         let executable_copy = {
@@ -1543,6 +1601,8 @@ impl ProviderBridge {
     ) -> Result<Confined, BridgeError> {
         let admission = super::os_entry::admit_path_allow(component_key, authority)
             .map_err(BridgeError::Refused)?;
+        elastos_provider_fence::check_test_confinement_available()
+            .map_err(|reason| BridgeError::Refused(reason.into()))?;
         // A symlinked data directory is the real directory it names. The fence
         // and the helper both use that directory, so a read matches the grant.
         let data_dir = &std::fs::canonicalize(data_dir).map_err(BridgeError::Io)?;
@@ -2167,10 +2227,9 @@ impl ProviderBridge {
             .verify_at_spawn_blocking()
             .await
             .map_err(BridgeError::Refused)?;
-        let command = Command::new(prepared.exec_path());
         Self::spawn_command(
             prepared,
-            command,
+            BridgeCommand::Provider(None),
             config,
             init_timeout,
             shutdown_timeout,
@@ -2189,10 +2248,9 @@ impl ProviderBridge {
             .verify_at_spawn_blocking()
             .await
             .map_err(BridgeError::Refused)?;
-        let command = Command::new(prepared.exec_path());
         Self::spawn_command(
             prepared,
-            command,
+            BridgeCommand::Provider(None),
             config,
             INIT_TIMEOUT,
             SHUTDOWN_TIMEOUT,
@@ -2204,13 +2262,15 @@ impl ProviderBridge {
 
     async fn spawn_command(
         prepared: PreparedExecutable,
-        mut command: Command,
+        command: BridgeCommand,
         config: ProviderConfig,
         init_timeout: std::time::Duration,
         shutdown_timeout: std::time::Duration,
         stderr: std::process::Stdio,
         own_helpers: bool,
     ) -> Result<Self, BridgeError> {
+        let confined = matches!(&command, BridgeCommand::Provider(_));
+        let mut command = command.prepare(prepared.exec_path())?;
         #[cfg(unix)]
         let helper_owner = if own_helpers {
             let owner = elastos_common::process_lifetime::ParentLifetime::new()
@@ -2236,7 +2296,13 @@ impl ProviderBridge {
                 .stderr(stderr)
                 .kill_on_drop(true)
                 .spawn()
-                .map_err(BridgeError::Spawn)?,
+                .map_err(|error| {
+                    if confined {
+                        BridgeError::Refused(CONFINEMENT_REFUSAL.into())
+                    } else {
+                        BridgeError::Spawn(error)
+                    }
+                })?,
         );
         // Linux has exec'd the held descriptor; the child keeps its own copy
         // when a script needs one. macOS keeps the private copy in the bridge.
@@ -3333,6 +3399,162 @@ impl Provider for CapsuleProvider {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_plan_refusal_creates_no_child() {
+        let home = tempfile::tempdir().unwrap();
+        // Run this case in its own process. The override deliberately affects
+        // all workers and must not change other tests' platform capability.
+        const CHILD: &str = "ELASTOS_PROVIDER_PLAN_REFUSAL_PROBE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["provider_plan_refusal_creates_no_child", "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let binary = home.path().join("refusal-probe");
+        std::fs::copy("/usr/bin/true", &binary).unwrap();
+        let executable = CheckedExecutable::for_test(&binary);
+        let authority = serde_json::from_value(serde_json::json!({
+            "reason": "runtime grant", "capabilities": [], "audit_events": [], "rights": []
+        }))
+        .unwrap();
+        const REFUSAL: &str = "provider start is refused: confinement cannot be applied, so the provider binary does not start";
+        AFTER_VERIFY_SWAP.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|| panic!("refused provider reached launch")));
+        });
+        let result = ProviderBridge::spawn(&executable, ProviderConfig::default()).await;
+        assert!(matches!(result, Err(BridgeError::Refused(s)) if s == REFUSAL));
+        let result =
+            ProviderBridge::spawn_with_owned_helpers(&executable, ProviderConfig::default()).await;
+        assert!(matches!(result, Err(BridgeError::Refused(s)) if s == REFUSAL));
+
+        let _forced = elastos_provider_fence::test_hooks::force_confinement_unavailable();
+        for role in ["net", "decrypt"] {
+            let result = ProviderBridge::spawn_stdio(&executable, ProviderConfig::default()).await;
+            assert!(
+                matches!(result, Err(BridgeError::Refused(s)) if s == REFUSAL),
+                "{role}"
+            );
+        }
+        for role in ["localhost", "object", "chain"] {
+            let result = ProviderBridge::spawn_path_allow(
+                &format!("{role}-provider"),
+                &authority,
+                &executable,
+                &home.path().join("does-not-exist"),
+                ProviderConfig::default(),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(BridgeError::Refused(s)) if s == REFUSAL),
+                "{role}"
+            );
+        }
+        AFTER_VERIFY_SWAP.with(|slot| assert!(slot.borrow_mut().take().is_some()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn stdio_provider_plans_confine_the_native_child() {
+        use std::fmt::Write as _;
+        let home = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(home.path()).unwrap();
+        let mut source = String::from(
+            r#"
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#ifdef __APPLE__
+extern int sandbox_check(int, const char *, int, ...);
+#endif
+int main(void) {
+    char request[4096];
+    if (!fgets(request, sizeof(request), stdin)) return 80;
+#ifdef __APPLE__
+    if (sandbox_check(getpid(), NULL, 0) != 1) return 81;
+#endif
+"#,
+        );
+        for relative in ["identity/device.key", "ElastOS/SystemServices/Wallet/key"] {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"private").unwrap();
+            writeln!(
+                source,
+                "if (open({:?}, O_RDONLY) != -1 || (errno != EACCES && errno != EPERM)) return 82;",
+                path.to_str().unwrap()
+            )
+            .unwrap();
+        }
+        source.push_str(
+            r#"
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        struct sockaddr_in local = {0};
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(fd, (struct sockaddr *)&local, sizeof(local)) != -1
+            || (errno != EACCES && errno != EPERM)) return 83;
+        close(fd);
+    } else if (errno != EACCES && errno != EPERM) return 83;
+    do {
+        printf("{\"status\":\"ok\",\"data\":{\"pid\":%d}}\n", getpid());
+        fflush(stdout);
+        if (strstr(request, "shutdown")) break;
+    } while (fgets(request, sizeof(request), stdin));
+    return 0;
+}
+"#,
+        );
+        let probe = root.join("probe.c");
+        std::fs::write(&probe, source).unwrap();
+        for role in ["net", "decrypt"] {
+            let binary = root.join(format!("{role}-provider"));
+            assert!(std::process::Command::new("cc")
+                .arg(&probe)
+                .arg("-o")
+                .arg(&binary)
+                .status()
+                .unwrap()
+                .success());
+            let bridge = ProviderBridge::spawn_stdio(
+                &CheckedExecutable::for_test(&binary),
+                ProviderConfig::default(),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{role} did not complete Init under confinement: {error}")
+            });
+            #[cfg(target_os = "linux")]
+            {
+                let reply = bridge
+                    .send_raw(&serde_json::json!({"op": "status"}))
+                    .await
+                    .unwrap();
+                let pid = reply["data"]["pid"].as_u64().unwrap();
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+                assert!(
+                    status.lines().any(|line| line == "NoNewPrivs:\t1"),
+                    "{role}: {status}"
+                );
+                assert!(
+                    status.lines().any(|line| line == "Seccomp:\t2"),
+                    "{role}: {status}"
+                );
+            }
+            bridge.shutdown().await.unwrap();
+        }
+    }
+
     async fn check_spawn_progress(route: &str) {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("refused");
@@ -5026,7 +5248,7 @@ mod tests {
         let command = test_provider_command(&prepared)?;
         ProviderBridge::spawn_command(
             prepared,
-            command,
+            BridgeCommand::TransportFixture(Box::new(command)),
             config,
             init_timeout,
             shutdown_timeout,
@@ -5503,8 +5725,8 @@ int main(void) {
         for name in ["spawn_with_timeouts", "spawn_with_owned_helpers"] {
             let body = rust_fn_body(bridge_production, name);
             assert!(
-                body.contains("Command::new(prepared.exec_path())"),
-                "{name} does not start the checked executable"
+                body.contains("BridgeCommand::Provider(None)"),
+                "{name} must refuse a missing confinement plan"
             );
             assert!(
                 !body.contains("command_for_provider") && !body.contains("script_command"),
@@ -5784,7 +6006,7 @@ int main(void) {
         let command = Command::new(prepared.exec_path());
         let result = ProviderBridge::spawn_command(
             prepared,
-            command,
+            BridgeCommand::TransportFixture(Box::new(command)),
             ProviderConfig::default(),
             INIT_TIMEOUT,
             SHUTDOWN_TIMEOUT,

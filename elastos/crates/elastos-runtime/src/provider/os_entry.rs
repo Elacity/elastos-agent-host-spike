@@ -2049,7 +2049,11 @@ mod tests {
             let mut probe = String::new();
             probe.push_str("use std::io::Read;\n");
             probe.push_str("use std::os::unix::fs::PermissionsExt;\n");
+            #[cfg(target_os = "macos")]
+            probe.push_str("extern \"C\" { fn sandbox_check(pid: i32, op: *const i8, filter: i32, ...) -> i32; }\n");
             probe.push_str("fn main() {\n");
+            #[cfg(target_os = "macos")]
+            probe.push_str("    assert_eq!(unsafe { sandbox_check(std::process::id() as i32, std::ptr::null(), 0) }, 1);\n");
             probe.push_str("    let mut hold = [0u8; 1];\n");
             probe.push_str("    let _ = std::io::stdin().read(&mut hold);\n");
             probe.push_str("    let mut report = String::new();\n");
@@ -2087,6 +2091,19 @@ mod tests {
                 pipes,
             );
             let mut launched = started.unwrap_or_else(|err| panic!("{key} did not start: {err}"));
+            #[cfg(target_os = "linux")]
+            {
+                let status =
+                    std::fs::read_to_string(format!("/proc/{}/status", launched.pid)).unwrap();
+                assert!(
+                    status.lines().any(|line| line == "NoNewPrivs:\t1"),
+                    "{key}: {status}"
+                );
+                assert!(
+                    status.lines().any(|line| line == "Seccomp:\t2"),
+                    "{key}: {status}"
+                );
+            }
             let release = std::fs::File::open("/dev/null").expect("the probe release");
             drop(std::mem::replace(
                 &mut launched.to_child,

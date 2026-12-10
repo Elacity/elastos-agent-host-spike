@@ -137,7 +137,7 @@ fn rows() -> Vec<Row> {
             "host process",
             "CID+DID",
             "P2-8",
-            1,
+            0,
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
@@ -146,7 +146,7 @@ fn rows() -> Vec<Row> {
             "host process",
             "CID+DID",
             "P2-8",
-            1,
+            0,
         ),
         // C2 round 2 (6448d2257) moved Command::new(launcher) out of
         // macos_command into macos_sandbox_command. Both the single-root
@@ -473,7 +473,7 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protected_content_decrypt_provider",
-            "ProviderBridge::spawn",
+            "ProviderBridge::spawn_stdio",
             "native provider",
             "checksum",
             "P2-8",
@@ -787,7 +787,16 @@ fn rows() -> Vec<Row> {
             "native provider",
             "checksum",
             "P2-8",
-            8,
+            7,
+        ),
+        row(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            "ProviderBridge::spawn_stdio",
+            "confined provider",
+            "checksum and stdio-only confinement plan",
+            "P2-8",
+            1,
         ),
         // Unix calls spawn_path_allow. Windows calls ProviderBridge::spawn.
         // The scanner labels both ProviderBridge::spawn, because
@@ -1255,6 +1264,7 @@ fn every_executable_loader_has_an_authority_row() {
                 | "CID"
                 | "DID"
                 | "checksum"
+                | "checksum and stdio-only confinement plan"
                 | "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home"
                 | "managed Runtime process ownership is unsupported on Windows"
                 | "admitted binary+OS gate+confined storage"
@@ -1284,6 +1294,16 @@ mod trust_columns;
 fn native_provider_spawn_routes_keep_the_checked_executable() {
     let sources = source::production_sources();
     for (file, function, needle) in [
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_stdio",
+            "BridgeCommand::Provider(Some(FencePlan::StdioOnly))",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_command",
+            "command.prepare(prepared.exec_path())?",
+        ),
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_command",
@@ -1352,7 +1372,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_owned_helpers",
-            "Command::new(prepared.exec_path())",
+            "BridgeCommand::Provider(None)",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1367,7 +1387,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_timeouts",
-            "Command::new(prepared.exec_path())",
+            "BridgeCommand::Provider(None)",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",

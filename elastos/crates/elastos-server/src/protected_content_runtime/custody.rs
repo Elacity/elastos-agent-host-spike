@@ -1805,7 +1805,7 @@ pub async fn register_protected_content_decrypt_provider(
     require_isolated_provider("decrypt")?;
 
     let bridge = Arc::new(
-        ProviderBridge::spawn(
+        ProviderBridge::spawn_stdio(
             &checked_native_provider(binary_path),
             ProviderConfig {
                 extra: json!({

@@ -2204,21 +2204,23 @@ async fn setup_server_infrastructure_impl(
     }
 
     match binaries::resolve_verified_native_provider_binary("net-provider") {
-        Ok(Some(path)) => match provider::ProviderBridge::spawn(&path, Default::default()).await {
-            Ok(bridge) => {
-                let net_provider: Arc<dyn provider::Provider> = Arc::new(
-                    provider::CapsuleProvider::with_scheme(Arc::new(bridge), "net"),
-                );
-                if let Err(e) = provider_registry
-                    .register_sub_provider("net", net_provider)
-                    .await
-                {
-                    tracing::warn!("Failed to register elastos://net sub-provider: {}", e);
+        Ok(Some(path)) => {
+            match provider::ProviderBridge::spawn_stdio(&path, Default::default()).await {
+                Ok(bridge) => {
+                    let net_provider: Arc<dyn provider::Provider> = Arc::new(
+                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "net"),
+                    );
+                    if let Err(e) = provider_registry
+                        .register_sub_provider("net", net_provider)
+                        .await
+                    {
+                        tracing::warn!("Failed to register elastos://net sub-provider: {}", e);
+                    }
+                    tracing::info!("net-provider capsule from {}", path.display());
                 }
-                tracing::info!("net-provider capsule from {}", path.display());
+                Err(e) => tracing::warn!("Failed to spawn net-provider: {}", e),
             }
-            Err(e) => tracing::warn!("Failed to spawn net-provider: {}", e),
-        },
+        }
         Ok(None) => {}
         Err(e) => tracing::warn!("Skipping net-provider due to verification failure: {}", e),
     }

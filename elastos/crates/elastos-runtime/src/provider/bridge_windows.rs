@@ -49,6 +49,13 @@ impl ProviderBridge {
         Err(refuse_checked(binary_path))
     }
 
+    pub async fn spawn_stdio(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
     pub async fn spawn_with_owned_helpers(
         binary_path: &CheckedExecutable,
         _config: ProviderConfig,

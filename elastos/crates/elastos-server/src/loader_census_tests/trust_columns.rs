@@ -148,7 +148,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
+            evidence: ["BridgeCommand::", "Provider(None)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -158,7 +158,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
+            evidence: ["BridgeCommand::", "Provider(None)"].concat(),
             os_path: "",
         },
         // C2 round 2 (6448d2257) moved Command::new(launcher) into
@@ -516,11 +516,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/protected_content_runtime/custody.rs",
             function: "register_protected_content_decrypt_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_stdio",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_stdio"].concat(),
             os_path: "",
         },
         // The public metadata store resolves the verified ipfs-provider for
@@ -891,6 +891,16 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_stdio",
+            class: "n/a",
+            trust_root: "components-json-in-data-dir",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_stdio"].concat(),
             os_path: "",
         },
         // start_did_provider admits the exact binary through
@@ -1889,7 +1899,7 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, Default::default())"].concat(),
+            ["ProviderBridge::", "spawn_stdio(&path, Default::default())"].concat(),
             1,
         ),
         (
@@ -2026,15 +2036,16 @@ fn trust_column_counts_and_chokepoint_queue() {
     // `elastos build-capsule` adds one unchecked PATH row invoking cargo and
     // one invoking rustc for the sysroot used in path remapping.
     // Total: 131 + 2 = 133; none, never, other, and to_gate each gain two on both OSes.
-    assert_eq!(columns.len(), 133);
+    // Net's stdio-only route now has its own checksum-at-start row.
+    assert_eq!(columns.len(), 134);
     assert_eq!(roots.get("fixed-os-tool"), Some(&5));
     assert_eq!(times.get("fixed-absolute-path"), Some(&5));
-    assert_eq!(classes.get("n/a"), Some(&64));
+    assert_eq!(classes.get("n/a"), Some(&65));
     assert_eq!(classes.get("os-tool"), Some(&7));
     assert_eq!(classes.get("other"), Some(&49));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
-    assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
+    assert_eq!(roots.get("components-json-in-data-dir"), Some(&13));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
     assert_eq!(
@@ -2058,10 +2069,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("staged-cid"), Some(&8));
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&57));
+    assert_eq!(times.get("at-every-start"), Some(&58));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&47));
+        assert_eq!(times.get("at-every-start"), Some(&48));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

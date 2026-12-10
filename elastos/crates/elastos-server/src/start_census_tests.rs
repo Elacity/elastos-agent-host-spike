@@ -89,6 +89,7 @@ fn place(file: &str, function: &str, label: String, calls: usize, gate: &str) ->
 /// gate that holds it. A row is stale the moment its call moves or the
 /// function it names goes away.
 fn places() -> Vec<Place> {
+    let stdio_spawn = [joined(SPAWN).as_str(), "_stdio"].concat();
     let load = joined(LOAD);
     let start = joined(START);
     let resident = joined(START_RESIDENT);
@@ -173,7 +174,7 @@ fn places() -> Vec<Place> {
             "spawn_command",
             "spawn()".to_string(),
             1,
-            P2_2,
+            "checked executable and required OS confinement plan",
         ),
         place(
             "elastos-runtime/src/provider/os_entry.rs",
@@ -360,8 +361,15 @@ fn places() -> Vec<Place> {
             spawn.clone(),
             // Upstream 2.0.2 removed the four legacy drm, rights, key and
             // decrypt starts here.
-            8,
-            P2_2,
+            7,
+            "required confinement plan; remaining plans in S1b",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            stdio_spawn.clone(),
+            1,
+            "net provider: stdio-only OS confinement plan",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -430,9 +438,9 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protected_content_decrypt_provider",
-            spawn.clone(),
+            stdio_spawn,
             1,
-            P2_2,
+            "decrypt provider: stdio-only OS confinement plan",
         ),
         place(
             "elastos-server/src/public_ipfs_store.rs",
@@ -676,6 +684,11 @@ pub(super) fn sites(file: &str, text: &str) -> Vec<Site> {
     for (at, _) in code.match_indices(&spawn) {
         let suffix = &code[at + spawn.len()..];
         let label = if suffix
+            .strip_prefix("_stdio")
+            .is_some_and(|tail| tail.trim_start().starts_with('('))
+        {
+            [spawn.as_str(), "_stdio"].concat()
+        } else if suffix
             .strip_prefix("_confined")
             .is_some_and(|tail| tail.trim_start().starts_with('('))
         {
