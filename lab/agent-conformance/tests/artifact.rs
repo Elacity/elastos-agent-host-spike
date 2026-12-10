@@ -240,3 +240,137 @@ fn instance_subselectors_require_one_granted_read() {
         assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
     }
 }
+
+#[cfg(unix)]
+fn check_failed_probe_child(
+    test: &str,
+    step: &str,
+    code: i32,
+    stderr: &[u8],
+    stdout: &[u8],
+    child_lines: &[&str],
+) {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, ExitStatus, Output};
+
+    // A failing child owns the synthetic markers. The passing parent prints none.
+    const CHILD_TEST: &str = "AC_PROBE_REFUSAL_CHILD";
+    if std::env::var(CHILD_TEST).as_deref() == Ok(test) {
+        probe::refuse_failed_child(
+            step,
+            &Output {
+                status: ExitStatus::from_raw(code << 8),
+                stderr: stderr.to_vec(),
+                stdout: stdout.to_vec(),
+            },
+        );
+    }
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD_TEST, test)
+        .output()
+        .expect("re-run the probe refusal test");
+    let console = String::from_utf8(output.stdout).unwrap();
+    let panic = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "probe setup must refuse");
+    let summary = format!("{step} failed before launch: exit status: {code}");
+    let marker = format!("SKIPPED {test}: {summary}");
+    // libtest may write its test label on the first line before our output.
+    let label = format!("test {test} ... ");
+    let stderr_prefix = format!("{step} stderr:");
+    let stdout_prefix = format!("{step} stdout:");
+    let kept: Vec<_> = console
+        .lines()
+        .map(|line| line.strip_prefix(&label).unwrap_or(line))
+        .filter(|line| {
+            line.starts_with("SKIPPED ")
+                || line.starts_with(&stderr_prefix)
+                || line.starts_with(&stdout_prefix)
+        })
+        .collect();
+    let mut expected = child_lines.to_vec();
+    expected.push(&marker);
+    assert_eq!(kept, expected, "probe refusal stdout: {console}");
+    let mut indented = format!("probe could not run\n {summary}");
+    for line in child_lines {
+        indented.push_str(&format!("\n {line}"));
+    }
+    assert!(panic.contains(&indented), "probe refusal panic: {panic}");
+    assert!(
+        !panic.lines().any(|line| expected.contains(&line)),
+        "panic must not repeat a console marker at column one: {panic}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuse_failed_child_refuses_and_shows_child_output() {
+    check_failed_probe_child(
+        "refuse_failed_child_refuses_and_shows_child_output",
+        "probe build",
+        101,
+        b"error: missing wasm32-unknown-unknown\nnote: second line\n",
+        b"compiling\n",
+        &[
+            "probe build stderr: error: missing wasm32-unknown-unknown",
+            "probe build stderr: note: second line",
+            "probe build stdout: compiling",
+        ],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuse_failed_clean_refuses_and_shows_child_output() {
+    check_failed_probe_child(
+        "refuse_failed_clean_refuses_and_shows_child_output",
+        "probe clean",
+        1,
+        b"cargo clean failed\n",
+        b"removed\n",
+        &[
+            "probe clean stderr: cargo clean failed",
+            "probe clean stdout: removed",
+        ],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuse_failed_child_refuses_when_the_child_is_silent() {
+    check_failed_probe_child(
+        "refuse_failed_child_refuses_when_the_child_is_silent",
+        "probe clean",
+        1,
+        b"",
+        b"",
+        &[],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn passing_probe_refusal_tests_keep_synthetic_markers_out_of_cargo_output() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["refuse_failed", "--show-output"])
+        .output()
+        .expect("collect probe regression output as run.sh does");
+    let console = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{console}");
+    for line in console.lines() {
+        assert!(
+            ![
+                "SKIPPED ",
+                "probe build stderr:",
+                "probe build stdout:",
+                "probe clean stderr:",
+                "probe clean stdout:",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix)),
+            "synthetic marker escaped the test: {line}"
+        );
+    }
+    assert!(console.contains("test refuse_failed_child_refuses_and_shows_child_output ... ok"));
+}
