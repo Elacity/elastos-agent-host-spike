@@ -4919,9 +4919,10 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     owner, _ = self.finite_owner(Path(temp))
                     if finite:
                         owner.started = time.monotonic()
-                        owner.observe_once = mock.Mock(return_value={})
-                        owner.engines = mock.Mock(return_value=[103])
-                        owner.known = {103: {"start_ticks": 803}}
+                        rows = self.process_rows(owner)
+                        # Stub the census, not the SEC-CON-1 engine checks.
+                        owner.observe_once = mock.Mock(return_value=rows)
+                        owner.known = rows
                     else:
                         owner = self.journey[kind].__new__(self.journey[kind])
                         owner.control, owner.home, owner.data = Path(temp), Path(temp), Path(temp)
@@ -4947,7 +4948,6 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         original = owner.action
                         def action(request):
                             stage()
-                            owner.observe_once = mock.Mock(return_value={103: {"group": 103}})
                             original(request)
                         owner.action = action
                     else:
