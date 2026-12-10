@@ -6,9 +6,9 @@
 //! A second dispatcher keeps the decision on the thread that is listening.
 //! Rebuilding the cache applies that decision to callsites already cached.
 //!
-//! `elastos-server` and `elastos-runtime` each compile this text. `#[cfg(test)]`
-//! is not visible across crates, and the core counter refuses a `#[path]`
-//! that leaves the crate.
+//! `elastos-server` compiles this file through `#[path]` under `#[cfg(test)]`.
+//! `#[cfg(test)]` is not visible across crates. The core counter refuses a
+//! `#[path]` that leaves this crate, so the text stays here.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -96,4 +96,76 @@ fn carried_subscriber_records_on_its_dispatch() {
         tracing::info!("carried subscriber recorded");
     });
     assert!(seen.load(Ordering::SeqCst));
+}
+
+fn on_a_subscriber_less_thread(log: fn()) {
+    std::thread::spawn(log)
+        .join()
+        .expect("subscriber-less thread");
+}
+
+/// The process filter starts at OFF, so an event does not register its callsite
+/// until a dispatcher has raised the filter. This dispatcher enables every
+/// callsite and then drops. While one dispatcher is registered, the next event
+/// on a subscriber-less thread caches that callsite as never.
+fn open_interest_registration() {
+    let raise = tracing::Dispatch::new(Flag(Arc::new(AtomicBool::new(false))));
+    drop(raise);
+}
+
+fn cached_before_with_isolated() {
+    tracing::info!("callsite cached before with_isolated_test_subscriber");
+}
+
+fn cached_after_with_isolated() {
+    tracing::info!("callsite cached after with_isolated_test_subscriber");
+}
+
+fn cached_before_carried() {
+    tracing::info!("callsite cached before carried subscriber");
+}
+
+fn cached_after_carried() {
+    tracing::info!("callsite cached after carried subscriber");
+}
+
+fn assert_this_thread_records(seen: &AtomicBool, log: fn(), case: &str) {
+    seen.store(false, Ordering::SeqCst);
+    log();
+    assert!(
+        seen.load(Ordering::SeqCst),
+        "listening thread dropped the {case} callsite"
+    );
+}
+
+fn assert_dispatch_records(seen: &AtomicBool, dispatch: &tracing::Dispatch, log: fn(), case: &str) {
+    seen.store(false, Ordering::SeqCst);
+    tracing::dispatcher::with_default(dispatch, log);
+    assert!(
+        seen.load(Ordering::SeqCst),
+        "carried dispatch dropped the {case} callsite"
+    );
+}
+
+#[test]
+fn with_isolated_test_subscriber_records_callsite_cached_without_a_subscriber() {
+    open_interest_registration();
+    on_a_subscriber_less_thread(cached_before_with_isolated);
+    let seen = Arc::new(AtomicBool::new(false));
+    let _guard = with_isolated_test_subscriber(Flag(Arc::clone(&seen)));
+    on_a_subscriber_less_thread(cached_after_with_isolated);
+    assert_this_thread_records(&seen, cached_before_with_isolated, "pre-cached");
+    assert_this_thread_records(&seen, cached_after_with_isolated, "post-install");
+}
+
+#[test]
+fn carried_subscriber_records_callsite_cached_without_a_subscriber() {
+    open_interest_registration();
+    on_a_subscriber_less_thread(cached_before_carried);
+    let seen = Arc::new(AtomicBool::new(false));
+    let isolated = IsolatedTestSubscriber::carried(Flag(Arc::clone(&seen)));
+    on_a_subscriber_less_thread(cached_after_carried);
+    let dispatch = isolated.dispatch();
+    assert_dispatch_records(&seen, &dispatch, cached_before_carried, "pre-cached");
+    assert_dispatch_records(&seen, &dispatch, cached_after_carried, "post-install");
 }

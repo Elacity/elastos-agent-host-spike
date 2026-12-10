@@ -12,6 +12,7 @@ mod home_cmd;
 mod identity_cmd;
 mod init_cmd;
 #[cfg(test)]
+#[path = "../../elastos-runtime/src/isolated_test_subscriber.rs"]
 mod isolated_test_subscriber;
 mod localhost_file_migration;
 mod node_cmd;

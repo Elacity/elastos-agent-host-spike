@@ -93,6 +93,7 @@ mod install_transaction;
 pub(crate) mod installed_release;
 pub mod ipfs;
 #[cfg(test)]
+#[path = "../../elastos-runtime/src/isolated_test_subscriber.rs"]
 mod isolated_test_subscriber;
 pub(crate) mod jev_approval_lens;
 pub mod library;
