@@ -89,13 +89,19 @@ Two kinds of failure:
 
 `ComponentProvider` gives every run a fixed 100,000,000 fuel
 (`elastos-compute/src/providers/component.rs:28`). Fuel no longer depends on
-image size. The worst album within these limits uses 61.3% of the budget
-(59.1% before the run asked the launch question first; 64.9% before the kit's
-cheaper write); `host-test` gates it at 80%. The worst launched set (a listing
-near 16 KiB naming 64 JPEGs, each walked to its last segment) uses 60.5%, and
+image size. Both worst-case album shapes use 58,754,928 / 59,079,818 fuel
+(58.8% / 59.1% of the budget); `host-test` gates total fuel at 80%. A separate
+3,700,000 gate measures guest fuel from the write grant to the write call:
+the straight writer uses 2,217,940 / 2,225,826 fuel, while the `json!` mutant
+uses 5,260,390 / 5,201,288 (31 JPEG segments / past the segment limit).
+The test requires exactly one measured write. This keeps faster reads or
+parsing from hiding the cost of building a JSON value per output byte.
+The worst launched set (a listing near 16 KiB naming 64 JPEGs, each walked
+to its last segment) uses 58,882,459 fuel (58.9% of the budget), and
 is gated at 80% too. That is why the core reads at most 16 KiB of a listing,
 though the Runtime lists up to 256 KiB: a listing that long would cost more
-fuel than the whole budget. (Measured with a Mac build of this commit.)
+fuel than the whole budget. (Measured offline with a Mac build, rustc 1.95.0,
+Wasmtime 48.0.11, and serde_json 1.0.157.)
 
 ## Build
 

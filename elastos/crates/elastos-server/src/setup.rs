@@ -11271,12 +11271,8 @@ pub(crate) mod tests {
             };
             let components = serde_json::to_vec(&components).unwrap();
             let fetch: crate::update::FetchFn = Box::new(move |key| {
-                let bytes = if key == expected_key {
-                    bytes.clone()
-                } else {
-                    assert_eq!(key, "release-path:kubo.tar.gz");
-                    b"newer bytes under the same name".to_vec()
-                };
+                assert_eq!(key, expected_key);
+                let bytes = bytes.clone();
                 Box::pin(async move { Ok(bytes) })
             });
             let (_stage, paths) = stage_update_support(
@@ -14093,7 +14089,32 @@ pub(crate) mod tests {
         );
         // The updater installs the new manifest bytes before support.
         fs::write(data_dir.join("components.json"), &new_bytes).unwrap();
-        let records = pinned_update(&new_bytes);
+        // A v2 target always completes the Home profile, even on first setup.
+        // An explicit Undo from v2 to a signed pre-records release still uses
+        // the installed Home document to select that profile.
+        let release = signed_release_envelope(
+            serde_json::json!({
+                "schema": "elastos.release/v1",
+                "platforms": {"x86_64-linux": {"components": {
+                    "cid": catalog_head_cid(&new_bytes).unwrap(),
+                    "sha256": hex::encode(sha2::Sha256::digest(&new_bytes)),
+                    "size": new_bytes.len(),
+                }}}
+            }),
+            "elastos.release.v1",
+        );
+        let publisher = crate::crypto::encode_signing_key_did(&release_publisher());
+        let (_, next) = crate::capsule_record::admit_pre_records_rollback(
+            &release,
+            &[publisher],
+            &new_bytes,
+            "x86_64-linux",
+        )
+        .unwrap();
+        let records = crate::capsule_record::UpdateRecords {
+            installed: pinned_update(&old_bytes).next.records().cloned(),
+            next,
+        };
         let update = || {
             refresh_installed_components_for_update(
                 data_dir,
@@ -14103,6 +14124,9 @@ pub(crate) mod tests {
                 &records,
             )
         };
+
+        assert!(update().await.unwrap().is_empty());
+        assert!(!data_dir.join("bin/chat-room").exists());
 
         let home = data_dir.join("capsules/home");
         fs::create_dir_all(&home).unwrap();

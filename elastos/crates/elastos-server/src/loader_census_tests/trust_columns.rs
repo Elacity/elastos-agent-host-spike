@@ -114,6 +114,9 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["prepared.configure_", "command(&mut command)"].concat(),
             os_path: "",
         },
+        // The retired direct-command rows keep their launch classes and zero
+        // inventory counts. Their evidence binds each wrapper to the checked
+        // delegate; macOS reaches the OS tool through the child watcher.
         TrustColumn {
             file: "elastos-runtime/src/provider/bridge.rs",
             function: "spawn_confined_model_linux",
@@ -121,17 +124,21 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
+            evidence: ["Self::spawn_model_", "checked(binary, config).await?"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_confined_model_with_engine_bundle",
+            function: "spawn_confined_model",
             call: "command",
             class: "os-tool",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::new(\"/usr", "/bin/sandbox-exec\")"].concat(),
+            evidence: [
+                "Self::spawn_model_",
+                "checked(binary, config).await?; child::start -> macos_start -> watch -> /usr/bin/sandbox-exec",
+            ]
+            .concat(),
             os_path: "/usr/bin/sandbox-exec",
         },
         TrustColumn {
@@ -268,6 +275,26 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new", "(\"hostname\")"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/build_cmd.rs",
+            function: "cargo",
+            call: "command",
+            class: "other",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(\"cargo\")"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/build_cmd.rs",
+            function: "rustc_sysroot",
+            call: "command",
+            class: "other",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(\"rustc\")"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -2006,13 +2033,15 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Windows keeps those five roots at none and in to_gate, but records
     // unsupported custody instead of never: none 63, release-signature 36,
     // at-every-start 47, never 53, and to_gate 35.
-    // The signed CLI folder start adds one signed folder checked at every start.
-    assert_eq!(columns.len(), 132);
+    // The signed CLI folder start adds one row and moves seven existing
+    // rows from none/never to signed-capsule-folder/at-every-start.
+    // Build-capsule adds two unchecked PATH rows for cargo and rustc.
+    assert_eq!(columns.len(), 134);
     assert_eq!(roots.get("fixed-os-tool"), Some(&5));
     assert_eq!(times.get("fixed-absolute-path"), Some(&5));
     assert_eq!(classes.get("n/a"), Some(&65));
     assert_eq!(classes.get("os-tool"), Some(&7));
-    assert_eq!(classes.get("other"), Some(&47));
+    assert_eq!(classes.get("other"), Some(&49));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
@@ -2024,12 +2053,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&46));
+        assert_eq!(roots.get("none"), Some(&48));
         assert_eq!(roots.get("release-signature"), Some(&46));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&56));
+        assert_eq!(roots.get("none"), Some(&58));
         assert_eq!(roots.get("release-signature"), Some(&36));
     }
     assert_eq!(
@@ -2050,11 +2079,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&46));
+    assert_eq!(times.get("never"), Some(&48));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 30);
+    assert_eq!(to_gate, 32);
     #[cfg(windows)]
-    assert_eq!(to_gate, 35);
+    assert_eq!(to_gate, 37);
 }
 
 #[test]

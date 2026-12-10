@@ -10148,7 +10148,7 @@ struct FileCidNode {
 
 // Keep at most one partial UnixFS chunk plus compact leaf metadata. Base64
 // payloads are decoded through this reducer without a second whole-file copy.
-struct FileCidReducer {
+pub(crate) struct FileCidReducer {
     version: cid::Version,
     raw: Vec<FileCidNode>,
     legacy: Vec<FileCidNode>,
@@ -10158,7 +10158,7 @@ struct FileCidReducer {
 }
 
 impl FileCidReducer {
-    fn new(requested: &cid::Cid) -> Self {
+    pub(crate) fn new(requested: &cid::Cid) -> Self {
         Self {
             version: requested.version(),
             raw: Vec::new(),
@@ -10169,7 +10169,7 @@ impl FileCidReducer {
         }
     }
 
-    fn push(&mut self, mut bytes: &[u8]) {
+    pub(crate) fn push(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             let count = bytes.len().min(UNIXFS_CHUNK_BYTES - self.partial.len());
             self.partial.extend_from_slice(&bytes[..count]);
@@ -10192,7 +10192,7 @@ impl FileCidReducer {
         self.partial.clear();
     }
 
-    fn matches(mut self, requested: &cid::Cid) -> bool {
+    pub(crate) fn matches(mut self, requested: &cid::Cid) -> bool {
         if !self.partial.is_empty() || (self.raw.is_empty() && self.legacy.is_empty()) {
             self.push_leaf();
         }
@@ -10294,7 +10294,7 @@ fn file_cid_from_leaves(mut level: Vec<FileCidNode>, version: cid::Version) -> c
 
 #[cfg(unix)]
 #[cfg(test)]
-fn file_cid(bytes: &[u8], version: cid::Version, raw: bool) -> cid::Cid {
+pub(crate) fn file_cid(bytes: &[u8], version: cid::Version, raw: bool) -> cid::Cid {
     let level: Vec<FileCidNode> = if bytes.is_empty() {
         vec![file_leaf(bytes, version, raw)]
     } else {
