@@ -11695,6 +11695,7 @@ fn main() {
             "schema": "elastos.release/v1",
             "version": version,
             "channel": "stable",
+            "capsule_records": [], "capsule_records_v2": [],
             "platforms": { platform: entry },
         })
     }
