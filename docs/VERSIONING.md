@@ -96,8 +96,9 @@ Use dotted prerelease identifiers such as `-rc.31`, not `-rc31`.
 
 Use `-alpha.N` for a signed test release published while a version is still
 being built (the 0.8.0 test releases ran to `0.8.0-alpha.26`). Use `-rc.N` for
-a signed candidate that is published before its final version; 2.0.1 is
-published first as `2.0.1-rc.1`.
+a signed candidate that is published before its final version; 2.0.2 is
+published as `2.0.2-rc.1`, then `2.0.2-rc.3`, then `2.0.2-rc.4`, then `2.0.2` in version order.
+The signed `2.0.2-rc.2` candidate was never published.
 A monthly source release (a repository tag; signed releases over Carrier are
 the only binary distribution) uses plain `X.Y.Z`; its notes state what is not
 ready for users.
@@ -167,15 +168,15 @@ A new model catalogue is produced, signed and pinned before release preparation,
 `components.json` carries no `model_catalog` until then: the release refuses a pin without `model-catalog.json`.
 (1) Prepare the pinned Kubo with `scripts/seed-kubo-cache.sh CACHE KUBO_DATA PLATFORM`. For each model, run
 `node scripts/ci-model-package.mjs produce FIXTURE OUT DID KUBO_DATA` with its pinned fixture (`scripts/pinned-smollm2-fixture.json`,
-`scripts/pinned-qwen2.5-1.5b-fixture.json`); it downloads and checks the pinned weights, builds `OUT/package`, prints its CID and
-byte size and writes `OUT/entry.json`. Then `node scripts/ci-model-package.mjs catalog CAT DID OUT1/entry.json OUT2/entry.json`
+`scripts/pinned-qwen2.5-1.5b-fixture.json`, `scripts/pinned-qwen3.5-9b-fixture.json`); it downloads and checks the pinned weights, builds `OUT/package`, prints its CID and
+byte size and writes `OUT/entry.json`. Use the complete license from the pinned model or base revision, including its copyright notices. Then `node scripts/ci-model-package.mjs catalog CAT DID OUT1/entry.json OUT2/entry.json ...`
 writes the unsigned `CAT/payload.json` with the entries in that order (1 to 8), after the signer's own catalogue check accepts it.
 (2) Sign: `release-signer.py --policy POLICY --input-root DIR --model-catalog CAT/payload.json --output-root NEW_DIR`.
 The policy approves the payload by `model_catalog_sha256`; the operator types the DID. The signer refuses a payload the Runtime would refuse,
 writes `model-catalog.json` and prints its CID.
 (3) Pin each `OUT/package` in the seed's Kubo with `ipfs add` and the `KUBO_ADD_FLAGS` from `scripts/ci-model-package.mjs`; each printed CID must equal its package CID.
 (4) Put `model-catalog.json` at the repository root and add `model_catalog` to `components.json`: `head_cid` (the signer's CID),
-`publisher_dids` (the signing DID) and `local_use` (`max_cache_bytes` 8 GiB, `max_model_memory_bytes` 4 GiB).
+`publisher_dids` (the signing DID) and `local_use` (`max_cache_bytes` 20 GiB, `max_model_memory_bytes` 9 GiB).
 Keep that head stable across releases: a new head means every admitted model needs Use again.
 
 The Community network travels the same way. The custodian signs its initial profile with
@@ -281,16 +282,33 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    a worktree, takes Kubo from the Mac build, checks the public bootstrap against
    the independent delivery approval, copies the seed's
    current `publish-state.json` and runs `scripts/publish-release.sh
-   --prepare-only` in an isolated data directory. It then binds the Community
+   --prepare-only` in an isolated data directory. Before that, build the folder
+   identity helper from this clone:
+
+   ```sh
+   (cd elastos && cargo build --locked -p elastos-bundle-identity --bin bundle-cid)
+   ```
+
+   prepare checks `elastos/target/debug/bundle-cid` and copies its bytes into
+   the private `tools/bundle-cid` path under the version's work directory.
+   This executable copy has one link and owner-only access, including when Cargo
+   hard-links its build output. prepare pins the copy's path and SHA-256 and
+   passes it into the clean worktree as `ELASTOS_BUNDLE_CID_BIN`.
+   Set `ELASTOS_BUNDLE_CID_BIN` to select a reviewed source helper outside this
+   clone. prepare checks its ownership and permissions before creating work.
+   `publish-release.sh` requires the same helper before it attaches CIDs. Prepare then binds the Community
    network: with `RELEASE_COMMUNITY_DIR`, the custodian's pin must equal the
    source pin and name the exact startup-file bytes, network ID and signer set
    the release carries, and the package's own `aarch64-darwin` Runtime must
    accept the file with `elastos collaboration-config verify`; the signer
    refuses a pin whose file, network ID or signer set differ.
-3. **Sign.** `scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL`
-   writes the exact signer policy (with the current `develop` head and the
-   independent approval file's path and SHA-256) and prints the `release-signer.py`
-   command. The installed signer verifies W/tree/ref and that W's
+3. **Sign.** `scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL BUNDLE_CID`
+   writes the exact signer policy (with the current `develop` head, the
+   independent approval file's path and SHA-256, and `bundle_cid` as
+   `{path, sha256}`) and prints the `release-signer.py` command. `BUNDLE_CID`
+   is the helper prepare printed, the same file it passed as
+   `ELASTOS_BUNDLE_CID_BIN`. The signer refuses a policy without that pin, and
+   it refuses to invent a folder CID when the helper file is missing. The installed signer verifies W/tree/ref and that W's
    `release-package.yml` equals `develop`'s, the GitHub-hosted certificate
    identity, event, run and exact proof attempt, then binds each receipt to its
    selected native artifact ID, digest and name suffix and the frozen
@@ -313,20 +331,34 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    first release that carries `collaboration-network-release-v1.json` needs a
    seed Runtime with Community network admission, so run `seed-upgrade` from a
    package that has it before this import; an older seed Runtime's preflight
-   refuses the file before it imports anything. Releases from 0.8.0 list per-capsule records
-   (`capsule_records`, each `elastos.capsule.record/v1` signed under its own
-   domain `elastos.capsule.record.v1`). `release-signer.py` derives one record
-   per released archive from the verified components and signs it; a record
-   names the capsule's bytes and declared version, never the release version,
-   so it stays byte-identical while the capsule is unchanged. Seed Runtimes
-   before 0.8.0 accept these releases and do not check the records; a 0.8.0
-   seed checks each record against its components row. Homes check records when
-   a release lists them; the release after 0.8.0 makes them required.
+   refuses the file before it imports anything. A release lists paired capsule
+   records as described below.
 5. **Pin for CI.** Run `python3 scripts/update-hop-compare.py pin-previous-release`
    and merge the updated `scripts/update-hop-previous-release.json` into `develop`.
    It checks the signed head and release the seed now serves. Every pull
    request's CI update journey then starts from this release, and the next
    `prepare` refuses a source without it.
+
+### Capsule record compatibility
+
+The signed release contains two record lists for the same archives.
+`capsule_records` carries the nine-field `elastos.capsule.record/v1` payloads,
+signed under `elastos.capsule.record.v1`, so older supported Homes can update.
+`capsule_records_v2` carries `elastos.capsule.record/v2` payloads, signed under
+`elastos.capsule.record.v2`, with the installed folder's `bundle_cid`.
+Runtime requires v2 and verifies that v1 equals v2 after removing `bundle_cid`
+and changing the schema. Both lists have the same rows and signer identities.
+The v1 key can be removed after every supported Home is at or above the release
+that introduced the paired lists.
+
+The signer derives both lists from verified components. Records name the
+capsule's declared version and stay byte-identical while its bytes and identity
+stay unchanged. A folder beyond the 64 MiB walk budget or the 174-leaf per-file
+UnixFS limit installs and passes release-closure checks using the archive CID as
+its bundle CID. Component launch (`walk_folder_start`) refuses such a folder
+until archive verification at launch is added in a follow-up. Two empty lists
+describe a release with zero capsule rows. A Home whose release lacks v2 records
+requires an update before capsule admission.
 
 **A final release** (`X.Y.Z`) uses the same steps and is published on
 `stable`; prereleases are published on `canary`. The seed serves one head, and
@@ -434,6 +466,7 @@ newer good one.
    return to the last good release before N+2 is out with
    `elastos update --rollback-to <last good head CID>` (see
    [Undo an update](INSTALL.md#undo-an-update)). It then updates to N+2 normally.
+   Explicit rollback accepts an older signed release that predates capsule records and verifies each capsule record list the release carries.
    Add a comment on #93 when N+2 is published.
 
 The seed keeps N pinned, like every published release; nothing is unpinned.

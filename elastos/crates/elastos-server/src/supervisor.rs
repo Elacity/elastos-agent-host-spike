@@ -775,17 +775,21 @@ impl Supervisor {
     /// Ensure a capsule artifact is locally available. Downloads if missing.
     async fn ensure_capsule(&self, name: &str) -> Result<PathBuf> {
         let capsule_dir = self.capsules_dir.join(name);
-        if cached_capsule_matches(&capsule_dir, registry_entry(&self.registry, name)?) {
-            return Ok(capsule_dir);
-        }
-
-        // On a Home with a signed release the entry comes from that release after
-        // its capsule records are admitted, and the writer is held until the new
-        // capsule replaces the cache.
-        let admitted = crate::setup::admit_installed_components(
+        // Admit the installed release before any cache is trusted. Receipt
+        // files are not a signed record. A release that predates records
+        // requires an update, and the refusal names this capsule. The writer
+        // stays held until a missing capsule replaces the cache.
+        let admitted = match crate::setup::admit_installed_components(
             &self.data_dir,
             crate::setup::FirstPartyCarrierContext::Runtime,
-        )?;
+        ) {
+            Ok(admitted) => admitted,
+            Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
+                let sentence = error.to_string();
+                return Err(error.context(format!("capsule '{name}': {sentence}")));
+            }
+            Err(error) => return Err(error),
+        };
         let entry = registry_entry(
             admitted
                 .as_ref()
@@ -1565,7 +1569,8 @@ mod tests {
     use crate::setup::{Component, PlatformInfo};
     use base64::Engine as _;
     use elastos_runtime::provider::{
-        Provider, ProviderError, ProviderRegistry, ResourceRequest, ResourceResponse,
+        Provider, ProviderError, ProviderRegistry, ResourceAction, ResourceRequest,
+        ResourceResponse,
     };
     use sha2::Digest;
     use std::sync::{
@@ -2357,6 +2362,413 @@ mod tests {
         );
     }
 
+    struct SchemeAnswerProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for SchemeAnswerProvider {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Ok(ResourceResponse::Data(b"first".to_vec()))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["http"]
+        }
+
+        fn name(&self) -> &'static str {
+            "first-provider"
+        }
+    }
+
+    /// The claim owner `host_process_capsule(handle, ..)` records, so a stop
+    /// withdraws exactly the route this owner claimed.
+    fn route_owner(handle: &str) -> ClaimOwner {
+        ClaimOwner::Capsule {
+            name: "fixture".into(),
+            instance: handle.to_string(),
+        }
+    }
+
+    fn vm_route_provider(scheme: String) -> Arc<dyn Provider> {
+        Arc::new(VmCapsuleProvider::new(
+            scheme,
+            "127.0.0.1".into(),
+            VM_PROVIDER_PORT,
+            serde_json::Value::Null,
+        ))
+    }
+
+    fn carrier_route_provider(scheme: String) -> Arc<dyn Provider> {
+        Arc::new(CarrierServiceProvider::new(
+            scheme,
+            "/unused".into(),
+            "/unused".into(),
+            "fixture".into(),
+            vec![],
+            serde_json::Value::Null,
+        ))
+    }
+
+    // P2-10: a held scheme is refused as an error (the launch fails closed),
+    // where upstream 2.0.2 returned no route and launched without one.
+    #[tokio::test]
+    async fn scheme_route_vm_route_leaves_a_held_scheme_with_its_holder() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let first: Arc<dyn Provider> = Arc::new(SchemeAnswerProvider);
+        provider_claims::replace_builtin(&registry, "test", first.clone())
+            .await
+            .unwrap();
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+
+        let error = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a"),
+                Some("http://*"),
+                vm_route_provider,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("http"), "{error}");
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+        assert!(matches!(
+            registry.route("http://item", "capsule", ResourceAction::Read, None).await,
+            Ok(ResourceResponse::Data(data)) if data == b"first"
+        ));
+        // The same arm registers the scheme once nobody holds it, so the
+        // refusal above came from the held scheme and not from a skipped arm.
+        // (localhost, upstream's free scheme here, is reserved for capsules.)
+        provider_claims::unregister(&registry, &ClaimOwner::Builtin("test"), "http")
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor
+                .register_provider_route(
+                    &route_owner("capsule-a"),
+                    Some("http://*"),
+                    vm_route_provider
+                )
+                .await
+                .unwrap(),
+            Some(ProviderRoute::Scheme("http".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn scheme_route_carrier_route_leaves_a_held_scheme_with_its_holder() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let first: Arc<dyn Provider> = Arc::new(SchemeAnswerProvider);
+        provider_claims::replace_builtin(&registry, "test", first.clone())
+            .await
+            .unwrap();
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+
+        let error = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("http"), "{error}");
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+        assert!(matches!(
+            registry.route("http://item", "capsule", ResourceAction::Read, None).await,
+            Ok(ResourceResponse::Data(data)) if data == b"first"
+        ));
+    }
+
+    #[tokio::test]
+    async fn scheme_route_keeps_the_first_holder() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+        let first_route = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_route, Some(ProviderRoute::Scheme("http".into())));
+        let first = registry.get("http").await.unwrap();
+
+        assert!(supervisor
+            .register_provider_route(
+                &route_owner("capsule-b"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .is_err());
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+    }
+
+    #[tokio::test]
+    async fn scheme_route_stopped_capsule_registers_its_scheme_again() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+        let route = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        supervisor.running.write().await.insert(
+            "capsule-a".into(),
+            host_process_capsule("capsule-a", route.clone()),
+        );
+        supervisor.stop_capsule("capsule-a").await.unwrap();
+        assert!(registry.get("http").await.is_none());
+        assert_eq!(
+            supervisor
+                .register_provider_route(
+                    &route_owner("capsule-a"),
+                    Some("http://*"),
+                    carrier_route_provider,
+                )
+                .await
+                .unwrap(),
+            Some(route)
+        );
+    }
+
+    /// The scheme rows exercise the provider-route arms, which run only while
+    /// the VM provider bridge is on (`ELASTOS_VM_PROVIDER_BRIDGE`). Fail
+    /// rather than pass trivially when it is turned off.
+    fn require_vm_provider_bridge() {
+        assert!(
+            vm_provider_bridge_enabled(),
+            "ELASTOS_VM_PROVIDER_BRIDGE is off; the scheme route rows need it on"
+        );
+    }
+
+    // P2-10: a claim belongs to the running capsule instance. Upstream 2.0.2
+    // let a relaunch of the same capsule name replace its earlier provider
+    // while the earlier record stayed; here the relaunch (a new instance) is
+    // refused until the earlier instance stops, then serves the scheme.
+    #[tokio::test]
+    async fn scheme_route_relaunched_capsule_serves_its_scheme_again() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+        let route = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a-1"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        // A host-process capsule stays recorded after its process exits.
+        supervisor.running.write().await.insert(
+            "capsule-a-1".into(),
+            host_process_capsule("capsule-a-1", route.clone()),
+        );
+        let first = registry.get("http").await.unwrap();
+
+        // The first holder keeps the scheme against another capsule.
+        assert!(supervisor
+            .register_provider_route(
+                &route_owner("capsule-b-1"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .is_err());
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+
+        // The relaunch is a new instance: refused while the first holds it.
+        let relaunch = route_owner("capsule-a-2");
+        assert!(supervisor
+            .register_provider_route(&relaunch, Some("http://*"), carrier_route_provider)
+            .await
+            .is_err());
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+        assert_eq!(
+            supervisor.running.read().await["capsule-a-1"].provider_route,
+            Some(route.clone())
+        );
+
+        // Once the first instance stops, the relaunched capsule serves the
+        // scheme with its new provider.
+        supervisor.stop_capsule("capsule-a-1").await.unwrap();
+        assert_eq!(
+            supervisor
+                .register_provider_route(&relaunch, Some("http://*"), carrier_route_provider)
+                .await
+                .unwrap(),
+            Some(route)
+        );
+        let second = registry.get("http").await.unwrap();
+        assert!(!Arc::ptr_eq(&second, &first));
+    }
+
+    // Crash recovery: a VM instance that exited is reaped at the next
+    // supervisor request (every request, a launch included, reaps first),
+    // which withdraws its claim, so the relaunched instance claims the scheme.
+    #[tokio::test]
+    async fn scheme_route_relaunch_after_the_first_vm_exited_claims_the_scheme() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+        let route = supervisor
+            .register_provider_route(
+                &route_owner("vm-exited-1"),
+                Some("http://*"),
+                vm_route_provider,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        supervisor.running.write().await.insert(
+            "vm-exited-1".into(),
+            dead_vm_capsule("vm-exited-1", route.clone()),
+        );
+        let first = registry.get("http").await.unwrap();
+
+        let _ = supervisor
+            .handle_request(SupervisorRequest::CapsuleStatus {
+                handle: "absent".into(),
+            })
+            .await;
+        assert!(!supervisor.running.read().await.contains_key("vm-exited-1"));
+        assert!(registry.get("http").await.is_none());
+        assert_eq!(
+            supervisor
+                .register_provider_route(
+                    &route_owner("vm-exited-2"),
+                    Some("http://*"),
+                    vm_route_provider
+                )
+                .await
+                .unwrap(),
+            Some(route)
+        );
+        assert!(!Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+    }
+
+    #[tokio::test]
+    async fn scheme_route_relaunch_preserves_replacement_holder() {
+        require_vm_provider_bridge();
+        for vm in [false, true] {
+            let registry = Arc::new(ProviderRegistry::new());
+            let mut supervisor = make_test_supervisor();
+            supervisor.set_provider_registry(registry.clone());
+            let earlier_owner = route_owner("capsule-a-1");
+            let route = supervisor
+                .register_provider_route(&earlier_owner, Some("http://*"), carrier_route_provider)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut earlier = host_process_capsule("capsule-a-1", route);
+            earlier.name = "capsule-a".to_string();
+            supervisor
+                .running
+                .write()
+                .await
+                .insert("capsule-a-1".into(), earlier);
+            // The earlier claim is withdrawn and another holder takes the
+            // scheme; even the earlier owner cannot take it back.
+            provider_claims::unregister(&registry, &earlier_owner, "http")
+                .await
+                .unwrap();
+            let holder: Arc<dyn Provider> = Arc::new(SchemeAnswerProvider);
+            provider_claims::replace_builtin(&registry, "test", holder.clone())
+                .await
+                .unwrap();
+            let make_provider: fn(String) -> Arc<dyn Provider> = if vm {
+                vm_route_provider
+            } else {
+                carrier_route_provider
+            };
+            assert!(supervisor
+                .register_provider_route(&earlier_owner, Some("http://*"), make_provider)
+                .await
+                .is_err());
+            assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &holder));
+        }
+    }
+
+    #[tokio::test]
+    async fn scheme_route_stop_releases_provider_instance() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+        let route = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let provider = Arc::downgrade(&registry.get("http").await.unwrap());
+        supervisor
+            .running
+            .write()
+            .await
+            .insert("capsule-a".into(), host_process_capsule("capsule-a", route));
+        supervisor.stop_capsule("capsule-a").await.unwrap();
+        assert!(provider.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn scheme_route_subprovider_route_keeps_its_refusal() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+        let first_route = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a"),
+                Some("elastos://storage/*"),
+                vm_route_provider,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            first_route,
+            Some(ProviderRoute::SubProvider("storage".into()))
+        );
+        let first = registry
+            .registration_for_uri("elastos://storage/item")
+            .await;
+        assert!(first.is_some());
+        assert!(supervisor
+            .register_provider_route(
+                &route_owner("capsule-b"),
+                Some("elastos://storage/*"),
+                vm_route_provider,
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            registry
+                .registration_for_uri("elastos://storage/item")
+                .await,
+            first
+        );
+    }
+
     #[test]
     fn test_empty_sha256_is_rejected() {
         // Integrity enforcement: empty sha256 must not be accepted.
@@ -3092,6 +3504,133 @@ mod tests {
         assert!(!bundle.exists());
         server.close().await;
         assert_eq!(serving.await.unwrap(), 0);
+    }
+
+    /// A pre-records Home still has a registry capsule and a cache whose
+    /// `.elastos-cid` and `.elastos-artifact-sha256` match that registry.
+    /// The bytes under those receipts are not the signed archive. Ensure,
+    /// launch, the launch plan, and the shell requests all refuse that
+    /// capsule by name and leave the cache where it was.
+    #[tokio::test]
+    async fn a_pre_records_home_refuses_a_cached_legacy_capsule_with_intact_receipts() {
+        let name = "legacy-carrier";
+        let cid = TEST_SUPERVISOR_CID;
+        let sha = "ab".repeat(32);
+        let mut home = crate::installed_release::tests::Fixture::new();
+        std::fs::write(
+            home.data.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1",
+                "external": {},
+                "capsules": {name: {"cid": cid, "sha256": sha, "size": 1}},
+                "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        home.bind_components();
+        let release = std::fs::read(elastos_common::localhost::publisher_release_manifest_path(
+            &home.data,
+        ))
+        .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&release).unwrap();
+        assert!(
+            envelope["payload"].get("capsule_records").is_none(),
+            "a pre-records release listed capsule records"
+        );
+
+        let cache = home.data.join("capsules").join(name);
+        std::fs::create_dir_all(&cache).unwrap();
+        let capsule_json = serde_json::to_vec(&serde_json::json!({
+            "schema": "elastos.capsule/v1",
+            "name": name,
+            "version": "0.1.0",
+            "role": "provider",
+            "type": "microvm",
+            "entrypoint": "rootfs.ext4",
+            "provides": "elastos://legacy/*",
+            "permissions": {"host_process": true}
+        }))
+        .unwrap();
+        let tampered = b"tampered payload under intact receipts";
+        std::fs::write(cache.join("capsule.json"), &capsule_json).unwrap();
+        std::fs::write(cache.join(name), b"tampered-carrier-binary").unwrap();
+        std::fs::write(cache.join("payload.bin"), tampered).unwrap();
+        std::fs::write(cache.join(CACHED_CID_FILE), format!("{cid}\n")).unwrap();
+        std::fs::write(cache.join(CACHED_ARTIFACT_SHA_FILE), format!("{sha}\n")).unwrap();
+        let registry: ComponentsManifest =
+            serde_json::from_slice(&std::fs::read(home.data.join("components.json")).unwrap())
+                .unwrap();
+        let supervisor = Supervisor::new(home.data.clone(), registry);
+
+        let refuse = |error: anyhow::Error| {
+            assert!(
+                error.is::<crate::capsule_record::UpdateRequired>(),
+                "{error:#}"
+            );
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("capsule 'legacy-carrier': ")
+                    && text.contains(
+                        "update required: this Home's release predates signed capsule records"
+                    ),
+                "{text}"
+            );
+        };
+        refuse(supervisor.ensure_capsule(name).await.unwrap_err());
+        refuse(supervisor.load_capsule_manifest(name).await.unwrap_err());
+        refuse(supervisor.resolve_launch_plan(name).await.unwrap_err());
+        refuse(
+            supervisor
+                .launch_capsule(name, serde_json::json!({}), false, Vec::new(), None)
+                .await
+                .unwrap_err(),
+        );
+
+        for request in [
+            SupervisorRequest::EnsureCapsule { name: name.into() },
+            SupervisorRequest::LaunchCapsule {
+                name: name.into(),
+                guest_payload: serde_json::json!({}),
+                interactive: false,
+                capsule_args: Vec::new(),
+                principal_id: None,
+            },
+        ] {
+            let response = supervisor.handle_request(request).await;
+            assert_eq!(response.status, "error");
+            let text = response.error.unwrap_or_default();
+            assert!(
+                text.contains("capsule 'legacy-carrier': ")
+                    && text.contains(
+                        "update required: this Home's release predates signed capsule records"
+                    ),
+                "{text}"
+            );
+            assert!(response.handle.is_none() && response.path.is_none());
+        }
+        assert!(supervisor.running.read().await.is_empty());
+        assert_eq!(
+            std::fs::read(cache.join("capsule.json")).unwrap(),
+            capsule_json
+        );
+        assert_eq!(
+            std::fs::read(cache.join(name)).unwrap(),
+            b"tampered-carrier-binary"
+        );
+        assert_eq!(std::fs::read(cache.join("payload.bin")).unwrap(), tampered);
+        assert_eq!(
+            std::fs::read_to_string(cache.join(CACHED_CID_FILE))
+                .unwrap()
+                .trim(),
+            cid
+        );
+        assert_eq!(
+            std::fs::read_to_string(cache.join(CACHED_ARTIFACT_SHA_FILE))
+                .unwrap()
+                .trim(),
+            sha
+        );
     }
 
     /// A registry names an external tool's install path outside the support

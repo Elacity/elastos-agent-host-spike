@@ -116,6 +116,7 @@ pub(super) fn append_inspect_action_notifications(
         notifications.unread_count += 1;
         notifications.attention_count += 1;
         notifications.entries.push(HomeNotificationEntrySummary {
+            requesting_origin: None,
             id: format!("inspect-action-request:{request_id}"),
             source_app: SYSTEM_CAPSULE_ID.to_string(),
             kind: "inspect_action_request".to_string(),
@@ -128,6 +129,8 @@ pub(super) fn append_inspect_action_notifications(
             severity: "attention".to_string(),
             read: false,
             created_at,
+            passkey_approval: false,
+            step_up_request: None,
             ..Default::default()
         });
     }
@@ -186,6 +189,7 @@ fn append_agent_plan_notification(
         severity: "attention".to_string(),
         read: false,
         created_at,
+        ..Default::default()
     });
 }
 

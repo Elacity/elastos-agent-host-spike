@@ -18,6 +18,18 @@ use super::{rights::AdmittedRights, rights_table::RuntimeProviderId};
 ))]
 const HEAD: &[&str] = &["(version 1)", "(deny default)", "(deny network*)"];
 
+/// The watcher owns process lifetime only; the child installs its admitted profile.
+#[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
+pub(super) fn render_watch_profile(watcher: &std::path::Path) -> Result<String, String> {
+    let watcher = watcher
+        .to_str()
+        .filter(|path| !path.contains(['"', '\\', '\n', '\r']))
+        .ok_or("child watcher refused: unrepresentable executable path")?;
+    // Birth lookup targets the child; the lifetime handshake uses inherited pipes.
+    // FIFO access leaves regular files and network access under the default deny.
+    Ok(format!("{}\n(allow process-info-pidinfo (target children))\n(allow file-read-data file-write-data (vnode-type FIFO))\n(allow signal (target children))\n(allow file-read* (literal \"{watcher}\") (subpath \"/usr/lib\") (subpath \"/System/Library\"))\n(allow file-read-data (literal \"/\"))\n(allow sysctl-read)\n", HEAD.join("\n")))
+}
+
 /// Runtime-owned model launch inputs. Each numbered socket is a bound literal;
 /// the later caller supplies the canonical paths before starting the child.
 #[cfg(all(not(elastos_unsupported_os_check), any(target_os = "macos", test)))]

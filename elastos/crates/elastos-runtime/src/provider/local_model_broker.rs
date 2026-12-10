@@ -268,6 +268,12 @@ pub(super) fn process_birth(pid: u32) -> Option<u64> {
     Some((info.pbi_start_tvsec << 20) | info.pbi_start_tvusec)
 }
 
+#[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+pub(super) fn child_birth(pid: u32, parent: u32) -> Option<u64> {
+    let info = process_info(pid)?;
+    (info.pbi_ppid == parent).then_some((info.pbi_start_tvsec << 20) | info.pbi_start_tvusec)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn process_birth(pid: u32) -> Option<u64> {
     Some(linux_process_info(pid)?.1)

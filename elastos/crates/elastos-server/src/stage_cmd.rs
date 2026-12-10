@@ -12,7 +12,8 @@ use std::io::Write;
 use std::path::Path;
 
 use elastos_bundle_identity::{
-    checked_bundle_within, checked_bundle_within_reported, CheckedBundle, LabCid, WalkReport,
+    checked_bundle_within, checked_bundle_within_reported, Budget, CheckedBundle, LabCid,
+    WalkReport,
 };
 
 use crate::bundle_admission::{
@@ -21,6 +22,13 @@ use crate::bundle_admission::{
 };
 use crate::runtime::Runtime;
 use elastos_compute::CapsuleHandle;
+
+// Staging retains its 4,096-entry limit before signature admission. Release
+// archives can have more entries; the remaining walk limits are shared.
+const STAGING_BUNDLE_WALK_BUDGET: Budget = Budget {
+    max_entries: 4_096,
+    ..BUNDLE_WALK_BUDGET
+};
 
 /// What staging did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +47,7 @@ pub struct Staged {
 /// same walk under the same limits as staging. It checks no signature and
 /// stages nothing.
 pub fn bundle_cid(folder: &Path) -> Result<String, BundleRefusal> {
-    checked_bundle_within(folder, BUNDLE_WALK_BUDGET)
+    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET)
         .map(|bundle| bundle.cid().to_string())
         .map_err(walk_refusal)
 }
@@ -78,10 +86,11 @@ async fn stage_bundle_observed(
     signature: &Path,
     after_walk: impl FnOnce(),
 ) -> Result<Staged, BundleRefusal> {
+    // Enforce all walk limits before checking whether a signature exists.
     // The one walk of the source. Everything written below comes from this
     // value; the folder is not read again. Empty folders are named, not stored.
     let mut report = WalkReport::default();
-    let bundle = checked_bundle_within_reported(folder, BUNDLE_WALK_BUDGET, &mut report)
+    let bundle = checked_bundle_within_reported(folder, STAGING_BUNDLE_WALK_BUDGET, &mut report)
         .map_err(walk_refusal)?;
     after_walk();
     let cid = bundle.cid();
@@ -93,7 +102,7 @@ async fn stage_bundle_observed(
     let provider = if bundle.entry("capsule.json").and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()).is_some_and(|m| m["role"] == "provider") {
         let admitted = crate::bundle_admission::admit_bundle_manifest(&bundle)?;
         if admitted.kind != crate::bundle_admission::BundleKind::Provider { return Err(crate::bundle_admission::misplaced(admitted.kind, Some(crate::bundle_admission::BundleKind::Provider))); }
-        Some(admitted.surface)
+        Some((admitted.manifest.name, admitted.surface))
     } else { None };
     let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
     // Hold install custody across preflight and all bundle writes. A refused publisher
@@ -103,7 +112,7 @@ async fn stage_bundle_observed(
     let files_written = if fs::symlink_metadata(&slot).is_ok() {
         // A slot is written whole, once, under its own name. One that does
         // not recompute to that name is not repaired and not replaced.
-        let found = match checked_bundle_within(&slot, BUNDLE_WALK_BUDGET) {
+        let found = match checked_bundle_within(&slot, STAGING_BUNDLE_WALK_BUDGET) {
             Ok(found) if found.cid() == cid => None,
             Ok(found) => Some(found.cid().to_string()),
             Err(refusal) => Some(refusal.to_string()),
@@ -130,8 +139,8 @@ async fn stage_bundle_observed(
 
     Ok(files_written)
     };
-    let files_written = if let Some(surface) = provider {
-        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &surface, persist)
+    let files_written = if let Some((name, surface)) = provider {
+        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &surface, Some(&name), persist)
     } else { persist() }.map_err(|e| match e.downcast::<BundleRefusal>() {
         Ok(refusal) => refusal, Err(error) => BundleRefusal::Store(error.to_string()),
     })?;
@@ -163,7 +172,7 @@ fn write_slot(slot: &Path, cid: &LabCid, bundle: &CheckedBundle) -> Result<(), B
         fs::set_permissions(&path, permissions).map_err(store)?;
     }
     let written =
-        checked_bundle_within(staging.path(), BUNDLE_WALK_BUDGET).map_err(walk_refusal)?;
+        checked_bundle_within(staging.path(), STAGING_BUNDLE_WALK_BUDGET).map_err(walk_refusal)?;
     if written.cid() != *cid {
         return Err(BundleRefusal::SlotDiffers {
             cid: cid.to_string(),
@@ -848,17 +857,20 @@ mod tests {
         // folder gate reuses the closure walk for the loaded folder and
         // walks the by-CID slot it accepts. And the approved provider start
         // walks the signed bundle once before it confines the executable.
-        assert_eq!(walks, 9, "the walks the server makes");
+        // Update comparison makes one counted walk site for the stored old
+        // and new authority surfaces.
+        assert_eq!(walks, 10, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all seventeen calls: the bundle verifiers,
+        // The same budget binds all eighteen calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
+        // folder_or_archive_cid uses the release budget for admission.
         let mut closure_walks = 0;
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
-        assert_eq!(closure_walks, 17, "the closure walks the server makes");
+        assert_eq!(closure_walks, 18, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,

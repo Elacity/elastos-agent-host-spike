@@ -892,6 +892,7 @@ async fn wait_until_healthy(
 
 fn health_client(unix_socket: Option<&str>) -> Result<reqwest::Client, LocalLlamaFault> {
     let mut builder = reqwest::Client::builder()
+        .use_preconfigured_tls(crate::outbound_tls::outbound_https_config())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(HEALTH_REQUEST_TIMEOUT)
         .read_timeout(HEALTH_REQUEST_TIMEOUT);
@@ -1458,7 +1459,10 @@ mod tests {
     }
 
     async fn answers(endpoint: &LocalLlamaEndpoint) -> bool {
-        reqwest::Client::new()
+        reqwest::Client::builder()
+            .use_preconfigured_tls(crate::outbound_tls::outbound_https_config())
+            .build()
+            .expect("local llama test client")
             .post(&endpoint.api_url)
             .json(&serde_json::json!({
                 "model": endpoint.model,

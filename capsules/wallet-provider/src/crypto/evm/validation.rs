@@ -228,6 +228,34 @@ pub(crate) fn validate_eip155_transaction_intent_payload(
     Ok(())
 }
 
+/// The signed transaction carries the payload `chain_id`, so it must name the
+/// chain the person approved. An account that serves every EVM chain would
+/// otherwise sign a transaction valid on a chain nobody reviewed.
+pub(crate) fn validate_transaction_intent_chain(
+    payload: &Value,
+    approved_chain_namespace: &str,
+) -> Result<(), String> {
+    let mismatch =
+        || "This transaction is for a different network than the one approved.".to_string();
+    let approved_chain_id = eip155_chain_id(approved_chain_namespace).map_err(|_| mismatch())?;
+    if payload_u64(payload, "chain_id")? != approved_chain_id {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+/// A Browser signature payload names the chain the person reviews. It must be
+/// the chain the approval was raised on, since an EVM account serves them all.
+pub(crate) fn validate_browser_signature_chain(
+    payload: &Value,
+    requested_chain_namespace: &str,
+) -> Result<(), String> {
+    if payload.get("chain_namespace").and_then(Value::as_str) != Some(requested_chain_namespace) {
+        return Err("Browser signature chain does not match the requested chain".to_string());
+    }
+    Ok(())
+}
+
 /// One test per refusal this validator raises, each asserting the whole `Err`
 /// value. They pin answers the validator already gives: they add no rule and
 /// register no falsifier. They prove what the wallet provider answers a page's
@@ -266,6 +294,9 @@ mod uf_validation_refusal_tests {
             proof_type: MANAGED_EVM_PROOF_TYPE.to_string(),
             connector_id: None,
             label: None,
+            provider_id: None,
+            wallet_display_name: None,
+            wallet_mark: None,
             linked_at: 0,
             revoked_at: None,
         }

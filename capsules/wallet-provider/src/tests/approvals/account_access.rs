@@ -384,6 +384,8 @@ fn access_refuses_an_unmanaged_account() {
             address: address.clone(),
             proof_type: "siwe".into(),
             label: None,
+            provider_id: None,
+            wallet_peer_name: None,
         },
     ) {
         Response::Ok { .. } => {}

@@ -225,10 +225,12 @@ int main(int argc, char **argv) {
     };
     let (input, writer) = pipes();
     let (reader, output) = pipes();
+    let admission = admit_path_allow("elastos-component-worker", &authority()).unwrap();
+    let prepared = prepare_executable(&checked).await.unwrap();
     let launched = start_path_allow(
-        "elastos-component-worker",
-        &authority(),
+        admission,
         &checked,
+        prepared,
         &data,
         ChildStdio {
             stdin: input,
@@ -316,10 +318,18 @@ async fn p213_worker_outlives_retired_spawn_thread() {
         };
         let (input, writer) = pipes();
         let (reader, output) = pipes();
+        let checked = super::super::CheckedExecutable::for_test(&binary);
+        let admission = admit_path_allow("elastos-component-worker", &authority()).unwrap();
+        let prepared = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(prepare_executable(&checked))
+            .unwrap();
         let launched = start_path_allow(
-            "elastos-component-worker",
-            &authority(),
-            &super::super::CheckedExecutable::for_test(&binary),
+            admission,
+            &checked,
+            prepared,
             &data,
             ChildStdio {
                 stdin: input,
@@ -373,10 +383,13 @@ async fn worker_dies_when_launch_parent_exits_linux_only() {
         };
         let (input, writer) = pipes();
         let (reader, output) = pipes();
+        let admission = admit_path_allow("elastos-component-worker", &authority()).unwrap();
+        let checked = super::super::CheckedExecutable::for_test(&binary);
+        let prepared = prepare_executable(&checked).await.unwrap();
         let launched = start_path_allow(
-            "elastos-component-worker",
-            &authority(),
-            &super::super::CheckedExecutable::for_test(&binary),
+            admission,
+            &checked,
+            prepared,
             &root,
             ChildStdio {
                 stdin: input,
@@ -493,7 +506,7 @@ async fn p213_worker_survives_launcher_request_panic() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let start = || {
+    let start = || async {
         let pipes = || {
             let mut fds = [-1; 2];
             assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
@@ -501,10 +514,13 @@ async fn p213_worker_survives_launcher_request_panic() {
         };
         let (input, writer) = pipes();
         let (reader, output) = pipes();
+        let checked = super::super::CheckedExecutable::for_test(&binary);
+        let admission = admit_path_allow("elastos-component-worker", &authority()).unwrap();
+        let prepared = prepare_executable(&checked).await.unwrap();
         start_path_allow(
-            "elastos-component-worker",
-            &authority(),
-            &super::super::CheckedExecutable::for_test(&binary),
+            admission,
+            &checked,
+            prepared,
             root.path(),
             ChildStdio {
                 stdin: input,
@@ -514,12 +530,12 @@ async fn p213_worker_survives_launcher_request_panic() {
             },
         )
     };
-    let earlier = start().unwrap();
+    let earlier = start().await.unwrap();
     let earlier_owner =
         elastos_provider_fence::process_group::ForkChild::start(earlier.pid).unwrap();
     super::PANIC_WORKER_LAUNCH.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(start().err().unwrap().contains("panicked"));
-    let later = start().unwrap();
+    assert!(start().await.err().unwrap().contains("panicked"));
+    let later = start().await.unwrap();
     let later_owner = elastos_provider_fence::process_group::ForkChild::start(later.pid).unwrap();
     for launched in [earlier, later] {
         let mut writer = std::fs::File::from(launched.to_child);

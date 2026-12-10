@@ -8,16 +8,46 @@ pub(crate) struct VerifiedLaunchTokenSigner {
 }
 
 impl VerifiedLaunchTokenSigner {
+    #[cfg(test)]
     pub(crate) fn verify(bytes: &[u8], expected_dids: &[String]) -> anyhow::Result<Self> {
+        Self::verify_with_payload(bytes, expected_dids).map(|(signer, _)| signer)
+    }
+
+    /// Legacy acceptance is removed by PQC agility slice 2.
+    /// Presence of `v` selects the versioned verifier, including invalid versions.
+    pub(crate) fn verify_with_payload(
+        bytes: &[u8],
+        expected_dids: &[String],
+    ) -> anyhow::Result<(Self, serde_json::Value)> {
         if expected_dids.is_empty() {
             anyhow::bail!("home launch token has no expected signer");
         }
-        let (_, did) = crate::crypto::verify_signed_json_envelope_against_dids(
-            bytes,
-            HOME_LAUNCH_TOKEN_DOMAIN,
-            expected_dids,
-        )?;
-        Ok(Self { did })
+        anyhow::ensure!(bytes.len() <= 16 * 1024, "oversize home launch token");
+        let outer: serde_json::Value = serde_json::from_slice(bytes)?;
+        let (envelope, did) = if outer.get("v").is_some() {
+            let policy = crate::signature_envelope::SignaturePolicy {
+                required: &["ed25519"],
+                optional: &[],
+            };
+            let (payload, did) = crate::signature_envelope::verify_envelope(
+                bytes,
+                HOME_LAUNCH_TOKEN_DOMAIN,
+                &policy,
+            )?;
+            anyhow::ensure!(expected_dids.contains(&did), "Signer DID mismatch");
+            let payload: serde_json::Value = serde_json::from_slice(&payload)?;
+            (
+                serde_json::json!({"payload": payload, "signature": "", "signer_did": did}),
+                did,
+            )
+        } else {
+            crate::crypto::verify_signed_json_envelope_against_dids(
+                bytes,
+                HOME_LAUNCH_TOKEN_DOMAIN,
+                expected_dids,
+            )?
+        };
+        Ok((Self { did }, envelope))
     }
 
     pub(crate) fn did(&self) -> &str {

@@ -18,7 +18,7 @@ hex = "0.4"
 tempfile = "3.10"
 tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
 # This engine is linked only into test/example targets, never the S1 worker.
-wasmtime = { version = "=48.0.9", default-features = false, features = [
+wasmtime = { version = "=48.0.11", default-features = false, features = [
     "runtime", "cranelift", "component-model", "async", "component-model-async", "std",
 ] }
 wat = "=1.254.2"

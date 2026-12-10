@@ -1468,6 +1468,7 @@ fn relay_hosted_effect(stream: &UnixStream, body: &[u8], backend_url: &str) -> R
 
 async fn relay_turn(stream: &UnixStream, body: &[u8], backend_url: &str) -> RelayOutcome {
     let client = match reqwest::Client::builder()
+        .use_preconfigured_tls(model_provider::outbound_https_config())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(REAL_TURN_TIMEOUT)
