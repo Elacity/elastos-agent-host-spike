@@ -826,6 +826,18 @@ async fn dispatch_capsule_launch_affordance(
             "Home launch target not found".to_string(),
         )
     })?;
+    if let Some(viewer) = target_summary.viewer.as_deref() {
+        ensure_home_target_package(&state.data_dir, viewer, false)
+            .await
+            .map_err(|err| {
+                let (status, code) = if err.is::<crate::setup::CapsuleAdmissionRefused>() {
+                    (StatusCode::FORBIDDEN, "capsule_admission_refused")
+                } else {
+                    (StatusCode::BAD_GATEWAY, "runtime_launch_failed")
+                };
+                (status, code, format!("{err:#}"))
+            })?;
+    }
     let launch = launch_runtime_backed_home_target(
         &state.data_dir,
         target_summary.target.as_str(),
@@ -966,6 +978,50 @@ mod tests {
     use elastos_common::CapsuleExecution;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_affordance_refuses_unadmitted_viewer_without_signing_a_token() {
+        use super::super::gateway_home_token::home_launch_signature_calls_for_test;
+
+        let home = crate::setup::release_closure_tests::installed_signed_gba_viewer().await;
+        fs::write(
+            home.data.join("capsules/object-provider/payload.bin"),
+            b"tampered",
+        )
+        .unwrap();
+        let state = GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Default::default(),
+            cache_dir: home.data.clone(),
+            data_dir: home.data.clone(),
+        };
+        let context = bind_device_session_grant(&home.data, &[HOME_CAPSULE_ID]).unwrap();
+        let before = home_launch_signature_calls_for_test(&home.data);
+        let request = CapsuleInterfaceInvokeRequest {
+            request_id: "viewer-admission".to_string(),
+            capsule: "elastos://capsules/*".to_string(),
+            interface: "capsule.open".to_string(),
+            method: "launch".to_string(),
+            input: serde_json::json!({"target": "gba-nonogram"}),
+        };
+
+        let result = dispatch_capsule_launch_affordance(&state, &context, &request).await;
+        assert_eq!(home_launch_signature_calls_for_test(&home.data), before);
+        let (status, code, message) = result.expect_err("unadmitted viewer must be refused");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(code, "capsule_admission_refused");
+        assert!(
+            message.contains("object-provider") && message.contains("installed bytes differ"),
+            "{message}"
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

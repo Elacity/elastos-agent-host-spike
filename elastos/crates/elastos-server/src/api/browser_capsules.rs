@@ -1258,9 +1258,6 @@ mod tests {
         assert!(list_launchable_browser_capsules(data_dir.path()).is_empty());
     }
 
-    /// `GET /apps/{name}/` for a capsule whose manifest pins a requirement:
-    /// no route and no bytes, for a data capsule and for a wasm capsule's
-    /// browser files. Each is served before the pin is added (the control).
     #[cfg(unix)]
     fn signed_browser_fixture(
         requires: serde_json::Value,
@@ -1519,6 +1516,9 @@ mod tests {
         assert_browser_admission_refusal(&home.data).await;
     }
 
+    /// `GET /apps/{name}/` for a capsule whose manifest pins a requirement:
+    /// no route and no bytes, for a data capsule and for a wasm capsule's
+    /// browser files. Each is served before the pin is added (the control).
     #[tokio::test]
     async fn a_pinned_manifest_gets_no_browser_route_and_no_bytes() {
         let data_dir = tempfile::tempdir().unwrap();

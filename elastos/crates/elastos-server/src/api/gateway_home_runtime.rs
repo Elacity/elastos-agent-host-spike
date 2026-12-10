@@ -1158,7 +1158,7 @@ fn home_package_error(err: anyhow::Error) -> (StatusCode, Json<serde_json::Value
     )
 }
 
-async fn ensure_home_target_package(
+pub(super) async fn ensure_home_target_package(
     data_dir: &FsPath,
     target: &str,
     required: bool,
