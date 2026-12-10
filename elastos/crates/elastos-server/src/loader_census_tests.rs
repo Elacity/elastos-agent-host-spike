@@ -550,6 +550,15 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/runtime.rs",
+            "run_signed_folder",
+            "folder start",
+            "folder capsule",
+            "CID+DID+closure",
+            "P2-2",
+            1,
+        ),
+        row(
+            "elastos-server/src/runtime.rs",
             "run_local_admitted_mode",
             "folder start",
             "folder capsule",
@@ -1646,7 +1655,8 @@ fn binds() -> Vec<Bind> {
                 "verify_installed_release_capsule("
             } else if matches!(
                 row.function,
-                "run_local_admitted_mode"
+                "run_signed_folder"
+                    | "run_local_admitted_mode"
                     | "run_local_with_signer"
                     | "start_local_with_signer"
                     | "run_signer"
@@ -1894,7 +1904,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        41,
+        42,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

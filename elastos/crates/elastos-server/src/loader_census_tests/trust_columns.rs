@@ -600,6 +600,16 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/runtime.rs",
+            function: "run_signed_folder",
+            call: "folder start",
+            class: "n/a",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
+            evidence: "FolderLaunchPolicy::RequireSigned".to_owned(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/runtime.rs",
             function: "run_local_admitted_mode",
             call: "folder start",
             class: "n/a",
@@ -1996,10 +2006,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Windows keeps those five roots at none and in to_gate, but records
     // unsupported custody instead of never: none 63, release-signature 36,
     // at-every-start 47, never 53, and to_gate 35.
-    assert_eq!(columns.len(), 131);
+    // The signed CLI folder start adds one signed folder checked at every start.
+    assert_eq!(columns.len(), 132);
     assert_eq!(roots.get("fixed-os-tool"), Some(&5));
     assert_eq!(times.get("fixed-absolute-path"), Some(&5));
-    assert_eq!(classes.get("n/a"), Some(&64));
+    assert_eq!(classes.get("n/a"), Some(&65));
     assert_eq!(classes.get("os-tool"), Some(&7));
     assert_eq!(classes.get("other"), Some(&47));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2025,14 +2036,14 @@ fn trust_column_counts_and_chokepoint_queue() {
         roots.get("release-signature or source Home dev-pinned image"),
         Some(&1)
     );
-    assert_eq!(roots.get("signed-capsule-folder"), Some(&7));
+    assert_eq!(roots.get("signed-capsule-folder"), Some(&8));
     assert_eq!(roots.get("staged-cid"), Some(&8));
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&64));
+    assert_eq!(times.get("at-every-start"), Some(&65));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&54));
+        assert_eq!(times.get("at-every-start"), Some(&55));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
