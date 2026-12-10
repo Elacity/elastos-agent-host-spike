@@ -407,9 +407,9 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/main.rs",
             "get_tunnel_bridge",
-            "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
+            "ProviderBridge::spawn_tunnel",
+            "confined provider",
+            "checksum and tunnel cloudflared plus TCP/UDP/QUIC and DNS",
             "P2-8",
             1,
         ),
@@ -473,18 +473,18 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/protected_content_runtime/custody.rs",
             "spawn_custody_provider",
-            "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
+            "ProviderBridge::spawn_custody",
+            "confined provider",
+            "checksum and custody pool roots with no network",
             "P2-8",
             1,
         ),
         row(
             "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protect_provider",
-            "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
+            "ProviderBridge::spawn_protect",
+            "confined provider",
+            "checksum and protect pipes with no path or network",
             "P2-8",
             1,
         ),
@@ -1071,18 +1071,18 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/site_cmd.rs",
             "get_site_bridge",
-            "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
+            "ProviderBridge::spawn_site",
+            "confined provider",
+            "checksum and site root read plus loopback TCP bind",
             "P2-8",
             1,
         ),
         row(
             "elastos-server/src/site_cmd.rs",
             "get_tunnel_bridge",
-            "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
+            "ProviderBridge::spawn_tunnel",
+            "confined provider",
+            "checksum and tunnel cloudflared plus TCP/UDP/QUIC and DNS",
             "P2-8",
             1,
         ),
@@ -1336,6 +1336,10 @@ fn every_executable_loader_has_an_authority_row() {
                 | "checksum and content-block-graph coord read plus loopback HTTP"
                 | "checksum and media staging root, ffprobe and ffmpeg"
                 | "checksum and availability outbound HTTP/HTTPS and DNS"
+                | "checksum and custody pool roots with no network"
+                | "checksum and protect pipes with no path or network"
+                | "checksum and tunnel cloudflared plus TCP/UDP/QUIC and DNS"
+                | "checksum and site root read plus loopback TCP bind"
                 | "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home"
                 | "managed Runtime process ownership is unsupported on Windows"
                 | "admitted binary+OS gate+confined storage"
@@ -1423,6 +1427,26 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_availability",
+            "Self::spawn_planned(binary_path, config, plan, false).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_custody",
+            "Self::spawn_planned(binary_path, config, plan, false).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_protect",
+            "Self::spawn_planned(binary_path, config, plan, false).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_tunnel",
+            "Self::spawn_planned(binary_path, config, plan, false).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_site",
             "Self::spawn_planned(binary_path, config, plan, false).await",
         ),
         (

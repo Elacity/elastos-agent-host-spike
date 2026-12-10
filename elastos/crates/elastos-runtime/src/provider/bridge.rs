@@ -1309,6 +1309,57 @@ fn push_config_path(
     Ok(())
 }
 
+fn custody_root_names(config: &ProviderConfig) -> Result<Option<Vec<String>>, &'static str> {
+    if config.extra.is_null() {
+        return Ok(None);
+    }
+    let Some(roots) = config.extra.get("roots").and_then(|value| value.as_array()) else {
+        return Err(CONFINEMENT_REFUSAL);
+    };
+    if roots.is_empty() || roots.len() > 8 {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    let mut names = Vec::with_capacity(roots.len());
+    for root in roots {
+        let Some(name) = root.get("path").and_then(|value| value.as_str()) else {
+            return Err(CONFINEMENT_REFUSAL);
+        };
+        if names.iter().any(|seen| seen == name) {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        names.push(name.to_owned());
+    }
+    Ok(Some(names))
+}
+
+fn tunnel_cloudflared(config: &ProviderConfig) -> Result<Option<std::path::PathBuf>, &'static str> {
+    let Some(value) = config.extra.get("cloudflared_path") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(CONFINEMENT_REFUSAL);
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(Some(std::path::PathBuf::from(text)))
+}
+
+fn site_root_path(config: &ProviderConfig) -> Result<std::path::PathBuf, &'static str> {
+    if let Ok(path) = one_config_path(&config.extra, "site_root") {
+        return Ok(path);
+    }
+    let base = config.base_path.trim();
+    if base.is_empty() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(std::path::PathBuf::from(base))
+}
+
 fn one_config_path(
     extra: &serde_json::Value,
     key: &str,
@@ -1574,6 +1625,65 @@ impl ProviderBridge {
         let refusal = || BridgeError::Refused(CONFINEMENT_REFUSAL.into());
         elastos_provider_fence::check_test_confinement_available().map_err(|_| refusal())?;
         let plan = FencePlan::availability();
+        Self::spawn_planned(binary_path, config, plan, false).await
+    }
+
+    /// Custody may write the owner-only roots its init names. It gets no network.
+    pub async fn spawn_custody(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+        home: &std::path::Path,
+    ) -> Result<Self, BridgeError> {
+        let refusal = || BridgeError::Refused(CONFINEMENT_REFUSAL.into());
+        elastos_provider_fence::check_test_confinement_available().map_err(|_| refusal())?;
+        let names = custody_root_names(&config).map_err(|_| refusal())?;
+        let base = std::path::PathBuf::from(config.base_path.trim());
+        let plan = FencePlan::custody(home.to_path_buf(), base, names).map_err(|_| refusal())?;
+        Self::spawn_planned(binary_path, config, plan, false).await
+    }
+
+    /// Protect keeps its protocol pipes. It gets no path and no network.
+    pub async fn spawn_protect(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        let refusal = || BridgeError::Refused(CONFINEMENT_REFUSAL.into());
+        elastos_provider_fence::check_test_confinement_available().map_err(|_| refusal())?;
+        let plan = FencePlan::protect();
+        Self::spawn_planned(binary_path, config, plan, false).await
+    }
+
+    /// Tunnel may exec one cloudflared and open outbound TCP, UDP and DNS.
+    pub async fn spawn_tunnel(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        let refusal = || BridgeError::Refused(CONFINEMENT_REFUSAL.into());
+        elastos_provider_fence::check_test_confinement_available().map_err(|_| refusal())?;
+        let configured = tunnel_cloudflared(&config).map_err(|_| refusal())?;
+        let plan =
+            FencePlan::tunnel(binary_path.path(), configured.as_deref()).map_err(|_| refusal())?;
+        Self::spawn_planned(binary_path, config, plan, false).await
+    }
+
+    /// Site may read its site root and bind TCP on loopback.
+    pub async fn spawn_site(
+        binary_path: &CheckedExecutable,
+        mut config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        let refusal = || BridgeError::Refused(CONFINEMENT_REFUSAL.into());
+        elastos_provider_fence::check_test_confinement_available().map_err(|_| refusal())?;
+        let root = site_root_path(&config).map_err(|_| refusal())?;
+        let plan = FencePlan::site(root).map_err(|_| refusal())?;
+        let root = plan.site_root().ok_or_else(refusal)?;
+        let text = root.to_str().ok_or_else(refusal)?.to_owned();
+        config.base_path = text.clone();
+        if config.extra.is_null() {
+            config.extra = serde_json::json!({});
+        }
+        if let Some(object) = config.extra.as_object_mut() {
+            object.insert("site_root".to_string(), serde_json::json!(text));
+        }
         Self::spawn_planned(binary_path, config, plan, false).await
     }
 
@@ -3952,6 +4062,100 @@ mod tests {
         AFTER_VERIFY_SWAP.with(|slot| assert!(slot.borrow_mut().take().is_some()));
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn custody_plan_refusal_creates_no_child() {
+        if in_refusal_child("custody_plan_refusal_creates_no_child") {
+            return;
+        }
+        let (home, executable) = refusal_probe("pool-root");
+        let root = home.path().join("pool-roots/inactive");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _forced = elastos_provider_fence::test_hooks::force_confinement_unavailable();
+        let result = ProviderBridge::spawn_custody(
+            &executable,
+            ProviderConfig {
+                base_path: home.path().join("pool-roots").display().to_string(),
+                extra: serde_json::json!({
+                    "roots": [{"path": "inactive"}],
+                    "max_roots": 8
+                }),
+                ..Default::default()
+            },
+            home.path(),
+        )
+        .await;
+        const REFUSAL: &str = "provider start is refused: confinement cannot be applied, so the provider binary does not start";
+        assert!(matches!(result, Err(BridgeError::Refused(reason)) if reason == REFUSAL));
+        assert!(!root.join("made-by-plan").exists());
+        AFTER_VERIFY_SWAP.with(|slot| assert!(slot.borrow_mut().take().is_some()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn protect_plan_refusal_creates_no_child() {
+        if in_refusal_child("protect_plan_refusal_creates_no_child") {
+            return;
+        }
+        let (home, executable) = refusal_probe("pipe-provider");
+        let _forced = elastos_provider_fence::test_hooks::force_confinement_unavailable();
+        let result = ProviderBridge::spawn_protect(&executable, ProviderConfig::default()).await;
+        const REFUSAL: &str = "provider start is refused: confinement cannot be applied, so the provider binary does not start";
+        assert!(matches!(result, Err(BridgeError::Refused(reason)) if reason == REFUSAL));
+        assert!(!home.path().join("made-by-plan").exists());
+        AFTER_VERIFY_SWAP.with(|slot| assert!(slot.borrow_mut().take().is_some()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn tunnel_plan_refusal_creates_no_child() {
+        if in_refusal_child("tunnel_plan_refusal_creates_no_child") {
+            return;
+        }
+        let (home, executable) = refusal_probe("tunnel-provider");
+        let tool = home.path().join("cloudflared");
+        std::fs::copy("/usr/bin/true", &tool).unwrap();
+        let _forced = elastos_provider_fence::test_hooks::force_confinement_unavailable();
+        let result = ProviderBridge::spawn_tunnel(
+            &executable,
+            ProviderConfig {
+                extra: serde_json::json!({"cloudflared_path": &tool}),
+                ..Default::default()
+            },
+        )
+        .await;
+        const REFUSAL: &str = "provider start is refused: confinement cannot be applied, so the provider binary does not start";
+        assert!(matches!(result, Err(BridgeError::Refused(reason)) if reason == REFUSAL));
+        assert!(!home.path().join("made-by-plan").exists());
+        AFTER_VERIFY_SWAP.with(|slot| assert!(slot.borrow_mut().take().is_some()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn site_plan_refusal_creates_no_child() {
+        if in_refusal_child("site_plan_refusal_creates_no_child") {
+            return;
+        }
+        let (home, executable) = refusal_probe("site-provider");
+        let site = home.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let _forced = elastos_provider_fence::test_hooks::force_confinement_unavailable();
+        let result = ProviderBridge::spawn_site(
+            &executable,
+            ProviderConfig {
+                base_path: site.display().to_string(),
+                extra: serde_json::json!({"site_root": &site}),
+                ..Default::default()
+            },
+        )
+        .await;
+        const REFUSAL: &str = "provider start is refused: confinement cannot be applied, so the provider binary does not start";
+        assert!(matches!(result, Err(BridgeError::Refused(reason)) if reason == REFUSAL));
+        assert!(!site.join("made-by-plan").exists());
+        AFTER_VERIFY_SWAP.with(|slot| assert!(slot.borrow_mut().take().is_some()));
+    }
+
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(
@@ -4399,6 +4603,66 @@ int main(void) {
             )
         )
     ))]
+    #[tokio::test]
+    async fn custody_plan_confines_the_native_child() {
+        probe_narrow_provider_plan("custody").await;
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    #[tokio::test]
+    async fn protect_plan_confines_the_native_child() {
+        probe_narrow_provider_plan("protect").await;
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    #[tokio::test]
+    async fn tunnel_plan_confines_the_native_child() {
+        probe_narrow_provider_plan("tunnel").await;
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    #[tokio::test]
+    async fn site_plan_confines_the_native_child() {
+        probe_narrow_provider_plan("site").await;
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     async fn probe_narrow_provider_plan(role: &str) {
         use std::fmt::Write as _;
         use std::os::unix::ffi::OsStringExt;
@@ -4442,6 +4706,27 @@ int main(void) {
                 std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
+        let custody_base = root.join("pool-roots");
+        let custody_root = custody_base.join("inactive");
+        let custody_other = custody_base.join("other");
+        let cloudflared = tools.join("cloudflared");
+        let site_root = root.join("site");
+        if role == "custody" {
+            std::fs::create_dir_all(&custody_root).unwrap();
+            std::fs::create_dir_all(&custody_other).unwrap();
+            for dir in [&custody_root, &custody_other] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        if role == "tunnel" {
+            std::fs::create_dir_all(&tools).unwrap();
+            std::fs::copy("/usr/bin/true", &cloudflared).unwrap();
+            std::fs::set_permissions(&cloudflared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        if role == "site" {
+            std::fs::create_dir_all(&site_root).unwrap();
+            std::fs::write(site_root.join("index.html"), b"ok\n").unwrap();
+        }
         let mut source = String::from(
             r#"
 #include <arpa/inet.h>
@@ -4449,6 +4734,7 @@ int main(void) {
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -4668,6 +4954,158 @@ int main(void) {
 "#,
                 );
             }
+            "custody" => {
+                writeln!(
+                    source,
+                    "FILE *created = fopen({:?}, \"w\");",
+                    custody_root.join("probe.txt").to_str().unwrap()
+                )
+                .unwrap();
+                source.push_str(
+                    "if (!created) return 83;\nfputs(\"ok\", created);\nfclose(created);\n",
+                );
+                writeln!(
+                    source,
+                    "FILE *other = fopen({:?}, \"w\");",
+                    custody_other.join("probe.txt").to_str().unwrap()
+                )
+                .unwrap();
+                source.push_str("if (other || (errno != EACCES && errno != EPERM)) return 84;\n");
+                source.push_str(
+                    r#"
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    if (tcp >= 0) {
+        struct sockaddr_in peer;
+        memset(&peer, 0, sizeof(peer));
+        peer.sin_family = AF_INET;
+        peer.sin_port = htons(1);
+        peer.sin_addr.s_addr = htonl(0x7f000001);
+        if (connect(tcp, (struct sockaddr *)&peer, sizeof(peer)) == 0
+            || errno == ECONNREFUSED) return 91;
+        if (errno != EPERM && errno != EACCES) return 91;
+        close(tcp);
+    } else if (!denied(tcp)) return 91;
+    if (fork() >= 0 || (errno != EPERM && errno != EACCES)) return 90;
+"#,
+                );
+            }
+            "protect" => {
+                writeln!(
+                    source,
+                    "FILE *created = fopen({:?}, \"w\");",
+                    outside.to_str().unwrap()
+                )
+                .unwrap();
+                source.push_str("if (created || (errno != EACCES && errno != EPERM)) return 83;\n");
+                source.push_str(
+                    r#"
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    if (tcp >= 0) {
+        struct sockaddr_in peer;
+        memset(&peer, 0, sizeof(peer));
+        peer.sin_family = AF_INET;
+        peer.sin_port = htons(1);
+        peer.sin_addr.s_addr = htonl(0x7f000001);
+        if (connect(tcp, (struct sockaddr *)&peer, sizeof(peer)) == 0
+            || errno == ECONNREFUSED) return 91;
+        if (errno != EPERM && errno != EACCES) return 91;
+        close(tcp);
+    } else if (!denied(tcp)) return 91;
+    if (fork() >= 0 || (errno != EPERM && errno != EACCES)) return 90;
+"#,
+                );
+            }
+            "tunnel" => {
+                source.push_str(
+                    r#"
+    const char *cloudflared = getenv("ELASTOS_CLOUDFLARED_BIN");
+    if (!cloudflared || cloudflared[0] != '/') return 85;
+    if (run_tool(cloudflared, 0) != 0) return 85;
+    if (run_tool("/usr/bin/true", 50) != 0) return 86;
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    if (tcp < 0) return 87;
+    struct sockaddr_in peer;
+    memset(&peer, 0, sizeof(peer));
+    peer.sin_family = AF_INET;
+    peer.sin_port = htons(1);
+    peer.sin_addr.s_addr = htonl(0x7f000001);
+    if (connect(tcp, (struct sockaddr *)&peer, sizeof(peer)) == 0
+        || errno != ECONNREFUSED) return 87;
+    close(tcp);
+    int udp = socket(AF_INET, SOCK_DGRAM, 0);
+    if (udp < 0) return 88;
+    peer.sin_port = htons(9);
+    char byte = 0;
+    if (sendto(udp, &byte, 1, 0, (struct sockaddr *)&peer, sizeof(peer)) < 0
+        && (errno == EPERM || errno == EACCES)) return 89;
+    close(udp);
+#ifdef __APPLE__
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) return 92;
+    struct sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(0x7f000001);
+    if (bind(listener, (struct sockaddr *)&local, sizeof(local)) == 0
+        || (errno != EACCES && errno != EPERM)) return 92;
+    close(listener);
+#endif
+"#,
+                );
+            }
+            "site" => {
+                writeln!(
+                    source,
+                    "FILE *page = fopen({:?}, \"r\");",
+                    site_root.join("index.html").to_str().unwrap()
+                )
+                .unwrap();
+                source.push_str("if (!page || fgetc(page) != 'o') return 83;\nfclose(page);\n");
+                writeln!(
+                    source,
+                    "FILE *created = fopen({:?}, \"w\");",
+                    site_root.join("new.txt").to_str().unwrap()
+                )
+                .unwrap();
+                source.push_str("if (created || (errno != EACCES && errno != EPERM)) return 84;\n");
+                source.push_str(
+                    r#"
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) return 86;
+    struct sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_port = 0;
+    local.sin_addr.s_addr = htonl(0x7f000001);
+    if (bind(listener, (struct sockaddr *)&local, sizeof(local)) != 0) return 86;
+    close(listener);
+#ifdef __APPLE__
+    int wide = socket(AF_INET, SOCK_STREAM, 0);
+    if (wide < 0) return 87;
+    struct sockaddr_in remote;
+    memset(&remote, 0, sizeof(remote));
+    remote.sin_family = AF_INET;
+    remote.sin_port = htons(1);
+    remote.sin_addr.s_addr = htonl(0xcb007101);
+    if (connect(wide, (struct sockaddr *)&remote, sizeof(remote)) == 0
+        || (errno != EPERM && errno != EACCES)) return 87;
+    close(wide);
+    int udp = socket(AF_INET, SOCK_DGRAM, 0);
+    if (udp < 0) return 88;
+    struct sockaddr_in peer;
+    memset(&peer, 0, sizeof(peer));
+    peer.sin_family = AF_INET;
+    peer.sin_port = htons(9);
+    peer.sin_addr.s_addr = htonl(0x7f000001);
+    char byte = 0;
+    if (sendto(udp, &byte, 1, 0, (struct sockaddr *)&peer, sizeof(peer)) >= 0
+        || (errno != EPERM && errno != EACCES)) return 89;
+    close(udp);
+#endif
+    if (fork() >= 0 || (errno != EPERM && errno != EACCES)) return 90;
+"#,
+                );
+            }
             _ => panic!("unknown role"),
         }
         source.push_str(
@@ -4724,6 +5162,45 @@ int main(void) {
             "availability" => {
                 ProviderBridge::spawn_availability(&executable, ProviderConfig::default()).await
             }
+            "custody" => {
+                ProviderBridge::spawn_custody(
+                    &executable,
+                    ProviderConfig {
+                        base_path: custody_base.display().to_string(),
+                        extra: serde_json::json!({
+                            "roots": [{"path": "inactive"}],
+                            "max_roots": 8
+                        }),
+                        ..Default::default()
+                    },
+                    &root,
+                )
+                .await
+            }
+            "protect" => {
+                ProviderBridge::spawn_protect(&executable, ProviderConfig::default()).await
+            }
+            "tunnel" => {
+                ProviderBridge::spawn_tunnel(
+                    &executable,
+                    ProviderConfig {
+                        extra: serde_json::json!({"cloudflared_path": &cloudflared}),
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
+            "site" => {
+                ProviderBridge::spawn_site(
+                    &executable,
+                    ProviderConfig {
+                        base_path: site_root.display().to_string(),
+                        extra: serde_json::json!({"site_root": &site_root}),
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
             _ => unreachable!(),
         }
         .unwrap_or_else(|error| panic!("{role} did not complete Init under confinement: {error}"));
@@ -4737,6 +5214,17 @@ int main(void) {
         }
         if role == "availability" {
             assert!(!outside.exists());
+        }
+        if role == "custody" {
+            assert_eq!(
+                std::fs::read(custody_root.join("probe.txt")).unwrap(),
+                b"ok"
+            );
+            assert!(!custody_other.join("probe.txt").exists());
+        }
+        if role == "protect" || role == "site" {
+            assert!(!outside.exists());
+            assert!(!site_root.join("new.txt").exists());
         }
         #[cfg(target_os = "linux")]
         {

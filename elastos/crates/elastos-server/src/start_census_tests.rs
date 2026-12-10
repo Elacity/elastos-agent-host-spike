@@ -97,6 +97,10 @@ fn places() -> Vec<Place> {
     let graph_spawn = [joined(SPAWN).as_str(), "_content_block_graph"].concat();
     let media_spawn = [joined(SPAWN).as_str(), "_media"].concat();
     let availability_spawn = [joined(SPAWN).as_str(), "_availability"].concat();
+    let custody_spawn = [joined(SPAWN).as_str(), "_custody"].concat();
+    let protect_spawn = [joined(SPAWN).as_str(), "_protect"].concat();
+    let tunnel_spawn = [joined(SPAWN).as_str(), "_tunnel"].concat();
+    let site_spawn = [joined(SPAWN).as_str(), "_site"].concat();
     let load = joined(LOAD);
     let start = joined(START);
     let resident = joined(START_RESIDENT);
@@ -466,16 +470,16 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
             "spawn_custody_provider",
-            spawn.clone(),
+            custody_spawn,
             1,
-            P2_2,
+            "custody: named pool roots, no network",
         ),
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protect_provider",
-            spawn.clone(),
+            protect_spawn,
             1,
-            P2_2,
+            "protect: protocol pipes, no path and no network",
         ),
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
@@ -508,9 +512,9 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/main.rs",
             "get_tunnel_bridge",
-            spawn.clone(),
+            tunnel_spawn.clone(),
             1,
-            P2_2,
+            "tunnel: cloudflared exec plus outbound TCP/UDP/QUIC and DNS",
         ),
         place(
             "elastos-server/src/gateway_cmd.rs",
@@ -522,16 +526,16 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/site_cmd.rs",
             "get_site_bridge",
-            spawn.clone(),
+            site_spawn,
             1,
-            P2_2,
+            "site: read-only site root and loopback TCP bind",
         ),
         place(
             "elastos-server/src/site_cmd.rs",
             "get_tunnel_bridge",
-            spawn.clone(),
+            tunnel_spawn,
             1,
-            P2_2,
+            "tunnel: cloudflared exec plus outbound TCP/UDP/QUIC and DNS",
         ),
         place(
             "elastos-server/src/webspace_cmd.rs",
@@ -729,11 +733,15 @@ pub(super) fn sites(file: &str, text: &str) -> Vec<Site> {
             "_browser_engine",
             "_availability",
             "_webspace",
+            "_custody",
+            "_protect",
+            "_tunnel",
             "_stdio",
             "_confined",
             "_media",
             "_ipfs",
             "_exit",
+            "_site",
         ]
         .iter()
         .find_map(|name| {

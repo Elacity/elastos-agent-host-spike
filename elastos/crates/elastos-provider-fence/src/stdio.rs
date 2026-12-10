@@ -22,6 +22,8 @@ pub(super) enum Network {
     Exit,
     /// TCP to loopback only. No DNS, no bind, and no other hosts.
     Loopback,
+    /// TCP bind, accept, and loopback traffic. No DNS, no UDP, and no other hosts.
+    LoopbackBind,
     /// Loopback and swarm TCP/UDP, including QUIC. No Unix sockets.
     Ipfs,
 }
@@ -37,7 +39,13 @@ pub(super) struct Role {
     pub executables: Vec<PathBuf>,
     pub executable_trees: Vec<PathBuf>,
     pub writable_dirs: Vec<PathBuf>,
+    /// Directories that already exist. The plan grants write and does not
+    /// create them or change their mode.
+    pub existing_writes: Vec<PathBuf>,
     pub read_dirs: Vec<PathBuf>,
+    /// Directories that already exist. The plan grants read and refuses to
+    /// start when one is missing.
+    pub required_read_dirs: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     /// Regular files the role may read and may not create or replace.
     pub read_files: Vec<PathBuf>,
@@ -45,6 +53,8 @@ pub(super) struct Role {
     pub deny_trees: Vec<PathBuf>,
     /// Directories created for the role and not granted as writable trees.
     pub private_dirs: Vec<PathBuf>,
+    /// Values set after the profile clears the process environment.
+    pub preserved_env: Vec<(&'static str, PathBuf)>,
 }
 
 #[derive(Debug)]
@@ -80,6 +90,22 @@ pub struct MediaPlan {
 }
 
 #[derive(Debug)]
+pub struct CustodyPlan {
+    home: PathBuf,
+    roots: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct TunnelPlan {
+    cloudflared: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct SitePlan {
+    root: PathBuf,
+}
+
+#[derive(Debug)]
 pub enum FencePlan {
     StdioOnly,
     /// The canonical Home path also sent to the provider in Init.
@@ -91,6 +117,14 @@ pub enum FencePlan {
     Media(MediaPlan),
     /// Outbound HTTP, HTTPS and DNS. No Home path is granted.
     Availability,
+    /// Owner-only custody roots. The Home itself is not a grant.
+    Custody(CustodyPlan),
+    /// Protocol pipes only. Source bytes and staging stay in the runtime.
+    Protect,
+    /// One cloudflared binary plus outbound TCP, UDP and DNS.
+    Tunnel(TunnelPlan),
+    /// Read-only site root and loopback TCP.
+    Site(SitePlan),
 }
 
 impl FencePlan {
@@ -213,6 +247,81 @@ impl FencePlan {
         Self::Availability
     }
 
+    /// The Home and the roots named by custody init. `names` is `None` for the
+    /// legacy root, where `base` is that root. Otherwise each name is `inactive`
+    /// or `pools/` plus 64 lowercase hex digits, joined under `base`.
+    /// A missing root or a root that is not mode `0700` is not granted. A
+    /// symlink root refuses the start. The Home is only the deny anchor.
+    pub fn custody(
+        home: PathBuf,
+        base: PathBuf,
+        names: Option<Vec<String>>,
+    ) -> Result<Self, &'static str> {
+        let home = canonical_directory(&home)?;
+        reject_symlink(&base)?;
+        plain_absolute(&base)?;
+        let mut pending = Vec::new();
+        match names {
+            None => pending.push(base),
+            Some(names) => {
+                if names.is_empty() || names.len() > 8 {
+                    return Err(CONFINEMENT_REFUSAL);
+                }
+                let mut seen = Vec::new();
+                for name in names {
+                    if !custody_root_name(&name) || seen.iter().any(|seen| seen == &name) {
+                        return Err(CONFINEMENT_REFUSAL);
+                    }
+                    seen.push(name.clone());
+                    pending.push(base.join(name));
+                }
+            }
+        }
+        let mut roots = Vec::new();
+        for path in pending {
+            reject_symlink(&path)?;
+            let Some(root) = owner_only_directory(&path)? else {
+                continue;
+            };
+            if root == home || !root.starts_with(&home) {
+                return Err(CONFINEMENT_REFUSAL);
+            }
+            accept_writable_root(&root)?;
+            roots.push(root);
+        }
+        Ok(Self::Custody(CustodyPlan { home, roots }))
+    }
+
+    /// The protect process has no path and no network. Its init refuses a
+    /// base path, and the runtime keeps the source and the staging files.
+    pub fn protect() -> Self {
+        Self::Protect
+    }
+
+    /// The cloudflared binary this provider will exec. A configured path that
+    /// is not a file refuses the start. With no configured path, the plan uses
+    /// the same lookup order as tunnel-provider and grants nothing when that
+    /// lookup finds no file, so the provider can still answer init.
+    pub fn tunnel(provider: &Path, configured: Option<&Path>) -> Result<Self, &'static str> {
+        let cloudflared = resolve_cloudflared(provider, configured)?;
+        Ok(Self::Tunnel(TunnelPlan { cloudflared }))
+    }
+
+    /// The canonical site root. It is read-only, and it is not the Home.
+    pub fn site(root: PathBuf) -> Result<Self, &'static str> {
+        let root = canonical_directory(&root)?;
+        accept_writable_root(&root)?;
+        Ok(Self::Site(SitePlan { root }))
+    }
+
+    /// The canonical site root, so Init names the directory the profile grants.
+    pub fn site_root(&self) -> Option<&Path> {
+        match self {
+            Self::Site(plan) => Some(&plan.root),
+            _ => None,
+        }
+    }
+
     /// Build a fresh command around the checked executable. The caller adds
     /// only stdio and process-group ownership after this step.
     pub fn command(self, executable: &Path) -> Result<Command, &'static str> {
@@ -289,6 +398,27 @@ impl FencePlan {
             }
             Self::Availability => {
                 role.network = Network::Exit;
+            }
+            Self::Custody(plan) => {
+                role.existing_writes = plan.roots.clone();
+                role.denies
+                    .push(plan.home.join("identity").join("device.key"));
+                role.deny_trees
+                    .push(plan.home.join("ElastOS/SystemServices/Wallet"));
+            }
+            Self::Protect => {}
+            Self::Tunnel(plan) => {
+                if let Some(cloudflared) = &plan.cloudflared {
+                    role.children = true;
+                    role.network = Network::Exit;
+                    role.executables.push(cloudflared.clone());
+                    role.preserved_env
+                        .push(("ELASTOS_CLOUDFLARED_BIN", cloudflared.clone()));
+                }
+            }
+            Self::Site(plan) => {
+                role.network = Network::LoopbackBind;
+                role.required_read_dirs.push(plan.root.clone());
             }
         }
         Ok(role)
@@ -385,6 +515,135 @@ fn accept_writable_root(path: &Path) -> Result<(), &'static str> {
         return Err(CONFINEMENT_REFUSAL);
     }
     Ok(())
+}
+
+fn reject_symlink(path: &Path) -> Result<(), &'static str> {
+    if path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
+}
+
+fn canonical_directory(path: &Path) -> Result<PathBuf, &'static str> {
+    reject_symlink(path)?;
+    if !path.exists() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    let path = path.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?;
+    accept_directory(&path)?;
+    if !is_real_dir(&path)? {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(path)
+}
+
+/// `Ok(None)` when the directory is absent or is not mode `0700` owned by
+/// this user. A symlink or a non-directory refuses the start.
+fn owner_only_directory(path: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(CONFINEMENT_REFUSAL),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    use std::os::unix::fs::MetadataExt;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
+        return Ok(None);
+    }
+    path.canonicalize()
+        .map_err(|_| CONFINEMENT_REFUSAL)
+        .map(Some)
+}
+
+fn custody_root_name(name: &str) -> bool {
+    name == "inactive"
+        || name.strip_prefix("pools/").is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+fn resolved_executable(path: &Path) -> Result<PathBuf, &'static str> {
+    plain_absolute(path)?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| CONFINEMENT_REFUSAL)?;
+    let file = if metadata.file_type().is_symlink() || metadata.is_file() {
+        let file = path.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?;
+        if !file.is_file() {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        file
+    } else {
+        return Err(CONFINEMENT_REFUSAL);
+    };
+    plain_absolute(&file)?;
+    Ok(file)
+}
+
+fn resolve_cloudflared(
+    provider: &Path,
+    configured: Option<&Path>,
+) -> Result<Option<PathBuf>, &'static str> {
+    resolve_cloudflared_from(provider, configured, nonempty_env, std::env::var_os("PATH"))
+}
+
+fn resolve_cloudflared_from(
+    provider: &Path,
+    configured: Option<&Path>,
+    env: impl Fn(&str) -> Option<String>,
+    path_var: Option<std::ffi::OsString>,
+) -> Result<Option<PathBuf>, &'static str> {
+    if let Some(path) = configured {
+        return Ok(Some(resolved_executable(path)?));
+    }
+    let mut candidates = Vec::new();
+    if let Some(path) = env("ELASTOS_CLOUDFLARED_BIN") {
+        candidates.push(PathBuf::from(path));
+    }
+    if let Some(dir) = provider.parent() {
+        candidates.push(dir.join("cloudflared"));
+        if let Some(capsule_root) = dir.parent().and_then(|parent| parent.parent()) {
+            candidates.push(
+                capsule_root
+                    .join("bin")
+                    .join(cloudflared_platform_dir())
+                    .join("cloudflared"),
+            );
+        }
+    }
+    if let Some(home) = env("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/elastos/bin/cloudflared"));
+    }
+    if let Some(data) = env("ELASTOS_DATA_DIR") {
+        candidates.push(PathBuf::from(data).join("bin/cloudflared"));
+    }
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join("cloudflared"));
+        }
+    }
+    for candidate in candidates {
+        if let Ok(path) = resolved_executable(&candidate) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn cloudflared_platform_dir() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => "x86_64-linux",
+        ("aarch64", "linux") => "aarch64-linux",
+        ("x86_64", "macos") => "x86_64-darwin",
+        ("aarch64", "macos") => "aarch64-darwin",
+        _ => "unknown",
+    }
 }
 
 fn dir_or_dir_link(path: &Path) -> Result<bool, &'static str> {
@@ -949,5 +1208,171 @@ mod tests {
         assert!(role.read_files.is_empty());
         assert!(role.sockets.is_empty());
         assert!(role.executables.is_empty());
+    }
+
+    fn owner_only(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn custody_plan_grants_only_owner_only_roots_inside_the_home() {
+        let home = TestHome::new();
+        let base = home.0.join("pool-roots");
+        let inactive = base.join("inactive");
+        let pool = base.join(format!("pools/{}", "ab".repeat(32)));
+        let other = base.join("other");
+        owner_only(&inactive);
+        owner_only(&pool);
+        owner_only(&other);
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let names = vec!["inactive".to_string(), format!("pools/{}", "ab".repeat(32))];
+        let plan = FencePlan::custody(home.0.clone(), base.clone(), Some(names)).unwrap();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::None);
+        assert!(!role.children);
+        assert!(role
+            .existing_writes
+            .contains(&inactive.canonicalize().unwrap()));
+        assert!(role.existing_writes.contains(&pool.canonicalize().unwrap()));
+        assert!(!role.existing_writes.contains(&other));
+        assert!(!role.existing_writes.contains(&base));
+        assert!(!role.existing_writes.contains(&home.0));
+        assert!(role.writable_dirs.is_empty());
+        assert!(role.denies.contains(&home.0.join("identity/device.key")));
+        assert!(role
+            .deny_trees
+            .contains(&home.0.join("ElastOS/SystemServices/Wallet")));
+        let legacy = FencePlan::custody(home.0.clone(), inactive.clone(), None).unwrap();
+        assert_eq!(
+            legacy.role().unwrap().existing_writes,
+            vec![inactive.canonicalize().unwrap()]
+        );
+        std::os::unix::fs::symlink(&inactive, base.join("linked")).unwrap();
+        assert_eq!(
+            FencePlan::custody(home.0.clone(), base.join("linked"), None).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        assert_eq!(
+            FencePlan::custody(home.0.clone(), home.0.clone(), None).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        assert_eq!(
+            FencePlan::custody(
+                home.0.clone(),
+                base.clone(),
+                Some(vec!["../inactive".to_string()])
+            )
+            .err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn protect_plan_has_no_path_and_no_network() {
+        let plan = FencePlan::protect();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::None);
+        assert!(!role.children);
+        assert!(role.existing_writes.is_empty());
+        assert!(role.writable_dirs.is_empty());
+        assert!(role.read_dirs.is_empty());
+        assert!(role.required_read_dirs.is_empty());
+        assert!(role.files.is_empty());
+        assert!(role.read_files.is_empty());
+        assert!(role.executables.is_empty());
+        assert!(role.sockets.is_empty());
+        assert!(role.preserved_env.is_empty());
+    }
+
+    #[test]
+    fn tunnel_plan_grants_one_cloudflared_and_outbound_network() {
+        let home = TestHome::new();
+        let tool = home.0.join("cloudflared");
+        std::fs::write(&tool, b"tool").unwrap();
+        let missing = home.0.join("missing");
+        assert_eq!(
+            FencePlan::tunnel(&home.0.join("tunnel-provider"), Some(missing.as_path())).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        assert_eq!(
+            FencePlan::tunnel(
+                &home.0.join("tunnel-provider"),
+                Some(Path::new("cloudflared"))
+            )
+            .err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        let plan =
+            FencePlan::tunnel(&home.0.join("tunnel-provider"), Some(tool.as_path())).unwrap();
+        let role = plan.role().unwrap();
+        let canonical = tool.canonicalize().unwrap();
+        assert_eq!(role.network, Network::Exit);
+        assert!(role.children);
+        assert_eq!(role.executables, vec![canonical.clone()]);
+        assert_eq!(
+            role.preserved_env,
+            vec![("ELASTOS_CLOUDFLARED_BIN", canonical)]
+        );
+        assert!(role.existing_writes.is_empty());
+        assert!(role.read_dirs.is_empty());
+        assert!(role.sockets.is_empty());
+        let absent = resolve_cloudflared_from(
+            &home.0.join("empty-dir/empty-provider"),
+            None,
+            |_| None,
+            Some(home.0.join("empty-path").into()),
+        )
+        .unwrap();
+        assert!(absent.is_none());
+        let sibling = home.0.join("bin-dir/cloudflared");
+        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        std::fs::write(&sibling, b"tool").unwrap();
+        let found = resolve_cloudflared_from(
+            &home.0.join("bin-dir/tunnel-provider"),
+            None,
+            |_| None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(found, Some(sibling.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn site_plan_reads_only_the_site_root_and_binds_loopback() {
+        let home = TestHome::new();
+        std::fs::create_dir_all(home.0.join("identity")).unwrap();
+        std::fs::write(home.0.join("identity/device.key"), b"private").unwrap();
+        assert_eq!(
+            FencePlan::site(home.0.clone()).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        for root in ["/", "/tmp", "/private/tmp"] {
+            assert_eq!(
+                FencePlan::site(PathBuf::from(root)).err(),
+                Some(CONFINEMENT_REFUSAL),
+                "{root}"
+            );
+        }
+        let site = home.0.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        std::os::unix::fs::symlink(&site, home.0.join("link")).unwrap();
+        assert_eq!(
+            FencePlan::site(home.0.join("link")).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        let plan = FencePlan::site(site.clone()).unwrap();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::LoopbackBind);
+        assert_eq!(role.required_read_dirs, vec![site.canonicalize().unwrap()]);
+        assert!(role.read_dirs.is_empty());
+        assert!(role.existing_writes.is_empty());
+        assert!(role.writable_dirs.is_empty());
+        assert!(!role.children);
+        assert!(role.executables.is_empty());
+        assert_eq!(
+            plan.site_root(),
+            Some(site.canonicalize().unwrap().as_path())
+        );
     }
 }

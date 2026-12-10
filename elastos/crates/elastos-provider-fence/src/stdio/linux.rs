@@ -323,6 +323,7 @@ pub(super) fn build(
     grant_role(&set, role)?;
     let writes = webspace.is_some()
         || !role.writable_dirs.is_empty()
+        || !role.existing_writes.is_empty()
         || !role.files.is_empty()
         || !role.socket_dirs.is_empty();
     let filters = filter(writes, role);
@@ -335,6 +336,9 @@ pub(super) fn build(
         if let Some(kubo) = role.executables.first() {
             command.env("ELASTOS_IPFS_KUBO_PATH", kubo);
         }
+    }
+    for (name, value) in &role.preserved_env {
+        command.env(name, value);
     }
     // Install only after stdio is mapped. CLOEXEC preserves Rust's private
     // error pipe until exec; a failed install cannot turn into a live provider.
@@ -363,7 +367,7 @@ pub(super) fn build(
 }
 
 fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
-    for dir in &role.writable_dirs {
+    for dir in role.writable_dirs.iter().chain(role.existing_writes.iter()) {
         grant(set, dir, DIR_WRITE, true)?;
     }
     for file in &role.files {
@@ -380,6 +384,9 @@ fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
     }
     for dir in &role.read_dirs {
         grant(set, dir, READ_FILE | READ_DIR, false)?;
+    }
+    for dir in &role.required_read_dirs {
+        grant(set, dir, READ_FILE | READ_DIR, true)?;
     }
     for file in &role.read_files {
         grant(set, file, READ_FILE, true)?;
@@ -471,5 +478,16 @@ mod tests {
             ..Role::default()
         };
         jumps_stay_inside(&filter(false, &availability));
+        let site = Role {
+            network: Network::LoopbackBind,
+            ..Role::default()
+        };
+        jumps_stay_inside(&filter(false, &site));
+        let tunnel = Role {
+            network: Network::Exit,
+            children: true,
+            ..Role::default()
+        };
+        jumps_stay_inside(&filter(false, &tunnel));
     }
 }

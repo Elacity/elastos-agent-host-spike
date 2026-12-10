@@ -1183,7 +1183,7 @@ async fn get_site_bridge(site_path: &Path) -> anyhow::Result<SiteBridge> {
         }),
         ..BridgeProviderConfig::default()
     };
-    let bridge = ProviderBridge::spawn(&binary, config)
+    let bridge = ProviderBridge::spawn_site(&binary, config)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to spawn site-provider: {}", e))?;
     Ok(SiteBridge { bridge })
@@ -1191,7 +1191,7 @@ async fn get_site_bridge(site_path: &Path) -> anyhow::Result<SiteBridge> {
 
 async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
     let binary = get_tunnel_binary()?;
-    let bridge = ProviderBridge::spawn(&binary, BridgeProviderConfig::default())
+    let bridge = ProviderBridge::spawn_tunnel(&binary, BridgeProviderConfig::default())
         .await
         .map_err(|e| anyhow::anyhow!("Failed to spawn tunnel-provider: {}", e))?;
     Ok(TunnelBridge { bridge })

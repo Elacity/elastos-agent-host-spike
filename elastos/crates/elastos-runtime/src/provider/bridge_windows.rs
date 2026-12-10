@@ -113,6 +113,35 @@ impl ProviderBridge {
         Self::spawn(binary_path, config).await
     }
 
+    pub async fn spawn_custody(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+        _home: &Path,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_protect(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_tunnel(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_site(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
     pub fn inherited_data_dir() -> std::path::PathBuf {
         super::bridge_protocol::inherited_data_dir()
     }

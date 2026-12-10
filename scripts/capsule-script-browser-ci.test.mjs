@@ -204,7 +204,14 @@ function assertMuslMemoryCap(source) {
   assertSwapRemoval(source);
   const names = source.split(STEP).slice(1).map(step => step.match(/^name: ([^\n]+)\n/)?.[1]).filter(Boolean);
   assert.deepEqual(names.slice(names.indexOf('install the musl toolchain')),
-    ['install the musl toolchain', CAP, ...Object.keys(MUSL_CAPPED), MUSL_REPORT, REMOVE],
+    [
+      'install the musl toolchain',
+      CAP,
+      ...Object.keys(MUSL_CAPPED),
+      'exercise plain provider confinement with musl binaries',
+      MUSL_REPORT,
+      REMOVE,
+    ],
     'the cap goes on before the first compile; the report, then the swap removal, end the job');
 }
 

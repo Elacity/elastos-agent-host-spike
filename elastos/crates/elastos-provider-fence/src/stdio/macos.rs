@@ -77,6 +77,9 @@ pub(super) fn build(
             command.env("ELASTOS_IPFS_KUBO_PATH", kubo);
         }
     }
+    for (name, value) in &role.preserved_env {
+        command.env(name, value);
+    }
     command.arg(executable);
     let argv_bytes = launcher.as_os_str().as_bytes().len()
         + 1
@@ -126,6 +129,19 @@ fn extend_profile(profile: &mut String, role: &Role) -> Result<(), &'static str>
         profile.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
         profile.push_str("(deny network-outbound (remote udp \"*:*\"))\n");
     }
+    if role.network == Network::LoopbackBind {
+        // Bind and accept on loopback, including the numeric address. The
+        // UDP denies are last, so the ip filters do not open UDP.
+        profile.push_str("(allow network-bind (local tcp \"localhost:*\"))\n");
+        profile.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
+        profile.push_str("(allow network-inbound (local tcp \"localhost:*\"))\n");
+        profile.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
+        profile.push_str("(allow network-outbound (remote tcp \"localhost:*\"))\n");
+        profile.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+        profile.push_str("(deny network-bind (local udp \"*:*\"))\n");
+        profile.push_str("(deny network-inbound (local udp \"*:*\"))\n");
+        profile.push_str("(deny network-outbound (remote udp \"*:*\"))\n");
+    }
     if role.network == Network::Ipfs {
         profile.push_str("(allow network-bind (local ip \"*:*\"))\n");
         profile.push_str("(allow network-bind (local tcp \"*:*\"))\n");
@@ -145,13 +161,13 @@ fn extend_profile(profile: &mut String, role: &Role) -> Result<(), &'static str>
         profile.push_str(&format!("(allow process-exec (literal {path}))\n"));
         profile.push_str(&format!("(allow file-read* (literal {path}))\n"));
     }
-    for path in &role.writable_dirs {
+    for path in role.writable_dirs.iter().chain(role.existing_writes.iter()) {
         let path = quote(path)?;
         profile.push_str(&format!(
             "(allow file-read* file-write* (subpath {path}))\n"
         ));
     }
-    for path in &role.read_dirs {
+    for path in role.read_dirs.iter().chain(role.required_read_dirs.iter()) {
         let path = quote(path)?;
         profile.push_str(&format!("(allow file-read* (subpath {path}))\n"));
     }
@@ -237,5 +253,23 @@ mod tests {
         assert!(!profile.contains("network-bind"));
         assert!(!profile.contains("file-write"));
         assert!(!profile.contains("localhost:*"));
+    }
+
+    #[test]
+    fn loopback_bind_profile_is_tcp_on_localhost_and_denies_udp() {
+        let role = super::Role {
+            network: super::Network::LoopbackBind,
+            ..super::Role::default()
+        };
+        let mut profile = super::PROFILE.to_owned();
+        super::extend_profile(&mut profile, &role).unwrap();
+        assert!(profile.contains("(allow network-bind (local tcp \"localhost:*\"))"));
+        assert!(profile.contains("(allow network-bind (local ip \"localhost:*\"))"));
+        assert!(profile.contains("(allow network-inbound (local tcp \"localhost:*\"))"));
+        assert!(profile.contains("(deny network-bind (local udp \"*:*\"))"));
+        assert!(profile.contains("(deny network-outbound (remote udp \"*:*\"))"));
+        assert!(!profile.contains("mDNSResponder"));
+        assert!(!profile.contains("(remote ip))"));
+        assert!(!profile.contains("file-write"));
     }
 }
