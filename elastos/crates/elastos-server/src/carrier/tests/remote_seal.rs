@@ -1,6 +1,8 @@
 //! The real Carrier and object-seal codecs, with an isolated receiver installed
 //! only in the test registry. Publication itself is exercised separately.
 
+#![cfg(feature = "product-bundle")]
+
 use std::io::Cursor;
 
 use base64::Engine as _;

@@ -314,12 +314,24 @@ pub async fn launch_capsule(
                     "this runtime launches a stored agent".to_string(),
                 ));
             }
-            let (launcher, grant_name, document_uri) = principal_from_launch_request(
+            let (launcher, grant_name, document_uri) = match prepare_launch_principal(
                 data_dir.as_deref(),
                 path,
                 req.principal_id,
                 req.launch_grant,
-            )?;
+            )? {
+                LaunchPrincipal::Bound(binding) => binding,
+                #[cfg(unix)]
+                LaunchPrincipal::Archive(grant) => {
+                    let data = data_dir.clone();
+                    let folder = path.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        archive_launch_principal(data.as_deref(), &folder, grant)
+                    })
+                    .await
+                    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??
+                }
+            };
             (launcher, None, grant_name, document_uri, None)
         }
         Some(agent_id) => {
@@ -563,12 +575,18 @@ fn principal_from_capsule_name(
 
 type LaunchGrantBinding = (Option<BridgePrincipal>, Option<String>, Option<String>);
 
-fn principal_from_launch_request(
+enum LaunchPrincipal {
+    Bound(LaunchGrantBinding),
+    #[cfg(unix)]
+    Archive(Option<String>),
+}
+
+fn prepare_launch_principal(
     data_dir: Option<&std::path::Path>,
     capsule_dir: &std::path::Path,
     principal_id: Option<String>,
     launch_grant: Option<String>,
-) -> Result<LaunchGrantBinding, (StatusCode, String)> {
+) -> Result<LaunchPrincipal, (StatusCode, String)> {
     reject_raw_launch_principal_id(principal_id.as_deref())?;
     let launch_grant = launch_grant
         .map(|grant| grant.trim().to_string())
@@ -579,15 +597,24 @@ fn principal_from_launch_request(
             "principal launch grant unavailable".to_string(),
         ));
     }
-    let walked = crate::agent_admission::walk_launch(capsule_dir).map_err(|err| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("launch_name_not_walked: {err}"),
-        )
-    })?;
-    // A grantless start parses the ordinary manifest at the walk. A pin is
-    // refused here, before the launch entry. A granted start keeps the pin
-    // for the grant check and refuses it at that entry's own parse.
+    let walked = match crate::agent_admission::walk_launch(capsule_dir) {
+        Ok(walked) => walked,
+        #[cfg(unix)]
+        Err(err)
+            if err
+                .downcast_ref::<crate::bundle_admission::BundleRefusal>()
+                .is_some_and(crate::bundle_admission::archive_walk_limit) =>
+        {
+            return Ok(LaunchPrincipal::Archive(launch_grant))
+        }
+        Err(err) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("launch_name_not_walked: {err}"),
+            ))
+        }
+    };
+    // A grantless start refuses a pin before the launch entry.
     if launch_grant.is_none() {
         if let Err(err) =
             serde_json::from_slice::<elastos_common::CapsuleManifest>(walked.manifest_bytes())
@@ -600,7 +627,43 @@ fn principal_from_launch_request(
     }
     let capsule_name = walked.manifest.name;
     let (principal, document) = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
+    Ok(LaunchPrincipal::Bound((
+        principal,
+        Some(capsule_name),
+        document,
+    )))
+}
+
+#[cfg(unix)]
+fn archive_launch_principal(
+    data_dir: Option<&std::path::Path>,
+    capsule_dir: &std::path::Path,
+    launch_grant: Option<String>,
+) -> Result<LaunchGrantBinding, (StatusCode, String)> {
+    let verified = crate::release_closure::installed_archive_component(data_dir, capsule_dir)
+        .map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("launch_name_not_walked: {error:#}"),
+            )
+        })?;
+    let capsule_name = verified.manifest.name;
+    let (principal, document) = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
     Ok((principal, Some(capsule_name), document))
+}
+
+#[cfg(test)]
+fn principal_from_launch_request(
+    data_dir: Option<&std::path::Path>,
+    capsule_dir: &std::path::Path,
+    principal_id: Option<String>,
+    launch_grant: Option<String>,
+) -> Result<LaunchGrantBinding, (StatusCode, String)> {
+    match prepare_launch_principal(data_dir, capsule_dir, principal_id, launch_grant)? {
+        LaunchPrincipal::Bound(binding) => Ok(binding),
+        #[cfg(unix)]
+        LaunchPrincipal::Archive(grant) => archive_launch_principal(data_dir, capsule_dir, grant),
+    }
 }
 
 /// The body of `DELETE /api/capsules/:id`: an optional reason (M1-R A10-R).
@@ -3343,26 +3406,6 @@ pub(crate) mod tests {
             &hash_content(&wasm),
         )
         .unwrap();
-        let sha256 = "ab".repeat(32);
-        let cid = "bafkreiagenthost";
-        std::fs::write(
-            home.data.join("components.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "external": {"agent-host": {
-                    "install_path": "capsules/agent-host",
-                    "platforms": {(crate::setup::detect_platform()): {
-                        "cid": cid,
-                        "checksum": format!("sha256:{sha256}"),
-                        "extract_path": "capsules/agent-host"
-                    }}
-                }},
-                "capsules": {"agent-host": {"cid": cid, "sha256": sha256}},
-                "profiles": {}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        home.bind_components();
         let dir = home.data.join("capsules").join("agent-host");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -3371,8 +3414,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(dir.join(&manifest.entrypoint), &wasm).unwrap();
-        std::fs::write(dir.join(".elastos-cid"), format!("{cid}\n")).unwrap();
-        std::fs::write(dir.join(".elastos-artifact-sha256"), &sha256).unwrap();
+        crate::agent_admission::tests::publish_agent_folders(&mut home);
         let admitted = crate::agent_admission::verify_agent_host(&home.data, "agent-host")
             .expect("the installed probe is an admitted Agent Host");
         assert_eq!(admitted.package().name, "agent-host");

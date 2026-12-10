@@ -170,6 +170,18 @@ test('only the three named separate selections leave the shared build', () => {
   }
   assert.ok(at(REMOVE) < at('install content boundary browser fixture'),
     'swap is removed before the browser fixture steps');
+  const libraries = job.split(STEP).find(step => step.startsWith('name: install Playwright system libraries\n'));
+  assert.match(libraries, /\n        if: runner.environment == 'github-hosted'\n/);
+  assert.match(libraries, /run: \|\n          bash scripts\/ci-apt-prerequisites.sh/);
+  assert.ok(at(REMOVE) < at('install Playwright system libraries') &&
+    at('install Playwright system libraries') < at('install content boundary browser fixture'),
+    'hosted library install follows swap removal and precedes the fixture');
+  const fixture = job.split(STEP).find(step => step.startsWith('name: install content boundary browser fixture\n'));
+  assert.match(fixture, /RUNNER_ENVIRONMENT: \$\{\{ runner.environment \}\}/);
+  const [hosted, studio] = fixture.split('if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then')[1].split('else');
+  assert.doesNotMatch(hosted, /--with-deps/);
+  assert.match(studio, /playwright" install chromium --with-deps/);
+  assert.match(studio, /playwright" install webkit --with-deps/);
   assert.throws(() => assertWorkspaceSelection(job), /reuse the workspace feature graph/);
   const renamed = job.replace('name: cargo test with prototype-agents\n', 'name: another feature suite\n');
   assert.notEqual(renamed, job);

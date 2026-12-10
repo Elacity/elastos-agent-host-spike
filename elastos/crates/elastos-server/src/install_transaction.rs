@@ -1896,7 +1896,11 @@ pub(crate) fn claimed_host_start_with_generation(
     if !state_matches(
         &file_state(binary)?,
         expected,
-        if previous {
+        if private_host_exec_copy(binary) {
+            // VerifiedExecutable gives the held macOS image owner read/exec
+            // permission. Its bytes still have to match the claimed release.
+            Some(0o500)
+        } else if previous {
             entry.original_mode
         } else {
             Some(entry.staged_mode)
@@ -1905,6 +1909,18 @@ pub(crate) fn claimed_host_start_with_generation(
         bail!("claimed Runtime binary changed before startup");
     }
     Ok(true)
+}
+
+fn private_host_exec_copy(binary: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::setup::verified_executable::private_exec_dir(binary).is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = binary;
+        false
+    }
 }
 
 pub(crate) fn refuse_pending_home_start(data_dir: &Path, binary: &Path) -> anyhow::Result<()> {
@@ -1950,9 +1966,12 @@ fn read_host_start_journal(data_dir: &Path, binary: &Path) -> anyhow::Result<Opt
             continue;
         };
         let owner = installed.as_deref().unwrap_or(binary);
-        if fs::canonicalize(binary.parent().context("host binary parent missing")?)?
-            != fs::canonicalize(owner.parent().context("installed binary parent missing")?)?
-            || binary.file_name() != owner.file_name()
+        let held_install_copy =
+            installed.as_deref() == Some(journal_binary) && private_host_exec_copy(binary);
+        if !held_install_copy
+            && (fs::canonicalize(binary.parent().context("host binary parent missing")?)?
+                != fs::canonicalize(owner.parent().context("installed binary parent missing")?)?
+                || binary.file_name() != owner.file_name())
         {
             bail!(
                 "Home start differs from the installation retained for recovery. {}",
