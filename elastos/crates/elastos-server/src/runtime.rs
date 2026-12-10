@@ -11558,6 +11558,19 @@ pub(crate) mod tests {
                     .await,
                 "the loading entry was already gone"
             );
+            let v1_cleanup_hold = if matches!(kind, StopGuest::V1) {
+                Some(
+                    runtime
+                        .component_provider
+                        .as_ref()
+                        .expect("component provider")
+                        .hold_v1_cleanup_for_test(&CapsuleId(id.clone()))
+                        .await
+                        .expect("the v1 entry must exist before the worker starts"),
+                )
+            } else {
+                None
+            };
             drop(early);
             tokio::time::timeout(
                 std::time::Duration::from_secs(60),
@@ -11576,7 +11589,17 @@ pub(crate) mod tests {
                     "the running entry was already gone"
                 );
             }
-            stop_parked(runtime, dir, id, agent, outcome).await
+            let parked = stop_parked(runtime, dir, id, agent, outcome).await;
+            if let Some(hold) = v1_cleanup_hold {
+                // The Runtime has committed the stop. Only the stop call
+                // could have removed the entry while the worker is held.
+                assert!(
+                    component_entry_is_loaded(&parked.0, &parked.2).await,
+                    "the v1 stop removed the running entry"
+                );
+                drop(hold);
+            }
+            parked
         } else {
             stop_parked(runtime, dir, id, agent, early).await
         }
@@ -11675,10 +11698,6 @@ pub(crate) mod tests {
     async fn a_running_v1_guest_the_owner_stops_is_recorded_stopped_owner() {
         let (runtime, _dir, id, _agent, gate, task, watch) =
             owner_stop_at_the_old_await(StopGuest::V1).await;
-        assert!(
-            component_entry_is_loaded(&runtime, &id).await,
-            "the v1 stop removed the running entry"
-        );
         release_and_read_owner_stop(&runtime, &id, watch, gate).await;
         task.await.expect("the stop task").expect("the stop");
     }
