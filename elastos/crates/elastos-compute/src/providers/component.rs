@@ -213,7 +213,7 @@ struct ComponentActivation {
     #[cfg(feature = "test-fixtures")]
     publish_hold: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     #[cfg(feature = "test-fixtures")]
-    observed_presses: Option<mpsc::UnboundedSender<String>>,
+    observed_inputs: Option<mpsc::UnboundedSender<ObservedInput>>,
     #[cfg(test)]
     attach_gate: Option<Arc<TestGate>>,
     /// The test holds a natural exit here after the worker has signalled done.
@@ -396,7 +396,7 @@ struct V2RunControl {
     #[cfg(test)]
     delivered_ticks: Option<Arc<Mutex<Vec<u64>>>>,
     #[cfg(feature = "test-fixtures")]
-    observed_presses: Option<mpsc::UnboundedSender<String>>,
+    observed_inputs: Option<mpsc::UnboundedSender<ObservedInput>>,
 }
 
 /// What a sealed component gets for any call to the bridge.
@@ -718,16 +718,19 @@ impl ComponentProvider {
         }
     }
 
-    /// Observe presses at the guest stream, not at the route or queue.
+    /// Observe typed inputs at the guest stream, not at the route or queue.
     #[cfg(feature = "test-fixtures")]
-    pub async fn testing_observe_presses(&self, id: &CapsuleId) -> mpsc::UnboundedReceiver<String> {
+    pub async fn testing_observe_inputs(
+        &self,
+        id: &CapsuleId,
+    ) -> mpsc::UnboundedReceiver<ObservedInput> {
         let (tx, rx) = mpsc::unbounded_channel();
         self.instances
             .write()
             .await
             .get_mut(id)
             .expect("guest")
-            .observed_presses = Some(tx);
+            .observed_inputs = Some(tx);
         rx
     }
 
@@ -807,6 +810,33 @@ impl ComponentProvider {
         revision: u64,
         action: &str,
     ) -> std::result::Result<(), &'static str> {
+        self.send_v2_frame_input(caller, app, revision, action, None)
+            .await
+    }
+
+    pub async fn submit_v2_frame(
+        &self,
+        caller: Option<&str>,
+        app: &str,
+        revision: u64,
+        action: &str,
+        text: &str,
+    ) -> std::result::Result<(), &'static str> {
+        if text.len() > crate::providers::bus2_ui::MAX_TEXT_BYTES {
+            return Err("text exceeds 1000 UTF-8 bytes");
+        }
+        self.send_v2_frame_input(caller, app, revision, action, Some(text))
+            .await
+    }
+
+    async fn send_v2_frame_input(
+        &self,
+        caller: Option<&str>,
+        app: &str,
+        revision: u64,
+        action: &str,
+        text: Option<&str>,
+    ) -> std::result::Result<(), &'static str> {
         let instances = self.instances.read().await;
         let instance = instances
             .get(&CapsuleId::new(app))
@@ -828,31 +858,43 @@ impl ComponentProvider {
         if stored.principal.as_deref() != caller {
             return Err("the frame belongs to another principal");
         }
-        let button = crate::providers::bus2_ui::button(&stored.frame.nodes, action);
-        let disabled = button.is_some_and(|(grant, disabled)| {
+        let control =
+            crate::providers::bus2_ui::control(&stored.frame.nodes, action, text.is_some());
+        let disabled = control.is_some_and(|(grant, disabled)| {
             disabled || grant.is_some_and(|id| !book.holds_unexpired(id))
         });
         if revision == stored.revision
             && disabled
-            && button.is_some_and(|(grant, disabled)| {
+            && control.is_some_and(|(grant, disabled)| {
                 !disabled && grant.is_some_and(|id| book.held_grant_expired(id))
             })
         {
-            return Err("the button grant has expired");
+            return Err(if text.is_some() {
+                "the composer grant has expired"
+            } else {
+                "the button grant has expired"
+            });
         }
-        if let Some(why) = elastos_frame_rules::press_refusal(
+        if let Some(why) = elastos_frame_rules::input_refusal(
             revision,
             stored.revision,
-            button.is_some(),
+            control.is_some(),
             disabled,
             stored.pressed.contains(action),
+            text.is_some(),
         ) {
             return Err(why);
         }
-        stored.pressed.insert(action.to_string());
+        use v2::elastos::bus::types::Event;
+        let event = match text {
+            Some(text) => Event::TextSubmitted((action.to_string(), text.to_string())),
+            None => Event::Pressed(action.to_string()),
+        };
         sender
-            .send(v2::elastos::bus::types::Event::Pressed(action.to_string()))
-            .map_err(|_| "the guest event pipe is closed")
+            .send(event)
+            .map_err(|_| "the guest event pipe is closed")?;
+        stored.pressed.insert(action.to_string());
+        Ok(())
     }
 
     /// The grant behind the picture of `resource` that `app` shows `caller`
@@ -1337,7 +1379,7 @@ impl ComponentProvider {
                 #[cfg(feature = "test-fixtures")]
                 publish_hold: None,
                 #[cfg(feature = "test-fixtures")]
-                observed_presses: None,
+                observed_inputs: None,
                 #[cfg(test)]
                 attach_gate: None,
                 #[cfg(test)]
@@ -1463,7 +1505,7 @@ impl ComponentProvider {
             #[cfg(test)]
             delivered_ticks: None,
             #[cfg(feature = "test-fixtures")]
-            observed_presses: instance.observed_presses.take(),
+            observed_inputs: instance.observed_inputs.take(),
         };
         let ending_limit = control.runtime_limit.clone();
         let ending_cancel = control.cancel_requested.clone();
@@ -1886,7 +1928,7 @@ impl ComponentProvider {
                 #[cfg(test)]
                 control.delivered_ticks.clone(),
                 #[cfg(feature = "test-fixtures")]
-                control.observed_presses,
+                control.observed_inputs,
             ),
         )
         .map_err(|err| run_error("Failed to open v2 events", err))?;
@@ -1934,6 +1976,9 @@ impl ComponentProvider {
     }
 }
 
+#[cfg(feature = "test-fixtures")]
+type ObservedInput = (String, Option<String>);
+
 struct V2EventFeed(
     mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
     Arc<Mutex<crate::providers::bus2_ui::GrantBook>>,
@@ -1942,7 +1987,7 @@ struct V2EventFeed(
     Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>,
     #[cfg(test)] Arc<AtomicBool>,
     #[cfg(test)] Option<Arc<Mutex<Vec<u64>>>>,
-    #[cfg(feature = "test-fixtures")] Option<mpsc::UnboundedSender<String>>,
+    #[cfg(feature = "test-fixtures")] Option<mpsc::UnboundedSender<ObservedInput>>,
 );
 
 impl<D> StreamProducer<D> for V2EventFeed {
@@ -1970,14 +2015,23 @@ impl<D> StreamProducer<D> for V2EventFeed {
                 store.set_epoch_deadline(1);
                 note_delivered_event(&self.1, &self.2, &self.3, &event);
                 #[cfg(feature = "test-fixtures")]
-                if let (Some(observed), Self::Item::Pressed(action)) = (
+                if let Some(observed) = {
                     #[cfg(test)]
-                    &self.7,
+                    let observed = &self.7;
                     #[cfg(not(test))]
-                    &self.5,
-                    &event,
-                ) {
-                    let _ = observed.send(action.clone());
+                    let observed = &self.5;
+                    observed
+                } {
+                    let input = match &event {
+                        Self::Item::Pressed(action) => Some((action.clone(), None)),
+                        Self::Item::TextSubmitted((action, text)) => {
+                            Some((action.clone(), Some(text.clone())))
+                        }
+                        _ => None,
+                    };
+                    if let Some(input) = input {
+                        let _ = observed.send(input);
+                    }
                 }
                 destination.set_buffer(Some(event));
                 #[cfg(test)]
@@ -4087,6 +4141,12 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             ordered,
             items: items.into_iter().map(host_item).collect(),
         },
+        Guest::Composer(composer) => Block::Composer {
+            action: composer.action,
+            spans: composer.label.into_iter().map(host_span).collect(),
+            grant: composer.grant,
+            disabled: false,
+        },
         Guest::Button(button) => Block::Button {
             action: button.action,
             spans: button.label.into_iter().map(host_span).collect(),
@@ -4147,6 +4207,12 @@ fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui
                 .into_iter()
                 .map(|spans| Item::Spans(spans.into_iter().map(host_span).collect()))
                 .collect(),
+        },
+        Guest::Composer(composer) => Block::Composer {
+            action: composer.action,
+            spans: composer.label.into_iter().map(host_span).collect(),
+            grant: composer.grant,
+            disabled: false,
         },
         Guest::Button(button) => Block::Button {
             action: button.action,
@@ -5697,7 +5763,7 @@ mod tests {
             wall_clock: false,
             delivered_ticks: Some(delivered_ticks.clone()),
             #[cfg(feature = "test-fixtures")]
-            observed_presses: None,
+            observed_inputs: None,
         };
         let (ready_tx, _ready_rx) = tokio::sync::oneshot::channel();
         let run = ComponentProvider::run_v2(
@@ -6768,7 +6834,7 @@ mod tests {
             wall_clock: false,
             delivered_ticks: None,
             #[cfg(feature = "test-fixtures")]
-            observed_presses: None,
+            observed_inputs: None,
         };
         match ComponentProvider::run_v2(
             engine.clone(),

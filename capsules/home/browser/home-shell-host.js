@@ -27,7 +27,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-press-1";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-submit-1";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -3189,18 +3189,20 @@ function scheduleHomeEventPoll(delayMs) {
 
 const homeV2Frame = document.getElementById("home-v2-frame");
 if (homeV2Frame) {
+  const sendFrameInput = (kind, body) => fetchJson("/api/apps/home/frame/" + kind, {
+    method: "POST",
+    headers: { "x-elastos-home-token": getHomeAuthorityToken() },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(3000),
+  });
   startHomeFrame(homeV2Frame, (signal) => {
     const app = homeV2Frame.dataset.app || "";
     if (!app) return Promise.resolve({ nodes: [] });
     return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
   }, 2000, {
     checkAuthority: createHomeAuthorityCheck,
-    press: (body) => fetchJson("/api/apps/home/frame/press", {
-      method: "POST",
-      headers: { "x-elastos-home-token": getHomeAuthorityToken() },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(3000),
-    }),
+    press: (body) => sendFrameInput("press", body),
+    submit: (body) => sendFrameInput("submit", body),
     setInterval: (callback, delay) => window.setInterval(callback, delay),
     setTimeout: (callback, delay) => window.setTimeout(callback, delay),
     clearTimeout: (timer) => window.clearTimeout(timer),

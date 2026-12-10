@@ -485,3 +485,64 @@ test("a frame that answers after an app switch is dropped", async () => {
     clearInterval(timer);
   }
 });
+
+test("a composer keeps its draft on repaint and Enter submits one typed value", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const sent = [];
+  const submit = async (body) => { sent.push(body); };
+  const nodes = [{ kind: "composer", action: "save", spans: [], disabled: false }];
+  const paint = (revision) => paintFrame(panel, { revision, nodes }, undefined, undefined, undefined, submit);
+  const editor = () => panel.children[1].children[0].children[0].children[0];
+  paint(1);
+  editor().value = "drafṭ";
+  editor().oninput();
+  paint(2);
+  assert.equal(editor().value, "drafṭ");
+  const key = { key: "Enter", preventDefault() {} };
+  await editor().onkeydown({ ...key, isComposing: true });
+  await editor().onkeydown({ ...key, shiftKey: true });
+  assert.deepEqual(sent, []);
+  await editor().onkeydown(key);
+  await editor().onkeydown(key);
+  assert.deepEqual(sent, [{ app: "notes", revision: 2, action: "save", text: "drafṭ" }]);
+  assert.equal(editor().value, "");
+});
+
+test("a composer keeps a failed draft, bounds bytes, and discards another sign-in's draft", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  let signedIn = true;
+  let sends = 0;
+  let failSend;
+  const submit = () => {
+    sends += 1;
+    return new Promise((_, reject) => { failSend = reject; });
+  };
+  const nodes = [{ kind: "composer", action: "save", spans: [], disabled: false }];
+  const paint = (revision, authorized) =>
+    paintFrame(panel, { revision, nodes }, undefined, undefined, authorized, submit);
+  const form = () => panel.children[1].children[0];
+  const editor = () => form().children[0].children[0];
+  const edit = (value) => {
+    editor().value = value;
+    editor().oninput();
+  };
+  paint(1, () => signedIn);
+  edit("é".repeat(501));
+  await form().onsubmit({ preventDefault() {} });
+  assert.equal(sends, 0);
+  assert.match(form().children[2].textContent, /1,000 UTF-8 bytes/);
+  edit("keep me");
+  const pending = form().onsubmit({ preventDefault() {} });
+  paint(2, () => signedIn);
+  await form().onsubmit({ preventDefault() {} });
+  assert.equal(sends, 1);
+  failSend(new Error("lost reply"));
+  await pending;
+  assert.equal(editor().value, "keep me");
+  assert.match(form().children[2].textContent, /draft is still here/);
+  signedIn = false;
+  paint(2, () => true);
+  assert.equal(editor().value, "");
+});

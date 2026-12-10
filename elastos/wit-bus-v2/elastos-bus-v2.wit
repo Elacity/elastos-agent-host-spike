@@ -5,7 +5,7 @@
 //
 // A surface shows a typed document and reports declared button actions.
 // It tells the guest when it opens, closes, or a grant is revoked.
-// It does not send text.
+// A composer sends one UTF-8 text value of at most 1000 bytes.
 
 package elastos:bus@2.0.0;
 
@@ -25,6 +25,7 @@ interface types {
     opened,
     closed,
     pressed(string),
+    text-submitted(tuple<string, string>), // action, text
   }
 }
 interface capabilities {
@@ -53,6 +54,7 @@ interface ui {
     rule,
     image(image),
     button(button),
+    composer(button),
   }
   variant item { spans(list<span>), blocks(list<nested>) }
   variant block {
@@ -64,6 +66,7 @@ interface ui {
     rule,
     image(image),
     button(button),
+    composer(button),
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }

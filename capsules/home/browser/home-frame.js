@@ -6,7 +6,7 @@
 // What each panel last painted, and the picture URLs that paint showed.
 const painted = new WeakMap();
 
-export function paintFrame(root, frame, readImage, press, authorized) {
+export function paintFrame(root, frame, readImage, press, authorized, submit) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
@@ -18,7 +18,13 @@ export function paintFrame(root, frame, readImage, press, authorized) {
   if (last && last.seen === seen && (!last.authorized || last.authorized())) return;
   if (last) for (const url of last.urls) forgetUrl(url);
   const urls = [];
-  const paint = { seen, urls, authorized };
+  const drafts = new Map();
+  const previousDrafts = last?.app === app && (!last.authorized || last.authorized())
+    ? last.drafts : null;
+  const focus = previousDrafts && Array.from(previousDrafts).find(([, draft]) =>
+    draft.editor === doc.activeElement);
+  const selection = focus && [doc.activeElement.selectionStart, doc.activeElement.selectionEnd];
+  const paint = { seen, urls, authorized, app, drafts };
   painted.set(root, paint);
   if (app === "") root.removeAttribute("aria-labelledby");
   const target = app === "" ? root : openRegion(root, doc, app);
@@ -31,10 +37,19 @@ export function paintFrame(root, frame, readImage, press, authorized) {
     press: app && Number.isSafeInteger(revision) && revision > 0 && typeof press === "function"
       ? (action) => press({ app, revision, action })
       : null,
+    submit: app && Number.isSafeInteger(revision) && revision > 0 && typeof submit === "function"
+      ? (action, text) => submit({ app, revision, action, text })
+      : null,
+    drafts, previousDrafts, revision,
     current: () => painted.get(root) === paint && root.dataset.app === app && (!authorized || authorized()),
   };
   for (const block of nodes) {
     target.appendChild(paintBlock(doc, block, read));
+  }
+  const editor = focus && drafts.get(focus[0])?.editor;
+  if (editor && !editor.disabled) {
+    editor.focus({ preventScroll: true });
+    editor.setSelectionRange(...selection);
   }
   if (nodes.length === 0) root.setAttribute("hidden", "");
   else root.removeAttribute("hidden");
@@ -111,6 +126,7 @@ function paintBlock(doc, block, read) {
   }
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
+  if (kind === "composer") return paintComposer(doc, block, read);
   if (kind === "button") {
     const button = spans(doc.createElement("button"), block.spans, doc);
     button.type = "button";
@@ -140,6 +156,76 @@ function paintBlock(doc, block, read) {
     return wrapper;
   }
   return spans(doc.createElement("p"), [], doc);
+}
+
+const maxSubmitBytes = 1000;
+
+function paintComposer(doc, block, read) {
+  const action = block.action;
+  const draft = read.previousDrafts?.get(action) ?? { text: "", pending: false };
+  read.drafts.set(action, draft);
+  const form = box(doc.createElement("form"));
+  const label = spans(doc.createElement("label"), block.spans, doc);
+  const editor = box(doc.createElement("textarea"));
+  editor.maxLength = maxSubmitBytes;
+  editor.value = draft.text;
+  label.appendChild(editor);
+  form.appendChild(label);
+  const button = box(doc.createElement("button"));
+  button.type = "submit";
+  button.textContent = "Send";
+  form.appendChild(button);
+  const status = doc.createElement("span");
+  status.setAttribute("role", "status");
+  form.appendChild(status);
+  const available = block.disabled === false && read.submit && typeof action === "string";
+  const refresh = () => {
+    editor.disabled = !available;
+    editor.readOnly = draft.pending;
+    button.disabled = !available || draft.pending || draft.sent === read.revision;
+    editor.value = draft.text;
+    status.textContent = draft.message || "";
+  };
+  draft.refresh = refresh;
+  draft.editor = editor;
+  refresh();
+  editor.oninput = () => {
+    if (read.current() && !draft.pending) {
+      draft.text = editor.value;
+      draft.message = "";
+      status.textContent = "";
+    }
+  };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (button.disabled || !read.current()) return;
+    const text = editor.value;
+    if (new TextEncoder().encode(text).length > maxSubmitBytes) {
+      draft.message = "Use at most 1,000 UTF-8 bytes.";
+      refresh();
+      return;
+    }
+    draft.text = text;
+    draft.pending = true;
+    draft.message = "";
+    refresh();
+    try {
+      await read.submit(action, text);
+      draft.sent = read.revision;
+      draft.text = "";
+    } catch {
+      draft.message = "Home could not confirm the send. Your draft is still here.";
+    } finally {
+      draft.pending = false;
+      draft.refresh();
+    }
+  };
+  editor.onkeydown = (event) => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    if (event.repeat) event.preventDefault();
+    else return form.onsubmit(event);
+  };
+  return form;
 }
 
 function paintImage(doc, block, read) {
@@ -218,7 +304,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
       if (current !== app || (authorized && !authorized())) return;
-      paintFrame(root, frame, options.readImage, options.press, authorized);
+      paintFrame(root, frame, options.readImage, options.press, authorized, options.submit);
     } catch {
       failures += 1;
       if (failures >= 2) paintFrame(root, { nodes: [] }, options.readImage);
