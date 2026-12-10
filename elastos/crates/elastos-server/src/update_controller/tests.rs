@@ -8436,6 +8436,13 @@ exit 0
     let mut controller = download_progress_controller(&fixture);
     let expected = digest(wrapper);
     let (generation, purpose) = ("a".repeat(32), "legacy rollback test");
+    let error = controller
+        .spawn(&generation, true, true, &digest(b"unrelated"), purpose)
+        .unwrap_err();
+    assert!(error.to_string().contains("digest"), "{error:#}");
+    assert!(controller.child.is_none());
+    assert!(!fixture.data.join("rollback-attempts").exists());
+
     controller
         .spawn(&generation, true, true, &expected, purpose)
         .unwrap();

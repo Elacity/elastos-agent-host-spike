@@ -1,4 +1,8 @@
-//! Keep the verified executable bytes selected until process creation.
+//! Verify executable contents before launch when a signed digest is required.
+//! Linux holds the checked file by descriptor. macOS normally checks a private
+//! copy and uses the installed path for legacy rollback. Neither makes the
+//! checked bytes immutable. A process with the same UID can change the bytes
+//! that exec reads after the digest check.
 
 use anyhow::{Context, Result};
 use sha2::Digest;
@@ -6,8 +10,6 @@ use sha2::Digest;
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
-#[cfg(target_os = "macos")]
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -18,8 +20,6 @@ pub struct VerifiedExecutable {
     /// Shared lock on the private copy. Drop releases it. None on a dev Home.
     #[cfg(target_os = "macos")]
     _copy_lock: Option<File>,
-    #[cfg(target_os = "macos")]
-    held_file: Option<(File, fs::Metadata)>,
     #[cfg(target_os = "macos")]
     _private_dir: Option<tempfile::TempDir>,
     exec_path: PathBuf,
@@ -33,12 +33,6 @@ pub struct VerifiedExecutable {
 impl VerifiedExecutable {
     pub fn prepare(path: &Path, checksum: &str) -> Result<Self> {
         Self::hold(path, Some(checksum), true)
-    }
-
-    /// The retained update controller verifies its running image through procfs.
-    /// Other Runtime starts may require the installed executable identity.
-    pub(crate) fn prepare_controller(path: &Path, checksum: &str) -> Result<Self> {
-        Self::hold_with_policy(path, Some(checksum), true, true)
     }
 
     /// Older releases admit a recovery start only at their installed path.
@@ -56,7 +50,7 @@ impl VerifiedExecutable {
                 .open(&exec_path)?;
             let expected = file.metadata()?;
             anyhow::ensure!(
-                expected.is_file() && expected.mode() & 0o7022 == 0,
+                expected.is_file() && std::os::unix::fs::MetadataExt::mode(&expected) & 0o7022 == 0,
                 "installed executable has unsafe permissions"
             );
             let content_sha256 = sha256_hex(&mut file)?;
@@ -64,11 +58,9 @@ impl VerifiedExecutable {
                 held_matches(checksum, &content_sha256, &mut file)?,
                 "installed executable differs from signed release digest"
             );
-            check_held_path(&exec_path, &file, &expected)?;
             Ok(Self {
                 _copy_lock: None,
                 _private_dir: None,
-                held_file: Some((file, expected)),
                 exec_path,
                 content_sha256,
                 checksum: Some(checksum.to_owned()),
@@ -93,17 +85,6 @@ impl VerifiedExecutable {
     }
 
     fn hold(path: &Path, checksum: Option<&str>, durable_copy: bool) -> Result<Self> {
-        Self::hold_with_policy(path, checksum, durable_copy, false)
-    }
-
-    fn hold_with_policy(
-        path: &Path,
-        checksum: Option<&str>,
-        durable_copy: bool,
-        seal_controller: bool,
-    ) -> Result<Self> {
-        #[cfg(not(target_os = "linux"))]
-        let _ = seal_controller;
         #[cfg(target_os = "macos")]
         if durable_copy {
             reap_dead_exec_copies();
@@ -119,10 +100,6 @@ impl VerifiedExecutable {
             file.metadata()?.is_file(),
             "installed executable is not a regular file"
         );
-        #[cfg(target_os = "linux")]
-        if seal_controller {
-            file = sealed_controller_image(&mut file)?;
-        }
         let content_sha256 = sha256_hex(&mut file)?;
         if let Some(checksum) = checksum {
             anyhow::ensure!(
@@ -155,7 +132,6 @@ impl VerifiedExecutable {
                 return Ok(Self {
                     _copy_lock: None,
                     _private_dir: None,
-                    held_file: None,
                     exec_path: path.to_path_buf(),
                     content_sha256,
                     checksum: None,
@@ -163,15 +139,10 @@ impl VerifiedExecutable {
             }
             let private_dir = tempfile::Builder::new()
                 .prefix(EXEC_COPY_PREFIX)
-                .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir()?;
-            let directory = fs::symlink_metadata(private_dir.path())?;
-            anyhow::ensure!(
-                directory.is_dir()
-                    && directory.uid() == unsafe { libc::geteuid() }
-                    && directory.mode() & 0o7777 == 0o700,
-                "private executable directory has unsafe permissions"
-            );
+            let mut directory_mode = fs::metadata(private_dir.path())?.permissions();
+            directory_mode.set_mode(0o700);
+            fs::set_permissions(private_dir.path(), directory_mode)?;
             // Lock before the byte copy so a crash mid-copy is reaped, and a
             // live copy cannot be reaped.
             let copy_lock = create_exec_copy_lock(private_dir.path())?;
@@ -180,12 +151,9 @@ impl VerifiedExecutable {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&exec_path)?;
             file.seek(SeekFrom::Start(0))?;
             std::io::copy(&mut file, &mut copy)?;
-            copy.set_permissions(fs::Permissions::from_mode(0o500))?;
-            let written = copy.metadata()?;
             // A version probe drops this copy when the check returns. Syncing
             // it here is a second fsync in front of binary activation.
             if durable_copy {
@@ -196,24 +164,16 @@ impl VerifiedExecutable {
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&exec_path)?;
-            let expected = copy.metadata()?;
-            anyhow::ensure!(
-                expected.is_file()
-                    && expected.mode() & 0o7777 == 0o500
-                    && (expected.dev(), expected.ino()) == (written.dev(), written.ino()),
-                "private executable copy changed before verification"
-            );
             anyhow::ensure!(
                 sha256_hex(&mut copy)? == content_sha256,
                 "private executable copy differs from the held executable"
             );
-            check_held_path(&exec_path, &copy, &expected)?;
+            copy.set_permissions(fs::Permissions::from_mode(0o500))?;
             // Age starts when the copy is ready, so a slow copy is not reaped.
             copy_lock.set_modified(std::time::SystemTime::now())?;
             Ok(Self {
                 _copy_lock: Some(copy_lock),
                 _private_dir: Some(private_dir),
-                held_file: Some((copy, expected)),
                 exec_path,
                 content_sha256,
                 checksum: checksum.map(str::to_owned),
@@ -259,7 +219,6 @@ impl VerifiedExecutable {
             use std::ffi::{CString, OsString};
             use std::os::fd::AsRawFd;
             use std::os::unix::ffi::OsStrExt;
-            use std::os::unix::fs::FileExt;
             use std::os::unix::process::CommandExt;
 
             let mut argv = Vec::new();
@@ -297,13 +256,11 @@ impl VerifiedExecutable {
             let mut env_ptrs: Vec<usize> =
                 env.iter().map(|value| value.as_ptr() as usize).collect();
             env_ptrs.push(0);
-            let mut prefix = [0; 2];
-            let script = self.file.read_at(&mut prefix, 0)? == 2 && prefix == *b"#!";
             let fd = self.file.as_raw_fd();
             unsafe {
                 command.pre_exec(move || {
                     // Script interpreters reopen the descriptor after exec.
-                    if script && libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     libc::fexecve(fd, argv_ptrs.as_ptr().cast(), env_ptrs.as_ptr().cast());
@@ -312,47 +269,10 @@ impl VerifiedExecutable {
                 });
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "linux"))]
         {
-            use std::os::fd::AsRawFd;
-            use std::os::unix::{ffi::OsStrExt, process::CommandExt};
-
-            let _ = clear_env;
-            if let Some((file, expected)) = &self.held_file {
-                anyhow::ensure!(
-                    command.get_program() == self.exec_path.as_os_str(),
-                    "launch path differs from verified executable"
-                );
-                let path = std::ffi::CString::new(self.exec_path.as_os_str().as_bytes())?;
-                let file = file.try_clone()?;
-                let expected = expected.clone();
-                let mut digest = [0u8; 32];
-                hex::decode_to_slice(&self.content_sha256, &mut digest)?;
-                unsafe {
-                    command.pre_exec(move || {
-                        check_launch_digest(file.as_raw_fd(), expected.size(), &digest)?;
-                        let mut held = std::mem::MaybeUninit::uninit();
-                        let mut named = std::mem::MaybeUninit::uninit();
-                        if libc::fstat(file.as_raw_fd(), held.as_mut_ptr()) != 0
-                            || libc::lstat(path.as_ptr(), named.as_mut_ptr()) != 0
-                        {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if !stat_matches(&held.assume_init(), &expected)
-                            || !stat_matches(&named.assume_init(), &expected)
-                        {
-                            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
-                        }
-                        // Darwin exec still resolves the path after this hook.
-                        // A same-UID process can rewrite that inode or replace
-                        // the path after the last check and before kernel lookup.
-                        Ok(())
-                    });
-                }
-            }
+            let _ = (command, clear_env);
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = (command, clear_env);
         Ok(())
     }
 
@@ -363,133 +283,6 @@ impl VerifiedExecutable {
     ) -> Result<()> {
         self.attach_std(command.as_std_mut(), clear_env)
     }
-}
-
-#[cfg(target_os = "linux")]
-fn sealed_controller_image(source: &mut File) -> Result<File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::fs::PermissionsExt;
-
-    let fd = unsafe {
-        libc::memfd_create(
-            c"elastos-update-controller".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error()).context("memfd_create for update controller");
-    }
-    let mut image = unsafe { File::from_raw_fd(fd) };
-    std::io::copy(source, &mut image).context("copy update controller into memfd")?;
-    image
-        .set_permissions(std::fs::Permissions::from_mode(0o500))
-        .context("set update controller memfd permissions")?;
-    const SEALS: libc::c_int =
-        libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
-    // Seal before hashing so digest admission observes the final immutable bytes.
-    if unsafe { libc::fcntl(image.as_raw_fd(), libc::F_ADD_SEALS, SEALS) } < 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("F_ADD_SEALS for update controller memfd");
-    }
-    Ok(image)
-}
-
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn sealed_controller_executes_the_checked_bytes_after_a_rewrite() {
-    use std::fs;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("controller");
-    let original = b"#!/bin/sh\nexit 17\n";
-    fs::write(&path, original).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    let inode = fs::metadata(&path).unwrap().ino();
-    let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(original)));
-    let held = VerifiedExecutable::prepare_controller(&path, &checksum).unwrap();
-    let mut command = std::process::Command::new(held.exec_path());
-    held.attach_std(&mut command, false).unwrap();
-    fs::write(&path, b"#!/bin/sh\nexit 23\n").unwrap();
-    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
-    assert_eq!(command.status().unwrap().code(), Some(17));
-    let seals = unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GET_SEALS) };
-    let required = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
-    assert!(seals >= 0);
-    assert_eq!(seals & required, required);
-}
-
-#[cfg(target_os = "macos")]
-fn check_held_path(path: &Path, file: &File, expected: &fs::Metadata) -> Result<()> {
-    fn matches(actual: &fs::Metadata, expected: &fs::Metadata) -> bool {
-        actual.is_file()
-            && actual.nlink() == 1
-            && actual.uid() == expected.uid()
-            && actual.dev() == expected.dev()
-            && actual.ino() == expected.ino()
-            && actual.mode() == expected.mode()
-            && actual.size() == expected.size()
-            && actual.mtime() == expected.mtime()
-            && actual.mtime_nsec() == expected.mtime_nsec()
-            && actual.ctime() == expected.ctime()
-            && actual.ctime_nsec() == expected.ctime_nsec()
-    }
-
-    anyhow::ensure!(
-        expected.nlink() == 1
-            && expected.uid() == unsafe { libc::geteuid() }
-            && matches(&file.metadata()?, expected)
-            && matches(&fs::symlink_metadata(path)?, expected),
-        "verified executable identity changed"
-    );
-    Ok(())
-}
-
-// Called after fork. Use stack buffers and positional reads so the child
-// neither allocates nor changes the parent file description's read offset.
-#[cfg(target_os = "macos")]
-fn check_launch_digest(fd: libc::c_int, size: u64, expected: &[u8; 32]) -> std::io::Result<()> {
-    let mut hash = sha2::Sha256::new();
-    let mut buffer = [0u8; 8192];
-    let mut offset = 0;
-    while offset < size {
-        let len = (size - offset).min(buffer.len() as u64) as usize;
-        let count =
-            unsafe { libc::pread(fd, buffer.as_mut_ptr().cast(), len, offset as libc::off_t) };
-        if count < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(error);
-        }
-        if count == 0 {
-            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
-        }
-        hash.update(&buffer[..count as usize]);
-        offset += count as u64;
-    }
-    let actual: [u8; 32] = hash.finalize().into();
-    if actual != *expected {
-        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
-    }
-    Ok(())
-}
-
-// Called after fork. Compare only the captured metadata and the two stat results.
-#[cfg(target_os = "macos")]
-fn stat_matches(actual: &libc::stat, expected: &fs::Metadata) -> bool {
-    actual.st_nlink == 1
-        && actual.st_uid == expected.uid()
-        && actual.st_dev as u64 == expected.dev()
-        && actual.st_ino == expected.ino()
-        && u32::from(actual.st_mode) == expected.mode()
-        && actual.st_size as u64 == expected.size()
-        && actual.st_mtime == expected.mtime()
-        && actual.st_mtime_nsec == expected.mtime_nsec()
-        && actual.st_ctime == expected.ctime()
-        && actual.st_ctime_nsec == expected.ctime_nsec()
 }
 
 fn held_matches(checksum: &str, held_sha256: &str, file: &mut File) -> Result<bool> {
@@ -632,69 +425,6 @@ mod tests {
     }
 
     #[test]
-    fn checked_launch_refuses_a_mode_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("runtime");
-        fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        let checksum = format!(
-            "sha256:{}",
-            sha256_hex(&mut File::open(&path).unwrap()).unwrap()
-        );
-        for prepare in [
-            VerifiedExecutable::prepare,
-            VerifiedExecutable::prepare_in_place,
-        ] {
-            let held = prepare(&path, &checksum).unwrap();
-            let mut command = std::process::Command::new(held.exec_path());
-            held.attach_std(&mut command, false).unwrap();
-            assert!(command.status().unwrap().success());
-            fs::set_permissions(held.exec_path(), fs::Permissions::from_mode(0o700)).unwrap();
-            assert_eq!(
-                command.status().unwrap_err().raw_os_error(),
-                Some(libc::EACCES)
-            );
-        }
-    }
-
-    #[test]
-    fn launch_digest_recheck_rejects_changed_contents() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::FileExt;
-
-        let file = tempfile::tempfile().unwrap();
-        file.write_at(b"first", 0).unwrap();
-        let digest: [u8; 32] = sha2::Sha256::digest(b"first").into();
-        check_launch_digest(file.as_raw_fd(), 5, &digest).unwrap();
-        file.write_at(b"later", 0).unwrap();
-        assert_eq!(
-            check_launch_digest(file.as_raw_fd(), 5, &digest)
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::EACCES)
-        );
-    }
-
-    #[test]
-    fn checked_rollback_refuses_an_edit_after_preparation() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("runtime");
-        let original = b"#!/bin/sh\n# first\nexit 0\n";
-        fs::write(&path, original).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(original)));
-        let held = VerifiedExecutable::prepare_in_place(&path, &checksum).unwrap();
-        let mut command = std::process::Command::new(held.exec_path());
-        held.attach_std(&mut command, false).unwrap();
-        assert!(command.status().unwrap().success());
-        fs::write(&path, b"#!/bin/sh\n# later\nexit 0\n").unwrap();
-        assert_eq!(
-            command.status().unwrap_err().raw_os_error(),
-            Some(libc::EACCES)
-        );
-    }
-
-    #[test]
     fn dev_unchecked_start_execs_the_source_path() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("elastos");
@@ -716,33 +446,6 @@ mod tests {
         assert!(private_exec_dir(&exe).is_none());
         assert!(private_exec_dir(&std::env::current_exe().unwrap()).is_none());
         let _ = fs::remove_dir_all(&path);
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod linux_tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn native_exec_closes_the_held_fd_but_shebang_exec_keeps_working() {
-        let shell = std::fs::canonicalize("/bin/sh").unwrap();
-        let held = VerifiedExecutable::unchecked(&shell).unwrap();
-        // Preserve the applet name on systems where /bin/sh is BusyBox.
-        let mut command = std::process::Command::new("/bin/sh");
-        command.args(["-c", "test ! -e \"$1\"", "sh"]);
-        command.arg(held.exec_path());
-        held.attach_std(&mut command, false).unwrap();
-        assert!(command.status().unwrap().success());
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("runtime");
-        std::fs::write(&path, b"#!/bin/sh\nexit 42\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let held = VerifiedExecutable::unchecked(&path).unwrap();
-        let mut command = std::process::Command::new(held.exec_path());
-        held.attach_std(&mut command, false).unwrap();
-        assert_eq!(command.status().unwrap().code(), Some(42));
     }
 }
 

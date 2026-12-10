@@ -443,6 +443,19 @@ with the URL built from the gateway the Home was installed from and quoted as
 one shell word. Older updaters (alpha.15 and earlier) say the publisher's signed
 release is not valid for this Home.
 
+## Verified executable starts
+
+Before a verified start, Runtime checks the executable bytes against the
+expected digest. Linux executes the open file. macOS checks a private copy
+before executing it. For recovery of an older macOS release, Runtime checks
+and uses the installed executable so the older release sees its installed
+path and mode.
+
+The digest check confirms the bytes that Runtime read. It does not make
+those bytes immutable. On Linux and macOS, another process with the same UID
+can change the bytes that exec reads after the check. Verified starts do not
+provide isolation from other processes that run under the same UID.
+
 ## Withdraw a bad release
 
 A published release cannot be taken back: Homes refuse a lower version unless

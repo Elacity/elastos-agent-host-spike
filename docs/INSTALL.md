@@ -358,18 +358,6 @@ How releases get to the seed is in
 
 ### Undo an update
 
-On Linux, Runtime starts the retained update controller from a sealed memory
-file that matches the signed digest. The handoff stops if Linux cannot create,
-seal, or execute this file.
-
-On macOS, Runtime checks the executable digest and file identity again just
-before launch. For a checked start, Runtime normally uses a private directory.
-For rollback, Runtime keeps the installed path and mode so older releases can
-start. The final launch still opens the executable by path. A process with the
-same user ID can rewrite that file or replace what the path names after the
-last check and before the kernel opens it. The final launch can then use
-different bytes.
-
 Use Undo if an update causes a problem and you need the previous release. Undo
 is in the terminal only. Before an update, run `elastos source show` and save
 the full `Head CID:` value. That command shows the current head; after the

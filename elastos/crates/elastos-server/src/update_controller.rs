@@ -199,7 +199,7 @@ fn exec_controller(controller: &Path, receipt: &Path, lease: &FileLock) -> anyho
             record.controller == controller,
             "Controller path differs from receipt"
         );
-        crate::setup::verified_executable::VerifiedExecutable::prepare_controller(
+        crate::setup::verified_executable::VerifiedExecutable::prepare(
             controller,
             &format!("sha256:{}", record.controller_sha256),
         )
@@ -237,14 +237,7 @@ fn exec_controller(controller: &Path, receipt: &Path, lease: &FileLock) -> anyho
     unsafe {
         libc::close(inherited);
     }
-    #[cfg(target_os = "linux")]
-    {
-        anyhow::Error::new(error).context("fexecve of sealed update controller memfd failed")
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        error.into()
-    }
+    error.into()
 }
 
 #[cfg(all(test, unix))]
@@ -2089,13 +2082,9 @@ fn admit_release_digest(signed: &[u8], source: &TrustedSource) -> Result<String>
 
 fn validate_receipt(receipt: &Receipt) -> Result<()> {
     validate_retained_receipt(receipt)?;
-    // Opening procfs reads the running image even when its link target is a memfd name.
-    #[cfg(target_os = "linux")]
-    let executing = PathBuf::from("/proc/self/exe");
-    #[cfg(not(target_os = "linux"))]
-    let executing = std::env::current_exe()?;
     anyhow::ensure!(
-        crate::runtime_control::sha256_file(&executing)? == receipt.controller_sha256,
+        crate::runtime_control::sha256_file(&std::env::current_exe()?)?
+            == receipt.controller_sha256,
         "Controller process differs from its signed receipt."
     );
     Ok(())
