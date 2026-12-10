@@ -890,6 +890,10 @@ jobs:
           # Ubuntu's documented per-boot setting enables the full confined suite.
           # https://documentation.ubuntu.com/release-notes/24.04/
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: exercise plain provider confinement
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          bash scripts/plain-provider-fence-tests.sh
       - name: cargo test
         working-directory: elastos
         env:
@@ -2064,6 +2068,11 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "3"
         run: bash scripts/helper-fence-rows.sh
+      - name: exercise plain provider confinement
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/fence-localhost-provider
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target/fence-localhost-provider/build
+        run: bash scripts/plain-provider-fence-tests.sh
       - name: reserve hosted Mac build and fixture capacity
         timeout-minutes: 10
         run: python3 scripts/update-hop-compare.py prepare-ci-disk
@@ -2679,6 +2688,10 @@ jobs:
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl
+      - name: exercise plain provider confinement with musl binaries
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          bash scripts/plain-provider-fence-tests.sh x86_64-unknown-linux-musl
       - name: report Rust compile memory after every compile
         if: always() && env.CI_COMPILE_CGROUP != ''
         run: |
@@ -2731,6 +2744,10 @@ jobs:
         # test; only the compile time is allowed for.
         timeout-minutes: 45
         run: bash scripts/musl-helper-fence.sh aarch64-unknown-linux-musl
+      - name: exercise plain provider confinement with musl binaries
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          bash scripts/plain-provider-fence-tests.sh aarch64-unknown-linux-musl
 
   # The one check that sums up the run, for branch protection to require: it fails
   # unless every job succeeded or was skipped by its own guard for a reason pinned

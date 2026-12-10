@@ -1859,37 +1859,43 @@ async fn setup_server_infrastructure_impl(
         }
     }
 
-    match binaries::resolve_verified_native_provider_binary("webspace-provider") {
-        Ok(Some(path)) => {
-            let webspace_config = provider::BridgeProviderConfig {
-                base_path: data_dir.to_string_lossy().to_string(),
-                read_only: false,
-                ..Default::default()
-            };
-            match provider::ProviderBridge::spawn_webspace(&path, webspace_config).await {
-                Ok(bridge) => {
-                    let provider: Arc<dyn provider::Provider> = Arc::new(
-                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "webspace"),
-                    );
-                    claims::register_builtin(&provider_registry, "webspace", provider)
-                        .await
-                        .expect("built-in provider claim");
-                    tracing::info!("webspace-provider capsule from {}", path.display());
+    if elastos_server::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
+        tracing::info!(
+            "webspace-provider stays stopped while a refused prepare left ElastOS unmade"
+        );
+    } else {
+        match binaries::resolve_verified_native_provider_binary("webspace-provider") {
+            Ok(Some(path)) => {
+                let webspace_config = provider::BridgeProviderConfig {
+                    base_path: data_dir.to_string_lossy().to_string(),
+                    read_only: false,
+                    ..Default::default()
+                };
+                match provider::ProviderBridge::spawn_webspace(&path, webspace_config).await {
+                    Ok(bridge) => {
+                        let provider: Arc<dyn provider::Provider> = Arc::new(
+                            provider::CapsuleProvider::with_scheme(Arc::new(bridge), "webspace"),
+                        );
+                        claims::register_builtin(&provider_registry, "webspace", provider)
+                            .await
+                            .expect("built-in provider claim");
+                        tracing::info!("webspace-provider capsule from {}", path.display());
+                    }
+                    Err(e) => tracing::warn!("Failed to spawn webspace-provider: {}", e),
                 }
-                Err(e) => tracing::warn!("Failed to spawn webspace-provider: {}", e),
             }
+            Ok(None) => {
+                report_missing_home_provider(
+                    &data_dir,
+                    "webspace-provider",
+                    "WebSpace roots will fail closed",
+                );
+            }
+            Err(e) => tracing::warn!(
+                "Skipping webspace-provider due to verification failure: {}",
+                e
+            ),
         }
-        Ok(None) => {
-            report_missing_home_provider(
-                &data_dir,
-                "webspace-provider",
-                "WebSpace roots will fail closed",
-            );
-        }
-        Err(e) => tracing::warn!(
-            "Skipping webspace-provider due to verification failure: {}",
-            e
-        ),
     }
 
     if elastos_server::protected_content_runtime::protected_content_enabled(&data_dir) {
@@ -16268,6 +16274,7 @@ fn main() {
         for (name, provides) in [
             ("localhost-provider", "localhost://*"),
             ("object-provider", "elastos://object/*"),
+            ("webspace-provider", "localhost://WebSpaces/*"),
         ] {
             let source = scratch.path().join(format!("{name}.rs"));
             fs::write(
@@ -16327,7 +16334,7 @@ fn main() {
             serde_json::to_vec(&serde_json::json!({
                 "external": external,
                 "capsules": {},
-                "profiles": {"home": {"components": ["localhost-provider", "object-provider"]}},
+                "profiles": {"home": {"components": ["localhost-provider", "object-provider", "webspace-provider"]}},
             }))
             .unwrap(),
         )
@@ -16429,6 +16436,12 @@ fn main() {
         );
         assert!(
             log.contains(
+                "webspace-provider stays stopped while a refused prepare left ElastOS unmade"
+            ),
+            "webspace-provider was not skipped: {log}"
+        );
+        assert!(
+            log.contains(
                 "published CID reconcile stays stopped while a refused prepare left ElastOS unmade"
             ),
             "published CID reconcile was not skipped: {log}"
@@ -16460,6 +16473,12 @@ fn main() {
                 .expect("object admission")
                 .is_some(),
             "object-provider was not admitted, so a missing skip would not create ElastOS"
+        );
+        assert!(
+            elastos_server::binaries::resolve_verified_native_provider_binary("webspace-provider")
+                .expect("WebSpace binary verification")
+                .is_some(),
+            "The startup guard test requires a verified WebSpace binary"
         );
         let mut infrastructure =
             setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)

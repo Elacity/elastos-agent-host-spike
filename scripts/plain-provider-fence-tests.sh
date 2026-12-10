@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Exercise actual plain providers under the native fence.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+build_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+umask 0002
+fixture="$(mktemp -d "$build_root/plain-provider-fence.XXXXXXXX")"
+trap 'rm -rf -- "$fixture"' EXIT
+target_args=(--release)
+binary_dir="$fixture/release"
+if [ "$#" -gt 0 ]; then
+  target_args+=(--target "$1")
+  binary_dir="$fixture/$1/release"
+fi
+
+for name in net-provider protected-content-decrypt-provider webspace-provider; do
+  (
+    cd "$root/capsules/$name"
+    CARGO_TARGET_DIR="$fixture" CARGO_BUILD_BUILD_DIR="$fixture/build" \
+      cargo build --locked --bin "$name" "${target_args[@]}"
+  )
+  test -x "$binary_dir/$name"
+done
+
+cd "$root/elastos"
+cargo test --locked -p elastos-provider-fence --features test-hooks webspace_
+export ELASTOS_TEST_NATIVE_PROVIDER_BIN_DIR="$binary_dir"
+export ELASTOS_REQUIRE_NATIVE_PROVIDER_JOURNEYS=1
+# The probes measure the native fence. In the musl lane, the real binaries
+# above exercise the release libc's syscalls while the test harness stays native.
+cargo test --locked -p elastos-runtime --lib -- \
+  stdio_provider_plans_confine_the_native_child \
+  webspace_provider_plan_confines_the_native_child \
+  real_stdio_and_webspace_provider_journeys | tee "$fixture/journeys.log"
+grep -Eq '^test result: ok\. 3 passed; 0 failed;' "$fixture/journeys.log"

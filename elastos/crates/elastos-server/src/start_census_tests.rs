@@ -370,7 +370,7 @@ fn places() -> Vec<Place> {
             "setup_server_infrastructure_impl",
             webspace_spawn.clone(),
             1,
-            "WebSpace: private state directory and protocol pipes",
+            "WebSpace: prepare guard, private state directory and protocol pipes",
         ),
         place(
             "elastos-server/src/server_infra.rs",

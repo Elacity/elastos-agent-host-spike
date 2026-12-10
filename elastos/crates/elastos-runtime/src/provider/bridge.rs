@@ -3540,6 +3540,7 @@ mod tests {
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __APPLE__
 extern int sandbox_check(int, const char *, int, ...);
@@ -3599,13 +3600,22 @@ int main(void) {
                     "    int fd = socket",
                     &format!(
                         "    if (!strstr(request, {canonical_home:?})) return 88;\n\
-                         FILE *table = fopen({tmp:?}, \"w\");\n\
+                         #ifdef __linux__\n\
+                         if (mkdir({storage:?}, 0777) != -1 || errno != EEXIST) return 89;\n\
+                         if (mkdirat(AT_FDCWD, {storage:?}, 0777) != -1 || errno != EEXIST) return 91;\n\
+                         if (mkdir({denied_dir:?}, 0700) != -1 || errno != EACCES) return 90;\n\
+                         #endif\n\
+                         FILE *table = fopen({table:?}, \"w\");\n\
+                         if (!table || fputs(\"old\", table) < 0 || fclose(table)) return 92;\n\
+                         table = fopen({tmp:?}, \"w\");\n\
                          if (!table || fputs(\"[]\", table) < 0 || fclose(table)) return 84;\n\
                          if (rename({tmp:?}, {table:?})) return 85;\n\
                          table = fopen({table:?}, \"r\");\n\
                          if (!table || fgetc(table) != '[' || fclose(table)) return 86;\n\
                          int fd = socket",
                         canonical_home = format!("\"base_path\":\"{}\"", root.display()),
+                        storage = storage.to_str().unwrap(),
+                        denied_dir = storage.join("denied-dir").to_str().unwrap(),
                         tmp = tmp.to_str().unwrap(),
                         table = table.to_str().unwrap(),
                     ),
@@ -3668,6 +3678,10 @@ int main(void) {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
         let Some(bin_dir) = std::env::var_os("ELASTOS_TEST_NATIVE_PROVIDER_BIN_DIR") else {
+            assert!(
+                std::env::var_os("ELASTOS_REQUIRE_NATIVE_PROVIDER_JOURNEYS").is_none(),
+                "native provider journeys require ELASTOS_TEST_NATIVE_PROVIDER_BIN_DIR"
+            );
             eprintln!("native provider journeys require ELASTOS_TEST_NATIVE_PROVIDER_BIN_DIR");
             return;
         };
@@ -3729,9 +3743,20 @@ int main(void) {
         assert_eq!(reply["status"], "ok", "{reply}");
         assert_eq!(reply["data"]["mount"]["moniker"], "FenceFixture", "{reply}");
 
+        #[cfg(target_os = "linux")]
+        let legacy_root = {
+            let root = shared.join("SystemServices/WebSpaces");
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o775)).unwrap();
+            root
+        };
         let bridge = ProviderBridge::spawn_webspace(&binary, config)
             .await
             .unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            legacy_root.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         let reply = bridge.send_raw(&json!({"op": "mounts"})).await.unwrap();
         bridge.shutdown().await.unwrap();
         assert_eq!(reply["status"], "ok", "{reply}");

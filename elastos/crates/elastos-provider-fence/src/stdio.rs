@@ -140,15 +140,22 @@ impl WebSpaceRoot {
             }
             directory = unsafe { File::from_raw_fd(fd) };
             let metadata = directory.metadata()?;
-            // Landlock grants the pinned inode, not a mutable name. The
-            // private leaf and path-based Seatbelt ancestors reject group writes.
-            let forbidden = if !private && cfg!(target_os = "linux") {
+            // Landlock uses this inode. Check ownership and reject world
+            // writes. Seatbelt uses paths, so it also rejects group writes.
+            let forbidden = if cfg!(target_os = "linux") {
                 0o002
             } else {
                 0o022
             };
             if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & forbidden != 0 {
                 return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            if cfg!(target_os = "linux") && private && metadata.mode() & 0o7777 != 0o700 {
+                // Older Homes created this leaf with the user's umask.
+                if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                directory.sync_all()?;
             }
         }
         Ok(Self {
@@ -197,6 +204,22 @@ mod tests {
         assert!(!home.0.join("ElastOS").exists());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn webspace_tightens_the_legacy_leaf_in_place() {
+        let home = TestHome::new();
+        let root = WebSpaceRoot::open(&home.0).unwrap();
+        let leaf = home.0.join("ElastOS/SystemServices/WebSpaces");
+        let table = leaf.join("mounts.json");
+        std::fs::write(&table, b"[]").unwrap();
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o2775)).unwrap();
+        let upgraded = WebSpaceRoot::open(&home.0).unwrap();
+        let metadata = upgraded.directory.metadata().unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+        assert_eq!(metadata.ino(), root.directory.metadata().unwrap().ino());
+        assert_eq!(std::fs::read(table).unwrap(), b"[]");
+    }
+
     #[test]
     fn webspace_keeps_shared_parent_modes_and_creates_private_leaf() {
         let home = TestHome::new();
@@ -219,7 +242,12 @@ mod tests {
             _root.directory.metadata().unwrap().ino(),
             leaf.metadata().unwrap().ino()
         );
-        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let forbidden_mode = if cfg!(target_os = "linux") {
+            0o777
+        } else {
+            0o770
+        };
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(forbidden_mode)).unwrap();
         assert!(WebSpaceRoot::open(&home.0).is_err());
     }
 }
