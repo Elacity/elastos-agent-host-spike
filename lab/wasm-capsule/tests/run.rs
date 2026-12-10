@@ -414,6 +414,32 @@ fn work_root_must_be_absolute_and_canonical() {
     assert_eq!(names(&base), ["link", "marking", "real"]);
 }
 
+/// Keep the fixture's files alive until the runner has reaped its child,
+/// including when the test panics before it can release the stand-in.
+struct PrivateRun {
+    cancel: CancelHandle,
+    runner: Option<std::thread::JoinHandle<Result<EngineRun, Refusal>>>,
+}
+
+impl PrivateRun {
+    fn finish(mut self) -> Result<EngineRun, Refusal> {
+        self.runner
+            .take()
+            .unwrap()
+            .join()
+            .expect("the runner thread panicked")
+    }
+}
+
+impl Drop for PrivateRun {
+    fn drop(&mut self) {
+        if let Some(runner) = self.runner.take() {
+            self.cancel.cancel();
+            let _ = runner.join();
+        }
+    }
+}
+
 /// Permission bits of `run_dir` (`0o777` mask) once it exists. `runner` is the
 /// engine thread: the runner deletes the folder when that thread's engine
 /// exits, so a thread that has already finished has nothing left to read.
@@ -455,7 +481,7 @@ fn run_directory_is_private_and_new() {
              while [ ! -f '{path}' ]; do\n\
              /bin/sleep 0.05\n\
              done\n\
-             cat \"$module\"\n",
+             exec cat \"$module\"\n",
             header = MODULE_ARGUMENT,
             path = release.display(),
         ),
@@ -468,25 +494,26 @@ fn run_directory_is_private_and_new() {
     // removed) and makes a new one, private too; each leaves the root empty.
     for run in ["first", "second"] {
         let _ = fs::remove_file(&release);
-        let handle = {
+        let fixture_run = {
             let value = value.clone();
             let cat = cat.clone();
             let root = root.clone();
-            std::thread::spawn(move || {
-                run_engine(&value, Engine::Wasmtime, &cat, &root, &TEST_CONTROL)
-            })
+            let control = RunControl::new(TEST_BUDGET);
+            PrivateRun {
+                cancel: control.cancel_handle(),
+                runner: Some(std::thread::spawn(move || {
+                    run_engine(&value, Engine::Wasmtime, &cat, &root, &control)
+                })),
+            }
         };
-        let mode = run_folder_mode(&root.join("wasmtime"), &handle);
+        let mode = run_folder_mode(&root.join("wasmtime"), fixture_run.runner.as_ref().unwrap());
         fs::write(&release, b"go").expect("release the engine");
+        let result = fixture_run.finish();
         assert_eq!(
             mode, 0o700,
             "{run} run: the run folder mode is {mode:#o}, not 0o700"
         );
-        assert_eq!(
-            ran(handle.join().expect("the runner thread panicked")),
-            MODULE,
-            "{run} run"
-        );
+        assert_eq!(ran(result), MODULE, "{run} run");
         assert!(
             names(&root).is_empty(),
             "{run} run: the run folder was left"
@@ -948,21 +975,29 @@ fn run_engine_removes_its_run_folder_after_every_outcome() {
     }
 }
 
-/// `refusal` is a failed removal at `path`: the runner's removal reason and
-/// its own sentence, not an operating-system error number or text.
-fn assert_removal_refused(refusal: &Refusal, path: &Path, engine_kind: Engine) {
-    assert!(
-        matches!(refusal.reason, Reason::RunDirNotRemoved(_)),
-        "{engine_kind}: not the removal reason: {refusal}"
-    );
+/// Check the OS cause and how the refusal presents it without pinning
+/// an errno number or the operating system's wording.
+fn assert_removal_refused(
+    refusal: &Refusal,
+    path: &Path,
+    engine_kind: Engine,
+    expected_kinds: &[io::ErrorKind],
+) {
+    let Reason::RunDirNotRemoved(error) = &refusal.reason else {
+        panic!("{engine_kind}: not the removal reason: {refusal}");
+    };
     assert_eq!(refusal.path, path, "{engine_kind}");
-    let prefix = format!(
-        "{}: the run folder cannot be removed after the engine exited:",
-        path.display()
-    );
     assert!(
-        refusal.to_string().starts_with(&prefix),
-        "{engine_kind}: {refusal}"
+        error.raw_os_error().is_some() && expected_kinds.contains(&error.kind()),
+        "{engine_kind}: expected an OS error of kind {expected_kinds:?}, got {error:?}"
+    );
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "{}: the run folder cannot be removed after the engine exited: {error}",
+            path.display()
+        ),
+        "{engine_kind}"
     );
 }
 
@@ -1005,7 +1040,12 @@ fn run_folder_that_cannot_be_removed_is_refused() {
             &root,
             &TEST_CONTROL,
         ));
-        assert_removal_refused(&refusal, &run_dir, engine_kind);
+        assert_removal_refused(
+            &refusal,
+            &run_dir,
+            engine_kind,
+            &[io::ErrorKind::DirectoryNotEmpty],
+        );
         assert_eq!(
             names(&run_dir),
             ["extra"],
@@ -1023,7 +1063,12 @@ fn run_folder_that_cannot_be_removed_is_refused() {
             &root,
             &TEST_CONTROL,
         ));
-        assert_removal_refused(&refusal, &module, engine_kind);
+        assert_removal_refused(
+            &refusal,
+            &module,
+            engine_kind,
+            &[io::ErrorKind::IsADirectory, io::ErrorKind::PermissionDenied],
+        );
         assert!(
             module.is_dir() && names(&module).is_empty(),
             "{engine_kind}: the folder at the module file's path was not left as it was"
