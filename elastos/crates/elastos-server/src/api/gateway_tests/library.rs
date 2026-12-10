@@ -15105,6 +15105,8 @@ mod route_17_two_person_purchases {
         (open, crate::test_clock::reads(), first, release)
     }
 
+    /// Availability clamps a backward reading. Release uses a live reading
+    /// after the Wallet preamble; the in-process viewer test covers its clamp.
     #[tokio::test]
     async fn route_17_open_never_uses_a_reading_behind_its_own() {
         let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
