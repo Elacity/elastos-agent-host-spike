@@ -62,11 +62,15 @@ pub fn registration_sites() -> Vec<Site> {
     // earlier provider by identity. The sync folds it into the claim guard's
     // owner-checked register, so any caller of it that comes back shows here.
     let unheld = join(&["register_unheld_", "replacing"]);
+    // ProviderRegistry::transfer moves a scheme to a new owner. The same
+    // registry-receiver guard as `register` counts it. Seal staging uses
+    // another method of this name.
+    let handoff = join(&["trans", "fer"]);
     let mut counts: BTreeMap<(String, String, String), u32> = BTreeMap::new();
     for (file, source) in production_sources() {
         let blank = blank_source(&source);
         let fns = production_fns(&blank);
-        for method in [&register, &sub, &runtime, &unheld] {
+        for method in [&register, &sub, &runtime, &unheld, &handoff] {
             for (function, _) in method_calls(&blank, &fns, method, true) {
                 *counts
                     .entry((file.clone(), function, method.clone()))
@@ -80,37 +84,171 @@ pub fn registration_sites() -> Vec<Site> {
         .collect()
 }
 
+/// Methods on `ProviderRegistry` that change which owner holds a scheme.
+const SCHEME_MUTATION_METHODS: &[&str] = &["register", "unregister", "transfer"];
+
 /// Every raw scheme mutation call in server production, including receiver aliases.
+///
+/// `unregister` and `transfer` calls through `provider_claims` or `claims` are
+/// the owner guard, so they are not raw sites. `transfer` counts a registry
+/// receiver or the three-argument handoff. A seal-staging transfer takes the
+/// registry and one value, and is not a scheme-owner change.
 pub fn scheme_mutation_sites() -> Vec<Site> {
     let mut counts = BTreeMap::new();
     for (file, source) in production_sources()
         .into_iter()
         .filter(|(file, _)| file.contains("/elastos-server/"))
     {
-        let blank = blank_source(&source);
-        let fns = production_fns(&blank);
-        for method in ["register", "unregister"] {
-            for (function, at) in method_calls(&blank, &fns, method, false) {
-                let before = skip_ws_back(&blank, at);
-                let policy_call = before >= 2
-                    && &blank.as_bytes()[before - 2..before] == b"::"
-                    && matches!(
-                        receiver_ident(&blank, before - 2).as_deref(),
-                        Some("claims" | "provider_claims")
-                    );
-                if method == "unregister" && policy_call {
-                    continue;
-                }
-                *counts
-                    .entry((file.clone(), function, method.to_string()))
-                    .or_insert(0) += 1;
-            }
-        }
+        count_scheme_mutations(&file, &source, &mut counts);
     }
     counts
         .into_iter()
         .map(|((file, function, method), count)| Site::new(&file, &function, &method, count))
         .collect()
+}
+
+fn count_scheme_mutations(
+    file: &str,
+    source: &str,
+    counts: &mut BTreeMap<(String, String, String), u32>,
+) {
+    let blank = blank_source(source);
+    let fns = production_fns(&blank);
+    for method in SCHEME_MUTATION_METHODS {
+        for (function, at) in method_calls(&blank, &fns, method, false) {
+            let before = skip_ws_back(&blank, at);
+            let policy_call = before >= 2
+                && &blank.as_bytes()[before - 2..before] == b"::"
+                && matches!(
+                    receiver_ident(&blank, before - 2).as_deref(),
+                    Some("claims" | "provider_claims")
+                );
+            if matches!(*method, "unregister" | "transfer") && policy_call {
+                continue;
+            }
+            if *method == "transfer" && !scheme_transfer_call(&blank, at) {
+                continue;
+            }
+            *counts
+                .entry((file.to_string(), function, (*method).to_string()))
+                .or_insert(0) += 1;
+        }
+    }
+}
+
+fn scheme_transfer_call(blank: &str, name_at: usize) -> bool {
+    if registry_method(blank, name_at, "transfer") {
+        return true;
+    }
+    call_arg_count(blank, name_at + "transfer".len()) == Some(3)
+}
+
+/// Public `ProviderRegistry` methods whose body changes a scheme owner.
+/// A new one is invisible to the call census until its name is scanned.
+fn registry_scheme_mutation_methods() -> Vec<String> {
+    let source = server_file("elastos/crates/elastos-runtime/src/provider/registry.rs");
+    let blank = blank_source(&source);
+    let fns = production_fns(&blank);
+    let mut reached: Vec<String> = fns
+        .iter()
+        .filter(|item| {
+            !item.test_item && writes_scheme_owner(&blank[item.body_start..item.body_end])
+        })
+        .map(|item| item.name.clone())
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for item in &fns {
+            if item.test_item || reached.iter().any(|name| name == &item.name) {
+                continue;
+            }
+            let body = &blank[item.body_start..item.body_end];
+            if reached.iter().any(|name| body_calls(body, name)) {
+                reached.push(item.name.clone());
+                changed = true;
+            }
+        }
+    }
+    let mut public: Vec<String> = fns
+        .iter()
+        .filter(|item| {
+            reached.iter().any(|name| name == &item.name)
+                && is_externally_public(&blank, item.keyword_at)
+        })
+        .map(|item| item.name.clone())
+        .collect();
+    public.sort();
+    public.dedup();
+    public
+}
+
+fn writes_scheme_owner(body: &str) -> bool {
+    contains_bounded(body, "providers.insert") || contains_bounded(body, "providers.remove")
+}
+
+fn contains_bounded(body: &str, needle: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut from = 0usize;
+    while let Some(found) = body[from..].find(needle) {
+        let at = from + found;
+        if at == 0 || !is_ident_char(bytes[at - 1]) {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
+fn body_calls(body: &str, name: &str) -> bool {
+    let bytes = body.as_bytes();
+    let needle = name.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && (i + needle.len() == bytes.len() || !is_ident_char(bytes[i + needle.len()]))
+            && is_call(body, i + needle.len())
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_externally_public(blank: &str, keyword_at: usize) -> bool {
+    let mut cursor = keyword_at;
+    let mut public = false;
+    loop {
+        let end = skip_ws_back(blank, cursor);
+        if end == 0 {
+            break;
+        }
+        if blank.as_bytes()[end - 1] == b')' {
+            let Some(open) = match_backward(blank, end - 1, b'(', b')') else {
+                break;
+            };
+            if ident_ending(blank, skip_ws_back(blank, open)) == Some("pub") {
+                return false;
+            }
+            break;
+        }
+        let Some(ident) = ident_ending(blank, end) else {
+            break;
+        };
+        if ident == "pub" {
+            public = true;
+            cursor = end - ident.len();
+            continue;
+        }
+        if matches!(ident, "async" | "unsafe" | "const") {
+            cursor = end - ident.len();
+            continue;
+        }
+        break;
+    }
+    public
 }
 
 pub fn provides_readers() -> Vec<Site> {
@@ -523,10 +661,11 @@ fn field_calls(
 }
 
 fn registry_method(blank: &str, name_at: usize, method: &str) -> bool {
-    if method != "register" && !method.starts_with("register") {
+    let owner_mutation = matches!(method, "register" | "transfer");
+    if !owner_mutation && !method.starts_with("register") {
         return false;
     }
-    if method != "register" {
+    if !owner_mutation {
         return true;
     }
     let before = skip_ws_back(blank, name_at);
@@ -552,6 +691,45 @@ fn enclosing(fns: &[Item], at: usize) -> Option<&Item> {
     } else {
         Some(innermost)
     }
+}
+
+fn call_arg_count(blank: &str, name_end: usize) -> Option<usize> {
+    let open = skip_ws(blank, name_end);
+    let bytes = blank.as_bytes();
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut args = 0usize;
+    let mut occupied = false;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > 1 {
+                    occupied = true;
+                }
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if occupied {
+                        args += 1;
+                    }
+                    return Some(args);
+                }
+            }
+            b',' if depth == 1 => {
+                args += 1;
+                occupied = false;
+            }
+            byte if depth == 1 && !byte.is_ascii_whitespace() => occupied = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn last_argument(blank: &str, name_end: usize) -> String {
@@ -1288,5 +1466,59 @@ mod scanner_rules {
         let mut names: Vec<_> = calls.iter().map(|(name, _)| name.as_str()).collect();
         names.sort();
         assert_eq!(names, ["inner", "outer"]);
+    }
+
+    #[test]
+    fn a_new_transfer_call_is_a_scheme_mutation_site() {
+        let source = r#"
+            fn guarded(registry: &ProviderRegistry) {
+                registry.transfer(from, to, provider);
+            }
+            fn alias(reg: &ProviderRegistry) {
+                reg.transfer(from, to, provider);
+            }
+            fn explicit(registry: &ProviderRegistry) {
+                ProviderRegistry::transfer(registry, from, to, provider);
+            }
+            fn through_the_guard(registry: &ProviderRegistry) {
+                provider_claims::transfer(from, to, provider);
+                claims::transfer(from, to, provider);
+            }
+            fn seal(staging: &Staging, registry: &ProviderRegistry) {
+                staging.transfer(registry, value);
+            }
+        "#;
+        let mut counts = BTreeMap::new();
+        count_scheme_mutations(
+            "elastos/crates/elastos-server/src/sample.rs",
+            source,
+            &mut counts,
+        );
+        let sites: Vec<_> = counts
+            .iter()
+            .map(|((_, function, method), count)| (function.as_str(), method.as_str(), *count))
+            .collect();
+        assert_eq!(
+            sites,
+            [
+                ("alias", "transfer", 1),
+                ("explicit", "transfer", 1),
+                ("guarded", "transfer", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_registry_owner_mutation_is_in_the_scheme_census() {
+        let found = registry_scheme_mutation_methods();
+        let mut scanned: Vec<String> = SCHEME_MUTATION_METHODS
+            .iter()
+            .map(|method| (*method).to_string())
+            .collect();
+        scanned.sort();
+        assert_eq!(
+            found, scanned,
+            "a registry method that changes a scheme owner needs a census method"
+        );
     }
 }

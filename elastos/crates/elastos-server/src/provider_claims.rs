@@ -170,10 +170,11 @@ mod tests {
                 ("provider_claims.rs", "register_builtin", "register", 1),
                 ("provider_claims.rs", "register_capsule", "register", 1),
                 ("provider_claims.rs", "replace_builtin", "register", 1),
+                ("provider_claims.rs", "transfer_capsule", "transfer", 1),
                 ("provider_claims.rs", "unregister", "unregister", 1),
                 ("provider_host.rs", "compose", "register", 1),
             ],
-            "scheme mutations and the two separate cache/host APIs"
+            "a scheme mutation site has no census row, or a row's site is gone"
         );
     }
     #[tokio::test]
@@ -332,6 +333,50 @@ mod tests {
             .is_err());
         unregister(&registry, &successor, "example").await.unwrap();
         assert!(registry.get("example").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn capsule_transfer_refuses_a_builtin_owner_and_a_reserved_scheme() {
+        let registry = ProviderRegistry::new();
+        let predecessor = capsule("old-cid", Some("1"));
+        let successor = capsule("new-cid", Some("2"));
+        let first = provider(vec!["example"]);
+        register_capsule(&registry, &predecessor, first.clone())
+            .await
+            .unwrap();
+        let builtin = ClaimOwner::Builtin("localhost");
+        let refused = [
+            (
+                &builtin,
+                &successor,
+                vec!["example"],
+                "capsule owner required",
+            ),
+            (
+                &predecessor,
+                &builtin,
+                vec!["example"],
+                "capsule owner required",
+            ),
+            (
+                &predecessor,
+                &successor,
+                vec!["example", "documents"],
+                "reserved scheme 'documents'",
+            ),
+        ];
+        for (from, to, schemes, reason) in refused {
+            let error = transfer_capsule(&registry, from, to, provider(schemes))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{reason}: {error}");
+            let (owner, current) = registry.get_with_owner("example").await.unwrap();
+            assert!(
+                owner.starts_with("capsule:old-cid:"),
+                "{owner} after {reason}"
+            );
+            assert!(Arc::ptr_eq(&current, &first));
+        }
     }
 
     #[tokio::test]
