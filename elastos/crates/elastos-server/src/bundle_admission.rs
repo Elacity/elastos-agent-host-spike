@@ -818,7 +818,7 @@ pub(crate) async fn admit_capsule(
                     &anyhow::anyhow!("folder is outside its signed destination"),
                 ));
             }
-            let walked = match walk_folder_or_archive(folder, row, budget)? {
+            let walked = match walk_folder_or_archive(folder, Some(row), budget)? {
                 FolderIdentity::Walked(walked) => {
                     let cid = walked.bundle.cid();
                     compare_cid(&cid.to_string(), "folder")?;
@@ -868,7 +868,10 @@ pub(crate) async fn admit_capsule(
                 }
                 CapsuleSource::ReleaseFolder(_) => unreachable!(),
             };
-            let walked = walk_folder(&folder, budget)?;
+            let FolderIdentity::Walked(walked) = walk_folder_or_archive(&folder, None, budget)?
+            else {
+                unreachable!("a local bundle has no release archive")
+            };
             let cid = walked.bundle.cid();
             let actual = cid.to_string();
             if let Some(asked) = asked.filter(|asked| **asked != cid) {
@@ -1121,7 +1124,7 @@ pub(crate) fn folder_or_archive_cid(
     row: &crate::capsule_record::AdmittedRow,
 ) -> Result<NamedBundleCid, BundleRefusal> {
     Ok(
-        match walk_folder_or_archive(folder, row, BUNDLE_WALK_BUDGET)? {
+        match walk_folder_or_archive(folder, Some(row), BUNDLE_WALK_BUDGET)? {
             FolderIdentity::Walked(walked) => {
                 NamedBundleCid::Folder(walked.bundle.cid().to_string())
             }
@@ -1137,12 +1140,16 @@ enum FolderIdentity {
 
 fn walk_folder_or_archive(
     folder: &Path,
-    row: &crate::capsule_record::AdmittedRow,
+    release_row: Option<&crate::capsule_record::AdmittedRow>,
     budget: Budget,
 ) -> Result<FolderIdentity, BundleRefusal> {
     match walk_folder(folder, budget) {
         Ok(walked) => Ok(FolderIdentity::Walked(walked)),
-        Err(error) if row_past_walk_uses_archive(&error, row) => {
+        Err(error) => {
+            let Some(row) = release_row.filter(|row| row_past_walk_uses_archive(&error, row))
+            else {
+                return Err(error);
+            };
             let archive = row
                 .info()
                 .cid
@@ -1156,7 +1163,6 @@ fn walk_folder_or_archive(
                 })?;
             Ok(FolderIdentity::Archive(archive))
         }
-        Err(error) => Err(error),
     }
 }
 

@@ -6437,8 +6437,8 @@ fn judge_host_destination(
     row: &crate::capsule_record::AdmittedRow,
     pins: &crate::capsule_record::ReleasePins,
 ) -> anyhow::Result<()> {
-    pins.record(row)?;
-    let signed = pins.resolve(row.name(), true)?;
+    let record = pins.record(row)?;
+    let signed = pins.resolve_for_platform(row.name(), true, &record.platform)?;
     let path = signed
         .info()
         .install_path

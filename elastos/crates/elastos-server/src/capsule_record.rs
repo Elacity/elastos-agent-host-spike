@@ -695,20 +695,28 @@ impl ReleasePins {
     }
 
     pub(crate) fn resolve(&self, name: &str, external: bool) -> Result<AdmittedRow> {
+        self.resolve_for_platform(name, external, &crate::setup::detect_platform())
+    }
+
+    pub(crate) fn resolve_for_platform(
+        &self,
+        name: &str,
+        external: bool,
+        platform: &str,
+    ) -> Result<AdmittedRow> {
         let component = self
             .manifest
             .external
             .get(name)
             .with_context(|| format!("{name} is not in the signed release"))?;
-        let platform = crate::setup::detect_platform();
         let info =
             if let Some(metadata) = component.capsule_metadata.as_ref().filter(|_| !external) {
                 metadata
                     .platforms
-                    .get(&platform)
+                    .get(platform)
                     .or_else(|| metadata.platforms.get("*"))
             } else {
-                crate::setup::resolve_platform_info(component, &platform)
+                crate::setup::resolve_platform_info(component, platform)
             }
             .with_context(|| format!("{name} is not in the signed release"))?;
         self.records.admit(name, info)?;
