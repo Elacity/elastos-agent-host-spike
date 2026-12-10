@@ -420,3 +420,95 @@ test("a frame that answers after an app switch is dropped", async () => {
     clearInterval(timer);
   }
 });
+
+test("typed display blocks preserve headers, labels, and state as literal text", () => {
+  const panel = root();
+  const markup = "<img src=x onerror=alert(1)>";
+  panel.ownerDocument.createElement = (tag) => {
+    const node = element(tag);
+    Object.defineProperty(node, "innerHTML", {
+      set() { assert.fail("display blocks use textContent"); },
+    });
+    return node;
+  };
+  paintFrame(panel, { nodes: [
+    { kind: "table", headers: ["Name", "State"], rows: [[markup, "Ready"]] },
+    { kind: "list", ordered: true, items: [{ spans: [{ style: "plain", text: markup }] }] },
+    { kind: "card", title: "Booking", body: markup },
+    { kind: "status_badge", label: markup, state: "Ready" },
+  ] });
+  const [region, list, card, badge] = panel.children;
+  const [table] = region.children;
+  assert.equal(table.tag, "table");
+  const [head, body] = table.children;
+  assert.equal(head.tag, "thead");
+  assert.deepEqual(head.children[0].children.map((cell) => [cell.tag, cell.scope, cell.textContent]),
+    [["th", "col", "Name"], ["th", "col", "State"]]);
+  assert.equal(body.tag, "tbody");
+  assert.deepEqual(texts(body), [markup, "Ready"]);
+  assert.equal(list.tag, "ol");
+  assert.deepEqual(texts(list), [markup]);
+  assert.deepEqual(texts(card), ["Booking", markup]);
+  assert.deepEqual(texts(badge), [markup, "Ready"]);
+});
+
+test("display blocks cap rows, columns, items and UTF-8 text with a visible note", () => {
+  const panel = root();
+  const long = "😀".repeat(251);
+  paintFrame(panel, { nodes: [
+    { kind: "table", headers: Array(9).fill(long), rows: Array(33).fill(Array(9).fill(long)) },
+    { kind: "list", items: Array(33).fill({ spans: [{ style: "plain", text: long }] }) },
+    { kind: "card", title: long, body: long },
+    { kind: "status_badge", label: long, state: long },
+  ] });
+  const [region, listBlock, card, badge] = panel.children;
+  const [head, body] = region.children[0].children;
+  assert.equal(head.children[0].children.length, 8);
+  assert.equal(body.children.length, 32);
+  assert.equal(body.children[0].children.length, 8);
+  assert.equal(listBlock.children[0].children.length, 32);
+  for (const block of [region, listBlock, card, badge]) {
+    const content = texts(block);
+    assert.equal(content.at(-1), "Some content was shortened.");
+    for (const value of content.slice(0, -1)) assert.equal(value, "😀".repeat(250));
+  }
+});
+
+test("wide tables keep a bounded scroll area and wrap long headers", () => {
+  const panel = root();
+  panel.style.width = "375px";
+  paintFrame(panel, { nodes: [
+    { kind: "table", headers: Array(8).fill("LongUnbrokenHeader"), rows: [] },
+  ] });
+  const [region] = panel.children;
+  const [table] = region.children;
+  assert.equal(region.style.maxWidth, "100%");
+  assert.equal(region.style.overflowX, "auto");
+  assert.equal(region.tabindex, "0");
+  assert.equal(table.style.minWidth, "48rem");
+  assert.equal(table.style.tableLayout, "fixed");
+  assert.equal(table.children[0].children[0].children[0].style.overflowWrap, "anywhere");
+});
+
+test("a card renders its title and body", () => {
+  const panel = root();
+  paintFrame(panel, { nodes: [{ kind: "card", title: "Booking", body: "Two guests" }] });
+  assert.equal(panel.children[0].tag, "article");
+  assert.deepEqual(texts(panel.children[0]), ["Booking", "Two guests"]);
+});
+
+test("a status badge renders its label and state without a color cue", () => {
+  const panel = root();
+  paintFrame(panel, { nodes: [{ kind: "status_badge", label: "Booking", state: "Pending" }] });
+  assert.deepEqual(texts(panel.children[0]), ["Booking", "Pending"]);
+});
+
+test("a list keeps the first 32 ordered items and reports the omitted item", () => {
+  const panel = root();
+  const items = Array.from({ length: 33 }, (_, index) => ({ spans: [{ text: String(index) }] }));
+  paintFrame(panel, { nodes: [{ kind: "list", ordered: true, items }] });
+  const [list, note] = panel.children[0].children;
+  assert.equal(list.tag, "ol");
+  assert.deepEqual(texts(list), items.slice(0, 32).map((item) => item.spans[0].text));
+  assert.equal(note.textContent, "Some content was shortened.");
+});
