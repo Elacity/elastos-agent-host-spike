@@ -466,9 +466,12 @@ newer good one.
    return to the last good release before N+2 is out with
    `elastos update --rollback-to <last good head CID>` (see
    [Undo an update](INSTALL.md#undo-an-update)). It then updates to N+2 normally.
-   Undo requires an older signed release with v2 capsule records. If the target
-   predates those records, Runtime keeps the current installation and asks the
-   user to update to a current release instead.
+   Undo can restore a release that predates v2 capsule records. The current
+   Runtime verifies the signed head and release, the target platform and
+   version, and the artifact digests before it commits the rollback. When you
+   start the restored Runtime, it applies its own capsule admission rules.
+   The current Runtime still requires v2 pins for a capsule launch or a
+   restart claimed by update or recovery.
    Add a comment on #93 when N+2 is published.
 
 The seed keeps N pinned, like every published release; nothing is unpinned.
