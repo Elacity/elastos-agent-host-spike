@@ -32,15 +32,32 @@ class FixtureBase(unittest.TestCase):
     refresh = fixtures.BuildInputTests.refresh
 
     def real_pin(self):
+        # Probe host capability independently: runner argument regressions must fail.
+        candidates = []
+        if sys.platform == 'darwin':
+            candidates = [['/usr/bin/sandbox-exec', '-p', '(version 1)\n(allow default)\n']]
+        elif sys.platform == 'linux':
+            tool = next((p for p in ('/usr/bin/unshare', '/bin/unshare') if os.access(p, os.X_OK)), None)
+            if tool:
+                candidates = [[tool, '--net', '--map-root-user', '--']]
+                if os.geteuid() == 0: candidates.append([tool, '--net', '--'])
+        reason = 'host network isolation unavailable: no supported isolation tool'
+        for prefix in candidates:
+            try:
+                probe = subprocess.run(prefix + [sys.executable, '-I', '-c', ''],
+                                       cwd='/', capture_output=True, timeout=15)
+                if probe.returncode == 0: break
+                reason = 'host network isolation unavailable: ' + probe.stderr.decode('utf-8', 'replace').strip()
+            except (OSError, subprocess.TimeoutExpired) as error:
+                reason = 'host network isolation unavailable: ' + str(error)
+        else:
+            print(reason)
+            self.skipTest(reason)
         # Use the already installed pin, even when this test's cwd has an override.
         env = dict(os.environ, RUSTUP_TOOLCHAIN='1.95.0')
         result = subprocess.run(runner.wrap(runner.isolation_prefix(), ['rustc', '-vV']),
                                 env=env, cwd='/', capture_output=True, check=True)
         self.spec['rustc_verbose'] = result.stdout.decode()
-        self.store = patch.dict(os.environ, RUSTUP_HOME=os.environ.get(
-            'RUSTUP_HOME', str(Path.home() / '.rustup')))
-        self.store.start()
-        self.addCleanup(self.store.stop)
 
 
 
@@ -68,7 +85,7 @@ class AcceptanceTests(FixtureBase):
             listener.listen()
             listener.settimeout(0.2)
             address = '127.0.0.1:' + str(listener.getsockname()[1])
-            self.write('build.rs', 'fn main() { let addr = "' + address + '".parse().unwrap(); '
+            self.write('build.rs', 'fn main() { std::fs::write(std::path::Path::new(&std::env::var("CARGO_TARGET_DIR").unwrap()).join("attempted"), b"dialing").unwrap(); let addr = "' + address + '".parse().unwrap(); '
                        'if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).is_err() '
                        '{ panic!("network blocked"); } }')
             self.refresh()
@@ -84,8 +101,9 @@ class AcceptanceTests(FixtureBase):
                 connections += 1
             except socket.timeout:
                 pass
+            self.assertEqual((self.work / 'target' / 'attempted').read_bytes(), b'dialing')
             self.assertEqual(connections, 0, 'build.rs reached the host listener')
-            self.assertEqual(refusal, 'build_failed')
+            self.assertTrue(refusal.startswith('build_failed'), refusal)
 
     def test_cli_success(self):
         self.real_pin()
@@ -96,6 +114,23 @@ class AcceptanceTests(FixtureBase):
         self.assertEqual(result.returncode, 0, result.stderr)
         artifact = self.work / 'target' / TARGET / 'debug/app.wasm'
         self.assertEqual(result.stdout, hashlib.sha256(artifact.read_bytes()).hexdigest() + '  ' + str(artifact) + '\n')
+
+    def test_cli_default_rustup_home(self):
+        # A stock rustup install exports no RUSTUP_HOME: the runner must find $HOME/.rustup itself.
+        self.real_pin()
+        operator = self.base / 'operator'
+        operator.mkdir()
+        (operator / '.rustup').symlink_to(os.environ.get('RUSTUP_HOME') or Path.home() / '.rustup')
+        spec = self.base / 'spec.json'
+        spec.write_text(json.dumps(self.spec))
+        env = {k: v for k, v in os.environ.items() if k != 'RUSTUP_HOME'}
+        env.update(HOME=str(operator), RUSTUP_AUTO_INSTALL='0')
+        result = subprocess.run([sys.executable, '-I', '-B', str(runner.MODULE), str(spec), str(self.root),
+                                 str(self.work), TARGET], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        artifact = self.work / 'target' / TARGET / 'debug/app.wasm'
+        self.assertEqual(result.stdout, hashlib.sha256(artifact.read_bytes()).hexdigest() + '  ' + str(artifact) + '\n')
+        self.assertFalse((self.work / 'home' / '.rustup').exists())
 
     def test_real_missing_artifact(self):
         self.real_pin()
@@ -114,7 +149,7 @@ class AcceptanceTests(FixtureBase):
 
 
 class UnitTests(FixtureBase):
-    def invoke(self, effect=None, artifacts=('app.wasm',)):
+    def invoke(self, effect=None, artifacts=('app.wasm',), stderr=b''):
         target = self.base / 'target' / TARGET / 'debug'
         target.mkdir(parents=True, exist_ok=True)
         for name in artifacts:
@@ -124,7 +159,7 @@ class UnitTests(FixtureBase):
         effects = effect or [subprocess.CompletedProcess([], 0, fixtures.RUSTC.encode()),
                              subprocess.CompletedProcess([], 0, (str(self.base) + '\n').encode()),
                              subprocess.CompletedProcess([], 0)]
-        child = Mock(returncode=0, pid=123)
+        child = Mock(returncode=0, pid=123, stderr=io.BytesIO(stderr))
         child.__enter__ = Mock(return_value=child)
         child.__exit__ = Mock(return_value=False)
         cargo_effect = effects[2] if len(effects) > 2 else None
@@ -166,6 +201,60 @@ class UnitTests(FixtureBase):
             with self.subTest(error=error), self.assertRaisesRegex(runner.Refusal, '^build_failed$'):
                 self.invoke([good, sysroot, error])
 
+    def test_stderr_tail(self):
+        good = subprocess.CompletedProcess([], 0, fixtures.RUSTC.encode())
+        sysroot = subprocess.CompletedProcess([], 0, (str(self.base) + '\n').encode())
+        for data in (b'', b'x' * 20000 + '€'.encode() * 3000 + b'END',
+                     b'x' * 20000 + '€'.encode() * 3000 + b'\xff' * 4096 + b'END'):
+            for error in (subprocess.CompletedProcess([], 1), subprocess.TimeoutExpired('cargo', 600)):
+                with self.subTest(size=len(data), error=error), self.assertRaises(runner.Refusal) as caught:
+                    self.invoke([good, sysroot, error], stderr=data)
+                message = str(caught.exception)
+                if not data:
+                    self.assertEqual(message, 'build_failed')
+                else:
+                    self.assertTrue(message.startswith('build_failed: '))
+                    self.assertLessEqual(len(message.removeprefix('build_failed: ').encode()), 4096)
+                    self.assertTrue(message.endswith('END'))
+
+    def test_stderr_pipe_drains_beyond_capacity(self):
+        # Real pipe: waiting without a concurrent reader would deadlock here.
+        command = [sys.executable, '-I', '-c',
+                   "import sys; sys.stderr.buffer.write(b'x' * (256 * 1024) + "
+                   "'€'.encode() * 3000 + bytes([255]) * 4096 + b'END'); sys.exit(1)"]
+        with patch.object(runner, 'isolation_prefix', return_value=[]), \
+             patch.object(runner.subprocess, 'run', side_effect=[
+                 subprocess.CompletedProcess([], 0, fixtures.RUSTC.encode()),
+                 subprocess.CompletedProcess([], 0, (str(self.base) + '\n').encode())]), \
+             patch.object(runner.build_input, 'prepare', return_value=(self.root, {}, command)):
+            with self.assertRaises(runner.Refusal) as caught:
+                runner.run(self.spec, self.root, self.work, TARGET)
+        detail = str(caught.exception).removeprefix('build_failed: ')
+        self.assertLessEqual(len(detail.encode()), 4096)
+        self.assertTrue(detail.endswith('END'), detail)
+
+    def test_unparseable_compiler_before_isolation(self):
+        with patch.object(runner, 'isolation_prefix') as isolate:
+            for verbose in ('garbage', None, fixtures.RUSTC + 'release: 1.95.0\n'):
+                with self.assertRaisesRegex(runner.Refusal, '^unpinned_compiler$'):
+                    runner.run(dict(self.spec, rustc_verbose=verbose), self.root, self.work, TARGET)
+            isolate.assert_not_called()
+
+    def test_real_pin_keeps_runner_regressions_hard(self):
+        with patch.object(runner.sys, 'platform', 'darwin'), \
+             patch.object(runner.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)), \
+             patch.object(runner, 'isolation_prefix', side_effect=runner.Refusal('broken')):
+            with self.assertRaisesRegex(runner.Refusal, '^broken$'):
+                self.real_pin()
+
+    def test_real_pin_skips_unavailable_host(self):
+        with patch.object(runner.sys, 'platform', 'darwin'), \
+             patch.object(runner.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, stderr=b'denied')), \
+             patch.object(runner, 'isolation_prefix') as isolate:
+            with self.assertRaisesRegex(unittest.SkipTest, 'host network isolation unavailable: denied'):
+                self.real_pin()
+            isolate.assert_not_called()
+
     def test_observation_environment_and_order(self):
         commands = []
         def observe(command, **kwargs):
@@ -176,14 +265,18 @@ class UnitTests(FixtureBase):
             self.assertEqual(kwargs['cwd'], '/')
             self.assertEqual(kwargs['timeout'], 30)
             self.assertTrue(kwargs['capture_output'])
-            self.assertEqual(set(kwargs['env']), {'HOME', 'TMPDIR', 'CARGO_HOME', 'CARGO_TARGET_DIR',
-                             'RUSTUP_TOOLCHAIN', 'CARGO_INCREMENTAL', 'SOURCE_DATE_EPOCH', 'LC_ALL', 'TZ'} |
-                             {k for k in ('PATH', 'RUSTUP_HOME') if k in os.environ})
+            self.assertEqual(set(kwargs['env']), {'HOME', 'TMPDIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'RUSTUP_HOME',
+                             'RUSTUP_AUTO_INSTALL', 'RUSTUP_TOOLCHAIN', 'CARGO_INCREMENTAL', 'SOURCE_DATE_EPOCH',
+                             'LC_ALL', 'TZ'} | ({'PATH'} & os.environ.keys()))
+            self.assertEqual(kwargs['env']['RUSTUP_HOME'], str(self.base / 'rustup'))
+            self.assertEqual(kwargs['env']['RUSTUP_AUTO_INSTALL'], '0')
             self.assertEqual(kwargs['env']['RUSTUP_TOOLCHAIN'], '1.95.0-aarch64-apple-darwin')
             self.assertEqual(kwargs['env']['CARGO_HOME'], str(self.work / 'cargo-home'))
             output = fixtures.RUSTC if len(commands) == 1 else str(self.base) + '\n'
             return subprocess.CompletedProcess([], 0, output.encode())
-        with patch.dict(os.environ, {'SECRET': '1', 'LD_PRELOAD': 'evil', 'RUSTFLAGS': 'evil'}), \
+        (self.base / 'rustup').mkdir()
+        with patch.dict(os.environ, {'SECRET': '1', 'LD_PRELOAD': 'evil', 'RUSTFLAGS': 'evil',
+                                     'RUSTUP_HOME': str(self.base / 'rustup')}), \
              patch.object(runner, 'isolation_prefix', return_value=['isolator']), \
              patch.object(runner.subprocess, 'run', side_effect=observe), \
              patch.object(runner.build_input, 'prepare', side_effect=runner.Refusal('stopped')) as prepare:
@@ -195,7 +288,7 @@ class UnitTests(FixtureBase):
 
     def test_timeout_kills_process_group(self):
         for kill_error in (None, ProcessLookupError()):
-            child = Mock(returncode=0, pid=123)
+            child = Mock(returncode=0, pid=123, stderr=io.BytesIO(b''))
             child.__enter__ = Mock(return_value=child)
             child.__exit__ = Mock(return_value=False)
             child.wait.side_effect = [subprocess.TimeoutExpired('cargo', 600), None]
@@ -213,7 +306,8 @@ class UnitTests(FixtureBase):
                 unisolated.assert_not_called()
                 kill.assert_called_once_with(123, signal.SIGKILL)
                 self.assertEqual(child.wait.call_args_list, [unittest.mock.call(timeout=600), unittest.mock.call()])
-                for key in ('stdin', 'stdout', 'stderr'):
+                self.assertEqual(execute.call_args.kwargs['stderr'], subprocess.PIPE)
+                for key in ('stdin', 'stdout'):
                     self.assertEqual(execute.call_args.kwargs[key], subprocess.DEVNULL)
 
     def test_supplied_sysroot_skips_unisolated_observation(self):
@@ -241,6 +335,7 @@ class UnitTests(FixtureBase):
                  patch.object(runner.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as probe:
                 prefix = runner.isolation_prefix()
                 self.assertEqual(prefix[0], expected)
+                if platform == 'darwin': self.assertIn('(deny network*)', prefix[2])
                 self.assertEqual(probe.call_args.args[0], prefix + [sys.executable, '-I', '-c', ''])
         for platform, available, error in [('win32', True, None), ('linux', False, None),
                                          ('darwin', True, OSError()), ('linux', True, subprocess.TimeoutExpired('x', 15)),
@@ -297,6 +392,59 @@ class UnitTests(FixtureBase):
         with patch.object(Path, 'resolve', side_effect=OSError()):
             with self.assertRaisesRegex(runner.Refusal, '^invalid_input$'):
                 runner.run(self.spec, self.root, self.work, TARGET)
+
+    def test_symlink_loop(self):
+        loop = self.base / 'loop'
+        loop.symlink_to(loop)
+        spec = self.base / 'spec.json'
+        spec.write_text(json.dumps(self.spec))
+        for work in (loop, loop / 'child'):
+            with self.assertRaisesRegex(runner.Refusal, '^invalid_input$'):
+                runner.run(self.spec, self.root, work, TARGET)
+            result = subprocess.run([sys.executable, '-I', '-B', str(runner.MODULE),
+                                     str(spec), str(self.root), str(work), TARGET], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, 'refused: invalid_input\n')
+
+    def test_symlink_loop_any_python(self):
+        # Python 3.13's Path.resolve() returns on a loop; emulate it so the guard is proven on 3.11 and 3.12 too.
+        loop = self.base / 'loop'
+        loop.symlink_to(loop)
+        lenient = lambda path, strict=False: Path(os.path.realpath(path, strict=strict))
+        for work in (loop, loop / 'child'):
+            with self.subTest(work=work), patch.object(Path, 'resolve', lenient), \
+                 patch.object(runner, 'isolation_prefix', side_effect=runner.Refusal('network_isolation_unavailable')), \
+                 self.assertRaisesRegex(runner.Refusal, '^invalid_input$'):
+                runner.run(self.spec, self.root, work, TARGET)
+
+    def test_symlink_loop_plant(self):
+        result = unittest.TestResult()
+        with patch.object(runner.build_input, 'resolve', lambda path: path.resolve()):
+            UnitTests('test_symlink_loop_any_python').run(result)
+        self.assertTrue(result.failures, result.errors)
+        print('loop guard plant: emulated-3.13 row RED; original module preserved')
+
+    def test_toolchain_home_missing(self):
+        spec = self.base / 'spec.json'
+        spec.write_text(json.dumps(self.spec))
+        empty = self.base / 'empty-home'
+        empty.mkdir()
+        base = {k: v for k, v in os.environ.items() if k != 'RUSTUP_HOME'}
+        for extra in ({'HOME': str(empty)}, {'HOME': str(empty), 'RUSTUP_HOME': 'relative/.rustup'},
+                      {'RUSTUP_HOME': str(empty / 'absent')}):
+            result = subprocess.run([sys.executable, '-I', '-B', str(runner.MODULE), str(spec), str(self.root),
+                                     str(self.work), TARGET], env=dict(base, **extra), capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stderr), (1, 'refused: toolchain_home_missing\n'), extra)
+            self.assertFalse(self.work.exists())
+            self.assertFalse((empty / '.rustup').exists())
+
+    def test_deep_json(self):
+        spec = self.base / 'deep.json'
+        spec.write_bytes(b'[' * 3000 + b']' * 3000)
+        result = subprocess.run([sys.executable, '-I', '-B', str(runner.MODULE),
+                                 str(spec), str(self.root), str(self.work), TARGET], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, 'refused: invalid_spec\n')
 
     def test_spec_size_cap(self):
         spec = self.base / 'large.json'

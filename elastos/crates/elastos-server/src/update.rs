@@ -424,7 +424,16 @@ async fn verify_candidate_before_migration(
     probe.as_file().sync_all()?;
     // Linux requires the writer descriptor to close before executing these bytes.
     let path = probe.into_temp_path();
-    verify_installed_binary_version(&path, version, installed_binary_version_timeout()).await
+    verify_installed_binary_version(
+        &path,
+        &format!(
+            "sha256:{}",
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
+        ),
+        version,
+        installed_binary_version_timeout(),
+    )
+    .await
 }
 
 #[cfg(windows)]
@@ -443,19 +452,24 @@ async fn verify_candidate_before_migration(
 #[cfg(unix)]
 async fn verify_installed_binary_version(
     bin_path: &Path,
+    checksum: &str,
     expected_version: &str,
     timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     use tokio::io::AsyncReadExt;
 
-    let mut command = tokio::process::Command::new(bin_path);
+    let prepared = crate::setup::verified_executable::VerifiedExecutable::prepare_for_probe(
+        bin_path, checksum,
+    )?;
+    let mut command = tokio::process::Command::new(prepared.exec_path());
     command
         .arg("--version")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     command.as_std_mut().process_group(0);
+    prepared.attach_tokio(&mut command, false)?;
     let mut child = crate::install_transaction::retry_text_file_busy_async(|| command.spawn())
         .await
         .map_err(|error| {
@@ -1378,11 +1392,6 @@ async fn run_upgrade_with_restart(
         .map_err(new_publisher_key_hint),
     )?;
     refused(verify_release_binding(head, &release_bytes, &release))?;
-    // Each capsule record is verified on its own before any download or write.
-    refused(crate::capsule_record::CapsuleRecords::from_release(
-        &release["payload"],
-        &source.publisher_dids,
-    ))?;
     refused(verify_source_channel(
         source,
         head["payload"]["channel"].as_str().unwrap_or(""),
@@ -1422,22 +1431,42 @@ async fn run_upgrade_with_restart(
         current_version.to_owned()
     };
     let version_order = compare_release_versions(&installed_version, version)?;
-    match version_order {
-        Ordering::Equal if !force && !repair_version => {
-            if !check_only && apply_mode == ApplyMode::Normal {
-                on_heap(|| repair_current_release(data_dir, source, fetch_fn, carrier_context))
-                    .await?;
+    if version_order == Ordering::Less && !force {
+        return refused(Err(anyhow::anyhow!(
+            "Signed release {version} is older than installed release {installed_version}; use an explicit rollback command if intended"
+        )));
+    }
+    // Only an explicit CLI Undo may return to a release that predates v2 records.
+    let pre_records_rollback = force
+        && !repair_invalid_version
+        && version_order == Ordering::Less
+        && restart_owner.is_none()
+        && resolved_head_cid.is_some();
+    // Admission still precedes same-version success and every download or write.
+    refused(
+        crate::capsule_record::CapsuleRecords::from_release(
+            &release["payload"],
+            &source.publisher_dids,
+        )
+        .or_else(|error| {
+            if pre_records_rollback && error.is::<crate::capsule_record::UpdateRequired>() {
+                crate::capsule_record::validate_rollback_archive_records(
+                    &release["payload"],
+                    &source.publisher_dids,
+                )?;
+                Ok(None)
+            } else {
+                Err(error)
             }
-            println!();
-            println!("  Installed release is up to date.");
-            return Ok(());
+        }),
+    )?;
+    if version_order == Ordering::Equal && !force && !repair_version {
+        if !check_only && apply_mode == ApplyMode::Normal {
+            on_heap(|| repair_current_release(data_dir, source, fetch_fn, carrier_context)).await?;
         }
-        Ordering::Less if !force => {
-            return refused(Err(anyhow::anyhow!(
-                "Signed release {version} is older than installed release {installed_version}; use an explicit rollback command if intended"
-            )));
-        }
-        _ => {}
+        println!();
+        println!("  Installed release is up to date.");
+        return Ok(());
     }
 
     // Show update plan
@@ -1620,12 +1649,32 @@ async fn run_upgrade_with_restart(
     })())?;
     // Every row of the next release, replaced or kept, has exactly its record.
     // This is an understood check too, so its refusal wins over the installer.
-    let (_, next_admission) = refused(crate::capsule_record::admit_release(
-        &release_bytes,
-        &source.publisher_dids,
-        &comp_data,
-        release_platform,
-    ))?;
+    let (_, next_admission) = refused(
+        crate::capsule_record::admit_release(
+            &release_bytes,
+            &source.publisher_dids,
+            &comp_data,
+            release_platform,
+        )
+        .or_else(|error| {
+            if pre_records_rollback && error.is::<crate::capsule_record::UpdateRequired>() {
+                crate::capsule_record::admit_pre_records_rollback(
+                    &release_bytes,
+                    &source.publisher_dids,
+                    &comp_data,
+                    release_platform,
+                )
+            } else {
+                Err(error)
+            }
+        }),
+    )?;
+    if pre_records_rollback
+        && release["payload"].get("capsule_records").is_none()
+        && release["payload"].get("capsule_records_v2").is_none()
+    {
+        println!("  The older version {version} predates capsule records.");
+    }
     installer_required(
         source,
         version,
@@ -1741,7 +1790,8 @@ async fn run_upgrade_with_restart(
                 carrier_context,
             )
         })
-        .await?;
+        .await
+        .or_else(allow_pre_records_update)?;
         let previous = crate::installed_release::read_without_migration_for_update(
             transaction.data_dir(),
             transaction.binary_path(),
@@ -1941,7 +1991,8 @@ async fn run_upgrade_with_restart(
             carrier_context,
         )
     })
-    .await?;
+    .await
+    .or_else(allow_pre_records_update)?;
     let previous = crate::installed_release::read_without_migration_for_update(
         transaction.data_dir(),
         transaction.binary_path(),
@@ -2160,6 +2211,16 @@ async fn run_upgrade_with_restart(
     println!();
 
     Ok(())
+}
+
+/// A pre-records Home has no support that repair may admit. The updater
+/// admits and stages the next release instead; launch keeps the refusal.
+pub(crate) fn allow_pre_records_update(error: anyhow::Error) -> anyhow::Result<()> {
+    if error.is::<crate::capsule_record::UpdateRequired>() {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 /// `elastos update` completes the installed release even when it is the newest.
@@ -2733,7 +2794,13 @@ mod tests {
         assert_eq!(detect_release_platform(), "aarch64-darwin");
     }
 
-    fn binding_envelope(payload: serde_json::Value, domain: &str) -> Vec<u8> {
+    fn binding_envelope(mut payload: serde_json::Value, domain: &str) -> Vec<u8> {
+        // A test release is a records release. Callers that already list records
+        // keep them; a release with no capsule rows carries an empty list.
+        if domain == "elastos.release.v1" && payload.get("capsule_records").is_none() {
+            payload["capsule_records"] = serde_json::json!([]);
+            payload["capsule_records_v2"] = serde_json::json!([]);
+        }
         signed_envelope(7, payload, domain)
     }
 
@@ -2771,7 +2838,10 @@ mod tests {
         }))
         .unwrap();
         let release = binding_envelope(
-            serde_json::json!({"schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable"}),
+            serde_json::json!({
+                "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
+                "capsule_records": [], "capsule_records_v2": []
+            }),
             "elastos.release.v1",
         );
         let head = binding_envelope(binding_head(&release), "elastos.release.head.v1");
@@ -3861,19 +3931,25 @@ mod tests {
         let binary_cid = raw_cid(executable);
         let components_cid = raw_cid(components);
         let release = binding_envelope(
-            serde_json::json!({
-                "schema": "elastos.release/v1", "version": version, "channel": "stable",
-                "platforms": {(detect_release_platform()): {
-                    "binary": {
-                        "cid": binary_cid, "sha256": hex::encode(sha2::Sha256::digest(executable)),
-                        "size": executable.len()
-                    },
-                    "components": {
-                        "cid": components_cid, "sha256": hex::encode(sha2::Sha256::digest(components)),
-                        "size": components.len()
-                    }
-                }}
-            }),
+            crate::capsule_record::with_record_fields(
+                serde_json::json!({
+                    "schema": "elastos.release/v1", "version": version, "channel": "stable",
+                    "platforms": {(detect_release_platform()): {
+                        "binary": {
+                            "cid": binary_cid, "sha256": hex::encode(sha2::Sha256::digest(executable)),
+                            "size": executable.len()
+                        },
+                        "components": {
+                            "cid": components_cid, "sha256": hex::encode(sha2::Sha256::digest(components)),
+                            "size": components.len()
+                        }
+                    }}
+                }),
+                crate::capsule_record::records_matching_components(
+                    components,
+                    &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+                ),
+            ),
             "elastos.release.v1",
         );
         let release_cid = raw_cid(&release);
@@ -3927,12 +4003,18 @@ mod tests {
             })
         };
         let release = binding_envelope(
-            serde_json::json!({
-                "schema":"elastos.release/v1", "version":source.installed_version, "channel":source.channel,
-                "platforms":{(detect_release_platform()):{
-                    "binary":descriptor(&binary_bytes), "components":descriptor(components)
-                }}
-            }),
+            crate::capsule_record::with_record_fields(
+                serde_json::json!({
+                    "schema":"elastos.release/v1", "version":source.installed_version, "channel":source.channel,
+                    "platforms":{(detect_release_platform()):{
+                        "binary":descriptor(&binary_bytes), "components":descriptor(components)
+                    }}
+                }),
+                crate::capsule_record::records_matching_components(
+                    components,
+                    &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+                ),
+            ),
             "elastos.release.v1",
         );
         let mut head = binding_head(&release);
@@ -4024,15 +4106,6 @@ mod tests {
         }))
         .unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-        let record = crate::capsule_record::signed_record(
-            &key,
-            serde_json::json!({
-                "schema":"elastos.capsule.record/v1", "name":"fixture", "platform":"*",
-                "capsule_version":null, "sha256":payload_sha, "size":payload.len(),
-                "cid":payload_cid, "release_path":"fixture.tar.gz",
-                "signer_did":crate::crypto::encode_signing_key_did(&key)
-            }),
-        );
         let executable = b"#!/bin/sh\nprintf 'elastos 0.7.1\\n'\n";
         let descriptor = |bytes: &[u8]| {
             serde_json::json!({
@@ -4040,13 +4113,16 @@ mod tests {
             })
         };
         let release = binding_envelope(
-            serde_json::json!({
-                "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
-                "capsule_records":[record],
-                "platforms":{(detect_release_platform()):{
-                    "binary":descriptor(executable), "components":descriptor(&components)
-                }}
-            }),
+            crate::capsule_record::with_record_fields(
+                serde_json::json!({
+                    "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
+
+                    "platforms":{(detect_release_platform()):{
+                        "binary":descriptor(executable), "components":descriptor(&components)
+                    }}
+                }),
+                crate::capsule_record::records_matching_components(&components, &key),
+            ),
             "elastos.release.v1",
         );
         let release_cid = raw_cid(&release);
@@ -4163,9 +4239,9 @@ mod tests {
     #[tokio::test]
     async fn explicit_undo_restores_admitted_archive_while_its_journal_is_pending() {
         use sha2::Digest as _;
-        // Both releases predate capsule records, as does the CI Undo target.
-        // Only Carrier transport is replaced; the transaction, archive and
-        // closure checks all run through the normal update path.
+        // The signed record names this archive's folder after the receipts
+        // setup writes. Carrier transport is replaced; the transaction,
+        // archive and closure checks all run through the normal update path.
         let archive = |payload: &[u8]| {
             let manifest = serde_json::to_vec(&serde_json::json!({
                 "schema":"elastos.capsule/v1", "name":"system", "version":"0.1.0",
@@ -4188,13 +4264,27 @@ mod tests {
             tar.into_inner().unwrap().finish().unwrap()
         };
         let old = archive(b"previous release support");
+        // Same receipts `write_recorded_receipts` adds before the folder walk.
+        let folder_cid = {
+            let scratch = tempfile::tempdir().unwrap();
+            tar::Archive::new(flate2::read::GzDecoder::new(old.as_slice()))
+                .unpack(scratch.path())
+                .unwrap();
+            let folder = scratch.path().join("pkg");
+            let cid = raw_cid(&old);
+            let sha = hex::encode(sha2::Sha256::digest(&old));
+            std::fs::write(folder.join(".elastos-cid"), format!("{cid}\n")).unwrap();
+            std::fs::write(folder.join(".elastos-artifact-sha256"), format!("{sha}\n")).unwrap();
+            crate::stage_cmd::bundle_cid(&folder).unwrap()
+        };
         let components = |bytes: &[u8]| {
             serde_json::to_vec(&serde_json::json!({
                 "schema":"elastos.components/v1", "external":{"system":{
                     "type":"data", "install_path":"capsules/system", "platforms":{(crate::setup::detect_platform()):{
                         "release_path":"system.tar.gz", "install_path":"capsules/system",
                         "extract_path":"pkg", "cid":raw_cid(bytes), "size":bytes.len(),
-                        "checksum":format!("sha256:{}",hex::encode(sha2::Sha256::digest(bytes)))
+                        "checksum":format!("sha256:{}",hex::encode(sha2::Sha256::digest(bytes))),
+                        "bundle_cid": folder_cid
                     }}
                 }}, "capsules":{}, "profiles":{"home":{"components":["system"]}}
             }))
@@ -4452,11 +4542,17 @@ mod tests {
                 provider,
                 "{version}"
             );
-            assert_eq!(
-                std::fs::read(data.join("tools/fixture-bundle/runner")).unwrap(),
-                b"bundle runner\n",
-                "{version}"
-            );
+            let runner = data.join("tools/fixture-bundle/runner");
+            if version == "0.7.0" {
+                // Same-version repair keeps this non-Home install's profile.
+                assert!(!runner.exists());
+            } else {
+                assert_eq!(
+                    std::fs::read(runner).unwrap(),
+                    b"bundle runner\n",
+                    "{version}"
+                );
+            }
             assert_eq!(
                 std::fs::read(data.join("model-catalog.json")).unwrap(),
                 catalogue,
@@ -4588,18 +4684,21 @@ mod tests {
                             "size":5}}});
                     let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
                     let did = crate::crypto::encode_signing_key_did(&key);
-                    let record = crate::capsule_record::signed_record(
+                    let record = crate::capsule_record::signed_record_v2(
                         &key,
-                        serde_json::json!({"schema":"elastos.capsule.record/v1", "name":"known",
+                        serde_json::json!({"schema":"elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu", "name":"known",
                             "platform":"*", "capsule_version":null,
                             "sha256":hex::encode(sha2::Sha256::digest(b"other")), "size":5,
                             "cid":raw_cid(b"known"), "release_path":"known.tar.gz", "signer_did":did}),
                     );
-                    Some(if case.ends_with("without its record") {
-                        serde_json::json!([])
-                    } else {
-                        serde_json::json!([record])
-                    })
+                    Some(crate::capsule_record::record_release_fields(
+                        &key,
+                        if case.ends_with("without its record") {
+                            vec![]
+                        } else {
+                            vec![record]
+                        },
+                    ))
                 } else {
                     None
                 };
@@ -4630,9 +4729,16 @@ mod tests {
                     "platforms":{(platform):{"binary":descriptor(&executable),
                         "components":descriptor(&components)}}
                 });
-                if let Some(records) = records {
-                    payload["capsule_records"] = records;
-                }
+                let record_fields = records.unwrap_or_else(|| {
+                    crate::capsule_record::records_matching_components(
+                        &components,
+                        &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+                    )
+                });
+                payload
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(record_fields.as_object().unwrap().clone());
                 let release = binding_envelope(payload, "elastos.release.v1");
                 let mut head = binding_head(&release);
                 head["version"] = serde_json::json!(version);
@@ -4964,6 +5070,416 @@ mod tests {
                 &installed,
             )
             .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn pre_v2_fixture(components: &[u8], records: Option<serde_json::Value>) -> PublishedRelease {
+        use sha2::Digest as _;
+        let executable = b"#!/bin/sh\nprintf 'elastos 0.6.9\\n'\n";
+        let descriptor = |bytes: &[u8]| {
+            serde_json::json!({
+                "cid":raw_cid(bytes), "sha256":hex::encode(sha2::Sha256::digest(bytes)), "size":bytes.len()
+            })
+        };
+        let mut payload = crate::capsule_record::with_record_fields(
+            serde_json::json!({
+                "schema":"elastos.release/v1", "version":"0.6.9", "channel":"stable",
+                "platforms":{(detect_release_platform()):{
+                    "binary":descriptor(executable), "components":descriptor(components)
+                }}
+            }),
+            crate::capsule_record::records_matching_components(
+                components,
+                &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            ),
+        );
+        let mut publication = PublishedRelease {
+            _input: tempfile::tempdir().unwrap(),
+            head_cid: String::new(),
+            content: std::collections::HashMap::from([
+                (raw_cid(executable), executable.to_vec()),
+                (raw_cid(components), components.to_vec()),
+            ]),
+        };
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("capsule_records_v2");
+        if let Some(records) = records {
+            payload["capsule_records"] = records;
+        }
+        let release = signed_envelope(7, payload, "elastos.release.v1");
+        let mut head = binding_head(&release);
+        head["version"] = serde_json::json!("0.6.9");
+        let head = binding_envelope(head, "elastos.release.head.v1");
+        publication.head_cid = raw_cid(&head);
+        publication.content.insert(raw_cid(&release), release);
+        publication
+            .content
+            .insert(publication.head_cid.clone(), head);
+        publication
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_v2_rollback_checks_archive_records_before_check_or_binary_fetch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for records in [
+            serde_json::Value::Null,
+            serde_json::json!([{}]),
+            serde_json::json!([
+                serde_json::from_slice::<serde_json::Value>(&signed_envelope(
+                    9,
+                    serde_json::json!({}),
+                    "elastos.capsule.record.v1"
+                ))
+                .unwrap()
+            ]),
+        ] {
+            for check in [true, false] {
+                let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+                let before = release_files(&data, &binary);
+                let publication = pre_v2_fixture(EMPTY_COMPONENTS, Some(records.clone()));
+                let requests = std::sync::Arc::new(AtomicUsize::new(0));
+                let observed = requests.clone();
+                let binary_cid = raw_cid(b"#!/bin/sh\nprintf 'elastos 0.6.9\\n'\n");
+                let fetch: FetchFn = Box::new(move |cid| {
+                    if cid == binary_cid {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let bytes = publication.content.get(&cid).unwrap().clone();
+                    Box::pin(async move { Ok(bytes) })
+                });
+                let result = run_update_for_data_dir_with_mode(
+                    &data,
+                    &fetch,
+                    None,
+                    check,
+                    Some(publication.head_cid),
+                    "0.7.0",
+                    true,
+                    true,
+                    false,
+                    crate::setup::FirstPartyCarrierContext::Setup,
+                    ApplyMode::Normal,
+                )
+                .await;
+                let error = result.expect_err("invalid archive records passed rollback");
+                assert!(error.is::<ReleaseRefused>(), "--check={check}: {error:#}");
+                assert_eq!(
+                    requests.load(Ordering::SeqCst),
+                    0,
+                    "Runtime fetched before archive record refusal"
+                );
+                assert_eq!(release_files(&data, &binary), before);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_v2_normal_rollback_installs_unpinned_requires_only_with_rollback_admission() {
+        use sha2::Digest as _;
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::write(
+            scratch.path().join("capsule.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema":"elastos.capsule/v1", "name":"system", "version":"0.1.0",
+                "role":"content", "type":"data", "entrypoint":"payload.bin",
+                "projections":["content"], "requires":[{"name":"object-provider", "kind":"capsule"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(scratch.path().join("payload.bin"), b"older support").unwrap();
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        for name in ["capsule.json", "payload.bin"] {
+            let bytes = std::fs::read(scratch.path().join(name)).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, format!("pkg/{name}"), bytes.as_slice())
+                .unwrap();
+        }
+        let archive = tar.into_inner().unwrap().finish().unwrap();
+        let info = serde_json::json!({
+            "release_path":"system.tar.gz", "install_path":"capsules/system", "extract_path":"pkg",
+            "cid":raw_cid(&archive), "size":archive.len(),
+            "checksum":format!("sha256:{}", hex::encode(sha2::Sha256::digest(&archive)))
+        });
+        let components = serde_json::to_vec(&serde_json::json!({
+            "schema":"elastos.components/v1", "capsules":{},
+            "profiles":{"home":{"components":["system"]}},
+            "external":{"system":{"type":"data", "install_path":"capsules/system",
+                "platforms":{(crate::setup::detect_platform()):info}}}
+        }))
+        .unwrap();
+        let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+        let dest = data.join("capsules/system");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("payload.bin"), b"newer support").unwrap();
+        let before = release_files(&data, &binary);
+        let served = std::collections::HashMap::from([(raw_cid(&archive), archive)]);
+        crate::setup::release_closure_tests::transport::FILES
+            .scope(served, async {
+                // Identical archive and Home, but a row without rollback admission.
+                let row = crate::capsule_record::AdmittedRow::for_test(
+                    "system",
+                    &serde_json::from_value(info).unwrap(),
+                );
+                let error = crate::setup::install_first_party_component_via_carrier(
+                    &data,
+                    &row,
+                    &dest,
+                    crate::setup::FirstPartyCarrierContext::Setup,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("bundle_requirement_unpinned"),
+                    "{error:#}"
+                );
+                assert_eq!(release_files(&data, &binary), before);
+                assert_eq!(
+                    std::fs::read(dest.join("payload.bin")).unwrap(),
+                    b"newer support"
+                );
+                let publication = pre_v2_fixture(&components, None);
+                let fetch: FetchFn = Box::new(move |cid| {
+                    let bytes = publication.content.get(&cid).unwrap().clone();
+                    Box::pin(async move { Ok(bytes) })
+                });
+                run_update_for_data_dir_with_mode(
+                    &data,
+                    &fetch,
+                    None,
+                    false,
+                    Some(publication.head_cid),
+                    "0.7.0",
+                    true,
+                    true,
+                    false,
+                    crate::setup::FirstPartyCarrierContext::Setup,
+                    ApplyMode::Normal,
+                )
+                .await
+                .unwrap();
+            })
+            .await;
+        assert_eq!(
+            std::fs::read(dest.join("payload.bin")).unwrap(),
+            b"older support"
+        );
+        assert_eq!(
+            std::fs::read(&binary).unwrap(),
+            b"#!/bin/sh\nprintf 'elastos 0.6.9\\n'\n"
+        );
+        assert_eq!(
+            std::fs::read(data.join("components.json")).unwrap(),
+            components
+        );
+        assert_eq!(
+            std::fs::read(data.join("owner-data")).unwrap(),
+            b"owner data"
+        );
+        assert!(!InstallTransaction::has_pending_recovery(&binary));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn older_rollback_keeps_newer_only_native_provider_after_current_repair() {
+        use sha2::Digest as _;
+        let provider = b"fixture native did-provider";
+        let components = serde_json::to_vec(&serde_json::json!({
+            "schema":"elastos.components/v1", "capsules":{}, "profiles":{},
+            "external":{"did-provider":{"platforms":{(crate::setup::detect_platform()):{
+                "release_path":"did-provider", "install_path":"bin/did-provider",
+                "cid":raw_cid(provider), "size":provider.len(),
+                "checksum":format!("sha256:{:x}", sha2::Sha256::digest(provider))
+            }}}}
+        }))
+        .unwrap();
+        for rollback in [false, true] {
+            let (_fixture, data, binary, _) = default_apply_fixture(&components);
+            std::fs::create_dir_all(data.join("bin")).unwrap();
+            std::fs::write(data.join("bin/did-provider"), provider).unwrap();
+            let metadata = data.join("capsules/did-provider");
+            std::fs::create_dir_all(&metadata).unwrap();
+            std::fs::write(metadata.join("capsule.json"), b"native provider metadata").unwrap();
+            std::os::unix::fs::symlink("capsule.json", metadata.join("metadata-link")).unwrap();
+            let before = release_files(&data, &binary);
+            let publication = pre_v2_fixture(EMPTY_COMPONENTS, None);
+            let head = publication.head_cid.clone();
+            let fetch: FetchFn = Box::new(move |cid| {
+                let bytes = publication.content.get(&cid).unwrap().clone();
+                Box::pin(async move { Ok(bytes) })
+            });
+            let result = run_update_for_data_dir_with_mode(
+                &data,
+                &fetch,
+                None,
+                false,
+                Some(head),
+                "0.7.0",
+                true,
+                rollback,
+                false,
+                crate::setup::FirstPartyCarrierContext::Setup,
+                ApplyMode::Normal,
+            )
+            .await;
+            if rollback {
+                result.unwrap();
+                assert_eq!(
+                    std::fs::read(&binary).unwrap(),
+                    b"#!/bin/sh\nprintf 'elastos 0.6.9\\n'\n"
+                );
+                assert_eq!(
+                    std::fs::read(data.join("components.json")).unwrap(),
+                    EMPTY_COMPONENTS
+                );
+                // CLI downgrade refreshes only the older release's own rows.
+                assert_eq!(
+                    std::fs::read(data.join("bin/did-provider")).unwrap(),
+                    provider
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.to_string().contains("older than installed release"),
+                    "{error:#}"
+                );
+                assert_eq!(release_files(&data, &binary), before);
+                assert_eq!(
+                    std::fs::read(data.join("bin/did-provider")).unwrap(),
+                    provider
+                );
+            }
+            assert_eq!(
+                std::fs::read(metadata.join("capsule.json")).unwrap(),
+                b"native provider metadata"
+            );
+            assert!(metadata.join("metadata-link").is_symlink());
+            assert!(!InstallTransaction::has_pending_recovery(&binary));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_v2_release_requires_explicit_older_rollback() {
+        for (version, rollback, repair, records, succeeds) in [
+            ("0.6.9", false, false, "missing v2", false),
+            ("0.7.0", false, false, "missing v2", false),
+            ("0.7.1", false, false, "missing v2", false),
+            ("0.6.9", true, false, "missing v2", true),
+            ("0.7.0", true, false, "missing v2", false),
+            ("0.7.1", true, false, "missing v2", false),
+            ("0.6.9", false, true, "missing v2", false),
+            ("0.7.0", false, true, "missing v2", false),
+            ("0.7.1", false, true, "missing v2", false),
+            ("0.6.9", true, false, "tampered v2", false),
+            ("0.7.0", false, false, "tampered v2", false),
+            ("0.7.1", false, false, "tampered v2", false),
+            ("0.6.9", true, false, "bad v1", false),
+            ("0.6.9", true, false, "no records", true),
+            ("0.6.9", false, false, "no records", false),
+            ("0.7.0", false, false, "no records", false),
+            ("0.7.1", false, false, "no records", false),
+            ("0.7.0", true, false, "no records", false),
+            ("0.7.1", true, false, "no records", false),
+            ("0.6.9", false, true, "no records", false),
+            ("0.7.0", false, true, "no records", false),
+            ("0.7.1", false, true, "no records", false),
+        ] {
+            let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+            let before = release_files(&data, &binary);
+            let executable = format!("#!/bin/sh\nprintf 'elastos {version}\\n'\n");
+            let mut publication = published_release_with_version(
+                executable.as_bytes(),
+                EMPTY_COMPONENTS,
+                None,
+                version,
+            );
+            let head: serde_json::Value =
+                serde_json::from_slice(&publication.content[&publication.head_cid]).unwrap();
+            let release: serde_json::Value = serde_json::from_slice(
+                &publication.content[head["payload"]["latest_release_cid"].as_str().unwrap()],
+            )
+            .unwrap();
+            let mut payload = release["payload"].clone();
+            payload
+                .as_object_mut()
+                .unwrap()
+                .remove("capsule_records_v2");
+            match records {
+                "tampered v2" => payload["capsule_records_v2"] = serde_json::json!([{}]),
+                "bad v1" => payload["capsule_records"] = serde_json::json!([{}]),
+                "no records" => {
+                    payload.as_object_mut().unwrap().remove("capsule_records");
+                }
+                _ => {}
+            }
+            // Sign exactly these fields; the usual fixture helper supplies v2 records.
+            let release = signed_envelope(7, payload, "elastos.release.v1");
+            let mut head = binding_head(&release);
+            head["version"] = serde_json::json!(version);
+            let head = binding_envelope(head, "elastos.release.head.v1");
+            let head_cid = raw_cid(&head);
+            publication.content.insert(raw_cid(&release), release);
+            publication.content.insert(head_cid.clone(), head);
+            let fetch: FetchFn = Box::new(move |cid| {
+                let bytes = publication.content.get(&cid).unwrap().clone();
+                Box::pin(async move { Ok(bytes) })
+            });
+            let result = run_update_for_data_dir_with_mode(
+                &data,
+                &fetch,
+                None,
+                false,
+                Some(head_cid),
+                "0.7.0",
+                true,
+                rollback,
+                repair,
+                crate::setup::FirstPartyCarrierContext::Setup,
+                ApplyMode::FrozenOffline,
+            )
+            .await;
+            if succeeds {
+                result.unwrap();
+                assert_eq!(std::fs::read(&binary).unwrap(), executable.as_bytes());
+                assert_eq!(
+                    load_trusted_sources(&data)
+                        .unwrap()
+                        .default_source()
+                        .unwrap()
+                        .installed_version,
+                    version
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.is::<ReleaseRefused>(), "{records}: {error:#}");
+                if version == "0.6.9" && !rollback {
+                    assert!(
+                        error.to_string().contains("older than installed release"),
+                        "{error:#}"
+                    );
+                } else if matches!(records, "missing v2" | "no records") {
+                    assert_eq!(
+                        error.to_string(),
+                        crate::capsule_record::UpdateRequired.to_string()
+                    );
+                }
+                assert_eq!(release_files(&data, &binary), before, "{records}");
+            }
+            assert_eq!(
+                std::fs::read(data.join("owner-data")).unwrap(),
+                b"owner data"
+            );
+            assert!(!InstallTransaction::has_pending_recovery(&binary));
         }
     }
 
@@ -5577,15 +6093,58 @@ mod tests {
         assert!(msg.contains("permission denied"));
     }
 
+    #[tokio::test]
+    async fn version_probe_refuses_replacement_before_output_or_child_effect() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("candidate");
+        let bytes = b"#!/bin/sh\nprintf 'elastos 0.1.0\\n'\n";
+        let checksum = format!(
+            "sha256:{}",
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
+        );
+        std::fs::write(&bin, bytes).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = dir.path().join("probe-effect");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nprintf 'elastos 0.1.0\\n'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let error = verify_installed_binary_version(
+            &bin,
+            &checksum,
+            "0.1.0",
+            TEST_INSTALLED_BINARY_VERSION_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("digest"), "{error:#}");
+        assert!(!marker.exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn version_check_outlasts_a_briefly_busy_candidate() {
         let dir = tempfile::tempdir().unwrap();
         let (bin, release) =
             crate::install_transaction::tests::briefly_busy_binary(dir.path(), "0.1.0");
-        verify_installed_binary_version(&bin, "0.1.0", TEST_INSTALLED_BINARY_VERSION_TIMEOUT)
-            .await
-            .unwrap();
+        verify_installed_binary_version(
+            &bin,
+            &format!(
+                "sha256:{}",
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                    std::fs::read(&bin).unwrap()
+                ))
+            ),
+            "0.1.0",
+            TEST_INSTALLED_BINARY_VERSION_TIMEOUT,
+        )
+        .await
+        .unwrap();
         release.join().unwrap();
         assert!(
             crate::install_transaction::TEXT_FILE_BUSY_SEEN.get() >= 1,
@@ -5602,10 +6161,19 @@ mod tests {
         let bin = dir.path().join("slow-version");
         std::fs::write(&bin, b"#!/bin/sh\nsleep 60\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let error =
-            verify_installed_binary_version(&bin, "0.1.0", std::time::Duration::from_secs(1))
-                .await
-                .unwrap_err();
+        let error = verify_installed_binary_version(
+            &bin,
+            &format!(
+                "sha256:{}",
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                    std::fs::read(&bin).unwrap()
+                ))
+            ),
+            "0.1.0",
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             error.to_string(),
             "installed binary version check timed out after 1 seconds"
@@ -6249,6 +6817,8 @@ mod tests {
                     "cid": raw_cid(components), "size": components.len(),
                     "sha256": hex::encode(sha2::Sha256::digest(components))
                 });
+                release["payload"]["capsule_records"] = serde_json::json!([]);
+                release["payload"]["capsule_records_v2"] = serde_json::json!([]);
                 let release = envelope(seed, release["payload"].clone(), "elastos.release.v1");
                 let mut head = binding_head(&release);
                 head["version"] = serde_json::json!(version);

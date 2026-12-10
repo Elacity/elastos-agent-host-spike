@@ -1,5 +1,5 @@
 """Construct offline Cargo inputs from a pinned Git tree (Python 3.11+, POSIX)."""
-import hashlib, json, os, re, subprocess, tomllib
+import errno, hashlib, json, os, re, subprocess, tomllib
 from pathlib import Path
 TRIPLE = r'(?:wasm32|wasm64|aarch64|x86_64|i686|armv7|riscv64gc)-[a-z0-9_]+-[a-z0-9_-]+'
 MAX_BYTES, MAX_FILES, MAX_TOTAL = 16 * 1024**2, 4096, 128 * 1024**2
@@ -22,6 +22,17 @@ def check_sysroot(value):
     try: require(bool(value) and not any(c in value for c in '\r\n\0') and Path(value).is_dir(), 'unpinned_compiler')
     except OSError as error: raise Refusal('unpinned_compiler') from error
     return value
+def toolchain_env():
+    """PATH plus rustup's home, read before HOME is replaced; rustup must not install anything."""
+    home = os.environ.get('RUSTUP_HOME') or os.path.join(os.path.expanduser('~'), '.rustup')
+    require(os.path.isabs(home) and os.path.isdir(home), 'toolchain_home_missing')
+    return {**{k: os.environ[k] for k in ('PATH',) if k in os.environ}, 'RUSTUP_HOME': home, 'RUSTUP_AUTO_INSTALL': '0'}
+def resolve(path):
+    """Path.resolve() that raises on a symlink loop on every Python (3.13 returns instead)."""
+    try: os.stat(path)
+    except OSError as error:
+        if error.errno == errno.ELOOP: raise
+    return path.resolve()
 def rustc_sysroot(env):
     try:
         result = subprocess.run(['rustc', '--print', 'sysroot'], cwd='/', env=env, capture_output=True, timeout=30)
@@ -35,7 +46,7 @@ def cargo_inputs(src, files, release, target):
         require(isinstance(value, str), 'malformed_toml')
         require(value and not value.startswith('/') and not re.search(r'[\\\x00]|^[A-Za-z]:', value), 'external_path_dependency')
         require(not ('..' in value.split('/') and any(c in value for c in '*?[')) and all('**' not in p or p == '**' for p in value.split('/')), 'external_path_dependency')
-        require((base / value).resolve().is_relative_to(src) and all(p.resolve().is_relative_to(src) for p in base.glob(value)), 'external_path_dependency')
+        require((base / value).resolve().is_relative_to(src) and all(p.resolve().is_relative_to(src) for p in (base.glob(value) if any(c in value for c in '*?[') else ())), 'external_path_dependency')
     def deps(base, value):
         for dep in table(value).values():
             require(isinstance(dep, (dict, str)), 'malformed_toml')
@@ -52,7 +63,7 @@ def cargo_inputs(src, files, release, target):
             require(tc.get('channel') == release and 'path' not in tc and ('targets' not in tc or target in tc['targets']), 'unpinned_compiler')
         if Path(lower).name != 'cargo.toml': continue
         manifests[base] = doc; ws, pkg = table(doc.get('workspace', {})), table(doc.get('package', {}))
-        require('workspace' not in pkg, 'workspace_redirect')
+        require('workspace' not in pkg, 'workspace_redirect'); require('project' not in doc, 'malformed_toml')
         for group in (doc, ws, *table(doc.get('target', {})).values()):
             for key in ('dependencies', 'dev-dependencies', 'build-dependencies', 'dev_dependencies', 'build_dependencies'): deps(base, table(group).get(key, {}))
         for group in table(doc.get('patch', {})).values(): deps(base, group)
@@ -76,6 +87,12 @@ def cargo_inputs(src, files, release, target):
     lock = tomllib.loads((src / 'Cargo.lock').read_text(encoding='utf-8'))
     require(isinstance(lock.get('package'), list) and all(isinstance(p, dict) for p in lock['package']), 'malformed_toml')
     return lock['package'], local
+def parse_compiler(verbose, observed=None):
+    require(isinstance(verbose, str), 'unpinned_compiler')
+    lines = verbose.strip().splitlines(); require(bool(lines), 'unpinned_compiler'); pairs = [s.split(': ', 1) for s in lines[1:]]
+    require(all(len(p) == 2 for p in pairs), 'unpinned_compiler'); compiler = dict(pairs)
+    require(len(compiler) == len(pairs) and compiler.get('binary') == 'rustc' and all(compiler.get(k) for k in ('release', 'commit-hash', 'host', 'LLVM version')) and lines[0].startswith('rustc ') and matches(r'\d+\.\d+\.\d+', compiler['release']) and matches(r'[0-9a-f]{40}', compiler['commit-hash']) and matches(TRIPLE, compiler['host']) and matches(r'\d+\.\d+\.\d+', compiler['LLVM version']) and (observed is None or verbose.strip() == observed.strip()), 'unpinned_compiler')
+    return compiler
 def prepare(spec, repo, work_dir, rustc_verbose, target, sysroot=None):
     """Return (src_dir, cleared environment, cargo argv); run argv with cwd=src_dir."""
     if not isinstance(rustc_verbose, str) or not isinstance(target, str): raise TypeError('rustc_verbose and target must be strings')
@@ -83,13 +100,10 @@ def prepare(spec, repo, work_dir, rustc_verbose, target, sysroot=None):
     repo, work_dir = Path(repo), Path(work_dir)
     try: return _prepare(spec, repo.resolve(strict=True), work_dir.absolute(), rustc_verbose, target, sysroot)
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error: raise Refusal('malformed_toml') from error
-    except OSError as error: raise Refusal('invalid_input') from error
+    except (OSError, RuntimeError) as error: raise Refusal('invalid_input') from error
 def _prepare(spec, repo, work, observed, target, sysroot=None):
     fields(spec, ('revision', 'rustc_verbose', 'target', 'source_closure', 'dependencies'))
-    require(isinstance(spec['rustc_verbose'], str), 'unpinned_compiler')
-    lines = spec['rustc_verbose'].strip().splitlines(); require(bool(lines), 'unpinned_compiler'); pairs = [s.split(': ', 1) for s in lines[1:]]
-    require(all(len(p) == 2 for p in pairs), 'unpinned_compiler'); compiler = dict(pairs)
-    require(len(compiler) == len(pairs) and compiler.get('binary') == 'rustc' and all(compiler.get(k) for k in ('release', 'commit-hash', 'host', 'LLVM version')) and lines[0].startswith('rustc ') and matches(r'\d+\.\d+\.\d+', compiler['release']) and matches(r'[0-9a-f]{40}', compiler['commit-hash']) and matches(TRIPLE, compiler['host']) and matches(r'\d+\.\d+\.\d+', compiler['LLVM version']) and spec['rustc_verbose'].strip() == observed.strip(), 'unpinned_compiler')
+    env = toolchain_env(); compiler = parse_compiler(spec['rustc_verbose'], observed)
     require(isinstance(spec['target'], str) and spec['target'] in TARGETS and spec['target'] == target, 'unpinned_target')
     for option, expected in (('--is-inside-work-tree', b'true\n'), ('--is-bare-repository', b'false\n'), ('--show-prefix', b'\n'), ('--show-toplevel', os.fsencode(repo) + b'\n')): require(git(repo, 'rev-parse', option) == expected, 'invalid_repository')
     for setting in git(repo, 'config', '--list', '-z').split(b'\0'):
@@ -103,6 +117,7 @@ def _prepare(spec, repo, work, observed, target, sysroot=None):
     require(isinstance(spec['source_closure'], list) and isinstance(deps['packages'], list), 'invalid_spec')
     for entry in spec['source_closure']: fields(entry, ('path', 'sha256'))
     for package in deps['packages']: fields(package, ('name', 'version'), ('source', 'checksum', 'dependencies', 'replace'))
+    resolve(work)  # Refuse loops before the existing-output refusal.
     require(not work.exists() and not work.is_symlink(), 'work_dir_exists')
     for parent in work.resolve().parents:
         require(not any(p.name.casefold() in ('cargo.toml', 'rust-toolchain', 'rust-toolchain.toml') or (p.name.casefold() == '.cargo' and any(c.name.casefold() in ('config', 'config.toml') for c in p.iterdir())) for p in parent.iterdir()), 'ancestor_build_config')
@@ -110,7 +125,7 @@ def _prepare(spec, repo, work, observed, target, sysroot=None):
     for record in git(repo, 'ls-tree', '-r', '-z', '-l', spec['revision']).split(b'\0')[:-1]:
         meta, raw = record.split(b'\t', 1); mode, kind, oid, size = meta.split()
         require(mode in (b'100644', b'100755') and kind == b'blob', 'unsupported_tree_entry')
-        name = raw.decode('utf-8')
+        name = raw.decode('utf-8', 'replace'); require(name.encode('utf-8') == raw, 'invalid_path')
         require(name and not re.search(r'[\\\x00]', name) and all(p.casefold() not in ('', '.', '..', '.git') for p in name.split('/')), 'invalid_path')
         for i in range(1, len(name.split('/')) + 1):
             prefix = '/'.join(name.split('/')[:i])
@@ -138,8 +153,7 @@ def _prepare(spec, repo, work, observed, target, sysroot=None):
         require('source' not in p, 'unsupported_dependency_source')
         require(matches(r'[A-Za-z0-9_-]+', p.get('name')) and matches(r'\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?', p.get('version')), 'unpinned_dependency')
         require((p['name'], p['version']) in local, 'external_path_dependency')
-    env = {k: os.environ[k] for k in ('PATH', 'RUSTUP_HOME') if k in os.environ}
     env.update(HOME=str(work / 'home'), TMPDIR=str(work / 'tmp'), CARGO_HOME=str(cargo), CARGO_TARGET_DIR=str(work / 'target'), RUSTUP_TOOLCHAIN=compiler['release'] + '-' + compiler['host'], CARGO_INCREMENTAL='0', SOURCE_DATE_EPOCH='0', LC_ALL='C', TZ='UTC')
-    sysroot = check_sysroot(sysroot) if sysroot is not None else rustc_sysroot(env); flags = ['--remap-path-prefix=' + str(path) + '=' + replacement for path, replacement in ((sysroot, '/rust'), (work / 'home', '/home'), (cargo, '/cargo'), (src, '/src'))]
+    sysroot = check_sysroot(sysroot) if sysroot is not None else rustc_sysroot(env); flags = ['--remap-path-prefix=' + str(path) + '=' + replacement for path, replacement in ((sysroot, '/rust'), (work / 'home', '/home'), (work / 'target', '/target'), (work / 'tmp', '/tmp'), (cargo, '/cargo'), (src, '/src'))]
     (cargo / 'config.toml').write_text('[net]\noffline = true\n[build]\nrustflags = ' + json.dumps(flags, ensure_ascii=False) + '\n', encoding='utf-8')
     return src, env, ['cargo', 'build', '--locked', '--offline', '--target', target, '--manifest-path', str(src / 'Cargo.toml')]

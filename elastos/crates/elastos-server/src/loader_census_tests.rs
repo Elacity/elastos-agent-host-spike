@@ -109,23 +109,26 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Both model wrappers delegate to spawn_model_checked. Keep the retired
+        // command rows at zero: a direct Command builder makes them fail. The
+        // checked OS launch sites retain their own rows below and above.
         row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_linux",
             "command",
             "host process",
-            "CID+DID",
-            "P2-8",
-            1,
+            "admitted rights+checked directory+bound executable",
+            "B3 S10",
+            0,
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
+            "spawn_confined_model",
             "command",
             "host process",
-            "CID+DID",
-            "P2-8",
-            1,
+            "admitted rights+checked directory+bound executable",
+            "B3 S10",
+            0,
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
@@ -248,6 +251,26 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/api/gateway_server.rs",
             "detect_advertisable_ips",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
+        // `elastos build-capsule` runs cargo from PATH without byte admission.
+        row(
+            "elastos-server/src/build_cmd.rs",
+            "cargo",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
+        // The same command asks rustc for its sysroot, also from PATH.
+        row(
+            "elastos-server/src/build_cmd.rs",
+            "rustc_sysroot",
             "command",
             "host process",
             "none",
@@ -1031,7 +1054,7 @@ fn rows() -> Vec<Row> {
             "verify_installed_binary_version",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -1040,7 +1063,7 @@ fn rows() -> Vec<Row> {
             "verify_installed_binary_version",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -1049,7 +1072,7 @@ fn rows() -> Vec<Row> {
             "command",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -1058,16 +1081,16 @@ fn rows() -> Vec<Row> {
             "exec_controller",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
         row(
             "elastos-server/src/update_controller/child.rs",
-            "spawn",
+            "spawn_inner",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -1269,37 +1292,62 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_linux",
+            "Self::spawn_model_checked(binary, config).await?",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_confined_model",
+            "Self::spawn_model_checked(binary, config).await?",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_model_checked",
+            "super::child::start(super::child::ChildSpec {",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_model_checked",
+            "let executable = binary.duplicate();",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_model_checked",
+            "tokio::task::spawn_blocking(",
+        ),
+        (
+            "elastos-runtime/src/provider/child.rs",
+            "start",
+            "os_entry::start_generic_child(spec)?",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_generic_child",
+            "failure_record::start_generic(spec)",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_generic_child",
+            "super::child::macos_start(spec)",
+        ),
+        (
+            "elastos-runtime/src/provider/failure_record.rs",
+            "start_generic",
+            "preexec_installer::prepare_model(&admitted, inputs, verified.exec_path())",
+        ),
+        (
+            "elastos-runtime/src/provider/failure_record.rs",
+            "start_generic",
             "verify_at_spawn()",
         ),
         (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_linux",
-            "Command::new(prepared.exec_path())",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_linux",
-            "Self::spawn_command(",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
-            "verify_at_spawn()",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
-            "command.arg(\"-p\").arg(policy).arg(prepared.exec_path())",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
-            "Self::spawn_command(",
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "spec.executable.verify_at_spawn()?",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_owned_helpers",
-            "verify_at_spawn()",
+            "verify_at_spawn_blocking()",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1314,7 +1362,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_timeouts",
-            "verify_at_spawn()",
+            "verify_at_spawn_blocking()",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1404,6 +1452,16 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "elastos-server/src/server_infra.rs",
             "spawn_browser_local_exit",
             "prepared.configure_command(&mut command)",
+        ),
+        (
+            "elastos-runtime/src/provider/checked_executable.rs",
+            "verify_at_spawn_blocking",
+            ".verify_at_spawn()",
+        ),
+        (
+            "elastos-runtime/src/provider/checked_executable.rs",
+            "verify_at_spawn_blocking",
+            "tokio::task::spawn_blocking(",
         ),
     ] {
         let text = &sources[file];

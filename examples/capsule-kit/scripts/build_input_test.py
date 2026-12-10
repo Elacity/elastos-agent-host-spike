@@ -57,6 +57,8 @@ class BuildInputTests(unittest.TestCase):
         paths = sorted(self.git('ls-files', '-z').decode().strip('\0').split('\0'))
         self.spec['source_closure'] = [dict(path=p, sha256=hashlib.sha256(
             self.git('show', 'HEAD:' + p)).hexdigest()) for p in paths]
+        if not (self.root / 'Cargo.lock').exists():
+            return  # a stray-lockfile case on a case-sensitive host: refused before the lock is read
         lock = (self.root / 'Cargo.lock').read_bytes()
         self.spec['dependencies']['sha256'] = hashlib.sha256(lock).hexdigest()
         if parse_lock:
@@ -186,11 +188,18 @@ class BuildInputTests(unittest.TestCase):
         self.refresh()
         self.prepare()
 
+    def test_workspace_member_dot(self):
+        original = (self.root / 'Cargo.toml').read_text()
+        self.write('Cargo.toml', original + '\n[workspace]\nmembers=["."]\n')
+        self.refresh()
+        self.prepare()
+
     def test_malformed_toml(self):
         original = (self.root / 'Cargo.toml').read_text()
         for text in ('[broken', 'dependencies=[]', 'target=[]', 'workspace=[]',
                      'lib=[]', 'bin="bad"', 'package=[]', '[dependencies]\nx=[]',
-                     '[workspace]\nmembers="bad"', '[workspace]\ndependencies=[]'):
+                     '[workspace]\nmembers="bad"', '[workspace]\ndependencies=[]',
+                     '[project]\nname="app"\nversion="0.1.0"\nworkspace="ws"'):
             self.write('Cargo.toml', text + '\n')
             self.refresh()
             self.refuses('malformed_toml')
@@ -283,6 +292,17 @@ class BuildInputTests(unittest.TestCase):
         self.refresh()
         self.refuses('malformed_toml')
 
+    def test_non_utf8_tree_path(self):
+        real = kit.git
+        def fake(root, *args, **kw):
+            out = real(root, *args, **kw)
+            if args[:1] == ('ls-tree',):
+                meta = out.split(b'\0')[0].split(b'\t', 1)[0]
+                out += meta + b'\tsrc/bad\xff.rs\0'
+            return out
+        with patch.object(kit, 'git', side_effect=fake):
+            self.refuses('invalid_path')
+
     def test_sysroot_failure(self):
         env = {'PATH': os.environ['PATH']}
         for output, status in ((b'/absent', 0), (b'\xff', 0), (b'/tmp\n/injected', 0),
@@ -326,8 +346,9 @@ class BuildInputTests(unittest.TestCase):
         with patch.dict(os.environ, hostile):
             src, env, _ = self.prepare()
         self.assertEqual(env['RUSTUP_TOOLCHAIN'], '1.95.0-aarch64-apple-darwin')
-        self.assertEqual(set(env), {'PATH', 'HOME', 'TMPDIR', 'CARGO_HOME', 'CARGO_TARGET_DIR',
-                                  'CARGO_INCREMENTAL', 'SOURCE_DATE_EPOCH', 'LC_ALL', 'TZ', 'RUSTUP_TOOLCHAIN'} | ({'RUSTUP_HOME'} if 'RUSTUP_HOME' in os.environ else set()))
+        self.assertEqual(set(env), {'PATH', 'HOME', 'TMPDIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'RUSTUP_HOME', 'RUSTUP_AUTO_INSTALL',
+                                  'CARGO_INCREMENTAL', 'SOURCE_DATE_EPOCH', 'LC_ALL', 'TZ', 'RUSTUP_TOOLCHAIN'})
+        self.assertEqual(env['RUSTUP_AUTO_INSTALL'], '0')
         self.assertEqual(env['TZ'], 'UTC')
         config = tomllib.loads((Path(env['CARGO_HOME']) / 'config.toml').read_text(encoding='utf-8'))
         self.assertTrue(config['net']['offline'])
@@ -335,6 +356,7 @@ class BuildInputTests(unittest.TestCase):
         self.assertEqual(config['build']['rustflags'], [
             '--remap-path-prefix=' + str(path) + '=' + replacement for path, replacement in
             ((self.base, '/rust'), (self.work / 'home', '/home'),
+             (self.work / 'target', '/target'), (self.work / 'tmp', '/tmp'),
              (Path(env['CARGO_HOME']), '/cargo'), (src, '/src'))])
 
     def test_symlink_gitlink_case_collisions(self):
@@ -389,6 +411,44 @@ class BuildInputTests(unittest.TestCase):
         with self.assertRaisesRegex(kit.Refusal, '^invalid_repository$'):
             kit.prepare(self.spec, self.root / 'src', self.work, RUSTC, TARGET)
 
+    def test_symlink_loop(self):
+        loop = self.base / 'loop'
+        loop.symlink_to(loop)
+        for path in (loop, loop / 'child'):
+            for repo, work in ((path, self.work), (self.root, path)):
+                with self.subTest(repo=repo, work=work), self.assertRaisesRegex(kit.Refusal, '^invalid_input$'):
+                    kit.prepare(self.spec, repo, work, RUSTC, TARGET)
+
+    def test_symlink_loop_any_python(self):
+        # Python 3.13's Path.resolve() returns on a loop; emulate it so the guard is proven on 3.11 and 3.12 too.
+        loop = self.base / 'loop'
+        loop.symlink_to(loop)
+        lenient = lambda path, strict=False: Path(os.path.realpath(path, strict=strict))
+        for work in (loop, loop / 'child'):
+            with self.subTest(work=work), patch.object(Path, 'resolve', lenient), \
+                 self.assertRaisesRegex(kit.Refusal, '^invalid_input$'):
+                kit.prepare(self.spec, self.root, work, RUSTC, TARGET)
+
+    def test_symlink_loop_plant(self):
+        result = unittest.TestResult()
+        with patch.object(kit, 'resolve', lambda path: path.resolve()):
+            BuildInputTests('test_symlink_loop_any_python').run(result)
+        self.assertTrue(result.failures, result.errors)
+        print('loop guard plant: emulated-3.13 row RED; original module preserved')
+
+    def test_toolchain_home(self):
+        operator = self.base / 'operator'
+        (operator / '.rustup').mkdir(parents=True)
+        base = {k: v for k, v in os.environ.items() if k != 'RUSTUP_HOME'}
+        with patch.dict(os.environ, dict(base, HOME=str(operator)), clear=True):
+            self.assertEqual(kit.toolchain_env()['RUSTUP_HOME'], str(operator / '.rustup'))
+        for extra in ({'HOME': str(self.base / 'absent')}, {'RUSTUP_HOME': 'relative'},
+                      {'RUSTUP_HOME': str(self.base / 'absent')}):
+            with self.subTest(extra=extra), patch.dict(os.environ, dict(base, **extra), clear=True):
+                work = self.work
+                self.refuses('toolchain_home_missing')
+                self.assertFalse(work.exists())
+
     def test_refusal_plants(self):
         source = MODULE.read_text()
         for code, row in (('dirty_source', 'test_dirty_acceptance'), ('unpinned_compiler', 'test_compiler_acceptance')):
@@ -407,8 +467,7 @@ class BuildInputTests(unittest.TestCase):
     def test_real_offline_cargo_metadata(self):
         observed = subprocess.run(['rustc', '-vV'], check=True, capture_output=True, text=True).stdout
         self.spec.update(rustc_verbose=observed, target=TARGET)
-        with patch.dict(os.environ, {'RUSTUP_HOME': os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup'))}):
-            src, env, cmd = kit.prepare(self.spec, self.root, self.work, observed, self.spec['target'])
+        src, env, cmd = kit.prepare(self.spec, self.root, self.work, observed, self.spec['target'])
         result = subprocess.run(['cargo', 'metadata', '--locked', '--offline', '--format-version', '1',
                                  '--manifest-path', str(src / 'Cargo.toml')], cwd=src, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
