@@ -2739,6 +2739,25 @@ async function loadShareMode() {
   }
 }
 
+// Local capsule previews use the admitted content entrypoint, mounted by Runtime
+// under /capsule-data. Keep shared revisions on their existing relative paths.
+async function loadCapsulePreview(entrypoint) {
+  state.mode = "share";
+  elements.shareShell.classList.remove("hidden");
+  elements.shareSidebar.classList.add("hidden");
+  const segments = entrypoint.split("/");
+  try {
+    if (segments.some((part) => !part || part === "." || part === ".." || part.includes("\\"))) {
+      throw new Error("Invalid capsule document path.");
+    }
+    const markdown = await loadText("/capsule-data/" + segments.map(encodeURIComponent).join("/"));
+    const title = markdown.match(/^#\s+(.+)$/m)?.[1]?.trim() || segments.at(-1);
+    setSharePreview(title, markdown, "Read-only capsule preview.", []);
+  } catch (error) {
+    elements.sharePreview.textContent = readableDocumentsError(error, "Capsule document could not be loaded.");
+  }
+}
+
 function loadLockedMode() {
   state.mode = "locked";
   document.title = "Open Documents from Home · ElastOS";
@@ -2757,6 +2776,11 @@ function loadLockedMode() {
   } else if (window.location.pathname.startsWith("/apps/documents")) {
     loadLockedMode();
   } else {
-    await loadShareMode();
+    const entrypoint = new URLSearchParams(window.location.search).get("capsule_entry");
+    if (entrypoint !== null) {
+      await loadCapsulePreview(entrypoint);
+    } else {
+      await loadShareMode();
+    }
   }
 })();

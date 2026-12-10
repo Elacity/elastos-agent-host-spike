@@ -974,7 +974,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/share_cmd.rs",
-            "run_open",
+            "materialize_share_preview",
             "content import",
             "content import",
             "CID",
@@ -1184,6 +1184,10 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
         for (label, needle) in [
             ("command", "Command::new("),
             ("content import", "prepare_capsule_from_content_provider("),
+            (
+                "content import",
+                "elastos_server::content::materialize_capsule_for_preview(",
+            ),
             ("bundle start", bundle_start.as_str()),
             ("bundle start", bundle_run.as_str()),
             ("staged folder start", staged_folder.as_str()),

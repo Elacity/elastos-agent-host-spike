@@ -252,9 +252,29 @@ entrypoint inside the capsule directory.
 ./elastos/target/release/elastos init my-docs --type content
 ```
 
-This creates `my-docs/capsule.json` and `my-docs/README.md`. Add content, then
-use `elastos share my-docs` to publish a share or `elastos run my-docs` for the
-self-contained data preview.
+This creates `my-docs/capsule.json` and `my-docs/README.md`. The manifest is
+passive. The Documents viewer supplies the preview, so the content manifest
+does not declare callable interfaces.
+
+For a local preview, trust your publisher key in this Home as described below.
+Sign and stage the content, then run it:
+
+```bash
+elastos sign-bundle my-docs
+elastos stage-bundle my-docs --signature my-docs.sig.json
+elastos run my-docs
+```
+
+Runtime opens the admitted Documents viewer at the content's declared
+entrypoint. On a signed release, install the viewer with
+`elastos setup --with documents`. On a source Home, sign and stage the
+installed `capsules/documents` folder with a publisher key that the Home trusts.
+Sign and stage again after changing either source folder.
+
+Use `elastos share my-docs` to publish a share. The publishing Home signs a local
+preview bundle and records its link to the published CID. Run the printed
+`elastos open elastos://<cid> --browser` command on that Home. Other Homes still
+require an independently admitted bundle.
 
 ## Run a Component
 

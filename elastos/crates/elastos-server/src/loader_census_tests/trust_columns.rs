@@ -1084,12 +1084,12 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/share_cmd.rs",
-            function: "run_open",
+            function: "materialize_share_preview",
             call: "content import",
             class: "n/a",
             trust_root: "content-cid",
             verified_when: "at-every-start",
-            evidence: ["prepare_capsule_fro", "m_content_provider("].concat(),
+            evidence: ["materialize_capsule_for_", "preview("].concat(),
             os_path: "",
         },
         TrustColumn {

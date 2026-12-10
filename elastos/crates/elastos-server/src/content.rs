@@ -3569,6 +3569,14 @@ pub async fn prepare_capsule_from_content_provider(
     registry: &ProviderRegistry,
     cid: &str,
 ) -> anyhow::Result<PathBuf> {
+    Ok(materialize_capsule_for_preview(registry, cid).await?.keep())
+}
+
+/// Keep the materialized files alive only for the duration of a preview.
+pub async fn materialize_capsule_for_preview(
+    registry: &ProviderRegistry,
+    cid: &str,
+) -> anyhow::Result<tempfile::TempDir> {
     let manifest_bytes = match fetch_bytes_via_provider(registry, cid, Some("capsule.json")).await {
         Ok(bytes) => bytes,
         Err(capsule_err) => {
@@ -3618,7 +3626,7 @@ pub async fn prepare_capsule_from_content_provider(
         }
     }
 
-    Ok(temp_dir.keep())
+    Ok(temp_dir)
 }
 
 #[async_trait]
