@@ -87,15 +87,15 @@ const MODULE_ARGUMENT: &str = module_argument!();
 /// its run folder as it saw it during its run (task 039: the runner removes
 /// the folder once the engine exits). Each record sits beside the stand-in's
 /// own path, `$0`, in the test's own stand-in folder, outside the work root:
-/// a copy of the module in `$0.module`, the folder's mode in `$0.mode` and
-/// its entries in `$0.entries`. A later run of the same stand-in writes over
-/// them. Every command is named by its absolute path (the engine has no
-/// environment).
+/// a copy of the module in `$0.module` and its entries in `$0.entries`. A
+/// later run of the same stand-in writes over them. Every command is named by
+/// its absolute path (the engine has no environment). The folder's mode is
+/// not recorded here: `stat` format flags differ by operating system, and the
+/// private-folder test reads it with `std::fs` while the folder still exists.
 macro_rules! record_run_folder {
     () => {
         concat!(
             "/bin/cp \"$module\" \"$0.module\"\n",
-            "/usr/bin/stat -f %Lp \"${module%/*}\" > \"$0.mode\"\n",
             "/bin/ls -A \"${module%/*}\" > \"$0.entries\"\n",
         )
     };
@@ -245,8 +245,8 @@ fn names(folder: &Path) -> Vec<String> {
     names
 }
 
-/// What the stand-in at `program` recorded as `kind` (`module`, `mode` or
-/// `entries`) through [`RECORD_RUN_FOLDER`] during its last run.
+/// What the stand-in at `program` recorded as `kind` (`module` or `entries`)
+/// through [`RECORD_RUN_FOLDER`] during its last run.
 fn recorded(program: &Path, kind: &str) -> Vec<u8> {
     let record = PathBuf::from(format!("{}.{kind}", program.display()));
     fs::read(&record).unwrap_or_else(|error| panic!("read {}: {error}", record.display()))
@@ -414,34 +414,78 @@ fn work_root_must_be_absolute_and_canonical() {
     assert_eq!(names(&base), ["link", "marking", "real"]);
 }
 
+/// Permission bits of `run_dir` (`0o777` mask) once it exists. `runner` is the
+/// engine thread: the runner deletes the folder when that thread's engine
+/// exits, so a thread that has already finished has nothing left to read.
+fn run_folder_mode(
+    run_dir: &Path,
+    runner: &std::thread::JoinHandle<Result<EngineRun, Refusal>>,
+) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if runner.is_finished() {
+            panic!(
+                "the engine exited before the mode of {} was read",
+                run_dir.display()
+            );
+        }
+        if let Ok(metadata) = fs::metadata(run_dir) {
+            return metadata.permissions().mode() & 0o777;
+        }
+        if Instant::now() >= deadline {
+            panic!("the run folder {} did not appear", run_dir.display());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn run_directory_is_private_and_new() {
     let (_bundle, value) = fixture();
     let engines = TempDir::new("run-private-engines");
     let engines = canonical(&engines);
-    let cat = stand_in(&engines, "cat", CAT_MODULE);
+    // The stand-in waits until this file exists, so the test can read the run
+    // folder's mode before the runner removes the folder.
+    let release = engines.join("release-private-mode");
+    let cat = stand_in(
+        &engines,
+        "cat",
+        &format!(
+            "#!/bin/sh\n{header}\
+             while [ ! -f '{path}' ]; do\n\
+             /bin/sleep 0.05\n\
+             done\n\
+             cat \"$module\"\n",
+            header = MODULE_ARGUMENT,
+            path = release.display(),
+        ),
+    );
     let tmp = TempDir::new("run-private");
     let root = canonical(&tmp);
 
-    // The run folder's mode as the engine saw it, during its run. Task 039: a
-    // second run in the same root finds no folder (the first was removed) and
-    // makes a new one, private too; each leaves the root empty.
+    // The run folder's mode from its metadata, while the engine is inside it.
+    // Task 039: a second run in the same root finds no folder (the first was
+    // removed) and makes a new one, private too; each leaves the root empty.
     for run in ["first", "second"] {
+        let _ = fs::remove_file(&release);
+        let handle = {
+            let value = value.clone();
+            let cat = cat.clone();
+            let root = root.clone();
+            std::thread::spawn(move || {
+                run_engine(&value, Engine::Wasmtime, &cat, &root, &TEST_CONTROL)
+            })
+        };
+        let mode = run_folder_mode(&root.join("wasmtime"), &handle);
+        fs::write(&release, b"go").expect("release the engine");
         assert_eq!(
-            ran(run_engine(
-                &value,
-                Engine::Wasmtime,
-                &cat,
-                &root,
-                &TEST_CONTROL
-            )),
-            MODULE,
-            "{run} run"
+            mode, 0o700,
+            "{run} run: the run folder mode is {mode:#o}, not 0o700"
         );
         assert_eq!(
-            recorded(&cat, "mode"),
-            b"700\n",
-            "{run} run: the run folder is not private"
+            ran(handle.join().expect("the runner thread panicked")),
+            MODULE,
+            "{run} run"
         );
         assert!(
             names(&root).is_empty(),
@@ -904,6 +948,24 @@ fn run_engine_removes_its_run_folder_after_every_outcome() {
     }
 }
 
+/// `refusal` is a failed removal at `path`: the runner's removal reason and
+/// its own sentence, not an operating-system error number or text.
+fn assert_removal_refused(refusal: &Refusal, path: &Path, engine_kind: Engine) {
+    assert!(
+        matches!(refusal.reason, Reason::RunDirNotRemoved(_)),
+        "{engine_kind}: not the removal reason: {refusal}"
+    );
+    assert_eq!(refusal.path, path, "{engine_kind}");
+    let prefix = format!(
+        "{}: the run folder cannot be removed after the engine exited:",
+        path.display()
+    );
+    assert!(
+        refusal.to_string().starts_with(&prefix),
+        "{engine_kind}: {refusal}"
+    );
+}
+
 /// Task 039: a stand-in that, during its run, writes one extra file into its
 /// own run folder. After a success the run is refused with the removal reason
 /// and the run folder's path; only the runner's own module file is deleted,
@@ -943,18 +1005,7 @@ fn run_folder_that_cannot_be_removed_is_refused() {
             &root,
             &TEST_CONTROL,
         ));
-        match &refusal.reason {
-            Reason::RunDirNotRemoved(error) => assert_eq!(error.raw_os_error(), Some(66)),
-            _ => panic!("{engine_kind}: not the removal reason: {refusal}"),
-        }
-        assert_eq!(refusal.path, run_dir, "{engine_kind}");
-        assert_eq!(
-            refusal.to_string(),
-            format!(
-                "{}: the run folder cannot be removed after the engine exited: Directory not empty (os error 66)",
-                run_dir.display()
-            )
-        );
+        assert_removal_refused(&refusal, &run_dir, engine_kind);
         assert_eq!(
             names(&run_dir),
             ["extra"],
@@ -972,11 +1023,7 @@ fn run_folder_that_cannot_be_removed_is_refused() {
             &root,
             &TEST_CONTROL,
         ));
-        match &refusal.reason {
-            Reason::RunDirNotRemoved(error) => assert_eq!(error.raw_os_error(), Some(1)),
-            _ => panic!("{engine_kind}: not the removal reason: {refusal}"),
-        }
-        assert_eq!(refusal.path, module, "{engine_kind}");
+        assert_removal_refused(&refusal, &module, engine_kind);
         assert!(
             module.is_dir() && names(&module).is_empty(),
             "{engine_kind}: the folder at the module file's path was not left as it was"
@@ -1231,6 +1278,15 @@ fn stand_in_version(name: &str) -> String {
     };
     format!("{engine_name} {pinned} (stand-in)")
 }
+
+/// Shell body for a [`marked`] stand-in whose module run replaces itself with
+/// `/bin/sleep 600`, and whose `argv[0]` is the module path, so `pgrep -f` and
+/// `pkill -f` on the work root still see it. `/bin/sh` has no `exec -a`, so
+/// bash performs the replacement.
+const SLEEP_AS_MODULE: &str = concat!(
+    module_argument!(),
+    "exec /bin/bash -c 'exec -a \"$1\" /bin/sleep 600' bash \"$module\"\n",
+);
 
 /// A stand-in engine `name` that, asked `--version`, leaves `<name>.version`
 /// in `folder` and prints [`stand_in_version`]; started for a module run, it
@@ -2915,36 +2971,47 @@ fn run_refuses_a_module_memory_with_no_maximum_on_both_engines() {
 fn run_refuses_a_memory_maximum_above_the_declared_size_on_both_engines() {
     let tmp = TempDir::new("run33-above");
     let root = canonical(&tmp);
-    let cases: [(&str, &[u8], Option<u32>, u64, u32, &str); 2] = [
-        (
-            "two-mb",
-            &MAXIMUM_33,
-            Some(2),
-            33,
-            2,
-            "the module's memory maximum, 33 × 64 KiB, is above the declared 2 MB (32 × 64 KiB): the module is not run uncapped",
-        ),
-        (
-            "default",
-            &MAXIMUM_1025,
-            None,
-            1025,
-            64,
-            "the module's memory maximum, 1025 × 64 KiB, is above the declared 64 MB (1024 × 64 KiB): the module is not run uncapped",
-        ),
+    struct AboveCase<'a> {
+        case: &'a str,
+        limits: &'a [u8],
+        declared: Option<u32>,
+        pages: u64,
+        memory_mb: u32,
+        text: &'a str,
+    }
+    let cases = [
+        AboveCase {
+            case: "two-mb",
+            limits: &MAXIMUM_33,
+            declared: Some(2),
+            pages: 33,
+            memory_mb: 2,
+            text: "the module's memory maximum, 33 × 64 KiB, is above the declared 2 MB (32 × 64 KiB): the module is not run uncapped",
+        },
+        AboveCase {
+            case: "default",
+            limits: &MAXIMUM_1025,
+            declared: None,
+            pages: 1025,
+            memory_mb: 64,
+            text: "the module's memory maximum, 1025 × 64 KiB, is above the declared 64 MB (1024 × 64 KiB): the module is not run uncapped",
+        },
     ];
-    for (case, limits, declared, pages, memory_mb, text) in cases {
-        let module = memory_module(limits, GROW_TO_THE_CAP);
-        let reasons = refused_for_memory(&root, case, &module, declared, text);
-        assert_eq!(reasons.len(), 3, "{case}");
+    for case in cases {
+        let module = memory_module(case.limits, GROW_TO_THE_CAP);
+        let reasons = refused_for_memory(&root, case.case, &module, case.declared, case.text);
+        assert_eq!(reasons.len(), 3, "{}", case.case);
         for reason in &reasons {
             assert!(
                 matches!(
                     reason,
                     Reason::MemoryMaximumAboveDeclared { maximum, memory_mb: declared_mb }
-                        if *maximum == pages && *declared_mb == memory_mb
+                        if *maximum == case.pages && *declared_mb == case.memory_mb
                 ),
-                "{case}: not MemoryMaximumAboveDeclared {{ {pages}, {memory_mb} }}: {reason}"
+                "{}: not MemoryMaximumAboveDeclared {{ {}, {} }}: {reason}",
+                case.case,
+                case.pages,
+                case.memory_mb
             );
         }
     }
@@ -4584,11 +4651,7 @@ fn run_stops_wasmtime_at_its_budget_and_never_starts_wasmer() {
     let engines = work_root(&root, "engines");
     let wasmtime = find_engine(Engine::Wasmtime.name()).unwrap_or_else(|| {
         eprintln!("wasmtime not found on PATH: a looping stand-in takes its place");
-        marked(
-            &engines,
-            "wasmtime",
-            &format!("{MODULE_ARGUMENT}exec -a \"$module\" /bin/sleep 600\n"),
-        )
+        marked(&engines, "wasmtime", SLEEP_AS_MODULE)
     });
     let wasmer = counting(&engines, "wasmer");
     let key = fresh_key();
@@ -4747,11 +4810,7 @@ fn budget_refusal_receipt_names_its_reason() {
     let tmp = TempDir::new("run44-budget-receipt");
     let root = canonical(&tmp);
     let engines = work_root(&root, "engines");
-    let wasmtime = marked(
-        &engines,
-        "wasmtime",
-        &format!("{MODULE_ARGUMENT}exec -a \"$module\" /bin/sleep 600\n"),
-    );
+    let wasmtime = marked(&engines, "wasmtime", SLEEP_AS_MODULE);
     let wasmer = counting(&engines, "wasmer");
     let work = work_root(&root, "work");
 
@@ -5196,11 +5255,14 @@ const CANCEL_ANSWER: Duration = Duration::from_secs(5);
 /// Task 045: run `call` on a thread, wait (at most [`LIVE_WAIT`], polling
 /// `live_processes(work_root)`) for a live process of its run, then fire
 /// `handle` and wait at most [`CANCEL_ANSWER`] for the answer. It returns the
-/// answer and how long after `cancel()` it came. Task 042's discipline: if the
-/// wait fails (a `pgrep` error, no process within 10 s, or the run ending
-/// first) or no answer comes within 5 s of the cancel, [`stop_run_engines`]
-/// stops every engine of the run, the thread is joined, and only then does the
-/// test fail.
+/// answer and how long after `cancel()` it came. If the run has already
+/// answered because its process exited, that answer is returned and nothing
+/// is cancelled after the fact: a cancel seen before the runner reaps an
+/// already-exited process would report `Cancelled` for a run that had ended.
+/// If the wait fails another way (a `pgrep` error, or no process within 10 s
+/// while the run is still going) or no answer comes within 5 s of the cancel,
+/// [`stop_run_engines`] stops every engine of the run, the thread is joined,
+/// and only then does the test fail.
 fn cancel_once_live<T: Send + 'static>(
     work_root: &Path,
     handle: &CancelHandle,
@@ -5211,28 +5273,33 @@ fn cancel_once_live<T: Send + 'static>(
         (answer, Instant::now())
     });
     let deadline = Instant::now() + LIVE_WAIT;
-    let live = loop {
+    loop {
         match live_processes(work_root) {
-            Ok(pids) if !pids.is_empty() => break Ok(()),
-            Ok(_) if Instant::now() < deadline && !runner.is_finished() => {
-                std::thread::sleep(Duration::from_millis(20))
+            Ok(pids) if !pids.is_empty() => break,
+            Ok(_) if runner.is_finished() => {
+                let (answer, _) = runner.join().expect("the runner thread panicked");
+                return (answer, Duration::ZERO);
             }
+            Ok(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             Ok(_) => {
-                break Err(
-                    "no engine process showed up within 10 s, or the run ended first".to_owned(),
-                )
+                let stopped = stop_run_engines(work_root, &runner);
+                let joined = runner.join();
+                panic!(
+                    "no engine process showed up within 10 s; then stopped the run's engines \
+                     (problems: {stopped:?}) and joined the runner (it panicked: {})",
+                    joined.is_err()
+                );
             }
-            Err(error) => break Err(error),
+            Err(error) => {
+                let stopped = stop_run_engines(work_root, &runner);
+                let joined = runner.join();
+                panic!(
+                    "{error}; then stopped the run's engines (problems: {stopped:?}) and joined \
+                     the runner (it panicked: {})",
+                    joined.is_err()
+                );
+            }
         }
-    };
-    if let Err(error) = live {
-        let stopped = stop_run_engines(work_root, &runner);
-        let joined = runner.join();
-        panic!(
-            "{error}; then stopped the run's engines (problems: {stopped:?}) and joined the \
-             runner (it panicked: {})",
-            joined.is_err()
-        );
     }
     handle.cancel();
     let cancelled = Instant::now();
@@ -5395,11 +5462,7 @@ fn run_cancelled_during_wasmtime_never_starts_wasmer() {
     let tmp = TempDir::new("run45-two");
     let root = canonical(&tmp);
     let engines = work_root(&root, "engines");
-    let wasmtime = marked(
-        &engines,
-        "wasmtime",
-        &format!("{MODULE_ARGUMENT}exec -a \"$module\" /bin/sleep 600\n"),
-    );
+    let wasmtime = marked(&engines, "wasmtime", SLEEP_AS_MODULE);
     let wasmer = counting(&engines, "wasmer");
     let work = work_root(&root, "work");
     let control = RunControl::new(CANCEL_TEST_BUDGET);
@@ -5489,11 +5552,7 @@ fn refused_and_failed_runs_leave_nothing_under_the_scratch_root() {
     assert_census_empty(&work, "failed engine");
 
     let engines = work_root(&root, "engines-budget");
-    let wasmtime = marked(
-        &engines,
-        "wasmtime",
-        &format!("{MODULE_ARGUMENT}exec -a \"$module\" /bin/sleep 600\n"),
-    );
+    let wasmtime = marked(&engines, "wasmtime", SLEEP_AS_MODULE);
     let wasmer = counting(&engines, "wasmer");
     let work = work_root(&root, "work-budget");
     let (result, _) = answer_within_watchdog(&work, BUDGET, {

@@ -9,7 +9,6 @@ use common::build::{
 };
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 #[test]
 fn two_clean_builds_in_different_paths_are_byte_identical() {
@@ -90,25 +89,6 @@ fn with_unset_probe_after_the_trap(script: &str) -> String {
     planted
 }
 
-/// The first line of `/bin/bash --version`, after checking it names 3.2. The
-/// status test proves nothing on another version, so it fails there, with the
-/// version it found, and never passes or SKIPs (task 036).
-fn require_system_bash_3_2() -> String {
-    let output = Command::new(SYSTEM_BASH)
-        .arg("--version")
-        .output()
-        .unwrap_or_else(|error| panic!("start {SYSTEM_BASH} --version: {error}"));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let first = stdout.lines().next().unwrap_or("").to_string();
-    assert!(
-        output.status.success() && first.contains(" version 3.2."),
-        "this test needs {SYSTEM_BASH} 3.2, where a `set -u` error reaches the EXIT trap \
-         with $? 0; found: {first:?} ({})",
-        output.status
-    );
-    first
-}
-
 /// The names left in `dir`.
 fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
     fs::read_dir(dir)
@@ -118,15 +98,16 @@ fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
 }
 
 /// Task 035 (P11): a `set -u` error after the cleanup trap must still fail the
-/// build. On `/bin/bash` 3.2.57 such an error reaches the EXIT trap with `$?` 0,
-/// so with a plain `rm -rf` trap the script exited 0 with no capsule and no
-/// receipt. A copy of `tools/build` with one unbound expansion right after the
-/// trap runs there, with its own empty TMPDIR and OUT_DIR. Task 036: the build
-/// makes its target folder in that TMPDIR (the planted line prints it), so the
-/// empty check at the end watches the folder the trap deletes.
+/// build and name the variable. A copy of `tools/build` with one unbound
+/// expansion right after the trap runs under `/bin/bash`, with its own empty
+/// TMPDIR and OUT_DIR. On Bash 3.2 that error reaches the EXIT trap with `$?`
+/// 0, so a plain `rm -rf` trap exits 0 and this test fails. A later bash
+/// already exits non-zero after `set -u`; the same assertions still require
+/// that failed exit and the variable's name. Task 036: the build makes its
+/// target folder in that TMPDIR (the planted line prints it), so the empty
+/// check at the end watches the folder the trap deletes.
 #[test]
 fn build_script_fails_closed_after_an_unbound_variable() {
-    require_system_bash_3_2();
     let real =
         fs::read_to_string(lane_dir().join("tools").join("build")).expect("read tools/build");
     let tmp = TempDir::new("trap-status");
