@@ -355,8 +355,15 @@ The signer derives both lists from verified components. Records name the
 capsule's declared version and stay byte-identical while its bytes and identity
 stay unchanged. A folder beyond the 64 MiB walk budget or the 174-leaf per-file
 UnixFS limit installs and passes release-closure checks using the archive CID as
-its bundle CID. Component launch (`walk_folder_start`) refuses such a folder
-until archive verification at launch is added in a follow-up. Two empty lists
+its bundle CID. At launch, Runtime checks the cached archive against the signed
+size and SHA-256. For a raw CID, Runtime compares its digest with that SHA-256.
+For a dag-pb CID, Runtime rebuilds the CID with Kubo's balanced UnixFS layout.
+It uses 256 KiB chunks, up to 174 links per node, and dag-pb leaves for the
+release import's CIDv0. For CIDv1, it checks the raw-leaf and dag-pb leaf profiles.
+Runtime compares the result with the signed bundle CID and refuses other codecs. It compares the installed tree and its receipts with
+the archive, loads the component from the verified archive bytes, and checks
+its release dependencies with the walk budget left after counting the tree. Folders
+within the walk limits still launch through the folder walk. Two empty lists
 describe a release with zero capsule rows. A Home whose release lacks v2 records
 requires an update before capsule admission.
 
@@ -442,6 +449,19 @@ needed once and print it, `curl -fsSL '<publisher gateway>/install.sh' | bash`,
 with the URL built from the gateway the Home was installed from and quoted as
 one shell word. Older updaters (alpha.15 and earlier) say the publisher's signed
 release is not valid for this Home.
+
+## Verified executable starts
+
+Before a verified start, Runtime checks the executable bytes against the
+expected digest. Linux executes the open file. macOS checks a private copy
+before executing it. For recovery of an older macOS release, Runtime checks
+and uses the installed executable so the older release sees its installed
+path and mode.
+
+The digest check confirms the bytes that Runtime read. It does not make
+those bytes immutable. On Linux and macOS, another process with the same UID
+can change the bytes that exec reads after the check. Verified starts do not
+provide isolation from other processes that run under the same UID.
 
 ## Withdraw a bad release
 

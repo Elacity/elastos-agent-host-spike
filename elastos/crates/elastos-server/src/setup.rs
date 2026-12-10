@@ -11405,12 +11405,8 @@ pub(crate) mod tests {
             };
             let components = serde_json::to_vec(&components).unwrap();
             let fetch: crate::update::FetchFn = Box::new(move |key| {
-                let bytes = if key == expected_key {
-                    bytes.clone()
-                } else {
-                    assert_eq!(key, "release-path:kubo.tar.gz");
-                    b"newer bytes under the same name".to_vec()
-                };
+                assert_eq!(key, expected_key);
+                let bytes = bytes.clone();
                 Box::pin(async move { Ok(bytes) })
             });
             let (_stage, paths) = stage_update_support(
@@ -14189,7 +14185,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_update_installs_support_newly_required_by_home_profile_only_on_a_home() {
+    async fn terminal_update_selects_home_profile_by_release_records_or_installed_home() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path();
         let component = |name: &str, platform: &str| {
@@ -14227,7 +14223,32 @@ pub(crate) mod tests {
         );
         // The updater installs the new manifest bytes before support.
         fs::write(data_dir.join("components.json"), &new_bytes).unwrap();
-        let records = pinned_update(&new_bytes);
+        // A v2 target always completes the Home profile, even on first setup.
+        // An explicit Undo from v2 to a signed pre-records release still uses
+        // the installed Home document to select that profile.
+        let release = signed_release_envelope(
+            serde_json::json!({
+                "schema": "elastos.release/v1",
+                "platforms": {"x86_64-linux": {"components": {
+                    "cid": catalog_head_cid(&new_bytes).unwrap(),
+                    "sha256": hex::encode(sha2::Sha256::digest(&new_bytes)),
+                    "size": new_bytes.len(),
+                }}}
+            }),
+            "elastos.release.v1",
+        );
+        let publisher = crate::crypto::encode_signing_key_did(&release_publisher());
+        let (_, next) = crate::capsule_record::admit_pre_records_rollback(
+            &release,
+            &[publisher],
+            &new_bytes,
+            "x86_64-linux",
+        )
+        .unwrap();
+        let records = crate::capsule_record::UpdateRecords {
+            installed: pinned_update(&old_bytes).next.records().cloned(),
+            next,
+        };
         let update = || {
             refresh_installed_components_for_update(
                 data_dir,
@@ -14238,9 +14259,7 @@ pub(crate) mod tests {
             )
         };
 
-        // Restored non-Home checks. A refresh without v2 records is refused
-        // before it writes, so the Home-profile binary stays absent. The old
-        // check expected that refresh to succeed and install nothing.
+        // A refresh without release admission is refused before it writes.
         let refused = refresh_installed_components_for_update(
             data_dir,
             Some(&old_bytes),
@@ -14258,11 +14277,22 @@ pub(crate) mod tests {
         assert!(!data_dir.join("bin/optional-tool").exists());
         assert!(!data_dir.join("bin/other-platform").exists());
 
+        // Explicit Undo without an installed Home leaves the profile absent.
+        assert!(update().await.unwrap().is_empty());
+        assert!(!data_dir.join("bin/chat-room").exists());
+
         // A records-bearing release selects its Home profile before the Home
-        // document exists. That is why the restored empty-install check cannot
-        // stay on this refresh: chat-room is the profile component, and
-        // components outside the profile stay absent.
-        assert_eq!(update().await.unwrap(), vec!["chat-room".to_string()]);
+        // document exists. Components outside the profile stay absent.
+        let refreshed = refresh_installed_components_for_update(
+            data_dir,
+            Some(&old_bytes),
+            &new_bytes,
+            "linux-amd64",
+            &pinned_update(&new_bytes),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refreshed, vec!["chat-room".to_string()]);
         assert_eq!(
             fs::read(data_dir.join("bin/chat-room")).unwrap(),
             b"chat-room-binary"
