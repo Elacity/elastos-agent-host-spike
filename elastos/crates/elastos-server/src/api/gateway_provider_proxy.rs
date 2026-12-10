@@ -436,16 +436,21 @@ async fn third_party_provider_proxy(
             format!("provider {scheme} is not running"),
         ),
         Err(err) => {
-            // Keep a typed I/O fault visible to the gateway's error filter.
+            use elastos_runtime::provider::{is_bridge_transport_failure, ProviderError};
+
+            // CapsuleProvider carries bridge I/O and JSON faults as text.
+            let bridge_fault = is_bridge_transport_failure(&err)
+                || matches!(&err, ProviderError::Provider(message) if message.starts_with("serialization error: "));
             let err = match err {
-                elastos_runtime::provider::ProviderError::Io(err) => anyhow::Error::from(err),
+                ProviderError::Io(err) => anyhow::Error::from(err),
                 err => anyhow::Error::from(err),
             };
-            provider_proxy_json_error(
-                StatusCode::BAD_GATEWAY,
-                "provider_error",
-                gateway_error_text(&scheme, &err),
-            )
+            let message = if bridge_fault {
+                gateway_private_error_text(&scheme, &err)
+            } else {
+                gateway_error_text(&scheme, &err)
+            };
+            provider_proxy_json_error(StatusCode::BAD_GATEWAY, "provider_error", message)
         }
     }
 }

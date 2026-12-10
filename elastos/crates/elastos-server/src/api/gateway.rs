@@ -1930,11 +1930,15 @@ pub(super) fn gateway_error_text(what: &str, err: &anyhow::Error) -> String {
 /// local path, in which case the fixed sentence (and `err` goes to the log).
 pub(super) fn gateway_shown_text(what: &str, text: String, err: &anyhow::Error) -> String {
     if crate::library::hides_a_local_path(&text) || crate::library::is_raw_fault(err) {
-        tracing::warn!("{what} request failed: {err:#}");
-        format!("{what} {GATEWAY_INTERNAL_ERROR_TEXT}")
+        gateway_private_error_text(what, err)
     } else {
         text
     }
+}
+
+fn gateway_private_error_text(what: &str, err: &anyhow::Error) -> String {
+    tracing::warn!("{what} request failed: {err:#}");
+    format!("{what} {GATEWAY_INTERNAL_ERROR_TEXT}")
 }
 
 fn gateway_internal_error(err: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {

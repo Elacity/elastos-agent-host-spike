@@ -10,6 +10,7 @@ const SECOND_CID: &str = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxq
 
 struct RecordingProvider {
     scheme: &'static str,
+    fault: Option<String>,
     calls: Arc<TokioMutex<Vec<Value>>>,
 }
 
@@ -19,6 +20,7 @@ impl RecordingProvider {
         (
             Arc::new(Self {
                 scheme,
+                fault: None,
                 calls: Arc::clone(&calls),
             }),
             calls,
@@ -42,6 +44,9 @@ impl Provider for RecordingProvider {
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
         self.calls.lock().await.push(request.clone());
+        if let Some(fault) = &self.fault {
+            return Err(ProviderError::Provider(fault.clone()));
+        }
         Ok(json!({
             "status": "ok",
             "data": {
@@ -249,6 +254,52 @@ async fn third_party_declared_operation_reaches_provider() {
             "amount": "10",
         })
     );
+}
+
+#[tokio::test]
+async fn gateway_provider_proxy_keeps_capsule_faults_private() {
+    // Match the strings CapsuleProvider::send_raw carries in ProviderError::Provider.
+    const HOST_PATH: &str = "/var/elastos-test/provider/stdout";
+    for fault in [
+        format!("I/O error: failed to read {HOST_PATH}"),
+        "I/O error: broken pipe".to_owned(),
+        "serialization error: expected value at line 1 column 1".to_owned(),
+        format!("could not open {HOST_PATH}"),
+    ] {
+        let home = RouteHome::new();
+        let token = home.install_declaring_app();
+        home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+            .await;
+        let calls = Arc::new(TokioMutex::new(Vec::new()));
+        let provider = Arc::new(RecordingProvider {
+            scheme: THIRD_PARTY_SCHEME,
+            fault: Some(fault.clone()),
+            calls: Arc::clone(&calls),
+        });
+        let owner = ClaimOwner::Capsule {
+            name: TEST_CIDV1.to_owned(),
+            instance: format!("bundle:{TEST_CIDV1}"),
+        };
+        provider_claims::register_capsule(&home.registry, &owner, provider)
+            .await
+            .unwrap();
+
+        let (status, bytes) = home
+            .post_provider(THIRD_PARTY_SCHEME, "quote", &token, "null", "{}")
+            .await;
+        assert_eq!(calls.lock().await.len(), 1);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(!text.contains(HOST_PATH));
+        assert!(!text.contains(&fault));
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["code"], "provider_error");
+        assert_eq!(
+            body["message"],
+            "example request failed on this Runtime; the Runtime log has the cause"
+        );
+    }
 }
 
 #[tokio::test]
