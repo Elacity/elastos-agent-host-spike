@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Check an installed PERF-1 trial batch against the reviewed reference budgets."""
 import argparse
-import importlib
+import importlib.util
 import json
 from pathlib import Path
 import sys
 
-baseline = importlib.import_module("perf1-baseline")
+baseline_spec = importlib.util.spec_from_file_location(
+    "perf1_baseline", Path(__file__).resolve().with_name("perf1-baseline.py"))
+baseline = importlib.util.module_from_spec(baseline_spec)
+baseline_spec.loader.exec_module(baseline)
 require = baseline.require
 BUDGETS = Path(__file__).resolve().with_name("perf1-budgets.json")
+MAX_JSON_BYTES = 32 * 2**20
 TIMING = ("home_ready_s", "app_launch_to_result_s", "home_start_to_result_s")
 DISK = ("post_use_non_fixture_allocated_bytes", "fixture_delta_allocated_bytes")
 PROCESS = dict(zip(("peak_rss", "idle_median_rss"), baseline.RSS_TOTALS))
@@ -20,7 +24,11 @@ def reject_json_constant(_constant):
 
 
 def read(path):
-    value = json.loads(path.read_bytes(), parse_constant=reject_json_constant)
+    with path.open("rb") as stream:
+        payload = stream.read(MAX_JSON_BYTES + 1)
+    if len(payload) > MAX_JSON_BYTES:
+        raise ValueError("JSON input exceeds size limit")
+    value = json.loads(payload, parse_constant=reject_json_constant)
     if not isinstance(value, dict):
         raise ValueError("expected an object")
     return value
@@ -46,18 +54,20 @@ def app_identity(batch):
 
 def measure(reference, rows, rules, seen):
     for row in rows:
-        require(row.get("status") == "passed",
-                f"failed_trial: {row.get('failure') or 'unknown_failure'}")
+        if row.get("status") != "passed":
+            # A trial can fail after it records a provider census. Retain
+            # the named start verdict when that evidence is available.
+            startup = row.get("startup")
+            results = startup.get("provider_results") if isinstance(startup, dict) else None
+            if isinstance(results, dict):
+                for role, result in sorted(results.items()):
+                    baseline.provider_state(role, result)
+            raise baseline.Failure(f"failed_trial: {row.get('failure') or 'unknown_failure'}")
         require(not any(row.get(key) for key in
                         ("cleanup_failure", "fixture_cleanup_failure", "private_root_retained")),
                 "trial_cleanup_failed")
-        startup = row.get("startup")
-        reasons = startup.get("skip_or_missing") if isinstance(startup, dict) else None
-        if isinstance(reasons, dict):
-            for role, reason in sorted(reasons.items()):
-                require(reason != baseline.trial.START_FAILURE, f"provider_start_failed: {role}")
     require(len(rows) == rules["trials_per_batch"], "wrong_trial_count")
-    result = baseline.merge(rows, reference["lane"])
+    result = baseline.merge(rows, reference["lane"], confirmed_providers_only=True)
     for key in IDENTITY:
         require(result[key] == reference[key], f"baseline_mismatch: {key}")
     require(app_identity(result) == app_identity(reference), "baseline_mismatch: app")
@@ -150,8 +160,9 @@ Report-only mode prints the verdict and returns zero. After the lab
 records and reviews a passing installed batch on the 2 GiB Linux aarch64
 NAS, review the ceilings with at least 25% headroom where the device
 allows it. Then change mode to enforce in perf1-budgets.json. Under
-enforcement the reference lane and unknown lanes return 1 on a failed
-or unconfirmed verdict. Comparison lanes still report and return zero.
+enforcement, invalid input returns 1. The reference lane also returns 1
+on a failed or unconfirmed verdict. Valid comparison batches report and
+return zero.
 """)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("receipts", type=Path, nargs="+")
@@ -164,11 +175,10 @@ or unconfirmed verdict. Comparison lanes still report and return zero.
     lane = None
     try:
         reference = read(args.baseline)
-        if isinstance(reference.get("lane"), str):
-            lane = reference["lane"]
         require(not args.retry or len(args.retry) == 1, "unexpected_retry_batch")
         report = evaluate(reference, [read(path) for path in args.receipts], rules,
                           [read(path) for path in args.retry[0]] if args.retry else None)
+        lane = reference["lane"]
     except baseline.Failure as exc:
         report = dict(state="fail", failures=[str(exc)])
     except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:

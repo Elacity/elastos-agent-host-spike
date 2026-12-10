@@ -14,7 +14,7 @@ spec.loader.exec_module(baseline)
 
 def receipt():
     disk = {k: dict(allocated=10, logical=12) for k in baseline.CATEGORIES}
-    return {
+    row = {
         "schema": "elastos.perf1.trial/v1", "status": "passed", "mode": "app",
         "cache": "uncontrolled",
         "host": dict(os="Linux", architecture="aarch64", release="test",
@@ -29,12 +29,30 @@ def receipt():
                     processes=[dict(pid=42, role="home_host_including_carrier", names=["host"],
                                     phase="startup", samples=[[0, "startup", 100, None]],
                                     peak_rss=100, hwm=None, idle_median_rss=None)]),
-        "startup": dict(default_profile=[], pids_by_role={},
-                        skip_or_missing=dict.fromkeys(baseline.PROVIDERS, baseline.trial.SKIP_PROFILE)),
         "disk": dict(setup=copy.deepcopy(disk), staging=copy.deepcopy(disk), use=disk,
                      app_delta_basis=baseline.DELTA_BASIS,
                      app_delta_by_category={k: dict(allocated=0, logical=0) for k in disk}),
     }
+
+    for pid, role in enumerate(baseline.trial.PROVIDERS, 100):
+        if not role.endswith("local-exit"):
+            row["rss"]["processes"].append(provider(pid, role))
+    with TemporaryDirectory() as tmp:
+        record_startup(row, Path(tmp))
+    return row
+
+
+def provider(pid, role):
+    return dict(pid=pid, start_identity=f"birth-{pid}", names=[role], phase="startup",
+                samples=[[1, "startup", 8, None], [10, "idle", 9, None], [32, "idle", 9, None]], peak_rss=9)
+
+
+def record_startup(row, data, active=None):
+    if active is None:
+        active = {(p["pid"], p["start_identity"]) for p in row["rss"]["processes"]
+                  if "start_identity" in p}
+    row["startup"] = baseline.trial.startup_evidence(
+        data, row["rss"], row["installed"]["components_manifest"], "aarch64", active, 32)
 
 
 class BaselineTest(unittest.TestCase):
@@ -50,23 +68,11 @@ class BaselineTest(unittest.TestCase):
             Path(__file__).resolve().parents[1].joinpath("components.json").read_text())
         row = self.first
         row["installed"]["components_manifest"] = manifest
-        # Exercise the producer and consumer together. Model boot providers with
-        # RSS, an unconfigured pair of local exits, and no Kubo process.
-        for pid, role in enumerate(baseline.trial.PROVIDERS, 100):
-            if role.endswith("local-exit"):
-                continue
-            row["rss"]["processes"].append(dict(
-                pid=pid, names=[role], phase="startup",
-                samples=[[1, "startup", 9, None]], peak_rss=9))
         with TemporaryDirectory() as tmp:
-            row["startup"] = baseline.trial.startup_evidence(
-                Path(tmp), None, row["rss"], manifest, "aarch64")
+            record_startup(row, Path(tmp))
             observed = copy.deepcopy(row)
-            observed["rss"]["processes"].append(dict(
-                pid=200, names=["kubo"], phase="app",
-                samples=[[2, "app", 9, None]], peak_rss=9))
-            observed["startup"] = baseline.trial.startup_evidence(
-                Path(tmp), None, observed["rss"], manifest, "aarch64")
+            observed["rss"]["processes"].append(provider(200, "kubo"))
+            record_startup(observed, Path(tmp))
         result = baseline.merge([row, observed], "aarch64-linux")
         coverage = result["provider_coverage"]
         self.assertEqual(row["startup"]["default_profile"], manifest["profiles"]["home"]["components"])
@@ -76,35 +82,61 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual(coverage["kubo"]["sampled_trials"], 1)
         self.assertEqual(coverage["media-provider"]["skips"], {"not started by this profile": 2})
 
-    def test_runtime_start_failure_is_not_a_skip(self):
-        cases = (
-            ("browser-engine-adapter", "Failed to start browser-engine-adapter: error", True),
-            ("did-provider", "Failed to spawn did-provider: error", False),
-            ("did-provider", "Skipping did-provider because startup failed", False),
-            ("object-provider", "Skipping object-provider due to verification failure: checksum", False),
-            ("model-provider", "Skipping model-provider: initialization failed", False),
-            ("wallet-provider", "Skipping wallet-provider: status check timed out", True),
-            ("media-provider", "Skipping media-provider due to invalid private config", False),
-        )
-        for role, message, sampled in cases:
-            with self.subTest(message=message), TemporaryDirectory() as tmp:
-                data = Path(tmp)
-                log = data / "update-controller/runtime.log"
-                log.parent.mkdir()
-                log.write_text(f"=== start; generation test; unix time 1 ===\n{message}\n")
-                row = copy.deepcopy(self.first)
-                if sampled:
-                    row["rss"]["processes"].append(dict(
-                        pid=77, names=[role], phase="startup",
-                        samples=[[1, "startup", 9, None]], peak_rss=9))
-                startup = baseline.trial.startup_evidence(
-                    data, "test", row["rss"], row["installed"]["components_manifest"], "aarch64")
-                reason = startup["skip_or_missing"].get(role)
-                row["startup"]["skip_or_missing"][role] = reason
-                row["startup"]["pids_by_role"] = startup["pids_by_role"]
-                with self.assertRaisesRegex(baseline.Failure, f"^missing_provider_sample: {role}$"):
-                    baseline.merge([row], "aarch64-linux")
-                self.assertEqual(reason, "unresolved: runtime reported a start failure")
+    def test_post_spawn_exit_is_a_failed_start(self):
+        for role in ("browser-engine-adapter", "chain-provider"):
+            for reuse_pid in (False, True):
+                with self.subTest(role=role, reuse_pid=reuse_pid), TemporaryDirectory() as tmp:
+                    row = copy.deepcopy(self.first)
+                    processes = row["rss"]["processes"]
+                    dead = next(p for p in processes if p["names"] == [role])
+                    dead["samples"] = [[1, "startup", 9, None]]
+                    active = {(p["pid"], p["start_identity"]) for p in processes
+                              if p is not dead and "start_identity" in p}
+                    if reuse_pid:
+                        active.add((dead["pid"], "reused"))
+                    record_startup(row, Path(tmp), active)
+                    result = row["startup"]["provider_results"][role]
+                    self.assertEqual(result, {"state": "failed", "reason": "process_exited_before_idle_end"})
+                    with self.assertRaisesRegex(baseline.Failure,
+                            f"^provider_start_failed: {role}: process_exited_before_idle_end$"):
+                        baseline.merge([row], "aarch64-linux")
+
+    def test_missing_required_provider_fails_without_logs(self):
+        row = self.first
+        row["rss"]["processes"] = [p for p in row["rss"]["processes"]
+                                   if p["names"] != ["chain-provider"]]
+        with TemporaryDirectory() as tmp:
+            record_startup(row, Path(tmp))
+        with self.assertRaisesRegex(baseline.Failure,
+                "^provider_start_failed: chain-provider: no_confirmed_process_at_idle_end$"):
+            self.merge()
+
+    def test_log_text_cannot_override_live_census(self):
+        with TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            log = data / "update-controller/runtime.log"
+            log.parent.mkdir()
+            log.write_text("=== start; generation test; unix time 1 ===\nFailed to start chain-provider\n")
+            record_startup(self.first, data)
+        self.assertEqual(self.merge()["provider_coverage"]["chain-provider"]["sampled_trials"], 2)
+
+    def test_shared_local_exit_binary_needs_unambiguous_attribution(self):
+        row = self.first
+        row["rss"]["processes"].append(provider(200, "browser-local-exit"))
+        with TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            browser = data / "config/browser-local-exit.json"
+            browser.parent.mkdir()
+            browser.touch()
+            record_startup(row, data)
+            self.assertEqual(row["startup"]["provider_results"]["browser-local-exit"]["state"], "started")
+            wallet = data / "ElastOS/SystemServices/WalletConnect/config.json"
+            wallet.parent.mkdir(parents=True)
+            wallet.touch()
+            record_startup(row, data)
+        for role in ("browser-local-exit", "walletconnect-local-exit"):
+            self.assertEqual(row["startup"]["provider_results"][role],
+                             dict(state="failed", reason="ambiguous_process_identity"))
 
     def test_receipt_refusals(self):
         cases = [
@@ -177,29 +209,44 @@ class BaselineTest(unittest.TestCase):
             with self.assertRaisesRegex(baseline.Failure, "^unsupported_baseline_host$"):
                 baseline.current_lane()
 
-    def test_missing_provider_sample(self):
-        for reason in (None, "", "unresolved: no PID sample", "start failure",
-                       "runtime reported a skip or a start failure",
-                       "runtime reported a skip", baseline.trial.SKIP_PROFILE):
-            with self.subTest(reason=reason):
-                startup = self.second["startup"]
-                if reason == baseline.trial.SKIP_PROFILE:
-                    startup["pids_by_role"]["did-provider"] = [999]
-                startup["skip_or_missing"]["did-provider"] = reason
-                with self.assertRaisesRegex(baseline.Failure, "missing_provider_sample: did-provider"):
+    def test_invalid_or_missing_started_evidence(self):
+        results = self.second["startup"]["provider_results"]
+        original = copy.deepcopy(results["did-provider"])
+        for change in (dict(pid=999), dict(start_identity="wrong"), dict(sample=[1, "startup", 8, None]),
+                       dict(sample=[10, "idle", 9, None]), dict(sample=[32, "idle", 999, None])):
+            with self.subTest(change=change):
+                results["did-provider"] = copy.deepcopy(original)
+                results["did-provider"]["processes"][0].update(change)
+                with self.assertRaisesRegex(baseline.Failure, "^missing_provider_sample: did-provider$"):
                     self.merge()
+        del results["did-provider"]
+        with self.assertRaisesRegex(baseline.Failure, "^missing_provider_result: did-provider$"):
+            self.merge()
 
-    def test_provider_with_sample_needs_no_skip(self):
-        for row in (self.first, self.second):
-            startup = row["startup"]
-            del startup["skip_or_missing"]["did-provider"]
-            startup["pids_by_role"]["did-provider"] = [77]
-            row["rss"]["processes"].append(dict(
-                pid=77, names=["did-provider"], phase="startup",
-                samples=[[1, "startup", 9, None]], peak_rss=9))
-        result = self.merge()
-        self.assertEqual(result["provider_coverage"]["did-provider"]["sampled_trials"], 2)
-        self.assertEqual(result["rss_by_process"][0]["role"], "did-provider")
+    def test_started_roles_need_separate_processes(self):
+        results = self.second["startup"]["provider_results"]
+        results["did-provider"] = copy.deepcopy(results["chain-provider"])
+        with self.assertRaisesRegex(baseline.Failure, "^missing_provider_sample: did-provider$"):
+            self.merge()
+
+    def test_home_process_cannot_prove_a_provider_role(self):
+        evidence = self.second["startup"]["provider_results"]["did-provider"]["processes"][0]
+        host = self.second["rss"]["processes"][0]
+        host.update(start_identity="host-birth", samples=[evidence["sample"]])
+        evidence.update(pid=host["pid"], start_identity=host["start_identity"])
+        with self.assertRaisesRegex(baseline.Failure, "^missing_provider_sample: did-provider$"):
+            self.merge()
+
+    def test_unknown_state_is_refused_even_with_a_sample(self):
+        self.second["startup"]["provider_results"]["did-provider"]["state"] = "unknown"
+        with self.assertRaisesRegex(baseline.Failure, "^unknown_provider_state: did-provider$"):
+            self.merge()
+
+    def test_eager_provider_cannot_be_excluded(self):
+        self.second["startup"]["provider_results"]["did-provider"] = {
+            "state": "not_started_by_profile", "reason": baseline.trial.SKIP_PROFILE}
+        with self.assertRaisesRegex(baseline.Failure, "^invalid_provider_exclusion: did-provider$"):
+            self.merge()
 
     def test_mismatched_build(self):
         for key in baseline.HASHES:
@@ -226,10 +273,11 @@ class BaselineTest(unittest.TestCase):
         self.second["disk"]["use"]["caches"]["allocated"] += 30
         self.second["disk"]["app_delta_by_category"]["caches"]["allocated"] += 30
         result = self.merge()
-        self.assertEqual(result["rss_by_process"][0]["metrics"]["peak_rss"],
+        self.assertEqual(next(p["metrics"]["peak_rss"] for p in result["rss_by_process"]
+                              if p["role"] == "home_host_including_carrier"),
                          dict(count=2, median=110, min=100, max=120, range=20))
         self.assertEqual(result["apps"]["fixture"]["disk_delta_bytes"]["total"]["allocated"]["median"], 15)
-        self.assertEqual(result["provider_coverage"]["did-provider"]["skips"], {baseline.trial.SKIP_PROFILE: 2})
+        self.assertEqual(result["provider_coverage"]["did-provider"]["sampled_trials"], 2)
 
     def test_run_trial_exit_status(self):
         for status in (0, 1, -15):
@@ -275,7 +323,7 @@ class BaselineTest(unittest.TestCase):
 
     def test_runner_keeps_failed_coverage_receipt_without_baseline(self):
         row = self.first
-        row["startup"]["skip_or_missing"]["object-provider"] = baseline.trial.START_FAILURE
+        row["startup"]["provider_results"]["object-provider"] = dict(state="failed", reason="test_failure")
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             output = root / "output"
@@ -286,7 +334,7 @@ class BaselineTest(unittest.TestCase):
             with patch.object(baseline, "current_lane", return_value="aarch64-linux"), \
                  patch.object(baseline, "load_pin", return_value=row["installed"]), \
                  patch.object(baseline, "run_trial", side_effect=write_receipt):
-                with self.assertRaisesRegex(baseline.Failure, "^missing_provider_sample: object-provider$"):
+                with self.assertRaisesRegex(baseline.Failure, "^provider_start_failed: object-provider: test_failure$"):
                     baseline.main(["--pin", str(root / "pin.json"), "--parent", str(root),
                                    "--output-dir", str(output), "--trials", "1"])
             self.assertEqual([path.name for path in output.iterdir()], ["trial-001.json"])

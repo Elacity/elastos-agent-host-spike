@@ -1,6 +1,6 @@
-"""Replay synthetic slice 1 receipts against a slice 2 baseline."""
+"""Replay synthetic structured receipts against a slice 2 baseline."""
 from contextlib import redirect_stderr, redirect_stdout
-import importlib
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -8,8 +8,15 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-gate = importlib.import_module("perf1-gate")
-fixture = importlib.import_module("perf1-baseline-test").receipt
+def load_sibling(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+gate = load_sibling("perf1-gate")
+fixture = load_sibling("perf1-baseline-test").receipt
 lane = "aarch64-linux"
 
 
@@ -47,9 +54,12 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self.check()["state"], "pass")
 
     def test_slow(self):
-        for row in self.rows[:3]:
-            row["timing"]["home_ready_s"] = 111
-        self.assertIn("home_ready_s", self.failed_metrics())
+        for key in ("home_ready_s", "app_launch_to_result_s", "home_start_to_result_s"):
+            with self.subTest(key=key):
+                self.rows = batch()
+                for row in self.rows[:3]:
+                    row["timing"][key] = self.policy["limits"][key] * 2
+                self.assertEqual(self.failed_metrics(), [key])
 
     def test_memory(self):
         rss = self.rows[0]["rss"]
@@ -91,13 +101,30 @@ class GateTest(unittest.TestCase):
                     ("report-only", self.reference, self.rows, 0, "home_ready_s"),
                     ("enforce", self.reference, self.rows, 1, "home_ready_s"),
                     ("enforce", comparison_ref, comparison, 0, "home_ready_s"),
-                    ("enforce", {"lane": "unknown"}, self.rows, 1, "invalid_reference_baseline")):
+                    ("enforce", {"lane": "unknown"}, self.rows, 1, "invalid_reference_baseline"),
+                    ("enforce", {"lane": "aarch64-darwin"}, self.rows, 1, "invalid_reference_baseline"),
+                    ("enforce", comparison_ref, self.rows, 1, "mismatched_build")):
                 with self.subTest(mode=mode, lane=reference["lane"]):
                     self.rows = rows
                     actual, report = self.cli_report(root, mode, reference)
                     self.assertEqual(actual, code)
                     self.assertEqual(report["state"], "fail")
                     self.assertEqual(report["failures"], [failure])
+
+    def test_missing_receipts_cannot_use_comparison_exemption(self):
+        for row in self.rows:
+            row["host"].update(os="Darwin", architecture="arm64")
+            row["installed"]["release_platform"] = "aarch64-darwin"
+        reference = gate.baseline.merge(self.rows, "aarch64-darwin")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "baseline.json"
+            path.write_text(json.dumps(reference))
+            with redirect_stdout(io.StringIO()) as out, patch.object(
+                    gate, "policy", return_value=dict(self.policy, mode="enforce")):
+                code = gate.main([str(path), str(root / "absent.json")])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.getvalue())["failures"], ["gate_input_error_FileNotFoundError"])
 
     def test_cli_rejects_multiple_retry_options(self):
         self.set_timing(self.rows, 105)
@@ -114,14 +141,38 @@ class GateTest(unittest.TestCase):
             self.assertEqual(report["state"], "fail")
             self.assertEqual(report["failures"], ["unexpected_retry_batch"])
 
-    def test_cli_malformed_input_reports_in_report_only(self):
+    def test_cli_rejects_nonfinite_json_in_valid_reference(self):
         with TemporaryDirectory() as tmp:
-            for lane_value in (float("nan"), float("inf"), {"nested": 1}, 1e100):
-                with self.subTest(lane_value=lane_value):
-                    code, report = self.cli_report(Path(tmp), "report-only", {"lane": lane_value})
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(value=value):
+                    reference = dict(self.reference, unused=value)
+                    code, report = self.cli_report(Path(tmp), "report-only", reference)
                     self.assertEqual(code, 0)
                     self.assertEqual(report["state"], "fail")
-                    self.assertIsNone(report["lane"])
+                    self.assertEqual(report["failures"], ["gate_input_error_ValueError"])
+
+    def test_enforce_requires_retry_for_reference_lane(self):
+        self.set_timing(self.rows, 105)
+        with TemporaryDirectory() as tmp:
+            code, report = self.cli_report(Path(tmp), "enforce", self.reference)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["state"], "retry_required")
+        self.assertEqual(report["failures"], ["home_ready_s"])
+
+    def test_cli_rejects_oversized_input_file(self):
+        with TemporaryDirectory() as tmp, patch.object(gate, "MAX_JSON_BYTES", 16384):
+            reference = dict(self.reference, unused=" " * 16385)
+            code, report = self.cli_report(Path(tmp), "enforce", reference)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["failures"], ["gate_input_error_ValueError"])
+
+    def test_cleanup_failures_are_rejected(self):
+        for key in ("cleanup_failure", "fixture_cleanup_failure", "private_root_retained"):
+            with self.subTest(key=key):
+                self.rows[0][key] = True
+                with self.assertRaisesRegex(gate.baseline.Failure, "^trial_cleanup_failed$"):
+                    self.check()
+                del self.rows[0][key]
 
     def test_cli_invalid_policy(self):
         with TemporaryDirectory() as tmp:
@@ -202,29 +253,60 @@ class GateTest(unittest.TestCase):
                 with self.assertRaisesRegex(gate.baseline.Failure, "unexpected_retry_batch"):
                     self.check(batch("fresh"))
 
-    def test_provider_start_failure_is_named_in_either_batch(self):
+    def test_invalid_provider_start_is_named_in_either_batch(self):
+        cases = (
+            ("failed", "provider_start_failed: chain-provider: process_exited_before_idle_end"),
+            ("unrecognized", "unknown_provider_state: chain-provider"),
+        )
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             for is_retry in (False, True):
-                with self.subTest(is_retry=is_retry):
-                    self.rows = batch()
-                    candidate = batch("retry") if is_retry else self.rows
-                    candidate[0]["startup"]["skip_or_missing"]["did-provider"] = (
-                        gate.baseline.trial.START_FAILURE)
-                    extra = []
-                    if is_retry:
-                        self.set_timing(self.rows, 105)
-                        extra.append("--retry")
-                        for i, row in enumerate(candidate):
-                            path = root / f"retry-{i}.json"
-                            path.write_text(json.dumps(row))
-                            extra.append(str(path))
-                    for mode, expected_code in (("report-only", 0), ("enforce", 1)):
-                        with self.subTest(mode=mode):
-                            code, report = self.cli_report(root, mode, self.reference, extra)
-                            self.assertEqual(code, expected_code)
-                            self.assertEqual(report["state"], "fail")
-                            self.assertEqual(report["failures"], ["provider_start_failed: did-provider"])
+                for state, reason in cases:
+                    with self.subTest(is_retry=is_retry, state=state):
+                        self.rows = batch()
+                        candidate = batch("retry") if is_retry else self.rows
+                        startup = candidate[0]["startup"]
+                        startup["provider_results"]["chain-provider"] = dict(
+                            state=state, reason="process_exited_before_idle_end")
+                        # Legacy diagnostics cannot override the structured result.
+                        startup["skip_or_missing"].pop("chain-provider", None)
+                        extra = []
+                        if is_retry:
+                            self.set_timing(self.rows, 105)
+                            extra.append("--retry")
+                            for i, row in enumerate(candidate):
+                                path = root / f"retry-{i}.json"
+                                path.write_text(json.dumps(row))
+                                extra.append(str(path))
+                        for mode, expected_code in (("report-only", 0), ("enforce", 1)):
+                            with self.subTest(mode=mode):
+                                code, report = self.cli_report(root, mode, self.reference, extra)
+                                self.assertEqual(code, expected_code)
+                                self.assertEqual(report["state"], "fail")
+                                self.assertEqual(report["failures"], [reason])
+
+    def test_failed_trial_preserves_named_provider_failure(self):
+        row = self.rows[0]
+        row.update(status="failed", failure="app_result_timeout")
+        row["startup"]["provider_results"]["chain-provider"] = dict(
+            state="failed", reason="process_exited_before_idle_end")
+        with self.assertRaisesRegex(gate.baseline.Failure,
+                "^provider_start_failed: chain-provider: process_exited_before_idle_end$"):
+            self.check()
+
+    def test_only_confirmed_provider_processes_are_budgeted(self):
+        for role in ("localhost-provider", "browser-local-exit"):
+            with self.subTest(role=role):
+                row = self.rows[0]
+                row["rss"]["processes"].append(dict(
+                    pid=910, start_identity="unconfirmed", names=[role], phase="startup",
+                    samples=[[1, "startup", 769 * 2**20, None]], peak_rss=769 * 2**20))
+                report = self.check()
+                self.assertEqual(report["state"], "pass")
+                metrics = report["batches"][0]["metrics"]
+                self.assertFalse(any(role in name for name in metrics))
+                self.assertIn("process/chain-provider/startup/1/peak_rss", metrics)
+                row["rss"]["processes"].pop()
 
     def test_provider_coverage_matches_reference_in_either_batch(self):
         for is_retry in (False, True):
@@ -233,8 +315,15 @@ class GateTest(unittest.TestCase):
                 candidate = batch("retry") if is_retry else self.rows
                 if is_retry:
                     self.set_timing(self.rows, 105)
-                candidate[0]["startup"]["skip_or_missing"]["localhost-provider"] = (
-                    gate.baseline.trial.SKIP_CONTROL_PLANE)
+                startup = candidate[0]["startup"]
+                role = "browser-local-exit"
+                startup["browser_local_exit_config_present"] = True
+                sample = [startup["provider_census_s"], "idle", 9, None]
+                identity = dict(pid=910, start_identity="new-relay")
+                candidate[0]["rss"]["processes"].append(dict(
+                    identity, names=[role], phase="startup", samples=[sample], peak_rss=9))
+                startup["provider_results"][role] = dict(
+                    state="started", processes=[dict(identity, sample=sample)])
                 with self.assertRaisesRegex(gate.baseline.Failure,
                                             "baseline_mismatch: provider_coverage"):
                     self.check(candidate if is_retry else None)
