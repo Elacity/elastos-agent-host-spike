@@ -14,8 +14,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 
-def load(name):
-    loader = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + '.py'))
+def load(name, path=None):
+    loader = importlib.util.spec_from_file_location(name, path or Path(__file__).with_name(name + '.py'))
     module = importlib.util.module_from_spec(loader)
     loader.loader.exec_module(module)
     return module
@@ -67,11 +67,18 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.manifest.read_bytes(), self.before)
         self.assertEqual([p.resolve() for p in self.source.iterdir()], [self.manifest])
 
-    def refusal(self, stage, code=None):
-        with self.assertRaisesRegex(release.Refusal, '^' + stage + '_failed:' + (' ' + code + '$' if code else '')) as caught:
+    def refusal(self, stage, code):
+        with self.assertRaisesRegex(release.Refusal, f'^{stage}_failed: {code}$') as caught:
             self.run_release()
         self.assertNotIn(self.secret, str(caught.exception))
         self.clean()
+
+    def test_bundle_manifest_from_guest_gate_path(self):
+        kit = Path(__file__).resolve().parents[1]
+        from_guest_gate = load('release', kit / 'guest/../scripts/release.py')
+        self.assertEqual(from_guest_gate.BUNDLE_MANIFEST,
+                         kit.parent / 'photo-viewer/bundle/Cargo.toml')
+        self.assertTrue(from_guest_gate.BUNDLE_MANIFEST.is_file())
 
     def test_success_and_cli_output(self):
         args = list(map(str, [self.spec, self.base, self.work, 'wasm32-unknown-unknown',
@@ -94,15 +101,16 @@ class ReleaseTests(unittest.TestCase):
 
     def test_build_failure(self):
         self.builder.side_effect = release.Refusal('fixture')
-        self.refusal('build')
+        self.refusal('build', 'fixture')
 
     def test_layout_digest_failure(self):
         self.builder.side_effect = lambda *args: (self.spec, '0' * 64)
-        self.refusal('layout')
+        self.refusal('layout', 'digest_mismatch')
 
     def test_stage_failures(self):
         for stage in ('pack', 'sign', 'verify'):
             with self.subTest(stage=stage):
+                self.work = self.base / ('work-' + stage)
                 seen = []
                 real_popen = subprocess.Popen
                 def execute(command, **kwargs):
@@ -114,8 +122,6 @@ class ReleaseTests(unittest.TestCase):
                 with patch.object(release.subprocess, 'Popen', side_effect=execute):
                     self.refusal(stage, stage + '_failed')
                 self.assertEqual(seen, ['pack', 'sign', 'verify'][:['pack', 'sign', 'verify'].index(stage) + 1])
-                if self.work.exists():
-                    shutil.rmtree(self.work)
 
     def test_pack_failure(self):
         # The plant must fail here even if sign would refuse a missing bundle later.
@@ -152,7 +158,7 @@ class ReleaseTests(unittest.TestCase):
                 result.communicate = mismatch
             return result
         with patch.object(release.subprocess, 'Popen', side_effect=execute):
-            self.refusal('verify')
+            self.refusal('verify', 'cid_mismatch')
 
     def process(self, code=0, stdout='', stderr=''):
         proc = MagicMock(returncode=code, pid=12345)
@@ -194,7 +200,8 @@ class ReleaseTests(unittest.TestCase):
                 else:
                     self.out.mkdir()
                     if kind == 'full': (self.out / 'keep').write_bytes(b'keep')
-                with self.assertRaisesRegex(release.Refusal, 'out_exists'): self.run_release()
+                with self.assertRaisesRegex(release.Refusal, '^output_failed: out_exists$'):
+                    self.run_release()
                 self.builder.assert_not_called()
                 if kind in ('file', 'symlink'): self.out.unlink()
                 else:
@@ -278,7 +285,7 @@ class ReleaseTests(unittest.TestCase):
             if command[command.index('--') + 1] == 'verify': self.out.mkdir()
             return result
         with patch.object(release.subprocess, 'Popen', side_effect=execute):
-            with self.assertRaisesRegex(release.Refusal, '^rename_failed: out_exists'):
+            with self.assertRaisesRegex(release.Refusal, '^rename_failed: out_exists$'):
                 self.run_release()
         self.assertEqual(list(self.out.iterdir()), [])
         self.assertEqual(list(self.base.glob('.release-*')), [])
@@ -291,7 +298,7 @@ class ReleaseTests(unittest.TestCase):
                                  str(self.source), '--key', str(self.key), '--out', str(self.out)],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
-        self.assertIn('refused: build_failed:', result.stderr)
+        self.assertEqual(result.stderr, 'refused: build_failed: io_error\n')
         # A deeply nested spec is a named refusal, not a traceback.
         deep = self.base / 'deep.json'; deep.write_text('[' * 100000 + ']' * 100000)
         result = subprocess.run([sys.executable, '-I', '-B', str(release.MODULE),
@@ -299,19 +306,35 @@ class ReleaseTests(unittest.TestCase):
                                  str(self.source), '--key', str(self.key), '--out', str(self.out)],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('refused: build_failed:', result.stderr)
-        self.assertNotIn('Traceback', result.stderr)
+        self.assertEqual(result.stderr, 'refused: build_failed: invalid_input\n')
         self.clean()
 
 
 class RealBuildTests(fixtures.FixtureBase):
-    def test_real_release(self):
-        self.real_pin()
+    def release_inputs(self):
         spec = self.base / 'spec.json'; spec.write_text(json.dumps(self.spec))
         capsule = self.base / 'capsule'; capsule.mkdir()
         (capsule / 'capsule.json').write_text(json.dumps(dict(schema='elastos.capsule/v1',
             name='fixture', version='1.0.0', role='app', entrypoint='app.wasm')))
         key = self.base / 'key'; key.write_text('29' * 32); key.chmod(0o600)
+        return spec, capsule, key
+
+    def test_isolation_unavailable_refuses_before_pack(self):
+        spec, capsule, key = self.release_inputs()
+        out = self.base / 'out'
+        with patch.object(release.build_run, 'isolation_prefix',
+                          side_effect=release.Refusal('network_isolation_unavailable')), \
+                patch.object(release.subprocess, 'Popen') as spawn, \
+                self.assertRaisesRegex(release.Refusal, '^build_failed: network_isolation_unavailable$'):
+            release.run(spec, self.root, self.work, fixtures.TARGET, capsule, key=key, out=out)
+        spawn.assert_not_called()
+        self.assertFalse(out.exists())
+        self.assertFalse(self.work.exists())
+        self.assertEqual(list(self.base.glob('.release-*')), [])
+
+    def test_real_release(self):
+        self.real_pin()
+        spec, capsule, key = self.release_inputs()
         result = subprocess.run([sys.executable, '-I', '-B', str(release.MODULE), str(spec),
             str(self.root), str(self.work), fixtures.TARGET, str(capsule), '--key', str(key),
             '--out', str(self.base / 'out')], capture_output=True, text=True, timeout=720)
