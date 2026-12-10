@@ -52,8 +52,9 @@ try {
       type: "home:launch-target", requestId: `installed-${target}`, target, query, homeToken,
     }, "*"), { target, query, homeToken });
     const result = await response;
-    assert.equal(result.status(), 200);
-    return result.json();
+    const reply = await result.json();
+    assert.equal(result.status(), 200, `${target} launch: ${reply.code || "unexpected response"}`);
+    return reply;
   };
   const library = await launch("library");
   const token = new URLSearchParams(new URL(library.route, base).hash.slice(1)).get("home_token");

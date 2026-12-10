@@ -243,6 +243,40 @@ class FixtureRecordsTests(unittest.TestCase):
                     run.assert_called_once_with(["/helper", str(folder)], capture_output=True,
                                                 text=True, check=False, timeout=60)
 
+    def test_installed_provider_contract_gets_its_own_signed_capsule_record(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            data = Path(temporary)
+            folder = data / "capsules/object-provider"
+            folder.mkdir(parents=True)
+            contract = Path(__file__).resolve().parent.parent / "capsules/object-provider/capsule.json"
+            (folder / "capsule.json").write_bytes(contract.read_bytes())
+            native = data / "bin/object-provider"
+            native.parent.mkdir()
+            native.write_bytes(b"provider executable")
+            (data / "components.json").write_text(json.dumps({"external": {
+                "object-provider": {"install_path": "bin/object-provider", "provider_runtime": {},
+                    "platforms": {"linux-arm64": {"release_path": "object-provider-linux-arm64"}}},
+            }}))
+            module = fixture.signer()
+            result = subprocess.CompletedProcess([], 0, module.raw_cid(b"bundle"), "")
+            with mock.patch.object(fixture.subprocess, "run", return_value=result), \
+                    mock.patch.object(fixture, "signer", return_value=module), \
+                    mock.patch.object(module, "walk_installed_folder", return_value=result.stdout):
+                manifest = fixture.installed(data, "linux-arm64", Path("/helper"))
+            provider = manifest["external"]["object-provider"]
+            row = provider["capsule_metadata"]["platforms"]["linux-arm64"]
+            self.assertEqual(row["install_path"], "capsules/object-provider")
+            self.assertNotEqual(row["release_path"], provider["platforms"]["linux-arm64"]["release_path"])
+            fields = fixture.release_fields(manifest, "2.0.2", crypto.sign_envelope)
+            self.assertEqual(len(fields["capsule_records_v2"]), 2)
+            self.assertTrue(any(record["payload"]["cid"] == row["cid"] and
+                                record["payload"]["bundle_cid"] == row["bundle_cid"]
+                                for record in fields["capsule_records_v2"]))
+            with tarfile.open(data / "capsules/.archives" / row["checksum"][7:]) as archive:
+                member = archive.getmember("pkg/capsule.json")
+                self.assertEqual(member.pax_headers, {})
+                self.assertEqual(archive.extractfile(member).read(), contract.read_bytes())
+
     def test_installed_without_manifest_write_preserves_data(self):
         with tempfile.TemporaryDirectory() as temporary:
             data = Path(temporary)

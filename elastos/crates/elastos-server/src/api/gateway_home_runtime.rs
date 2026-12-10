@@ -46,6 +46,16 @@ fn home_projection_token_error(err: anyhow::Error) -> (StatusCode, Json<serde_js
     }
 }
 
+fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "code": "launch_package_refused",
+            "error": error,
+        })),
+    )
+}
+
 pub(super) async fn home_launch(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -128,12 +138,7 @@ pub(super) async fn home_launch(
         let required = target_summary.is_none() && !installed_target;
         ensure_home_target_package(&state.data_dir, target, required)
             .await
-            .map_err(|err| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({ "error": err })),
-                )
-            })?;
+            .map_err(home_launch_package_refusal)?;
         target_summary = {
             let data = state.data_dir.clone();
             let target = target.to_string();
@@ -157,12 +162,7 @@ pub(super) async fn home_launch(
             crate::setup::capsule_component_has_release_identity(&state.data_dir, &viewer);
         ensure_home_target_package(&state.data_dir, &viewer, required)
             .await
-            .map_err(|err| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({ "error": err })),
-                )
-            })?;
+            .map_err(home_launch_package_refusal)?;
     }
 
     // Launch is the authenticated mutation boundary for state that used to
@@ -2920,6 +2920,14 @@ mod tests {
         assert!(query_pairs
             .iter()
             .any(|(key, value)| key == "capsule" && value == "archive-manager"));
+    }
+
+    #[test]
+    fn home_launch_names_package_refusals() {
+        let (status, Json(reply)) = home_launch_package_refusal("dependency record missing".into());
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(reply["code"], "launch_package_refused");
+        assert_eq!(reply["error"], "dependency record missing");
     }
 
     #[cfg(unix)]
