@@ -263,4 +263,7 @@
 # This PR adds ProviderRegistry::get_with_owner. python3 scripts/core-size.py
 # on the merged tree counts 16928 code lines: main's 16921 plus that measured
 # growth of 7. The budget is that sum.
-16928
+# +31: a live same-scheme provider update hands the registry claim from the
+# predecessor bundle to the successor in one write. Measured 16928 -> 16959
+# with python3 scripts/core-size.py.
+16959

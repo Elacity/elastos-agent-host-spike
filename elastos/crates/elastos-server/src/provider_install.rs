@@ -6,7 +6,10 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::sync::OnceLock;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 #[cfg(unix)]
 const SCHEMA: &str = "elastos.provider.install-grants/v1";
 #[cfg(unix)]
@@ -348,7 +351,8 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
             })
         });
         if let Some((old, mut grant, previous_surface)) = prior {
-            verify_saved_approval(data, &grant.request, &grant)?;
+            verify_signed_grant(data, &old, &grant)
+                .context("provider_install_approval_invalid")?;
             anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
             store.replacements.insert(cid.into(), old.clone());
             let mut delta = added_asks(&request, &grant.request);
@@ -418,12 +422,25 @@ pub(crate) enum SchemeGrantLookup {
     Unique(SchemeGrant),
 }
 
+fn superseded_predecessors(store: &Store) -> BTreeSet<&str> {
+    store
+        .replacements
+        .iter()
+        .filter(|(successor, predecessor)| {
+            successor != predecessor
+                && store.grants.contains_key(*successor)
+                && store.grants.contains_key(*predecessor)
+        })
+        .map(|(_, predecessor)| predecessor.as_str())
+        .collect()
+}
+
 pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<SchemeGrantLookup> {
     with_store(data, false, |store| {
-        let mut matches = store
-            .grants
-            .iter()
-            .filter(|(_, grant)| grant.request.scheme.eq_ignore_ascii_case(scheme));
+        let superseded = superseded_predecessors(store);
+        let mut matches = store.grants.iter().filter(|(cid, grant)| {
+            grant.request.scheme.eq_ignore_ascii_case(scheme) && !superseded.contains(cid.as_str())
+        });
         let Some((cid, grant)) = matches.next() else {
             return Ok((SchemeGrantLookup::None, false));
         };
@@ -506,6 +523,47 @@ mod tests {
         store.replacements.remove("new");
         assert_eq!(approved_start_candidates(&store, false), ["old"]);
         assert!(approved_start_candidates(&store, true).is_empty());
+    }
+    #[test]
+    fn superseded_predecessor_stays_visible_until_its_successor_is_granted() {
+        let mut store = empty();
+        let mut predecessor = request();
+        predecessor.bundle_cid = "old".into();
+        store.grants.insert(
+            "old".into(),
+            Grant {
+                request: predecessor,
+                granted_by_principal_id: "owner".into(),
+                proof_binding_id: "proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        store.replacements.insert("new".into(), "old".into());
+        assert!(
+            superseded_predecessors(&store).is_empty(),
+            "a pending successor must leave the approved predecessor routable"
+        );
+        let mut successor = request();
+        successor.bundle_cid = "new".into();
+        store.grants.insert(
+            "new".into(),
+            Grant {
+                request: successor,
+                granted_by_principal_id: "owner".into(),
+                proof_binding_id: "proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        assert_eq!(
+            superseded_predecessors(&store)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["old"]
+        );
+        store.grants.remove("new");
+        assert!(superseded_predecessors(&store).is_empty());
     }
 
     #[test]
@@ -1151,39 +1209,8 @@ fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()>
         );
         verify_signed_grant(data, &expected.bundle_cid, grant)
             .context("provider_install_approval_invalid")?;
-        verify_saved_approval(data, expected, grant)?;
         Ok(((), false))
     })
-}
-fn verify_saved_approval(
-    data: &Path,
-    expected: &InstallRequest,
-    grant: &Grant,
-) -> anyhow::Result<()> {
-    let verify = || -> anyhow::Result<()> {
-        let event = grant.signed_approval.as_ref().context("missing approval")?;
-        let (_, did) = elastos_identity::load_existing_did(data)?;
-        anyhow::ensure!(
-            event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA
-                && event.signer_did.as_deref() == Some(&did)
-                && event.event_type == "provider.install.approved"
-                && event.result == "approved"
-                && event.challenge_id.as_deref() == Some(&expected.bundle_cid)
-                && event.reason == serde_json::to_string(expected)?,
-            "approval binding"
-        );
-        let signature = event.signature.as_deref().context("missing signature")?;
-        let mut unsigned = event.clone();
-        unsigned.signature = None;
-        crate::crypto::verify_domain_separated_signature(
-            &did,
-            "elastos.audit.event.v1",
-            &serde_json::to_vec(&unsigned)?,
-            signature,
-        )
-    };
-    verify().context("provider_install_approval_invalid")?;
-    Ok(())
 }
 #[rustfmt::skip]
 async fn withdraw(running: &RunningBundleProviders, registry: &ProviderRegistry, scheme: &str, launch_id: u64) {
@@ -1326,14 +1353,15 @@ pub async fn start_approved_provider_bundle(
     let launch_id = LAUNCH_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| anyhow::anyhow!("provider launch ids exhausted"))?;
-    // The registry transfers this slot atomically under its existing owner.
-    // The launch id fences the predecessor's exit watcher from the successor.
-    let owner = predecessor
-        .map(|entry| entry.owner.clone())
-        .unwrap_or_else(|| ClaimOwner::Capsule {
-            name: cid.clone(),
-            instance: launch_id.to_string(),
-        });
+    // The successor owns the scheme under its bundle CID. The predecessor hands
+    // that claim over in one registry write. Until that write, the route still
+    // names the previous owner and refuses the call. The launch id fences the
+    // predecessor's exit watcher from the successor.
+    let predecessor_owner = predecessor.map(|entry| entry.owner.clone());
+    let owner = ClaimOwner::Capsule {
+        name: cid.clone(),
+        instance: launch_id.to_string(),
+    };
     let storage_root = data_dir.join(format!("provider-{cid}"));
     let config = ProviderConfig {
         base_path: storage_root.to_string_lossy().into_owned(),
@@ -1349,16 +1377,16 @@ pub async fn start_approved_provider_bundle(
     .await?;
     let bridge = confined.bridge().clone();
     let exit_watch = bridge.clone_exit_watch().await;
-    if let Err(error) = provider_claims::register_capsule(
-        registry,
-        &owner,
-        Arc::new(CapsuleProvider::with_elastos_namespace(
-            bridge.clone(),
-            &scheme,
-        )),
-    )
-    .await
-    {
+    let provider = Arc::new(CapsuleProvider::with_elastos_namespace(
+        bridge.clone(),
+        &scheme,
+    ));
+    let claimed = if let Some(predecessor_owner) = predecessor_owner.as_ref() {
+        provider_claims::transfer_capsule(registry, predecessor_owner, &owner, provider).await
+    } else {
+        provider_claims::register_capsule(registry, &owner, provider).await
+    };
+    if let Err(error) = claimed {
         let _ = bridge.shutdown().await;
         return Err(error.into());
     }

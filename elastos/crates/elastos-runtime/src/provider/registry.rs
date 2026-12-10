@@ -1084,6 +1084,33 @@ impl ProviderRegistry {
         provider: Arc<dyn Provider>,
         replace_own: bool,
     ) -> Result<(), ProviderError> {
+        self.install_claim(owner, None, provider, replace_own).await
+    }
+
+    /// Move every scheme `provider` claims from `from` to `to` in one write.
+    /// Each scheme must already be held by `from`. A missing or foreign claim
+    /// is refused before any scheme changes, so the predecessor stays registered.
+    pub async fn transfer(
+        &self,
+        from: &str,
+        to: &str,
+        provider: Arc<dyn Provider>,
+    ) -> Result<(), ProviderError> {
+        if from.trim().is_empty() || to.trim().is_empty() || from == to {
+            return Err(ProviderError::PermissionDenied(
+                "invalid claim handoff".into(),
+            ));
+        }
+        self.install_claim(to, Some(from), provider, true).await
+    }
+
+    async fn install_claim(
+        &self,
+        owner: &str,
+        from: Option<&str>,
+        provider: Arc<dyn Provider>,
+        replace_own: bool,
+    ) -> Result<(), ProviderError> {
         Self::refused_scheme(provider.as_ref())?;
         let schemes: Vec<String> = provider
             .schemes()
@@ -1102,11 +1129,20 @@ impl ProviderRegistry {
                     "invalid claim '{scheme}'"
                 )));
             }
-            if let Some((held, _)) = providers.get(scheme) {
-                if !replace_own || held != owner {
+            match providers.get(scheme) {
+                Some((held, _)) if from.is_some_and(|prior| held == prior) => {}
+                Some((held, _)) if from.is_none() && replace_own && held == owner => {}
+                Some((held, _)) => {
                     return Err(ProviderError::PermissionDenied(format!(
                         "scheme '{scheme}' is held by '{held}'"
                     )));
+                }
+                None => {
+                    if let Some(prior) = from {
+                        return Err(ProviderError::PermissionDenied(format!(
+                            "scheme '{scheme}' is not held by '{prior}'"
+                        )));
+                    }
                 }
             }
         }
@@ -7567,5 +7603,53 @@ mod claim_guard_tests {
         let b = tasks.remove(0).await.unwrap();
         assert_ne!(a.is_ok(), b.is_ok());
         assert_eq!(registry.schemes().await, vec!["http"]);
+    }
+    #[tokio::test]
+    async fn claim_handoff_moves_owner_and_keeps_a_foreign_predecessor() {
+        let registry = ProviderRegistry::new();
+        let first = claim(vec!["example"]);
+        registry
+            .register("capsule:old:\"1\"", first.clone(), false)
+            .await
+            .unwrap();
+        let error = registry
+            .transfer(
+                "capsule:other:\"1\"",
+                "capsule:new:\"2\"",
+                claim(vec!["example"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("example"));
+        let (owner, provider) = registry.get_with_owner("example").await.unwrap();
+        assert_eq!(owner, "capsule:old:\"1\"");
+        assert!(Arc::ptr_eq(&provider, &first));
+        let absent = registry
+            .transfer(
+                "capsule:old:\"1\"",
+                "capsule:new:\"2\"",
+                claim(vec!["missing"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(absent.to_string().contains("missing"));
+        assert_eq!(registry.schemes().await, vec!["example"]);
+        let second = claim(vec!["example"]);
+        registry
+            .transfer("capsule:old:\"1\"", "capsule:new:\"2\"", second.clone())
+            .await
+            .unwrap();
+        let (owner, provider) = registry.get_with_owner("example").await.unwrap();
+        assert_eq!(owner, "capsule:new:\"2\"");
+        assert!(Arc::ptr_eq(&provider, &second));
+        assert!(registry
+            .unregister("capsule:old:\"1\"", "example")
+            .await
+            .is_err());
+        registry
+            .unregister("capsule:new:\"2\"", "example")
+            .await
+            .unwrap();
+        assert!(registry.schemes().await.is_empty());
     }
 }

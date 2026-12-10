@@ -254,7 +254,25 @@ async fn third_party_declared_operation_reaches_provider() {
 #[tokio::test]
 async fn undeclared_operation_refused() {
     let home = RouteHome::new();
-    let app_token = home.install_declaring_app();
+    // The app asks for admin_wipe. The provider grant does not. The refusal
+    // has to come from the grant, not from the app's own ask list.
+    let app_token = home.install_app(
+        THIRD_PARTY_APP,
+        json!([
+            {
+                "resource": format!("elastos://{THIRD_PARTY_SCHEME}/quote"),
+                "actions": ["read"]
+            },
+            {
+                "resource": format!("elastos://{THIRD_PARTY_SCHEME}/status"),
+                "actions": ["read"]
+            },
+            {
+                "resource": format!("elastos://{THIRD_PARTY_SCHEME}/admin_wipe"),
+                "actions": ["read"]
+            }
+        ]),
+    );
     home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote", "status"])
         .await;
     let calls = home
@@ -270,6 +288,40 @@ async fn undeclared_operation_refused() {
         assert_eq!(body["code"], "provider_operation_not_declared");
     }
     assert!(calls.lock().await.is_empty());
+    let (status, body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(calls.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn pending_replacement_keeps_the_predecessor_route() {
+    let home = RouteHome::new();
+    let token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+    let calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    install::with_store(home.dir.path(), false, |store| {
+        store
+            .replacements
+            .insert(SECOND_CID.to_string(), TEST_CIDV1.to_string());
+        Ok(((), true))
+    })
+    .unwrap();
+    let (status, body) = home
+        .post_json(
+            THIRD_PARTY_SCHEME,
+            "quote",
+            &token,
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["pair"], "ELA/USDC");
+    assert_eq!(calls.lock().await.len(), 1);
 }
 
 #[tokio::test]

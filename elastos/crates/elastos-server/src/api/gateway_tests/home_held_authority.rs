@@ -1389,14 +1389,7 @@ fn rows() -> Vec<HeldRow> {
         "verify_signed_grant",
         "load_existing_did",
         1,
-        mark("home-own", "provider install approval", "Home", "Home checks the saved approval against this device key"),
-    ),
-    row(
-        "elastos-server/src/provider_install.rs",
-        "verify_saved_approval",
-        "load_existing_did",
-        1,
-        mark("home-own", "provider install approval", "Home", "Home checks the saved approval against this device key"),
+        mark("home-own", "provider install approval", "Home", "Home checks the saved approval against this device key, including the bundle CID and the granting principal"),
     ),
     row(
         "elastos-server/src/provider_host.rs",
