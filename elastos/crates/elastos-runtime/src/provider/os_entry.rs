@@ -303,9 +303,10 @@ pub(crate) fn start_path_allow_args(
         let omitted_libraries = plan.omitted_libraries.clone();
         let _ = super::landlock_plan::take_omitted_libraries();
         let prepared = preexec_installer::prepare_path_allow(provider, admitted, plan)?;
-        let data = data_dir
-            .to_str()
-            .ok_or("provider start is refused: the data directory path is not Unicode")?;
+        let data = data_dir.to_str().ok_or_else(|| StartRefusal {
+            reason: "provider start is refused: the data directory path is not Unicode".to_string(),
+            exited: None,
+        })?;
         let env = std::ffi::CString::new(format!("ELASTOS_DATA_DIR={data}")).map_err(|_| {
             "provider start is refused: the data directory path contains NUL".to_string()
         })?;
