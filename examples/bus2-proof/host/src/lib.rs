@@ -66,6 +66,8 @@ pub struct HostState {
     pub credentials: Vec<Credential>,
     /// Every frame drawn by `ui.present`, in order; the last is on screen.
     pub frames: Vec<Frame>,
+    /// How many times the host released this guest's session after a trap.
+    pub sessions_released: u32,
     next_id: u64,
 }
 
@@ -86,6 +88,7 @@ impl Default for HostState {
             frames: Vec::new(),
             refuse_next_present: None,
             deny_next_read_trailer: None,
+            sessions_released: 0,
             next_id: 0,
         }
     }
