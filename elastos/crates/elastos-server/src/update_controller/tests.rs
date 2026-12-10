@@ -8381,8 +8381,9 @@ async fn release_without_records_is_refused_at_both_launch_entries() {
             "{error:#}"
         );
     }
-    // No signed release is a source Home, not a pre-records install.
+    // An explicit source Home uses source trust, not pre-records release trust.
     let unsigned = PrivateFixture::new();
+    fs::write(unsigned.data.join("config.toml"), "dev_mode = true\n").unwrap();
     assert!(
         crate::setup::verify_installed_launch_closure(&unsigned.data, "fixture-app")
             .await

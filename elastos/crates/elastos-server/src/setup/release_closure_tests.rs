@@ -3090,6 +3090,44 @@ async fn an_installed_release_component_starts_with_its_closed_dependencies() {
     );
 }
 
+/// Seal finished route fixtures, preserving the other component rows on the
+/// Home. Pack before writing receipts because the installer adds them itself.
+pub(crate) fn sign_installed_route_capsules(data: &Path, names: &[&str]) {
+    let manifest_path = data.join("components.json");
+    let mut components: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let archives = data.join("capsules/.archives");
+    fs::create_dir_all(&archives).unwrap();
+    for name in names {
+        let path = format!("capsules/{name}");
+        let folder = data.join(&path);
+        let archive = pack_tree(&folder, "pkg");
+        let checksum = format!("{:x}", sha2::Sha256::digest(&archive));
+        let mut info: PlatformInfo = serde_json::from_value(serde_json::json!({
+            "release_path": format!("{name}-capsule.tar.gz"),
+            "extract_path": "pkg",
+            "install_path": path,
+            "checksum": format!("sha256:{checksum}"),
+            "size": archive.len(),
+            "cid": catalog_head_cid(&archive).unwrap(),
+        }))
+        .unwrap();
+        fs::write(archives.join(&checksum), archive).unwrap();
+        write_platform_cache_metadata(&info, &folder).unwrap();
+        info.extra.insert(
+            "bundle_cid".into(),
+            crate::stage_cmd::bundle_cid(&folder).unwrap().into(),
+        );
+        components["external"][name]["platforms"][detect_platform()] =
+            serde_json::to_value(info).unwrap();
+    }
+    let components = serde_json::to_vec(&components).unwrap();
+    fs::write(manifest_path, &components).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+    let records = crate::capsule_record::records_matching_components(&components, &key);
+    crate::installed_release::tests::sign_recorded_test_install(data, Some(records));
+}
+
 /// Place a release-signed fixture on disk without a launch decision. The
 /// route tests own that decision, including refusal of missing requirements.
 pub(crate) fn install_browser_admission_fixture(

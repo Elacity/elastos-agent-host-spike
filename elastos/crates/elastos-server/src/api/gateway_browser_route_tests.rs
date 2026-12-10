@@ -11239,6 +11239,10 @@ async fn browser_internet_end_accepts_only_its_home_launched_browser_frame() {
         std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     }
     let app = gateway_router(state.clone());
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        dir.path(),
+        &[BROWSER_CAPSULE_ID, SYSTEM_CAPSULE_ID, "assistant"],
+    );
     let browser =
         internet_home_launch_token(&state, &home, BROWSER_CAPSULE_ID, "darwin-arm64").await;
     let second = internet_home_launch_token(&state, &home, BROWSER_CAPSULE_ID, "linux-arm64").await;
@@ -12413,6 +12417,10 @@ async fn browser_home_renewal_keeps_launch_page_and_close_binding() {
     manifest["execution"] = json!("web-projection");
     manifest["projections"] = json!(["web"]);
     std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        dir.path(),
+        &[BROWSER_CAPSULE_ID],
+    );
     let home = app_token_for_authority(dir.path(), HOME_CAPSULE_ID, &authority);
     let browser_instance = "browser:0123456789abcdef0123456789abcdef";
     // Browser launches use a supported host explicitly; this test runs on Linux x86-64 too.

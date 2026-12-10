@@ -832,7 +832,14 @@ async fn dispatch_capsule_launch_affordance(
         context,
         None,
     )
-    .await;
+    .await
+    .map_err(|err| {
+        (
+            StatusCode::FORBIDDEN,
+            "capsule_admission_refused",
+            format!("{err:#}"),
+        )
+    })?;
     if let Some(message) = runtime_launch_failure(launch.as_ref()) {
         return Err((StatusCode::BAD_GATEWAY, "runtime_launch_failed", message));
     }

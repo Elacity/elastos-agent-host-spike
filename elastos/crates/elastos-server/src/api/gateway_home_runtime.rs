@@ -124,12 +124,7 @@ pub(super) async fn home_launch(
     if target_summary.is_none() || state.data_dir.join("capsules").join(target).exists() {
         ensure_home_target_package(&state.data_dir, target, target_summary.is_none())
             .await
-            .map_err(|err| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({ "error": err })),
-                )
-            })?;
+            .map_err(home_package_error)?;
         target_summary = {
             let data = state.data_dir.clone();
             let target = target.to_string();
@@ -153,12 +148,7 @@ pub(super) async fn home_launch(
             crate::setup::capsule_component_has_release_identity(&state.data_dir, &viewer);
         ensure_home_target_package(&state.data_dir, &viewer, required)
             .await
-            .map_err(|err| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({ "error": err })),
-                )
-            })?;
+            .map_err(home_package_error)?;
     }
 
     // Launch is the authenticated mutation boundary for state that used to
@@ -219,7 +209,8 @@ pub(super) async fn home_launch(
         &context,
         document.as_ref(),
     )
-    .await;
+    .await
+    .map_err(home_package_error)?;
     let executable_actor = target_summary
         .viewer
         .as_deref()
@@ -576,15 +567,26 @@ pub(super) async fn launch_runtime_backed_home_target(
     target: &str,
     context: &HomeLaunchTokenContext,
     document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
-) -> Option<GatewayRuntimeLaunchOutcome> {
+) -> anyhow::Result<Option<GatewayRuntimeLaunchOutcome>> {
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
-        return Some(GatewayRuntimeLaunchOutcome {
+        if err.is::<crate::setup::CapsuleAdmissionRefused>() {
+            return Err(err);
+        }
+        return Ok(Some(GatewayRuntimeLaunchOutcome {
             status: "failed".to_string(),
             capsule_id: None,
-            detail: Some(err),
-        });
+            detail: Some(format!("{err:#}")),
+        }));
     }
+    Ok(launch_admitted_runtime_home_target(data_dir, target, context, document_uri).await)
+}
 
+async fn launch_admitted_runtime_home_target(
+    data_dir: &FsPath,
+    target: &str,
+    context: &HomeLaunchTokenContext,
+    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+) -> Option<GatewayRuntimeLaunchOutcome> {
     let Some(capsule_dir) = resolve_capsule_dir(data_dir, target) else {
         return Some(GatewayRuntimeLaunchOutcome {
             status: "failed".into(),
@@ -1140,21 +1142,39 @@ async fn stop_answer(response: reqwest::Response) -> anyhow::Result<RuntimeAgent
     })
 }
 
+fn home_package_error(err: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+    if err.is::<crate::setup::CapsuleAdmissionRefused>() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": "capsule_admission_refused",
+                "error": format!("{err:#}"),
+            })),
+        );
+    }
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(serde_json::json!({ "error": format!("{err:#}") })),
+    )
+}
+
 async fn ensure_home_target_package(
     data_dir: &FsPath,
     target: &str,
     required: bool,
-) -> Result<(), String> {
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
     if !required && !crate::setup::capsule_component_has_release_identity(data_dir, target) {
         return crate::setup::verify_installed_launch_closure(data_dir, target)
             .await
-            .map_err(|err| format!("Home target package verification failed: {err}"));
+            .map_err(|err| crate::setup::CapsuleAdmissionRefused(err).into());
     }
 
     crate::setup::ensure_capsule_component_for_home_launch(data_dir, target)
         .await
         .map(|_| ())
-        .map_err(|err| format!("Home target package materialization failed: {err}"))
+        .context("Home target package materialization failed")
 }
 
 pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSummary {
@@ -2709,8 +2729,9 @@ mod tests {
             crate::api::capsule_inventory::load_capsule_manifest(&installed, "pinned-fixture")
                 .is_none()
         );
-        let outcome =
-            launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None).await;
+        let outcome = launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None)
+            .await
+            .unwrap();
         let outcome = outcome.expect("a named launch refusal");
         assert_eq!(outcome.status, "failed");
         assert_eq!(outcome.detail.as_deref(), Some("launch_name_not_walked"));
@@ -2763,7 +2784,7 @@ mod tests {
             .unwrap()
             .values_mut()
         {
-            row.as_object_mut().unwrap().remove("cid");
+            row.as_object_mut().unwrap().retain(|key, _| key != "cid");
         }
         std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert!(!crate::setup::capsule_component_has_release_identity(
@@ -2818,6 +2839,7 @@ mod tests {
         );
         let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None)
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(outcome.status, "failed");
         assert!(outcome.capsule_id.is_none());

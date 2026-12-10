@@ -525,12 +525,17 @@ async fn test_walletconnect_connector_requires_pinned_config() {
 #[tokio::test]
 async fn test_home_refuses_unconfigured_walletconnect_before_package_repair() {
     let dir = tempfile::tempdir().unwrap();
-    // The seeded connector row has no repair platform. Configuration refusal
-    // still returns 404, while a configured local capsule launches normally.
+    // Configuration refusal runs before package repair. Once configured,
+    // the finalized package includes the pinned SDK bytes.
     let app = gateway_router(test_state(dir.path()));
     for configured in [false, true] {
         if configured {
             seed_walletconnect_connector_config(dir.path());
+            #[cfg(unix)]
+            crate::setup::release_closure_tests::sign_installed_route_capsules(
+                dir.path(),
+                &["wallet-walletconnect"],
+            );
         }
         let response = app
             .clone()

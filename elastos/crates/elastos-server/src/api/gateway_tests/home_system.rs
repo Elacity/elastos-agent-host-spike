@@ -3954,6 +3954,11 @@ async fn services_contact_fixture(
     .await
     .unwrap();
     let mut state = test_state(data_dir);
+    #[cfg(unix)]
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        data_dir,
+        &[INBOX_CAPSULE_ID, SERVICES_CAPSULE_ID, PEOPLE_CAPSULE_ID],
+    );
     state.collaboration_discovery_service = Some(service.clone());
     let exit_provider = ServicesExitProvider::default();
     registry
@@ -10123,7 +10128,11 @@ async fn test_home_active_shell_without_developer_mode_resets_terminal_to_deskto
 #[tokio::test]
 async fn test_home_active_shell_uses_catalog_shell_candidates() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.toml"), "developer_mode = true\n").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "developer_mode = true\ndev_mode = true\n",
+    )
+    .unwrap();
     write_test_browser_capsule(
         dir.path(),
         "home-cli",
@@ -10648,7 +10657,11 @@ async fn test_home_active_shell_uses_catalog_shell_candidates() {
 #[tokio::test]
 async fn test_home_shell_switch_preserves_runtime_facts_and_recovers_after_launch_failure() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.toml"), "developer_mode = true\n").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "developer_mode = true\ndev_mode = true\n",
+    )
+    .unwrap();
     let state = test_state(dir.path());
     std::fs::remove_file(dir.path().join("capsules/home-cli").join("home-cli.wasm")).unwrap();
     let app = gateway_router(state);

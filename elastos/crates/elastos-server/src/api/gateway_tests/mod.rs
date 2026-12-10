@@ -51,6 +51,47 @@ fn gateway_router(state: GatewayState) -> Router {
     )
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_refuses_installed_capsule_without_signed_records() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path();
+    let state = test_state(data);
+    crate::setup::release_closure_tests::sign_installed_route_capsules(data, &["assistant"]);
+    crate::setup::verify_installed_launch_closure(data, "assistant")
+        .await
+        .unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+    let records = crate::capsule_record::record_release_fields(&key, Vec::new());
+    crate::installed_release::tests::sign_recorded_test_install(data, Some(records));
+    let token = granted_home_app_token(data);
+    let response = gateway_router(state)
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/apps/home/launch")
+                .header("x-elastos-home-token", token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"target":"assistant"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let refusal: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(refusal["code"], "capsule_admission_refused");
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("no signed capsule record for assistant"),
+        "{refusal}"
+    );
+}
+
 // Real CIDs that pass cid crate validation
 const TEST_CIDV0: &str = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const TEST_CIDV1: &str = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
@@ -1282,7 +1323,19 @@ async fn wallet_test_state_with_provider(
 async fn wallet_test_state_with_observer(
     cache_dir: &std::path::Path,
 ) -> (GatewayState, Arc<RecordingWalletProvider>) {
-    wallet_test_state_with_recording_provider(cache_dir, MockWalletProvider::default()).await
+    let fixture =
+        wallet_test_state_with_recording_provider(cache_dir, MockWalletProvider::default()).await;
+    #[cfg(unix)]
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        cache_dir,
+        &[
+            SYSTEM_CAPSULE_ID,
+            "wallet",
+            "wallet-metamask",
+            "wallet-unisat",
+        ],
+    );
+    fixture
 }
 
 async fn wallet_test_state_with_recording_provider(

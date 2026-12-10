@@ -1817,6 +1817,21 @@ pub(crate) fn admitted_row(
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct CapsuleAdmissionRefused(pub(crate) anyhow::Error);
+
+impl std::fmt::Display for CapsuleAdmissionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for CapsuleAdmissionRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 pub(crate) async fn ensure_capsule_component_for_home_launch(
     data_dir: &Path,
     name: &str,
@@ -1830,7 +1845,9 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     let manifest_bytes = match fs::read(&manifest_path) {
         Ok(bytes) => bytes,
         Err(_) => {
-            verify_installed_launch_closure(data_dir, name).await?;
+            verify_installed_launch_closure(data_dir, name)
+                .await
+                .map_err(CapsuleAdmissionRefused)?;
             return Ok(CapsuleComponentEnsure {
                 name: name.to_string(),
                 status: "skipped".to_string(),
@@ -1845,7 +1862,9 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         .map_err(|err| anyhow::anyhow!("invalid {}: {}", manifest_path.display(), err))?;
 
     let Some(component) = manifest.external.get(name) else {
-        verify_installed_launch_closure(data_dir, name).await?;
+        verify_installed_launch_closure(data_dir, name)
+            .await
+            .map_err(CapsuleAdmissionRefused)?;
         return Ok(CapsuleComponentEnsure {
             name: name.to_string(),
             status: "skipped".to_string(),
@@ -1866,7 +1885,9 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     let install_state =
         component_install_state_for_name(&manifest, data_dir, name, component, Some(platform_info));
     if matches!(install_state, InstallState::Installed) {
-        verify_installed_launch_closure(data_dir, name).await?;
+        verify_installed_launch_closure(data_dir, name)
+            .await
+            .map_err(CapsuleAdmissionRefused)?;
         if name == "browser" {
             browser_config::ensure_host_components(
                 data_dir,
@@ -1883,7 +1904,8 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         });
     }
 
-    let admitted = admit_installed_components(data_dir, FirstPartyCarrierContext::Runtime)?;
+    let admitted = admit_installed_components(data_dir, FirstPartyCarrierContext::Runtime)
+        .map_err(CapsuleAdmissionRefused)?;
 
     validate_capsule_package_identity(name, manifest.capsules.get(name), platform_info)?;
     if platform_info.strategy.as_deref() == Some("source-build") {
@@ -1904,14 +1926,17 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         "installed components differ from the signed release; run the installer again"
     );
 
-    let row = admitted_row(data_dir, admitted.as_ref(), &manifest, name, platform_info)?;
+    let row = admitted_row(data_dir, admitted.as_ref(), &manifest, name, platform_info)
+        .map_err(CapsuleAdmissionRefused)?;
     let dest = data_dir.join(install_path);
     download_component(data_dir, &row, &dest, FirstPartyCarrierContext::Runtime).await?;
     write_cache_metadata(&manifest, Some(platform_info), &platform, name, &dest)?;
     record_install_cid(data_dir, &dest, &dest);
     // A first install is admitted only when the folder matches the signed
     // record, the same comparison an already-installed launch makes.
-    verify_installed_launch_closure(data_dir, name).await?;
+    verify_installed_launch_closure(data_dir, name)
+        .await
+        .map_err(CapsuleAdmissionRefused)?;
     drop(admitted);
 
     let installed_manifest = dest.join("capsule.json");
@@ -14540,7 +14565,7 @@ pub(crate) mod tests {
         fs::write(dir.join("browser/index.html"), b"<p>home</p>").unwrap();
     }
 
-    pub(super) fn pack_tree(dir: &Path, prefix: &str) -> Vec<u8> {
+    pub(crate) fn pack_tree(dir: &Path, prefix: &str) -> Vec<u8> {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut archive = tar::Builder::new(encoder);
         fn add(

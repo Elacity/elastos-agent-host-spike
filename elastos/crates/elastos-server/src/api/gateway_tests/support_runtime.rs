@@ -171,6 +171,21 @@ fn write_test_provider_capsule(
 }
 
 fn seed_test_browser_capsules(data_dir: &std::path::Path) {
+    // General gateway fixtures are mutable source trees. Release-launch tests
+    // seal their final capsule bytes separately with signed records.
+    std::fs::create_dir_all(data_dir).unwrap();
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(data_dir.join("config.toml"))
+    {
+        Ok(mut config) => {
+            use std::io::Write as _;
+            writeln!(config, "dev_mode = true").unwrap();
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => panic!("create source Home configuration: {error}"),
+    }
     write_test_browser_capsule(
         data_dir,
         HOME_CAPSULE_ID,
