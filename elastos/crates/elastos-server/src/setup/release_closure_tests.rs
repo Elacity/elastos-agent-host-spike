@@ -3611,6 +3611,40 @@ async fn a_relative_path_and_a_symlinked_data_dir_reach_an_installed_release_cap
     assert!(pins.member(&home.data, &relative));
     verify_installed_release_capsule(&home.data, "root", &relative).unwrap();
 
+    let storage = std::sync::Arc::new(
+        elastos_storage::providers::LocalFSProvider::new(home.data.join("storage"))
+            .await
+            .unwrap(),
+    );
+    let runtime = crate::runtime::Runtime::with_providers_and_component(storage, vec![], None);
+    runtime
+        .configure_capsule_admission(&home.data, &[], false)
+        .await
+        .unwrap();
+    let cid = pins
+        .record(&pins.resolve("root", false).unwrap())
+        .unwrap()
+        .bundle_cid
+        .parse()
+        .unwrap();
+    let admitted = runtime.admit_folder(&relative, Some(&cid)).await.unwrap();
+    assert_eq!(admitted, fs::read(dest.join("capsule.json")).unwrap());
+
+    let other = crate::stage_cmd::bundle_cid(&dest).unwrap();
+    assert_eq!(other, cid.to_string());
+    let alternate = tempfile::tempdir().unwrap();
+    fs::write(alternate.path().join("capsule.json"), &admitted).unwrap();
+    fs::write(alternate.path().join("payload.bin"), b"different").unwrap();
+    let wrong = crate::stage_cmd::bundle_cid(alternate.path())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let error = runtime
+        .admit_folder(&relative, Some(&wrong))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
+
     let parent = home.data.parent().unwrap();
     let link_dir = tempfile::tempdir().unwrap();
     let parent_link = link_dir.path().join("parent");

@@ -582,6 +582,15 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/runtime.rs",
+            "run_admitted_wasm_folder",
+            "folder start",
+            "WASM folder",
+            "CID+DID+closure",
+            "P2-2",
+            1,
+        ),
+        row(
+            "elastos-server/src/runtime.rs",
             "run_local_admitted_mode",
             "folder start",
             "folder capsule",
@@ -1024,7 +1033,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/stage_cmd.rs",
-            "run_staged_folder",
+            "run_staged_folder_expected",
             "bundle start",
             "WASM bundle",
             "CID+DID+closure",
@@ -1204,6 +1213,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
         let bundle_start = [".start_by", "_bundle("].concat();
         let bundle_run = [".run_by", "_bundle("].concat();
         let staged_folder = ["::run_staged", "_folder("].concat();
+        let staged_folder_expected = ["::run_staged", "_folder_expected("].concat();
         for (label, needle) in [
             ("command", "Command::new("),
             ("content import", "prepare_capsule_from_content_provider("),
@@ -1214,6 +1224,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
             ("bundle start", bundle_start.as_str()),
             ("bundle start", bundle_run.as_str()),
             ("staged folder start", staged_folder.as_str()),
+            ("staged folder start", staged_folder_expected.as_str()),
             ("folder start", ".run_signer("),
             ("Home install", "ensure_capsule_component_for_home_launch("),
             ("release capsule", "verify_installed_release_capsule("),
@@ -1705,6 +1716,8 @@ fn binds() -> Vec<Bind> {
             ];
             let needle = if row.function == "verify_capsule_signature" {
                 "verify_installed_release_capsule("
+            } else if row.function == "run_admitted_wasm_folder" {
+                "FolderLaunchPolicy::ServeWasm("
             } else if matches!(
                 row.function,
                 "run_signed_folder"
@@ -1714,8 +1727,8 @@ fn binds() -> Vec<Bind> {
                     | "run_signer"
             ) {
                 "admit_folder_with_signer("
-            } else if matches!(row.function, "load_serve_microvm" | "run_serve") {
-                ".admit_folder("
+            } else if matches!(row.function, "run_serve" | "load_serve_microvm") {
+                ".admit_folder_with_signer("
             } else if agent_host.contains(&row.function) {
                 "verify_bundle_closure("
             } else if release_artifact.contains(&row.function) {
@@ -1761,7 +1774,11 @@ fn binds() -> Vec<Bind> {
         ("run_cmd.rs", "run_capsule", ".admit_folder("),
         ("share_cmd.rs", "open_capsule_dir", "admitted_web_folders("),
         ("run_cmd.rs", "run_capsule", "admitted_web_folders("),
-        ("main.rs", "admitted_web_folders", ".admit_folder("),
+        (
+            "main.rs",
+            "admitted_web_folders",
+            ".admit_folder_with_signer(",
+        ),
         ("runtime.rs", "admit_folder_on_unix", "admit_capsule("),
     ] {
         let file = match file {
@@ -1956,7 +1973,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        42,
+        43,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

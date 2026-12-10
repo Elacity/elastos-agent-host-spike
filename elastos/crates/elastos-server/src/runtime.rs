@@ -335,10 +335,38 @@ enum LaunchMode {
     Detached,
 }
 
+/// Identity and manifest returned by signed folder admission.
+pub struct FolderAdmission<'a> {
+    runtime: &'a Runtime,
+    cid: String,
+    manifest: Vec<u8>,
+    signer: Signer,
+}
+
+impl std::fmt::Debug for FolderAdmission<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FolderAdmission")
+            .field("cid", &self.cid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FolderAdmission<'_> {
+    pub fn cid(&self) -> &str {
+        &self.cid
+    }
+
+    pub fn manifest(&self) -> &[u8] {
+        &self.manifest
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FolderLaunchPolicy<'a> {
     RuntimeDefault,
     RequireSigned { expected_cid: Option<&'a LabCid> },
+    ServeWasm(&'a FolderAdmission<'a>),
 }
 
 /// One admitted agent's model identity and ceiling for one activation.
@@ -2769,14 +2797,14 @@ impl Runtime {
     ) -> Result<Vec<u8>> {
         self.admit_folder_with_signer(path, expected_cid)
             .await
-            .map(|(manifest, _)| manifest)
+            .map(|admission| admission.manifest)
     }
 
-    async fn admit_folder_with_signer(
+    pub async fn admit_folder_with_signer(
         &self,
         path: &Path,
         expected_cid: Option<&LabCid>,
-    ) -> Result<(Vec<u8>, Signer)> {
+    ) -> Result<FolderAdmission<'_>> {
         let store = match &*self.unsigned_capsules.read().await {
             UnsignedCapsules::Allowed(data)
             | UnsignedCapsules::InstalledRelease(data)
@@ -2802,7 +2830,7 @@ impl Runtime {
         path: &Path,
         expected_cid: Option<&LabCid>,
         store: Option<&Path>,
-    ) -> Result<(Vec<u8>, Signer)> {
+    ) -> Result<FolderAdmission<'_>> {
         use crate::bundle_admission::{admit_capsule, AdmissionPolicy, CapsuleSource};
 
         let map_error = |error: BundleRefusal| ElastosError::InvalidManifest(error.to_string());
@@ -2848,7 +2876,12 @@ impl Runtime {
             )
             .await
             .map_err(map_error)?;
-            return Ok((admitted.manifest, Signer::InstalledRelease));
+            return Ok(FolderAdmission {
+                runtime: self,
+                cid: admitted.cid,
+                manifest: admitted.manifest,
+                signer: Signer::InstalledRelease,
+            });
         }
         let trust = self.signature_verifier.read().await;
         let admitted = admit_capsule(
@@ -2865,7 +2898,12 @@ impl Runtime {
         let did = admitted.publisher.ok_or_else(|| {
             ElastosError::InvalidManifest("Admitted bundle has no publisher".into())
         })?;
-        Ok((admitted.manifest, Signer::Key { did }))
+        Ok(FolderAdmission {
+            runtime: self,
+            cid: admitted.cid,
+            manifest: admitted.manifest,
+            signer: Signer::Key { did },
+        })
     }
 
     /// Load and run a capsule from a local directory
@@ -2889,6 +2927,29 @@ impl Runtime {
                 None,
                 FolderLaunchPolicy::RequireSigned { expected_cid },
             ),
+            None,
+            LaunchMode::Bounded,
+            (|_| {}, |_| {}),
+        )
+        .await
+        .map(|(handle, _)| handle)
+    }
+
+    /// Start the exact WASM folder selected by the CLI admission decision.
+    pub async fn run_admitted_wasm_folder(
+        &self,
+        path: &Path,
+        admission: &FolderAdmission<'_>,
+    ) -> Result<CapsuleHandle> {
+        if !std::ptr::eq(self, admission.runtime) {
+            return Err(ElastosError::InvalidManifest(
+                "Signed WASM folder admission belongs to a different Runtime".into(),
+            ));
+        }
+        self.run_signer(
+            path,
+            Vec::new(),
+            (None, None, None, FolderLaunchPolicy::ServeWasm(admission)),
             None,
             LaunchMode::Bounded,
             (|_| {}, |_| {}),
@@ -4301,6 +4362,11 @@ impl Runtime {
         let expected_cid = match folder_policy {
             FolderLaunchPolicy::RuntimeDefault => None,
             FolderLaunchPolicy::RequireSigned { expected_cid } => expected_cid,
+            FolderLaunchPolicy::ServeWasm(_) => None,
+        };
+        let serve_wasm = match folder_policy {
+            FolderLaunchPolicy::ServeWasm(admission) => Some(admission),
+            _ => None,
         };
         let (before_folder_walk, after_folder_walk) = walk_hooks;
         let admitted_launch = admitted.is_some();
@@ -4341,23 +4407,30 @@ impl Runtime {
                 manifest
             }
             None => {
-                let manifest_path = path.join("capsule.json");
-                let manifest_data = tokio::task::spawn_blocking(move || {
-                    elastos_common::capsule_manifest_file::read(&manifest_path)
-                })
-                .await
-                .map_err(|err| ElastosError::Io(std::io::Error::other(err)))?
-                .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        ElastosError::InvalidManifest(format!(
-                            "bundle_walk_no_manifest: capsule.json not found in {}",
-                            path.display()
-                        ))
-                    } else {
-                        ElastosError::Io(e)
-                    }
-                })?;
-                let manifest: CapsuleManifest = if source_home {
+                let manifest_data = if let Some(admission) = serve_wasm {
+                    admission.manifest.clone()
+                } else {
+                    let manifest_path = path.join("capsule.json");
+                    tokio::task::spawn_blocking(move || {
+                        elastos_common::capsule_manifest_file::read(&manifest_path)
+                    })
+                    .await
+                    .map_err(|err| ElastosError::Io(std::io::Error::other(err)))?
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::NotFound {
+                            ElastosError::InvalidManifest(format!(
+                                "bundle_walk_no_manifest: capsule.json not found in {}",
+                                path.display()
+                            ))
+                        } else {
+                            ElastosError::Io(e)
+                        }
+                    })?
+                };
+                let manifest: CapsuleManifest = if source_home
+                    && !force_signed
+                    && serve_wasm.is_none()
+                {
                     serde_json::from_slice(&manifest_data)
                 } else {
                     bundle_admission::ordinary_manifest(&manifest_data)
@@ -4374,19 +4447,36 @@ impl Runtime {
         // A component folder start outside dev mode makes one walk of the
         // folder here. The manifest the checks below, the gate and the load
         // use is the `capsule.json` that walk read, never a second read of
-        // the file. Dev mode walks nothing and keeps the manifest read above.
+        // the file. The signed CLI start also requires this walk in dev mode.
         if force_signed && manifest.is_component_capsule() {
             return Err(ElastosError::InvalidManifest(
                 "Component folders must use the staged Component start".into(),
             ));
         }
+        if serve_wasm.is_some() && !manifest.is_component_capsule() {
+            return Err(ElastosError::InvalidManifest(
+                "WASM capsule must use runtime_abi=\"elastos.component/v1\"".into(),
+            ));
+        }
         let folder_start = if manifest.is_component_capsule() && !admitted_launch {
-            self.walk_folder_start(path, before_folder_walk, after_folder_walk)
-                .await?
+            self.walk_folder_start(
+                path,
+                serve_wasm.is_some(),
+                before_folder_walk,
+                after_folder_walk,
+            )
+            .await?
         } else {
             None
         };
         if let Some(start) = &folder_start {
+            if serve_wasm.is_some_and(|admission| {
+                start.cid.cid_text() != admission.cid || start.manifest_bytes != admission.manifest
+            }) {
+                return Err(ElastosError::InvalidManifest(
+                    "bundle_cid_mismatch: WASM folder changed after admission".into(),
+                ));
+            }
             manifest = start.manifest.clone();
             manifest_bytes = start.manifest_bytes.clone();
         }
@@ -4428,7 +4518,7 @@ impl Runtime {
         // the authenticated entrypoint. Other starts keep their disk check.
         #[cfg(test)]
         self.live_run_await("entrypoint").await;
-        if !archive_verified {
+        if !archive_verified && serve_wasm.is_none() {
             check_entrypoint_file(path, &manifest.entrypoint).await?;
         }
 
@@ -4436,15 +4526,21 @@ impl Runtime {
             && !manifest.is_component_capsule()
             && (!source_home || force_signed)
         {
-            let (bytes, signer) = self.admit_folder_with_signer(path, expected_cid).await?;
-            if bytes != manifest_bytes {
+            let admission = self.admit_folder_with_signer(path, expected_cid).await?;
+            if admission.manifest != manifest_bytes {
                 return Err(ElastosError::InvalidManifest(
                     "bundle_cid_mismatch: folder manifest changed before admission".into(),
                 ));
             }
-            Some(signer)
+            Some(admission.signer)
         } else {
-            None
+            serve_wasm
+                .filter(|admission| {
+                    manifest.signature.is_none()
+                        && manifest.agent.is_none()
+                        && (source_home || admission.signer == Signer::InstalledRelease)
+                })
+                .map(|admission| admission.signer.clone())
         };
 
         tracing::info!(
@@ -4578,7 +4674,7 @@ impl Runtime {
         // this folder. The signature check above names the signer; this names
         // the bytes.
         match &folder_cid {
-            Some(FolderIdentity::Walk(cid)) => {
+            Some(FolderIdentity::Walk(cid)) if !source_home || serve_wasm.is_none() => {
                 self.accept_folder_start(path, &manifest, cid, folder_data_dir.as_deref())
                     .await?;
             }
@@ -4697,14 +4793,17 @@ impl Runtime {
     async fn walk_folder_start(
         &self,
         path: &Path,
+        signed_cli: bool,
         before_walk: impl FnOnce(&Path),
         after_walk: impl FnOnce(&CheckedBundle),
     ) -> Result<Option<FolderStart>> {
         let data_dir = {
             let admission = self.unsigned_capsules.read().await;
             match &*admission {
-                UnsignedCapsules::Allowed(_) => return Ok(None),
-                UnsignedCapsules::InstalledRelease(dir) => Some(dir.clone()),
+                UnsignedCapsules::Allowed(_) if !signed_cli => return Ok(None),
+                UnsignedCapsules::Allowed(dir) | UnsignedCapsules::InstalledRelease(dir) => {
+                    Some(dir.clone())
+                }
                 UnsignedCapsules::Refused(dir) => dir.clone(),
             }
         };
@@ -4747,7 +4846,12 @@ impl Runtime {
         let manifest_bytes = bundle.entry("capsule.json").ok_or_else(|| {
             ElastosError::InvalidManifest(format!("capsule.json not found in {}", path.display()))
         })?;
-        let manifest: CapsuleManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
+        let manifest: CapsuleManifest = if signed_cli {
+            bundle_admission::ordinary_manifest(manifest_bytes)
+        } else {
+            serde_json::from_slice(manifest_bytes)
+        }
+        .map_err(|e| {
             ElastosError::InvalidManifest(format!("Failed to parse capsule.json: {}", e))
         })?;
         manifest.validate().map_err(ElastosError::InvalidManifest)?;

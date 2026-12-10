@@ -612,7 +612,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "n/a",
             trust_root: "staged-cid",
             verified_when: "at-stage-and-start",
-            evidence: ["::run_staged", "_folder("].concat(),
+            evidence: ["::run_staged", "_folder_expected("].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -633,6 +633,16 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "signed-capsule-folder",
             verified_when: "at-every-start",
             evidence: "FolderLaunchPolicy::RequireSigned".to_owned(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/runtime.rs",
+            function: "run_admitted_wasm_folder",
+            call: "folder start",
+            class: "n/a",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
+            evidence: "FolderLaunchPolicy::ServeWasm".to_owned(),
             os_path: "",
         },
         TrustColumn {
@@ -1141,7 +1151,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/stage_cmd.rs",
-            function: "run_staged_folder",
+            function: "run_staged_folder_expected",
             call: "bundle start",
             class: "n/a",
             trust_root: "staged-cid",
@@ -2036,10 +2046,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     // The signed CLI folder start adds one row and moves seven existing
     // rows from none/never to signed-capsule-folder/at-every-start.
     // Build-capsule adds two unchecked PATH rows for cargo and rustc.
-    assert_eq!(columns.len(), 134);
+    assert_eq!(columns.len(), 135);
     assert_eq!(roots.get("fixed-os-tool"), Some(&5));
     assert_eq!(times.get("fixed-absolute-path"), Some(&5));
-    assert_eq!(classes.get("n/a"), Some(&65));
+    assert_eq!(classes.get("n/a"), Some(&66));
     assert_eq!(classes.get("os-tool"), Some(&7));
     assert_eq!(classes.get("other"), Some(&49));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2065,14 +2075,14 @@ fn trust_column_counts_and_chokepoint_queue() {
         roots.get("release-signature or source Home dev-pinned image"),
         Some(&1)
     );
-    assert_eq!(roots.get("signed-capsule-folder"), Some(&8));
+    assert_eq!(roots.get("signed-capsule-folder"), Some(&9));
     assert_eq!(roots.get("staged-cid"), Some(&8));
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&65));
+    assert_eq!(times.get("at-every-start"), Some(&66));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&55));
+        assert_eq!(times.get("at-every-start"), Some(&56));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

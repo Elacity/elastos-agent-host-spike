@@ -510,6 +510,19 @@ async fn legacy_component_correctly_signed_cid_starts() {
     assert_eq!(bundle_cid(&folder).unwrap(), cid);
     assert_eq!(handle.manifest.name, "signed");
     assert_eq!(accepted.signer_did, did(&publisher.verifying_key()));
+
+    let requested = cid.parse().unwrap();
+    fs::write(folder.join(ENTRYPOINT), b"changed fixture bytes").unwrap();
+    let refusal = crate::stage_cmd::run_staged_folder_expected(
+        &home.runtime,
+        &home.data(),
+        &folder,
+        Vec::new(),
+        Some(&requested),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code(), "bundle_cid_mismatch");
 }
 
 /// The bus fixture component: it calls the bridge once when it runs for

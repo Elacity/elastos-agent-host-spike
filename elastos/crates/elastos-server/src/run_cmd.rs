@@ -75,7 +75,10 @@ pub async fn run_capsule(
         );
     }
 
-    let expected_cid = cid.as_deref().and_then(|cid| cid.parse().ok());
+    let expected_cid = cid
+        .as_deref()
+        .map(crate::requested_bundle_cid)
+        .transpose()?;
     let capsule_dir = resolve_capsule_dir(path, cid).await?;
     // A pinned Component manifest has keys the legacy manifest reader does
     // not know. Select this path by its type and ABI; staged admission reads
@@ -84,7 +87,7 @@ pub async fn run_capsule(
         return if dev_unsigned_component {
             run_unsigned_development_component(&capsule_dir, capsule_args).await
         } else {
-            run_staged_component(&capsule_dir, capsule_args).await
+            run_staged_component(&capsule_dir, capsule_args, expected_cid.as_ref()).await
         };
     }
     if dev_unsigned_component {
@@ -126,17 +129,26 @@ pub async fn run_capsule(
                         manifest.name
                     );
                 }
-                return run_staged_component(&capsule_dir, capsule_args).await;
+                return run_staged_component(&capsule_dir, capsule_args, expected_cid.as_ref())
+                    .await;
             }
             elastos_common::CapsuleType::Data => {
                 let data_dir = crate::default_data_dir();
+                let host_lock = elastos_server::host_lock::acquire_host_process_lock(
+                    &data_dir,
+                    "run",
+                    "pending admission",
+                )?;
                 let runtime = crate::create_folder_runtime(data_dir.join("storage")).await?;
                 let folders =
                     crate::admitted_web_folders(&runtime, &capsule_dir, expected_cid.as_ref())
                         .await?;
+                anyhow::ensure!(
+                    folders.manifest.execution_type() == elastos_common::CapsuleType::Data,
+                    "bundle_cid_mismatch: capsule type changed before admission"
+                );
                 let addr = crate::find_free_local_addr()?;
-                let _host_lock =
-                    elastos_server::host_lock::acquire_host_process_lock(&data_dir, "run", &addr)?;
+                host_lock.set_host_process_addr(&addr)?;
                 return crate::serve_web_capsule(runtime, folders, &addr, true, Some(20)).await;
             }
             _ => {}
@@ -302,17 +314,22 @@ async fn is_component_bundle(capsule_dir: &Path) -> anyhow::Result<bool> {
     )
 }
 
-async fn run_staged_component(capsule_dir: &Path, capsule_args: Vec<String>) -> anyhow::Result<()> {
+async fn run_staged_component(
+    capsule_dir: &Path,
+    capsule_args: Vec<String>,
+    expected_cid: Option<&elastos_bundle_identity::LabCid>,
+) -> anyhow::Result<()> {
     let data_dir = crate::default_data_dir();
     let runtime = Arc::new(crate::create_runtime(data_dir.join("storage")).await?);
     configure_component_bridge(&runtime, &data_dir);
     let _term_env = crate::capsule_cmd::ScopedTerminalEnv::capture();
     let _saved_termios = crate::runtime_control::enable_host_raw_mode_pub();
-    let (handle, _) = elastos_server::stage_cmd::run_staged_folder(
+    let (handle, _) = elastos_server::stage_cmd::run_staged_folder_expected(
         &runtime,
         &data_dir,
         capsule_dir,
         capsule_args,
+        expected_cid,
     )
     .await
     .map_err(|error| match error {
@@ -419,6 +436,21 @@ async fn run_microvm_via_operator_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn run_rejects_unverifiable_cid_before_fetch() {
+        let error = run_capsule(
+            None,
+            Some("QmYwAPJzv5CZsnAzt8auVZRnGawJ2tPdQZysTmvyM5KqgA".into()),
+            vec![],
+            None,
+            false,
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("bundle_cid_invalid"), "{error}");
+    }
 
     #[tokio::test]
     async fn run_refuses_projection_and_arbitrary_native_manifests() {
@@ -532,6 +564,26 @@ mod tests {
                 );
             }
         }
+        // A conflicting host must be refused before checking this unadmitted data folder.
+        let _host =
+            elastos_server::host_lock::acquire_host_process_lock(&store, "update", "offline")
+                .unwrap();
+        let error = run_capsule(
+            Some(temp.path().join("data")),
+            None,
+            vec![],
+            None,
+            false,
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("another ElastOS host already owns"),
+            "{error}"
+        );
     }
 
     // A Component requirement with a CID pin needs the staged manifest reader.

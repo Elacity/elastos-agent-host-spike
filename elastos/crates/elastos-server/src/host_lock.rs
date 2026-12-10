@@ -65,6 +65,16 @@ impl FileLock {
         self
     }
 
+    /// Record the listening address after admission, while retaining host custody.
+    pub fn set_host_process_addr(&self, addr: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(self.host_dir.is_some(), "This lock does not own a Home");
+        let mut file: &fs::File = self;
+        file.seek(SeekFrom::Start(0))?;
+        let mut meta: HostProcessMeta = serde_json::from_reader(file)?;
+        meta.addr = addr.to_owned();
+        write_host_process_meta(self, &meta)
+    }
+
     fn forget_host_dir(&mut self) {
         if let Some(dir) = self.host_dir.take() {
             forget_host_lock(&dir);
@@ -245,14 +255,17 @@ fn acquire_host_process_lock_inner(
         addr: addr.to_string(),
         generation: std::env::var("ELASTOS_UPDATE_GENERATION").unwrap_or_default(),
     };
-    let mut file: &fs::File = &lock;
+    write_host_process_meta(&lock, &meta)?;
+    Ok(lock.record_host(data_dir))
+}
+
+fn write_host_process_meta(mut file: &fs::File, meta: &HostProcessMeta) -> anyhow::Result<()> {
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
-    serde_json::to_writer_pretty(&mut file, &meta)?;
+    serde_json::to_writer_pretty(&mut file, meta)?;
     writeln!(file)?;
     file.sync_data()?;
-
-    Ok(lock.record_host(data_dir))
+    Ok(())
 }
 
 pub fn authorize_host_process_start(data_dir: &Path) -> anyhow::Result<()> {
@@ -880,13 +893,19 @@ mod tests {
     #[test]
     fn active_host_process_reports_live_owner() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let _first = acquire_host_process_lock(temp.path(), "gateway", "127.0.0.1:8090")
+        let first = acquire_host_process_lock(temp.path(), "gateway", "127.0.0.1:8090")
             .expect("first lock");
         let owner = active_host_process(temp.path())
             .expect("inspect owner")
             .expect("owner present");
         assert_eq!(owner.role, "gateway");
         assert_eq!(owner.addr, "127.0.0.1:8090");
+
+        first.set_host_process_addr("127.0.0.1:8091").unwrap();
+        let updated = active_host_process(temp.path()).unwrap().unwrap();
+        assert_eq!(updated.pid, owner.pid);
+        assert_eq!(updated.role, owner.role);
+        assert_eq!(updated.addr, "127.0.0.1:8091");
     }
 
     #[test]

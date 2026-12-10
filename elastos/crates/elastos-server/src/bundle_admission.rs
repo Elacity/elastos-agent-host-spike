@@ -510,6 +510,29 @@ pub(crate) struct WalkedBundle {
     pub report: WalkReport,
 }
 
+/// Copy a bounded folder walk only when it still has its admitted identity.
+pub fn snapshot_admitted_folder(
+    source: &Path,
+    expected: &str,
+    destination: &Path,
+) -> anyhow::Result<()> {
+    let bundle = walk_folder(source, BUNDLE_WALK_BUDGET)?.bundle;
+    let cid = bundle.cid().to_string();
+    if cid != expected {
+        return Err(BundleRefusal::CidMismatch {
+            asked: expected.to_owned(),
+            computed: cid,
+        }
+        .into());
+    }
+    for entry in bundle.entries() {
+        let path = destination.join(&entry.path);
+        std::fs::create_dir_all(path.parent().expect("bundle entry has a parent"))?;
+        std::fs::write(path, &entry.content)?;
+    }
+    Ok(())
+}
+
 struct SeenPin {
     name: String,
     depth: usize,
@@ -781,6 +804,7 @@ pub(crate) enum AdmissionPolicy<'a> {
 #[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct AdmittedFolder {
+    pub(crate) cid: String,
     pub(crate) manifest: Vec<u8>,
     pub(crate) publisher: Option<String>,
 }
@@ -830,6 +854,7 @@ pub(crate) async fn admit_capsule(
             )
             .await?;
             return Ok(AdmittedFolder {
+                cid: cid.to_string(),
                 manifest: manifest.to_vec(),
                 publisher: Some(signature.signer_did),
             });
@@ -968,6 +993,7 @@ pub(crate) async fn admit_capsule(
     )
     .await?;
     Ok(AdmittedFolder {
+        cid: record.bundle_cid.clone(),
         manifest,
         publisher: None,
     })

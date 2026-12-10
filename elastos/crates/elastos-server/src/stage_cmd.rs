@@ -61,7 +61,23 @@ pub async fn run_staged_folder(
     folder: &Path,
     args: Vec<String>,
 ) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
+    run_staged_folder_expected(runtime, data_dir, folder, args, None).await
+}
+
+pub async fn run_staged_folder_expected(
+    runtime: &Runtime,
+    data_dir: &Path,
+    folder: &Path,
+    args: Vec<String>,
+    expected_cid: Option<&LabCid>,
+) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
     let cid = bundle_cid(folder)?;
+    if let Some(asked) = expected_cid.filter(|asked| cid != asked.to_string()) {
+        return Err(BundleRefusal::CidMismatch {
+            asked: asked.to_string(),
+            computed: cid,
+        });
+    }
     runtime.run_by_bundle(data_dir, &cid, args, None).await
 }
 
@@ -872,8 +888,9 @@ mod tests {
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
-        // Trusted standalone admission adds its one root walk.
-        assert_eq!(closure_walks, 19, "the closure walks the server makes");
+        // Trusted standalone admission adds its root walk. The preview snapshot
+        // checks its copied bytes with the same bounded walk.
+        assert_eq!(closure_walks, 20, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,

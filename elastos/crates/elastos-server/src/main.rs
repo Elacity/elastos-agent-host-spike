@@ -2020,12 +2020,20 @@ async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
     Ok(TunnelBridge::new(Arc::new(bridge)))
 }
 
+fn requested_bundle_cid(cid: &str) -> anyhow::Result<elastos_bundle_identity::LabCid> {
+    cid.parse().map_err(|error| {
+        anyhow::anyhow!("bundle_cid_invalid: signed folder starts require a Lab CID: {error}")
+    })
+}
+
 #[derive(Debug)]
 struct AdmittedWebFolders {
     manifest: elastos_common::CapsuleManifest,
     serve_dir: PathBuf,
     data_dir: Option<PathBuf>,
     viewer_entrypoint: Option<String>,
+    root_cid: String,
+    viewer_cid: Option<String>,
 }
 
 async fn admitted_web_folders(
@@ -2033,8 +2041,10 @@ async fn admitted_web_folders(
     capsule_dir: &std::path::Path,
     expected_cid: Option<&elastos_bundle_identity::LabCid>,
 ) -> anyhow::Result<AdmittedWebFolders> {
-    let bytes = runtime.admit_folder(capsule_dir, expected_cid).await?;
-    let manifest = elastos_server::bundle_admission::ordinary_manifest(&bytes)?;
+    let root = runtime
+        .admit_folder_with_signer(capsule_dir, expected_cid)
+        .await?;
+    let manifest = elastos_server::bundle_admission::ordinary_manifest(root.manifest())?;
     manifest.validate().map_err(anyhow::Error::msg)?;
 
     if manifest.capsule_type == elastos_common::CapsuleType::Data {
@@ -2052,7 +2062,9 @@ async fn admitted_web_folders(
         }
     }
 
-    let (serve_dir, data_dir, viewer_entrypoint) = if let Some(viewer_path) = &manifest.viewer {
+    let (serve_dir, data_dir, viewer_entrypoint, viewer_cid) = if let Some(viewer_path) =
+        &manifest.viewer
+    {
         let relative_dir = capsule_dir.join(viewer_path);
         let inline = relative_dir.exists();
         let viewer_dir = if inline {
@@ -2060,7 +2072,7 @@ async fn admitted_web_folders(
         } else {
             elastos_server::ipfs::find_viewer_dir(viewer_path)?
         };
-        let pinned = elastos_common::PinnedManifest::parse(&bytes)
+        let pinned = elastos_common::PinnedManifest::parse(root.manifest())
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let viewer_pin = pinned
             .pins()
@@ -2068,30 +2080,54 @@ async fn admitted_web_folders(
             .find(|(name, _)| name == viewer_path)
             .map(|(_, cid)| cid.parse())
             .transpose()?;
-        let admission = runtime.admit_folder(&viewer_dir, viewer_pin.as_ref()).await;
-        let viewer_bytes = if inline {
+        let admission = runtime
+            .admit_folder_with_signer(&viewer_dir, viewer_pin.as_ref())
+            .await;
+        let viewer_admission = if inline {
             admission?
         } else {
             admission.map_err(|error| anyhow::anyhow!(
-                "{error}. Install viewer '{viewer_path}' with `elastos setup --with documents` on a signed release, or sign and stage the source viewer with a trusted publisher key."
+                "{error}. Install viewer '{viewer_path}' with `elastos setup --with {viewer_path}` on a signed release, or sign and stage the source viewer with a trusted publisher key."
             ))?
         };
-        let viewer = elastos_server::bundle_admission::ordinary_manifest(&viewer_bytes)?;
+        let viewer =
+            elastos_server::bundle_admission::ordinary_manifest(viewer_admission.manifest())?;
         viewer.validate().map_err(anyhow::Error::msg)?;
         (
             viewer_dir,
             Some(capsule_dir.to_path_buf()),
             Some(viewer.entrypoint),
+            Some(viewer_admission.cid().to_owned()),
         )
     } else {
-        (capsule_dir.to_path_buf(), None, None)
+        (capsule_dir.to_path_buf(), None, None, None)
     };
     Ok(AdmittedWebFolders {
         manifest,
         serve_dir,
         data_dir,
         viewer_entrypoint,
+        root_cid: root.cid().to_owned(),
+        viewer_cid,
     })
+}
+
+impl AdmittedWebFolders {
+    /// Copy only the bytes of a checked walk whose CID matches admission.
+    /// The HTTP router reads this private tree, never the source paths.
+    fn snapshot(&self) -> anyhow::Result<tempfile::TempDir> {
+        let snapshot = tempfile::tempdir()?;
+        use elastos_server::bundle_admission::snapshot_admitted_folder;
+        snapshot_admitted_folder(
+            &self.serve_dir,
+            self.viewer_cid.as_deref().unwrap_or(&self.root_cid),
+            &snapshot.path().join("viewer"),
+        )?;
+        if let Some(data_dir) = &self.data_dir {
+            snapshot_admitted_folder(data_dir, &self.root_cid, &snapshot.path().join("data"))?;
+        }
+        Ok(snapshot)
+    }
 }
 
 fn web_preview_url(
@@ -2123,12 +2159,11 @@ async fn serve_web_capsule(
     auto_open_browser: bool,
     public_preview_timeout_secs: Option<u64>,
 ) -> anyhow::Result<()> {
-    let AdmittedWebFolders {
-        manifest,
-        serve_dir,
-        data_dir,
-        viewer_entrypoint,
-    } = folders;
+    let snapshot = folders.snapshot()?;
+    let serve_dir = snapshot.path().join("viewer");
+    let data_dir = folders.data_dir.map(|_| snapshot.path().join("data"));
+    let manifest = folders.manifest;
+    let viewer_entrypoint = folders.viewer_entrypoint;
     let infra = setup_server_infrastructure(&runtime).await?;
     let shutdown_registry = infra.provider_registry.clone();
     let runtime = Arc::new(runtime);
@@ -3297,6 +3332,7 @@ mod tests {
         use std::sync::Arc;
         use tower::ServiceExt as _;
 
+        let snapshot = preview.snapshot().unwrap();
         let audit = Arc::new(AuditLog::new());
         let store = Arc::new(CapabilityStore::new());
         let temp = tempfile::tempdir().unwrap();
@@ -3316,8 +3352,11 @@ mod tests {
                 )),
                 capability_store: store,
                 pending_store: Arc::new(PendingRequestStore::new(audit)),
-                capsule_dir: Some(preview.serve_dir.clone()),
-                data_dir: preview.data_dir.clone(),
+                capsule_dir: Some(snapshot.path().join("viewer")),
+                data_dir: preview
+                    .data_dir
+                    .as_ref()
+                    .map(|_| snapshot.path().join("data")),
                 addr: "127.0.0.1:8765".into(),
                 namespace_store: None,
                 provider_registry: None,
@@ -3580,6 +3619,19 @@ mod tests {
             .unwrap();
         assert_eq!(folders.serve_dir, viewer);
         assert_eq!(folders.data_dir.as_deref(), Some(capsule.as_path()));
+        let snapshot = folders.snapshot().unwrap();
+        fs::write(&viewer_page, b"changed after admission").unwrap();
+        let error = folders.snapshot().unwrap_err();
+        assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
+        assert_eq!(
+            fs::read(snapshot.path().join("viewer/index.html")).unwrap(),
+            b"vieweR",
+        );
+
+        fs::write(&viewer_page, b"vieweR").unwrap();
+        fs::write(&data, b"changed data after admission").unwrap();
+        let error = folders.snapshot().unwrap_err();
+        assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
     }
 }
 

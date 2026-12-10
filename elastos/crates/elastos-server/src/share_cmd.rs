@@ -74,13 +74,6 @@ async fn publish_share(
 
     let data_dir = publisher_key_data_dir()?;
     let preview_cid: LabCid = elastos_server::stage_cmd::bundle_cid(bundle.path())?.parse()?;
-    let signature = bundle_signature_path(&data_dir, &preview_cid);
-    let signed = sign_bundle(&data_dir, bundle.path(), Some(&signature))?;
-    anyhow::ensure!(
-        signed.cid == preview_cid.to_string(),
-        "Share changed during signing"
-    );
-
     println!("Sharing '{}'...", path.display());
     let cid = elastos_server::content::publish_directory_via_provider_with_kind(
         content_registry,
@@ -125,6 +118,13 @@ async fn publish_share(
         )
         .await
     };
+
+    let signature = bundle_signature_path(&data_dir, &preview_cid);
+    let signed = sign_bundle(&data_dir, bundle.path(), Some(&signature))?;
+    anyhow::ensure!(
+        signed.cid == preview_cid.to_string(),
+        "Share changed during signing"
+    );
 
     let channel_entry = catalog
         .channels
@@ -202,16 +202,23 @@ pub async fn run_open(uri: String, browser: bool, port: Option<u16>) -> anyhow::
 
     let (capsule_dir, preview_cid) =
         materialize_share_preview(&content_registry, &catalog, &cid).await?;
-    let expected_cid = preview_cid.or_else(|| cid.parse().ok());
+    let expected_cid = share_preview_identity(&cid, preview_cid.as_ref())?;
     let addr = crate::choose_local_open_addr(port)?;
     open_capsule_dir(
         capsule_dir.path().to_path_buf(),
         &addr,
         browser,
-        expected_cid.as_ref(),
+        Some(&expected_cid),
         preview_cid.is_some(),
     )
     .await
+}
+
+fn share_preview_identity(cid: &str, preview_cid: Option<&LabCid>) -> anyhow::Result<LabCid> {
+    match preview_cid {
+        Some(local) => Ok(*local),
+        None => crate::requested_bundle_cid(cid),
+    }
 }
 
 async fn materialize_share_preview(
@@ -500,6 +507,13 @@ mod tests {
                     .unwrap();
             let preview_cid = preview_cid.expect("share records its signed bundle");
             assert_ne!(preview_cid.to_string(), cid);
+            assert_eq!(
+                share_preview_identity(&cid, Some(&preview_cid)).unwrap(),
+                preview_cid
+            );
+            let foreign_cid = "QmYwAPJzv5CZsnAzt8auVZRnGawJ2tPdQZysTmvyM5KqgA";
+            let error = share_preview_identity(foreign_cid, None).unwrap_err();
+            assert!(error.to_string().contains("bundle_cid_invalid"), "{error}");
             let runtime = crate::create_folder_runtime(data.join("storage"))
                 .await
                 .unwrap();
