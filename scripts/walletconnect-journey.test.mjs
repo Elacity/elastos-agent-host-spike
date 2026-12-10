@@ -100,6 +100,7 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
 
     if(!guardCase) {
     await wallet.locator('.connection-content').waitFor();
+    await initialWalletFrame.waitForFunction(()=>window.fixtureIntervals.at(-1)===1000);
     assert.equal(await initialWalletFrame.evaluate(()=>window.fixtureIntervals.at(-1)),1000,'off access polls each second so Allow becomes visible promptly');
     await invoke('connect');
     await wallet.locator('[data-focus=outcome]').filter({hasText:permissionText}).waitFor();
