@@ -153,7 +153,7 @@ fn append_child_lines(report: &mut String, step: &str, kind: &str, text: &str) {
 /// The SKIPPED record stays one line. Child lines are printed with the prefix
 /// `run.sh` keeps. The panic repeats that report, indented, so a test sees a
 /// refusal that dropped the child text and the console shows each line once.
-fn refuse_failed_child(step: &str, output: &std::process::Output) -> ! {
+pub(super) fn refuse_failed_child(step: &str, output: &std::process::Output) -> ! {
     let report = failed_child_report(step, output);
     let summary = report
         .lines()
@@ -175,93 +175,4 @@ pub fn skipped(reason: &str) -> ! {
     let name = thread.name().expect("libtest names each test thread");
     println!("SKIPPED {name}: {reason}");
     panic!("probe could not run");
-}
-
-#[cfg(unix)]
-#[test]
-fn refuse_failed_child_refuses_and_shows_child_output() {
-    use std::os::unix::process::ExitStatusExt;
-    let output = std::process::Output {
-        status: std::process::ExitStatus::from_raw(101 << 8),
-        stderr: b"error: missing wasm32-unknown-unknown\nnote: second line\n".to_vec(),
-        stdout: b"compiling\n".to_vec(),
-    };
-    let report = failed_child_report("probe build", &output);
-    let panicked = std::panic::catch_unwind(|| refuse_failed_child("probe build", &output));
-    let message = panic_text(panicked.expect_err("probe build failure must refuse"));
-    assert!(
-        message.contains("probe could not run"),
-        "refusal dropped the panic: {message}"
-    );
-    for line in report.lines() {
-        assert!(message.contains(line), "refusal hid `{line}`\n{message}");
-    }
-    let summary = report.lines().next().expect("summary");
-    assert!(summary.contains("probe build failed before launch: exit status: 101"));
-    assert!(
-        !summary.contains("missing wasm32"),
-        "SKIPPED reason must stay one line: {summary}"
-    );
-    assert!(report.contains("probe build stderr: error: missing wasm32-unknown-unknown"));
-    assert!(report.contains("probe build stderr: note: second line"));
-    assert!(report.contains("probe build stdout: compiling"));
-    for line in message.lines() {
-        if line.contains("probe build stderr:") || line.contains("probe build stdout:") {
-            assert!(
-                line.starts_with(' '),
-                "panic copy must not be a second console line: {line}"
-            );
-        }
-    }
-    let script = include_str!("../../run.sh");
-    for line in report.lines().skip(1) {
-        let prefix = line.split(": ").next().expect("child line prefix");
-        let pattern = format!("/^{prefix}: /p");
-        assert!(script.contains(&pattern), "run.sh does not keep {pattern}");
-    }
-    let clean = failed_child_report(
-        "probe clean",
-        &std::process::Output {
-            status: std::process::ExitStatus::from_raw(1 << 8),
-            stderr: b"cargo clean failed\n".to_vec(),
-            stdout: b"removed\n".to_vec(),
-        },
-    );
-    for line in clean.lines().skip(1) {
-        let prefix = line.split(": ").next().expect("child line prefix");
-        let pattern = format!("/^{prefix}: /p");
-        assert!(script.contains(&pattern), "run.sh does not keep {pattern}");
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn refuse_failed_child_refuses_when_the_child_is_silent() {
-    use std::os::unix::process::ExitStatusExt;
-    let output = std::process::Output {
-        status: std::process::ExitStatus::from_raw(1 << 8),
-        stderr: Vec::new(),
-        stdout: Vec::new(),
-    };
-    let report = failed_child_report("probe clean", &output);
-    assert_eq!(report, "probe clean failed before launch: exit status: 1");
-    let panicked = std::panic::catch_unwind(|| refuse_failed_child("probe clean", &output));
-    let message = panic_text(panicked.expect_err("a silent child must still refuse"));
-    assert!(message.contains("probe could not run"), "{message}");
-    assert!(
-        message.contains("probe clean failed before launch: exit status: 1"),
-        "{message}"
-    );
-    assert!(!message.contains("probe clean stderr:"), "{message}");
-}
-
-#[cfg(unix)]
-fn panic_text(error: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(message) = error.downcast_ref::<String>() {
-        message.clone()
-    } else if let Some(message) = error.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else {
-        String::new()
-    }
 }

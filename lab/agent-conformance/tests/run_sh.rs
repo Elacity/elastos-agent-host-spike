@@ -690,3 +690,33 @@ probe clean stdout: removed
         "{stdout:?}"
     );
 }
+
+#[test]
+fn cargo_inventory_lists_each_test_name_once() {
+    // Use the same Cargo inventory as run.sh. Listing tests does not run them.
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["test", "--locked", "--offline"]);
+    if cfg!(feature = "agent-host") {
+        cargo.args(["--features", "agent-host"]);
+    }
+    let output = cargo.args(["--", "--list"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "Cargo inventory failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let list = String::from_utf8(output.stdout).unwrap();
+    let mut names = std::collections::BTreeSet::new();
+    let duplicates: Vec<_> = list
+        .lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .filter(|name| !names.insert(*name))
+        .collect();
+    assert!(names.contains("cargo_inventory_lists_each_test_name_once"));
+    assert!(
+        duplicates.is_empty(),
+        "duplicate Cargo test names: {duplicates:?}"
+    );
+}

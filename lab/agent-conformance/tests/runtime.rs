@@ -12,6 +12,50 @@ use std::time::{Duration, Instant};
 
 const REFUSAL: &str = "This command requires a running runtime.";
 
+#[test]
+fn not_applicable_refuses_and_names_the_reason() {
+    if std::env::var("AC_NOT_APPLICABLE_CHILD").is_ok() {
+        common::not_applicable(agent_conformance::report::DARWIN_ONLY_OPERATOR_FIXTURE);
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            "not_applicable_refuses_and_names_the_reason",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("AC_NOT_APPLICABLE_CHILD", "1")
+        .output()
+        .expect("re-run not_applicable");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "not_applicable must refuse; output {combined}"
+    );
+    let marker =
+        "NOT_APPLICABLE not_applicable_refuses_and_names_the_reason: Darwin-only operator fixture";
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| {
+                line.strip_prefix("test not_applicable_refuses_and_names_the_reason ... ")
+                    .unwrap_or(line)
+            })
+            .filter(|line| *line == marker)
+            .count(),
+        1,
+        "the marker must be the one line Cargo grades; output {combined}"
+    );
+    assert!(
+        combined.contains("operator fixture is not applicable on this platform"),
+        "not_applicable must panic; output {combined}"
+    );
+}
+
 fn run_probe(home: &ThrowawayHome) -> String {
     let runtime = runtime_under_test().expect("build the checkout Runtime offline");
     // Locate the same probe from the launch cwd without putting a private
