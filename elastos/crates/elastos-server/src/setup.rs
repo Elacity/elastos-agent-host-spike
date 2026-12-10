@@ -14200,6 +14200,38 @@ pub(crate) mod tests {
             )
         };
 
+        // Restored non-Home checks. A refresh without v2 records is refused
+        // before it writes, so the Home-profile binary stays absent. The old
+        // check expected that refresh to succeed and install nothing.
+        let refused = refresh_installed_components_for_update(
+            data_dir,
+            Some(&old_bytes),
+            &new_bytes,
+            "linux-amd64",
+            &crate::capsule_record::UpdateRecords::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.is::<crate::capsule_record::UpdateRequired>(),
+            "{refused:#}"
+        );
+        assert!(!data_dir.join("bin/chat-room").exists());
+        assert!(!data_dir.join("bin/optional-tool").exists());
+        assert!(!data_dir.join("bin/other-platform").exists());
+
+        // A records-bearing release selects its Home profile before the Home
+        // document exists. That is why the restored empty-install check cannot
+        // stay on this refresh: chat-room is the profile component, and
+        // components outside the profile stay absent.
+        assert_eq!(update().await.unwrap(), vec!["chat-room".to_string()]);
+        assert_eq!(
+            fs::read(data_dir.join("bin/chat-room")).unwrap(),
+            b"chat-room-binary"
+        );
+        assert!(!data_dir.join("bin/optional-tool").exists());
+        assert!(!data_dir.join("bin/other-platform").exists());
+
         let home = data_dir.join("capsules/home");
         fs::create_dir_all(&home).unwrap();
         fs::write(
@@ -14213,6 +14245,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         fs::write(home.join("index.html"), b"Home").unwrap();
+        // The records-bearing refresh above already installed chat-room.
+        // Removing it proves a Home still installs a missing profile component.
+        fs::remove_file(data_dir.join("bin/chat-room")).unwrap();
         assert_eq!(update().await.unwrap(), vec!["chat-room".to_string()]);
         assert_eq!(
             fs::read(data_dir.join("bin/chat-room")).unwrap(),
