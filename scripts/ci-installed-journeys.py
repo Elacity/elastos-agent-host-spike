@@ -3,7 +3,8 @@
 import argparse
 import base64
 import errno
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+import importlib.util
 import hashlib
 import itertools
 import json
@@ -180,6 +181,10 @@ FINITE_OBSERVER_MESSAGES = frozenset({
     'finite journey control exceeds its bound',
     'finite journey control ownership differs',
     'finite journey engine group exit is unconfirmed',
+    'finite journey observed retired guard process',
+    'finite journey engine parent differs',
+    'finite journey engine artifact binding differs',
+    'finite journey model-provider owns a child process',
     'finite journey engine stage deadline',
     'finite journey engine stage interrupted',
     'finite journey idle engine closed early',
@@ -684,15 +689,16 @@ class FiniteRuntime:
                 raise RuntimeError("finite journey live child observation is unavailable")
             if membership != self.binding["ControlGroup"]:
                 raise RuntimeError("finite journey child escaped its finite unit")
+            if "--internal-local-llama-guard" in command:
+                raise RuntimeError("finite journey observed retired guard process")
             executable = Path(identity["executable"])
-            native = any(executable.is_relative_to(self.data / name) for name in ("bin", "libexec"))
+            native = is_installed_native(executable, self.data)
             if not native and (pid != int(self.binding["MainPID"]) or executable != Path(sys.executable).resolve()):
                 raise RuntimeError("finite journey child executable is outside installed artifacts")
             if retained is None or not same_process(retained, identity):
                 identity["exe_sha256"] = digest(Path(identity["executable"]))
                 identity["role"] = ("runtime" if pid == self.pid else
                                     "helper" if pid == int(self.binding["MainPID"]) else
-                                    "guard" if "--internal-local-llama-guard" in command else
                                     "model_provider" if executable == (self.data / "bin/model-provider").resolve() else
                                     "llama_server" if executable.name == "llama-server" else "other")
                 self.known[pid] = identity
@@ -701,7 +707,7 @@ class FiniteRuntime:
                 "state": identity["state"], "cmdline": command, "cgroup": membership,
                 "sampled_at": time.monotonic(),
             }
-            current[pid] = self.known[pid]
+            current[pid] = dict(self.known[pid], parent=identity["parent"])
         for pid, fd in self.fds.items():
             if pid not in current and not pidfd_exited(fd):
                 if self.exiting_outside_census(pid, fd):
@@ -710,6 +716,7 @@ class FiniteRuntime:
                 raise RuntimeError("finite journey live child left its unit census")
         if require_runtime and self.pid not in current:
             raise RuntimeError("finite journey Runtime left its unit")
+        self.engines(current, require_runtime=require_runtime)
         memory = [self.metric(name) for name in ("memory.current", "memory.peak")]
         if any(not value.isdecimal() or int(value) > self.budget for value in memory):
             raise RuntimeError("finite journey memory exceeded its kernel boundary")
@@ -738,18 +745,30 @@ class FiniteRuntime:
                 pass
         return False
 
-    def engines(self, current):
-        _, _, info, bundle = engine_paths(self.data)
-        executable = str((bundle / info["binary_path"]).resolve())
-        provider = str((self.data / "bin/model-provider").resolve())
-        found = []
-        for pid, row in current.items():
-            guard = current.get(row["parent"])
-            adapter = current.get(guard["parent"]) if guard else None
-            if row["executable"] == executable and guard and adapter and guard.get("role") == "guard" and guard["executable"] == provider and adapter["executable"] == provider and adapter["parent"] == self.pid:
-                found.append(pid)
+    def engines(self, current, *, require_runtime=True):
+        if any(row["role"] == "guard" for row in current.values()):
+            raise RuntimeError("finite journey observed retired guard process")
+        providers = {pid for pid, row in current.items() if row["role"] == "model_provider"}
+        if any(row["parent"] in providers for row in current.values()):
+            raise RuntimeError("finite journey model-provider owns a child process")
+        found = [pid for pid, row in current.items() if row["role"] == "llama_server"]
         if len(found) > 1:
             raise RuntimeError("finite journey observed a second local engine")
+        if found:
+            row = current[found[0]]
+            if require_runtime and row["parent"] != self.pid:
+                raise RuntimeError("finite journey engine parent differs")
+            if getattr(self, "engine_artifact", None) is None:
+                self.engine_artifact = installed_engine_artifact(self.data)
+            path, expected = self.engine_artifact
+            # The census checks UID and cgroup membership even after Runtime reap.
+            if require_runtime:
+                runtime = current.get(self.pid)
+                if not runtime or row["uid"] != runtime["uid"]:
+                    raise RuntimeError("finite journey engine artifact binding differs")
+            if (row["executable"] != str(path) or row["exe_sha256"] != expected
+                    or not is_installed_native(path, self.data)):
+                raise RuntimeError("finite journey engine artifact binding differs")
         return found
 
     def action(self, request):
@@ -782,9 +801,7 @@ class FiniteRuntime:
                 if (self.engine is None or self.engine not in self.engine_members
                         or any(pid not in self.fds for pid in self.engine_members)):
                     raise RuntimeError("finite journey engine group exit is unconfirmed")
-                # Engine exit before the idle minimum remains a failure even
-                # when its guard takes longer to exit. Parent-chain absence
-                # alone does not prove the retained engine process has exited.
+                # Check the selected engine before waiting for the rest of its group.
                 if (action == "idle_stopped" and pidfd_exited(self.fds[self.engine])
                         and time.monotonic() - began < 50):
                     raise RuntimeError("finite journey idle engine closed early")
@@ -990,7 +1007,7 @@ def finite_receipt_valid(row, gib):
                 or type(process["uid"]) is not int or process["uid"] != os.getuid()
                 or type(process["start_ticks"]) is not int or process["start_ticks"] <= 0
                 or not isinstance(process["exe_sha256"], str) or not re.fullmatch("[0-9a-f]{64}", process["exe_sha256"])
-                or process["role"] not in ("runtime", "helper", "guard", "model_provider", "llama_server", "other")):
+                or process["role"] not in ("runtime", "helper", "model_provider", "llama_server", "other")):
             return False
         seen[process["pid"]] = process
     if (seen.get(runtime, {}).get("role") != "runtime" or seen.get(helper, {}).get("role") != "helper"
@@ -1001,7 +1018,7 @@ def finite_receipt_valid(row, gib):
         return False
     for process in processes:
         role = process["role"]
-        expected = (row.get("installed_model_provider_sha256") if role in ("guard", "model_provider") else
+        expected = (row.get("installed_model_provider_sha256") if role == "model_provider" else
                     installed_engine.get("executable_sha256") if role == "llama_server" else process["exe_sha256"])
         if process["exe_sha256"] != expected:
             return False
@@ -1027,7 +1044,7 @@ def finite_receipt_valid(row, gib):
         return (row.get("results", {}).get("memory_refusal") == "passed"
                 and row.get("results", {}).get("finite_home_recovery") == "passed"
                 and actions == []
-                and not any(value.get("role") in ("guard", "llama_server") for value in finite.get("processes", [])))
+                and not any(value.get("role") == "llama_server" for value in finite.get("processes", [])))
     return (all(row.get("results", {}).get(name) == "passed" for name in
                 ("model_busy", "model_stop", "model_stop_recovery", "model_idle_release", "model_idle_recovery",
                  "model_engine_crash", "model_crash_recovery", "finite_home_recovery"))
@@ -1065,6 +1082,15 @@ def engine_paths(data):
     info = component["platforms"][platform]
     bundle = data / UPSTREAM["relative"](info["install_path"])
     return platform, component, info, bundle
+
+
+def is_installed_native(path, data):
+    return any(path.is_relative_to(data / name) for name in ("bin", "libexec"))
+
+
+def installed_engine_artifact(data):
+    _, _, info, bundle = engine_paths(data)
+    return (bundle / info["binary_path"]).resolve(), engine_receipt(data)["executable_sha256"]
 
 
 def engine_receipt(data):
@@ -1268,11 +1294,13 @@ def serve_as_seed(data):
         path.mkdir(mode=0o700, exist_ok=True)
 
 
-def sign_fixture_install(home, data):
+def sign_fixture_install(home, data, bundle_cid_bin=None):
     """Bind this journey's final component bytes to its disposable publisher."""
-    subprocess.run([sys.executable, str(Path(__file__).with_name("holder-canary-fixture.py")),
-                    "sign-install", str(home), str(data), str(data / "bin/elastos")],
-                   check=True, timeout=60)
+    command = [sys.executable, str(Path(__file__).with_name("holder-canary-fixture.py")),
+               "sign-install", str(home), str(data), str(data / "bin/elastos"), "--freeze-installed"]
+    if bundle_cid_bin is not None:
+        command.extend(["--bundle-cid-bin", str(bundle_cid_bin)])
+    subprocess.run(command, check=True, timeout=60)
 
 
 def start_holder(home, data, consumer_data, consumer_environment, evidence=None):
@@ -1332,9 +1360,10 @@ def consumer_root_block(data, cid):
 
 class RepairRuntime:
     """Own the installed Home and its one deliberate interrupted-Get restart."""
-    def __init__(self, home, data, address, environment, evidence=None):
+    def __init__(self, home, data, address, environment, *, provider_sha, evidence=None):
         self.home, self.data, self.address, self.environment = home, data, address, environment
         self.evidence = evidence
+        self.provider_sha = provider_sha
         self.control = home / "repair-control"
         self.control.mkdir(mode=0o700)
         self.log = (home / "journey-runtime.private.log").open("wb")
@@ -1380,24 +1409,40 @@ class RepairRuntime:
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and not self.stop.is_set():
             rows = owned_processes(process_rows(), self.pid, self.data)
-            engines = [(pid, row) for pid, row in rows.items() if row["role"] == "llama_server"]
-            if len(engines) == 1:
-                pid, engine = engines[0]
-                guard = rows.get(engine["ppid"])
-                provider = rows.get(guard["ppid"]) if guard else None
-                if not guard or guard["role"] != "guard" or not provider or provider["role"] != "model_provider" or provider["ppid"] != self.pid:
-                    raise RuntimeError("repair journey requires the production guard chain")
+            if any(row["role"] == "guard" for row in rows.values()):
+                raise RuntimeError("repair journey observed retired guard process")
+            providers = [pid for pid, row in rows.items() if row["role"] == "model_provider"]
+            if any(row["ppid"] in providers for row in rows.values()):
+                raise RuntimeError("repair journey model-provider owns a child process")
+            engines = [pid for pid, row in rows.items() if row["role"] == "llama_server"]
+            if len(engines) > 1:
+                raise RuntimeError("repair journey observed a second local engine")
+            if engines:
+                pid, = engines
+                if rows[pid]["ppid"] != self.pid:
+                    raise RuntimeError("repair journey engine parent differs")
+                if len(providers) != 1 or rows[providers[0]]["ppid"] != self.pid:
+                    raise RuntimeError("repair journey model-provider parent differs")
                 native, fds = [], {}
                 try:
-                    for member, role in ((pid, "llama_server"), (engine["ppid"], "guard"), (guard["ppid"], "model_provider")):
+                    for member, role in ((pid, "llama_server"), (providers[0], "model_provider")):
                         row = linux_process_identity(member)
-                        if member != guard["ppid"]:
+                        if row["uid"] != os.getuid() or row["parent"] != self.pid:
+                            raise RuntimeError("repair journey native process ownership differs")
+                        if member == pid:
                             fds[member] = os.pidfd_open(member, 0)
                             if pidfd_exited(fds[member]) or not same_process(row, linux_process_identity(member)):
                                 raise RuntimeError("repair journey native process changed during pidfd binding")
-                        expected = digest(self.data / "bin/model-provider") if member != pid else engine_receipt(self.data)["executable_sha256"]
-                        if digest(Path(row["executable"])) != expected or not same_process(row, linux_process_identity(member)):
+                            path, expected = installed_engine_artifact(self.data)
+                        else:
+                            path = (self.data / "bin/model-provider").resolve()
+                            expected = self.provider_sha
+                        if (row["executable"] != str(path) or not is_installed_native(path, self.data)
+                                or digest(path) != expected):
                             raise RuntimeError("repair journey native artifact binding differs")
+                        latest = linux_process_identity(member)
+                        if not same_process(row, latest) or latest["parent"] != self.pid:
+                            raise RuntimeError("repair journey native process ownership differs")
                         native.append({"role": role, "pid": member, "start_ticks": row["start_ticks"], "exe_sha256": expected})
                 except BaseException:
                     for fd in fds.values():
@@ -1405,7 +1450,7 @@ class RepairRuntime:
                     raise
                 self.engine_fds = fds
                 self.record["native_processes"] = native
-                return {"engine_pid": pid, "engine_start_ticks": native[0]["start_ticks"], "production_guard": True}
+                return {"engine_pid": pid, "engine_start_ticks": native[0]["start_ticks"], "runtime_owned_engine": True}
             time.sleep(.05)
         raise RuntimeError("repair journey engine deadline")
 
@@ -1566,8 +1611,9 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
     assert receipt["runtime"]["built_sha256"] == receipt["runtime"]["installed_sha256"]
     assert "sha256:" + digest(data / "components.json") == receipt["components_sha256"]
     manifest = json.loads((data / "components.json").read_text())
-    provider_sha = digest(data / "bin/model-provider")
-    assert "sha256:" + provider_sha == manifest["external"]["model-provider"]["platforms"][receipt["platform"]]["checksum"]
+    provider_checksum = manifest["external"]["model-provider"]["platforms"][receipt["platform"]]["checksum"]
+    assert provider_checksum == "sha256:" + digest(data / "bin/model-provider")
+    provider_sha = provider_checksum.removeprefix("sha256:")
     record = {"candidate": candidate, "source_tree": source_tree,
               "installed_runtime_sha256": runtime_sha, "installation_receipt_sha256": digest(data / "receipts/source-home-installation.json"),
               "installed_model_provider_sha256": provider_sha,
@@ -1628,7 +1674,7 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
     try:
         if repair:
             repair_runtime = RepairRuntime(home, data, f"127.0.0.1:{number}", environment,
-                                              evidence=evidence / "installed-journeys.json")
+                                           provider_sha=provider_sha, evidence=evidence / "installed-journeys.json")
             child = repair_runtime
         elif memory_gib:
             finite = FiniteRuntime(home, data, f"127.0.0.1:{number}", environment, memory_gib)
@@ -2166,7 +2212,7 @@ def observe_delivery_warnings(path, interval, blocking):
 
 
 @message_termination()
-def two_home_messages(home_build, evidence, network="same-host", fixture_root=None, node_build=None):
+def two_home_messages(home_build, evidence, network="same-host", fixture_root=None, node_build=None, bundle_cid_bin=None):
     """Installed Community and Direct journey. Topology belongs to setup, not assertions.
 
     The Community node runs ``node_build`` and every other Home runs
@@ -2274,7 +2320,7 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
         copied = fresh_fixture(build.home, build.data, destination, include_engine=False)
         assert installed_message_identity(copied, build.repo) == build.identity
         # Native providers start only from a signed release digest, also in dev_mode.
-        sign_fixture_install(destination, copied)
+        sign_fixture_install(destination, copied, bundle_cid_bin=bundle_cid_bin)
         bind_host = topology.home_ips[name] if topology else settings["bind_host"]
         carrier_port = topology.free_port(name, socket.SOCK_DGRAM) if topology else free_port(socket.SOCK_DGRAM)
         carrier = f"{bind_host}:{carrier_port}"
@@ -2567,35 +2613,41 @@ def two_home_message_matrix(arguments, platform=sys.platform):
         arrangements = ("two-nat", "forced-relay", "relay-to-direct", "same-host")
         identity = journey["installed_message_identity"](data)
         records = {}
-        for arrangement in arrangements:
-            evidence = work / ("evidence-" + arrangement)
-            command = ["unshare", "--user", "--map-root-user", "--mount", "--net", "sh", "-c", setup, "journey",
-                       "python3", "scripts/ci-installed-journeys.py", str(home), str(data), str(evidence),
-                       "--two-home-messages", "--network-arrangement", arrangement]
-            result = subprocess.run(command, env=fixture_environment, timeout=1020, check=False)
-            receipt_path = evidence / "installed-journeys.json"
-            record = {}
-            if result.returncode == 0 or receipt_path.exists():
-                record = require_message_receipt(receipt_path)
-                print(json.dumps({key: record.get(key) for key in (
-                    "candidate", "source_tree", "installed_runtime_sha256", "network_arrangement", "relay_selection", "results",
-                    "route_observations", "meeting_point", "discovery_packets", "automatic_direct", "transitions", "visible_failure",
-                    "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "browser_failure",
-                    "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
-                if result.returncode == 0:
-                    assert journey["two_home_receipt_valid"](record, journey["installed_message_identity"](data), arrangement), "installed relay receipt failed its complete acceptance guard"
-                    if arrangement != "same-host":
-                        assert record["relay_selection"] == "compiled_release_default"
-            records[arrangement] = record
-            if result.returncode:
-                raise RuntimeError("installed message journey failed: " + arrangement)
-            if args.evidence_dir:
-                destination = args.evidence_dir.resolve() / arrangement
-                destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-                for name in ("installed-journeys.json", "two-home-ui.json", "direct-unconfirmed-desktop.png", "direct-unconfirmed-phone.png"):
-                    if (evidence / name).is_file():
-                        shutil.copy2(evidence / name, destination / name)
-            print("installed message journey: PASS " + arrangement, flush=True)
+        spec = importlib.util.spec_from_file_location("matrix_fixture_records", root / "scripts/release-fixture-records.py")
+        fixture_records = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture_records)
+        with ExitStack() as stack:
+            staged_helper = fixture_records.bundle_helper(cleanup=stack.callback, parent=work)
+            for arrangement in arrangements:
+                evidence = work / ("evidence-" + arrangement)
+                command = ["unshare", "--user", "--map-root-user", "--mount", "--net", "sh", "-c", setup, "journey",
+                           "python3", "scripts/ci-installed-journeys.py", str(home), str(data), str(evidence),
+                           "--two-home-messages", "--network-arrangement", arrangement,
+                           "--bundle-cid-bin", str(staged_helper)]
+                result = subprocess.run(command, env=fixture_environment, timeout=1020, check=False)
+                receipt_path = evidence / "installed-journeys.json"
+                record = {}
+                if result.returncode == 0 or receipt_path.exists():
+                    record = require_message_receipt(receipt_path)
+                    print(json.dumps({key: record.get(key) for key in (
+                        "candidate", "source_tree", "installed_runtime_sha256", "network_arrangement", "relay_selection", "results",
+                        "route_observations", "meeting_point", "discovery_packets", "automatic_direct", "transitions", "visible_failure",
+                        "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "browser_failure",
+                        "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
+                    if result.returncode == 0:
+                        assert journey["two_home_receipt_valid"](record, journey["installed_message_identity"](data), arrangement), "installed relay receipt failed its complete acceptance guard"
+                        if arrangement != "same-host":
+                            assert record["relay_selection"] == "compiled_release_default"
+                records[arrangement] = record
+                if result.returncode:
+                    raise RuntimeError("installed message journey failed: " + arrangement)
+                if args.evidence_dir:
+                    destination = args.evidence_dir.resolve() / arrangement
+                    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    for name in ("installed-journeys.json", "two-home-ui.json", "direct-unconfirmed-desktop.png", "direct-unconfirmed-phone.png"):
+                        if (evidence / name).is_file():
+                            shutil.copy2(evidence / name, destination / name)
+                print("installed message journey: PASS " + arrangement, flush=True)
         if args.evidence_dir:
             summary = {"identity": identity, "arrangements": records, "fixture_spki_sha256": pin}
             (args.evidence_dir / "matrix.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -2623,6 +2675,7 @@ if __name__ == "__main__":
     parser.add_argument("--model-repair", action="store_true", help="real Stop, Get different model and interrupted Get/Home restart/Retry")
     parser.add_argument("--two-home-messages", action="store_true")
     parser.add_argument("--network-arrangement", choices=MESSAGE_NETWORKS.keys(), default="same-host")
+    parser.add_argument("--bundle-cid-bin", type=Path)
     parser.add_argument("--two-home-root", type=Path, help="fresh disposable fixture path")
     # A mixed-version run names a second installed Home for the Community node.
     parser.add_argument("--node-home", type=Path)
@@ -2637,7 +2690,8 @@ if __name__ == "__main__":
             parser.error("a node build needs --node-home, --node-data and --node-repo")
         two_home_messages(installed_build("home", args.home, args.data), args.evidence.resolve(),
                           args.network_arrangement, args.two_home_root,
-                          installed_build("node", *node) if all(node) else None)
+                          installed_build("node", *node) if all(node) else None,
+                          bundle_cid_bin=args.bundle_cid_bin)
         raise SystemExit(0)
     if args.model_repair and (sys.platform != "linux" or args.home_only or args.repeat or args.finite_memory):
         parser.error("--model-repair proves one production Linux Home with two signed models")
