@@ -2109,25 +2109,45 @@ pub(crate) fn verify_installed_release_capsule(
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        let pins = installed_launch_release_pins(data_dir)?
-            .context("The installed release has no signed capsule records or launch pins")?;
-        let row = pins.resolve(name, false)?;
-        let signed = data_dir.join(row.info().install_path.as_ref().unwrap());
-        let signed = crate::capsule_record::canonical_install_path(&signed).map_err(|error| {
-            anyhow::anyhow!("capsule is outside its signed destination: {error}")
-        })?;
-        let asked = crate::capsule_record::canonical_install_path(dir).map_err(|error| {
-            anyhow::anyhow!("capsule is outside its signed destination: {error}")
-        })?;
-        anyhow::ensure!(signed == asked, "capsule is outside its signed destination");
-        futures_lite::future::block_on(judge_installed_closure(data_dir, &row, &pins))?;
-        Ok(())
+        futures_lite::future::block_on(admit_installed_release_capsule(data_dir, name, dir))
     }
     #[cfg(not(unix))]
     {
         let _ = (data_dir, name, dir);
         anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
     }
+}
+
+/// Verify the signed release folder and its pinned closure before a launch.
+#[cfg(unix)]
+pub(crate) async fn admit_installed_release_capsule(
+    data_dir: &Path,
+    name: &str,
+    dir: &Path,
+) -> anyhow::Result<()> {
+    let pins = installed_launch_release_pins(data_dir)
+        .map_err(|error| {
+            if error.is::<crate::capsule_record::UpdateRequired>() {
+                let sentence = error.to_string();
+                error.context(format!("capsule '{name}': {sentence}"))
+            } else {
+                error
+            }
+        })?
+        .ok_or(crate::bundle_admission::BundleRefusal::Unsigned)?;
+    let row = pins.resolve(name, false)?;
+    let signed = data_dir.join(
+        row.info()
+            .install_path
+            .as_deref()
+            .context("signed capsule has no install path")?,
+    );
+    let signed = crate::capsule_record::canonical_install_path(&signed)
+        .context("capsule is outside its signed destination")?;
+    let asked = crate::capsule_record::canonical_install_path(dir)
+        .context("capsule is outside its signed destination")?;
+    anyhow::ensure!(signed == asked, "capsule is outside its signed destination");
+    judge_installed_closure(data_dir, &row, &pins).await
 }
 
 fn package_identity_is_present(entry: Option<&CapsuleEntry>, platform_info: &PlatformInfo) -> bool {

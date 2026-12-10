@@ -159,14 +159,14 @@ fn places() -> Vec<Place> {
             "spawn",
             "spawn()".to_string(),
             1,
-            "signed installed-component start gate",
+            "signed release closure and installed executable digest",
         ),
         place(
             "elastos-server/src/carrier_service.rs",
             "send_raw_blocking",
             "spawn()".to_string(),
             1,
-            "signed installed-component start gate",
+            "signed release closure and installed executable digest",
         ),
         place(
             "elastos-runtime/src/provider/bridge.rs",
@@ -345,14 +345,14 @@ fn places() -> Vec<Place> {
             "handle_request",
             launch.clone(),
             1,
-            P2_2,
+            "signed release capsule closure",
         ),
         place(
             "elastos-server/src/supervisor.rs",
             "launch_capsule",
             label_of("vm", &start),
             1,
-            P2_2,
+            "signed release capsule closure",
         ),
         place(
             "elastos-server/src/server_infra.rs",
