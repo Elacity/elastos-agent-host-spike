@@ -1360,6 +1360,121 @@ mod tests {
         assert_browser_admission_refusal(&home.data).await;
     }
 
+    /// N asset reads of an unchanged signed app hash the closure once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_asset_hits_hash_the_closure_once() {
+        let (home, _) = signed_browser_fixture(serde_json::json!([]));
+        let serve = |asset| {
+            let data = home.data.clone();
+            async move {
+                serve_browser_capsule_path(&data, &test_request_headers(), "browser-fixture", asset)
+                    .await
+            }
+        };
+        let first = serve(None).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(first.into_body(), 4096)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"<!doctype html>".as_slice()
+        );
+        let reads = crate::setup::browser_admission_content_reads_under(&home.data);
+        assert!(reads > 0, "the first serve did not read the closure");
+        for _ in 0..3 {
+            for (asset, expected) in [
+                (None, b"<!doctype html>".as_slice()),
+                (Some("app.js"), b"// fixture\n".as_slice()),
+            ] {
+                let response = serve(asset).await;
+                assert_eq!(response.status(), StatusCode::OK, "{asset:?}");
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), 4096)
+                        .await
+                        .unwrap(),
+                    expected
+                );
+            }
+        }
+        assert_eq!(
+            crate::setup::browser_admission_content_reads_under(&home.data),
+            reads,
+            "unchanged asset requests read the closure again"
+        );
+    }
+
+    /// Host symlinks on release inputs are not a cache key. `/home/` still serves.
+    /// The signed binary path stays a regular file: the release reader refuses a
+    /// symlink there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn home_route_serves_when_config_and_sources_are_symlinks() {
+        use std::os::unix::fs::symlink;
+        let archive = crate::setup::tests::pack_manifest(
+            &serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "home",
+                "version": "0.1.0",
+                "description": "Home admission fixture",
+                "author": "elastos",
+                "role": "app",
+                "type": "data",
+                "entrypoint": "index.html",
+            }),
+            &[("index.html", b"<!doctype html><p>Home</p>")],
+        );
+        let (home, _) =
+            crate::setup::release_closure_tests::install_browser_admission_fixture("home", archive);
+        let config_target = home.data.join("config-target.toml");
+        std::fs::write(&config_target, "dev_mode = false\n").unwrap();
+        symlink(&config_target, home.data.join("config.toml")).unwrap();
+        let sources = home.data.join("sources.json");
+        let sources_target = home.data.join("sources-target.json");
+        std::fs::rename(&sources, &sources_target).unwrap();
+        symlink(&sources_target, &sources).unwrap();
+
+        let state = crate::api::gateway::GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
+            cache_dir: home.data.clone(),
+            data_dir: home.data.clone(),
+        };
+        let page = || {
+            let state = state.clone();
+            async move { serve_home_index(axum::extract::State(state), test_request_headers()).await }
+        };
+        for _ in 0..2 {
+            let response = page().await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"<!doctype html><p>Home</p>".as_slice()
+            );
+        }
+        std::fs::write(
+            home.data.join("capsules/home/index.html"),
+            b"<!doctype html><p>HomE</p>",
+        )
+        .unwrap();
+        let response = page().await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn browser_capsules_require_the_release_publisher() {

@@ -143,9 +143,19 @@ pub async fn viewer_content(
     else {
         return (StatusCode::NOT_FOUND, "viewer content file not found").into_response();
     };
-    let asset_path = capsule_dir.join(&capsule.entrypoint);
-    let Ok(bytes) = tokio::fs::read(&asset_path).await else {
-        return (StatusCode::NOT_FOUND, "viewer content file not found").into_response();
+    // The same gate as a browser page. A refusal is an empty 404, with no
+    // bytes of the content capsule.
+    let Ok(admission) =
+        crate::setup::admit_browser_capsule_folder(&state.data_dir, &capsule.name).await
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let asset_path = match tokio::fs::canonicalize(capsule_dir.join(&capsule.entrypoint)).await {
+        Ok(path) => path,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let Ok(bytes) = admission.read_asset(asset_path).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     (
         StatusCode::OK,

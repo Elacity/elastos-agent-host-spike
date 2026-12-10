@@ -1007,3 +1007,67 @@ async fn home_launch_refuses_a_tampered_gba_emulator_dependency_before_a_token()
         "{text}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn viewer_content_serves_a_signed_rom_and_refuses_tampered_bytes() {
+    let home = crate::setup::release_closure_tests::installed_signed_gba_viewer().await;
+    let context = bind_device_session_grant(&home.data, &[HOME_CAPSULE_ID]).unwrap();
+    let token = issue_home_projection_launch_token_with_context(
+        &home.data,
+        "gba-nonogram",
+        GBA_EMULATOR_CAPSULE_ID,
+        &context,
+    )
+    .unwrap();
+    let state = GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
+        cache_dir: home.data.clone(),
+        data_dir: home.data.clone(),
+    };
+    let app = gateway_router(state);
+    let fetch = |app: axum::Router| {
+        let token = token.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .uri("/api/viewers/gba-emulator/content/gba-nonogram")
+                    .header(HOST, "localhost:61180")
+                    .header("origin", "null")
+                    .header("x-elastos-home-token", token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let clean = fetch(app.clone()).await;
+    assert_eq!(clean.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(clean.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"rom".as_slice()
+    );
+    std::fs::write(
+        home.data.join("capsules/gba-nonogram/nonogram.gba"),
+        b"tampered",
+    )
+    .unwrap();
+    let tampered = fetch(app).await;
+    let status = tampered.status();
+    let body = axum::body::to_bytes(tampered.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.is_empty(), "{}", String::from_utf8_lossy(&body));
+}

@@ -6684,9 +6684,34 @@ fn content_binding(
     hasher.finalize().into()
 }
 
+#[cfg(all(unix, test))]
+static BROWSER_CLOSURE_READS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(unix, test))]
+fn note_browser_closure_read(path: &Path) {
+    if let Ok(mut reads) = BROWSER_CLOSURE_READS.lock() {
+        reads.push(path.to_path_buf());
+    }
+}
+
+/// How many closure file and directory reads this process has done under `root`.
+/// Asset hits on an unchanged app do not add to it.
+#[cfg(all(unix, test))]
+pub(crate) fn browser_admission_content_reads_under(root: &Path) -> usize {
+    let Ok(root) = fs::canonicalize(root) else {
+        return 0;
+    };
+    BROWSER_CLOSURE_READS
+        .lock()
+        .map(|reads| reads.iter().filter(|path| path.starts_with(&root)).count())
+        .unwrap_or(0)
+}
+
 #[cfg(unix)]
 fn content_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
     use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(test)]
+    note_browser_closure_read(path);
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -6706,6 +6731,8 @@ fn content_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
 
 #[cfg(unix)]
 fn directory_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
+    #[cfg(test)]
+    note_browser_closure_read(path);
     let mut names = Vec::new();
     for entry in fs::read_dir(path)? {
         names.push(entry?.file_name());
@@ -6733,21 +6760,41 @@ fn captured_digest(path: &Path) -> anyhow::Result<Option<[u8; 32]>> {
 #[cfg(unix)]
 #[derive(Default)]
 struct BrowserAdmissionSnapshot {
-    release: Option<(PathBuf, catalogue_release_cache::ReleaseKey)>,
+    release: Option<(PathBuf, Option<catalogue_release_cache::ReleaseKey>)>,
     identity: Option<VerifiedContentIdentity>,
     paths: HashMap<PathBuf, Option<catalogue_release_cache::FileState>>,
+    /// Metadata the content digests were sealed against. A later copy of live
+    /// timestamps onto `paths` does not retarget this seal.
+    sealed: HashMap<PathBuf, Option<catalogue_release_cache::FileState>>,
     /// Content of each captured file, and the names in each captured directory.
     digests: HashMap<PathBuf, [u8; 32]>,
+    /// A symlink or unreadable release input cannot be cached. Admission still runs.
+    uncacheable: bool,
 }
 
 #[cfg(unix)]
 impl BrowserAdmissionSnapshot {
     fn capture(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.observe(path, true)
+    }
+
+    /// Release inputs may be host symlinks. They are not cached; the verifier
+    /// still reads them. A symlink inside a capsule stays a hard refusal.
+    fn capture_input(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.observe(path, false)
+    }
+
+    fn observe(&mut self, path: &Path, strict: bool) -> anyhow::Result<()> {
         if self.paths.contains_key(path) {
             return Ok(());
         }
-        let state = catalogue_release_cache::file_state(path)
-            .context("browser admission input is unreadable or a symbolic link")?;
+        let Some(state) = catalogue_release_cache::file_state(path) else {
+            if strict {
+                anyhow::bail!("browser admission input is unreadable or a symbolic link");
+            }
+            self.uncacheable = true;
+            return Ok(());
+        };
         if let Some(digest) = captured_digest(path)? {
             self.digests.insert(path.to_path_buf(), digest);
         }
@@ -6764,29 +6811,24 @@ impl BrowserAdmissionSnapshot {
         });
     }
 
-    fn metadata_current(&self) -> bool {
-        let files_match = self
-            .paths
-            .iter()
-            .all(|(path, state)| catalogue_release_cache::file_state(path).as_ref() == Some(state));
-        self.release
-            .as_ref()
-            .is_none_or(|(_, key)| key.is_current())
-            && files_match
+    fn commit_seal(&mut self) {
+        self.sealed = self.paths.clone();
     }
 
-    fn digests_match(&self) -> bool {
-        self.digests.iter().all(|(path, expected)| {
-            matches!(captured_digest(path), Ok(Some(digest)) if digest == *expected)
+    fn metadata_current(&self) -> bool {
+        self.paths
+            .iter()
+            .all(|(path, state)| catalogue_release_cache::file_state(path).as_ref() == Some(state))
+    }
+
+    fn release_key_current(&self) -> bool {
+        self.release.as_ref().is_none_or(|(_, key)| {
+            key.as_ref()
+                .is_none_or(|release_key| release_key.is_current())
         })
     }
 
-    /// Reuse only while the bytes still match the CID `admit_capsule` verified.
-    /// Metadata alone is not that identity: a same-size edit can keep it.
-    fn is_current(&self) -> bool {
-        if !self.metadata_current() || !self.digests_match() {
-            return false;
-        }
+    fn binding_current(&self) -> bool {
         match (&self.release, &self.identity) {
             (None, None) => true,
             (Some(_), Some(identity)) => {
@@ -6800,6 +6842,17 @@ impl BrowserAdmissionSnapshot {
             }
             _ => false,
         }
+    }
+
+    /// A hit matches the sealed file metadata and the signed content binding.
+    /// It does not hash the closure. Rewritten cache metadata is not the seal,
+    /// so a same-size edit is admitted again. The asset read checks that file's
+    /// own digest.
+    fn is_current(&self) -> bool {
+        self.paths == self.sealed
+            && self.metadata_current()
+            && self.release_key_current()
+            && self.binding_current()
     }
 
     fn tree(&mut self, root: PathBuf, budget: &mut usize) -> anyhow::Result<()> {
@@ -6908,10 +6961,23 @@ fn browser_admission_shard(key: &BrowserAdmissionKey) -> usize {
     hash.finish() as usize % BROWSER_ADMISSION_SHARDS
 }
 
-/// Copy live metadata onto a cached admission and leave its content digests.
+/// Copy live metadata onto a cached admission and leave its content digests
+/// and the seal those digests were bound to.
 /// Tests use this to show a same-size edit is refused when timestamps match.
 #[cfg(all(test, unix))]
 pub(crate) fn align_browser_admission_metadata_for_test(data_dir: &Path, app: &str) -> bool {
+    align_browser_admission_metadata(data_dir, app, false)
+}
+
+/// As `align_browser_admission_metadata_for_test`, and retarget the seal at the
+/// new metadata. The stored digests stay. The asset read must still refuse.
+#[cfg(all(test, unix))]
+pub(crate) fn align_browser_admission_seal_for_test(data_dir: &Path, app: &str) -> bool {
+    align_browser_admission_metadata(data_dir, app, true)
+}
+
+#[cfg(all(test, unix))]
+fn align_browser_admission_metadata(data_dir: &Path, app: &str, reseal: bool) -> bool {
     let Ok(data) = fs::canonicalize(data_dir) else {
         return false;
     };
@@ -6930,13 +6996,18 @@ pub(crate) fn align_browser_admission_metadata_for_test(data_dir: &Path, app: &s
             *state = live;
         }
     }
+    if reseal {
+        snapshot.sealed = snapshot.paths.clone();
+    }
     true
 }
 
 /// Admit the folder shared by the page, scripts and declared asset routes.
 /// Cache only stable, successful admissions. A shard lock coalesces concurrent
 /// requests for one app without putting filesystem work on the async executor.
-/// A hit is valid only while the admitted bytes still match the signed CID.
+/// A hit matches sealed file metadata. It does not hash the closure again.
+/// The asset read checks that file's digest. A symlink release input is admitted
+/// and not cached.
 pub(crate) async fn admit_browser_capsule_folder(
     data_dir: &Path,
     app: &str,
@@ -6967,12 +7038,16 @@ pub(crate) async fn admit_browser_capsule_folder(
                 "installation",
                 "components.json",
             ] {
-                snapshot.capture(&data.join(input))?;
+                snapshot.capture_input(&data.join(input))?;
             }
             if let Some(source) = installed_release_source(&data)? {
                 let binary = fs::canonicalize(&source.install_path)?;
-                let release = catalogue_release_cache::inputs_key(&data, &binary, &source)
-                    .context("browser release inputs are unstable")?;
+                // None means a symlink or an unreadable input. The catalogue
+                // cache treats that as a full read, not a failure.
+                let release_key = catalogue_release_cache::inputs_key(&data, &binary, &source);
+                if release_key.is_none() {
+                    snapshot.uncacheable = true;
+                }
                 let pins = installed_launch_release_pins(&data)?
                     .ok_or_else(missing_trusted_source_error)?;
                 let row = pins.resolve(&app, false)?;
@@ -6986,16 +7061,17 @@ pub(crate) async fn admit_browser_capsule_folder(
                         .as_deref()
                         .context("missing install path")?,
                 );
-                snapshot.release = Some((folder, release));
+                snapshot.release = Some((folder, release_key));
                 snapshot.closure(&data, &app, &pins)?;
                 runtime.block_on(judge_installed_closure(&data, &row, &pins))?;
                 snapshot.seal(bundle_cid, record_digest);
             } else if !source_home_dev_mode(&data) {
                 return Err(missing_trusted_source_error());
             }
+            snapshot.commit_seal();
             anyhow::ensure!(snapshot.is_current(), "browser admission inputs changed");
             let snapshot = Arc::new(snapshot);
-            if snapshot.release.is_some() {
+            if snapshot.release.is_some() && !snapshot.uncacheable {
                 if cache.len() >= BROWSER_ADMISSION_PER_SHARD {
                     cache.clear();
                 }
@@ -7024,6 +7100,8 @@ async fn judge_installed_closure(
     row: &crate::capsule_record::AdmittedRow,
     pins: &crate::capsule_record::ReleasePins,
 ) -> anyhow::Result<()> {
+    #[cfg(test)]
+    note_browser_closure_read(store);
     let folder = store.join(
         row.info()
             .install_path
@@ -14550,6 +14628,67 @@ pub(crate) mod tests {
             fs::read(&install_path).unwrap(),
             b"new-binary-with-more-bytes"
         );
+    }
+
+    /// A records-bearing release installs Home-profile support before any Home
+    /// document exists.
+    #[tokio::test]
+    async fn records_bearing_update_installs_home_profile_support_before_the_home_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let component = |name: &str, platform: &str| {
+            let source = data_dir.join(format!("source-{name}"));
+            fs::write(&source, format!("{name}-binary")).unwrap();
+            serde_json::json!({"platforms": {platform: {
+                "strategy": "local-copy",
+                "source": source.to_string_lossy(),
+                "install_path": format!("bin/{name}")
+            }}})
+        };
+        let shell = component("shell", "linux-amd64");
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::write(data_dir.join("bin/shell"), b"shell-binary").unwrap();
+        let old_manifest = serde_json::json!({
+            "external": {"shell": shell},
+            "capsules": {},
+            "profiles": {"home": {"components": ["shell"]}}
+        });
+        let new_manifest = serde_json::json!({
+            "external": {
+                "home": {"install_path": "capsules/home", "platforms": {}},
+                "shell": shell,
+                "chat-room": component("chat-room", "linux-amd64"),
+                "optional-tool": component("optional-tool", "linux-amd64"),
+                "other-platform": component("other-platform", "linux-arm64")
+            },
+            "capsules": {},
+            "profiles": {"home": {"components": ["shell", "chat-room", "other-platform"]}}
+        });
+        let (old_bytes, new_bytes) = (
+            serde_json::to_vec(&old_manifest).unwrap(),
+            serde_json::to_vec(&new_manifest).unwrap(),
+        );
+        fs::write(data_dir.join("components.json"), &new_bytes).unwrap();
+        assert!(crate::api::browser_capsules::installed_home_document(data_dir).is_none());
+        assert_eq!(
+            refresh_installed_components_for_update(
+                data_dir,
+                Some(&old_bytes),
+                &new_bytes,
+                "linux-amd64",
+                &pinned_update(&new_bytes),
+            )
+            .await
+            .unwrap(),
+            vec!["chat-room".to_string()]
+        );
+        assert_eq!(
+            fs::read(data_dir.join("bin/chat-room")).unwrap(),
+            b"chat-room-binary"
+        );
+        assert!(!data_dir.join("bin/optional-tool").exists());
+        assert!(!data_dir.join("bin/other-platform").exists());
+        assert!(crate::api::browser_capsules::installed_home_document(data_dir).is_none());
     }
 
     #[tokio::test]

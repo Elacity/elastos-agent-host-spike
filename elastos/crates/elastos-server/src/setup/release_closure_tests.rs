@@ -3246,6 +3246,41 @@ async fn browser_admission_rereads_when_admitted_bytes_change() {
     assert_eq!(repaired.snapshot.identity.as_ref().unwrap().bundle_cid, cid);
 }
 
+/// Metadata that matches the seal is not enough to serve changed bytes.
+/// The closure is not hashed again; the asset read checks that file.
+#[tokio::test]
+async fn browser_admission_refuses_changed_asset_bytes_when_the_seal_matches() {
+    use std::os::unix::fs::FileExt;
+    let root = browser_archive(serde_json::json!([]));
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+    install_row(&home, &admission, "browser", &root, true).await;
+    let admitted = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    drop(admitted);
+
+    let page = home.data.join("capsules/browser/payload.bin");
+    let original = fs::read(&page).unwrap();
+    let before = fs::metadata(&page).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&page).unwrap();
+    file.write_at(&[original[0] ^ 1], 0).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap()))
+        .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert!(align_browser_admission_seal_for_test(&home.data, "browser"));
+    let admitted = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .expect("sealed metadata still names this admission");
+    let error = admitted
+        .read_asset(fs::canonicalize(&page).unwrap())
+        .await
+        .expect_err("changed asset bytes were served");
+    let text = format!("{error:#}");
+    assert!(text.contains("asset bytes differ"), "{text}");
+}
+
 pub(crate) async fn install_row(
     home: &crate::installed_release::tests::Fixture,
     admission: &crate::capsule_record::Admission,
