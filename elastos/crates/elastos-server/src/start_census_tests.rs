@@ -90,6 +90,7 @@ fn place(file: &str, function: &str, label: String, calls: usize, gate: &str) ->
 /// function it names goes away.
 fn places() -> Vec<Place> {
     let stdio_spawn = [joined(SPAWN).as_str(), "_stdio"].concat();
+    let webspace_spawn = [joined(SPAWN).as_str(), "_webspace"].concat();
     let load = joined(LOAD);
     let start = joined(START);
     let resident = joined(START_RESIDENT);
@@ -361,8 +362,15 @@ fn places() -> Vec<Place> {
             spawn.clone(),
             // Upstream 2.0.2 removed the four legacy drm, rights, key and
             // decrypt starts here.
-            7,
+            6,
             "required confinement plan; remaining plans in S1b",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            webspace_spawn.clone(),
+            1,
+            "WebSpace: private state directory and protocol pipes",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -494,9 +502,9 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/webspace_cmd.rs",
             "spawn_webspace_bridge",
-            spawn.clone(),
+            webspace_spawn,
             1,
-            P2_2,
+            "WebSpace: private state directory and protocol pipes",
         ),
     ];
     for command in vm_host_tools::COMMANDS {
@@ -684,6 +692,11 @@ pub(super) fn sites(file: &str, text: &str) -> Vec<Site> {
     for (at, _) in code.match_indices(&spawn) {
         let suffix = &code[at + spawn.len()..];
         let label = if suffix
+            .strip_prefix("_webspace")
+            .is_some_and(|tail| tail.trim_start().starts_with('('))
+        {
+            [spawn.as_str(), "_webspace"].concat()
+        } else if suffix
             .strip_prefix("_stdio")
             .is_some_and(|tail| tail.trim_start().starts_with('('))
         {

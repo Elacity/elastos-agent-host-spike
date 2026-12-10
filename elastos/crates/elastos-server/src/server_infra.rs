@@ -1866,7 +1866,7 @@ async fn setup_server_infrastructure_impl(
                 read_only: false,
                 ..Default::default()
             };
-            match provider::ProviderBridge::spawn(&path, webspace_config).await {
+            match provider::ProviderBridge::spawn_webspace(&path, webspace_config).await {
                 Ok(bridge) => {
                     let provider: Arc<dyn provider::Provider> = Arc::new(
                         provider::CapsuleProvider::with_scheme(Arc::new(bridge), "webspace"),

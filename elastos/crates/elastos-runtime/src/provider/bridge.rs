@@ -1331,13 +1331,30 @@ impl ProviderBridge {
         binary_path: &CheckedExecutable,
         config: ProviderConfig,
     ) -> Result<Self, BridgeError> {
+        Self::spawn_planned(binary_path, config, FencePlan::StdioOnly).await
+    }
+
+    /// Start WebSpace with access to its own state directory and its protocol pipes.
+    pub async fn spawn_webspace(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        let home = std::path::PathBuf::from(&config.base_path);
+        Self::spawn_planned(binary_path, config, FencePlan::WebSpace(home)).await
+    }
+
+    async fn spawn_planned(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+        plan: FencePlan,
+    ) -> Result<Self, BridgeError> {
         let prepared = binary_path
             .verify_at_spawn_blocking()
             .await
             .map_err(BridgeError::Refused)?;
         Self::spawn_command(
             prepared,
-            BridgeCommand::Provider(Some(FencePlan::StdioOnly)),
+            BridgeCommand::Provider(Some(plan)),
             config,
             INIT_TIMEOUT,
             SHUTDOWN_TIMEOUT,
@@ -3434,13 +3451,28 @@ mod tests {
         assert!(matches!(result, Err(BridgeError::Refused(s)) if s == REFUSAL));
 
         let _forced = elastos_provider_fence::test_hooks::force_confinement_unavailable();
-        for role in ["net", "decrypt"] {
-            let result = ProviderBridge::spawn_stdio(&executable, ProviderConfig::default()).await;
+        for role in ["net", "decrypt", "webspace"] {
+            let result = if role == "webspace" {
+                ProviderBridge::spawn_webspace(
+                    &executable,
+                    ProviderConfig {
+                        base_path: home.path().display().to_string(),
+                        ..Default::default()
+                    },
+                )
+                .await
+            } else {
+                ProviderBridge::spawn_stdio(&executable, ProviderConfig::default()).await
+            };
             assert!(
                 matches!(result, Err(BridgeError::Refused(s)) if s == REFUSAL),
                 "{role}"
             );
         }
+        assert!(!home
+            .path()
+            .join("ElastOS/SystemServices/WebSpaces")
+            .exists());
         for role in ["localhost", "object", "chain"] {
             let result = ProviderBridge::spawn_path_allow(
                 &format!("{role}-provider"),
@@ -3460,7 +3492,40 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
+    async fn webspace_provider_refuses_a_storage_symlink_before_launch() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = home.path().join("ElastOS/SystemServices");
+        std::fs::create_dir_all(parent.join("Wallet")).unwrap();
+        std::os::unix::fs::symlink("Wallet", parent.join("WebSpaces")).unwrap();
+        let binary = home.path().join("webspace-provider");
+        std::fs::copy("/usr/bin/true", &binary).unwrap();
+        let result = ProviderBridge::spawn_webspace(
+            &CheckedExecutable::for_test(&binary),
+            ProviderConfig {
+                base_path: home.path().display().to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(BridgeError::Refused(reason)) if reason == CONFINEMENT_REFUSAL)
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
     async fn stdio_provider_plans_confine_the_native_child() {
+        probe_plain_provider_plans(&["net", "decrypt"]).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn webspace_provider_plan_confines_the_native_child() {
+        probe_plain_provider_plans(&["webspace"]).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn probe_plain_provider_plans(roles: &[&str]) {
         use std::fmt::Write as _;
         let home = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(home.path()).unwrap();
@@ -3516,8 +3581,28 @@ int main(void) {
 "#,
         );
         let probe = root.join("probe.c");
-        std::fs::write(&probe, source).unwrap();
-        for role in ["net", "decrypt"] {
+        for &role in roles {
+            let program = if role == "webspace" {
+                let storage = root.join("ElastOS/SystemServices/WebSpaces");
+                let tmp = storage.join("mounts.tmp");
+                let table = storage.join("mounts.json");
+                source.replace(
+                    "    int fd = socket",
+                    &format!(
+                        "    FILE *table = fopen({tmp:?}, \"w\");\n\
+                         if (!table || fputs(\"[]\", table) < 0 || fclose(table)) return 84;\n\
+                         if (rename({tmp:?}, {table:?})) return 85;\n\
+                         table = fopen({table:?}, \"r\");\n\
+                         if (!table || fgetc(table) != '[' || fclose(table)) return 86;\n\
+                         int fd = socket",
+                        tmp = tmp.to_str().unwrap(),
+                        table = table.to_str().unwrap(),
+                    ),
+                )
+            } else {
+                source.clone()
+            };
+            std::fs::write(&probe, program).unwrap();
             let binary = root.join(format!("{role}-provider"));
             assert!(std::process::Command::new("cc")
                 .arg(&probe)
@@ -3526,11 +3611,19 @@ int main(void) {
                 .status()
                 .unwrap()
                 .success());
-            let bridge = ProviderBridge::spawn_stdio(
-                &CheckedExecutable::for_test(&binary),
-                ProviderConfig::default(),
-            )
-            .await
+            let executable = CheckedExecutable::for_test(&binary);
+            let bridge = if role == "webspace" {
+                ProviderBridge::spawn_webspace(
+                    &executable,
+                    ProviderConfig {
+                        base_path: root.display().to_string(),
+                        ..Default::default()
+                    },
+                )
+                .await
+            } else {
+                ProviderBridge::spawn_stdio(&executable, ProviderConfig::default()).await
+            }
             .unwrap_or_else(|error| {
                 panic!("{role} did not complete Init under confinement: {error}")
             });

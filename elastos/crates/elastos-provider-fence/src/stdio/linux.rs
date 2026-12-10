@@ -41,7 +41,7 @@ fn add_rule(ruleset: &OwnedFd, path: &Path, access: u64) -> std::io::Result<()> 
     Ok(())
 }
 
-fn ruleset(executable: &Path) -> std::io::Result<OwnedFd> {
+fn ruleset(executable: &Path, webspace: Option<&Path>) -> std::io::Result<OwnedFd> {
     let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, 1) };
     if abi < 3 {
         return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
@@ -59,6 +59,17 @@ fn ruleset(executable: &Path) -> std::io::Result<OwnedFd> {
     }
     let set = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
     add_rule(&set, executable, EXECUTE | READ_FILE)?;
+    if let Some(root) = webspace {
+        const WRITE_FILE: u64 = 1 << 1;
+        const REMOVE_FILE: u64 = 1 << 5;
+        const MAKE_REG: u64 = 1 << 8;
+        const TRUNCATE: u64 = 1 << 14;
+        add_rule(
+            &set,
+            root,
+            READ_FILE | READ_DIR | WRITE_FILE | REMOVE_FILE | MAKE_REG | TRUNCATE,
+        )?;
+    }
     // Exact system roots for dynamic Rust builds. Ordinary Home paths have no grant.
     for dir in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
         match add_rule(&set, Path::new(dir), READ_FILE | READ_DIR) {
@@ -81,7 +92,7 @@ fn ruleset(executable: &Path) -> std::io::Result<OwnedFd> {
     Ok(set)
 }
 
-fn filter() -> Vec<libc::sock_filter> {
+fn filter(webspace: bool) -> Vec<libc::sock_filter> {
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xc000_003e;
     #[cfg(target_arch = "aarch64")]
@@ -148,6 +159,16 @@ fn filter() -> Vec<libc::sock_filter> {
     for call in calls {
         program.extend([bpf(0x15, 0, 1, call as u32), allow]);
     }
+    if webspace {
+        let calls = [libc::SYS_renameat, libc::SYS_renameat2, libc::SYS_unlinkat];
+        #[cfg(target_arch = "x86_64")]
+        let calls = calls
+            .into_iter()
+            .chain([libc::SYS_rename, libc::SYS_unlink]);
+        for call in calls {
+            program.extend([bpf(0x15, 0, 1, call as u32), allow]);
+        }
+    }
     // Descriptor inspection suffices for stdio startup.
     program.extend([
         bpf(0x15, 0, 5, libc::SYS_fcntl as u32),
@@ -171,9 +192,9 @@ fn filter() -> Vec<libc::sock_filter> {
     program
 }
 
-pub(super) fn build(executable: &Path) -> Result<Command, &'static str> {
-    let set = ruleset(executable).map_err(|_| CONFINEMENT_REFUSAL)?;
-    let filters = filter();
+pub(super) fn build(executable: &Path, webspace: Option<&Path>) -> Result<Command, &'static str> {
+    let set = ruleset(executable, webspace).map_err(|_| CONFINEMENT_REFUSAL)?;
+    let filters = filter(webspace.is_some());
     let mut command = Command::new(executable);
     command.env_clear();
     // Install only after stdio is mapped. CLOEXEC preserves Rust's private

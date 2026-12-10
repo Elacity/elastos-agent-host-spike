@@ -903,6 +903,16 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["ProviderBr", "idge::spawn_stdio"].concat(),
             os_path: "",
         },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_webspace",
+            class: "n/a",
+            trust_root: "components-json-in-data-dir",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_webspace"].concat(),
+            os_path: "",
+        },
         // start_did_provider admits the exact binary through
         // verify_installed_component_start and pins that signed digest.
         // A Home with no signed digest, including dev_mode, is refused.
@@ -1232,11 +1242,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/webspace_cmd.rs",
             function: "spawn_webspace_bridge",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_webspace",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_webspace"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1877,7 +1887,7 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, webspace_config)"].concat(),
+            ["ProviderBridge::", "spawn_webspace(&path, webspace_config)"].concat(),
             1,
         ),
         (
@@ -2037,15 +2047,15 @@ fn trust_column_counts_and_chokepoint_queue() {
     // one invoking rustc for the sysroot used in path remapping.
     // Total: 131 + 2 = 133; none, never, other, and to_gate each gain two on both OSes.
     // Net's stdio-only route now has its own checksum-at-start row.
-    assert_eq!(columns.len(), 134);
+    assert_eq!(columns.len(), 135);
     assert_eq!(roots.get("fixed-os-tool"), Some(&5));
     assert_eq!(times.get("fixed-absolute-path"), Some(&5));
-    assert_eq!(classes.get("n/a"), Some(&65));
+    assert_eq!(classes.get("n/a"), Some(&66));
     assert_eq!(classes.get("os-tool"), Some(&7));
     assert_eq!(classes.get("other"), Some(&49));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
-    assert_eq!(roots.get("components-json-in-data-dir"), Some(&13));
+    assert_eq!(roots.get("components-json-in-data-dir"), Some(&14));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
     assert_eq!(
@@ -2069,10 +2079,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("staged-cid"), Some(&8));
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&58));
+    assert_eq!(times.get("at-every-start"), Some(&59));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&48));
+        assert_eq!(times.get("at-every-start"), Some(&49));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

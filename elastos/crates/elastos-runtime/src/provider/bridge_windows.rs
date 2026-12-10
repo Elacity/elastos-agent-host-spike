@@ -56,6 +56,13 @@ impl ProviderBridge {
         Self::spawn(binary_path, config).await
     }
 
+    pub async fn spawn_webspace(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
     pub async fn spawn_with_owned_helpers(
         binary_path: &CheckedExecutable,
         _config: ProviderConfig,

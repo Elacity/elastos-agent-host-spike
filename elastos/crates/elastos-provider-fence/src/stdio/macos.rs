@@ -20,7 +20,7 @@ const PROFILE: &str = "\
 (allow sysctl-read)
 ";
 
-pub(super) fn build(executable: &Path) -> Result<Command, &'static str> {
+pub(super) fn build(executable: &Path, webspace: Option<&Path>) -> Result<Command, &'static str> {
     let launcher = Path::new("/usr/bin/sandbox-exec");
     // An arbitrary inherited profile is not proof of this role's policy.
     if unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) } != 0
@@ -30,12 +30,21 @@ pub(super) fn build(executable: &Path) -> Result<Command, &'static str> {
     }
     let mut binding = std::ffi::OsString::from("EXECUTABLE=");
     binding.push(executable);
+    let mut profile = PROFILE.to_owned();
+    if webspace.is_some() {
+        profile.push_str("(allow file-read* file-write-data file-write-create file-write-unlink (subpath (param \"WEBSPACE\")))\n");
+    }
     let mut command = Command::new(launcher);
     command
         .env_clear()
-        .args(["-p", PROFILE, "-D"])
-        .arg(binding)
-        .arg(executable);
+        .args(["-p", &profile, "-D"])
+        .arg(binding);
+    if let Some(root) = webspace {
+        let mut binding = std::ffi::OsString::from("WEBSPACE=");
+        binding.push(root);
+        command.arg("-D").arg(binding);
+    }
+    command.arg(executable);
     let argv_bytes = launcher.as_os_str().as_bytes().len()
         + 1
         + command

@@ -787,7 +787,16 @@ fn rows() -> Vec<Row> {
             "native provider",
             "checksum",
             "P2-8",
-            7,
+            6,
+        ),
+        row(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            "ProviderBridge::spawn_webspace",
+            "confined provider",
+            "checksum and WebSpace state directory plan",
+            "P2-8",
+            1,
         ),
         row(
             "elastos-server/src/server_infra.rs",
@@ -1106,9 +1115,9 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/webspace_cmd.rs",
             "spawn_webspace_bridge",
-            "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
+            "ProviderBridge::spawn_webspace",
+            "confined provider",
+            "checksum and WebSpace state directory plan",
             "P2-8",
             1,
         ),
@@ -1265,6 +1274,7 @@ fn every_executable_loader_has_an_authority_row() {
                 | "DID"
                 | "checksum"
                 | "checksum and stdio-only confinement plan"
+                | "checksum and WebSpace state directory plan"
                 | "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home"
                 | "managed Runtime process ownership is unsupported on Windows"
                 | "admitted binary+OS gate+confined storage"
@@ -1297,7 +1307,17 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_stdio",
-            "BridgeCommand::Provider(Some(FencePlan::StdioOnly))",
+            "Self::spawn_planned(binary_path, config, FencePlan::StdioOnly).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_webspace",
+            "Self::spawn_planned(binary_path, config, FencePlan::WebSpace(home)).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_planned",
+            "BridgeCommand::Provider(Some(plan))",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
