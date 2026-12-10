@@ -6,7 +6,6 @@ import concurrent.futures
 import ctypes
 import datetime
 import errno
-import fcntl
 import hashlib
 import http.client
 import json
@@ -27,6 +26,9 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
+
+if os.name == "posix":
+    import fcntl
 
 PORT = 8090
 POLL = 0.1
@@ -50,9 +52,9 @@ SKIP_BROWSER_CONFIG = "Browser local Exit helper is not configured"
 SKIP_WALLETCONNECT_CONFIG = "WalletConnect connector configuration missing"
 SKIP_PROFILE = "not started by this profile"
 SKIP_LAZY = "lazy: not running during sample"
-SKIP_RUNTIME = "runtime reported a skip"
+START_FAILURE = "unresolved: runtime reported a start failure"
 PROVIDER_SKIPS = frozenset((SKIP_CONTROL_PLANE, SKIP_PLATFORM, SKIP_BROWSER_CONFIG,
-                            SKIP_WALLETCONNECT_CONFIG, SKIP_PROFILE, SKIP_LAZY, SKIP_RUNTIME))
+                            SKIP_WALLETCONNECT_CONFIG, SKIP_PROFILE, SKIP_LAZY))
 
 Process = collections.namedtuple("Process", "parent group birth rss hwm name")
 
@@ -667,16 +669,14 @@ def startup_evidence(data, generation, report, manifest, arch):
                 seen[role].append(series["pid"])
 
     for role in all_roles:
-        if seen[role]:
-            continue
         name = re.escape(role)
-        if re.search(rf"Failed to spawn {name}(?![\w-])|"
-                     rf"Skipping {name}(?![\w-])[^\n]*startup failed", raw, re.I):
-            skipped[role] = "unresolved: runtime reported a start failure"
+        # Runtime uses these warnings for failed starts, not profile gates.
+        if re.search(rf"\b(?:Failed to spawn|Skipping) {name}(?![\w-])", raw, re.I):
+            skipped[role] = START_FAILURE
+        elif seen[role]:
+            continue
         elif role == "localhost-provider":
             skipped[role] = SKIP_CONTROL_PLANE
-        elif re.search(rf"Skipping {name}(?![\w-])", raw):
-            skipped[role] = SKIP_RUNTIME
         elif role == "browser-engine-adapter" and arch not in ("arm64", "aarch64"):
             skipped[role] = SKIP_PLATFORM
         elif role == "browser-local-exit" and not (data / "config/browser-local-exit.json").is_file():
