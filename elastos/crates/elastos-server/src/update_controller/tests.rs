@@ -1959,7 +1959,10 @@ async fn home_start_removes_legacy_upgrade_plaintext_only_after_its_committed_re
                 move || LogWriter(log.clone())
             })
             .finish();
-        let logging = tracing::subscriber::set_default(subscriber);
+        let logging = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        if committed {
+            tracing::warn!("subscriber recorded the committed backup cleanup");
+        }
         home.accepted.store(true, Ordering::SeqCst);
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -1977,6 +1980,10 @@ async fn home_start_removes_legacy_upgrade_plaintext_only_after_its_committed_re
         assert_eq!(upgrade_receipt_retained, committed);
         if committed {
             assert_eq!(plaintext_left, 0);
+            assert!(
+                output.contains("subscriber recorded the committed backup cleanup"),
+                "{output}"
+            );
             assert!(!output.contains("Migration backup retained"), "{output}");
         } else {
             assert_eq!(plaintext_left, 1);

@@ -2605,7 +2605,7 @@ mod tests {
     /// Collects the warnings one test emits, on this test's own thread.
     fn capture_launch_warnings() -> (
         std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-        tracing::subscriber::DefaultGuard,
+        crate::isolated_test_subscriber::IsolatedTestSubscriber,
     ) {
         let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = LaunchWarningWriter(output.clone());
@@ -2615,7 +2615,10 @@ mod tests {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        (output, tracing::subscriber::set_default(subscriber))
+        (
+            output,
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber),
+        )
     }
 
     /// A legacy Services peer-contacts object the migration cannot read is not

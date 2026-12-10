@@ -3263,7 +3263,7 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(move || writer.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
 
         for name in ["custody-provider", "object-provider", "webspace-provider"] {
             report_missing_home_provider(temp.path(), name, "unavailable");
@@ -10133,14 +10133,9 @@ fn main() {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        // A subscriber-less thread can cache this callsite as never for every
-        // thread while one dispatcher is registered. A second dispatcher keeps
-        // that decision per thread; rebuild applies it to callsites already cached.
-        let _second_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::callsite::rebuild_interest_cache();
-            body();
-        });
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        body();
         let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         text
     }

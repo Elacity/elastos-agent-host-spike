@@ -353,14 +353,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("unknown field"));
-        // A subscriber-less thread can cache this callsite as never for every
-        // thread while one dispatcher is registered. A second dispatcher keeps
-        // that decision per thread; rebuild applies it to callsites already cached.
-        let _second_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::callsite::rebuild_interest_cache();
-            assert_eq!(exit_config(existing.clone(), Some(&bad), false), existing);
-        });
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        assert_eq!(exit_config(existing.clone(), Some(&bad), false), existing);
         let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
         assert!(output.contains(&error), "parser refusal is logged");
         assert!(

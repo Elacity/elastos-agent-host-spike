@@ -92,6 +92,8 @@ pub mod inspect_provider;
 mod install_transaction;
 pub(crate) mod installed_release;
 pub mod ipfs;
+#[cfg(test)]
+mod isolated_test_subscriber;
 pub(crate) mod jev_approval_lens;
 pub mod library;
 pub mod local_apps;
