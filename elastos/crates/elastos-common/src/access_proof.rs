@@ -877,6 +877,33 @@ mod tests {
     }
 
     #[test]
+    fn access_proof_signature_covers_signer_did_with_fixed_key() {
+        let (seed, signer_did) = test_signer([0x11; 32]);
+        let (_, other_signer_did) = test_signer([0x22; 32]);
+        let mut proof = AccessProof {
+            item_id: "item".into(),
+            holder_did: "holder".into(),
+            block: 77,
+            session: "session".into(),
+            expires_at: 2_000,
+            signer_did,
+        };
+        let (key, point) = decode_did_key_point(&proof.signer_did).unwrap();
+        let signature = sign_proof(&seed, &proof);
+        assert_eq!(
+            verify_ed25519_strict(&key, &point, &proof.canonical_bytes().unwrap(), &signature),
+            Ok(())
+        );
+
+        // Keep the original verification key to isolate the signed field.
+        proof.signer_did = other_signer_did;
+        assert_eq!(
+            verify_ed25519_strict(&key, &point, &proof.canonical_bytes().unwrap(), &signature),
+            Err(AccessProofError::InvalidSignature)
+        );
+    }
+
+    #[test]
     fn access_proof_refuses_wrong_item_wrong_holder_did_expired_or_bad_signature() {
         let (signer_seed, signer_did) = test_signer([0x11; 32]);
         let (second_seed, second_signer_did) = test_signer([0x22; 32]);
