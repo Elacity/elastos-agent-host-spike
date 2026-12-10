@@ -82,6 +82,12 @@ pub const CAPSULE_FAILED: &str = "failed";
 pub const CAUSE_COMPLETED: &str = "completed";
 pub const BOUNDED_V2_REFUSAL: &str =
     "elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules";
+/// A capsule whose signed manifest names a paid item (`access`) does not
+/// start: nothing yet checks that the holder owns the item before the
+/// entrypoint compiles (P2-8 slice P8-c). Until that check exists the start
+/// fails closed.
+pub(crate) const ACCESS_NOT_ENFORCED: &str =
+    "access_policy_not_enforced: this Runtime does not yet check that the holder owns the paid item, so a capsule that declares `access` does not start";
 
 fn is_human_principal_id(principal_id: &str) -> bool {
     principal_id
@@ -4446,6 +4452,20 @@ impl Runtime {
             let pins = crate::setup::installed_launch_release_pins(data)
                 .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
             if let Some(pins) = pins.filter(|pins| pins.member(data, path)) {
+                let row = pins
+                    .resolve(&manifest.name, false)
+                    .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+                let expected = pins
+                    .record(&row)
+                    .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?
+                    .bundle_cid
+                    .clone();
+                if cid.to_string() != expected {
+                    return Err(ElastosError::InvalidManifest(format!(
+                        "installed folder differs from the signed capsule record bundle CID for {}",
+                        manifest.name
+                    )));
+                }
                 bundle_admission::judge_release_closure(
                     &cid.to_string(),
                     &manifest.name,
@@ -4494,6 +4514,15 @@ impl Runtime {
         if !admitted_launch && manifest.agent.is_some() {
             return Err(ElastosError::InvalidManifest(
                 crate::agent_admission::NO_LAUNCHER.to_string(),
+            ));
+        }
+
+        // A paid capsule does not start until the holder's ownership of its
+        // item is checked here, before the entrypoint compiles (P8-c). Until
+        // that check exists, every start that names `access` fails closed.
+        if manifest.access.is_some() {
+            return Err(ElastosError::InvalidManifest(
+                ACCESS_NOT_ENFORCED.to_string(),
             ));
         }
 
@@ -8068,6 +8097,7 @@ pub(crate) mod tests {
             model_content: None,
             agent: None,
             asks: Vec::new(),
+            access: None,
             signature: None,
         }
     }
@@ -8143,7 +8173,6 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn installed_release_refuses_unsigned_and_foreign_signed_local_capsules() {
-        let mut home = crate::installed_release::tests::Fixture::new();
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/components/bus-v1");
         let manifest_json = std::fs::read(fixture.join("capsule.json")).unwrap();
@@ -8155,28 +8184,19 @@ pub(crate) mod tests {
             std::fs::write(dir.join("capsule.json"), &manifest_json).unwrap();
             std::fs::write(dir.join(&manifest.entrypoint), entrypoint).unwrap();
         };
-        let (cid, sha256) = ("bafkreirelease", "ab".repeat(32));
-        std::fs::write(
-            home.data.join("components.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "external": {(&name): {
-                    "install_path": format!("capsules/{name}"),
-                    "platforms": {(crate::setup::detect_platform()): {
-                        "cid": cid, "checksum": format!("sha256:{sha256}"),
-                        "extract_path": format!("capsules/{name}")
-                    }}
-                }},
-                "capsules": {(&name): {"cid": cid, "sha256": sha256}},
-                "profiles": {}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        home.bind_components();
+        let archive = crate::setup::tests::pack_manifest(
+            &serde_json::from_slice(&manifest_json).unwrap(),
+            &[(&manifest.entrypoint, entrypoint)],
+        );
+        let (home, admission, _) = crate::setup::release_closure_tests::signed_closure_with_seed(
+            &[(name.clone(), archive.clone())],
+            &[],
+            &[],
+            Some([71; 32]),
+        );
+        crate::setup::release_closure_tests::install_row(&home, &admission, &name, &archive, true)
+            .await;
         let release_dir = home.data.join("capsules").join(&name);
-        install(&release_dir);
-        std::fs::write(release_dir.join(".elastos-cid"), cid).unwrap();
-        std::fs::write(release_dir.join(".elastos-artifact-sha256"), &sha256).unwrap();
         let local_dir = home.data.join("local").join(&name);
         install(&local_dir);
 
@@ -8283,6 +8303,135 @@ pub(crate) mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_release_folder_start_enforces_signed_record_bundle_cid() {
+        use elastos_runtime::signature::{sign_capsule, SigningKey};
+        use sha2::Digest;
+
+        let key = SigningKey::from_bytes(&[71; 32]);
+        let wasm = quiet_component();
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("release-app")).unwrap();
+        sign_capsule(&key, &mut manifest, &hash_content(&wasm)).unwrap();
+        assert!(manifest.signature.is_some());
+        let archive = crate::setup::tests::pack_manifest(
+            &serde_json::to_value(&manifest).unwrap(),
+            &[("app.component.wasm", &wasm), ("asset.bin", b"original")],
+        );
+        let (mut home, admission, _) =
+            crate::setup::release_closure_tests::signed_closure_with_seed(
+                &[("release-app".into(), archive.clone())],
+                &[],
+                &[],
+                Some([71; 32]),
+            );
+        crate::setup::release_closure_tests::install_row(
+            &home,
+            &admission,
+            "release-app",
+            &archive,
+            true,
+        )
+        .await;
+        let dest = home.data.join("capsules/release-app");
+        crate::setup::record_install_cid(&home.data, &dest, &dest);
+        let (runtime, _storage) = component_runtime().await;
+        runtime
+            .configure_capsule_admission(&home.data, &[], false)
+            .await
+            .unwrap();
+        runtime.run_local(&dest, Vec::new()).await.unwrap();
+        let (handle, signer) = runtime
+            .start_local_with_signer(&dest, Vec::new(), None, None, None)
+            .await
+            .unwrap();
+        let did = crate::crypto::encode_signing_key_did(&key);
+        assert_eq!(signer, Signer::Key { did });
+        assert_eq!(
+            wait_capsule_cause(&runtime, &handle.id.0).await,
+            CAUSE_COMPLETED
+        );
+        // Positive controls leave ended entries; refusal cases add no entries.
+        let completed_count = runtime.list_capsules().await.len();
+        let runtime = Arc::new(runtime);
+
+        let valid_release = std::fs::read(home.data.join("installation/release.json")).unwrap();
+        let valid_head = std::fs::read(home.data.join("installation/release-head.json")).unwrap();
+        let signed = |payload: serde_json::Value, domain: &str| {
+            let (signature, signer_did) = crate::crypto::domain_separated_sign(
+                &key,
+                domain,
+                &serde_json::to_vec(&payload).unwrap(),
+            );
+            serde_json::to_vec(&serde_json::json!({
+                "payload": payload, "signature": signature, "signer_did": signer_did
+            }))
+            .unwrap()
+        };
+        let mut release: serde_json::Value = serde_json::from_slice(&valid_release).unwrap();
+        let record = release["payload"]["capsule_records_v2"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|record| record["payload"]["name"] == "release-app")
+            .unwrap();
+        record["payload"]["bundle_cid"] = crate::bundle_admission::tests::CID_A.into();
+        *record = crate::capsule_record::signed_record_v2(&key, record["payload"].clone());
+        let wrong_release = signed(release["payload"].clone(), "elastos.release.v1");
+        let mut head: serde_json::Value = serde_json::from_slice(&valid_head).unwrap();
+        head["payload"]["latest_release_cid"] = crate::setup::catalog_head_cid(&wrong_release)
+            .unwrap()
+            .into();
+        head["payload"]["release_sha256"] =
+            hex::encode(sha2::Sha256::digest(&wrong_release)).into();
+        let wrong_head = signed(head["payload"].clone(), "elastos.release.head.v1");
+        let mut failures = Vec::new();
+        for case in [
+            "wrong record",
+            "changed asset",
+            "changed asset and install CID",
+        ] {
+            std::fs::remove_dir_all(home.data.join("installation")).unwrap();
+            if case == "wrong record" {
+                home.publish_exact("0.7.0", wrong_head.clone(), wrong_release.clone());
+            } else {
+                home.publish_exact("0.7.0", valid_head.clone(), valid_release.clone());
+                std::fs::write(dest.join("asset.bin"), b"changed").unwrap();
+                if case == "changed asset and install CID" {
+                    crate::setup::record_install_cid(&home.data, &dest, &dest);
+                }
+            }
+            home.publish_consumed();
+            for detached in [false, true] {
+                let runtime = Arc::clone(&runtime);
+                let dest = dest.clone();
+                // Collect each result even when the planted fault reaches the
+                // load panic, so a red run exercises all six refusal cases.
+                let result = tokio::spawn(async move {
+                    let _no_load = runtime.arm_live_run_panic("load");
+                    if detached {
+                        runtime
+                            .start_local_with_signer(&dest, Vec::new(), None, None, None)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        runtime.run_local(&dest, Vec::new()).await.map(|_| ())
+                    }
+                })
+                .await;
+                let expected = "installed folder differs from the signed capsule record bundle CID for release-app";
+                if !matches!(&result, Ok(Err(error)) if error.to_string().contains(expected)) {
+                    failures.push(format!("{case}, detached={detached}: {result:?}"));
+                }
+            }
+            let capsules = runtime.list_capsules().await;
+            assert_eq!(capsules.len(), completed_count);
+            assert!(capsules.iter().all(|capsule| capsule.ended_at.is_some()));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[tokio::test]
@@ -10651,6 +10800,60 @@ pub(crate) mod tests {
             _ => source.to_string(),
         };
         wat::parse_str(source).expect("v2 home guest")
+    }
+
+    /// P2-8: a paid Bus v2 component, signed by a trusted publisher and
+    /// installed, does not start on the launch route while nothing checks
+    /// that the holder owns its item. It is refused by name before any load.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_paid_v2_component_is_refused_before_load_until_access_is_enforced() {
+        let (runtime, temp) = component_runtime().await;
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[73; 32]);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let bytes = wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-context.wat"
+        ))
+        .unwrap();
+        let folder = temp.path().join("paid");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("paid")).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        manifest.access = Some(elastos_common::AccessPolicy {
+            chain: "base-mainnet".to_string(),
+            contract: format!("0x{}", "ab".repeat(20)),
+            item_id: "7".to_string(),
+        });
+        manifest.validate().expect("a valid signed access policy");
+        elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(&bytes))
+            .unwrap();
+        std::fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(folder.join(&manifest.entrypoint), &bytes).unwrap();
+        crate::setup::record_install_cid(temp.path(), &folder, &folder);
+
+        let error = runtime
+            .start_local_with_signer(&folder, Vec::new(), None, None, None)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid manifest: {ACCESS_NOT_ENFORCED}")
+        );
+        assert!(runtime.list_capsules().await.is_empty(), "nothing started");
     }
 
     /// The guest returns both context records through Wasmtime's task result.

@@ -349,3 +349,31 @@ fn start_up_that_never_ends_uses_up_its_own_budget() {
         outcome.yields
     );
 }
+
+#[test]
+fn resident_transport_preserves_a_runtime_refusal() {
+    let outcome = common::within(WATCHDOG, async {
+        let engine = bus2_host::engine().unwrap();
+        let _ticker = Ticker::start(&engine, TICK);
+        let component = Component::new(&engine, common::guest("bus2_resident_guest")).unwrap();
+        let mut state = HostState::default();
+        state.refuse_next_present = Some("Runtime refused this frame".into());
+        run_resident(
+            &engine,
+            &component,
+            state,
+            Limits::default(),
+            async |events| {
+                events.send(Event::Message(b"draw".to_vec()));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            },
+        )
+        .await
+        .unwrap()
+    });
+    assert_eq!(
+        outcome.ending,
+        Ending::ReturnedError(BusError::Invalid("Runtime refused this frame".into()))
+    );
+    assert!(outcome.state.frames.is_empty());
+}

@@ -207,6 +207,7 @@ mod tests {
             model_content: None,
             agent: None,
             asks: Vec::new(),
+            access: None,
             signature: None,
         }
     }
@@ -458,6 +459,63 @@ mod tests {
             .verify_capsule(&manifest, &hash_content(b"legacy entrypoint"))
             .unwrap()
             .is_some());
+    }
+
+    /// P8-a: a paid item's `access` policy is under the manifest signature,
+    /// and a manifest without it signs the bytes it signed before the field
+    /// existed. Changing, removing or adding the policy after signing fails
+    /// verification.
+    #[test]
+    fn manifest_access_policy_is_signed_and_absent_field_keeps_old_signing_bytes() {
+        // Absent: no key in the signed text, and the vector signed before
+        // the field existed still verifies.
+        let free_text = serde_json::to_string(&create_test_manifest()).unwrap();
+        assert!(!free_text.contains("access"), "{free_text}");
+        pre_s0_one_entry_provider_signature_still_verifies();
+
+        let key = SigningKey::from_bytes(&[0x41; 32]);
+        let content_hash = hash_content(b"paid component");
+        let mut verifier = SignatureVerifier::new();
+        verifier.add_trusted_key(key.verifying_key()).unwrap();
+        let verified =
+            |manifest: &CapsuleManifest| verifier.verify_capsule(manifest, &content_hash).unwrap();
+        let contract = format!("0x{}", "ab".repeat(20));
+        let policy = elastos_common::AccessPolicy {
+            chain: "base-mainnet".into(),
+            contract: contract.clone(),
+            item_id: "7".into(),
+        };
+
+        // Present: in the signed text, and the signature covers it.
+        let mut paid = create_test_manifest();
+        paid.access = Some(policy.clone());
+        sign_capsule(&key, &mut paid, &content_hash).unwrap();
+        let signed_text = serde_json::to_string(&paid).unwrap();
+        let field =
+            format!(r#""access":{{"chain":"base-mainnet","contract":"{contract}","item_id":"7"}}"#);
+        assert!(signed_text.contains(&field), "{signed_text}");
+        assert_eq!(verified(&paid), Some(key.verifying_key()));
+        let parsed: CapsuleManifest = serde_json::from_str(&signed_text).unwrap();
+        assert_eq!(verified(&parsed), Some(key.verifying_key()));
+
+        // Each field changed, then the whole policy removed: refused.
+        let mut changed = [paid.clone(), paid.clone(), paid.clone()];
+        changed[0].access.as_mut().unwrap().chain = "base-sepolia".into();
+        changed[1].access.as_mut().unwrap().contract = format!("0x{}", "cd".repeat(20));
+        changed[2].access.as_mut().unwrap().item_id = "8".into();
+        for manifest in &changed {
+            assert_eq!(verified(manifest), None, "{:?}", manifest.access);
+        }
+        let mut removed = paid.clone();
+        removed.access = None;
+        assert_eq!(verified(&removed), None);
+
+        // Added to a manifest signed without it: refused.
+        let mut free = create_test_manifest();
+        sign_capsule(&key, &mut free, &content_hash).unwrap();
+        assert_eq!(verified(&free), Some(key.verifying_key()));
+        free.access = Some(policy);
+        assert_eq!(verified(&free), None);
     }
 
     fn provider_manifest(pairs: &[(&str, &str)]) -> CapsuleManifest {

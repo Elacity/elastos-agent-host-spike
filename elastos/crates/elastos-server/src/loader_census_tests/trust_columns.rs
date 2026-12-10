@@ -271,6 +271,26 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
+            file: "elastos-server/src/build_cmd.rs",
+            function: "cargo",
+            call: "command",
+            class: "other",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(\"cargo\")"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/build_cmd.rs",
+            function: "rustc_sysroot",
+            call: "command",
+            class: "other",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(\"rustc\")"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/carrier.rs",
             function: "start_carrier_node_with_network",
             call: "spawn()",
@@ -2006,14 +2026,15 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Windows keeps those five roots at none and in to_gate, but records
     // unsupported custody instead of never: none 63, release-signature 36,
     // at-every-start 47, never 53, and to_gate 35.
-    // Resident bundle starts add one staged-cid component.load_admitted row:
-    // 132 total, 65 n/a, nine staged-cid, and ten at-stage-and-start.
-    assert_eq!(columns.len(), 132);
+    // Resident bundle starts add one staged-cid component.load_admitted row.
+    // `elastos build-capsule` adds two unchecked PATH rows: cargo and rustc
+    // (the latter supplies the sysroot for path remapping).
+    assert_eq!(columns.len(), 134);
     assert_eq!(roots.get("fixed-os-tool"), Some(&5));
     assert_eq!(times.get("fixed-absolute-path"), Some(&5));
     assert_eq!(classes.get("n/a"), Some(&65));
     assert_eq!(classes.get("os-tool"), Some(&7));
-    assert_eq!(classes.get("other"), Some(&47));
+    assert_eq!(classes.get("other"), Some(&49));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
@@ -2025,12 +2046,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&53));
+        assert_eq!(roots.get("none"), Some(&55));
         assert_eq!(roots.get("release-signature"), Some(&46));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&63));
+        assert_eq!(roots.get("none"), Some(&65));
         assert_eq!(roots.get("release-signature"), Some(&36));
     }
     assert_eq!(
@@ -2050,11 +2071,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    assert_eq!(times.get("never"), Some(&53));
+    assert_eq!(times.get("never"), Some(&55));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 30);
+    assert_eq!(to_gate, 32);
     #[cfg(windows)]
-    assert_eq!(to_gate, 35);
+    assert_eq!(to_gate, 37);
 }
 
 #[test]
