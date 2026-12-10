@@ -986,6 +986,272 @@ def validate_release_builds_are_hermetic(source):
                 raise AssertionError(f"release builds retain fresh outputs and support parity: {job}")
 
 
+class PlaywrightDependenciesTests(unittest.TestCase):
+    def test_hosted_install_and_rootless_parity(self):
+        for job in ("test-behaviour", "test-elastos", "test-capsules"):
+            job_steps = steps(job)
+            install, = [s for s in job_steps if s.startswith("name: install Playwright system libraries\n")]
+            parity, = [s for s in job_steps if s.startswith("name: verify Playwright system library parity\n")]
+            self.assertEqual(field(install, "if"), "runner.environment == 'github-hosted'")
+            self.assertIn("bash scripts/ci-apt-prerequisites.sh", install)
+            self.assertIn("${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}", install)
+            self.assertEqual(field(parity, "if"), "runner.environment == 'github-hosted'")
+            self.assertIn("python3 -I scripts/ci-playwright-deps-check.py", parity)
+            self.assertNotIn("sudo", parity)
+            self.assertLess(job_steps.index(install), job_steps.index(parity))
+            for step in job_steps:
+                self.assertNotRegex(step, r"uses: actions/cache(?:/restore|/save)?@")
+            if job != "test-behaviour":
+                fixture, = [s for s in job_steps if s.startswith("name: install content boundary browser fixture\n" if job == "test-elastos" else "name: install browser layout smoke tools\n")]
+                self.assertIn('RUNNER_ENVIRONMENT: ${{ runner.environment }}', fixture)
+                self.assertIn('if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then', fixture)
+                hosted, other = fixture.split('if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then', 1)[1].split('else', 1)
+                self.assertNotIn('--with-deps', hosted)
+                self.assertIn('--with-deps', other)
+                self.assertIn('chromium webkit', parity)
+                self.assertLess(job_steps.index(install), job_steps.index(fixture))
+                self.assertLess(job_steps.index(fixture), job_steps.index(parity))
+                self.assertLess(job_steps.index(parity), next(i for i, s in enumerate(job_steps) if s.startswith('name: Rust compile cache statistics\n')))
+            else:
+                self.assertIn("PLAYWRIGHT_SYSTEM_DEPS: ${{ runner.environment == 'github-hosted' && 'installed' || '' }}", JOBS[job])
+                self.assertIn('browser/node_modules/.bin/playwright" chromium', parity)
+                self.assertIn('--node "${inputs}/core/node_modules/node/bin/node"', parity)
+                self.assertIn('core/node_modules/playwright-core/cli.js" chromium', parity)
+
+    def test_installed_home_hosted_dependencies(self):
+        for job in ('source-home-linux', 'source-home-linux-arm64', 'update-hop-linux'):
+            with self.subTest(job=job):
+                job_steps = steps(job)
+                guard = "runner.environment == 'github-hosted'"
+                install, = [s for s in job_steps if s.startswith('name: install Playwright system libraries\n')]
+                parity, = [s for s in job_steps if s.startswith('name: verify Playwright system library parity\n')]
+                browser, = [s for s in job_steps if s.startswith('name: prepare installed Home browser\n')]
+                self.assertEqual(field(install, 'if'), guard)
+                self.assertEqual(field(parity, 'if'), guard)
+                self.assertIn('bash scripts/ci-apt-prerequisites.sh', install)
+                if job == 'update-hop-linux':
+                    self.assertIn('CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}', install)
+                else:
+                    self.assertEqual(field(install, 'timeout-minutes'), '13')
+                    self.assertIn('MATRIX_OS: ${{ matrix.os }}', install)
+                    self.assertIn('${CI_PLAYWRIGHT_APT_PACKAGES:?}', install)
+                    self.assertIn('${CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04:?}', install)
+                self.assertIn('RUNNER_ENVIRONMENT: ${{ runner.environment }}', browser)
+                condition = 'if [ "$RUNNER_ENVIRONMENT" = github-hosted ]'
+                self.assertNotIn('MATRIX_OS', browser)
+                hosted, other = browser.split(condition + '; then', 1)[1].split('else', 1)
+                self.assertIn('playwright install chromium --only-shell', hosted)
+                self.assertNotIn('--with-deps', hosted)
+                self.assertIn('playwright install chromium --with-deps --only-shell', other)
+                self.assertIn('python3 -I scripts/ci-playwright-deps-check.py elastos/tools/browser-playwright-engine/node_modules/.bin/playwright chromium', parity)
+                self.assertNotIn('sudo', parity)
+                self.assertLess(job_steps.index(install), job_steps.index(browser) - 1)
+                self.assertGreater(job_steps.index(parity), job_steps.index(browser) + 1)
+        self.assertIn('steps: *source_home_linux_steps', JOBS['source-home-linux-arm64'])
+        self.assertIn('ubuntu-22.04-arm', JOBS['source-home-linux-arm64'])
+        two_home, = [s for s in steps('source-home-linux') if s.startswith('name: installed two-Home Community and direct messages\n')]
+        self.assertIn("PLAYWRIGHT_SYSTEM_DEPS: ${{ runner.environment == 'github-hosted' && 'installed' || '' }}", two_home)
+        journey = (WORKFLOW.parents[2] / 'scripts/ci-installed-journeys.sh').read_text()
+        parity = journey.split('scripts/test-behaviour.sh inputs', 1)[1].split('export NODE_PATH', 1)[0]
+        self.assertIn('if [[ "${PLAYWRIGHT_SYSTEM_DEPS:-}" == installed ]]; then', parity)
+        self.assertIn('python3 -I scripts/ci-playwright-deps-check.py "$inputs/browser/node_modules/.bin/playwright" chromium', parity)
+        self.assertIn('python3 -I scripts/ci-playwright-deps-check.py --node "$inputs/core/node_modules/node/bin/node" "$inputs/core/node_modules/playwright-core/cli.js" chromium', parity)
+
+    def test_installed_home_hosted_os_dispatch(self):
+        def package_list(name):
+            match = re.search(rf"(?m)^  {name}: >-\n((?:    [^\n]+\n)+)", SOURCE)
+            self.assertIsNotNone(match, name)
+            tokens = match[1].split()
+            self.assertEqual(len(tokens), len(set(tokens)))
+            for token in tokens:
+                self.assertRegex(token, r"^[a-z0-9][a-z0-9+.-]*$")
+            return tokens
+
+        current = package_list('CI_PLAYWRIGHT_APT_PACKAGES')
+        jammy = package_list('CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04')
+        # Playwright 1.59.1 ubuntu22.04-arm64 tools + chromium, extracted offline.
+        expected = """
+            fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji
+            fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei libasound2
+            libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 libdbus-1-3
+            libdrm2 libfontconfig1 libfreetype6 libgbm1 libglib2.0-0 libnspr4 libnss3
+            libpango-1.0-0 libwayland-client0 libx11-6 libxcb1 libxcomposite1 libxdamage1
+            libxext6 libxfixes3 libxkbcommon0 libxrandr2 xfonts-cyrillic xfonts-scalable xvfb
+        """.split()
+        self.assertEqual(set(jammy), set(expected))
+        self.assertFalse(any('t64' in package for package in jammy))
+        for job in ('source-home-linux', 'source-home-linux-arm64'):
+            install, = [s for s in steps(job) if s.startswith('name: install Playwright system libraries\n')]
+            shell = textwrap.dedent(install.split('        run: |\n', 1)[1])
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'scripts').mkdir()
+                receipt = root / 'packages'
+                (root / 'scripts/ci-apt-prerequisites.sh').write_text(
+                    '#!/bin/bash\nset -euo pipefail\nprintf "%s\\n" "${CI_APT_PACKAGES:?}" > packages\n')
+                env = {**os.environ,
+                       'CI_PLAYWRIGHT_APT_PACKAGES': ' '.join(current),
+                       'CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04': ' '.join(jammy),
+                       'CI_APT_PACKAGES': 'inherited-job-packages'}
+                for matrix_os, packages in (('ubuntu-24.04', current),
+                                             ('ubuntu-22.04-arm', jammy),
+                                             ('ubuntu-future', None)):
+                    with self.subTest(job=job, matrix_os=matrix_os):
+                        receipt.unlink(missing_ok=True)
+                        result = subprocess.run(['bash', '-euo', 'pipefail', '-c', shell],
+                                                cwd=root, env={**env, 'MATRIX_OS': matrix_os},
+                                                capture_output=True, text=True, timeout=10)
+                        if packages is None:
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn('::error::', result.stdout + result.stderr)
+                            self.assertFalse(receipt.exists())
+                        else:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(receipt.read_text().split(), packages)
+
+    def test_report_parity(self):
+        checker = WORKFLOW.parents[2] / 'scripts/ci-playwright-deps-check.py'
+        passed = 'All system dependencies are installed.'
+        missing = 'Missing system dependencies:\n  liba\n  libb'
+        cases = [
+            (passed, '', 0, True),
+            (missing, '', 1, False),
+            ('', missing, 1, False),
+            (passed, '', 1, False),
+            (passed + '\nextra junk', '', 0, False),
+            ('prefix ' + passed, '', 0, False),
+            ('', '', 0, False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / 'playwright'
+            cli.write_text("#!/usr/bin/env python3\nimport os, sys\nassert sys.argv[1:] == ['install-deps', '--dry-run', 'chromium']\nprint(os.environ['DRY_RUN'])\nprint(os.environ['DRY_ERR'], file=sys.stderr)\nsys.exit(int(os.environ['DRY_STATUS']))\n")
+            cli.chmod(0o755)
+            dpkg = Path(tmp) / 'dpkg-query'
+            dpkg.write_text('#!/bin/sh\necho unexpected-dpkg >&2\nexit 1\n')
+            dpkg.chmod(0o755)
+            for stdout, stderr, status, success in cases:
+                with self.subTest(stdout=stdout, stderr=stderr, status=status):
+                    env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'], DRY_RUN=stdout, DRY_ERR=stderr, DRY_STATUS=str(status))
+                    result = subprocess.run([sys.executable, '-I', str(checker), str(cli), 'chromium'], env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+                    if missing in (stdout, stderr):
+                        self.assertIn('liba', result.stderr)
+                        self.assertIn('libb', result.stderr)
+                    if success:
+                        self.assertIn('all system dependencies installed', result.stdout)
+
+    def test_parity_subprocess_bounds(self):
+        checker = runpy.run_path(str(WORKFLOW.parents[2] / 'scripts/ci-playwright-deps-check.py'))
+        for phase in ('dry-run', 'dpkg'):
+            with self.subTest(phase=phase):
+                calls = []
+                def run(command, **kwargs):
+                    calls.append((command, kwargs))
+                    if phase == 'dpkg' and len(calls) == 1:
+                        return subprocess.CompletedProcess(command, 0, 'apt-get install liba', '')
+                    raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+                with mock.patch.object(sys, 'argv', ['checker', 'playwright', 'chromium']), mock.patch.object(subprocess, 'run', side_effect=run), mock.patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                    self.assertEqual(checker['main'](), 1)
+                self.assertEqual(calls[0][1]['timeout'], 60)
+                self.assertFalse(calls[0][1]['check'])
+                if phase == 'dpkg':
+                    self.assertEqual(calls[1][1]['timeout'], 30)
+                self.assertIn('timed out', stderr.getvalue())
+
+    def test_each_engine_apt_restore_keeps_its_verifier(self):
+        # Keep this job-specific check alongside the existing first-call mutation.
+        for job in ('engine-llama-amd64', 'engine-llama-arm64'):
+            with self.subTest(job=job):
+                changed_job = JOBS[job].replace('run: bash scripts/ci-apt-prerequisites.sh', 'run: true', 1)
+                self.assertNotEqual(changed_job, JOBS[job])
+                with self.assertRaises(AssertionError):
+                    validate_restores_are_verified(SOURCE.replace(JOBS[job], changed_job, 1))
+
+    def test_dry_run_package_parity(self):
+        checker = WORKFLOW.parents[2] / "scripts/ci-playwright-deps-check.py"
+        cases = [
+            ("apt-get update && apt-get install -y liba libb", 0, {}, True),
+            ("sudo -- sh -c 'apt-get update && apt-get install -y libb liba'", 0, {}, True),
+            ('bash -c "apt-get -o A=B install --no-install-recommends -t noble liba; apt-get install libb"', 0, {}, True),
+            ("apt-get install -y liba \\\n libb", 0, {}, True),
+            ("apt-get install liba \\\r\n libb", 0, {}, True),
+            ("apt-get install liba || apt-get install libb", 0, {}, True),
+            ("apt-get install -o A=B liba -t noble libb", 0, {}, True),
+            ("sudo -- sh -c 'bash -c \"apt-get install liba libb\"'", 0, {}, True),
+            ("apt-get install liba; apt-get install", 0, {}, False),
+            ("apt-get install liba\napt-get install libb", 0, {}, True),
+            ("apt-get install liba liba libb", 0, {}, True),
+            ("apt-get install liba libb", 0, {"liba": "install ok installed\ninstall ok installed\n"}, True),
+            ("apt-get install liba libb", 0, {"liba": "deinstall ok config-files\n"}, False),
+            ("apt-get install liba libb", 0, {"liba": "missing"}, False),
+            ("apt-get install liba libb", 0, {"liba": "prefix install ok installed suffix\n"}, False),
+            ("apt-get install liba libb", 0, {"liba": "error-installed"}, False),
+            ("", 0, {}, False),
+            ("apt-get update", 0, {}, False),
+            ("apt-get install -y", 0, {}, False),
+            ("apt-get install liba BAD", 0, {}, False),
+            ("apt-get install liba $(whoami)", 0, {}, False),
+            ("sudo -- sh -c 'unterminated", 0, {}, False),
+            ("apt-get install -o", 0, {}, False),
+            ("apt-get install liba libb", 1, {}, False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli = root / "playwright"
+            cli.write_text("#!/usr/bin/env python3\nimport os, sys\nassert sys.argv[1:] == ['install-deps', '--dry-run', 'chromium', 'webkit']\nprint(os.environ['DRY_RUN'])\nsys.exit(int(os.environ['DRY_STATUS']))\n")
+            dpkg = root / "dpkg-query"
+            dpkg.write_text("#!/usr/bin/env python3\nimport json, os, sys\nassert sys.argv[1:4] == ['-W', '-f=${Status}\\n', '--']\ns = json.loads(os.environ['PKG_STATUS']).get(sys.argv[4], 'install ok installed\\n')\nif s == 'missing': sys.exit(1)\nif s == 'error-installed': print('install ok installed'); sys.exit(1)\nprint(s, end='')\n")
+            node = root / "node"
+            node.write_text('#!/bin/sh\nexec "$@"\n')
+            for f in (cli, dpkg, node):
+                f.chmod(0o755)
+            for output, status, packages, success in cases:
+                for with_node in (False, True):
+                    with self.subTest(output=output, packages=packages, status=status, node=with_node):
+                        env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'], DRY_RUN=output, DRY_STATUS=str(status), PKG_STATUS=json.dumps(packages))
+                        result = subprocess.run([sys.executable, '-I', str(checker), *(['--node', str(node)] if with_node else []), str(cli), 'chromium', 'webkit'], env=env, capture_output=True, text=True)
+                        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+                        if packages and not success:
+                            self.assertIn('liba', result.stderr)
+                        if success:
+                            self.assertIn('2 packages', result.stdout)
+            result = subprocess.run([sys.executable, '-I', str(checker), str(cli)], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_behaviour_inputs_system_deps_matrix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = root / 'inputs'
+            shims = root / 'bin'
+            shims.mkdir()
+            node = shims / 'node'
+            node.write_text("#!/usr/bin/env python3\nimport sys\ns = sys.argv[-1]\nprint('1.60.0' if '/playwright/package.json' in s else '1.59.1' if '/playwright-core/package.json' in s else '24.21.0' if '/node/package.json' in s else '2.23.9')\n")
+            node.chmod(0o755)
+            for relative in ('browser/node_modules/.bin/playwright', 'core/node_modules/node/bin/node'):
+                shim = inputs / relative
+                shim.parent.mkdir(parents=True)
+                shim.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n')
+                shim.chmod(0o755)
+            wallet = inputs / 'walletconnect'
+            wallet.mkdir()
+            shutil.copyfile(WORKFLOW.parents[2] / 'scripts/walletconnect/package-lock.json', wallet / 'package-lock.json')
+            for ci, deps in itertools.product((None, '', 'true'), (None, '', 'installed', 'other')):
+                with self.subTest(ci=ci, deps=deps):
+                    calls = root / 'calls'
+                    calls.write_text('')
+                    env = dict(os.environ, PATH=str(shims) + os.pathsep + os.environ['PATH'], BEHAVIOUR_INPUTS=str(inputs), CALLS=str(calls))
+                    for key, value in (('CI', ci), ('PLAYWRIGHT_SYSTEM_DEPS', deps)):
+                        env.pop(key, None)
+                        if value is not None:
+                            env[key] = value
+                    result = subprocess.run(['bash', 'scripts/test-behaviour.sh', 'inputs'], cwd=WORKFLOW.parents[2], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    commands = calls.read_text().splitlines()
+                    self.assertEqual(len(commands), 2)
+                    self.assertEqual(commands[0], 'install chromium --only-shell' + (' --with-deps' if ci and deps != 'installed' else ''))
+                    self.assertEqual(commands[1], str(inputs / 'core/node_modules/playwright-core/cli.js') + ' install chromium')
+
+
 class ReleasePolicyTests(unittest.TestCase):
     def test_seed_build_and_receipt_share_the_explicit_release_pair(self):
         release = (WORKFLOW.parent / "release-package.yml").read_text()

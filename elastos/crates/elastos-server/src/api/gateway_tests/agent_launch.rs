@@ -597,9 +597,21 @@ async fn guest_is_live(world: &World, agent_id: &str, session_id: &str) -> bool 
     blocked || live_principal(&live(world).await, agent_id) == 1
 }
 
-async fn world() -> World {
-    let home = installed_agent_host(Signed::ByPublisher);
+fn installed_probe() -> crate::installed_release::tests::Fixture {
+    let mut home = installed_agent_host(Signed::ByPublisher);
     install_probe(&home.data);
+    crate::agent_admission::tests::publish_agent_folders(&mut home);
+    home
+}
+
+#[test]
+fn the_installed_agent_probe_has_its_own_signed_record() {
+    let home = installed_probe();
+    crate::agent_admission::verify_agent_host(&home.data, HOST).unwrap();
+}
+
+async fn world() -> World {
+    let home = installed_probe();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

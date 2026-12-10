@@ -80,8 +80,8 @@ observed compiler through `PATH`. The toolchain home is `RUSTUP_HOME` when expor
 default `$HOME/.rustup`, read before Home is replaced; a missing or relative home receives
 `toolchain_home_missing` before anything is created in the work directory.
 Cargo runs with `--locked --offline`; the generated configuration also sets offline mode.
-Its `[build] rustflags` remap the source, Cargo home, Home and compiler sysroot paths to
-`/src`, `/cargo`, `/home` and `/rust` for reproducible output.
+Its `[build] rustflags` remap the source, Cargo home, Home, target, temporary and compiler sysroot paths to
+`/src`, `/cargo`, `/home`, `/target`, `/tmp` and `/rust` for reproducible output.
 Run tests with `python3 -I -B examples/capsule-kit/scripts/build_input_test.py`.
 The tests include dirty-source and compiler refusal plants plus real offline Cargo metadata and two-directory Wasm builds.
 The build test checks identical bytes and absence of work directory paths; it skips only when
@@ -130,3 +130,28 @@ isolation failures and missing Rust or target inputs fail the tests. The runner 
 refuses with `network_isolation_unavailable` when isolation is unavailable; unit tests
 cover this refusal. Linux selection and probe refusal paths also have unit tests; real
 namespace acceptance requires running the suite on Linux.
+
+
+`scripts/release.py` builds a pinned component, packs it, signs its CID with the given
+key file, and verifies the detached claim before publishing a new output directory:
+
+```sh
+python3 -I -B examples/capsule-kit/scripts/release.py spec.json /path/to/repo /path/to/fresh-work wasm32-unknown-unknown /path/to/capsule --key /path/to/key --out /path/to/new-release
+```
+
+The capsule folder supplies `capsule.json` with a relative `.wasm` entrypoint. The command
+stages that manifest and the built Wasm in a private temporary directory; the source
+capsule folder stays unchanged. It checks the Wasm digest and checks that pack and verify
+return the same CID. The bundle tool runs through Cargo with `--locked --offline` and an
+explicit manifest path. The signing tool reads the key at the supplied path.
+
+Success prints the bundle path, CID, and detached claim path on three lines. The output
+folder contains `bundle/` and `claim.json`. An existing output is refused. Each failed
+stage exits 1 with `refused: <stage>_failed: <code>` and removes staged output; usage
+errors exit 2. The caller owns the build work directory and removes it after use.
+
+Run `python3 -I -B examples/capsule-kit/scripts/release_test.py` with Python 3.11+.
+Integration tests use the real offline bundle CLI and a fixture build result. The full
+CLI test also uses the network-isolated build; it skips with a stated reason only when
+an independent host probe finds OS isolation unavailable (as on a Mac inside a nested
+sandbox), and runs on a host Mac and on Linux with network namespaces available. Fixture keys and all test directories are removed after each test.
