@@ -212,12 +212,17 @@ test('method refresh preserves control focus and refreshes when the page returns
   const fakeWindow=new EventTarget(),fakeDocument=new EventTarget();fakeDocument.visibilityState='visible';fakeWindow.top={};
   globalThis.window=fakeWindow;globalThis.document=fakeDocument;
   try {
-    const {watchWalletSigninMethods}=await import('../capsules/home/browser/wallet-signin-methods.mjs');let refreshed=0;
-    watchWalletSigninMethods(()=>{refreshed++;},'https://home.example');
-    fakeWindow.dispatchEvent(new Event('focus'));assert.equal(refreshed,1);
-    fakeDocument.dispatchEvent(new Event('visibilitychange'));assert.equal(refreshed,2);
-    fakeDocument.visibilityState='hidden';fakeDocument.dispatchEvent(new Event('visibilitychange'));assert.equal(refreshed,2);
-    fakeWindow.dispatchEvent(Object.assign(new Event('message'),{source:fakeWindow.top,origin:'https://home.example',data:{type:'home:wallet-signin-changed'}}));assert.equal(refreshed,3);
+    const {watchWalletSigninMethods}=await import('../capsules/home/browser/wallet-signin-methods.mjs');const requests=[];
+    watchWalletSigninMethods(requestId=>requests.push(requestId),'https://home.example');
+    fakeWindow.dispatchEvent(new Event('focus'));assert.equal(requests.length,1);
+    fakeDocument.dispatchEvent(new Event('visibilitychange'));assert.equal(requests.length,2);
+    fakeDocument.visibilityState='hidden';fakeDocument.dispatchEvent(new Event('visibilitychange'));assert.equal(requests.length,2);
+    fakeWindow.dispatchEvent(Object.assign(new Event('message'),{source:fakeWindow.top,origin:'https://home.example',data:{type:'home:wallet-signin-changed'}}));assert.equal(requests.length,3);
+    const data={type:'home:wallet-signin-changed',requestId:'from-home'};
+    fakeWindow.dispatchEvent(Object.assign(new Event('message'),{source:fakeWindow.top,origin:'https://other.example',data}));
+    assert.equal(requests.length,3);
+    fakeWindow.dispatchEvent(Object.assign(new Event('message'),{source:fakeWindow.top,origin:'https://home.example',data}));
+    assert.deepEqual(requests,[undefined,undefined,undefined,'from-home']);
   } finally {globalThis.window=previousWindow;globalThis.document=previousDocument;}
 });
 

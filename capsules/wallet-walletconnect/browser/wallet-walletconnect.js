@@ -137,12 +137,12 @@ root.addEventListener('keydown',event=>{
   else root.querySelector(`[data-action="${result.focus}"]`)?.focus();
 });
 window.addEventListener('pagehide',()=>mounted?.dispose());
-window.addEventListener('focus',()=>{
+window.addEventListener('focus',event=>{
   if (!root.contains(document.activeElement) && rememberedFocus?.key === renderKey) {
     const target=[...root.querySelectorAll('[data-action],[data-focus]')].find(node=>rememberedFocus.action ? node.dataset.action===rememberedFocus.action&&node.dataset.focusKey===rememberedFocus.focusKey : node.dataset.focus===rememberedFocus.outcome);
     target?.focus({preventScroll:true});
   }
-  refreshReturnedWindow();
+  refreshReturnedWindow(event.detail?.requestId);
 });
 window.addEventListener('message',event=>{
   if (event.source !== window.parent || event.origin !== 'null' || event.data?.type !== 'elastos:shell-layout') return;
@@ -221,13 +221,8 @@ async function checkConnection() {
     connectionState=current;
     if (previousPermission !== permissionStatus && !activeRequest) outcome=undefined;
     if (previousPermission !== permissionStatus && permissionStatus === 'granted' && activeRequest?.request_id !== dispatchedRequestId && !hostEffectInFlight) {outcome=undefined;activeRequest=undefined;}
-    const accountsRefreshed = !hostEffectInFlight && await refreshWalletState();
+    if (!hostEffectInFlight) await refreshWalletState();
     draw();
-    if (accountsRefreshed && epoch === actionEpoch && !hostEffectInFlight) {
-      document.dispatchEvent(new CustomEvent("elastos-walletconnect-connection-settled", {
-        detail: linkedAccounts.length,
-      }));
-    }
     if (current.permissionFresh !== false && permissionStatus === 'granted' && pendingEffect && pendingEffect === saved && !hostEffectInFlight) {
       const resume=pendingEffect.run;pendingEffect=undefined;resume();return;
     }
@@ -240,19 +235,38 @@ async function checkConnection() {
     if (connectionReturnPending) {connectionReturnPending=false;checkConnection().catch(()=>{});}
   }
 }
-function refreshReturnedWindow() {
-  refreshWalletState().catch(()=>{});
+function refreshReturnedWindow(requestId) {
+  refreshWalletState(requestId).catch(()=>{});
   if (connectionCheckInFlight) connectionReturnPending=true;
   else checkConnection().catch(()=>{});
 }
-async function refreshWalletState() {
+let requestedWalletRefresh = Promise.resolve();
+function refreshWalletState(requestId) {
+  if (!requestId) return performWalletRefresh();
+  const refresh = requestedWalletRefresh.then(() => performWalletRefresh(requestId));
+  requestedWalletRefresh = refresh.catch(() => {});
+  return refresh;
+}
+async function performWalletRefresh(requestId) {
   if (!frameHomeToken) {launchExpired=true;draw();return;}
-  const revision=++walletStateRevision;
+  let generation, applied = false;
+  try {
+    do {
+      generation = ++walletStateRevision;
+      applied = await loadWalletState(generation);
+    } while (requestId && !applied);
+  } finally {
+    document.dispatchEvent(new CustomEvent("elastos-walletconnect-connection-settled", {
+      detail: { requestId, generation, applied, accounts: linkedAccounts.length },
+    }));
+  }
+}
+async function loadWalletState(revision) {
   const [accountSummary,requestSummary]=await Promise.all([
     fetchJson(`/api/apps/${CONNECTOR_ID}/wallet/accounts`,{headers:shellHeaders()}),
     fetchJson(`/api/apps/${CONNECTOR_ID}/wallet/approvals`,{headers:shellHeaders()}),
   ]);
-  if (revision !== walletStateRevision) return;
+  if (revision !== walletStateRevision) return false;
   linkedAccounts=Array.isArray(accountSummary?.accounts) ? accountSummary.accounts : [];
   requests=(Array.isArray(requestSummary?.approval_requests) ? requestSummary.approval_requests : []).filter(signableRequest).map(row=>({...row,capsule_id:readText(row.capsule_id)}));
   if (selectedId && !requests.some(row=>row.request_id===selectedId)) selectedId=undefined;

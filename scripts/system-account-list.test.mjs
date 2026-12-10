@@ -17,15 +17,18 @@ test("a superseded wallet change cannot settle a newer account refresh", async (
   const events = [];
   const button = {
     busy: false,
+    disabled: false,
     setAttribute() { this.busy = true; },
     removeAttribute() { this.busy = false; },
   };
   const system = runInNewContext(
     functions("async function changeWalletSignin(", "function walletSigninNoticeNode(") +
-    functions("async function refreshAccountList(", "function renderAccounts(") +
+    functions("function refreshAccountList(", "function renderAccounts(") +
     "\n({ changeWalletSignin, refreshAccountList })",
     {
       walletSigninListVersion: 0,
+      requestedAccountRefresh: Promise.resolve(),
+      walletAddButton: button,
       walletSigninEntries: () => [],
       setWalletSigninNotice() {},
       apiHomeToken: "", homeParentOrigin: "",
@@ -39,15 +42,18 @@ test("a superseded wallet change cannot settle a newer account refresh", async (
       walletSigninMethods: { principal_id: "" },
       waitForAccountListRelease: async () => {},
       renderAccounts: () => events.push("render"),
-      document: { querySelector: () => button, dispatchEvent: event => events.push(event.type) },
-      CustomEvent: class { constructor(type) { this.type = type; } },
+      document: { querySelector: () => button, dispatchEvent: event => events.push([event.type, event.detail.requestId, event.detail.generation]) },
+      CustomEvent: class { constructor(type, { detail }) { this.type = type; this.detail = detail; } },
     },
   );
   const change = system.changeWalletSignin("add");
   await firstRead;
   assert.equal(reads.length, 1);
   assert.equal(button.busy, true);
-  const latest = system.refreshAccountList();
+  await system.changeWalletSignin("add");
+  assert.equal(reads.length, 1, "a busy Add refuses another request");
+  const latest = system.refreshAccountList("new-refresh");
+  await Promise.resolve();
   assert.equal(reads.length, 2);
   reads[0]({ passkeys: [] });
   await change;
@@ -55,7 +61,7 @@ test("a superseded wallet change cannot settle a newer account refresh", async (
   assert.deepEqual(events, [], "the newer refresh is still waiting for its data");
   reads[1]({ passkeys: [] });
   await latest;
-  assert.deepEqual(events, ["render", "elastos-system-accounts-settled"]);
+  assert.deepEqual(events, ["render", ["elastos-system-accounts-settled", "new-refresh", 2]]);
 });
 
 for (const recovery of ["capture loss", "detachment after capture failure", "release after capture failure"]) {

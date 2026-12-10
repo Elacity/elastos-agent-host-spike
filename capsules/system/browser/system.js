@@ -41,6 +41,7 @@ const uiSoundsInput = document.querySelector("#ui-sounds");
 const passkeyStatusNode = document.querySelector('[data-field="passkey-status"]');
 const accountListNode = document.querySelector("#account-list");
 let walletSigninListVersion = 0;
+let requestedAccountRefresh = Promise.resolve();
 let walletSigninMethods = {principal_id:"", entries:[], apps_available:false, unavailable:false, paymentUnavailable:false};
 let walletSigninNotice = "";
 let waitForAccountListRelease = async () => {};
@@ -1414,7 +1415,7 @@ function configurePasskeyAccess() {
   }
   if (accountListNode) {
     configureAccountListPresses();
-    watchWalletSigninMethods(() => refreshAccountList().catch(error => showError(error)), homeParentOrigin);
+    watchWalletSigninMethods(requestId => refreshAccountList(requestId).catch(error => showError(error)), homeParentOrigin);
     walletAddButton?.addEventListener("click", () => changeWalletSignin("add"));
     accountListNode.addEventListener("click", onAccountListClick);
   }
@@ -2679,10 +2680,14 @@ function mergePaymentUnknownEntries(previous, incoming) {
 }
 
 async function changeWalletSignin(action, methodId = "") {
+  const button = action === "add" ? walletAddButton : null;
+  if (button?.disabled) return;
   const previousMethods = new Set(walletSigninEntries().map(entry => entry.sign_in?.proof_binding_id).filter(Boolean));
   setWalletSigninNotice("");
-  const button=action==="add"?document.querySelector("#wallet-signin-add"):null;
-  if(button){button.setAttribute("aria-busy","true");}
+  if (button) {
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+  }
   try {
     const result = await requestWalletSigninChange({action, methodId, token:apiHomeToken, origin:homeParentOrigin});
     await refreshAccountList();
@@ -2697,7 +2702,10 @@ async function changeWalletSignin(action, methodId = "") {
     if (["failed", "changed"].includes(result?.status)) showSigninListFailure("Home could not change this wallet.",()=>changeWalletSignin(action,methodId));
   } catch (error) { showSigninListFailure("Home could not change this wallet.",()=>changeWalletSignin(action,methodId)); }
   finally {
-    if (button) button.removeAttribute("aria-busy");
+    if (button) {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+    }
   }
 }
 
@@ -2722,13 +2730,26 @@ function showSigninListFailure(message, retryAction = () => refreshAccountList()
   accountListNode.prepend(error, retry);
 }
 
-async function refreshAccountList() {
+function refreshAccountList(requestId) {
+  if (!requestId) return performAccountRefresh();
+  const refresh = requestedAccountRefresh.then(() => performAccountRefresh(requestId));
+  requestedAccountRefresh = refresh.catch(() => {});
+  return refresh;
+}
+
+async function performAccountRefresh(requestId) {
   if (!accountListNode || !hasShellAccess()) return;
-  const version = ++walletSigninListVersion;
-  await loadAccountList(version);
-  if (version === walletSigninListVersion) {
-    document.dispatchEvent(new CustomEvent("elastos-system-accounts-settled"));
-  }
+  // A named request needs its own render even if a background refresh overtakes it.
+  do {
+    const generation = ++walletSigninListVersion;
+    await loadAccountList(generation);
+    if (generation === walletSigninListVersion) {
+      document.dispatchEvent(new CustomEvent("elastos-system-accounts-settled", {
+        detail: { requestId, generation },
+      }));
+      return;
+    }
+  } while (requestId);
 }
 
 async function loadAccountList(version) {

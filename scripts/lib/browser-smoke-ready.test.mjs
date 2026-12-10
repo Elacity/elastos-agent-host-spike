@@ -77,6 +77,7 @@ function signalDocument() {
     observe() { observers.add(this); }
     disconnect() { observers.delete(this); }
   }
+  const evaluateTimeouts = [];
   let armed;
   const installed = new Promise(resolve => { armed = resolve; });
   document.querySelector = selector => selector === "#ready" ? node : null;
@@ -84,7 +85,8 @@ function signalDocument() {
     locator(selector) {
       assert.equal(selector, ":root");
       return {
-        evaluate(callback, argument) {
+        evaluate(callback, argument, { timeout } = {}) {
+          evaluateTimeouts.push(timeout);
           const evaluate = Function("window", "document", "MutationObserver", "getComputedStyle", "element", "argument",
             `return (${callback})(element, argument)`);
           const result = evaluate(window, document, MutationObserver, () => ({ visibility: "visible" }), {}, argument);
@@ -95,7 +97,7 @@ function signalDocument() {
     },
   };
   return {
-    target, installed, node, observers,
+    target, installed, node, observers, evaluateTimeouts,
     mutate: () => [...observers].forEach(observer => observer.notify()),
     signal: detail => document.dispatchEvent(new CustomEvent("fixture-settled", { detail })),
     navigate: () => { window = {}; },
@@ -161,4 +163,24 @@ test("waitForVisible starts observing before the action and clears its observer"
     /Timed out waiting for fixture feedback/,
   );
   assert.equal(fixture.observers.size, 0);
+});
+
+test("afterBrowserSignal accepts only the action request ID", async () => {
+  const fixture = signalDocument();
+  fixture.node.hidden = false;
+  await assert.rejects(afterBrowserSignal(fixture.target, "fixture-settled", "#ready", () => {
+    fixture.signal({ requestId: "prior", generation: 2 });
+    fixture.signal({ requestId: "concurrent", generation: 4 });
+  }, { requestId: "requested", timeout: 10 }), /Timed out waiting for fixture-settled/);
+  await afterBrowserSignal(fixture.target, "fixture-settled", "#ready", () => {
+    fixture.signal({ requestId: "requested", generation: 3 });
+  }, { requestId: "requested" });
+});
+
+test("the timeout result has more RPC time than the in-page deadline", async () => {
+  const fixture = signalDocument();
+  const timeout = 10;
+  await assert.rejects(afterBrowserSignal(fixture.target, "fixture-settled", "#ready", () => {}, { timeout }),
+    /Timed out waiting for fixture-settled/);
+  assert.ok(fixture.evaluateTimeouts[1] > timeout);
 });

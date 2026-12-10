@@ -50,7 +50,7 @@ export function waitForVisible(anchor, selector, label, act, { text, timeout = R
 }
 
 let nextSignalId = 0;
-async function browserSignal(root, eventName, selector, act, timeout, label, { text, detail } = {}) {
+async function browserSignal(root, eventName, selector, act, timeout, label, { text, detail, requestId } = {}) {
   const id = ++nextSignalId;
   try {
     await root.evaluate((anchor, options) => {
@@ -68,7 +68,13 @@ async function browserSignal(root, eventName, selector, act, timeout, label, { t
             (options.text === undefined || node.textContent === options.text));
         };
         const onEvent = event => {
-          if ((options.detail === undefined || event.detail === options.detail) && ready()) finish("ready");
+          const matchesDetail = options.detail === undefined ||
+            (typeof options.detail === "object" && options.detail !== null
+              ? Object.entries(options.detail).every(([key, value]) => event.detail?.[key] === value)
+              : event.detail === options.detail);
+          if (matchesDetail && (options.requestId === undefined || event.detail?.requestId === options.requestId) && ready()) {
+            finish("ready");
+          }
         };
         const timer = setTimeout(() => finish("timeout"), options.timeout);
         finish = status => {
@@ -94,10 +100,10 @@ async function browserSignal(root, eventName, selector, act, timeout, label, { t
         }
       });
       signals.set(options.id, { result, finish });
-    }, { id, eventName, selector, text, detail, next: Boolean(act), timeout }, { timeout });
+    }, { id, eventName, selector, text, detail, requestId, next: Boolean(act), timeout }, { timeout });
     if (act) await act();
     const result = await root.evaluate((_root, id) =>
-      window.__browserSmokeSignals?.get(id)?.result, id, { timeout });
+      window.__browserSmokeSignals?.get(id)?.result, id, { timeout: timeout + 1000 });
     if (result === "timeout") throw new Error(`Timed out waiting for ${label}`);
     if (result !== "ready") throw new Error(`Lost readiness signal ${label} before it settled`);
   } finally {
@@ -113,6 +119,6 @@ export function waitForBrowserSignal(target, eventName, selector, { timeout = RE
   return browserSignal(target.locator(":root"), eventName, selector, null, timeout, eventName);
 }
 
-export function afterBrowserSignal(target, eventName, selector, act, { timeout = READY_TIMEOUT, detail } = {}) {
-  return browserSignal(target.locator(":root"), eventName, selector, act, timeout, eventName, { detail });
+export function afterBrowserSignal(target, eventName, selector, act, { timeout = READY_TIMEOUT, detail, requestId } = {}) {
+  return browserSignal(target.locator(":root"), eventName, selector, act, timeout, eventName, { detail, requestId });
 }

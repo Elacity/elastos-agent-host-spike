@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {observeWindowErrors,walletWindowLifetime} from './lib/walletconnect-phone-window-fixture.mjs';
@@ -20,10 +21,15 @@ async function setup(t,engine,mutation){
  r.reopen=async()=>{await settle(r.frame);await page.goto(fixture.origin);r.frame=page.frames().find(f=>f.url().includes('/apps/wallet-walletconnect/'));await r.frame.locator('main').waitFor();};
  r.state=name=>r.frame.locator(`main[data-state="${name}"]`).waitFor({timeout:20000});
  r.click=name=>r.frame.getByRole('button',{name,exact:true}).click();
- r.refresh=()=>r.frame.evaluate(()=>window.dispatchEvent(new Event('focus')));
+ r.refresh=(detail={applied:true})=>{
+  const requestId=randomUUID();
+  return afterBrowserSignal(r.frame,'elastos-walletconnect-connection-settled',null,
+   ()=>r.frame.evaluate(requestId=>window.dispatchEvent(new CustomEvent('focus',{detail:{requestId}})),requestId),
+   {requestId,detail});
+ };
  r.link=async()=>{await r.state('internet-ready');await r.click('Connect wallet');await r.state('qr-shown');await r.click('Copy link');await r.frame.getByText('Link copied.',{exact:true}).waitFor();await peer.pair(await page.evaluate(()=>window.copied));await r.state('linked');};
  r.request=(id,extra={})=>fixture.state.approvals.push({request_id:id,status:'pending',address:peer.address,chain_namespace:'eip155:8453',intent:'browser_personal_sign',proof_type:'siwe',connector_id:'wallet-walletconnect',capsule_id:'browser',requesting_origin:'https://example.test',reason:'Fix 1 '+id,expires_at:Math.floor(Date.now()/1000)+900,...extra});
- r.choose=async id=>{const read=page.waitForResponse(response=>response.url().endsWith('/wallet/approvals'));await r.refresh();await (await read).finished();await r.click('View requests');await r.frame.locator(`[data-focus-key="select-request:${id}"]`).click();};
+ r.choose=async id=>{await r.refresh();await r.click('View requests');await r.frame.locator(`[data-focus-key="select-request:${id}"]`).click();};
  await r.reopen();return r;
 }
 for(const engine of ['chromium','webkit']){
@@ -56,7 +62,7 @@ for(const engine of ['chromium','webkit']){
   const r=await setup(t,engine);await r.state('internet-ready');assert.equal(await r.frame.locator('main > header.connection-heading').count(),0,'first screen has no visible heading');await r.link();assert.equal(await r.frame.locator('main > header.connection-heading').count(),0,'linked screen has no visible heading');assert.equal(await r.frame.locator('h1.connection-sr-only').innerText(),'WalletConnect');assert.match(await r.frame.locator('.connection-account').innerText(),/Scripted wallet/);
   const extra='0x'+'56'.repeat(20);
   r.fixture.state.accounts.push({address:extra,chain_namespace:'eip155:1',connector_id:'wallet-walletconnect',proof_type:'siwe'});
-  await afterBrowserSignal(r.frame,'elastos-walletconnect-connection-settled','main[data-state="linked"]',r.refresh,{detail:2});
+  await r.refresh({applied:true,accounts:2});
   // Poll for the linked screen, then take all facts from the same render.
   // A background redraw between independent locator reads can change the screen.
   const snapshot=await r.frame.waitForFunction(()=>{
