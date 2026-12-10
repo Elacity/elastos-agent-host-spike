@@ -5320,6 +5320,7 @@ const ENGINE_NOT_LIVE: &str = "engine-not-live";
 /// engines ([`stop_run_engines`]), joins the thread, and only then fails.
 fn cancel_once_live<T, F, C>(
     mut setup: impl FnMut(u32) -> (PathBuf, CancelHandle, F, C),
+    mut probe: impl FnMut(&Path) -> Result<Vec<String>, String>,
 ) -> (T, Duration, C)
 where
     T: Send + std::fmt::Debug + 'static,
@@ -5332,7 +5333,7 @@ where
         let runner = std::thread::spawn(move || (call(), Instant::now()));
         let deadline = Instant::now() + LIVE_WAIT;
         let saw_live = loop {
-            match live_processes(work_root) {
+            match probe(work_root) {
                 Ok(pids) if !pids.is_empty() && !runner.is_finished() => break true,
                 Ok(_) if runner.is_finished() => break false,
                 Ok(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
@@ -5394,6 +5395,97 @@ where
     }
 }
 
+#[test]
+fn cancel_once_live_retries_quiet_finish_with_fresh_fixture() {
+    let tmp = TempDir::new("run45-retry");
+    let root = canonical(&tmp);
+    let mut attempts = Vec::new();
+    let mut live_probe_ran = false;
+
+    let (answer, after_cancel, fixture) = cancel_once_live(
+        |attempt| {
+            assert!(attempt < 2, "unexpected extra attempt {attempt}");
+            let work = work_root(&root, &format!("attempt-{attempt}"));
+            let control = RunControl::new(CANCEL_TEST_BUDGET);
+            let handle = control.cancel_handle();
+            attempts.push((attempt, work.clone(), control.clone()));
+
+            let call = move || {
+                if attempt == 0 {
+                    return "quiet answer";
+                }
+                // Model a live run that answers only when its own handle fires.
+                let deadline = Instant::now() + LIVE_WAIT + CANCEL_ANSWER;
+                while !control.is_cancelled() {
+                    assert!(Instant::now() < deadline, "live attempt was not cancelled");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                "live answer"
+            };
+            (work.clone(), handle, call, work)
+        },
+        |work| match work.file_name().and_then(|name| name.to_str()) {
+            Some("attempt-0") => Ok(vec![]),
+            Some("attempt-1") => {
+                live_probe_ran = true;
+                Ok(vec!["stand-in pid".to_owned()])
+            }
+            other => Err(format!("unexpected work root: {other:?}")),
+        },
+    );
+
+    let [(first, quiet, quiet_control), (second, live, live_control)] = attempts.as_slice() else {
+        panic!("expected two attempts, got {}", attempts.len());
+    };
+    assert_eq!((*first, *second), (0, 1));
+    assert_ne!(quiet, live);
+    assert_eq!(&fixture, live, "return the live attempt's fixture");
+    assert!(!quiet_control.is_cancelled(), "quiet attempt was cancelled");
+    assert!(
+        live_control.is_cancelled(),
+        "live attempt was not cancelled"
+    );
+    assert!(live_probe_ran, "live attempt was not probed");
+    assert_eq!(answer, "live answer");
+    assert!(after_cancel < CANCEL_ANSWER);
+}
+
+#[test]
+fn cancel_once_live_stops_after_four_quiet_finishes_without_cancelling() {
+    let tmp = TempDir::new("run45-quiet-limit");
+    let root = canonical(&tmp);
+    let mut attempts = Vec::new();
+
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cancel_once_live(
+            |attempt| {
+                assert!(attempt < 4, "unexpected extra attempt {attempt}");
+                let work = work_root(&root, &format!("attempt-{attempt}"));
+                let control = RunControl::new(CANCEL_TEST_BUDGET);
+                let handle = control.cancel_handle();
+                attempts.push((attempt, control));
+                (work, handle, move || attempt, ())
+            },
+            |_| Ok(vec![]),
+        )
+    }))
+    .expect_err("four quiet finishes must fail");
+    assert_eq!(
+        failure.downcast_ref::<String>().map(String::as_str),
+        Some(
+            "engine-not-live: the run finished 4 times with no live engine process, \
+             so cancel() was not called; last answer: 3"
+        )
+    );
+    assert_eq!(
+        attempts
+            .iter()
+            .map(|(attempt, control)| (*attempt, control.is_cancelled()))
+            .collect::<Vec<_>>(),
+        [(0, false), (1, false), (2, false), (3, false)]
+    );
+}
+
 /// Task 045: `refusal` is `Cancelled` for `engine_kind` at `program`, with its
 /// exact text.
 fn assert_cancelled(refusal: &Refusal, engine_kind: Engine, program: &Path) {
@@ -5440,15 +5532,18 @@ fn cancelled_run_settles_as_cancelled_and_leaves_nothing_on_both_engines() {
     let (_, value) = verified_bundle(&root, "bundle", &digest_module(LOOP_BODY));
 
     for (engine_kind, program) in ENGINES.into_iter().zip(programs) {
-        let (result, after_cancel, work) = cancel_once_live(|attempt| {
-            let work = work_root(&root, &format!("work-{engine_kind}-{attempt}"));
-            let control = RunControl::new(CANCEL_TEST_BUDGET);
-            let handle = control.cancel_handle();
-            // The verified bundle and engine path are read-only inputs.
-            let (value, program, run_work) = (value.clone(), program.clone(), work.clone());
-            let call = move || run_engine(&value, engine_kind, &program, &run_work, &control);
-            (work.clone(), handle, call, work)
-        });
+        let (result, after_cancel, work) = cancel_once_live(
+            |attempt| {
+                let work = work_root(&root, &format!("work-{engine_kind}-{attempt}"));
+                let control = RunControl::new(CANCEL_TEST_BUDGET);
+                let handle = control.cancel_handle();
+                // The verified bundle and engine path are read-only inputs.
+                let (value, program, run_work) = (value.clone(), program.clone(), work.clone());
+                let call = move || run_engine(&value, engine_kind, &program, &run_work, &control);
+                (work.clone(), handle, call, work)
+            },
+            live_processes,
+        );
         let refusal = refused(result);
         assert_cancelled(&refusal, engine_kind, &program);
         assert!(
@@ -5539,29 +5634,33 @@ fn run_cancelled_during_wasmtime_never_starts_wasmer() {
     let root = canonical(&tmp);
     // Each attempt owns its counters, markers, scratch root and control.
     // Check only the fixture returned with the live-cancel answer.
-    let (result, after_cancel, (engines, wasmtime, wasmer, work)) = cancel_once_live(|attempt| {
-        let attempt_root = work_root(&root, &format!("attempt-{attempt}"));
-        let signed = signed_fixture();
-        let engines = work_root(&attempt_root, "engines");
-        let wasmtime = marked(&engines, "wasmtime", SLEEP_AS_MODULE);
-        let wasmer = counting(&engines, "wasmer");
-        let work = work_root(&attempt_root, "work");
-        let control = RunControl::new(CANCEL_TEST_BUDGET);
-        let handle = control.cancel_handle();
-        let (run_wasmtime, run_wasmer, run_work) = (wasmtime.clone(), wasmer.clone(), work.clone());
-        let call = move || {
-            run(&RunInput {
-                control: &control,
-                ..input(&signed, &run_wasmtime, &run_wasmer, &run_work)
-            })
-        };
-        (
-            work.clone(),
-            handle,
-            call,
-            (engines, wasmtime, wasmer, work),
-        )
-    });
+    let (result, after_cancel, (engines, wasmtime, wasmer, work)) = cancel_once_live(
+        |attempt| {
+            let attempt_root = work_root(&root, &format!("attempt-{attempt}"));
+            let signed = signed_fixture();
+            let engines = work_root(&attempt_root, "engines");
+            let wasmtime = marked(&engines, "wasmtime", SLEEP_AS_MODULE);
+            let wasmer = counting(&engines, "wasmer");
+            let work = work_root(&attempt_root, "work");
+            let control = RunControl::new(CANCEL_TEST_BUDGET);
+            let handle = control.cancel_handle();
+            let (run_wasmtime, run_wasmer, run_work) =
+                (wasmtime.clone(), wasmer.clone(), work.clone());
+            let call = move || {
+                run(&RunInput {
+                    control: &control,
+                    ..input(&signed, &run_wasmtime, &run_wasmer, &run_work)
+                })
+            };
+            (
+                work.clone(),
+                handle,
+                call,
+                (engines, wasmtime, wasmer, work),
+            )
+        },
+        live_processes,
+    );
     let refusal = match two_refused(result) {
         TwoEngineRefusal::Engine(refusal) => refusal,
         other => panic!("not an engine refusal: {other}"),
