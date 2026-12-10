@@ -6,16 +6,18 @@ import {createHash} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {requireProductSmokePlaywright} from './product-smoke-browser.mjs';
 import {signinFixture,installSigninProviders,sampleMethod,evmAddress,bitcoinAddress,walletconnectAddress} from './lib/wallet-signin-fixture.mjs';
+import {afterBrowserSignal,waitForBrowserSignal} from './lib/browser-smoke-ready.mjs';
 const output=process.env.SIGNIN_SCREENSHOT_DIR;
 if(!output)throw new Error('Set SIGNIN_SCREENSHOT_DIR to the screens evidence directory.');
 await mkdir(output,{recursive:true});
 const playwright=requireProductSmokePlaywright(),pictures=[],checks=[],browserVersions={};let passed=false;
 const widths=process.env.SIGNIN_WIDTH?[Number(process.env.SIGNIN_WIDTH)]:[1280,390];
 const themes=process.env.SIGNIN_THEME?[process.env.SIGNIN_THEME]:['light','dark'];
-// System marks Add busy (aria-busy) from the press until its account list is
-// redrawn, and renderAccounts moves the button into the wallets list. A click
-// before then can land on a button being moved and never reach Home.
+// System marks Add busy until the account list is redrawn, then publishes
+// elastos-system-accounts-settled. renderAccounts moves the button into the
+// wallets list. Add is used only after that signal says it is in the list and idle.
 const ADD_READY='#account-list .system-signin-wallets #wallet-signin-add:not([aria-busy])';
+const ACCOUNTS_SETTLED='elastos-system-accounts-settled';
 async function exercise(engine,width,theme) {
   const fixture=await signinFixture(),browser=await playwright[engine].launch({headless:true});fixture.state.theme=theme;
   browserVersions[engine]=browser.version();
@@ -74,7 +76,7 @@ async function exercise(engine,width,theme) {
   const release=()=>page.evaluate(()=>{const jobs=window.walletFixture.pending.splice(0);for(const job of jobs)job.resolve(job.result);});
   const option=kind=>dialog().locator('.connection-option').filter({hasText:kind});
   async function startSignin(kind) {await page.getByRole('button',{name:'Sign in',exact:true}).click();await state('options');await option(kind).click();}
-  async function apps() {await page.evaluate(()=>window.showFixtureApps());const system=page.frameLocator('iframe[title=system]');await system.locator(ADD_READY).waitFor();return system;}
+  async function apps() {await page.evaluate(()=>window.showFixtureApps());const system=page.frameLocator('iframe[title=system]');await waitForBrowserSignal(system,ACCOUNTS_SETTLED,ADD_READY);return system;}
   async function refreshSystem() {await page.locator('iframe[title=system]').evaluate(f=>f.contentWindow.postMessage({type:'home:wallet-signin-changed'},'*'));}
   try {
     await home();await capture('01-sign-in');
@@ -142,7 +144,7 @@ async function exercise(engine,width,theme) {
     const signAdd=()=>chooser.getByRole('button',{name:'Sign message',exact:true}).click();
     const approveAdd=()=>chooser.getByRole('button',{name:'Approve with passkey',exact:true}).click();
     const addDone=()=>wallet.locator('.signin-dialog[data-state]').waitFor({state:'detached'});
-    const startAdd=async()=>{await page.locator('#show-system').evaluate(el=>el.click());await system.locator(ADD_READY).waitFor();await system.getByRole('button',{name:'Add wallet',exact:true}).click();await addState('options');};
+    const startAdd=async()=>{await afterBrowserSignal(system,ACCOUNTS_SETTLED,ADD_READY,()=>page.locator('#show-system').evaluate(el=>el.click()));await system.getByRole('button',{name:'Add wallet',exact:true}).click();await addState('options');};
     const cancelAdd=async()=>{await wallet.getByRole('button',{name:'Cancel',exact:true}).click();await addDone();await page.locator('iframe[title=system]').waitFor({state:'visible'});};
     await startAdd();await capture('08-wallet-chooser');
     assert.equal(await chooser.locator('.connection-option').count(),3);assert.equal(await dialog().count(),1);

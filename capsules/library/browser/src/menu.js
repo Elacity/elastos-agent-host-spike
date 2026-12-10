@@ -114,8 +114,14 @@ export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) 
         if (button.disabled || !runnable) return;
         const targetsVisible = allVisible(targetUris);
         hideMenu();
-        if (!targetsVisible) return;
-        Promise.resolve(action()).catch(showError);
+        const settle = () => {
+          document.dispatchEvent(new CustomEvent("elastos-library-menu-settled"));
+        };
+        if (!targetsVisible) {
+          settle();
+          return;
+        }
+        Promise.resolve(action()).catch(showError).finally(settle);
       });
       wrapper.appendChild(button);
       if (children.length) {

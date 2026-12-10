@@ -269,6 +269,7 @@ struct BrowserOpenJobRecord {
     browser_instance: Option<String>,
     intent_hash: String,
     state: BrowserOpenJobState,
+    state_tx: tokio::sync::watch::Sender<BrowserOpenJobState>,
     instance_release_proven: bool,
     retains_browser_instance: bool,
     updated_at: Instant,
@@ -865,6 +866,7 @@ pub(in crate::api::gateway) async fn create_browser_open_job(
     }
     let id = registry.next_job_id();
     let now = Instant::now();
+    let (state_tx, _state_rx) = tokio::sync::watch::channel(BrowserOpenJobState::Pending);
     registry.jobs.insert(
         id.clone(),
         BrowserOpenJobRecord {
@@ -874,6 +876,7 @@ pub(in crate::api::gateway) async fn create_browser_open_job(
             browser_instance: browser_instance.map(str::to_string),
             intent_hash: intent_hash.to_string(),
             state: BrowserOpenJobState::Pending,
+            state_tx,
             instance_release_proven: false,
             retains_browser_instance: browser_instance.is_some(),
             updated_at: now,
@@ -918,13 +921,7 @@ pub(in crate::api::gateway) async fn browser_open_job_for_owner(
         (job.scope == scope
             && job.principal_id == principal_id
             && job.owner_launch_id == owner_launch_id)
-            .then(|| match &job.state {
-                BrowserOpenJobState::Pending => BrowserOpenJobSnapshot::Pending,
-                BrowserOpenJobState::Completed(result) => {
-                    BrowserOpenJobSnapshot::Completed(result.clone())
-                }
-                BrowserOpenJobState::Failed(error) => BrowserOpenJobSnapshot::Failed(error.clone()),
-            })
+            .then(|| browser_open_job_snapshot(&job.state))
     })
 }
 
@@ -973,8 +970,49 @@ async fn update_browser_open_job(handle: &BrowserOpenJobHandle, state: BrowserOp
             job.retains_browser_instance = job.browser_instance.is_some()
                 && !job.instance_release_proven
                 && state.coalesces_open();
-            job.state = state;
+            job.state = state.clone();
             job.updated_at = Instant::now();
+            let _ = job.state_tx.send_replace(state);
+        }
+    }
+}
+
+fn browser_open_job_snapshot(state: &BrowserOpenJobState) -> BrowserOpenJobSnapshot {
+    match state {
+        BrowserOpenJobState::Pending => BrowserOpenJobSnapshot::Pending,
+        BrowserOpenJobState::Completed(result) => BrowserOpenJobSnapshot::Completed(result.clone()),
+        BrowserOpenJobState::Failed(error) => BrowserOpenJobSnapshot::Failed(error.clone()),
+    }
+}
+
+#[cfg(test)]
+pub(in crate::api::gateway) async fn wait_for_browser_open_job_for_owner(
+    data_dir: &Path,
+    open_id: &str,
+    principal_id: &str,
+    owner_launch_id: &str,
+) -> Option<BrowserOpenJobSnapshot> {
+    let mut receiver = {
+        let scope = browser_session_scope(data_dir);
+        let registry = BROWSER_OPEN_JOB_REGISTRY.get_or_init(Default::default);
+        let mut registry = registry.lock().await;
+        registry.purge_expired(Instant::now());
+        let job = registry.jobs.get(open_id)?;
+        if job.scope != scope
+            || job.principal_id != principal_id
+            || job.owner_launch_id != owner_launch_id
+        {
+            return None;
+        }
+        job.state_tx.subscribe()
+    };
+    loop {
+        let snapshot = browser_open_job_snapshot(&receiver.borrow());
+        if !matches!(snapshot, BrowserOpenJobSnapshot::Pending) {
+            return Some(snapshot);
+        }
+        if receiver.changed().await.is_err() {
+            return None;
         }
     }
 }

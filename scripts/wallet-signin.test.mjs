@@ -190,7 +190,9 @@ test('a changed Home authority retires pending System method requests',async()=>
   let authority='home-one',release;
   const data={type:'home:wallet-signin-request',requestId:'retired',homeToken:'wallet-launch',action:'remove',methodId:method.proof_binding_id};
   handleWalletSigninRequest({source,data},context,{authorityToken:()=>authority,api:path=>path.endsWith('/passkeys')?Promise.resolve({passkeys:[]}):new Promise(resolve=>{release=resolve;}),manage:()=>{throw new Error('retired Home cannot start approval');},current:()=>true,changed(){}});
-  authority='home-two';release({principal_id:'principal:alex',methods:[method]});await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(replies,[]);
+  authority='home-two';release({principal_id:'principal:alex',methods:[method]});await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(replies,[{type:'home:wallet-signin-result',requestId:'retired',result:{status:'changed'}}]);
+  assert.equal(JSON.stringify(replies).includes('methods'),false);
 });
 
 test('signed-out sign-in ignores method-change approval notices',async()=>{

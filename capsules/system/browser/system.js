@@ -1430,30 +1430,81 @@ function configureAccountListPresses() {
     releasePending = true;
     setTimeout(() => {
       releasePending = false; cancelClick = false;
+      dropStalePresses();
       if (pointers.size || keys.size) return;
       for (const resolve of waiters) resolve();
       waiters.clear();
     }, 0);
   }
-  waitForAccountListRelease = () => pointers.size || keys.size || releasePending
-    ? new Promise(resolve => waiters.add(resolve)) : Promise.resolve();
+  function releasePointer(id, event) {
+    const press = pointers.get(id);
+    if (!press) return;
+    if (event?.type === "pointerup") {
+      cancelClick = !press.control.contains(document.elementFromPoint(event.clientX, event.clientY));
+    }
+    press.stop?.();
+    pointers.delete(id);
+    finishPress();
+  }
+  function dropStalePresses() {
+    const stale = [];
+    for (const [id, press] of pointers) {
+      const disconnected = !press.control.isConnected;
+      const captureLost = !disconnected && press.captured && !press.control.hasPointerCapture(id);
+      if (disconnected || captureLost) stale.push(id);
+    }
+    for (const id of stale) releasePointer(id);
+  }
+  function watchPress(id, control) {
+    const release = (event) => {
+      if (event.pointerId !== id) return;
+      releasePointer(id, event);
+    };
+    control.addEventListener("pointerup", release, true);
+    control.addEventListener("pointercancel", release, true);
+    control.addEventListener("lostpointercapture", release, true);
+    const root = control.closest("#account-list") || control.parentElement;
+    const observer = root ? new MutationObserver(() => {
+      if (!control.isConnected) releasePointer(id);
+    }) : null;
+    observer?.observe(root, { childList: true, subtree: true });
+    return () => {
+      control.removeEventListener("pointerup", release, true);
+      control.removeEventListener("pointercancel", release, true);
+      control.removeEventListener("lostpointercapture", release, true);
+      observer?.disconnect();
+    };
+  }
+  waitForAccountListRelease = () => {
+    dropStalePresses();
+    return pointers.size || keys.size || releasePending
+      ? new Promise(resolve => waiters.add(resolve)) : Promise.resolve();
+  };
   accountControls.addEventListener('pointerdown', event => {
     const control = event.target.closest('button, a') || event.target;
-    pointers.set(event.pointerId, control);
-    control.setPointerCapture(event.pointerId);
+    const press = { control, captured: false, stop: () => {} };
+    press.stop = watchPress(event.pointerId, control);
+    pointers.set(event.pointerId, press);
+    try {
+      control.setPointerCapture(event.pointerId);
+      press.captured = true;
+    } catch {
+      press.captured = false;
+    }
   }, true);
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) document.addEventListener(type, event => {
-    const control = pointers.get(event.pointerId);
-    if (!control) return;
-    if (type === 'pointerup') cancelClick = !control.contains(document.elementFromPoint(event.clientX, event.clientY));
-    pointers.delete(event.pointerId); finishPress();
+    releasePointer(event.pointerId, event);
   }, true);
   accountControls.addEventListener('click', event => {
     if (cancelClick && event.detail) {event.preventDefault(); event.stopImmediatePropagation();}
   }, true);
   accountControls.addEventListener('keydown', event => {if (event.key === ' ' || event.key === 'Enter') keys.add(event.key);}, true);
   document.addEventListener('keyup', event => {if (keys.delete(event.key)) finishPress();}, true);
-  window.addEventListener('blur', () => {pointers.clear(); keys.clear(); finishPress();});
+  window.addEventListener('blur', () => {
+    for (const id of [...pointers.keys()]) releasePointer(id);
+    keys.clear();
+    finishPress();
+  });
   accountControls.addEventListener('focusout', event => {
     if (keys.size && !accountControls.contains(event.relatedTarget)) {keys.clear(); finishPress();}
   });
@@ -2644,7 +2695,10 @@ async function changeWalletSignin(action, methodId = "") {
     if(result?.status === "busy") showSigninListFailure("Finish the open wallet request before you start another change.",()=>changeWalletSignin(action,methodId));
     if (["failed", "changed"].includes(result?.status)) showSigninListFailure("Home could not change this wallet.",()=>changeWalletSignin(action,methodId));
   } catch (error) { showSigninListFailure("Home could not change this wallet.",()=>changeWalletSignin(action,methodId)); }
-  finally {if(button){button.removeAttribute("aria-busy");}}
+  finally {
+    if (button) button.removeAttribute("aria-busy");
+    publishAccountListSettled();
+  }
 }
 
 function walletSigninNoticeNode() {
@@ -2742,6 +2796,10 @@ async function refreshAccountList() {
   }
 }
 
+function publishAccountListSettled() {
+  document.dispatchEvent(new CustomEvent("elastos-system-accounts-settled"));
+}
+
 function renderAccounts(accounts) {
   if (!accountListNode) {
     return;
@@ -2755,6 +2813,7 @@ function renderAccounts(accounts) {
     empty.className = "account-empty";
     empty.textContent = "No accounts yet";
     accountListNode.append(empty);
+    publishAccountListSettled();
     return;
   }
   // Roles belong to accounts; one account may have several passkeys.
@@ -2818,6 +2877,7 @@ function renderAccounts(accounts) {
   }
   if (focusedPasskey) [...accountListNode.querySelectorAll('[data-passkey-revoke]')]
     .find(control => control.dataset.passkeyRevoke === focusedPasskey)?.focus({preventScroll:true});
+  publishAccountListSettled();
 }
 
 function accountRow(passkey, listState = {}) {
@@ -4063,6 +4123,7 @@ function setAccessPolicy(access) {
   if (passkeyAddButton) {
     passkeyAddButton.hidden = !hasShellAccess() || currentAccess.role !== "admin";
   }
+  publishAccountListSettled();
 }
 
 function setGuestRegistrationControlState() {

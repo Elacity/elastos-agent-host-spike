@@ -1,6 +1,9 @@
 #![cfg(unix)]
 
 use super::*;
+use crate::api::gateway::gateway_browser::{
+    wait_for_browser_open_job_for_owner, BrowserOpenJobSnapshot,
+};
 
 #[tokio::test]
 async fn browser_internet_first_open_requires_owner_grant() {
@@ -2732,31 +2735,36 @@ async fn test_browser_open_job_and_page_routes_require_exact_verified_launch_own
         .unwrap();
     assert_eq!(foreign_poll.status(), StatusCode::NOT_FOUND);
 
-    let mut completed = None;
-    for _ in 0..20 {
-        let status = app
-            .clone()
-            .oneshot(
-                test_browser_request("localhost:61180", "null")
-                    .uri(format!("/api/apps/browser/open/{open_id}"))
-                    .header("x-elastos-home-token", owner_token.clone())
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let body = axum::body::to_bytes(status.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        if payload["status"] == "completed" {
-            completed = Some(payload);
-            break;
-        }
-        assert_eq!(payload["status"], "pending");
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let completed = completed.expect("owner Browser open should complete");
+    let owner_authority =
+        runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &owner_token);
+    let settled = wait_for_browser_open_job_for_owner(
+        dir.path(),
+        open_id,
+        owner_authority.verified_context().principal_id(),
+        owner_authority.verified_context().launch_id(),
+    )
+    .await;
+    assert!(
+        matches!(settled, Some(BrowserOpenJobSnapshot::Completed(_))),
+        "owner Browser open should complete"
+    );
+
+    let status = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri(format!("/api/apps/browser/open/{open_id}"))
+                .header("x-elastos-home-token", owner_token.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(status.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let completed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(completed["status"], "completed");
     let page_id = completed["result"]["engine_page"]["page_id"]
         .as_str()
         .unwrap();
