@@ -73,6 +73,26 @@ fn managed_runtime_trust_root() -> &'static str {
 fn columns() -> Vec<TrustColumn> {
     let mut listed = vec![
         TrustColumn {
+            file: "elastos-provider-fence/src/stdio/linux.rs",
+            function: "build",
+            call: "command",
+            class: "n/a",
+            trust_root: "bridge-prepared-executable",
+            verified_when: "at-every-start",
+            evidence: ["Command", "::new(executable)"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-provider-fence/src/stdio/macos.rs",
+            function: "build",
+            call: "command",
+            class: "os-tool",
+            trust_root: "fixed-os-tool",
+            verified_when: "fixed-absolute-path",
+            evidence: r#"Path::new("/usr/bin/sandbox-exec")"#.into(),
+            os_path: "/usr/bin/sandbox-exec",
+        },
+        TrustColumn {
             file: "elastos-server/src/provider_install.rs",
             function: "start_approved_provider_bundle",
             call: concat!("ProviderBridge::spawn", "_confined"),
@@ -2047,11 +2067,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     // one invoking rustc for the sysroot used in path remapping.
     // Total: 131 + 2 = 133; none, never, other, and to_gate each gain two on both OSes.
     // Net's stdio-only route now has its own checksum-at-start row.
-    assert_eq!(columns.len(), 135);
-    assert_eq!(roots.get("fixed-os-tool"), Some(&5));
-    assert_eq!(times.get("fixed-absolute-path"), Some(&5));
-    assert_eq!(classes.get("n/a"), Some(&66));
-    assert_eq!(classes.get("os-tool"), Some(&7));
+    assert_eq!(columns.len(), 137);
+    assert_eq!(roots.get("fixed-os-tool"), Some(&6));
+    assert_eq!(times.get("fixed-absolute-path"), Some(&6));
+    assert_eq!(classes.get("n/a"), Some(&67));
+    assert_eq!(classes.get("os-tool"), Some(&8));
     assert_eq!(classes.get("other"), Some(&49));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
@@ -2079,10 +2099,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("staged-cid"), Some(&8));
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&59));
+    assert_eq!(times.get("at-every-start"), Some(&60));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&49));
+        assert_eq!(times.get("at-every-start"), Some(&50));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

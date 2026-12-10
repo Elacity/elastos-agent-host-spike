@@ -256,5 +256,9 @@
 # separate locked library staging directory until the child is reaped.
 # #2044 fix d: 16911 -> 16921 (+10) from explicit platform and architecture
 # cfg gates on checked-executable helpers. Measured with scripts/core-size.py --check.
-# +20: route WebSpace through the shared plain-bridge fence with its own storage plan.
-16998
+# SEC-CON-2 S1a: 16921 -> 16978 (+57) for the checked bridge launch seam,
+# explicit stdio plans, common confinement refusal and Windows refusal stubs.
+# SEC-CON-2 S1b: 16978 -> 16998 (+20) for the WebSpace storage plan route.
+# SEC-CON-2 review fixes: 16998 -> 17001 (+3) to use one canonical WebSpace Home
+# for provider Init and the OS fence, after the forced-refusal check.
+17001

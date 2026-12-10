@@ -74,6 +74,24 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
+            "elastos-provider-fence/src/stdio/linux.rs",
+            "build",
+            "command",
+            "native provider",
+            "admitted rights+checked directory+bound executable",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-provider-fence/src/stdio/macos.rs",
+            "build",
+            "command",
+            "host process",
+            "fixed OS-tool: absolute path, no search",
+            "P2-8",
+            1,
+        ),
+        row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_command",
             "spawn()",
@@ -1305,9 +1323,29 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
     let sources = source::production_sources();
     for (file, function, needle) in [
         (
+            "elastos-provider-fence/src/stdio/linux.rs",
+            "build",
+            "root.directory.as_raw_fd()",
+        ),
+        (
+            "elastos-provider-fence/src/stdio.rs",
+            "open",
+            "libc::openat(parent, component.as_ptr(), FLAGS | libc::O_RDONLY)",
+        ),
+        (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_stdio",
             "Self::spawn_planned(binary_path, config, FencePlan::StdioOnly).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_webspace",
+            "let home = std::fs::canonicalize(&config.base_path)",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_webspace",
+            "config.base_path = home.to_str().ok_or_else(refusal)?.to_owned()",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",

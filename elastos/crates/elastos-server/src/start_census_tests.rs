@@ -363,7 +363,7 @@ fn places() -> Vec<Place> {
             // Upstream 2.0.2 removed the four legacy drm, rights, key and
             // decrypt starts here.
             6,
-            "required confinement plan; remaining plans in S1b",
+            "required confinement plan; remaining plans in the next migration round",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -917,6 +917,7 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
         crates.join("elastos-runtime/src/lib.rs"),
+        crates.join("elastos-provider-fence/src/lib.rs"),
         crates.join("elastos-vz/src/lib.rs"),
         crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
         crates.join("elastos-crosvm/src/lib.rs"),

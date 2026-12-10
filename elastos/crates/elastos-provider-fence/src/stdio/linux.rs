@@ -1,4 +1,4 @@
-use super::{Command, Path, CONFINEMENT_REFUSAL};
+use super::{prepare_storage, Command, Path, CONFINEMENT_REFUSAL};
 use std::os::{
     fd::{AsRawFd, FromRawFd, OwnedFd},
     unix::{ffi::OsStrExt, process::CommandExt},
@@ -22,10 +22,11 @@ fn add_rule(ruleset: &OwnedFd, path: &Path, access: u64) -> std::io::Result<()> 
         return Err(std::io::Error::last_os_error());
     }
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let rule = PathRule {
-        access,
-        fd: fd.as_raw_fd(),
-    };
+    add_fd_rule(ruleset, fd.as_raw_fd(), access)
+}
+
+fn add_fd_rule(ruleset: &OwnedFd, fd: libc::c_int, access: u64) -> std::io::Result<()> {
+    let rule = PathRule { access, fd };
     if unsafe {
         libc::syscall(
             libc::SYS_landlock_add_rule,
@@ -41,7 +42,7 @@ fn add_rule(ruleset: &OwnedFd, path: &Path, access: u64) -> std::io::Result<()> 
     Ok(())
 }
 
-fn ruleset(executable: &Path, webspace: Option<&Path>) -> std::io::Result<OwnedFd> {
+fn ruleset(executable: &Path) -> std::io::Result<OwnedFd> {
     let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, 1) };
     if abi < 3 {
         return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
@@ -59,18 +60,8 @@ fn ruleset(executable: &Path, webspace: Option<&Path>) -> std::io::Result<OwnedF
     }
     let set = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
     add_rule(&set, executable, EXECUTE | READ_FILE)?;
-    if let Some(root) = webspace {
-        const WRITE_FILE: u64 = 1 << 1;
-        const REMOVE_FILE: u64 = 1 << 5;
-        const MAKE_REG: u64 = 1 << 8;
-        const TRUNCATE: u64 = 1 << 14;
-        add_rule(
-            &set,
-            root,
-            READ_FILE | READ_DIR | WRITE_FILE | REMOVE_FILE | MAKE_REG | TRUNCATE,
-        )?;
-    }
-    // Exact system roots for dynamic Rust builds. Ordinary Home paths have no grant.
+    // Shared objects need read access for mmap. Landlock EXECUTE is for
+    // exec opens, so only the checked executable and ELF interpreters get it.
     for dir in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
         match add_rule(&set, Path::new(dir), READ_FILE | READ_DIR) {
             Ok(()) => {}
@@ -160,11 +151,22 @@ fn filter(webspace: bool) -> Vec<libc::sock_filter> {
         program.extend([bpf(0x15, 0, 1, call as u32), allow]);
     }
     if webspace {
-        let calls = [libc::SYS_renameat, libc::SYS_renameat2, libc::SYS_unlinkat];
+        // create_dir_all needs EEXIST for the preflighted root. Landlock
+        // still handles and denies MAKE_DIR for paths that do not exist.
+        let calls = [
+            libc::SYS_renameat,
+            libc::SYS_renameat2,
+            libc::SYS_unlinkat,
+            libc::SYS_mkdirat,
+        ];
         #[cfg(target_arch = "x86_64")]
-        let calls = calls
-            .into_iter()
-            .chain([libc::SYS_rename, libc::SYS_unlink]);
+        let calls = calls.into_iter().chain([
+            libc::SYS_rename,
+            libc::SYS_unlink,
+            libc::SYS_mkdir,
+            libc::SYS_stat,
+            libc::SYS_lstat,
+        ]);
         for call in calls {
             program.extend([bpf(0x15, 0, 1, call as u32), allow]);
         }
@@ -192,8 +194,22 @@ fn filter(webspace: bool) -> Vec<libc::sock_filter> {
     program
 }
 
-pub(super) fn build(executable: &Path, webspace: Option<&Path>) -> Result<Command, &'static str> {
-    let set = ruleset(executable, webspace).map_err(|_| CONFINEMENT_REFUSAL)?;
+pub(super) fn build(executable: &Path, home: Option<&Path>) -> Result<Command, &'static str> {
+    let (set, webspace) = prepare_storage(home, || {
+        ruleset(executable).map_err(|_| CONFINEMENT_REFUSAL)
+    })?;
+    if let Some(root) = &webspace {
+        const WRITE_FILE: u64 = 1 << 1;
+        const REMOVE_FILE: u64 = 1 << 5;
+        const MAKE_REG: u64 = 1 << 8;
+        const TRUNCATE: u64 = 1 << 14;
+        add_fd_rule(
+            &set,
+            root.directory.as_raw_fd(),
+            READ_FILE | READ_DIR | WRITE_FILE | REMOVE_FILE | MAKE_REG | TRUNCATE,
+        )
+        .map_err(|_| CONFINEMENT_REFUSAL)?;
+    }
     let filters = filter(webspace.is_some());
     let mut command = Command::new(executable);
     command.env_clear();

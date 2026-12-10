@@ -1337,9 +1337,12 @@ impl ProviderBridge {
     /// Start WebSpace with access to its own state directory and its protocol pipes.
     pub async fn spawn_webspace(
         binary_path: &CheckedExecutable,
-        config: ProviderConfig,
+        mut config: ProviderConfig,
     ) -> Result<Self, BridgeError> {
-        let home = std::path::PathBuf::from(&config.base_path);
+        let refusal = || BridgeError::Refused(CONFINEMENT_REFUSAL.into());
+        elastos_provider_fence::check_test_confinement_available().map_err(|_| refusal())?;
+        let home = std::fs::canonicalize(&config.base_path).map_err(|_| refusal())?;
+        config.base_path = home.to_str().ok_or_else(refusal)?.to_owned();
         Self::spawn_planned(binary_path, config, FencePlan::WebSpace(home)).await
     }
 
@@ -3546,6 +3549,8 @@ int main(void) {
     if (!fgets(request, sizeof(request), stdin)) return 80;
 #ifdef __APPLE__
     if (sandbox_check(getpid(), NULL, 0) != 1) return 81;
+    int root_fd = open("/", O_RDONLY);
+    if (root_fd < 0 || close(root_fd)) return 87;
 #endif
 "#,
         );
@@ -3581,6 +3586,10 @@ int main(void) {
 "#,
         );
         let probe = root.join("probe.c");
+        let alias = root.join("home-alias");
+        if roles.contains(&"webspace") {
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+        }
         for &role in roles {
             let program = if role == "webspace" {
                 let storage = root.join("ElastOS/SystemServices/WebSpaces");
@@ -3589,12 +3598,14 @@ int main(void) {
                 source.replace(
                     "    int fd = socket",
                     &format!(
-                        "    FILE *table = fopen({tmp:?}, \"w\");\n\
+                        "    if (!strstr(request, {canonical_home:?})) return 88;\n\
+                         FILE *table = fopen({tmp:?}, \"w\");\n\
                          if (!table || fputs(\"[]\", table) < 0 || fclose(table)) return 84;\n\
                          if (rename({tmp:?}, {table:?})) return 85;\n\
                          table = fopen({table:?}, \"r\");\n\
                          if (!table || fgetc(table) != '[' || fclose(table)) return 86;\n\
                          int fd = socket",
+                        canonical_home = format!("\"base_path\":\"{}\"", root.display()),
                         tmp = tmp.to_str().unwrap(),
                         table = table.to_str().unwrap(),
                     ),
@@ -3616,7 +3627,7 @@ int main(void) {
                 ProviderBridge::spawn_webspace(
                     &executable,
                     ProviderConfig {
-                        base_path: root.display().to_string(),
+                        base_path: alias.display().to_string(),
                         ..Default::default()
                     },
                 )
@@ -3646,6 +3657,95 @@ int main(void) {
             }
             bridge.shutdown().await.unwrap();
         }
+    }
+
+    // The capable-host lane supplies a directory of native provider builds.
+    // Both Linux lanes use their own target's binaries (glibc or musl).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn real_stdio_and_webspace_provider_journeys() {
+        use serde_json::json;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let Some(bin_dir) = std::env::var_os("ELASTOS_TEST_NATIVE_PROVIDER_BIN_DIR") else {
+            eprintln!("native provider journeys require ELASTOS_TEST_NATIVE_PROVIDER_BIN_DIR");
+            return;
+        };
+        let bin_dir = std::path::PathBuf::from(bin_dir).canonicalize().unwrap();
+        for role in ["net-provider", "protected-content-decrypt-provider"] {
+            let mut config = ProviderConfig::default();
+            if role == "protected-content-decrypt-provider" {
+                let public = ed25519_dalek::SigningKey::from_bytes(&[42; 32]).verifying_key();
+                config.extra = json!({"trusted_runtime_issuer": hex::encode(public.to_bytes())});
+            }
+            let binary = CheckedExecutable::for_test(&bin_dir.join(role));
+            let bridge = ProviderBridge::spawn_stdio(&binary, config)
+                .await
+                .unwrap_or_else(|error| panic!("{role} did not complete Init: {error}"));
+            let reply = bridge.send_raw(&json!({"op": "status"})).await.unwrap();
+            bridge.shutdown().await.unwrap();
+            assert_eq!(reply["status"], "ok", "{reply}");
+            if role == "net-provider" {
+                assert_eq!(reply["data"]["provider"], role, "{reply}");
+                assert_eq!(reply["data"]["status"], "fail_closed", "{reply}");
+            } else {
+                assert_eq!(
+                    reply["data"]["provider"], "protected-content-decrypt",
+                    "{reply}"
+                );
+                assert_eq!(reply["data"]["configured"], true, "{reply}");
+            }
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let shared = home.join("ElastOS");
+        std::fs::create_dir_all(&shared).unwrap();
+        let shared_mode = if cfg!(target_os = "linux") {
+            0o775
+        } else {
+            0o755
+        };
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(shared_mode)).unwrap();
+        let alias = fixture.path().join("home-alias");
+        symlink(&home, &alias).unwrap();
+        let binary = CheckedExecutable::for_test(&bin_dir.join("webspace-provider"));
+        let config = ProviderConfig {
+            base_path: alias.to_str().unwrap().into(),
+            ..Default::default()
+        };
+        let bridge = ProviderBridge::spawn_webspace(&binary, config.clone())
+            .await
+            .unwrap();
+        let reply = bridge
+            .send_raw(&json!({
+                "op": "mount",
+                "moniker": "FenceFixture",
+                "target_uri": "https://example.invalid/fence-fixture"
+            }))
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["data"]["mount"]["moniker"], "FenceFixture", "{reply}");
+
+        let bridge = ProviderBridge::spawn_webspace(&binary, config)
+            .await
+            .unwrap();
+        let reply = bridge.send_raw(&json!({"op": "mounts"})).await.unwrap();
+        bridge.shutdown().await.unwrap();
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert!(
+            reply["data"]["mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|mount| {
+                    mount["moniker"] == "FenceFixture"
+                        && mount["target_uri"] == "https://example.invalid/fence-fixture"
+                }),
+            "{reply}"
+        );
     }
 
     async fn check_spawn_progress(route: &str) {
