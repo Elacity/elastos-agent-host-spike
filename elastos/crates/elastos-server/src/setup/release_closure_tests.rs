@@ -3090,6 +3090,71 @@ async fn an_installed_release_component_starts_with_its_closed_dependencies() {
     );
 }
 
+/// Place a release-signed fixture on disk without a launch decision. The
+/// route tests own that decision, including refusal of missing requirements.
+pub(crate) fn install_browser_admission_fixture(
+    name: &str,
+    archive: Vec<u8>,
+) -> (
+    crate::installed_release::tests::Fixture,
+    crate::capsule_record::AdmittedRow,
+) {
+    let (home, admission, _) =
+        signed_closure_fixture(&[(name.to_owned(), archive.clone())], &[], &[]);
+    let pins = admission.pins.as_ref().unwrap();
+    let row = pins.resolve(name, false).unwrap();
+    let (_temp, folder) = crate::release_closure::unpack(&archive, &row).unwrap();
+    write_recorded_receipts(&row, &folder, Some(pins)).unwrap();
+    let destination = home.data.join(row.info().install_path.as_ref().unwrap());
+    atomic_copy_dir(&folder, &destination).unwrap();
+    let path = crate::release_closure::archive_path(&home.data, &row).unwrap();
+    atomic_write_file(&path, &archive).unwrap();
+    (home, row)
+}
+
+#[tokio::test]
+async fn browser_admission_reuses_a_snapshot_until_dependency_or_archive_changes() {
+    let root = browser_archive(serde_json::json!([{"name":"dep","kind":"capsule"}]));
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, _) = signed_closure_fixture(
+        &[
+            ("browser".into(), root.clone()),
+            ("dep".into(), dep.clone()),
+        ],
+        &[],
+        &[],
+    );
+    let row = install_row(&home, &admission, "dep", &dep, true).await;
+    install_row(&home, &admission, "browser", &root, true).await;
+
+    let (first, next) = tokio::join!(
+        admit_browser_capsule_folder(&home.data, "browser"),
+        admit_browser_capsule_folder(&home.data, "browser"),
+    );
+    let first = first.unwrap();
+    let next = next.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first.snapshot, &next.snapshot));
+
+    let installed = home.data.join("capsules/dep/payload.bin");
+    fs::write(&installed, b"Dep").unwrap();
+    assert!(admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .is_err());
+    fs::write(&installed, b"dep").unwrap();
+    let repaired = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first.snapshot, &repaired.snapshot));
+
+    let path = crate::release_closure::archive_path(&home.data, &row).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(path, bytes).unwrap();
+    assert!(admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .is_err());
+}
+
 pub(crate) async fn install_row(
     home: &crate::installed_release::tests::Fixture,
     admission: &crate::capsule_record::Admission,

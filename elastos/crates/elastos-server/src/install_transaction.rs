@@ -416,13 +416,15 @@ impl SupportActivation<'_> {
 }
 
 impl InstallTransaction {
+    pub(crate) fn pending_recovery_path(binary: &Path) -> Option<PathBuf> {
+        Some(binary.parent()?.join(JOURNAL))
+    }
+
     pub(crate) fn has_pending_recovery(binary: &Path) -> bool {
-        binary
-            .parent()
-            .is_some_and(|parent| match fs::symlink_metadata(parent.join(JOURNAL)) {
-                Ok(_) => true,
-                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-            })
+        Self::pending_recovery_path(binary).is_some_and(|path| match fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        })
     }
     pub(crate) fn acquire(data_dir: &Path, binary: &Path) -> anyhow::Result<Self> {
         if !data_dir.is_absolute() || !binary.is_absolute() {

@@ -1830,6 +1830,7 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     let manifest_bytes = match fs::read(&manifest_path) {
         Ok(bytes) => bytes,
         Err(_) => {
+            verify_installed_launch_closure(data_dir, name).await?;
             return Ok(CapsuleComponentEnsure {
                 name: name.to_string(),
                 status: "skipped".to_string(),
@@ -1837,13 +1838,14 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
                     "installed components manifest unavailable; using local capsule tree"
                         .to_string(),
                 ),
-            })
+            });
         }
     };
     let manifest: ComponentsManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|err| anyhow::anyhow!("invalid {}: {}", manifest_path.display(), err))?;
 
     let Some(component) = manifest.external.get(name) else {
+        verify_installed_launch_closure(data_dir, name).await?;
         return Ok(CapsuleComponentEnsure {
             name: name.to_string(),
             status: "skipped".to_string(),
@@ -6499,21 +6501,303 @@ pub(crate) async fn verify_installed_launch_closure(
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        // A source Home keeps its separate development trust path.
-        let Some(pins) = installed_launch_release_pins(data_dir)? else {
-            return Ok(());
-        };
-        let row = pins.resolve(name, false)?;
-        judge_installed_closure(data_dir, &row, &pins).await
+        let data = data_dir.to_path_buf();
+        let name = name.to_owned();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            // A source Home keeps its separate development trust path.
+            let Some(pins) = installed_launch_release_pins(&data)? else {
+                anyhow::ensure!(source_home_dev_mode(&data), missing_trusted_source_error());
+                return Ok(());
+            };
+            let row = pins.resolve(&name, false)?;
+            runtime.block_on(judge_installed_closure(&data, &row, &pins))
+        })
+        .await?
     }
     #[cfg(not(unix))]
     {
         let _ = name;
         if installed_release_source(data_dir)?.is_none() {
+            anyhow::ensure!(
+                source_home_dev_mode(data_dir),
+                missing_trusted_source_error()
+            );
             return Ok(());
         }
         installed_release_signers(data_dir)?;
         anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
+    }
+}
+
+/// A successful admission binds the response to the same installed file state
+/// that the verifier read. Recheck it after reading bytes, before responding.
+pub(crate) struct BrowserCapsuleAdmission {
+    data_dir: PathBuf,
+    #[cfg(unix)]
+    snapshot: std::sync::Arc<BrowserAdmissionSnapshot>,
+}
+
+impl BrowserCapsuleAdmission {
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub(crate) async fn read_asset(self, path: PathBuf) -> anyhow::Result<Vec<u8>> {
+        #[cfg(unix)]
+        {
+            tokio::task::spawn_blocking(move || {
+                use std::os::unix::fs::OpenOptionsExt;
+                let bytes = if let Some((folder, _)) = &self.snapshot.release {
+                    let relative = path.strip_prefix(folder)?;
+                    anyhow::ensure!(
+                        !matches!(
+                            relative.to_str(),
+                            Some(
+                                ".elastos-cid"
+                                    | ".elastos-artifact-sha256"
+                                    | ".elastos-executable-sha256"
+                            )
+                        ),
+                        "install receipts are private"
+                    );
+                    let expected = self
+                        .snapshot
+                        .paths
+                        .get(&path)
+                        .and_then(Option::as_ref)
+                        .context("asset is outside the admitted capsule files")?;
+                    let mut file = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&path)?;
+                    let meta = file.metadata()?;
+                    let len = meta.len();
+                    anyhow::ensure!(
+                        meta.is_file()
+                            && &catalogue_release_cache::FileState::from(meta) == expected,
+                        "asset changed after browser admission"
+                    );
+                    let mut bytes = Vec::new();
+                    (&mut file)
+                        .take(len.saturating_add(1))
+                        .read_to_end(&mut bytes)?;
+                    anyhow::ensure!(
+                        bytes.len() as u64 == len
+                            && &catalogue_release_cache::FileState::from(file.metadata()?)
+                                == expected,
+                        "asset changed while reading"
+                    );
+                    bytes
+                } else {
+                    fs::read(path)?
+                };
+                anyhow::ensure!(
+                    self.snapshot.is_current(),
+                    "browser capsule changed during read"
+                );
+                Ok(bytes)
+            })
+            .await?
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            anyhow::bail!("Browser capsule verification is unavailable on this platform")
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct BrowserAdmissionSnapshot {
+    release: Option<(PathBuf, catalogue_release_cache::ReleaseKey)>,
+    paths: HashMap<PathBuf, Option<catalogue_release_cache::FileState>>,
+}
+
+#[cfg(unix)]
+impl BrowserAdmissionSnapshot {
+    fn capture(&mut self, path: &Path) -> anyhow::Result<()> {
+        if !self.paths.contains_key(path) {
+            let state = catalogue_release_cache::file_state(path)
+                .context("browser admission input is unreadable or a symbolic link")?;
+            self.paths.insert(path.to_path_buf(), state);
+        }
+        Ok(())
+    }
+
+    fn is_current(&self) -> bool {
+        self.release
+            .as_ref()
+            .is_none_or(|(_, key)| key.is_current())
+            && self.paths.iter().all(|(path, state)| {
+                catalogue_release_cache::file_state(path).as_ref() == Some(state)
+            })
+    }
+
+    fn tree(&mut self, root: PathBuf, budget: &mut usize) -> anyhow::Result<()> {
+        let limits = crate::bundle_admission::BUNDLE_WALK_BUDGET;
+        let mut pending = vec![(root.clone(), 0)];
+        while let Some((path, depth)) = pending.pop() {
+            let relative = path.strip_prefix(&root)?;
+            anyhow::ensure!(
+                depth <= limits.max_depth && relative.as_os_str().len() <= limits.max_path_bytes,
+                "browser admission snapshot path exceeds the release budget"
+            );
+            self.capture(&path)?;
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                for entry in fs::read_dir(&path)? {
+                    *budget = budget
+                        .checked_sub(1)
+                        .context("browser admission snapshot is full")?;
+                    pending.push((entry?.path(), depth + 1));
+                }
+            } else {
+                anyhow::ensure!(meta.is_file(), "browser capsule contains a special file");
+            }
+        }
+        Ok(())
+    }
+
+    fn closure(
+        &mut self,
+        data: &Path,
+        app: &str,
+        pins: &crate::capsule_record::ReleasePins,
+    ) -> anyhow::Result<()> {
+        // Enumerate cache inputs only. Successful admission binds these
+        // unchanged files to the CID in the verified release record.
+        let mut pending = vec![app.to_owned()];
+        let mut seen = std::collections::HashSet::new();
+        let mut budget = crate::bundle_admission::BUNDLE_WALK_BUDGET.max_entries;
+        self.capture(&data.join("capsules"))?;
+        self.capture(&data.join("capsules/.archives"))?;
+        self.capture(&data.join("capsules").join(BUNDLE_STORE))?;
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            budget = budget
+                .checked_sub(1)
+                .context("browser admission snapshot is full")?;
+            let row = pins.resolve(&name, false)?;
+            let record = pins.record(&row)?;
+            let folder = data.join(
+                row.info()
+                    .install_path
+                    .as_deref()
+                    .context("missing install path")?,
+            );
+            self.capture(&crate::release_closure::archive_path(data, &row)?)?;
+            if let Ok(cid) = record.bundle_cid.parse() {
+                self.capture(&crate::bundle_admission::bundle_signature_path(data, &cid))?;
+            }
+            self.tree(folder.clone(), &mut budget)?;
+            let manifest =
+                elastos_common::capsule_manifest_file::read(&folder.join("capsule.json"))?;
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest)?;
+            if let Some(requirements) = manifest["requires"].as_array() {
+                for requirement in requirements {
+                    if requirement["kind"].as_str() == Some("external") {
+                        continue;
+                    }
+                    if let Some(cid) = requirement["cid"].as_str() {
+                        let cid = cid.parse()?;
+                        self.capture(&crate::bundle_admission::bundle_signature_path(data, &cid))?;
+                    }
+                    let name = requirement["name"]
+                        .as_str()
+                        .context("missing requirement name")?;
+                    pending.push(name.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Admit the folder shared by the page, scripts and declared asset routes.
+/// Cache only stable, successful admissions. A shard lock coalesces concurrent
+/// requests for one app without putting filesystem work on the async executor.
+pub(crate) async fn admit_browser_capsule_folder(
+    data_dir: &Path,
+    app: &str,
+) -> anyhow::Result<BrowserCapsuleAdmission> {
+    #[cfg(unix)]
+    {
+        use std::sync::{Arc, Mutex};
+        type Entries = HashMap<(PathBuf, String), Arc<BrowserAdmissionSnapshot>>;
+        const SHARDS: usize = 16;
+        const PER_SHARD: usize = 8;
+        static CACHE: std::sync::LazyLock<[Mutex<Entries>; SHARDS]> =
+            std::sync::LazyLock::new(|| std::array::from_fn(|_| Mutex::default()));
+        let data = data_dir.to_path_buf();
+        let app = app.to_owned();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let data = fs::canonicalize(data)?;
+            let key = (data.clone(), app.clone());
+            let mut hash = DefaultHasher::new();
+            key.hash(&mut hash);
+            let mut cache = CACHE[hash.finish() as usize % SHARDS]
+                .lock()
+                .map_err(|_| anyhow::anyhow!("browser admission cache unavailable"))?;
+            if let Some(snapshot) = cache.get(&key).filter(|snapshot| snapshot.is_current()) {
+                return Ok(BrowserCapsuleAdmission {
+                    data_dir: data,
+                    snapshot: Arc::clone(snapshot),
+                });
+            }
+            cache.remove(&key);
+            let mut snapshot = BrowserAdmissionSnapshot::default();
+            for input in [
+                "config.toml",
+                "sources.json",
+                "installation",
+                "components.json",
+            ] {
+                snapshot.capture(&data.join(input))?;
+            }
+            if let Some(source) = installed_release_source(&data)? {
+                let binary = fs::canonicalize(&source.install_path)?;
+                let release = catalogue_release_cache::inputs_key(&data, &binary, &source)
+                    .context("browser release inputs are unstable")?;
+                let pins = installed_launch_release_pins(&data)?
+                    .ok_or_else(missing_trusted_source_error)?;
+                let row = pins.resolve(&app, false)?;
+                let folder = data.join(
+                    row.info()
+                        .install_path
+                        .as_deref()
+                        .context("missing install path")?,
+                );
+                snapshot.release = Some((folder, release));
+                snapshot.closure(&data, &app, &pins)?;
+                runtime.block_on(judge_installed_closure(&data, &row, &pins))?;
+            } else if !source_home_dev_mode(&data) {
+                return Err(missing_trusted_source_error());
+            }
+            anyhow::ensure!(snapshot.is_current(), "browser admission inputs changed");
+            let snapshot = Arc::new(snapshot);
+            if snapshot.release.is_some() {
+                if cache.len() >= PER_SHARD {
+                    cache.clear();
+                }
+                cache.insert(key, Arc::clone(&snapshot));
+            }
+            Ok(BrowserCapsuleAdmission {
+                data_dir: data,
+                snapshot,
+            })
+        })
+        .await?
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (data_dir, app);
+        anyhow::bail!("Browser capsule verification is unavailable on this platform")
     }
 }
 
@@ -10407,6 +10691,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn ensure_capsule_component_keeps_installed_source_capsule_without_registry_identity() {
         let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("config.toml"), "dev_mode = true").unwrap();
         let install_root = tmp.path().join("capsules/marketplace");
         fs::create_dir_all(&install_root).unwrap();
         fs::write(
@@ -10697,6 +10982,7 @@ pub(crate) mod tests {
         let name = "setup-installed";
         let folder = data.join(format!("capsules/{name}"));
         signed_component_folder(&folder, name, &key);
+        fs::write(data.join("config.toml"), "dev_mode = true").unwrap();
         let cid = "setup-installed-cid";
         let sha = "testsha";
         fs::write(folder.join(CACHED_CID_FILE), format!("{cid}\n")).unwrap();

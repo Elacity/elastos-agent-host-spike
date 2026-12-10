@@ -1146,7 +1146,9 @@ async fn ensure_home_target_package(
     required: bool,
 ) -> Result<(), String> {
     if !required && !crate::setup::capsule_component_has_release_identity(data_dir, target) {
-        return Ok(());
+        return crate::setup::verify_installed_launch_closure(data_dir, target)
+            .await
+            .map_err(|err| format!("Home target package verification failed: {err}"));
     }
 
     crate::setup::ensure_capsule_component_for_home_launch(data_dir, target)
@@ -2679,6 +2681,7 @@ mod tests {
         use crate::runtime::tests::{write_fixture_capsule, PINNED_MANIFEST};
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path();
+        std::fs::write(data_dir.join("config.toml"), "dev_mode = true").unwrap();
         write_fixture_capsule(&data_dir.join("capsules"), PINNED_MANIFEST);
         std::fs::write(
             data_dir.join("components.json"),
@@ -2715,6 +2718,62 @@ mod tests {
         assert!(!data_dir.join("managed-runtimes").exists());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn optional_home_package_requires_release_or_explicit_source_home() {
+        let data = tempfile::tempdir().unwrap();
+        assert!(ensure_home_target_package(data.path(), "fixture", false)
+            .await
+            .is_err());
+        std::fs::write(data.path().join("config.toml"), "dev_mode = true").unwrap();
+        assert!(ensure_home_target_package(data.path(), "fixture", false)
+            .await
+            .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn optional_home_package_stays_bound_to_the_signed_manifest() {
+        let archive = crate::setup::tests::pack_manifest(
+            &serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "fixture",
+                "version": "0.1.0",
+                "role": "app",
+                "type": "data",
+                "entrypoint": "index.html"
+            }),
+            &[("index.html", b"<!doctype html>")],
+        );
+        let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+            "fixture", archive,
+        );
+        ensure_home_target_package(&home.data, "fixture", false)
+            .await
+            .unwrap();
+        assert!(ensure_home_target_package(&home.data, "unlisted", false)
+            .await
+            .is_err());
+
+        let path = home.data.join("components.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for row in manifest["external"]["fixture"]["platforms"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            row.as_object_mut().unwrap().remove("cid");
+        }
+        std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(!crate::setup::capsule_component_has_release_identity(
+            &home.data, "fixture"
+        ));
+        assert!(ensure_home_target_package(&home.data, "fixture", false)
+            .await
+            .is_err());
+    }
+
     #[test]
     fn home_token_projection_error_mapping_is_type_based() {
         // The mapping must key off the marker type, not the message string.
@@ -2733,6 +2792,7 @@ mod tests {
     async fn native_shell_metadata_refuses_generic_home_launch_before_runtime_start() {
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path();
+        std::fs::write(data_dir.join("config.toml"), "dev_mode = true").unwrap();
         let capsule_dir = data_dir.join("capsules/shell");
         std::fs::create_dir_all(&capsule_dir).unwrap();
         std::fs::write(

@@ -1757,6 +1757,7 @@ pub(super) fn write_home_principal_object_json_for_authority(
 #[tokio::test]
 async fn test_home_entry_serves_browser_surface() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "dev_mode = true").unwrap();
     let app = gateway_router(test_state(dir.path()));
     std::fs::write(
         dir.path()
@@ -1923,7 +1924,8 @@ async fn test_home_entry_preserves_capsule_bytes_and_security_headers() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("config.toml"),
-        r#"gateway_allowed_hosts = ["localhost:8090", "elastos.elacitylabs.com"]"#,
+        r#"dev_mode = true
+gateway_allowed_hosts = ["localhost:8090", "elastos.elacitylabs.com"]"#,
     )
     .unwrap();
     let app = gateway_router(test_state(dir.path()));
@@ -2020,6 +2022,7 @@ async fn test_home_entry_preserves_capsule_bytes_and_security_headers() {
 #[tokio::test]
 async fn test_home_entry_rejects_path_traversal() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "dev_mode = true").unwrap();
     let app = gateway_router(test_state(dir.path()));
     for uri in [
         "/home/%2e%2e/manifest.json",
@@ -9946,6 +9949,7 @@ async fn test_home_launch_validates_shell_targets() {
 async fn test_window_policy_survives_discovery_catalog_and_home_launch() {
     for policy in ["single", "multiple", "hybrid"] {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "dev_mode = true").unwrap();
         for (name, role) in [("window-app", "app"), ("window-viewer", "viewer")] {
             write_test_browser_capsule(dir.path(), name, role, "Window policy fixture", None);
             let path = dir.path().join("capsules").join(name).join("capsule.json");

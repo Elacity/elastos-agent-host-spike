@@ -216,6 +216,10 @@ async fn serve_browser_capsule_asset(
         return (StatusCode::NOT_FOUND, "Browser capsule not found").into_response();
     }
 
+    let Ok(admission) = crate::setup::admit_browser_capsule_folder(data_dir, app).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let data_dir = admission.data_dir();
     let capsule = match resolve_browser_capsule(data_dir, app) {
         Ok(capsule) => capsule,
         Err(_) if requested_path.is_some() => {
@@ -275,8 +279,8 @@ async fn serve_browser_capsule_asset(
         Ok(path) if path.starts_with(&asset_root) => path,
         _ => return (StatusCode::NOT_FOUND, "File not found").into_response(),
     };
-    let Ok(bytes) = tokio::fs::read(&asset_path).await else {
-        return (StatusCode::NOT_FOUND, "File not found").into_response();
+    let Ok(bytes) = admission.read_asset(asset_path).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     let resource_policy =
         if relative_path == capsule.entrypoint && app != super::gateway::HOME_CAPSULE_ID {
@@ -787,6 +791,7 @@ mod tests {
     }
 
     fn activate_test_capsule(data_dir: &Path, name: &str) {
+        fs::write(data_dir.join("config.toml"), "dev_mode = true").unwrap();
         let path = data_dir.join("components.json");
         let mut components = fs::read(&path)
             .ok()
@@ -966,6 +971,7 @@ mod tests {
     }
 
     fn write_test_components_manifest(data_dir: &Path, names: &[&str]) {
+        fs::write(data_dir.join("config.toml"), "dev_mode = true").unwrap();
         let external = names
             .iter()
             .map(|name| {
@@ -1255,6 +1261,135 @@ mod tests {
     /// `GET /apps/{name}/` for a capsule whose manifest pins a requirement:
     /// no route and no bytes, for a data capsule and for a wasm capsule's
     /// browser files. Each is served before the pin is added (the control).
+    #[cfg(unix)]
+    fn signed_browser_fixture(
+        requires: serde_json::Value,
+    ) -> (
+        crate::installed_release::tests::Fixture,
+        crate::capsule_record::AdmittedRow,
+    ) {
+        let archive = crate::setup::tests::pack_manifest(
+            &serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "browser-fixture",
+                "version": "0.1.0",
+                "description": "Browser admission fixture",
+                "author": "elastos",
+                "role": "app",
+                "type": "data",
+                "entrypoint": "index.html",
+                "requires": requires,
+            }),
+            &[
+                ("index.html", b"<!doctype html>"),
+                ("app.js", b"// fixture\n"),
+            ],
+        );
+        crate::setup::release_closure_tests::install_browser_admission_fixture(
+            "browser-fixture",
+            archive,
+        )
+    }
+
+    #[cfg(unix)]
+    async fn assert_browser_admission_refusal(data: &Path) {
+        for asset in [None, Some("app.js")] {
+            let response =
+                serve_browser_capsule_path(data, &test_request_headers(), "browser-fixture", asset)
+                    .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{asset:?}");
+            assert!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{asset:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_capsules_require_a_trusted_release_outside_source_home() {
+        let data = tempfile::tempdir().unwrap();
+        write_test_browser_capsule(data.path(), "browser-fixture", "Browser test", "app");
+        fs::write(
+            data.path().join("capsules/browser-fixture/app.js"),
+            "// fixture",
+        )
+        .unwrap();
+        fs::write(data.path().join("config.toml"), "dev_mode = false").unwrap();
+        assert_browser_admission_refusal(data.path()).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_capsules_verify_signed_pages_and_assets() {
+        let (home, _) = signed_browser_fixture(serde_json::json!([]));
+        let page = home.data.join("capsules/browser-fixture/index.html");
+        fs::write(&page, b"<!doctype htmL>").unwrap();
+        assert_browser_admission_refusal(&home.data).await;
+        fs::write(page, b"<!doctype html>").unwrap();
+
+        for (asset, expected) in [
+            (None, b"<!doctype html>".as_slice()),
+            (Some("app.js"), b"// fixture\n".as_slice()),
+            (Some("app.js"), b"// fixture\n".as_slice()),
+        ] {
+            let response = serve_browser_capsule_path(
+                &home.data,
+                &test_request_headers(),
+                "browser-fixture",
+                asset,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{asset:?}");
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+
+        fs::write(
+            home.data.join("capsules/browser-fixture/app.js"),
+            b"// fixturE\n",
+        )
+        .unwrap();
+        assert_browser_admission_refusal(&home.data).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_capsules_require_the_release_publisher() {
+        let (mut home, _) = signed_browser_fixture(serde_json::json!([]));
+        assert_eq!(
+            serve_browser_capsule_path(
+                &home.data,
+                &test_request_headers(),
+                "browser-fixture",
+                None
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        home.trust_fixture_publisher(crate::crypto::encode_signing_key_did(
+            &ed25519_dalek::SigningKey::from_bytes(&[81; 32]),
+        ));
+        assert_browser_admission_refusal(&home.data).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_capsules_require_release_membership_for_dependencies() {
+        let (home, _) = signed_browser_fixture(serde_json::json!([
+            {"name":"absent-dependency","kind":"capsule"}
+        ]));
+        assert_browser_admission_refusal(&home.data).await;
+    }
+
     #[tokio::test]
     async fn a_pinned_manifest_gets_no_browser_route_and_no_bytes() {
         let data_dir = tempfile::tempdir().unwrap();
