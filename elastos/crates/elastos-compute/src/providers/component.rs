@@ -212,6 +212,8 @@ struct ComponentActivation {
     publish_gate: Option<Arc<TestGate>>,
     #[cfg(feature = "test-fixtures")]
     publish_hold: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
+    #[cfg(feature = "test-fixtures")]
+    observed_presses: Option<mpsc::UnboundedSender<String>>,
     #[cfg(test)]
     attach_gate: Option<Arc<TestGate>>,
     /// The test holds a natural exit here after the worker has signalled done.
@@ -393,6 +395,8 @@ struct V2RunControl {
     wall_clock: bool,
     #[cfg(test)]
     delivered_ticks: Option<Arc<Mutex<Vec<u64>>>>,
+    #[cfg(feature = "test-fixtures")]
+    observed_presses: Option<mpsc::UnboundedSender<String>>,
 }
 
 /// What a sealed component gets for any call to the bridge.
@@ -714,6 +718,32 @@ impl ComponentProvider {
         }
     }
 
+    /// Observe presses at the guest stream, not at the route or queue.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn testing_observe_presses(&self, id: &CapsuleId) -> mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.instances
+            .write()
+            .await
+            .get_mut(id)
+            .expect("guest")
+            .observed_presses = Some(tx);
+        rx
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub async fn testing_expire_grant(&self, id: &CapsuleId, grant: &str) {
+        self.instances
+            .read()
+            .await
+            .get(id)
+            .expect("guest")
+            .grants
+            .lock()
+            .expect("grant book")
+            .testing_expire(grant);
+    }
+
     /// Records completed read bytes in an isolated host-state fixture.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub async fn testing_note_read(&self, id: &CapsuleId, grant: &str, bytes: &[u8]) {
@@ -802,6 +832,14 @@ impl ComponentProvider {
         let disabled = button.is_some_and(|(grant, disabled)| {
             disabled || grant.is_some_and(|id| !book.holds_unexpired(id))
         });
+        if revision == stored.revision
+            && disabled
+            && button.is_some_and(|(grant, disabled)| {
+                !disabled && grant.is_some_and(|id| book.held_grant_expired(id))
+            })
+        {
+            return Err("the button grant has expired");
+        }
         if let Some(why) = elastos_frame_rules::press_refusal(
             revision,
             stored.revision,
@@ -1298,6 +1336,8 @@ impl ComponentProvider {
                 publish_gate: None,
                 #[cfg(feature = "test-fixtures")]
                 publish_hold: None,
+                #[cfg(feature = "test-fixtures")]
+                observed_presses: None,
                 #[cfg(test)]
                 attach_gate: None,
                 #[cfg(test)]
@@ -1422,6 +1462,8 @@ impl ComponentProvider {
             wall_clock: instance.test_wall_clock,
             #[cfg(test)]
             delivered_ticks: None,
+            #[cfg(feature = "test-fixtures")]
+            observed_presses: instance.observed_presses.take(),
         };
         let ending_limit = control.runtime_limit.clone();
         let ending_cancel = control.cancel_requested.clone();
@@ -1843,6 +1885,8 @@ impl ComponentProvider {
                 control.pending_read.clone(),
                 #[cfg(test)]
                 control.delivered_ticks.clone(),
+                #[cfg(feature = "test-fixtures")]
+                control.observed_presses,
             ),
         )
         .map_err(|err| run_error("Failed to open v2 events", err))?;
@@ -1898,6 +1942,7 @@ struct V2EventFeed(
     Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>,
     #[cfg(test)] Arc<AtomicBool>,
     #[cfg(test)] Option<Arc<Mutex<Vec<u64>>>>,
+    #[cfg(feature = "test-fixtures")] Option<mpsc::UnboundedSender<String>>,
 );
 
 impl<D> StreamProducer<D> for V2EventFeed {
@@ -1924,6 +1969,16 @@ impl<D> StreamProducer<D> for V2EventFeed {
                 // Epochs that passed while the guest was parked are not ticks.
                 store.set_epoch_deadline(1);
                 note_delivered_event(&self.1, &self.2, &self.3, &event);
+                #[cfg(feature = "test-fixtures")]
+                if let (Some(observed), Self::Item::Pressed(action)) = (
+                    #[cfg(test)]
+                    &self.7,
+                    #[cfg(not(test))]
+                    &self.5,
+                    &event,
+                ) {
+                    let _ = observed.send(action.clone());
+                }
                 destination.set_buffer(Some(event));
                 #[cfg(test)]
                 if let Some(delivered_ticks) = &self.6 {
@@ -5641,6 +5696,8 @@ mod tests {
             pending_read: Arc::new(AtomicBool::new(false)),
             wall_clock: false,
             delivered_ticks: Some(delivered_ticks.clone()),
+            #[cfg(feature = "test-fixtures")]
+            observed_presses: None,
         };
         let (ready_tx, _ready_rx) = tokio::sync::oneshot::channel();
         let run = ComponentProvider::run_v2(
@@ -6710,6 +6767,8 @@ mod tests {
             pending_read: Arc::new(AtomicBool::new(false)),
             wall_clock: false,
             delivered_ticks: None,
+            #[cfg(feature = "test-fixtures")]
+            observed_presses: None,
         };
         match ComponentProvider::run_v2(
             engine.clone(),

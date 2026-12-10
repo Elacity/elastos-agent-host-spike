@@ -141,7 +141,7 @@ impl GrantBook {
         self.hold_limited(id, resource, action, None, None)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn testing_expire(&mut self, id: &str) {
         if let Some(held) = self.grants.iter_mut().find(|grant| grant.id == id) {
             held.expires_at_ms = Some(1);
@@ -277,6 +277,13 @@ impl GrantBook {
             return false;
         };
         held.expires_at_ms.is_none_or(|exp| wall_ms() < exp)
+    }
+
+    /// An expired held grant is distinct from a revoked or missing grant.
+    pub(super) fn held_grant_expired(&self, id: &str) -> bool {
+        self.grants
+            .iter()
+            .any(|grant| grant.id == id && grant.expires_at_ms.is_some_and(|exp| wall_ms() >= exp))
     }
 
     /// A presented image stays while [`Self::holds_unexpired`] is true.

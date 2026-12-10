@@ -6,25 +6,33 @@
 // What each panel last painted, and the picture URLs that paint showed.
 const painted = new WeakMap();
 
-export function paintFrame(root, frame, readImage) {
+export function paintFrame(root, frame, readImage, press, authorized) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
   // The same document from the same app is not painted again, so focus and
   // a screen reader's place stay where they were.
-  const seen = app + "\n" + JSON.stringify(nodes);
+  const revision = frame?.revision;
+  const seen = JSON.stringify([app, revision, nodes]);
   const last = painted.get(root);
-  if (last && last.seen === seen) return;
+  if (last && last.seen === seen && (!last.authorized || last.authorized())) return;
   if (last) for (const url of last.urls) forgetUrl(url);
   const urls = [];
-  painted.set(root, { seen, urls });
+  const paint = { seen, urls, authorized };
+  painted.set(root, paint);
   if (app === "") root.removeAttribute("aria-labelledby");
   const target = app === "" ? root : openRegion(root, doc, app);
   target.replaceChildren();
   box(target);
   if (target !== root) box(root);
   // Inside a named region the app's headings start below Home's own h2.
-  const read = { readImage, app, urls, shift: app === "" ? 0 : 2 };
+  const read = {
+    readImage, app, urls, shift: app === "" ? 0 : 2,
+    press: app && Number.isSafeInteger(revision) && revision > 0 && typeof press === "function"
+      ? (action) => press({ app, revision, action })
+      : null,
+    current: () => painted.get(root) === paint && root.dataset.app === app && (!authorized || authorized()),
+  };
   for (const block of nodes) {
     target.appendChild(paintBlock(doc, block, read));
   }
@@ -103,6 +111,34 @@ function paintBlock(doc, block, read) {
   }
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
+  if (kind === "button") {
+    const button = spans(doc.createElement("button"), block.spans, doc);
+    button.type = "button";
+    button.disabled = block.disabled !== false || !read.press || typeof block.action !== "string";
+    const status = doc.createElement("span");
+    status.setAttribute("role", "status");
+    button.onclick = async () => {
+      if (button.disabled || !read.current()) return;
+      button.disabled = true;
+      status.textContent = "";
+      try {
+        await read.press(block.action);
+      } catch (error) {
+        if (!read.current()) return;
+        // A lost reply is ambiguous. A manual retry uses the same revision
+        // and action, so the Runtime can refuse a press it already delivered.
+        const retry = !error?.status || error.status === 503;
+        button.disabled = !retry;
+        status.textContent = retry
+          ? "Home could not confirm this action. Try again."
+          : "This action is no longer available.";
+      }
+    };
+    const wrapper = box(doc.createElement("div"));
+    wrapper.appendChild(button);
+    wrapper.appendChild(status);
+    return wrapper;
+  }
   return spans(doc.createElement("p"), [], doc);
 }
 
@@ -168,6 +204,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     // app while the read is in flight drops the late answer, so its blocks
     // and its picture reads stay under the app that started them.
     const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+    const authorized = options.checkAuthority?.();
     try {
       const frame = await Promise.race([
         Promise.resolve(readFrame(controller ? controller.signal : undefined)),
@@ -180,8 +217,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       ]);
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-      if (current !== app) return;
-      paintFrame(root, frame, options.readImage);
+      if (current !== app || (authorized && !authorized())) return;
+      paintFrame(root, frame, options.readImage, options.press, authorized);
     } catch {
       failures += 1;
       if (failures >= 2) paintFrame(root, { nodes: [] }, options.readImage);
