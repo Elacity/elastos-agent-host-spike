@@ -2580,6 +2580,49 @@ mod tests {
         assert_eq!(c2.request_count(), 1);
     }
 
+    static ROUTE_17_SLOW_RESPONSE_READS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    fn route_17_response_clock_expires_at_reconcile() -> u64 {
+        let read = ROUTE_17_SLOW_RESPONSE_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if read < 5 {
+            NOW + 6
+        } else {
+            NOW + 40
+        }
+    }
+
+    #[tokio::test]
+    async fn route_17_initial_release_can_expire_between_contributions_and_reconcile() {
+        let temp = tempdir().unwrap();
+        let operation = signed_runtime_release_operation(0x42);
+        let (wallet_request, wallet_response) = wallet_request_response(&operation);
+        let (r1, r2, r3, c1, c2, c3) = provider_triplet(&operation);
+        let runtime = coordinator(
+            &owner_only_root(&temp),
+            vec![
+                selected(&r1, &c1, 1),
+                selected(&r2, &c2, 2),
+                selected(&r3, &c3, 3),
+            ],
+        )
+        .with_response_clock(route_17_response_clock_expires_at_reconcile);
+
+        // Both rights responses, the replay set, and both contributions
+        // validate before expiry. The sixth read is the reconcile decision.
+        let outcome = runtime
+            .release(&wallet_request, &wallet_response, operation.into(), NOW + 6)
+            .await;
+        assert!(
+            matches!(outcome, Err(RuntimeReleaseCoordinatorError::ProviderResult)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            ROUTE_17_SLOW_RESPONSE_READS.load(std::sync::atomic::Ordering::SeqCst),
+            6
+        );
+    }
+
     #[tokio::test]
     async fn runtime_coordination_denial_is_terminal_and_skips_custody() {
         let temp = tempdir().unwrap();
