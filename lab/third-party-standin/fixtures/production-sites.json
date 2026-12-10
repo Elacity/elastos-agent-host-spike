@@ -251,7 +251,7 @@
     {
       "count": 1,
       "file": "elastos/crates/elastos-server/src/stage_cmd.rs",
-      "function": "run_staged_folder",
+      "function": "run_staged_folder_expected",
       "label": "run_by_bundle"
     },
     {
