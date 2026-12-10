@@ -75,6 +75,13 @@ pub(super) struct ReleaseKey {
 }
 
 impl ReleaseKey {
+    pub(super) fn stamps_in_current_coarse_tick(&self) -> bool {
+        self.inputs
+            .iter()
+            .filter_map(|(_, state)| state.as_ref())
+            .any(FileState::in_current_coarse_tick)
+    }
+
     pub(super) fn is_current(&self) -> bool {
         self.inputs
             .iter()

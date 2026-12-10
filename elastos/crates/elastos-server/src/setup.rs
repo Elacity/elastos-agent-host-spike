@@ -6655,23 +6655,23 @@ impl BrowserCapsuleAdmission {
 }
 
 #[cfg(all(unix, test))]
-static BROWSER_CLOSURE_READS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+static BROWSER_CLOSURE_JUDGMENTS: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
 
 #[cfg(all(unix, test))]
-fn note_browser_closure_read(path: &Path) {
-    if let Ok(mut reads) = BROWSER_CLOSURE_READS.lock() {
+fn note_browser_closure_judgment(path: &Path) {
+    if let Ok(mut reads) = BROWSER_CLOSURE_JUDGMENTS.lock() {
         reads.push(path.to_path_buf());
     }
 }
 
-/// How many closure file and directory reads this process has done under `root`.
-/// Asset hits on an unchanged app do not add to it.
+/// Count full signed closure judgments under `root`, excluding digest comparisons.
 #[cfg(all(unix, test))]
-pub(crate) fn browser_admission_content_reads_under(root: &Path) -> usize {
+pub(crate) fn browser_admission_judgments_under(root: &Path) -> usize {
     let Ok(root) = fs::canonicalize(root) else {
         return 0;
     };
-    BROWSER_CLOSURE_READS
+    BROWSER_CLOSURE_JUDGMENTS
         .lock()
         .map(|reads| reads.iter().filter(|path| path.starts_with(&root)).count())
         .unwrap_or(0)
@@ -6680,8 +6680,6 @@ pub(crate) fn browser_admission_content_reads_under(root: &Path) -> usize {
 #[cfg(unix)]
 fn content_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
     use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(test)]
-    note_browser_closure_read(path);
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -6701,8 +6699,6 @@ fn content_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
 
 #[cfg(unix)]
 fn directory_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
-    #[cfg(test)]
-    note_browser_closure_read(path);
     let mut names = Vec::new();
     for entry in fs::read_dir(path)? {
         names.push(entry?.file_name());
@@ -6783,10 +6779,19 @@ impl BrowserAdmissionSnapshot {
         })
     }
 
-    /// Captured metadata still matches the files on disk.
-    /// This does not hash the closure. The asset read checks that file's digest.
+    /// Check metadata without rereading the closure after an asset read.
     fn is_current(&self) -> bool {
         self.metadata_current() && self.release_key_current()
+    }
+
+    fn digests_match(&self) -> bool {
+        self.digests
+            .iter()
+            .all(|(path, digest)| captured_digest(path).ok().flatten().as_ref() == Some(digest))
+    }
+
+    fn inputs_match(&self) -> bool {
+        self.is_current() && self.digests_match() && self.is_current()
     }
 
     /// A stamp in the current one-second tick can hide a same-size write.
@@ -6796,11 +6801,14 @@ impl BrowserAdmissionSnapshot {
     }
 
     fn stamps_in_current_coarse_tick(&self) -> bool {
-        self.paths.values().any(|state| {
-            state
-                .as_ref()
-                .is_some_and(catalogue_release_cache::FileState::in_current_coarse_tick)
-        })
+        self.paths
+            .values()
+            .flatten()
+            .any(catalogue_release_cache::FileState::in_current_coarse_tick)
+            || self.release.as_ref().is_some_and(|(_, key)| {
+                key.as_ref()
+                    .is_some_and(catalogue_release_cache::ReleaseKey::stamps_in_current_coarse_tick)
+            })
     }
 
     fn tree(&mut self, root: PathBuf, budget: &mut usize) -> anyhow::Result<()> {
@@ -6988,8 +6996,8 @@ fn tree_has_coarse_browser_stamp(root: &Path) -> bool {
 /// Admit the folder shared by the page, scripts and declared asset routes.
 /// Cache only stable, successful admissions. A shard lock coalesces concurrent
 /// requests for one app without putting filesystem work on the async executor.
-/// A hit matches file metadata and does not hash the closure again.
-/// The asset read checks that file's digest. A symlink release input is admitted
+/// A hit checks metadata and content digests without repeating signed admission.
+/// The asset read also checks the bytes it will serve. A symlink release input is admitted
 /// and not cached. A stamp in the current one-second coarse tick is not cached:
 /// a same-size write in that tick can keep mtime and ctime. The request just
 /// verified is still served.
@@ -7009,7 +7017,7 @@ pub(crate) async fn admit_browser_capsule_folder(
             let mut cache = BROWSER_ADMISSION_CACHE[browser_admission_shard(&key)]
                 .lock()
                 .map_err(|_| anyhow::anyhow!("browser admission cache unavailable"))?;
-            if let Some(snapshot) = cache.get(&key).filter(|snapshot| snapshot.is_current()) {
+            if let Some(snapshot) = cache.get(&key).filter(|snapshot| snapshot.inputs_match()) {
                 return Ok(BrowserCapsuleAdmission {
                     data_dir: data,
                     snapshot: Arc::clone(snapshot),
@@ -7054,7 +7062,7 @@ pub(crate) async fn admit_browser_capsule_folder(
             if let Some(cid) = snapshot.bundle_cid.as_deref() {
                 anyhow::ensure!(!cid.is_empty(), "signed browser capsule has no bundle cid");
             }
-            anyhow::ensure!(snapshot.is_current(), "browser admission inputs changed");
+            anyhow::ensure!(snapshot.inputs_match(), "browser admission inputs changed");
             let snapshot = Arc::new(snapshot);
             if snapshot.admits_cache_reuse() {
                 if cache.len() >= BROWSER_ADMISSION_PER_SHARD {
@@ -7086,7 +7094,7 @@ async fn judge_installed_closure(
     pins: &crate::capsule_record::ReleasePins,
 ) -> anyhow::Result<()> {
     #[cfg(test)]
-    note_browser_closure_read(store);
+    note_browser_closure_judgment(store);
     let folder = store.join(
         row.info()
             .install_path

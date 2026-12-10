@@ -1360,11 +1360,11 @@ mod tests {
         assert_browser_admission_refusal(&home.data).await;
     }
 
-    /// N asset reads of an unchanged signed app hash the closure once.
+    /// Asset reads of an unchanged signed app reuse its signed closure judgment.
     /// The snapshot is cached once stamps leave the current coarse tick.
     #[cfg(unix)]
     #[tokio::test]
-    async fn browser_asset_hits_hash_the_closure_once() {
+    async fn browser_asset_hits_reuse_the_signed_closure_judgment() {
         let (home, _) = signed_browser_fixture(serde_json::json!([]));
         crate::setup::wait_until_browser_stamps_are_stable(&home.data);
         let serve = |asset| {
@@ -1383,8 +1383,8 @@ mod tests {
                 .as_ref(),
             b"<!doctype html>".as_slice()
         );
-        let reads = crate::setup::browser_admission_content_reads_under(&home.data);
-        assert!(reads > 0, "the first serve did not read the closure");
+        let judgments = crate::setup::browser_admission_judgments_under(&home.data);
+        assert!(judgments > 0, "the first serve did not judge the closure");
         for _ in 0..3 {
             for (asset, expected) in [
                 (None, b"<!doctype html>".as_slice()),
@@ -1401,9 +1401,9 @@ mod tests {
             }
         }
         assert_eq!(
-            crate::setup::browser_admission_content_reads_under(&home.data),
-            reads,
-            "unchanged asset requests read the closure again"
+            crate::setup::browser_admission_judgments_under(&home.data),
+            judgments,
+            "unchanged asset requests repeated signed closure admission"
         );
     }
 

@@ -3240,6 +3240,22 @@ fn flip_first_byte(path: &Path) {
     assert_eq!(fs::metadata(path).unwrap().len(), before.len());
 }
 
+/// The signed release manifest is a release-key input, not a capsule file.
+#[tokio::test]
+async fn browser_admission_does_not_reuse_a_same_tick_release_input() {
+    let root = browser_archive(serde_json::json!([]));
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+    install_row(&home, &admission, "browser", &root, true).await;
+    wait_until_browser_stamps_are_stable(&home.data);
+    let release = elastos_common::localhost::installation_release_manifest_path(&home.data);
+    admit_racy_without_reuse(&home.data, "browser", &release).await;
+    flip_first_byte(&release);
+    assert!(admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .is_err());
+}
+
 /// A same-size edit inside the current coarse tick is admitted again.
 /// One second covers a 1s filesystem and a coarse Linux ctime tick.
 /// A snapshot from that tick is not stored, so the signed bundle id still
@@ -3307,10 +3323,47 @@ async fn browser_admission_refuses_a_same_tick_dependency_edit() {
     );
 }
 
-/// Metadata that matches the cached stamp is not enough to serve changed bytes.
-/// The closure is not hashed again; the asset read checks that file.
+/// Exercise the content binding on an otherwise eligible cache hit.
 #[tokio::test]
-async fn browser_admission_refuses_changed_asset_bytes_when_the_seal_matches() {
+async fn browser_admission_rechecks_closure_bytes_when_metadata_matches() {
+    let root = browser_archive(serde_json::json!([{"name":"dep","kind":"capsule"}]));
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, _) = signed_closure_fixture(
+        &[
+            ("browser".into(), root.clone()),
+            ("dep".into(), dep.clone()),
+        ],
+        &[],
+        &[],
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    install_row(&home, &admission, "browser", &root, true).await;
+    wait_until_browser_stamps_are_stable(&home.data);
+    let admitted = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    assert!(admitted.snapshot.admits_cache_reuse());
+    drop(admitted);
+
+    flip_first_byte(&home.data.join("capsules/dep/payload.bin"));
+    assert!(model_unchanged_coarse_stamp_for_test(&home.data, "browser"));
+    wait_until_browser_stamps_are_stable(&home.data);
+    let error = match admit_browser_capsule_folder(&home.data, "browser").await {
+        Ok(_) => panic!("cached admission accepted different dependency bytes"),
+        Err(error) => error,
+    };
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("bundle_cid_mismatch") || text.contains("bundle_release_bytes"),
+        "{text}"
+    );
+}
+
+/// Metadata that matches the cached stamp is not enough to serve changed bytes.
+/// An already-issued admission must check the bytes it serves, even if the
+/// file changes between admission and the asset read.
+#[tokio::test]
+async fn browser_admission_refuses_changed_asset_bytes_after_admission() {
     use std::os::unix::fs::FileExt;
     let root = browser_archive(serde_json::json!([]));
     let (home, admission, _) =
@@ -3332,9 +3385,17 @@ async fn browser_admission_refuses_changed_asset_bytes_when_the_seal_matches() {
     file.sync_all().unwrap();
     drop(file);
     assert!(model_unchanged_coarse_stamp_for_test(&home.data, "browser"));
-    let admitted = admit_browser_capsule_folder(&home.data, "browser")
-        .await
-        .expect("sealed metadata still names this admission");
+    // Retrieve the issued snapshot without going through cache-hit validation.
+    let data = fs::canonicalize(&home.data).unwrap();
+    let key = (data.clone(), "browser".to_owned());
+    let snapshot = BROWSER_ADMISSION_CACHE[browser_admission_shard(&key)]
+        .lock()
+        .unwrap()[&key]
+        .clone();
+    let admitted = BrowserCapsuleAdmission {
+        data_dir: data,
+        snapshot,
+    };
     let error = admitted
         .read_asset(fs::canonicalize(&page).unwrap())
         .await
