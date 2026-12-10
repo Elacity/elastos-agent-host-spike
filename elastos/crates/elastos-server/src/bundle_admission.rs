@@ -924,6 +924,27 @@ pub(crate) fn judge_release_closure(
     ))
 }
 
+/// Close the CID pins of a signed store bundle without release records.
+pub(crate) async fn admit_pinned_closure(
+    root_cid: &LabCid,
+    root_name: &str,
+    manifest: &[u8],
+    trust: &SignatureVerifier,
+    budget: Budget,
+    store: &Path,
+) -> Result<(), BundleRefusal> {
+    close_release(
+        (&root_cid.to_string(), root_name, manifest),
+        trust,
+        budget,
+        store,
+        RequirementRelease::UnpinnedRefused,
+        None,
+        store,
+    )
+    .await
+}
+
 async fn close_release(
     root: (&str, &str, &[u8]),
     trust: &SignatureVerifier,
@@ -1025,8 +1046,12 @@ async fn close_release(
                 let cid = LabCid::from_str(&pin)
                     .map_err(|_| BundleRefusal::CidFormInvalid(pin.clone()))?;
                 let slot = bundle_slot(store, &cid);
-                if !slot.exists() {
-                    return Err(BundleRefusal::Missing(cid.to_string()));
+                match std::fs::symlink_metadata(&slot) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(BundleRefusal::Missing(cid.to_string()));
+                    }
+                    Err(error) => return Err(BundleRefusal::Store(error.to_string())),
                 }
                 let walked = walk_folder(&slot, *budget)?;
                 if walked.bundle.cid().to_string() != pin {

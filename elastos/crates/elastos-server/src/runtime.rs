@@ -2707,6 +2707,13 @@ impl Runtime {
         Ok(())
     }
 
+    /// Keep one publisher trust view across the root and its dependencies.
+    pub(crate) async fn signature_verifier(
+        &self,
+    ) -> tokio::sync::RwLockReadGuard<'_, SignatureVerifier> {
+        self.signature_verifier.read().await
+    }
+
     /// Check a bundle's signature file against the keys this Home trusts:
     /// the same verifier, with the same keys, as every other admission here.
     pub async fn check_bundle_signature(

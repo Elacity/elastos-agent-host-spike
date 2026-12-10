@@ -69,7 +69,7 @@ fn rows() -> Vec<Row> {
             "start_approved_provider_bundle",
             &confined_spawn,
             "confined provider",
-            "signed bundle+exact signed install grant+bound executable",
+            "signed bundle+closure+exact signed install grant+bound executable",
             "P2-10 S4",
             1,
         ),
@@ -1238,7 +1238,7 @@ fn every_executable_loader_has_an_authority_row() {
                 | "checked storage+Seatbelt profile"
                 | "none"
                 | "admitted rights+checked directory+bound executable"
-                | "signed bundle+exact signed install grant+bound executable"
+                | "signed bundle+closure+exact signed install grant+bound executable"
         ));
         assert!(!row.kind.is_empty());
         let key = (row.file.to_string(), row.function.to_string(), row.call);
@@ -1627,7 +1627,12 @@ struct Bind {
 /// closure starts that admit a pin, `run_signer`'s folder walk plus its
 /// signature and slot-accept checks, the stage walk, and the Windows walk.
 fn binds() -> Vec<Bind> {
-    let mut binds = Vec::new();
+    let mut binds = vec![Bind {
+        file: "elastos-server/src/provider_install.rs",
+        function: "start_approved_provider_bundle",
+        call: String::new(),
+        needle: "admit_pinned_closure(".to_owned(),
+    }];
     for row in rows() {
         if row.checks == "CID+DID+closure" && row.function != "run_signer" {
             let agent_host = ["verify_agent_host"];
@@ -1786,14 +1791,17 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     let is_closure = |bind: &Bind| {
         matches!(
             bind.needle.as_str(),
-            "verify_installed_release_capsule(" | "judge_installed_closure(" | "admit_capsule("
+            "verify_installed_release_capsule("
+                | "judge_installed_closure("
+                | "admit_capsule("
+                | "admit_pinned_closure("
         ) || bind.needle == start_pin
             || bind.needle == install_pin
             || bind.needle == release_pin
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 20, "a closure row was added or dropped");
+    assert_eq!(closure, 21, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1801,7 +1809,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        20,
+        21,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1861,7 +1869,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        30,
+        31,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

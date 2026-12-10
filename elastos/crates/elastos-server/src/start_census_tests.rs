@@ -403,7 +403,7 @@ fn places() -> Vec<Place> {
             "start_approved_provider_bundle",
             [spawn.as_str(), "_confined"].concat(),
             1,
-            "P2-10: signed bundle, exact signed owner approval, confined executable",
+            "P2-10: signed bundle+closure, signed approval, confined executable",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -1009,19 +1009,26 @@ fn resolve_module(from: &Path, name: &str, path_attr: Option<&str>) -> Option<Pa
 /// `text` with every item that carries `#[cfg(test)]` or
 /// `#[cfg(all(test, ...))]` removed.
 pub(super) fn without_test_items(text: &str) -> String {
-    let code = code_only(text);
-    let bytes = code.as_bytes();
     let mut out = String::new();
     let mut cursor = 0;
-    while cursor < bytes.len() {
-        let Some((start, end)) = next_test_attribute(&code, cursor) else {
-            out.push_str(&text[cursor..]);
-            break;
-        };
-        out.push_str(&text[cursor..start]);
-        cursor = item_end(bytes, end);
+    for range in test_item_ranges(text) {
+        out.push_str(&text[cursor..range.start]);
+        cursor = range.end;
     }
+    out.push_str(&text[cursor..]);
     out
+}
+
+/// Byte ranges occupied by test-only items, in source order.
+pub(super) fn test_item_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let code = code_only(text);
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while let Some((start, attribute_end)) = next_test_attribute(&code, cursor) {
+        cursor = item_end(code.as_bytes(), attribute_end);
+        ranges.push(start..cursor);
+    }
+    ranges
 }
 
 /// The range of the next attribute that makes its item test-only.

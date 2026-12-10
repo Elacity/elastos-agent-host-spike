@@ -7033,6 +7033,271 @@ int main(void) {
         refused(&home, &registry, &cid, "bundle_signature_unparsed").await;
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn pinned_fixture(
+        dependency_manifest: &str,
+        pin_name: &str,
+        scheme: &str,
+    ) -> (Home, String, String) {
+        let source = tempfile::tempdir().unwrap();
+        let component = quiet_component();
+        fs::write(source.path().join("capsule.json"), dependency_manifest).unwrap();
+        fs::write(source.path().join(ENTRYPOINT), &component).unwrap();
+        let dependency = bundle_cid(source.path()).unwrap();
+        let (home, provider) = fixture_manifest(true, |manifest| {
+            manifest["provides"] = format!("elastos://{scheme}/*").into();
+            manifest["authority"]["capabilities"][0]["resource"] =
+                format!("elastos://{scheme}/*").into();
+            manifest["requires"] = serde_json::json!([
+                {"name": pin_name, "kind": "capsule", "cid": dependency}
+            ]);
+        })
+        .await;
+        assert_eq!(home.stage(source.path(), &key(144)).await, dependency);
+        approve(&home, &provider).await;
+        (home, provider, dependency)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn dependency_refusal(
+        dependency_manifest: &str,
+        pin_name: &str,
+        fault: &str,
+        code: &str,
+    ) {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let scheme = format!("pin-refusal-{pin_name}{fault}");
+        let (home, provider, dependency) =
+            pinned_fixture(dependency_manifest, pin_name, &scheme).await;
+        assert!(!elastos_runtime::provider::provider_scheme_interned(
+            &scheme
+        ));
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        let cid = dependency.parse().unwrap();
+        let slot = bundle_slot(&home.data(), &cid);
+        match fault {
+            "missing" => fs::rename(&slot, home.dir.path().join("removed-slot")).unwrap(),
+            "broken-link" => {
+                fs::rename(&slot, home.dir.path().join("removed-slot")).unwrap();
+                std::os::unix::fs::symlink("no-such-slot", &slot).unwrap();
+            }
+            "changed" => {
+                let mut bytes = fs::read(slot.join(ENTRYPOINT)).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                home.overwrite(&dependency, ENTRYPOINT, &bytes);
+            }
+            "unsigned" => fs::remove_file(bundle_signature_path(&home.data(), &cid)).unwrap(),
+            "untrusted" => {
+                let path = bundle_signature_path(&home.data(), &cid);
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::write(path, signed(&dependency, &key(145))).unwrap();
+            }
+            "" => {}
+            _ => panic!("unknown dependency fixture fault"),
+        }
+        crate::test_support::on_provider_runtime(refused(&home, &registry, &provider, code)).await;
+        // Confined spawn requires this reservation and the storage root.
+        assert!(!elastos_runtime::provider::provider_scheme_interned(
+            &scheme
+        ));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_require_a_dependency_slot() {
+        dependency_refusal(&manifest("member"), "member", "missing", "bundle_missing").await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_require_the_exact_dependency_bytes() {
+        dependency_refusal(
+            &manifest("member"),
+            "member",
+            "changed",
+            "bundle_cid_mismatch",
+        )
+        .await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_require_transitive_pins() {
+        let loose = manifest_with(
+            "member",
+            "requires",
+            serde_json::json!([{"name": "leaf", "kind": "capsule"}]),
+        );
+        dependency_refusal(&loose, "member", "", "bundle_requirement_unpinned").await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_check_dependency_name_signature_and_slot_type() {
+        let member = manifest("member");
+        for (name, fault, code) in [
+            ("other", "", "bundle_requirement_mismatch"),
+            ("member", "unsigned", "bundle_unsigned"),
+            ("member", "untrusted", "bundle_signature_not_accepted"),
+            ("member", "broken-link", "bundle_walk_unreadable"),
+        ] {
+            dependency_refusal(&member, name, fault, code).await;
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn exercise_provider_start_routes(pinned: bool) {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, cid) = if pinned {
+            let (home, cid, _) = pinned_fixture(&manifest("member"), "member", "example").await;
+            (home, cid)
+        } else {
+            let (home, cid) = fixture(true).await;
+            approve(&home, &cid).await;
+            (home, cid)
+        };
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "serve", "fixture").unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
+        let pid = probe(&registry).await;
+        stop(&home.runtime, &registry, &cid).await.unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(registry.schemes().await.is_empty());
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
+        let pid = probe(&registry).await;
+        stop(&home.runtime, &registry, &cid).await.unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(registry.schemes().await.is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_start_with_a_valid_dependency() {
+        exercise_provider_start_routes(true).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_preserve_start_without_dependencies() {
+        exercise_provider_start_routes(false).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_also_refuse_a_direct_unpinned_store_bundle() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, original) = fixture(true).await;
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(home.slot_file(&original, "capsule.json")).unwrap())
+                .unwrap();
+        let scheme = "pin-refusal-direct";
+        manifest["provides"] = format!("elastos://{scheme}/*").into();
+        manifest["authority"]["capabilities"][0]["resource"] =
+            format!("elastos://{scheme}/*").into();
+        manifest["requires"] = serde_json::json!([{"name": "loose", "kind": "capsule"}]);
+        // Staging would reject this manifest. Put the signed bytes directly in the slot.
+        let executable = fs::read(home.slot_file(&original, ENTRYPOINT)).unwrap();
+        let source = home.bundle("direct-unpinned", &manifest.to_string(), &executable);
+        let cid = bundle_cid(&source).unwrap();
+        let parsed = cid.parse().unwrap();
+        fs::rename(source, bundle_slot(&home.data(), &parsed)).unwrap();
+        fs::write(
+            bundle_signature_path(&home.data(), &parsed),
+            signed(&cid, &key(144)),
+        )
+        .unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        refused(&home, &registry, &cid, "bundle_requirement_unpinned").await;
+        assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_share_the_closure_depth_limit() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let component = quiet_component();
+        let mut sources = Vec::new();
+        let mut child: Option<(&str, String)> = None;
+        for name in ["leaf", "deep", "inner"] {
+            let bytes = if let Some((child_name, ref child_cid)) = child {
+                manifest_pinning(name, &[(child_name, child_cid.as_str())])
+            } else {
+                manifest(name)
+            };
+            let source = tempfile::tempdir().unwrap();
+            fs::write(source.path().join("capsule.json"), bytes).unwrap();
+            fs::write(source.path().join(ENTRYPOINT), &component).unwrap();
+            child = Some((name, bundle_cid(source.path()).unwrap()));
+            sources.push(source);
+        }
+        let (_, inner) = child.unwrap();
+        let member = manifest_pinning("member", &[("inner", &inner)]);
+        let scheme = "pin-refusal-depth";
+        let (home, provider, _) = pinned_fixture(&member, "member", scheme).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        for source in sources {
+            home.stage(source.path(), &key(144)).await;
+        }
+        crate::test_support::on_provider_runtime(refused(
+            &home,
+            &registry,
+            &provider,
+            "bundle_closure_too_deep",
+        ))
+        .await;
+        assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_use_only_the_budget_left_by_the_root() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let (home, provider, _) = pinned_fixture(&manifest("member"), "member", "pin-budget").await;
+        let data = home.data();
+        let cid = provider.parse().unwrap();
+        for max_entries in [4, 3] {
+            let budget = Budget {
+                max_entries,
+                ..BUNDLE_WALK_BUDGET
+            };
+            let root =
+                crate::bundle_admission::walk_folder(&bundle_slot(&data, &cid), budget).unwrap();
+            let trust = home.runtime.signature_verifier().await;
+            let result = crate::bundle_admission::admit_pinned_closure(
+                &cid,
+                root.bundle.manifest_name(),
+                root.bundle.entry("capsule.json").unwrap(),
+                &trust,
+                crate::bundle_admission::budget_after(budget, &root.report),
+                &data,
+            )
+            .await;
+            if max_entries == 4 {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().code(), "bundle_walk_over_budget");
+            }
+        }
+    }
+
     async fn probe(registry: &ProviderRegistry) -> libc::pid_t {
         probe_on(registry, "example").await
     }
