@@ -145,6 +145,7 @@ import ctypes
 import fcntl
 import gzip
 import hashlib
+import http.client
 import http.server
 import io
 import json
@@ -169,6 +170,14 @@ import urllib.request
 import urllib.parse
 import zlib
 from types import SimpleNamespace
+
+
+def fixture_records_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("release_fixture_records", Path(__file__).with_name("release-fixture-records.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def digest(path):
@@ -1683,6 +1692,7 @@ def cli_verify_setup_support(root, manifest, home_path):
 # its maintainer-signed release by CID and SHA-256; pin-previous-release moves it.
 CLI_PREVIOUS_PIN = Path(__file__).with_name("update-hop-previous-release.json")
 CLI_PREVIOUS_ORIGIN = "https://elastos.elacitylabs.com"
+CLI_PREVIOUS_ASSETS_ORIGIN = "https://github.com/elastos/elastos-runtime/releases/download"
 # The Home profile the journey installs, plus custody, which a release lists outside it (#238).
 CLI_PREVIOUS_COMPONENTS = (*CLI_SETUP_COMPONENTS, "custody-provider")
 
@@ -1767,11 +1777,58 @@ def cli_previous_release(path, pin):
     return payload
 
 
+def cli_url_bytes(url, limit, item=None):
+    """Read bounded bytes through at most five redirects, preserving HTTPS."""
+    label = item or url
+    bound = f"previous release download {label} exceeds its {limit}-byte bound"
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    previous_scheme = None
+    for hop in range(6):
+        parsed = urllib.parse.urlsplit(url)
+        loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+        need(parsed.hostname and parsed.username is None and parsed.password is None
+             and (parsed.scheme == "https" or (parsed.scheme == "http" and loopback))
+             and not (previous_scheme == "https" and parsed.scheme != "https"),
+             "previous release download requires HTTPS or loopback HTTP without a downgrade")
+        handlers = [NoRedirect()]
+        if loopback:
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        request = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+        try:
+            try:
+                response = opener.open(request, timeout=300)
+            except urllib.error.HTTPError as error:
+                error.close()
+                if error.code not in (301, 302, 303, 307, 308):
+                    raise
+                need(hop < 5, "previous release download exceeds five redirects")
+                location = error.headers.get("Location")
+                need(location, "previous release redirect lacks a target")
+                previous_scheme = parsed.scheme
+                url = urllib.parse.urljoin(url, location)
+                continue
+            with response:
+                need(response.status == 200 and response.headers.get("Content-Encoding", "identity") == "identity",
+                     "previous release download requires unencoded HTTP 200")
+                length = response.headers.get("Content-Length")
+                if length is not None:
+                    need(re.fullmatch(r"[0-9]+", length), "previous release download has invalid Content-Length")
+                    need(int(length) <= limit, bound)
+                raw = response.read(limit + 1)
+                need(len(raw) <= limit, bound)
+                need(length is None or len(raw) == int(length), "previous release download " + label + " is truncated")
+            return raw
+        except http.client.HTTPException as error:
+            raise ValueError("previous release download " + label + " failed: " + str(error)) from error
+
+
 def cli_origin_bytes(path, limit):
-    with urllib.request.urlopen(CLI_PREVIOUS_ORIGIN + path, timeout=300) as response:
-        raw = response.read(limit + 1)
-    need(len(raw) <= limit, "previous release download exceeds its bound")
-    return raw
+    return cli_url_bytes(CLI_PREVIOUS_ORIGIN + path, limit, item=path)
 
 
 def cli_pin_previous_release(path=None):
@@ -2013,7 +2070,7 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
     release_platform = cli_host_platform()
     receipt = {"schema": "elastos.update-hop.previous-release-fetch/v1", "pin": pin, "downloaded": [], "cached": []}
 
-    def fetch(cid, sha256, size, name, fallback_path=None):
+    def fetch(cid, sha256, size, name, asset_name=None, fallback_path=None):
         # The release metadata is bound by its pinned hash; signed artifacts also by size.
         cached = cache / sha256
         if cached.is_file() and not cached.is_symlink() and digest(cached) == sha256:
@@ -2022,14 +2079,26 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
             try:
                 raw = cli_origin_bytes("/ipfs/" + cid, size or 1024 * 1024)
             except urllib.error.HTTPError as error:
-                # /ipfs/ enforces MAX_GATEWAY_FILE_SIZE (100 MiB); binaries above that are served at /artifacts/.
-                if error.code != 404 or not fallback_path:
+                error.close()
+                # The seed's IPFS gateway caps files at 100 MiB. GitHub binds the URL to the pinned version.
+                if error.code != 404 or not asset_name:
                     raise
-                raw = cli_origin_bytes(fallback_path, size or 1024 * 1024)
+                try:
+                    raw = cli_url_bytes(f"{CLI_PREVIOUS_ASSETS_ORIGIN}/v{release['version']}/{asset_name}",
+                                        size or 1024 * 1024, item=asset_name)
+                except urllib.error.HTTPError as asset_error:
+                    asset_error.close()
+                    # Canary releases can lack a GitHub tag. The seed bytes still need the signed size and hash.
+                    if asset_error.code != 404 or not fallback_path:
+                        raise
+                    raw = cli_origin_bytes(fallback_path, size or 1024 * 1024)
             need(size in (None, len(raw)) and hashlib.sha256(raw).hexdigest() == sha256, name + " differs from its signed hash")
             partial = cache / (sha256 + ".partial")
-            partial.write_bytes(raw)
-            os.replace(partial, cached)
+            try:
+                partial.write_bytes(raw)
+                os.replace(partial, cached)
+            finally:
+                partial.unlink(missing_ok=True)
             receipt["downloaded"].append(name)
         target = cli_path(output, name)
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2048,7 +2117,7 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
     need(release_platform in release["platforms"], "previous release has no build for this host")
     artifacts = release["platforms"][release_platform]
     fetch(artifacts["binary"]["cid"], artifacts["binary"]["sha256"], artifacts["binary"]["size"],
-          "elastos", fallback_path="/artifacts/elastos-" + release_platform)
+          "elastos", asset_name="elastos-" + release_platform, fallback_path="/artifacts/elastos-" + release_platform)
     fetch(artifacts["components"]["cid"], artifacts["components"]["sha256"], artifacts["components"]["size"],
           "components.json")
     return cli_previous_layout(output, release, cli_component_platform(release_platform), artifact, executable, receipt,
@@ -2345,9 +2414,15 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         # As releases publish (release-platform-input.py): an empty capsules map; web capsules
         # are external archives. A capsules entry makes `update` evict capsules/<name> after
         # refreshing it, which no released Home does.
-        components = add(prefix + "components.json", {"schema": "elastos.components/v1", "capsules": {}, "external": external,
+        component_manifest = {"schema": "elastos.components/v1", "capsules": {}, "external": external,
                          "profiles": {"home": {"description": "Qualified fixture Home", "components": list(current["setup_components"])}},
-                         "model_catalog": {"head_cid": manifest["files"][catalogue]["cid"], "publisher_dids": [manifest["signer_did"]]}})
+                         "model_catalog": {"head_cid": manifest["files"][catalogue]["cid"], "publisher_dids": [manifest["signer_did"]]}}
+        if not prefix:
+            artifact_paths = {**setup["artifacts"], "custody-provider": custody}
+            component_manifest = fixture_records.bind(component_manifest,
+                lambda path: Path(artifact_paths[path]).read_bytes() if Path(artifact_paths[path]).is_absolute()
+                else (root / artifact_paths[path]).read_bytes(), helper)
+        components = add(prefix + "components.json", component_manifest)
         content(components)
         if not prefix:
             value = cli_json(root / components)
@@ -2396,6 +2471,8 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         content(catalogue, raw=True)
         opener = add("home-opener", Path("/usr/bin/true"), 0o700)
         content(opener)
+        fixture_records = fixture_records_module()
+        helper = fixture_records.bundle_helper()
         new = package_support("", sets["new"], catalogue)
         old = package_support("previous/", sets["old"], catalogue)
         manifest["setup"], manifest["qualified_capsules"] = new["setup"], new["qualified_capsules"]
@@ -2458,6 +2535,9 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             release_payload = {"schema": "elastos.release/v1", "channel": "canary", "version": version,
                                "source": manifest["old" if phase == "old" else "new"]["source"], "changes": ["Fixture " + phase],
                                "platforms": {phase_platform: {"binary": binary_binding, "components": binding(components)}}}
+            if phase != "old":
+                release_payload.update(fixture_records.release_fields(cli_json(root / components), version,
+                    lambda payload, domain: sign(payload, domain, keys[phase == "wrong-signer-release"])))
             release = add(phase + "/release.json", sign(release_payload, "elastos.release.v1", keys[phase == "wrong-signer-release"]))
             content(release)
             head_payload = {"schema": "elastos.release.head/v1", "channel": "canary", "version": version,
@@ -2824,9 +2904,9 @@ def cli_failure_diagnostics(processes, manifest, homes, stage):
             errors.append(name + ": " + cli_safe_error(error))
 
     try:
-        # Controller, Home start, System browser, Undo and apply output of this run.
+        # Controller, Home start, System browser, Undo, apply and repeat output of this run.
         for path in sorted(processes.output.glob("*.std*")):
-            if re.search(r"home-start|home-system|^undo-|^m2-apply", path.name) and path.stat().st_size:
+            if re.search(r"home-start|home-system|^undo-|^m2-apply|^m2-repeat", path.name) and path.stat().st_size:
                 keep("output/" + path.name, lambda path=path: cli_tail(path, secrets))
         for home in homes:
             directory = home / CLI_DATA
@@ -3138,6 +3218,70 @@ def cli_state(manifest, home_path, coordination=True):
                      and not relative.startswith(("backups/principal-root-upgrade-", *CLI_RELEASE_SUPPORT))},
             "preserved": {key: {relative: files(cli_path(directory, relative)) for relative in paths}
                           for key, paths in manifest["preserve"].items()}}
+
+
+
+def cli_repeat_custody(root, manifest, home_path):
+    """Exact custody files for installed capsule folders, derived from the new release.
+    Native executables keep their existing receipts; capsule archives, bundle-CID
+    receipts and the ledger are completed by the first candidate repeat.
+    """
+    publication = manifest["publications"]["new"]
+    release = cli_json(root / publication["release"])["payload"]
+    records = release.get("capsule_records_v2")
+    # Small observer self-tests also exercise the pre-records fixture format.
+    need(records is not None or "previous" not in manifest, "hop release has no v2 capsule records")
+    if records is None:
+        return {}
+    components = cli_json(root / publication["components"])
+    platform_name = cli_component_platform(manifest["platform"])
+    directory = home_path / CLI_DATA
+    expected, ledger = {}, {}
+    for name, component in components["external"].items():
+        for descriptor in (component, component.get("capsule_metadata")):
+            if descriptor is None:
+                continue
+            keys = (platform_name, *CLI_PLATFORM_ALIASES.get(platform_name, ()), "*")
+            info = next((descriptor["platforms"][key] for key in keys if key in descriptor.get("platforms", {})), None)
+            if info is None:
+                continue
+            relative = info.get("install_path", descriptor.get("install_path", ""))
+            if not relative.startswith("capsules/") or not (directory / relative).is_dir():
+                continue
+            need(relative == "capsules/" + name, "repeat custody folder differs from its release name")
+            matches = [row["payload"] for row in records if row["payload"]["name"] == name
+                       and row["payload"]["release_path"] == info.get("release_path")]
+            need(len(matches) == 1, "repeat custody record is absent or ambiguous")
+            record = matches[0]
+            sha = info.get("checksum", "").removeprefix("sha256:")
+            need(re.fullmatch(r"[0-9a-f]{64}", sha) and record["sha256"] == sha
+                 and record["cid"] == info["cid"] and record["bundle_cid"] == info["bundle_cid"],
+                 "repeat custody record differs from components")
+            expected["capsules/.archives/" + sha] = sha
+            receipt = (record["bundle_cid"] + "\n").encode()
+            expected["capsules/." + name + ".elastos-install-cid"] = hashlib.sha256(receipt).hexdigest()
+            ledger[str((directory / relative).resolve())] = record["bundle_cid"]
+    if ledger:
+        expected["capsules/.install-cids.lock"] = hashlib.sha256(b"").hexdigest()
+        raw = json.dumps(ledger, indent=2, sort_keys=True, ensure_ascii=False).encode()
+        expected["capsules/install-cids.json"] = hashlib.sha256(raw).hexdigest()
+    return expected
+
+
+def cli_verify_repeat_custody(before, after, custody):
+    additions = {path: sha for path, sha in custody.items() if path not in before}
+    need(all(before[path] == sha for path, sha in custody.items() if path in before),
+         "installed custody differs before first repeat")
+    need(after == before | additions,
+         "first repeat changed files beyond the release custody additions or changed user data")
+    return sorted(additions)
+
+
+def cli_repeat_did_not_fetch(text):
+    # Signed head/release discovery still runs. Support fetches announce their
+    # capsule before entering the Carrier transport, including a failed fetch.
+    need(not re.search(r"Resolving .* from elastos://|Trying elastos://|Downloading |Repaired installed support", text),
+         "second repeat fetched or repaired installed support")
 
 
 def cli_refusal_state(manifest, case, home_path):
@@ -4003,10 +4147,22 @@ def cli_run(config, output, local_rehearsal=None):
             expected_sources["sources"][0].update(installed_version=manifest["new"]["version"], head_cid=manifest["files"][manifest["publications"]["new"]["head"]]["cid"])
             need(after["sources"] == expected_sources and after["preserved"] == before["preserved"] and after["data"] == before["data"], "config/data/support preservation differs")
             apply["status"] = "passed"
+            custody_before = files(consumer / CLI_DATA)
+            custody = cli_repeat_custody(root, manifest, consumer)
             reply = command(consumer, ["update"], "m2-repeat")
-            need(cli_success(processes, "m2-repeat", reply) and "Installed release is up to date." in processes.text("m2-repeat")
-                 and cli_state(manifest, consumer) == after, "repeat update changed the installed fixture")
-            result["paths"]["m2-discovery"]["checks"]["repeat"] = {"status": "passed", **reply}
+            need(cli_success(processes, "m2-repeat", reply) and "Installed release is up to date." in processes.text("m2-repeat"),
+                 "first repeat update failed")
+            additions = cli_verify_repeat_custody(custody_before, files(consumer / CLI_DATA), custody)
+            repeated = cli_state(manifest, consumer)
+            need(repeated["binary"] == after["binary"], "first repeat changed the installed Runtime")
+            result["paths"]["m2-discovery"]["checks"]["repeat"] = {"status": "passed", "custody_additions": additions, **reply}
+            reply = command(consumer, ["update"], "m2-repeat-noop")
+            need(cli_success(processes, "m2-repeat-noop", reply) and "Installed release is up to date." in processes.text("m2-repeat-noop")
+                 and cli_state(manifest, consumer) == repeated, "second repeat update changed the installed fixture")
+            cli_repeat_did_not_fetch(processes.text("m2-repeat-noop") + processes.text("m2-repeat-noop", "stderr"))
+            need(files(consumer / CLI_DATA) == custody_before | {path: custody[path] for path in additions},
+                 "second repeat changed installed support or user data")
+            result["paths"]["m2-discovery"]["checks"]["repeat-noop"] = {"status": "passed", **reply}
             if manifest["platform"].endswith("-linux") and "initial_home" in manifest and CLI_SYSTEM_PHASE in manifest["publications"]:
                 ubuntu_layout()
         refusals = manifest["selectors"]["m1-install"]["refusals"]

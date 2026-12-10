@@ -2935,3 +2935,90 @@ async fn original_epoch_opens_and_reads_after_learning_a_signed_successor() {
         .unwrap();
     assert_eq!(clear.as_slice(), clear_part(part).as_slice());
 }
+
+/// An opened, encrypted pool session for the Runtime viewer receipt journey.
+/// The regular pool fixture makes the release and delivery secret; the Carrier
+/// fixture returns its sealed bytes through the production pool client.
+pub(crate) async fn play_receipt_pool_fixture(
+    viewer_handle: PoolViewerHandle,
+    expires_at: u64,
+) -> (
+    PoolDeliveryEntry,
+    PoolViewerSessions,
+    std::sync::Arc<dyn elastos_runtime::provider::ProviderCarrierInvoker>,
+) {
+    use serde_json::Value;
+
+    struct ReceiptCarrier(Vec<(Value, Vec<u8>)>);
+    #[async_trait::async_trait]
+    impl elastos_runtime::provider::ProviderCarrierInvoker for ReceiptCarrier {
+        async fn invoke_carrier_provider(
+            &self,
+            _: &ProviderCarrierRoute,
+            invocation: &elastos_runtime::provider::ProviderInvocation,
+            request: Value,
+        ) -> Result<Value, elastos_runtime::provider::ProviderError> {
+            if invocation.op == "session.close" {
+                return Ok(serde_json::json!({"status": "ok", "data": {}}));
+            }
+            assert_eq!(invocation.op, "session.read");
+            let sealed = &self
+                .0
+                .iter()
+                .find(|(part, _)| *part == request["part"])
+                .unwrap()
+                .1;
+            Ok(serde_json::json!({"status": "ok", "data": {
+                "sealed_b64": base64::engine::general_purpose::STANDARD.encode(sealed),
+            }}))
+        }
+    }
+    let pool = pool(1);
+    let keys = PoolDeliveryKeys::default();
+    let (servers, _, opened) = opened_viewer(&pool, &keys).await;
+    let mut entry = keys.take(&opened.handle).unwrap();
+    entry.expires_at = expires_at;
+    let mut responses = Vec::new();
+    for part in [
+        ViewerPartIndexV1::MediaV1Init,
+        ViewerPartIndexV1::MediaV1Segment(0),
+        ViewerPartIndexV1::MediaV1Segment(1),
+        ViewerPartIndexV1::DashInit { rendition: 0 },
+        ViewerPartIndexV1::DashInit { rendition: 1 },
+        ViewerPartIndexV1::DashSegment {
+            rendition: 0,
+            index: 0,
+        },
+        ViewerPartIndexV1::DashSegment {
+            rendition: 1,
+            index: 0,
+        },
+        ViewerPartIndexV1::DashSegment {
+            rendition: 0,
+            index: 1,
+        },
+        ViewerPartIndexV1::DashSegment {
+            rendition: 1,
+            index: 1,
+        },
+    ] {
+        let sealed = servers
+            .read_sealed(
+                &entry.servers[0],
+                &PoolSessionReadV1 {
+                    session_id: entry.session_ids[0],
+                    part,
+                },
+            )
+            .await
+            .unwrap();
+        responses.push((elastos_protected_content_runtime::part_json(part), sealed));
+    }
+    // The Runtime chooses its own handle; the pool session AAD uses session IDs.
+    assert_ne!(viewer_handle, [0; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1]);
+    (
+        entry,
+        opened.sessions,
+        std::sync::Arc::new(ReceiptCarrier(responses)),
+    )
+}

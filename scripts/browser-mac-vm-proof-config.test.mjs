@@ -55,6 +55,8 @@ test("Mac proof follows each target's generated socket and selects the product a
   const sockets = [];
   for (const home of ["Home One", "Home Two"]) {
     const dataDir = path.join(root, home, "Library/Application Support/elastos");
+    mkdirSync(path.join(dataDir, "bin"), { recursive: true });
+    writeFileSync(path.join(dataDir, "bin/debugfs"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
     execFileSync(process.execPath, [generatorPath, "--data-dir", dataDir, "--platform", "darwin-arm64"]);
     const config = JSON.parse(readFileSync(configPath(dataDir), "utf8"));
     const socket = config.adapters.find(entry => entry.id === "browser-vm-product").supervisor.control_socket_path;

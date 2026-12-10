@@ -31,6 +31,22 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 SOURCE = WORKFLOW.read_text()
 # CI source-gate steps run sections of this script; it owns the command list.
 SOURCE_GATE = (WORKFLOW.parents[2] / "scripts/test-source-gate.sh").read_text()
+HOSTED_REDTEAM_STEP = (
+    'name: hosted red-team suite\n'
+    '        working-directory: lab/redteam\n'
+    '        run: |\n'
+    '          set -euo pipefail\n'
+    '          python3 -I ../../scripts/redteam-gate.py hosted\n'
+    '          if ! dirty="$(git -C ../.. status --porcelain --untracked-files=all -- lab/redteam)"; then\n'
+    '            echo "redteam: git status failed" >&2\n'
+    '            exit 1\n'
+    '          fi\n'
+    '          if [[ -n "$dirty" ]]; then\n'
+    '            printf \'redteam: dirty tree under lab/redteam:\\n%s\\n\' "$dirty" >&2\n'
+    '            exit 1\n'
+    '          fi\n'
+)
+
 CACHE_ACTION = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
 LOCAL_CACHE_ACTION = "./.github/actions/rust-compile-cache"
 UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules"}
@@ -70,6 +86,16 @@ def jobs(source):
 
 
 JOBS = jobs(SOURCE)
+# The Studio runner's job-started hook (ops/studio-runner/README.md; the live host copy must match it).
+STUDIO_HOOK = WORKFLOW.parents[2] / "ops/studio-runner/mq-only.sh"
+STUDIO_QUEUE_PREFIX = "refs/heads/gh-readonly-queue/spike/agent-host/pr-"
+# Merge-group refs that are not this fork's spike/agent-host queue: another base, a base that
+# shares the prefix, a base nested under spike/agent-host/, and the branch itself.
+STUDIO_REFUSED_QUEUE_REFS = ("refs/heads/gh-readonly-queue/main/pr-1-abc",
+                             "refs/heads/gh-readonly-queue/spike/agent-host-other/pr-1-abc",
+                             "refs/heads/gh-readonly-queue/spike/agent-host/other/pr-1-abc",
+                             "refs/heads/spike/agent-host")
+TEST_ELASTOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) && fromJSON(\'["self-hosted","linux","arm64","elastos-mq"]\') || \'ubuntu-24.04\''
 CACHE_RE = re.compile(
     r"uses: (?:Swatinem/rust-cache|actions/cache(?:/restore|/save)?)@"
     r"|uses: \./\.github/actions/rust-compile-cache\b"
@@ -108,7 +134,7 @@ def evaluate(expression, context):
     expression = re.sub(r"(?:github|inputs|env|steps|matrix|needs)\.[\w.-]+",
                         lambda match: repr(context[match[0]]), expression)
     return eval(expression, {"__builtins__": {}},
-                {"startsWith": str.startswith, "true": True, "false": False})
+                {"startsWith": str.startswith, "fromJSON": json.loads, "true": True, "false": False})
 
 
 def event_context(event, ref, ref_type="", override="", head_ref=None, **extra):
@@ -960,6 +986,272 @@ def validate_release_builds_are_hermetic(source):
                 raise AssertionError(f"release builds retain fresh outputs and support parity: {job}")
 
 
+class PlaywrightDependenciesTests(unittest.TestCase):
+    def test_hosted_install_and_rootless_parity(self):
+        for job in ("test-behaviour", "test-elastos", "test-capsules"):
+            job_steps = steps(job)
+            install, = [s for s in job_steps if s.startswith("name: install Playwright system libraries\n")]
+            parity, = [s for s in job_steps if s.startswith("name: verify Playwright system library parity\n")]
+            self.assertEqual(field(install, "if"), "runner.environment == 'github-hosted'")
+            self.assertIn("bash scripts/ci-apt-prerequisites.sh", install)
+            self.assertIn("${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}", install)
+            self.assertEqual(field(parity, "if"), "runner.environment == 'github-hosted'")
+            self.assertIn("python3 -I scripts/ci-playwright-deps-check.py", parity)
+            self.assertNotIn("sudo", parity)
+            self.assertLess(job_steps.index(install), job_steps.index(parity))
+            for step in job_steps:
+                self.assertNotRegex(step, r"uses: actions/cache(?:/restore|/save)?@")
+            if job != "test-behaviour":
+                fixture, = [s for s in job_steps if s.startswith("name: install content boundary browser fixture\n" if job == "test-elastos" else "name: install browser layout smoke tools\n")]
+                self.assertIn('RUNNER_ENVIRONMENT: ${{ runner.environment }}', fixture)
+                self.assertIn('if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then', fixture)
+                hosted, other = fixture.split('if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then', 1)[1].split('else', 1)
+                self.assertNotIn('--with-deps', hosted)
+                self.assertIn('--with-deps', other)
+                self.assertIn('chromium webkit', parity)
+                self.assertLess(job_steps.index(install), job_steps.index(fixture))
+                self.assertLess(job_steps.index(fixture), job_steps.index(parity))
+                self.assertLess(job_steps.index(parity), next(i for i, s in enumerate(job_steps) if s.startswith('name: Rust compile cache statistics\n')))
+            else:
+                self.assertIn("PLAYWRIGHT_SYSTEM_DEPS: ${{ runner.environment == 'github-hosted' && 'installed' || '' }}", JOBS[job])
+                self.assertIn('browser/node_modules/.bin/playwright" chromium', parity)
+                self.assertIn('--node "${inputs}/core/node_modules/node/bin/node"', parity)
+                self.assertIn('core/node_modules/playwright-core/cli.js" chromium', parity)
+
+    def test_installed_home_hosted_dependencies(self):
+        for job in ('source-home-linux', 'source-home-linux-arm64', 'update-hop-linux'):
+            with self.subTest(job=job):
+                job_steps = steps(job)
+                guard = "runner.environment == 'github-hosted'"
+                install, = [s for s in job_steps if s.startswith('name: install Playwright system libraries\n')]
+                parity, = [s for s in job_steps if s.startswith('name: verify Playwright system library parity\n')]
+                browser, = [s for s in job_steps if s.startswith('name: prepare installed Home browser\n')]
+                self.assertEqual(field(install, 'if'), guard)
+                self.assertEqual(field(parity, 'if'), guard)
+                self.assertIn('bash scripts/ci-apt-prerequisites.sh', install)
+                if job == 'update-hop-linux':
+                    self.assertIn('CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}', install)
+                else:
+                    self.assertEqual(field(install, 'timeout-minutes'), '13')
+                    self.assertIn('MATRIX_OS: ${{ matrix.os }}', install)
+                    self.assertIn('${CI_PLAYWRIGHT_APT_PACKAGES:?}', install)
+                    self.assertIn('${CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04:?}', install)
+                self.assertIn('RUNNER_ENVIRONMENT: ${{ runner.environment }}', browser)
+                condition = 'if [ "$RUNNER_ENVIRONMENT" = github-hosted ]'
+                self.assertNotIn('MATRIX_OS', browser)
+                hosted, other = browser.split(condition + '; then', 1)[1].split('else', 1)
+                self.assertIn('playwright install chromium --only-shell', hosted)
+                self.assertNotIn('--with-deps', hosted)
+                self.assertIn('playwright install chromium --with-deps --only-shell', other)
+                self.assertIn('python3 -I scripts/ci-playwright-deps-check.py elastos/tools/browser-playwright-engine/node_modules/.bin/playwright chromium', parity)
+                self.assertNotIn('sudo', parity)
+                self.assertLess(job_steps.index(install), job_steps.index(browser) - 1)
+                self.assertGreater(job_steps.index(parity), job_steps.index(browser) + 1)
+        self.assertIn('steps: *source_home_linux_steps', JOBS['source-home-linux-arm64'])
+        self.assertIn('ubuntu-22.04-arm', JOBS['source-home-linux-arm64'])
+        two_home, = [s for s in steps('source-home-linux') if s.startswith('name: installed two-Home Community and direct messages\n')]
+        self.assertIn("PLAYWRIGHT_SYSTEM_DEPS: ${{ runner.environment == 'github-hosted' && 'installed' || '' }}", two_home)
+        journey = (WORKFLOW.parents[2] / 'scripts/ci-installed-journeys.sh').read_text()
+        parity = journey.split('scripts/test-behaviour.sh inputs', 1)[1].split('export NODE_PATH', 1)[0]
+        self.assertIn('if [[ "${PLAYWRIGHT_SYSTEM_DEPS:-}" == installed ]]; then', parity)
+        self.assertIn('python3 -I scripts/ci-playwright-deps-check.py "$inputs/browser/node_modules/.bin/playwright" chromium', parity)
+        self.assertIn('python3 -I scripts/ci-playwright-deps-check.py --node "$inputs/core/node_modules/node/bin/node" "$inputs/core/node_modules/playwright-core/cli.js" chromium', parity)
+
+    def test_installed_home_hosted_os_dispatch(self):
+        def package_list(name):
+            match = re.search(rf"(?m)^  {name}: >-\n((?:    [^\n]+\n)+)", SOURCE)
+            self.assertIsNotNone(match, name)
+            tokens = match[1].split()
+            self.assertEqual(len(tokens), len(set(tokens)))
+            for token in tokens:
+                self.assertRegex(token, r"^[a-z0-9][a-z0-9+.-]*$")
+            return tokens
+
+        current = package_list('CI_PLAYWRIGHT_APT_PACKAGES')
+        jammy = package_list('CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04')
+        # Playwright 1.59.1 ubuntu22.04-arm64 tools + chromium, extracted offline.
+        expected = """
+            fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji
+            fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei libasound2
+            libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 libdbus-1-3
+            libdrm2 libfontconfig1 libfreetype6 libgbm1 libglib2.0-0 libnspr4 libnss3
+            libpango-1.0-0 libwayland-client0 libx11-6 libxcb1 libxcomposite1 libxdamage1
+            libxext6 libxfixes3 libxkbcommon0 libxrandr2 xfonts-cyrillic xfonts-scalable xvfb
+        """.split()
+        self.assertEqual(set(jammy), set(expected))
+        self.assertFalse(any('t64' in package for package in jammy))
+        for job in ('source-home-linux', 'source-home-linux-arm64'):
+            install, = [s for s in steps(job) if s.startswith('name: install Playwright system libraries\n')]
+            shell = textwrap.dedent(install.split('        run: |\n', 1)[1])
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'scripts').mkdir()
+                receipt = root / 'packages'
+                (root / 'scripts/ci-apt-prerequisites.sh').write_text(
+                    '#!/bin/bash\nset -euo pipefail\nprintf "%s\\n" "${CI_APT_PACKAGES:?}" > packages\n')
+                env = {**os.environ,
+                       'CI_PLAYWRIGHT_APT_PACKAGES': ' '.join(current),
+                       'CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04': ' '.join(jammy),
+                       'CI_APT_PACKAGES': 'inherited-job-packages'}
+                for matrix_os, packages in (('ubuntu-24.04', current),
+                                             ('ubuntu-22.04-arm', jammy),
+                                             ('ubuntu-future', None)):
+                    with self.subTest(job=job, matrix_os=matrix_os):
+                        receipt.unlink(missing_ok=True)
+                        result = subprocess.run(['bash', '-euo', 'pipefail', '-c', shell],
+                                                cwd=root, env={**env, 'MATRIX_OS': matrix_os},
+                                                capture_output=True, text=True, timeout=10)
+                        if packages is None:
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn('::error::', result.stdout + result.stderr)
+                            self.assertFalse(receipt.exists())
+                        else:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(receipt.read_text().split(), packages)
+
+    def test_report_parity(self):
+        checker = WORKFLOW.parents[2] / 'scripts/ci-playwright-deps-check.py'
+        passed = 'All system dependencies are installed.'
+        missing = 'Missing system dependencies:\n  liba\n  libb'
+        cases = [
+            (passed, '', 0, True),
+            (missing, '', 1, False),
+            ('', missing, 1, False),
+            (passed, '', 1, False),
+            (passed + '\nextra junk', '', 0, False),
+            ('prefix ' + passed, '', 0, False),
+            ('', '', 0, False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / 'playwright'
+            cli.write_text("#!/usr/bin/env python3\nimport os, sys\nassert sys.argv[1:] == ['install-deps', '--dry-run', 'chromium']\nprint(os.environ['DRY_RUN'])\nprint(os.environ['DRY_ERR'], file=sys.stderr)\nsys.exit(int(os.environ['DRY_STATUS']))\n")
+            cli.chmod(0o755)
+            dpkg = Path(tmp) / 'dpkg-query'
+            dpkg.write_text('#!/bin/sh\necho unexpected-dpkg >&2\nexit 1\n')
+            dpkg.chmod(0o755)
+            for stdout, stderr, status, success in cases:
+                with self.subTest(stdout=stdout, stderr=stderr, status=status):
+                    env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'], DRY_RUN=stdout, DRY_ERR=stderr, DRY_STATUS=str(status))
+                    result = subprocess.run([sys.executable, '-I', str(checker), str(cli), 'chromium'], env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+                    if missing in (stdout, stderr):
+                        self.assertIn('liba', result.stderr)
+                        self.assertIn('libb', result.stderr)
+                    if success:
+                        self.assertIn('all system dependencies installed', result.stdout)
+
+    def test_parity_subprocess_bounds(self):
+        checker = runpy.run_path(str(WORKFLOW.parents[2] / 'scripts/ci-playwright-deps-check.py'))
+        for phase in ('dry-run', 'dpkg'):
+            with self.subTest(phase=phase):
+                calls = []
+                def run(command, **kwargs):
+                    calls.append((command, kwargs))
+                    if phase == 'dpkg' and len(calls) == 1:
+                        return subprocess.CompletedProcess(command, 0, 'apt-get install liba', '')
+                    raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+                with mock.patch.object(sys, 'argv', ['checker', 'playwright', 'chromium']), mock.patch.object(subprocess, 'run', side_effect=run), mock.patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                    self.assertEqual(checker['main'](), 1)
+                self.assertEqual(calls[0][1]['timeout'], 60)
+                self.assertFalse(calls[0][1]['check'])
+                if phase == 'dpkg':
+                    self.assertEqual(calls[1][1]['timeout'], 30)
+                self.assertIn('timed out', stderr.getvalue())
+
+    def test_each_engine_apt_restore_keeps_its_verifier(self):
+        # Keep this job-specific check alongside the existing first-call mutation.
+        for job in ('engine-llama-amd64', 'engine-llama-arm64'):
+            with self.subTest(job=job):
+                changed_job = JOBS[job].replace('run: bash scripts/ci-apt-prerequisites.sh', 'run: true', 1)
+                self.assertNotEqual(changed_job, JOBS[job])
+                with self.assertRaises(AssertionError):
+                    validate_restores_are_verified(SOURCE.replace(JOBS[job], changed_job, 1))
+
+    def test_dry_run_package_parity(self):
+        checker = WORKFLOW.parents[2] / "scripts/ci-playwright-deps-check.py"
+        cases = [
+            ("apt-get update && apt-get install -y liba libb", 0, {}, True),
+            ("sudo -- sh -c 'apt-get update && apt-get install -y libb liba'", 0, {}, True),
+            ('bash -c "apt-get -o A=B install --no-install-recommends -t noble liba; apt-get install libb"', 0, {}, True),
+            ("apt-get install -y liba \\\n libb", 0, {}, True),
+            ("apt-get install liba \\\r\n libb", 0, {}, True),
+            ("apt-get install liba || apt-get install libb", 0, {}, True),
+            ("apt-get install -o A=B liba -t noble libb", 0, {}, True),
+            ("sudo -- sh -c 'bash -c \"apt-get install liba libb\"'", 0, {}, True),
+            ("apt-get install liba; apt-get install", 0, {}, False),
+            ("apt-get install liba\napt-get install libb", 0, {}, True),
+            ("apt-get install liba liba libb", 0, {}, True),
+            ("apt-get install liba libb", 0, {"liba": "install ok installed\ninstall ok installed\n"}, True),
+            ("apt-get install liba libb", 0, {"liba": "deinstall ok config-files\n"}, False),
+            ("apt-get install liba libb", 0, {"liba": "missing"}, False),
+            ("apt-get install liba libb", 0, {"liba": "prefix install ok installed suffix\n"}, False),
+            ("apt-get install liba libb", 0, {"liba": "error-installed"}, False),
+            ("", 0, {}, False),
+            ("apt-get update", 0, {}, False),
+            ("apt-get install -y", 0, {}, False),
+            ("apt-get install liba BAD", 0, {}, False),
+            ("apt-get install liba $(whoami)", 0, {}, False),
+            ("sudo -- sh -c 'unterminated", 0, {}, False),
+            ("apt-get install -o", 0, {}, False),
+            ("apt-get install liba libb", 1, {}, False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli = root / "playwright"
+            cli.write_text("#!/usr/bin/env python3\nimport os, sys\nassert sys.argv[1:] == ['install-deps', '--dry-run', 'chromium', 'webkit']\nprint(os.environ['DRY_RUN'])\nsys.exit(int(os.environ['DRY_STATUS']))\n")
+            dpkg = root / "dpkg-query"
+            dpkg.write_text("#!/usr/bin/env python3\nimport json, os, sys\nassert sys.argv[1:4] == ['-W', '-f=${Status}\\n', '--']\ns = json.loads(os.environ['PKG_STATUS']).get(sys.argv[4], 'install ok installed\\n')\nif s == 'missing': sys.exit(1)\nif s == 'error-installed': print('install ok installed'); sys.exit(1)\nprint(s, end='')\n")
+            node = root / "node"
+            node.write_text('#!/bin/sh\nexec "$@"\n')
+            for f in (cli, dpkg, node):
+                f.chmod(0o755)
+            for output, status, packages, success in cases:
+                for with_node in (False, True):
+                    with self.subTest(output=output, packages=packages, status=status, node=with_node):
+                        env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'], DRY_RUN=output, DRY_STATUS=str(status), PKG_STATUS=json.dumps(packages))
+                        result = subprocess.run([sys.executable, '-I', str(checker), *(['--node', str(node)] if with_node else []), str(cli), 'chromium', 'webkit'], env=env, capture_output=True, text=True)
+                        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+                        if packages and not success:
+                            self.assertIn('liba', result.stderr)
+                        if success:
+                            self.assertIn('2 packages', result.stdout)
+            result = subprocess.run([sys.executable, '-I', str(checker), str(cli)], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_behaviour_inputs_system_deps_matrix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = root / 'inputs'
+            shims = root / 'bin'
+            shims.mkdir()
+            node = shims / 'node'
+            node.write_text("#!/usr/bin/env python3\nimport sys\ns = sys.argv[-1]\nprint('1.60.0' if '/playwright/package.json' in s else '1.59.1' if '/playwright-core/package.json' in s else '24.21.0' if '/node/package.json' in s else '2.23.9')\n")
+            node.chmod(0o755)
+            for relative in ('browser/node_modules/.bin/playwright', 'core/node_modules/node/bin/node'):
+                shim = inputs / relative
+                shim.parent.mkdir(parents=True)
+                shim.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n')
+                shim.chmod(0o755)
+            wallet = inputs / 'walletconnect'
+            wallet.mkdir()
+            shutil.copyfile(WORKFLOW.parents[2] / 'scripts/walletconnect/package-lock.json', wallet / 'package-lock.json')
+            for ci, deps in itertools.product((None, '', 'true'), (None, '', 'installed', 'other')):
+                with self.subTest(ci=ci, deps=deps):
+                    calls = root / 'calls'
+                    calls.write_text('')
+                    env = dict(os.environ, PATH=str(shims) + os.pathsep + os.environ['PATH'], BEHAVIOUR_INPUTS=str(inputs), CALLS=str(calls))
+                    for key, value in (('CI', ci), ('PLAYWRIGHT_SYSTEM_DEPS', deps)):
+                        env.pop(key, None)
+                        if value is not None:
+                            env[key] = value
+                    result = subprocess.run(['bash', 'scripts/test-behaviour.sh', 'inputs'], cwd=WORKFLOW.parents[2], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    commands = calls.read_text().splitlines()
+                    self.assertEqual(len(commands), 2)
+                    self.assertEqual(commands[0], 'install chromium --only-shell' + (' --with-deps' if ci and deps != 'installed' else ''))
+                    self.assertEqual(commands[1], str(inputs / 'core/node_modules/playwright-core/cli.js') + ' install chromium')
+
+
 class ReleasePolicyTests(unittest.TestCase):
     def test_seed_build_and_receipt_share_the_explicit_release_pair(self):
         release = (WORKFLOW.parent / "release-package.yml").read_text()
@@ -1065,6 +1357,44 @@ class ReleasePolicyTests(unittest.TestCase):
                         self.assertEqual(len(builds), len(expected) + 1)
                         for command in builds[1:]:
                             self.assertEqual(command[2], [mode, "--locked", "--release", "--target", target])
+
+    def test_musl_check_linux_compiles_inside_the_test_elastos_memory_cap(self):
+        # Run 47819202349 lost the 16 GB hosted runner in this job's elastos-server lib-test
+        # compile, the rustc test-elastos caps. Its fence is test-elastos's, step for step,
+        # less the move of a compile cache daemon this job does not run.
+        def named(job, name):
+            found = [step for step in steps(job) if step.startswith(f"name: {name}\n")]
+            self.assertEqual(len(found), 1, (job, name))
+            # Comments between steps belong to neither step.
+            return re.sub(r"(?m)^      #[^\n]*\n", "", found[0]).rstrip("\n") + "\n"
+
+        cap = "cap Rust compile memory below the runner's"
+        report = "report Rust compile memory after every compile"
+        remove = "remove the lib-test swap"
+        join = ('          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee '
+                '"$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi\n')
+        daemon = re.compile(r"(?ms)^          # The sccache daemon .*?^          fi\n")
+        elastos_cap = named("test-elastos", cap)
+        self.assertEqual(len(daemon.findall(elastos_cap)), 1)
+        self.assertEqual(named("musl-check-linux", cap), daemon.sub("", elastos_cap))
+        for name in (report, remove):
+            self.assertEqual(named("musl-check-linux", name), named("test-elastos", name), name)
+        self.assertEqual(named("musl-check-linux", "check native musl release crates"),
+                         "name: check native musl release crates\n        timeout-minutes: 30\n        run: |\n"
+                         + join + "          bash scripts/check-release-musl.sh x86_64-unknown-linux-musl\n")
+        self.assertEqual(named("musl-check-linux", "start musl helpers under the fence"),
+                         "name: start musl helpers under the fence\n"
+                         "        # 40, not 30: the arm64 twin takes 24 minutes uncapped, and swapping slows the\n"
+                         "        # capped lib-test compile.\n"
+                         "        timeout-minutes: 40\n        run: |\n"
+                         + join + "          bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl\n")
+        # The cap goes on after the toolchain install and before the first compile; the job
+        # ends with the report and then the swap removal.
+        order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("musl-check-linux")
+                 if step.startswith("name: ")]
+        self.assertEqual(order[order.index("install the musl toolchain"):],
+                         ["install the musl toolchain", cap, "check native musl release crates",
+                          "start musl helpers under the fence", report, remove])
 
     def test_source_home_missing_linux_engine_bundle_refuses_before_tools_or_writes(self):
         for arch, platform, variable in (("x86_64", "linux-amd64", "ELASTOS_LLAMA_AMD64_BUNDLE"),
@@ -1299,12 +1629,85 @@ class ReleasePolicyTests(unittest.TestCase):
         for job in UNIT_CACHE_JOBS:
             setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
             self.assertEqual(field(setup, "if"), "env.CI_USE_CACHE == 'true'")
-            self.assertLess(JOBS[job].index(setup), JOBS[job].index("run: cargo")
+            # The first Cargo command, on a run: line or inside a run block.
+            self.assertLess(JOBS[job].index(setup), re.search(r"(?m)^ +(?:run: )?cargo ", JOBS[job]).start()
                             if job != "test-capsules" else JOBS[job].index("name: lint and test"))
             self.assertIn("run: sccache --show-stats", JOBS[job])
         uncached = SOURCE.split("\njobs:\n", 1)[0] + "\n".join(
             JOBS[job] for job in JOBS if job not in expected)
         self.assertNotRegex(uncached, r"(?i)sccache|RUSTC_WRAPPER|rust-compile-cache")
+
+    def assert_redteam_gates(self, source=SOURCE, source_gate=SOURCE_GATE, runner=None):
+        workflow_jobs = jobs(source)
+        for job in ("lab-gates", "source-gate"):
+            self.assertNotRegex(workflow_jobs[job], r"(?m)^    (?:if|continue-on-error):")
+        lab = steps("lab-gates", workflow_jobs)
+        redteam = [step for step in lab if step.startswith('name: hosted red-team suite\n')]
+        self.assertEqual(len(redteam), 1)
+        self.assertEqual(field(workflow_jobs["lab-gates"], "runs-on"), "macos-15")
+        checkout, = [step for step in lab if step.startswith('uses: actions/checkout@')]
+        self.assertEqual(field(checkout, "fetch-depth"), "0")
+        step_lines = redteam[0].splitlines()
+        while step_lines and (not step_lines[-1].strip() or step_lines[-1].lstrip().startswith("#")):
+            step_lines.pop()
+        self.assertEqual("\n".join(step_lines) + "\n", HOSTED_REDTEAM_STEP)
+        source_steps = steps("source-gate", workflow_jobs)
+        redteam_source = [step for step in source_steps if step.startswith('name: lab red-team plant anchors\n')]
+        self.assertEqual(redteam_source, ['name: lab red-team plant anchors\n'
+                                          '        run: ./scripts/test-source-gate.sh redteam\n'])
+        start = source_gate.index("redteam() {\n")
+        end = source_gate.index("\n}\n", start)
+        lines = source_gate[start:end].splitlines()
+        for command in ("  python3 -I scripts/redteam-gate.py source",
+                        "  python3 -I scripts/redteam-gate-test.py"):
+            self.assertEqual(lines.count(command), 1)
+        self.assertIn("test_every_plant_anchor_appears_exactly_once", source_gate[start:end])
+        if runner is None:
+            runner = (WORKFLOW.parents[2] / "scripts/redteam-gate.py").read_text()
+        self.assertIn("if result.testsRun == 0 or result.skipped:", runner)
+        self.assertIn("return result.wasSuccessful()", runner)
+        self.assertIn('loader.discover(str(PY), pattern="test_*.py")', runner)
+
+    def test_redteam_gates_run_and_fail_closed(self):
+        self.assert_redteam_gates()
+
+    def test_redteam_gate_removals_are_rejected(self):
+        runner = (WORKFLOW.parents[2] / "scripts/redteam-gate.py").read_text()
+        mutations = [
+            (SOURCE.replace('      - ' + HOSTED_REDTEAM_STEP, '', 1), SOURCE_GATE, runner),
+            (SOURCE.replace('        run: ./scripts/test-source-gate.sh redteam\n', '', 1), SOURCE_GATE, runner),
+            (SOURCE, SOURCE_GATE, runner.replace('if result.testsRun == 0 or result.skipped:', 'if False:')),
+            (SOURCE.replace('python3 -I ../../scripts/redteam-gate.py hosted', 'python3 ../../scripts/redteam-gate.py hosted', 1), SOURCE_GATE, runner),
+            (SOURCE.replace(HOSTED_REDTEAM_STEP, HOSTED_REDTEAM_STEP.split('          if ! dirty=', 1)[0] +
+                            '          test -z "$(git -C ../.. status --porcelain -- lab/redteam)"\n'), SOURCE_GATE, runner),
+            (SOURCE.replace(JOBS['lab-gates'], JOBS['lab-gates'].replace('          fetch-depth: 0\n', '', 1), 1), SOURCE_GATE, runner),
+        ]
+        for job in ("lab-gates", "source-gate"):
+            for field_line in ("if: false", "continue-on-error: true"):
+                mutations.append((SOURCE.replace(f"  {job}:\n", f"  {job}:\n    {field_line}\n", 1), SOURCE_GATE, runner))
+                mutations.append((SOURCE.replace(JOBS[job], JOBS[job] + f"    {field_line}\n", 1), SOURCE_GATE, runner))
+        for name in ("hosted red-team suite", "lab red-team plant anchors"):
+            for field_line in ("if: false", "continue-on-error: true"):
+                mutations.append((SOURCE.replace(f"      - name: {name}\n",
+                                                 f"      - name: {name}\n        {field_line}\n", 1), SOURCE_GATE, runner))
+        for field_line in ("if: false", "continue-on-error: true"):
+            for comment in ("\n  # comment\n", "  # comment\n"):
+                mutations.append((SOURCE.replace(
+                    HOSTED_REDTEAM_STEP,
+                    HOSTED_REDTEAM_STEP + comment + f"        {field_line}\n", 1),
+                    SOURCE_GATE, runner))
+        for command in ("  python3 -I scripts/redteam-gate.py source",
+                        "  python3 -I scripts/redteam-gate-test.py"):
+            for replacement in ("", "#" + command, command + " || true", command + "\n" + command):
+                mutations.append((SOURCE, SOURCE_GATE.replace(command + "\n", replacement + "\n", 1), runner))
+        for command in ("          python3 -I ../../scripts/redteam-gate.py hosted",
+                        "        run: ./scripts/test-source-gate.sh redteam"):
+            for replacement in ("#" + command, command + " || true"):
+                mutations.append((SOURCE.replace(command + "\n", replacement + "\n", 1), SOURCE_GATE, runner))
+        for index, (workflow, gate, candidate) in enumerate(mutations):
+            self.assertNotEqual((workflow, gate, candidate), (SOURCE, SOURCE_GATE, runner))
+            with self.subTest(mutation=index), self.assertRaises((AssertionError, ValueError)):
+                self.assert_redteam_gates(workflow, gate, candidate)
 
     def test_compile_free_source_gate_keeps_one_nested_installer_suite(self):
         source_gate = JOBS["source-gate"]
@@ -2289,6 +2692,179 @@ class ReleasePolicyTests(unittest.TestCase):
             with self.subTest(mutation=name), self.assertRaises(AssertionError):
                 validate_restores_are_verified(changed)
 
+    def test_only_the_fork_merge_queue_uses_the_studio_runner(self):
+        """Evaluate test-elastos runs-on: only this fork's spike/agent-host merge queue gets the Studio runner."""
+        runs_on = field(JOBS["test-elastos"], "runs-on")
+        self.assertEqual(runs_on, "${{ " + TEST_ELASTOS_RUNS_ON + " }}")
+        studio = ["self-hosted", "linux", "arm64", "elastos-mq"]
+        fork, upstream = "Elacity/elastos-agent-host-spike", "elastos/elastos-runtime"
+        queue = "refs/heads/gh-readonly-queue/spike/agent-host/pr-1-abc"
+
+        def pick(event, repo, ref):
+            return evaluate(runs_on, event_context(event, ref, **{"github.repository": repo}))
+
+        self.assertIn("startsWith(github.ref, '" + STUDIO_QUEUE_PREFIX + "')", runs_on)
+        self.assertEqual(pick("merge_group", fork, queue), studio)
+        for event in ("pull_request", "pull_request_target", "push", "schedule", "workflow_dispatch", "workflow_run"):
+            for ref in (queue, "refs/heads/spike/agent-host", "refs/pull/1/merge"):
+                self.assertEqual(pick(event, fork, ref), "ubuntu-24.04", (event, ref))
+        self.assertEqual(pick("merge_group", upstream, queue), "ubuntu-24.04")
+        for ref in STUDIO_REFUSED_QUEUE_REFS:
+            self.assertEqual(pick("merge_group", fork, ref), "ubuntu-24.04", ref)
+        # The workflow's triggers are exactly these; a new one needs this test changed on purpose.
+        triggers = SOURCE.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"(?m)^  ([\w-]+):", triggers),
+                         ["workflow_dispatch", "push", "schedule", "pull_request", "merge_group"])
+        # No other job in any workflow may ask for a self-hosted runner.
+        for path in WORKFLOWS:
+            for job, text in jobs(path.read_text()).items():
+                if path == WORKFLOW and job == "test-elastos":
+                    continue
+                self.assertNotIn("elastos-mq", text, (path.name, job))
+                self.assertNotIn("self-hosted", text, (path.name, job))
+
+    def test_studio_hook_accepts_only_the_fork_merge_queue(self):
+        """Run the committed job-started hook: it admits only this fork's spike/agent-host queue ref."""
+        fork, queue = "Elacity/elastos-agent-host-spike", STUDIO_QUEUE_PREFIX + "1-abc"
+
+        def hook(event, repo, ref):
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                   "GITHUB_EVENT_NAME": event, "GITHUB_REPOSITORY": repo, "GITHUB_REF": ref}
+            return subprocess.run(["bash", str(STUDIO_HOOK)], env=env, capture_output=True, text=True, timeout=30)
+
+        accepted = hook("merge_group", fork, queue)
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        self.assertEqual(accepted.stdout, "")
+        refused = [(event, fork, ref)
+                   for event in ("pull_request", "pull_request_target", "push", "schedule",
+                                 "workflow_dispatch", "workflow_run", "")
+                   for ref in (queue, "refs/heads/spike/agent-host", "refs/pull/1/merge")]
+        refused += [("merge_group", repo, queue)
+                    for repo in ("elastos/elastos-runtime", "Elacity/elastos-agent-host-spike-other",
+                                 "other/Elacity/elastos-agent-host-spike", "")]
+        refused += [("merge_group", fork, ref) for ref in STUDIO_REFUSED_QUEUE_REFS + ("", "x" + queue)]
+        for event, repo, ref in refused:
+            with self.subTest(event=event, repo=repo, ref=ref):
+                result = hook(event, repo, ref)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("::error::This runner takes only spike/agent-host merge-queue jobs", result.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "the shim hands root callers to the real sudo; check it as a normal user")
+    def test_studio_sudo_shim_runs_nothing(self):
+        """The runner's /usr/local/bin/sudo answers only Playwright's dependency request, and only when every
+        package is already installed; it never runs anything it is handed."""
+        shim = STUDIO_HOOK.parent / "sudo-shim.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "dpkg-query"
+            fake.write_text('#!/bin/bash\ncase "${@: -1}" in libnss3|libgtk-3-0) printf "install ok installed";; '
+                            '*) exit 1;; esac\n')
+            fake.chmod(0o755)
+            marker = Path(tmp) / "ran"
+            env = {"PATH": tmp + ":" + os.environ.get("PATH", "/usr/bin:/bin")}
+
+            def sudo(*args):
+                return subprocess.run(["bash", str(shim), *args], env=env, capture_output=True, text=True, timeout=30)
+
+            apt = "apt-get update && apt-get install -y --no-install-recommends "
+            ok = sudo("--", "sh", "-c", apt + "libnss3 libgtk-3-0")
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            refused = [("--", "sh", "-c", apt + "libnss3 missing-package"),
+                       ("--", "sh", "-c", apt + f"libnss3; touch {marker}"),
+                       ("--", "sh", "-c", f"touch {marker}"),
+                       ("sh", "-c", apt + "libnss3"),
+                       ("--", "sh", "-c", apt + "libnss3", "extra"),
+                       ("touch", str(marker)), ("-n", "true"), ("iptables", "-F"), ()]
+            for args in refused:
+                with self.subTest(args=args):
+                    self.assertEqual(sudo(*args).returncode, 1)
+            self.assertFalse(marker.exists(), "the sudo shim ran a command it was handed")
+
+    def test_studio_recipe_loop_and_files_agree(self):
+        """ci-runner.yaml embeds fence.sh and sudo-shim.sh verbatim, forwards no VM port to the Studio, and
+        slot-loop.sh pins the committed hook and shim by SHA-256."""
+        here = STUDIO_HOOK.parent
+        recipe = (here / "ci-runner.yaml").read_text()
+
+        def indent(text):
+            return "".join("    " + line if line.strip() else line for line in text.splitlines(True))
+
+        fence = indent((here / "fence.sh").read_text())
+        self.assertIn("  script: |\n" + fence, recipe)
+        self.assertTrue(recipe.endswith(fence), "the fence must be the last provision step")
+        self.assertIn("<<'SHIM'\n" + indent((here / "sudo-shim.sh").read_text()) + "    SHIM\n", recipe)
+        # Exactly these rules, nothing before or after them: no VM port reaches the Studio, no host folder is shared.
+        forwards = recipe[recipe.index("\nportForwards:\n") + 1:recipe.index("\nprovision:\n") + 1]
+        rule = '- guestIP: "{}"\n  guestPortRange: [1, 65535]\n  proto: any\n  ignore: true\n'
+        self.assertEqual(forwards, "portForwards:\n" + rule.format("0.0.0.0") + rule.format("127.0.0.1"))
+        self.assertEqual(re.findall(r"(?m)^mounts:.*$", recipe), ["mounts: []"])
+        loop = (here / "slot-loop.sh").read_text()
+        for name, path in (("HOOK_SHA", STUDIO_HOOK), ("SHIM_SHA", here / "sudo-shim.sh")):
+            with self.subTest(pin=name):
+                self.assertIn(f"\n{name}={hashlib.sha256(path.read_bytes()).hexdigest()}\n", loop)
+        self.assertIn('< "$M/lockcheck.sh"', loop)
+        self.assertIn('want="$HOOK_SHA $SHIM_SHA $FENCE_SHA hooks=1/1 left=0 denied=1 groups=kvm,runner"', loop)
+        self.assertIn('[ "$found" = 0 ] && bad=', loop)
+
+    def test_studio_lockcheck_reports_each_lock(self):
+        """Run the committed lockcheck.sh against a fake clone: a good clone gives the pinned line, and each broken
+        lock changes it."""
+        lockcheck = STUDIO_HOOK.parent / "lockcheck.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root, bin_dir = Path(tmp) / "root", Path(tmp) / "bin"
+            slot = root / "home/runner/slot1"
+            slot.mkdir(parents=True)
+            (root / "usr/local/bin").mkdir(parents=True)
+            bin_dir.mkdir()
+            (root / "home/runner/mq-only.sh").write_bytes(STUDIO_HOOK.read_bytes())
+            (root / "usr/local/bin/sudo").write_text("shim\n")
+
+            def tool(name, body):
+                (bin_dir / name).write_text("#!/bin/bash\n" + body + "\n")
+                (bin_dir / name).chmod(0o755)
+
+            # Stock macOS has no sha256sum; this stand-in reads stdin like the real one.
+            tool("sha256sum", 'python3 -c "import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), \'-\')"')
+            tool("iptables", '[ -n "${IPT_FAIL:-}" ] && exit 1; echo "-P OUTPUT ACCEPT"; echo "-A OUTPUT -j REJECT"')
+            tool("ip6tables", 'echo "-P OUTPUT ACCEPT"; echo "-A OUTPUT -j REJECT6"')
+            tool("id", 'echo "${ID_GROUPS:-runner kvm}"')
+            tool("fake-sudo", 'echo "${SUDO_SAYS:-User runner is not allowed to run sudo on vm.}"')
+
+            def check(env_extra=None, env_file="ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh\n"):
+                (slot / ".env").write_text(env_file)
+                env = {"PATH": f"{bin_dir}:" + os.environ.get("PATH", "/usr/bin:/bin"), "LOCKCHECK_ROOT": str(root),
+                       "LOCKCHECK_SUDO": str(bin_dir / "fake-sudo"), **(env_extra or {})}
+                done = subprocess.run(["bash", str(lockcheck)], env=env, capture_output=True, text=True, timeout=30)
+                return done.returncode, done.stdout.split() if done.returncode == 0 else done.stderr
+
+            digest = lambda data: hashlib.sha256(data).hexdigest()
+            rules = b"-P OUTPUT ACCEPT\n-A OUTPUT -j REJECT\n-P OUTPUT ACCEPT\n-A OUTPUT -j REJECT6\n"
+            good = [digest(STUDIO_HOOK.read_bytes()), digest(b"shim\n"), digest(rules),
+                    "hooks=1/1", "left=0", "denied=1", "groups=kvm,runner"]
+            self.assertEqual(check(), (0, good))
+            cases = {
+                "second hook line": ({}, "ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh\n"
+                                         "ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/x\n", "hooks=2/1"),
+                "other hook": ({}, "ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/x\n", "hooks=1/0"),
+                "sudo rule": ({"SUDO_SAYS": "User runner may run the following commands on vm:"}, None, "denied=0"),
+                "sudo error": ({"SUDO_SAYS": "sudo: unable to read sudoers"}, None, "denied=0"),
+                "extra group": ({"ID_GROUPS": "runner kvm sudo"}, None, "groups=kvm,runner,sudo"),
+            }
+            for name, (extra, env_file, expect) in cases.items():
+                with self.subTest(case=name):
+                    rc, out = check(extra, env_file) if env_file else check(extra)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn(expect, out)
+                    self.assertNotEqual(out, good)
+            (slot / ".credentials").write_text("x")
+            self.assertIn("left=1", check()[1])
+            (slot / ".credentials").unlink()
+            (root / "home/runner/mq-only.sh").write_text("exit 0\n")
+            self.assertNotEqual(check()[1][0], good[0], "an altered hook must change the hook digest")
+            (root / "home/runner/mq-only.sh").write_bytes(STUDIO_HOOK.read_bytes())
+            self.assertNotEqual(check({"IPT_FAIL": "1"})[0], 0, "a failed rule read must stop the check")
+            (root / "usr/local/bin/sudo").unlink()
+            self.assertNotEqual(check()[0], 0, "a missing shim must stop the check, not print a line")
+
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {
             "source-gate": ("source-gate", "ubuntu-24.04"),
@@ -2298,7 +2874,8 @@ class ReleasePolicyTests(unittest.TestCase):
             "engine-llama-arm64": ("engine-llama-arm64", "ubuntu-24.04-arm"),
             "engine-llama-amd64": ("engine-llama-amd64", "ubuntu-24.04"),
             "lint": ("lint", "ubuntu-24.04"),
-            "test-elastos": ("test-elastos", "ubuntu-24.04"),
+            # Only this fork's spike/agent-host merge queue uses the Studio runner (Sash, 7 Dec 2026).
+            "test-elastos": ("test-elastos", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
             "test-behaviour": ("test-behaviour", "ubuntu-24.04"),
             "test-capsules": ("test-capsules", "ubuntu-24.04"),
             "custody-harness-smoke": ("custody-harness-smoke", "ubuntu-24.04"),
@@ -2307,7 +2884,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "installed-app-paths": ("installed-app-paths", "ubuntu-24.04"),
             "archive-viewer-paths": ("archive-viewer-paths", "ubuntu-24.04"),
             "archive-viewer-parser": ("archive-viewer-parser", "ubuntu-24.04"),
-            "source-home-linux": ("source-home-linux (${{ matrix.os }})", "${{ matrix.os }}"),
+            "source-home-linux": ("source-home-linux (${{ matrix.os }}, ${{ matrix.shard }})", "${{ matrix.os }}"),
             "source-home-linux-arm64": ("source-home-linux (${{ matrix.check_name || matrix.os }})", "${{ matrix.os }}"),
             "source-home-macos": ("source-home-macos", "macos-15"),
             "cancel-on-failure": ("cancel-on-failure", "ubuntu-24.04"),
@@ -3976,12 +4553,15 @@ class ModelRepairJourneyTests(unittest.TestCase):
         self.assertEqual(field(before_browser, "node-version"), "'24'")
         self.assertEqual(field(after_browser, "node-version"), "'26'")
         self.assertEqual(field(prepare, "CI_MODEL_REPAIR_JOURNEY"), "${{ matrix.os == 'ubuntu-24.04' }}")
-        self.assertEqual(field(repair, "if"), "matrix.os == 'ubuntu-24.04'")
+        # The x86 job is sharded; model repair runs in, and is required by, the core shard.
+        self.assertEqual(field(repair, "if"), "matrix.os == 'ubuntu-24.04' && matrix.shard == 'core'")
+        self.assertEqual(field(prepare, "if"), "matrix.shard == 'all' || matrix.shard == 'core'")
         self.assertEqual(field(repair, "CI_MODEL_REPAIR_JOURNEY"), "'true'")
         self.assertEqual(field(repair, "CI_SOURCE_HOME"), field(prepare, "CI_SOURCE_HOME"))
         self.assertEqual(field(summary, "CI_SOURCE_HOME"), field(repair, "CI_SOURCE_HOME"))
-        self.assertEqual(field(summary, "CI_MODEL_REPAIR_JOURNEY"), field(prepare, "CI_MODEL_REPAIR_JOURNEY"))
-        self.assertEqual(field(summary, "if"), "always()")
+        self.assertEqual(field(summary, "CI_MODEL_REPAIR_JOURNEY"),
+                         "${{ matrix.os == 'ubuntu-24.04' && matrix.shard == 'core' }}")
+        self.assertEqual(field(summary, "if"), "always() && matrix.shard != 'mixed-version'")
         for step in (prepare, repair, summary):
             self.assertNotIn("continue-on-error:", step)
         self.assertLess(workflow.index(browser), workflow.index(prepare))
@@ -4197,6 +4777,120 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
             "cgroup_membership": lambda pid, *_: "/outside" if pid in owner.outside else owner.binding["ControlGroup"],
             "pidfd_exited": lambda _, timeout=0: False,
         })
+
+    def test_finite_control_read_reopens_after_atomic_replacement(self):
+        private_json = self.journey["private_json"]
+        real_fstat = os.fstat
+        for replacements in (1, 2):
+            with self.subTest(replacements=replacements), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "control.json"
+                private_json(path, {"id": 0})
+                links, descriptors = [], []
+
+                def replace_before_fstat(fd):
+                    descriptors.append(fd)
+                    if len(links) < replacements:
+                        private_json(path, {"id": len(links) + 1})
+                    metadata = real_fstat(fd)
+                    links.append(metadata.st_nlink)
+                    return metadata
+
+                with mock.patch.object(os, "fstat", side_effect=replace_before_fstat) as checked:
+                    self.assertEqual(private_json(path), {"id": replacements})
+                self.assertEqual(links, [0] * replacements + [1])
+                self.assertEqual(checked.call_count, replacements + 1)
+                for fd in descriptors:
+                    with self.assertRaises(OSError) as closed:
+                        real_fstat(fd)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_finite_control_read_bounds_atomic_replacement_retries(self):
+        private_json = self.journey["private_json"]
+        real_fstat = os.fstat
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "control.json"
+            private_json(path, {"id": 0})
+            descriptors = []
+
+            def replace_before_fstat(fd):
+                descriptors.append(fd)
+                private_json(path, {"id": len(descriptors)})
+                metadata = real_fstat(fd)
+                self.assertEqual(metadata.st_nlink, 0)
+                return metadata
+
+            with mock.patch.object(os, "fstat", side_effect=replace_before_fstat) as checked, \
+                    self.assertRaisesRegex(RuntimeError, "^finite journey control ownership differs$"):
+                private_json(path)
+            self.assertEqual(checked.call_count, 4)
+            self.assertEqual(private_json(path), {"id": 4})
+            for fd in descriptors:
+                with self.assertRaises(OSError) as closed:
+                    real_fstat(fd)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_finite_control_read_unlink_without_replacement(self):
+        private_json = self.journey["private_json"]
+        real_fstat = os.fstat
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "control.json"
+            private_json(path, {"id": 0})
+
+            def unlink_before_fstat(fd):
+                path.unlink()
+                metadata = real_fstat(fd)
+                self.assertEqual(metadata.st_nlink, 0)
+                return metadata
+
+            with mock.patch.object(os, "fstat", side_effect=unlink_before_fstat) as checked, \
+                    self.assertRaises(FileNotFoundError):
+                private_json(path)
+            self.assertEqual(checked.call_count, 1)
+
+    def test_finite_control_read_refuses_unsafe_files_without_retry(self):
+        private_json = self.journey["private_json"]
+        real_fstat = os.fstat
+        for kind in ("hardlink", "mode", "owner", "unlinked_mode", "unlinked_owner", "fifo", "unlinked_fifo", "directory", "symlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                path = root / "control.json"
+                private_json(path, {"id": 0})
+                if kind == "hardlink":
+                    os.link(path, root / "hardlink.json")
+                elif kind in ("mode", "unlinked_mode"):
+                    path.chmod(0o644)
+                elif kind in ("fifo", "unlinked_fifo", "directory", "symlink"):
+                    path.unlink()
+                    if kind in ("fifo", "unlinked_fifo"):
+                        os.mkfifo(path, 0o600)
+                    elif kind == "directory":
+                        path.mkdir(mode=0o600)
+                    else:
+                        target = root / "target.json"
+                        private_json(target, {"id": 0})
+                        path.symlink_to(target)
+
+                def unsafe_fstat(fd):
+                    if kind.startswith("unlinked_"):
+                        private_json(path, {"id": 1})
+                    metadata = real_fstat(fd)
+                    if kind.startswith("unlinked_"):
+                        self.assertEqual(metadata.st_nlink, 0)
+                    if kind in ("owner", "unlinked_owner"):
+                        foreign = list(metadata)
+                        foreign[4] = os.getuid() + 1
+                        metadata = os.stat_result(foreign)
+                    return metadata
+
+                expected = OSError if kind in ("directory", "symlink") else RuntimeError
+                with mock.patch.object(os, "fstat", side_effect=unsafe_fstat) as checked, \
+                        self.assertRaises(expected) as refused:
+                    private_json(path)
+                self.assertEqual(checked.call_count, 0 if expected is OSError else 1)
+                if expected is RuntimeError:
+                    self.assertEqual(str(refused.exception), "finite journey control ownership differs")
+                if kind == "symlink":
+                    self.assertTrue(path.is_symlink())
 
     def test_finite_readers_bound_control_data_and_preserve_unsafe_paths(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -5876,8 +6570,10 @@ class InstalledModelTimingTests(unittest.TestCase):
             for name in ("installed Marketplace Get and Assistant reply", "summarize installed model journey"):
                 step, = [step for step in steps(job) if step.startswith(f"name: {name}\n")]
                 if job == "source-home-linux":
-                    self.assertEqual(field(step, "CI_CARRIER_GET"), "${{ matrix.os == 'ubuntu-24.04' }}")
-                    self.assertEqual(field(step, "CI_FINITE_MEMORY"), "${{ matrix.os == 'ubuntu-24.04' }}")
+                    # The summary of the sharded x86 job requires them in the core shard that runs them.
+                    shard = " && matrix.shard == 'core'" if name.startswith("summarize") else ""
+                    self.assertEqual(field(step, "CI_CARRIER_GET"), "${{ matrix.os == 'ubuntu-24.04'" + shard + " }}")
+                    self.assertEqual(field(step, "CI_FINITE_MEMORY"), "${{ matrix.os == 'ubuntu-24.04'" + shard + " }}")
                 else:
                     self.assertNotIn("CI_CARRIER_GET", step)
                     self.assertNotIn("CI_FINITE_MEMORY", step)
@@ -5955,6 +6651,214 @@ class PinnedModelProofLicenseTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertRegex(result.stdout, r"vendored license (sha256|size) .* differs from pinned")
                 self.assertFalse(copied.exists() or copied.is_symlink())
+
+
+# Every journey step of the unsharded x86 source-home-linux job (main at 6773ef49c),
+# with the shard of the sharded job that now runs it. The shared setup steps repeat in
+# every shard; each of these runs in exactly one.
+SOURCE_HOME_JOURNEY_SHARDS = {
+    "local-carrier setup smoke": "core",
+    "prepare signed SmolLM2 fixture": "core",
+    "installed Marketplace Get and Assistant reply": "core",
+    "installed model Stop, switch and interrupted Get recovery": "core",
+    "installed two-Home Community and direct messages": "two-home",
+    "check out the released tag beside the candidate": "mixed-version",
+    "install the released Runtime beside the candidate": "mixed-version",
+    "mixed-version Community and direct messages": "mixed-version",
+}
+SOURCE_HOME_SUMMARY = "summarize installed model journey"
+# The released-tag step's event guard from before sharding: the events that pair the
+# candidate with the released Runtime. The mixed-version steps ran only on these.
+MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || "
+                        "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag'))")
+# The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
+ARM_JOURNEY_STEPS = {"local-carrier setup smoke", "prepare signed SmolLM2 fixture",
+                     "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}
+SHARD_SUFFIX = "${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}"
+QUEUE = ("merge_group", "refs/heads/gh-readonly-queue/spike/agent-host/pr-2-abc", "branch", "")
+SHARD_EVENTS = [case[:4] for case in [*CASES, *NON_WRITER_CASES]]
+
+
+def step_name(step):
+    return step.split("\n", 1)[0].removeprefix("name: ")
+
+
+def step_guard(step):
+    return field(step, "if") if re.search(r"(?m)^        if:", step) else ""
+
+
+def source_home_runs(source, job, event, ref, ref_type="", override=""):
+    """{shard: journey and summary steps that run} for one event, as Actions expands the
+    matrix and evaluates each step guard on a run where every earlier step passed."""
+    block = jobs(source)[job]
+    runner = "ubuntu-24.04" if job == "source-home-linux" else "ubuntu-22.04-arm"
+    if job == "source-home-linux":
+        shards = evaluate(field(block, "shard"), event_context(event, ref, ref_type, override))
+    else:
+        shards = re.findall(r"(?m)^            shard: (\S+)$", block)
+    runs = {}
+    for shard in shards:
+        context = event_context(event, ref, ref_type, override, **{
+            "matrix.os": runner, "matrix.shard": shard, "steps.released-tag.outcome": "skipped"})
+        ran = []
+        for step in steps(job, jobs(source)):
+            name = step_name(step)
+            if name not in SOURCE_HOME_JOURNEY_SHARDS and name != SOURCE_HOME_SUMMARY:
+                continue
+            if evaluate((step_guard(step) or "true").replace("always()", "true"), context):
+                ran.append(name)
+                if "id: released-tag" in step:
+                    context["steps.released-tag.outcome"] = "success"
+        runs[shard] = ran
+    return runs
+
+
+def validate_source_home_shards(source):
+    """Each x86 journey step runs exactly once across the shards, in its own shard, on every
+    event where it ran before sharding; no shard repeats the setup without a journey."""
+    for event, ref, ref_type, override in SHARD_EVENTS:
+        mixed = evaluate(MIXED_VERSION_EVENTS, event_context(event, ref, ref_type, override))
+        runs = source_home_runs(source, "source-home-linux", event, ref, ref_type, override)
+        expected_shards = {"core", "two-home", *(["mixed-version"] if mixed else [])}
+        if set(runs) != expected_shards or len(runs) != len(expected_shards):
+            raise AssertionError(f"source-home-linux shards on {event} {ref}: {sorted(runs)}")
+        for name, shard in SOURCE_HOME_JOURNEY_SHARDS.items():
+            expected = 0 if shard == "mixed-version" and not mixed else 1
+            count = sum(name in ran for ran in runs.values())
+            if count != expected or (expected and name not in runs[shard]):
+                raise AssertionError(f"{name} runs {count} times on {event} {ref}, expected {expected} in {shard}")
+        for shard, ran in runs.items():
+            if not set(ran) & set(SOURCE_HOME_JOURNEY_SHARDS):
+                raise AssertionError(f"shard {shard} runs no journey on {event} {ref}")
+
+
+def run_installed_summary(environment):
+    """Run the summary over an empty evidence root; return (status, required result names, stderr)."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        env = {name: value for name, value in os.environ.items() if not name.startswith("CI_")}
+        env.update(environment, RUNNER_TEMP=str(root), CI_SOURCE_HOME=str(root / "home"),
+                   GITHUB_STEP_SUMMARY=str(root / "summary.md"))
+        result = subprocess.run(["bash", "scripts/ci-installed-journeys.sh", "summary"], cwd=WORKFLOW.parents[2],
+                                env=env, capture_output=True, text=True, timeout=60)
+        written = root / "source-home-journeys/core-summary.json"
+        names = set(json.loads(written.read_text())["results"]) if written.exists() else None
+        return result.returncode, names, result.stderr
+
+
+class SourceHomeShardTests(unittest.TestCase):
+    """The x86 source-home journeys run as parallel shards; their union is the unsharded job."""
+
+    def test_each_x86_journey_step_runs_in_exactly_one_shard(self):
+        validate_source_home_shards(SOURCE)
+        runs = source_home_runs(SOURCE, "source-home-linux", *QUEUE)
+        self.assertEqual(sorted(name for ran in runs.values() for name in ran if name != SOURCE_HOME_SUMMARY),
+                         sorted(SOURCE_HOME_JOURNEY_SHARDS))
+        # The mixed-version step fails on its own receipt; the other shards summarize.
+        self.assertEqual({shard for shard, ran in runs.items() if SOURCE_HOME_SUMMARY in ran}, {"core", "two-home"})
+        for old, new in (("if: matrix.shard == 'all' || matrix.shard == 'two-home'",
+                          "if: matrix.shard == 'all' || matrix.shard == 'core'"),
+                         ("matrix.os == 'ubuntu-24.04' && matrix.shard == 'core'",
+                          "matrix.os == 'ubuntu-24.04' && matrix.shard == 'two-home'"),
+                         ("name: local-carrier setup smoke\n        if: matrix.shard == 'all' || matrix.shard == 'core'\n",
+                          "name: local-carrier setup smoke\n"),
+                         ("&& matrix.shard == 'mixed-version' &&", "&& matrix.shard == 'released' &&"),
+                         ("&& '[\"core\", \"two-home\", \"mixed-version\"]' ||", "&& '[\"core\", \"two-home\"]' ||"),
+                         ("|| '[\"core\", \"two-home\"]') }}", "|| '[\"core\", \"two-home\", \"mixed-version\"]') }}")):
+            with self.subTest(new=new):
+                self.assertIn(old, SOURCE)
+                with self.assertRaises(AssertionError):
+                    validate_source_home_shards(SOURCE.replace(old, new, 1))
+
+    def test_arm_row_runs_every_journey_group_unsharded(self):
+        block = JOBS["source-home-linux-arm64"]
+        self.assertEqual(field(block, "name"), "source-home-linux (${{ matrix.check_name || matrix.os }})")
+        self.assertIn("- os: ubuntu-22.04-arm\n            check_name: ubuntu-24.04-arm\n            shard: all\n", block)
+        for event, ref, ref_type, override in SHARD_EVENTS:
+            runs = source_home_runs(SOURCE, "source-home-linux-arm64", event, ref, ref_type, override)
+            with self.subTest(event=event, ref=ref, override=override):
+                self.assertEqual(list(runs), ["all"])
+                self.assertEqual(set(runs["all"]), ARM_JOURNEY_STEPS | {SOURCE_HOME_SUMMARY})
+
+    def test_no_step_gains_a_skip_or_continue_on_error(self):
+        workflow = steps("source-home-linux")
+        named = [step_name(step) for step in workflow if step.startswith("name: ")]
+        self.assertEqual(len(named), len(set(named)))
+        self.assertLessEqual(set(SOURCE_HOME_JOURNEY_SHARDS) | {SOURCE_HOME_SUMMARY}, set(named))
+        for step in workflow:
+            self.assertNotIn("continue-on-error", step, step_name(step))
+            # Only journey steps and the summary choose a shard; every setup step runs in each.
+            if "matrix.shard" in step_guard(step):
+                self.assertIn(step_name(step), {*SOURCE_HOME_JOURNEY_SHARDS, SOURCE_HOME_SUMMARY})
+        self.assertNotRegex(JOBS["source-home-linux"], r"(?m)^    continue-on-error:")
+        # Shard artifacts get distinct names; the ARM row (all) keeps its established names.
+        for name in ("source-home-journeys-${{ matrix.os }}" + SHARD_SUFFIX,
+                     "source-home-linux-${{ matrix.os }}" + SHARD_SUFFIX + "-logs"):
+            self.assertIn("name: " + name + "\n", JOBS["source-home-linux"])
+        self.assertEqual(field(JOBS["source-home-linux"], "fail-fast"), "false")
+
+    def test_shard_summaries_require_exactly_the_unsharded_results(self):
+        summary, = [step for step in steps("source-home-linux") if step_name(step) == SOURCE_HOME_SUMMARY]
+        flags = ("CI_CORE_JOURNEYS", "CI_TWO_HOME_MESSAGES", "CI_CARRIER_GET", "CI_FINITE_MEMORY", "CI_MODEL_REPAIR_JOURNEY")
+
+        def shard_environment(job, runner, shard):
+            context = event_context(*QUEUE, **{"matrix.os": runner, "matrix.shard": shard})
+            env = {name: str(evaluate(field(summary, name), context)).lower() for name in flags}
+            env["CI_TWO_HOME_NETWORK_MATRIX"] = field(JOBS[job], "CI_TWO_HOME_NETWORK_MATRIX").strip("'")
+            return env
+
+        # The summaries before sharding: the x86 job required every group, the ARM job the same
+        # without the x86-only carrier Get, finite memory and model repair.
+        unsharded_x86 = {"CI_TWO_HOME_MESSAGES": "true", "CI_CARRIER_GET": "true", "CI_FINITE_MEMORY": "true",
+                         "CI_MODEL_REPAIR_JOURNEY": "true", "CI_TWO_HOME_NETWORK_MATRIX": "true"}
+        unsharded_arm = {"CI_TWO_HOME_MESSAGES": "true", "CI_CARRIER_GET": "false", "CI_FINITE_MEMORY": "false",
+                         "CI_MODEL_REPAIR_JOURNEY": "false", "CI_TWO_HOME_NETWORK_MATRIX": "false"}
+        status, before, _ = run_installed_summary(unsharded_x86)
+        self.assertEqual(status, 1)
+        self.assertLessEqual({"two_home_community_post", "model_stop_get_different", "carrier_get",
+                              "finite_1gib_refusal", "engine_absent_home"}, before)
+        shards = {}
+        for shard in ("core", "two-home"):
+            status, names, stderr = run_installed_summary(shard_environment("source-home-linux", "ubuntu-24.04", shard))
+            # Empty evidence: every shard fails rather than passing vacuously.
+            self.assertEqual(status, 1, stderr)
+            self.assertIn("installed journey acceptance is incomplete", stderr)
+            shards[shard] = names
+        self.assertEqual(shards["core"] | shards["two-home"], before)
+        self.assertFalse(shards["core"] & shards["two-home"])
+        self.assertEqual(shards["two-home"], {name for name in before if name.startswith("two_home_")})
+        status, arm, _ = run_installed_summary(shard_environment("source-home-linux-arm64", "ubuntu-22.04-arm", "all"))
+        self.assertEqual(status, 1)
+        self.assertEqual(arm, run_installed_summary(unsharded_arm)[1])
+
+    def test_summary_refuses_a_shard_that_requires_nothing_or_misplaces_core_results(self):
+        for environment, message in (
+                ({"CI_CORE_JOURNEYS": "false", "CI_TWO_HOME_MESSAGES": "false"}, "no journey to require"),
+                ({"CI_CORE_JOURNEYS": "false", "CI_TWO_HOME_MESSAGES": "true", "CI_CARRIER_GET": "true"}, "belong to the core"),
+                ({"CI_CORE_JOURNEYS": "false", "CI_TWO_HOME_MESSAGES": "true", "CI_FINITE_MEMORY": "true"}, "belong to the core"),
+                ({"CI_CORE_JOURNEYS": "false", "CI_TWO_HOME_MESSAGES": "true", "CI_MODEL_REPAIR_JOURNEY": "true"}, "belong to the core")):
+            with self.subTest(environment=environment):
+                status, names, stderr = run_installed_summary(environment)
+                self.assertEqual(status, 1)
+                self.assertIn(message, stderr)
+                self.assertIsNone(names)
+        # Any value but the exact word false keeps the core journeys required.
+        for value in ("", "False", "0", "no"):
+            with self.subTest(value=value):
+                status, names, _ = run_installed_summary({"CI_CORE_JOURNEYS": value})
+                self.assertEqual(status, 1)
+                self.assertIn("engine_absent_home", names)
+
+    def test_required_fails_when_any_shard_fails_or_the_job_is_skipped(self):
+        # needs.<job>.result of a matrix job is failure when any row fails, cancelled when one
+        # is cancelled, and success only when every row succeeded.
+        self.assertIn("source-home-linux", field(JOBS["required"], "needs").strip("[]").split(", "))
+        checker = ReleasePolicyTests("test_every_job_is_in_required")
+        queue = event_context(*QUEUE)
+        self.assertEqual(checker.run_required(queue, {}), 0)
+        for result in ("failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                self.assertEqual(checker.run_required(queue, {"source-home-linux": result}), 1)
 
 
 if __name__ == "__main__":

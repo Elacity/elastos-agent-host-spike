@@ -225,10 +225,12 @@ int main(int argc, char **argv) {
     };
     let (input, writer) = pipes();
     let (reader, output) = pipes();
+    let admission = admit_path_allow("elastos-component-worker", &authority()).unwrap();
+    let prepared = prepare_executable(&checked).await.unwrap();
     let launched = start_path_allow(
-        "elastos-component-worker",
-        &authority(),
+        admission,
         &checked,
+        prepared,
         &data,
         ChildStdio {
             stdin: input,
@@ -304,10 +306,13 @@ async fn worker_dies_when_launch_parent_exits_linux_only() {
         };
         let (input, writer) = pipes();
         let (reader, output) = pipes();
+        let admission = admit_path_allow("elastos-component-worker", &authority()).unwrap();
+        let checked = super::super::CheckedExecutable::for_test(&binary);
+        let prepared = prepare_executable(&checked).await.unwrap();
         let launched = start_path_allow(
-            "elastos-component-worker",
-            &authority(),
-            &super::super::CheckedExecutable::for_test(&binary),
+            admission,
+            &checked,
+            prepared,
             &root,
             ChildStdio {
                 stdin: input,

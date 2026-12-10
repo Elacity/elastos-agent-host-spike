@@ -4,8 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -285,4 +287,34 @@ pub fn rustc_version(lane: &Path) -> String {
         .expect("spawn rustc --version");
     assert!(output.status.success(), "rustc --version failed");
     String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// Only the child opens the fixture for writing, so sibling test threads
+/// cannot fork with its write fd and cause ETXTBSY when the fixture starts.
+/// Wait for the writer to exit before making the fixture executable.
+pub fn write_executable(path: &Path, contents: impl AsRef<[u8]>) {
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn fixture writer for {}: {e}", path.display()));
+    let write_res = {
+        let mut stdin = writer.stdin.take().expect("fixture writer stdin");
+        stdin.write_all(contents.as_ref())
+    };
+    let output = writer
+        .wait_with_output()
+        .unwrap_or_else(|e| panic!("wait for fixture writer for {}: {e}", path.display()));
+    assert!(
+        output.status.success(),
+        "fixture writer for {} failed ({}): {}",
+        path.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    write_res.unwrap_or_else(|e| panic!("write fixture {}: {e}", path.display()));
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| panic!("chmod {}: {e}", path.display()));
 }

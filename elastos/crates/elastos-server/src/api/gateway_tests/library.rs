@@ -1990,6 +1990,7 @@ async fn test_library_provider_object_lifecycle() {
 
 #[tokio::test]
 async fn test_library_provider_separates_public_placement_from_publish_visibility() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -7345,6 +7346,7 @@ async fn test_library_provider_publish_fails_closed_without_content_provider() {
 
 #[tokio::test]
 async fn test_library_provider_publish_uses_content_provider() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -7405,6 +7407,7 @@ async fn test_library_provider_publish_uses_content_provider() {
 
 #[tokio::test]
 async fn test_library_gateway_coordinates_content_for_external_provider() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_external_provider_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -7455,6 +7458,7 @@ async fn test_library_gateway_coordinates_content_for_external_provider() {
 
 #[tokio::test]
 async fn test_library_provider_share_requires_active_publish_record() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -7522,6 +7526,7 @@ async fn test_library_provider_share_requires_active_publish_record() {
 
 #[tokio::test]
 async fn test_library_provider_records_recipient_scoped_share_grants() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -7841,6 +7846,7 @@ async fn test_library_provider_records_recipient_scoped_share_grants() {
 
 #[tokio::test]
 async fn test_library_provider_rejects_recipient_key_release_share_policy() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -13309,11 +13315,46 @@ async fn test_runtime_custody_import_rejects_manifest_and_package_mismatch() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
+async fn first_segment_requires_durable_play_receipt() {
+    // The same regression test re-enters in a fresh process at the durable
+    // boundary. Ordinary runs exercise the complete gateway journey below.
+    if let Ok(root) = std::env::var("P27_RECEIPT_RESTART_ROOT") {
+        let principal = std::env::var("P27_RECEIPT_RESTART_PRINCIPAL").unwrap();
+        let mint = elastos_protected_content_contracts::Digest32::new(
+            hex::decode(std::env::var("P27_RECEIPT_RESTART_MINT").unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        crate::protected_content_runtime::tests::prepare_play_receipt_for_test(
+            std::path::Path::new(&root),
+            &principal,
+            mint,
+            1,
+        )
+        .unwrap();
+        if std::env::var_os("P27_RECEIPT_STOP_AFTER_WRITE").is_some() {
+            std::process::exit(73);
+        }
+        return;
+    }
+    // The journey is one long future. `#[tokio::test]` pins its body on the
+    // test thread's stack, so the journey runs boxed on the heap instead.
+    Box::pin(first_segment_requires_durable_play_receipt_journey()).await;
+}
+
+#[cfg(unix)]
+async fn first_segment_requires_durable_play_receipt_journey() {
+    use crate::protected_content_play_receipt::{verify, SignedPlayReceipt};
+    use std::os::unix::fs::PermissionsExt;
     let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     let dir = tempfile::tempdir().unwrap();
     enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
+    let (_, expected_device_did) =
+        crate::collaboration_profile_authority::load_existing_device_signing_key(dir.path())
+            .unwrap()
+            .unwrap();
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     reset_mock_content_publish_requests();
@@ -13570,6 +13611,31 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
     ));
 
+    let receipts = dir.path().join("protected-content/play-receipts");
+    let receipt_files = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&receipts)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    let (_, spoofed_open) = post_library(
+        app.clone(),
+        &player_token,
+        "open_viewer",
+        json!({
+            "mint_id": hex::encode(mint_id.as_bytes()),
+            "player_pin": ["elacity-player", TEST_CIDV1],
+        }),
+    )
+    .await;
+    assert_eq!(spoofed_open["status"], "error", "{spoofed_open}");
+    assert_eq!(spoofed_open["code"], "invalid_request");
+    assert!(spoofed_open["message"]
+        .as_str()
+        .unwrap()
+        .contains("player_pin"));
+    assert!(receipt_files().is_empty());
     wallet_provider.clear_requests().await;
     let (open_status, open_payload) = post_library(
         app.clone(),
@@ -13644,6 +13710,7 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         ])
     );
 
+    assert!(receipt_files().is_empty());
     let substituted_player_token = projection_launch_token_for_authority_context(
         dir.path(),
         ELACITY_PLAYER_CAPSULE_ID_FOR_TEST,
@@ -13685,22 +13752,246 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         early_payload["message"],
         "Runtime custody viewer media part is invalid"
     );
-    // Then every part in the interleave, each decrypting to the clear part.
-    // The substituted identity fields in the request are ignored.
-    assert_runtime_custody_dash_media_reads(
-        &app,
-        &player_token,
-        &hex::encode(mint_id.as_bytes()),
-        &viewer_handle,
-        json!({
-            "principal_id": "person:substituted",
-            "proof_binding_id": "proof:substituted",
-            "session_id": "runtime-session:substituted",
-            "grant_id": "grant:substituted",
-        }),
-    )
-    .await;
+    let parts =
+        crate::protected_content_runtime::tests::runtime_custody_gateway_media_parts_for_test();
+    for (rendition, segment, expected) in parts.iter().filter(|(_, segment, _)| segment.is_none()) {
+        let (status, payload) = post_library(
+            app.clone(),
+            &player_token,
+            "read_viewer",
+            json!({
+                "mint_id": mint_id_hex, "viewer_session_handle": viewer_handle,
+                "principal_id": "person:substituted", "proof_binding_id": "proof:substituted",
+                "session_id": "runtime-session:substituted", "grant_id": "grant:substituted",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            payload["status"], "ok",
+            "{rendition} {segment:?}: {payload}"
+        );
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(payload["data"]["data"].as_str().unwrap())
+                .unwrap(),
+            *expected
+        );
+    }
 
+    assert!(receipt_files().is_empty());
+    let viewer_record_path =
+        runtime_custody_viewer_record_path_for_test(dir.path(), &buyer.principal_id, mint_id);
+    let ready_bytes = std::fs::read(&viewer_record_path).unwrap();
+    let ready: serde_json::Value = serde_json::from_slice(&ready_bytes).unwrap();
+    let created = ready["created_at"].as_u64().unwrap();
+    let prepare_receipt = |now| {
+        crate::protected_content_runtime::tests::prepare_play_receipt_for_test(
+            dir.path(),
+            &buyer.principal_id,
+            mint_id,
+            now,
+        )
+    };
+    // A process can die after this write and before cursor commit or response.
+    // A backward clock at initial mint is clamped to the release creation.
+    let crash = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "api::gateway::gateway_tests::library::first_segment_requires_durable_play_receipt",
+            "--nocapture",
+        ])
+        .env("P27_RECEIPT_RESTART_ROOT", dir.path())
+        .env("P27_RECEIPT_RESTART_PRINCIPAL", &buyer.principal_id)
+        .env("P27_RECEIPT_RESTART_MINT", &mint_id_hex)
+        .env("P27_RECEIPT_STOP_AFTER_WRITE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        crash.status.code(),
+        Some(73),
+        "{} {}",
+        String::from_utf8_lossy(&crash.stdout),
+        String::from_utf8_lossy(&crash.stderr)
+    );
+    assert_eq!(std::fs::read(&viewer_record_path).unwrap(), ready_bytes);
+    assert_eq!(receipt_files().len(), 1);
+    let prepared_path = receipt_files()[0].clone();
+    let prepared_bytes = std::fs::read(&prepared_path).unwrap();
+    let prepared: SignedPlayReceipt = serde_json::from_slice(&prepared_bytes).unwrap();
+    assert_eq!(prepared.payload.window_start, created);
+    prepare_receipt(1).unwrap(); // Retry survives a further backward step.
+    assert!(prepare_receipt(ready["expires_at"].as_u64().unwrap()).is_err());
+    assert_eq!(std::fs::read(&prepared_path).unwrap(), prepared_bytes);
+
+    // Reopen with fresh process state, rather than an in-memory dedup cache.
+    let restarted = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "api::gateway::gateway_tests::library::first_segment_requires_durable_play_receipt",
+            "--nocapture",
+        ])
+        .env("P27_RECEIPT_RESTART_ROOT", dir.path())
+        .env("P27_RECEIPT_RESTART_PRINCIPAL", &buyer.principal_id)
+        .env("P27_RECEIPT_RESTART_MINT", &mint_id_hex)
+        .output()
+        .unwrap();
+    assert!(
+        restarted.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&restarted.stdout),
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    assert_eq!(std::fs::read(&prepared_path).unwrap(), prepared_bytes);
+    assert_eq!(std::fs::read(&viewer_record_path).unwrap(), ready_bytes);
+
+    // A correctly signed receipt for another binding also conflicts.
+    let mut wrong = prepared.payload.clone();
+    wrong.runtime_session_binding = "ab".repeat(32);
+    let wrong_bytes = crate::protected_content_play_receipt::canonical_bytes(
+        &crate::protected_content_play_receipt::sign(dir.path(), wrong).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&prepared_path, wrong_bytes).unwrap();
+    assert_eq!(
+        prepare_receipt(created).unwrap_err().to_string(),
+        "play_receipt_conflict"
+    );
+    std::fs::write(&prepared_path, b"tampered").unwrap();
+    assert_eq!(
+        prepare_receipt(created).unwrap_err().to_string(),
+        "play_receipt_conflict"
+    );
+    std::fs::write(&prepared_path, &prepared_bytes).unwrap();
+    // Changing the current Runtime issuer cannot create a second receipt.
+    crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5b);
+    assert_eq!(
+        prepare_receipt(created).unwrap_err().to_string(),
+        "play_receipt_conflict"
+    );
+    let (_, other_did) =
+        crate::collaboration_profile_authority::load_existing_device_signing_key(dir.path())
+            .unwrap()
+            .unwrap();
+    let mut other_payload = prepared.payload.clone();
+    other_payload.issuer_did = other_did;
+    let other_receipt = crate::protected_content_play_receipt::canonical_bytes(
+        &crate::protected_content_play_receipt::sign(dir.path(), other_payload).unwrap(),
+    )
+    .unwrap();
+    crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
+    std::fs::write(&prepared_path, other_receipt).unwrap();
+    assert_eq!(
+        prepare_receipt(created).unwrap_err().to_string(),
+        "play_receipt_conflict"
+    );
+    std::fs::write(&prepared_path, &prepared_bytes).unwrap();
+    assert_eq!(receipt_files().len(), 1);
+
+    // Runtime also rejects a forged internal pin before resuming an open.
+    let forged = crate::protected_content_runtime::open_runtime_custody_viewer(
+        dir.path(),
+        registry.clone(),
+        crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
+            principal_id: buyer.principal_id.clone(),
+            mint_id: mint_id_hex.clone(),
+            player_pin: Some(("elacity-player".into(), TEST_CIDV1.into())),
+            executable_actor: ELACITY_PLAYER_CAPSULE_ID_FOR_TEST.into(),
+            launch_id: ready["launch_id"].as_str().map(str::to_owned),
+            proof_binding_id: ready["proof_binding_id"].as_str().map(str::to_owned),
+            session_id: ready["session_id"].as_str().map(str::to_owned),
+            grant_id: ready["grant_id"].as_str().map(str::to_owned),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(forged.to_string(), "play_receipt_player_unbound");
+    assert_eq!(std::fs::read(&viewer_record_path).unwrap(), ready_bytes);
+
+    let segment_request = json!({
+        "mint_id": mint_id_hex, "viewer_session_handle": viewer_handle, "segment_index": 0,
+    });
+    let (first, second) = tokio::join!(
+        post_library(
+            app.clone(),
+            &player_token,
+            "read_viewer",
+            segment_request.clone()
+        ),
+        post_library(app.clone(), &player_token, "read_viewer", segment_request),
+    );
+    let video_zero = &parts
+        .iter()
+        .find(|(rendition, segment, _)| *rendition == 0 && *segment == Some(0))
+        .unwrap()
+        .2;
+    let audio_zero = &parts
+        .iter()
+        .find(|(rendition, segment, _)| *rendition == 1 && *segment == Some(0))
+        .unwrap()
+        .2;
+    let ((segment_status, segment_payload), (audio_status, audio_payload)) =
+        if base64::engine::general_purpose::STANDARD
+            .decode(first.1["data"]["data"].as_str().unwrap())
+            .unwrap()
+            == *video_zero
+        {
+            (first, second)
+        } else {
+            (second, first)
+        };
+    assert_eq!(audio_status, StatusCode::OK);
+    assert_eq!(audio_payload["status"], "ok", "{audio_payload}");
+    assert_eq!(std::fs::read(&prepared_path).unwrap(), prepared_bytes);
+    assert_eq!(segment_status, StatusCode::OK);
+    assert_eq!(segment_payload["status"], "ok", "{segment_payload}");
+    let segment_bytes = base64::engine::general_purpose::STANDARD
+        .decode(segment_payload["data"]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(segment_bytes, *video_zero);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(audio_payload["data"]["data"].as_str().unwrap())
+            .unwrap(),
+        *audio_zero
+    );
+
+    assert_eq!(receipt_files().len(), 1);
+    let receipt_bytes = std::fs::read(&receipt_files()[0]).unwrap();
+    let receipt: SignedPlayReceipt = serde_json::from_slice(&receipt_bytes).unwrap();
+    let player_dir = dir.path().join("capsules/elacity-player");
+    let actual_pin = crate::stage_cmd::bundle_cid(&player_dir).unwrap();
+    let draft = persisted_mint.draft();
+    let rights = hex::encode(draft.policy().canonical_hash().unwrap().as_bytes());
+    let access = hex::encode(draft.content_access_id().as_bytes());
+    assert_eq!(receipt.payload.player_capsule_cid, actual_pin);
+    assert_eq!(receipt.payload.content_cid, purchase.cid);
+    assert_eq!(receipt.payload.viewer_did, purchase.profile_did);
+    assert_eq!(receipt.payload.rights_id, rights);
+    assert_eq!(receipt.payload.content_access_id, access);
+    assert_eq!(receipt.signer_did, expected_device_did);
+    assert_eq!(receipt.payload.issuer_did, expected_device_did);
+    assert_eq!(receipt.payload.audit_request_id, ready["audit_request_id"]);
+    assert_eq!(
+        receipt.payload.runtime_session_binding,
+        ready["runtime_session_binding_digest"]
+    );
+    verify(&receipt_bytes, &expected_device_did, &receipt.payload).unwrap();
+    for (rendition, segment, expected) in parts.iter().filter(|(_, segment, _)| *segment == Some(1))
+    {
+        let (_, later) = post_library(app.clone(), &player_token, "read_viewer", json!({
+            "mint_id": mint_id_hex, "viewer_session_handle": viewer_handle, "segment_index": segment,
+        })).await;
+        assert_eq!(later["status"], "ok", "{rendition}: {later}");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(later["data"]["data"].as_str().unwrap())
+                .unwrap(),
+            *expected
+        );
+        assert_eq!(std::fs::read(&receipt_files()[0]).unwrap(), receipt_bytes);
+        assert_eq!(receipt_files().len(), 1);
+    }
     let (close_status, close_payload) = post_library(
         app.clone(),
         &player_token,
@@ -13755,16 +14046,148 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
     let imported_handle = imported_open["data"]["viewer_session_handle"]
         .as_str()
         .unwrap();
-    assert_runtime_custody_dash_media_reads(
-        &app,
+    for (_, segment, expected) in parts.iter().filter(|(_, segment, _)| segment.is_none()) {
+        let (_, imported_init) = post_library(
+            app.clone(),
+            &imported_player_token,
+            "read_viewer",
+            json!({
+                "mint_id": mint_id_hex, "viewer_session_handle": imported_handle,
+            }),
+        )
+        .await;
+        assert!(segment.is_none());
+        assert_eq!(imported_init["status"], "ok", "{imported_init}");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(imported_init["data"]["data"].as_str().unwrap())
+                .unwrap(),
+            *expected
+        );
+    }
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (_, imported_segment) = post_library(
+        app.clone(),
         &imported_player_token,
-        &mint_id_hex,
-        imported_handle,
-        json!({}),
+        "read_viewer",
+        json!({
+            "mint_id": mint_id_hex,
+            "viewer_session_handle": imported_handle,
+            "segment_index": 0,
+        }),
     )
     .await;
+    assert_eq!(imported_segment["status"], "error", "{imported_segment}");
+    assert_eq!(imported_segment["message"], "play_receipt_unavailable");
+    assert!(imported_segment["data"]["data"].is_null());
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(receipt_files().len(), 1);
+    let (_, reopened) = post_library(
+        app.clone(),
+        &imported_player_token,
+        "open_viewer",
+        json!({"mint_id": mint_id_hex}),
+    )
+    .await;
+    assert_eq!(reopened["status"], "ok", "{reopened}");
+    let imported_handle = reopened["data"]["viewer_session_handle"].as_str().unwrap();
+    for (_, _, expected) in parts.iter().filter(|(_, segment, _)| segment.is_none()) {
+        let (_, init) = post_library(
+            app.clone(),
+            &imported_player_token,
+            "read_viewer",
+            json!({
+                "mint_id": mint_id_hex, "viewer_session_handle": imported_handle,
+            }),
+        )
+        .await;
+        assert_eq!(init["status"], "ok", "{init}");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(init["data"]["data"].as_str().unwrap())
+                .unwrap(),
+            *expected
+        );
+    }
+    let player_dir = dir.path().join("capsules/elacity-player");
+    let moved_player = dir.path().join("saved-player");
+    std::fs::rename(&player_dir, &moved_player).unwrap();
+    let substituted_identity = json!({
+        "principal_id": "person:substituted", "proof_binding_id": "proof:substituted",
+        "session_id": "runtime-session:substituted", "grant_id": "grant:substituted",
+    });
+    let mut read_request = json!({"mint_id": mint_id_hex, "viewer_session_handle": imported_handle, "segment_index": 0});
+    read_request
+        .as_object_mut()
+        .unwrap()
+        .extend(substituted_identity.as_object().unwrap().clone());
+    let (_, missing_player) = post_library(
+        app.clone(),
+        &imported_player_token,
+        "read_viewer",
+        read_request.clone(),
+    )
+    .await;
+    assert_eq!(
+        missing_player["message"], "play_receipt_player_unbound",
+        "{missing_player}"
+    );
+    assert!(missing_player["data"]["data"].is_null());
+    std::fs::rename(&moved_player, &player_dir).unwrap();
+    std::fs::write(player_dir.join("changed.txt"), b"changed after open").unwrap();
+    let (_, changed_player) = post_library(
+        app.clone(),
+        &imported_player_token,
+        "read_viewer",
+        read_request.clone(),
+    )
+    .await;
+    assert_eq!(
+        changed_player["message"], "play_receipt_player_unbound",
+        "{changed_player}"
+    );
+    assert!(changed_player["data"]["data"].is_null());
+    assert_eq!(receipt_files().len(), 1);
+    std::fs::remove_file(player_dir.join("changed.txt")).unwrap();
+    let (first, second) = tokio::join!(
+        post_library(
+            app.clone(),
+            &imported_player_token,
+            "read_viewer",
+            read_request.clone()
+        ),
+        post_library(
+            app.clone(),
+            &imported_player_token,
+            "read_viewer",
+            read_request
+        ),
+    );
+    let (imported_segment, imported_audio) = if base64::engine::general_purpose::STANDARD
+        .decode(first.1["data"]["data"].as_str().unwrap())
+        .unwrap()
+        == *video_zero
+    {
+        (first.1, second.1)
+    } else {
+        (second.1, first.1)
+    };
+    assert_eq!(imported_audio["status"], "ok", "{imported_audio}");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(imported_audio["data"]["data"].as_str().unwrap())
+            .unwrap(),
+        *audio_zero
+    );
+    assert_eq!(imported_segment["status"], "ok", "{imported_segment}");
+    let imported_segment_bytes = base64::engine::general_purpose::STANDARD
+        .decode(imported_segment["data"]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(imported_segment_bytes, *video_zero);
+    assert_eq!(receipt_files().len(), 2);
+    assert!(!dir.path().join("protected-content/runtime-mint").exists());
     let (_, imported_close) = post_library(
-        app,
+        app.clone(),
         &imported_player_token,
         "close_viewer",
         json!({"mint_id": mint_id_hex, "viewer_session_handle": imported_handle}),
@@ -13772,6 +14195,34 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
     .await;
     assert_eq!(imported_close["status"], "ok", "{imported_close}");
     assert!(!dir.path().join("protected-content/runtime-mint").exists());
+    let (_, imported_full_open) = post_library(
+        app.clone(),
+        &imported_player_token,
+        "open_viewer",
+        json!({"mint_id": mint_id_hex}),
+    )
+    .await;
+    assert_eq!(imported_full_open["status"], "ok", "{imported_full_open}");
+    let imported_full_handle = imported_full_open["data"]["viewer_session_handle"]
+        .as_str()
+        .unwrap();
+    assert_runtime_custody_dash_media_reads(
+        &app,
+        &imported_player_token,
+        &mint_id_hex,
+        imported_full_handle,
+        substituted_identity,
+    )
+    .await;
+    assert_eq!(receipt_files().len(), 3);
+    let (_, imported_full_close) = post_library(
+        app.clone(),
+        &imported_player_token,
+        "close_viewer",
+        json!({"mint_id": mint_id_hex, "viewer_session_handle": imported_full_handle}),
+    )
+    .await;
+    assert_eq!(imported_full_close["status"], "ok", "{imported_full_close}");
 }
 
 /// Route 17 cells R3.17 and R4.17: two persons P and Q, each with a completed
@@ -14689,14 +15140,6 @@ mod route_17_two_person_purchases {
         (answer, crate::test_clock::reads())
     }
 
-    /// One P open whose own readings are the wall clock when it starts, so a
-    /// row with several opens never reuses a reading taken before an earlier
-    /// open.
-    async fn route_17_open_at_wall(fixture: &Route17Fixture) -> serde_json::Value {
-        let wall = crate::auth::now_ts();
-        route_17_open_on(fixture, &[wall, wall]).await.0
-    }
-
     /// The approval a pending open waits on. Upstream v2.0.2 carries it as
     /// data in the typed `open_progress` (the cause chain, which used to hold
     /// `approval_request_id=`, no longer reaches the caller), so it is read
@@ -14842,6 +15285,7 @@ mod route_17_two_person_purchases {
         fixture.wallet.clear_requests().await;
 
         let delayed = last_good.saturating_add(2);
+        fixture.process_fixture.refuse_next_contributions(4);
         let (refused, reads) = route_17_open_on(&fixture, &[last_good, last_good, delayed]).await;
         assert_eq!(
             refused["message"],
@@ -14849,6 +15293,14 @@ mod route_17_two_person_purchases {
             "{refused}"
         );
         assert_eq!(reads, 3, "no custody round may start: {refused}");
+        // Expiry legitimately ends the open before any contribution call:
+        // all four armed refusals remain, and none was built.
+        assert_eq!(
+            fixture.process_fixture.unanswered_refusals(),
+            4,
+            "{refused}"
+        );
+        assert_eq!(fixture.process_fixture.built_refusals(), 0, "{refused}");
         assert_eq!(route_17_rights_requests(&fixture).await, 1);
 
         let (again, _) = route_17_open_on(&fixture, &[delayed, delayed]).await;
@@ -14864,7 +15316,14 @@ mod route_17_two_person_purchases {
         let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
-        let pending = route_17_open_at_wall(&fixture).await;
+        route_17_fresh_availability_receipt();
+        let pending = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         route_17_approval_id(&pending);
         crate::protected_content_runtime::tests::plant_undecodable_pending_wallet_request(
             fixture.dir.path(),
@@ -14873,7 +15332,14 @@ mod route_17_two_person_purchases {
         );
         fixture.wallet.clear_requests().await;
 
-        let refused = route_17_open_at_wall(&fixture).await;
+        route_17_fresh_availability_receipt();
+        let refused = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         assert_eq!(
             refused["message"],
             crate::protected_content_runtime::RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE,
@@ -14882,7 +15348,14 @@ mod route_17_two_person_purchases {
         assert_eq!(route_17_rights_requests(&fixture).await, 0);
 
         fixture.wallet.release_rights_signatures();
-        let opened = route_17_open_at_wall(&fixture).await;
+        route_17_fresh_availability_receipt();
+        let opened = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         assert_eq!(opened["status"], "ok", "{opened}");
         assert_eq!(route_17_rights_requests(&fixture).await, 1);
     }
@@ -14898,7 +15371,14 @@ mod route_17_two_person_purchases {
         let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
-        let pending = route_17_open_at_wall(&fixture).await;
+        route_17_fresh_availability_receipt();
+        let pending = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         fixture
             .wallet
             .approve_rights_signature(&route_17_approval_id(&pending));
@@ -14914,16 +15394,23 @@ mod route_17_two_person_purchases {
         assert!(!record["pending_release"].is_null(), "{record}");
 
         fixture.process_fixture.refuse_next_contributions(1);
-        let opened = route_17_open_at_wall(&fixture).await;
+        route_17_fresh_availability_receipt();
+        let opened = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         assert_eq!(
             fixture.process_fixture.unanswered_refusals(),
             0,
-            "the node refusal must have been answered"
+            "the node refusal must have been answered: {opened}"
         );
         assert_eq!(
             fixture.process_fixture.built_refusals(),
             1,
-            "exactly one node refusal must have been built and returned"
+            "exactly one node refusal must have been built and returned: {opened}"
         );
         assert_eq!(opened["status"], "ok", "{opened}");
         assert_eq!(
@@ -14943,7 +15430,14 @@ mod route_17_two_person_purchases {
     /// disk with the path to read it again.
     async fn route_17_approved_pending_open(fixture: &Route17Fixture) -> std::path::PathBuf {
         fixture.wallet.hold_rights_signatures();
-        let pending = route_17_open_at_wall(fixture).await;
+        route_17_fresh_availability_receipt();
+        let pending = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         fixture
             .wallet
             .approve_rights_signature(&route_17_approval_id(&pending));
@@ -14971,12 +15465,19 @@ mod route_17_two_person_purchases {
         let record_path = route_17_approved_pending_open(&fixture).await;
 
         fixture.process_fixture.refuse_next_contributions(2);
-        let opened = route_17_open_at_wall(&fixture).await;
-        assert_eq!(fixture.process_fixture.unanswered_refusals(), 0);
+        route_17_fresh_availability_receipt();
+        let opened = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
+        assert_eq!(fixture.process_fixture.unanswered_refusals(), 0, "{opened}");
         assert_eq!(
             fixture.process_fixture.built_refusals(),
             2,
-            "the dispatch and the resume must each have met a built refusal"
+            "the dispatch and the resume must each have met a built refusal: {opened}"
         );
         assert_eq!(opened["status"], "ok", "{opened}");
         assert_eq!(route_17_rights_requests(&fixture).await, 1);
@@ -15000,16 +15501,23 @@ mod route_17_two_person_purchases {
         let record_path = route_17_approved_pending_open(&fixture).await;
 
         fixture.process_fixture.refuse_next_contributions(4);
-        let refused = route_17_open_at_wall(&fixture).await;
+        route_17_fresh_availability_receipt();
+        let refused = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         assert_eq!(
             fixture.process_fixture.unanswered_refusals(),
             0,
-            "every armed refusal must have been used"
+            "every armed refusal must have been used: {refused}"
         );
         assert_eq!(
             fixture.process_fixture.built_refusals(),
             4,
-            "one dispatch, two resumed and one spare refusal must have been built"
+            "one dispatch, two resumed and one spare refusal must have been built: {refused}"
         );
         assert_eq!(
             refused["message"],
@@ -18198,6 +18706,7 @@ async fn test_library_provider_runtime_custody_publish_passes_one_file_to_runtim
 
 #[tokio::test]
 async fn test_library_provider_unpublish_and_repair_update_status() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));

@@ -166,14 +166,12 @@ mod native {
         }))
         .unwrap();
         let stdio = ProviderBridge::protocol_pipes().unwrap();
-        let launched = crate::provider::os_entry::start_path_allow(
-            "elastos-component-worker",
-            &authority,
-            &CheckedExecutable::for_test(&binary),
-            temp.path(),
-            stdio,
-        )
-        .unwrap();
+        use crate::provider::os_entry;
+        let admission = os_entry::admit_path_allow("elastos-component-worker", &authority).unwrap();
+        let checked = CheckedExecutable::for_test(&binary);
+        let prepared = os_entry::prepare_executable(&checked).await.unwrap();
+        let launched =
+            os_entry::start_path_allow(admission, &checked, prepared, temp.path(), stdio).unwrap();
         let pid = launched.pid;
         let bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
         #[cfg(target_os = "macos")]
@@ -313,14 +311,12 @@ int main(void) {
         // Launch includes synchronous OS setup. Start the pipe-progress deadline
         // after the fenced replacement has executed, as in the failure rows.
         let stdio = ProviderBridge::protocol_pipes().unwrap();
-        let launched = crate::provider::os_entry::start_path_allow(
-            "elastos-component-worker",
-            &authority,
-            &CheckedExecutable::for_test(&binary),
-            temp.path(),
-            stdio,
-        )
-        .unwrap();
+        use crate::provider::os_entry;
+        let admission = os_entry::admit_path_allow("elastos-component-worker", &authority).unwrap();
+        let checked = CheckedExecutable::for_test(&binary);
+        let prepared = os_entry::prepare_executable(&checked).await.unwrap();
+        let launched =
+            os_entry::start_path_allow(admission, &checked, prepared, temp.path(), stdio).unwrap();
         let mut bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
         bridge.tail.worker = true;
         let mut booted = [0];
@@ -417,14 +413,12 @@ int main(void) {
         }))
         .unwrap();
         let stdio = ProviderBridge::protocol_pipes().unwrap();
-        let launched = crate::provider::os_entry::start_path_allow(
-            "elastos-component-worker",
-            &authority,
-            &CheckedExecutable::for_test(&binary),
-            temp.path(),
-            stdio,
-        )
-        .unwrap();
+        use crate::provider::os_entry;
+        let admission = os_entry::admit_path_allow("elastos-component-worker", &authority).unwrap();
+        let checked = CheckedExecutable::for_test(&binary);
+        let prepared = os_entry::prepare_executable(&checked).await.unwrap();
+        let launched =
+            os_entry::start_path_allow(admission, &checked, prepared, temp.path(), stdio).unwrap();
         let pid = launched.pid;
         let bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
         #[cfg(target_os = "macos")]

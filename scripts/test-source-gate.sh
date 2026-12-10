@@ -29,6 +29,8 @@ prepush() {
 }
 
 redteam() {
+  python3 -I scripts/redteam-gate-test.py
+  python3 -I scripts/redteam-gate.py source
   # Every plant's anchor must appear exactly once in its committed target file.
   # This test builds nothing and needs no rustc or wasm32 target, so CI and the
   # local pre-push both run it. A skip is not a pass: unittest exits 0 on an
@@ -102,6 +104,7 @@ bus_wit() {
 
 release() {
   node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-two-home.test.mjs
+  python3 scripts/holder-canary-fixture-test.py
   python3 scripts/ci-release-policy-test.py
   python3 scripts/ci-installed-app-paths-test.py
   python3 scripts/ci-archive-viewer-paths-test.py
