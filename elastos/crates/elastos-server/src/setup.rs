@@ -1278,9 +1278,16 @@ pub fn verify_installed_component_start(
         return verified_executable::VerifiedExecutable::unchecked(path);
     };
     let runtime = fs::canonicalize(&source.install_path)?;
-    let (_, manifest) =
+    let (release, manifest) =
         crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
-    prepare_installed_component(data_dir, name, path, &manifest)
+    let prepared = prepare_installed_component(data_dir, name, path, &manifest)?;
+    admit_installed_native_component(
+        data_dir,
+        name,
+        path,
+        Some((&release, &manifest, &source.publisher_dids)),
+    )?;
+    Ok(prepared)
 }
 
 /// Catalogue presentation reuses only a verified release envelope. The
@@ -1366,13 +1373,19 @@ fn checked_installed_component_start(
 ) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
     let source = installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
     let runtime = fs::canonicalize(&source.install_path)?;
-    let (_, manifest) =
+    let (release, manifest) =
         crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
     let (path, checksum) = installed_component_pin(data_dir, name, path, &manifest)?;
     anyhow::ensure!(
         file_matches_checksum(&path, &checksum)?,
         "installed executable differs from signed release digest"
     );
+    admit_installed_native_component(
+        data_dir,
+        name,
+        &path,
+        Some((&release, &manifest, &source.publisher_dids)),
+    )?;
     let checked = elastos_runtime::provider::CheckedExecutable::pinned(&path, &checksum)
         .map_err(anyhow::Error::msg)?
         .with_home_data_dir(data_dir);
@@ -6487,6 +6500,7 @@ async fn judge_staged_capsule(
     let row = row.with_install_path(install_path);
     judge_installed_closure(stage, &row, pins)
         .await
+        .map(|_| ())
         .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
 }
 
@@ -6504,7 +6518,9 @@ pub(crate) async fn verify_installed_launch_closure(
             return Ok(());
         };
         let row = pins.resolve(name, false)?;
-        judge_installed_closure(data_dir, &row, &pins).await
+        judge_installed_closure(data_dir, &row, &pins)
+            .await
+            .map(|_| ())
     }
     #[cfg(not(unix))]
     {
@@ -6517,6 +6533,70 @@ pub(crate) async fn verify_installed_launch_closure(
     }
 }
 
+// These are the release envelope, components bytes, and configured publishers
+// from the same read that pins the executable.
+type NativeReleaseSnapshot<'a> = (&'a [u8], &'a [u8], &'a [String]);
+
+/// A native start binds its release row. Capsule members also bind the
+/// installed folder and return the manifest whose requirements were judged.
+pub(crate) fn admit_installed_native_component(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+    snapshot: Option<NativeReleaseSnapshot<'_>>,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    #[cfg(unix)]
+    {
+        let pins = match snapshot {
+            Some((release, components, publishers)) => {
+                launch_pins_from_release(release, components, publishers)?
+            }
+            None => {
+                let Some(pins) = installed_launch_release_pins(data_dir)? else {
+                    return Ok(None);
+                };
+                pins
+            }
+        };
+        let component = pins
+            .component(name)
+            .with_context(|| format!("{name} is not in the signed release"))?;
+        let folder = data_dir.join("capsules").join(name);
+        let present = |path: &Path| match fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        let folder_node = present(&folder)?;
+        let folder_link = folder_node.as_ref().is_some_and(fs::Metadata::is_symlink);
+        if is_release_capsule_member(component, &detect_platform())
+            || path.starts_with(&folder)
+            || folder_link
+            || present(&folder.join("capsule.json"))?.is_some()
+        {
+            let row = pins.resolve(name, false)?;
+            let store = if folder_node.is_none() {
+                crate::runtime_control::managed_native_capsule_owner(data_dir, name)
+                    .unwrap_or(data_dir)
+            } else {
+                data_dir
+            };
+            return futures_lite::future::block_on(judge_installed_closure(store, &row, &pins))
+                .map(Some);
+        }
+        pins.resolve(name, true)?;
+        Ok(None)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (name, path);
+        if snapshot.is_none() && installed_release_source(data_dir)?.is_none() {
+            return Ok(None);
+        }
+        anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
+    }
+}
+
 /// Open one installed capsule and judge its closure. Fetch is absent, so this
 /// publishes nothing. `store` is the data directory whose `capsules/` tree and
 /// archive cache the check reads.
@@ -6525,7 +6605,7 @@ async fn judge_installed_closure(
     store: &Path,
     row: &crate::capsule_record::AdmittedRow,
     pins: &crate::capsule_record::ReleasePins,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<u8>> {
     let folder = store.join(
         row.info()
             .install_path
@@ -6566,17 +6646,24 @@ pub(crate) fn installed_launch_release_pins(
     let binary = fs::canonicalize(&source.install_path)?;
     let (release, components) =
         crate::installed_release::read_signed_release(data, &binary, &source, false, true)?;
+    launch_pins_from_release(&release, &components, &source.publisher_dids).map(Some)
+}
+
+#[cfg(unix)]
+fn launch_pins_from_release(
+    release: &[u8],
+    components: &[u8],
+    publishers: &[String],
+) -> anyhow::Result<std::sync::Arc<crate::capsule_record::ReleasePins>> {
     let (_, admission) = crate::capsule_record::admit_release(
-        &release,
-        &source.publisher_dids,
-        &components,
+        release,
+        publishers,
+        components,
         crate::update::detect_release_platform(),
     )?;
-    Ok(Some(
-        admission
-            .pins
-            .ok_or(crate::capsule_record::UpdateRequired)?,
-    ))
+    admission
+        .pins
+        .ok_or(crate::capsule_record::UpdateRequired.into())
 }
 
 #[cfg(unix)]

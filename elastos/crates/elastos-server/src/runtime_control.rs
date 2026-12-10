@@ -613,6 +613,26 @@ fn managed_runtime_child_data_dir(child_home: &Path) -> PathBuf {
     managed_runtime_child_data_dir_for_os(child_home, std::env::consts::OS)
 }
 
+/// Managed runtimes copy the signed executable and release pair, while the
+/// owning Home keeps the capsule folders and archive cache.
+#[cfg(unix)]
+pub(crate) fn managed_native_capsule_owner<'a>(data: &'a Path, name: &str) -> Option<&'a Path> {
+    if !MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS.contains(&name) {
+        return None;
+    }
+    let owner = data.ancestors().nth(6)?;
+    [
+        RUNTIME_KIND_MANAGED_HOME,
+        RUNTIME_KIND_MANAGED_CHAT,
+        RUNTIME_KIND_MANAGED_IDENTITY,
+    ]
+    .into_iter()
+    .any(|kind| {
+        data == managed_runtime_child_data_dir(&managed_runtime_child_home_dir(owner, kind))
+    })
+    .then_some(owner)
+}
+
 #[cfg(any(unix, test))]
 fn sync_managed_runtime_child_components_manifest(
     parent_data_dir: &Path,
@@ -2436,10 +2456,32 @@ mod tests {
             // Same mode as installed_release::tests::start_fixture. Linux
             // fexecve refuses a script with no execute bit.
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let folder = fixture.data.join("capsules").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let manifest: serde_json::Value = serde_json::from_str(match name {
+                "localhost-provider" => {
+                    include_str!("../../../capsules/localhost-provider/capsule.json")
+                }
+                "did-provider" => include_str!("../../../../capsules/did-provider/capsule.json"),
+                _ => unreachable!(),
+            })
+            .unwrap();
+            std::fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let archive = crate::setup::tests::pack_manifest(&manifest, &[]);
+            let metadata = crate::installed_release::tests::cache_native_capsule(
+                &fixture.data,
+                &folder,
+                &archive,
+            );
             external.insert(
                 name.to_string(),
                 serde_json::json!({
                     "install_path": format!("bin/{name}"),
+                    "capsule_metadata": {"install_path": format!("capsules/{name}"), "platforms": {"*": metadata}},
                     "provider_runtime": {
                         "role": "provider",
                         "substrate": "native",
@@ -2450,6 +2492,8 @@ mod tests {
                     "platforms": {
                         platform.as_str(): {
                             "checksum": format!("sha256:{}", sha256_bytes(script)),
+                            "release_path": name, "size": script.len(),
+                            "cid": crate::installed_release::tests::raw_cid(script),
                             "install_path": format!("bin/{name}")
                         }
                     }
@@ -2466,6 +2510,8 @@ mod tests {
                 "platforms": {
                     platform.as_str(): {
                         "checksum": format!("sha256:{}", sha256_bytes(script)),
+                        "release_path": "shell", "size": script.len(),
+                        "cid": crate::installed_release::tests::raw_cid(script),
                         "install_path": "bin/shell"
                     }
                 }
@@ -2482,7 +2528,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        fixture.bind_components();
+        fixture.bind_native_records();
         // A signed Home can also carry the parent opt-in. The child must not
         // inherit it: admission stays on the publisher signature.
         std::fs::write(fixture.data.join("config.toml"), "dev_mode = true\n").unwrap();
@@ -2620,6 +2666,27 @@ mod tests {
             0o600
         );
         assert_eq!(projected_mode(&child.join("sources.json")), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_home_child_refuses_a_changed_provider_capsule_at_the_owner() {
+        let parent = sign_managed_provider_home();
+        let child = sync_managed_child(&parent.data);
+        let name = "localhost-provider";
+        let exe = child.join("bin").join(name);
+        let manifest = parent.data.join("capsules").join(name).join("capsule.json");
+        let mut changed = std::fs::read(&manifest).unwrap();
+        changed.push(b' ');
+        std::fs::write(manifest, changed).unwrap();
+        let error = crate::setup::verify_installed_component_start(&child, name, &exe).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::bundle_admission::BundleRefusal>(),
+                Some(error) if error.code() == "bundle_cid_mismatch"
+            ),
+            "{error:#}"
+        );
     }
 
     #[cfg(unix)]

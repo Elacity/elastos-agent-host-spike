@@ -1213,6 +1213,32 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
     ];
+    for (file, function) in [
+        (
+            "elastos-server/src/setup.rs",
+            "verify_installed_component_start",
+        ),
+        (
+            "elastos-server/src/setup.rs",
+            "checked_installed_component_start",
+        ),
+        ("elastos-server/src/binaries.rs", "admit_with_bin_dir"),
+    ] {
+        listed.push(TrustColumn {
+            file,
+            function,
+            call: "native release start",
+            class: "n/a",
+            trust_root: own_command_trust_root(),
+            verified_when: if cfg!(windows) {
+                "signed capsule launch verification is unavailable"
+            } else {
+                "at-every-start"
+            },
+            evidence: "admit_installed_native_component(".into(),
+            os_path: "",
+        });
+    }
     for command in source::vm_host_tools::COMMANDS {
         let fixed = !command.os_path.is_empty();
         listed.push(TrustColumn {
@@ -1996,10 +2022,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Windows keeps those five roots at none and in to_gate, but records
     // unsupported custody instead of never: none 63, release-signature 36,
     // at-every-start 47, never 53, and to_gate 35.
-    assert_eq!(columns.len(), 131);
+    // CORE-1 S7 adds three signed native launch doors. Windows refuses
+    // installed native starts before folder verification.
+    assert_eq!(columns.len(), 134);
     assert_eq!(roots.get("fixed-os-tool"), Some(&5));
     assert_eq!(times.get("fixed-absolute-path"), Some(&5));
-    assert_eq!(classes.get("n/a"), Some(&64));
+    assert_eq!(classes.get("n/a"), Some(&67));
     assert_eq!(classes.get("os-tool"), Some(&7));
     assert_eq!(classes.get("other"), Some(&47));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2014,11 +2042,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&53));
-        assert_eq!(roots.get("release-signature"), Some(&46));
+        assert_eq!(roots.get("release-signature"), Some(&49));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&63));
+        assert_eq!(roots.get("none"), Some(&66));
         assert_eq!(roots.get("release-signature"), Some(&36));
     }
     assert_eq!(
@@ -2028,10 +2056,14 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("staged-cid"), Some(&8));
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&57));
+    assert_eq!(times.get("at-every-start"), Some(&60));
     #[cfg(windows)]
     {
         assert_eq!(times.get("at-every-start"), Some(&47));
+        assert_eq!(
+            times.get("signed capsule launch verification is unavailable"),
+            Some(&3)
+        );
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
@@ -2126,6 +2158,32 @@ fn installed_component_start_callers_keep_the_signed_gate() {
         guard_at < spawn_at,
         "custody digest guard moved after spawn"
     );
+}
+
+/// The native gate adds a folder decision inside existing start rows. A
+/// host-only binary uses its signed external record. A capsule member uses
+/// the signed folder and closure, with no catalogue or source-Home fallback.
+#[test]
+fn installed_native_start_uses_the_signed_row_kind() {
+    let sources = source::production_sources();
+    let code = source::code_only(&sources["elastos-server/src/setup.rs"]);
+    for needle in [
+        "is_release_capsule_member(component, &detect_platform())",
+        "pins.resolve(name, false)?",
+        "pins.resolve(name, true)?",
+        "judge_installed_closure(",
+    ] {
+        assert!(
+            code.match_indices(needle).any(|(at, _)| {
+                source::enclosing_fn(&code, at) == "admit_installed_native_component"
+            }),
+            "native start lost {needle}"
+        );
+    }
+    let gate = ["admit_installed_native_", "component("].concat();
+    assert!(code.match_indices(&gate).all(|(at, _)| {
+        source::enclosing_fn(&code, at) != "verify_installed_component_catalogue"
+    }));
 }
 
 /// A start path that runs a component with no check, only on an owner's opt-in.

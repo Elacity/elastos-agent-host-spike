@@ -341,10 +341,8 @@ pub struct AdmittedProvider {
 }
 
 /// Manifest bytes compiled into this Runtime. The fence binding is the
-/// template match in `rights`, not a second signature on these bytes. These
-/// three helpers have no separate signed manifest: the binary is the
-/// authority. Every other provider still reads `capsules/<key>/capsule.json`
-/// from the data directory.
+/// template match in `rights`, not a second signature on these bytes. A signed
+/// capsule member instead uses the manifest admitted from its release.
 fn embedded_helper_manifest(key: &str) -> Option<&'static str> {
     match key {
         "localhost-provider" => Some(include_str!(
@@ -381,9 +379,9 @@ fn note_on_disk_helper_manifest(key: &str, path: &Path, embedded: &str) {
 
 impl AdmittedProvider {
     /// `Ok(None)` when no row resolves for `key` here; `Err` when a resolved
-    /// row or its manifest does not verify. Localhost, object, and chain read
-    /// the manifest compiled into this binary. Every other provider still
-    /// reads `capsules/<key>/capsule.json`.
+    /// row or its manifest does not verify. Signed capsule members use the
+    /// manifest admitted from their release. Source and host-only helpers can
+    /// use the manifest compiled into this binary.
     pub fn admit(data_dir: &Path, key: &str) -> anyhow::Result<Option<Self>> {
         let bin_dir = std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(PathBuf::from);
         let signers = setup::installed_release_signers(data_dir)?;
@@ -420,7 +418,11 @@ impl AdmittedProvider {
         };
         let manifest_path = data_dir.join("capsules").join(key).join("capsule.json");
         let invalid = |err: String| anyhow::anyhow!("cannot admit '{}': {}", key, err);
-        let bytes = if let Some(embedded) = embedded_helper_manifest(key) {
+        let bytes = if let Some(admitted) =
+            setup::admit_installed_native_component(data_dir, key, &row.path, None)?
+        {
+            admitted
+        } else if let Some(embedded) = embedded_helper_manifest(key) {
             note_on_disk_helper_manifest(key, &manifest_path, embedded);
             embedded.as_bytes().to_vec()
         } else {

@@ -1090,6 +1090,27 @@ fn rows() -> Vec<Row> {
             1,
         ),
     ];
+    for (file, function) in [
+        (
+            "elastos-server/src/setup.rs",
+            "verify_installed_component_start",
+        ),
+        (
+            "elastos-server/src/setup.rs",
+            "checked_installed_component_start",
+        ),
+        ("elastos-server/src/binaries.rs", "admit_with_bin_dir"),
+    ] {
+        listed.push(row(
+            file,
+            function,
+            "native release start",
+            "release component; closure for capsule members",
+            "CID+DID+closure",
+            "CORE-1 S7",
+            1,
+        ));
+    }
     for command in source::vm_host_tools::COMMANDS {
         listed.push(row(
             command.file,
@@ -1181,6 +1202,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
             ("folder start", ".run_signer("),
             ("Home install", "ensure_capsule_component_for_home_launch("),
             ("release capsule", "verify_installed_release_capsule("),
+            ("native release start", "admit_installed_native_component("),
             ("component install", "download_component("),
             ("signed stage", "stage_bundle_observed("),
             ("release install", "install_release("),
@@ -1221,7 +1243,7 @@ fn every_executable_loader_has_an_authority_row() {
     for row in rows() {
         assert!(matches!(
             row.check_id,
-            "P2-2" | "P2-8" | "B3 S10" | "P2-10 S4"
+            "P2-2" | "P2-8" | "B3 S10" | "P2-10 S4" | "CORE-1 S7"
         ));
         assert!(matches!(
             row.checks,
@@ -1639,7 +1661,9 @@ fn binds() -> Vec<Bind> {
                 "refresh_support",
                 "run_with_data_dir",
             ];
-            let needle = if row.function == "verify_capsule_signature" {
+            let needle = if row.call == "native release start" {
+                "admit_installed_native_component("
+            } else if row.function == "verify_capsule_signature" {
                 "verify_installed_release_capsule("
             } else if agent_host.contains(&row.function) {
                 "verify_bundle_closure("
@@ -1669,6 +1693,10 @@ fn binds() -> Vec<Bind> {
         ),
         (
             "verify_installed_launch_closure",
+            "judge_installed_closure(",
+        ),
+        (
+            "admit_installed_native_component",
             "judge_installed_closure(",
         ),
         ("judge_staged_capsule", "judge_installed_closure("),
@@ -1786,14 +1814,17 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     let is_closure = |bind: &Bind| {
         matches!(
             bind.needle.as_str(),
-            "verify_installed_release_capsule(" | "judge_installed_closure(" | "admit_capsule("
+            "verify_installed_release_capsule("
+                | "judge_installed_closure("
+                | "admit_capsule("
+                | "admit_installed_native_component("
         ) || bind.needle == start_pin
             || bind.needle == install_pin
             || bind.needle == release_pin
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 20, "a closure row was added or dropped");
+    assert_eq!(closure, 24, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1801,7 +1832,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        20,
+        24,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1861,7 +1892,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        30,
+        34,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

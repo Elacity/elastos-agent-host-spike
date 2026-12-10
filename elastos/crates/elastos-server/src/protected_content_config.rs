@@ -1719,6 +1719,8 @@ pub(crate) mod tests {
                         "platforms": {
                             current_platform(): {
                                 "checksum": checksum,
+                                "release_path": "custody-provider", "size": script.len(),
+                                "cid": crate::installed_release::tests::raw_cid(script),
                                 "install_path": "bin/custody-provider"
                             }
                         }
@@ -1730,12 +1732,9 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
-        sign_test_install(data_dir);
+        crate::installed_release::tests::sign_native_test_install(data_dir);
         binary
     }
-
-    #[cfg(unix)]
-    pub(crate) use crate::installed_release::tests::sign_test_install;
 
     #[cfg(unix)]
     fn provisioned_template(

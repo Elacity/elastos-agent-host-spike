@@ -447,13 +447,35 @@ printf '%s\n' '{"status":"ok"}'
         let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(script)));
         let platform = crate::setup::detect_platform();
         let relative = format!("capsules/{SERVICE}/{SERVICE}");
+        let folder = binary.parent().unwrap();
+        let capsule = serde_json::json!({
+            "schema":"elastos.capsule/v1", "name": SERVICE, "version":"0.1.0",
+            "role":"provider", "type":"microvm", "entrypoint": SERVICE,
+            "provides":"elastos://carrier/*",
+            "authority":{
+                "reason":"Fixture for signed Carrier service start",
+                "capabilities":[{"resource":"elastos://carrier/*","actions":["execute"],"operations":["ping"]}],
+                "audit_events":["carrier.fixture"]
+            }
+        });
+        std::fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&capsule).unwrap(),
+        )
+        .unwrap();
+        let archive = crate::setup::tests::pack_manifest(&capsule, &[(SERVICE, script)]);
+        let metadata =
+            crate::installed_release::tests::cache_native_capsule(data, folder, &archive);
         let manifest = serde_json::json!({
             "external": {
                 SERVICE: {
                     "install_path": relative,
+                    "capsule_metadata": {"install_path": format!("capsules/{SERVICE}"), "platforms": {"*": metadata}},
                     "platforms": {
                         platform: {
                             "checksum": checksum,
+                            "release_path": SERVICE, "size": script.len(),
+                            "cid": crate::installed_release::tests::raw_cid(script),
                             "install_path": relative.clone()
                         }
                     }
@@ -467,7 +489,7 @@ printf '%s\n' '{"status":"ok"}'
             serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();
-        crate::installed_release::tests::sign_test_install(data);
+        crate::installed_release::tests::sign_native_test_install(data);
         binary
     }
 

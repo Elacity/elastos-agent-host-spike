@@ -773,7 +773,7 @@ pub(crate) async fn admit_capsule(
     row: &crate::capsule_record::AdmittedRow,
     budget: Budget,
     store: &Path,
-) -> Result<(), BundleRefusal> {
+) -> Result<Vec<u8>, BundleRefusal> {
     let name = row.name();
     let record = pins
         .record(row)
@@ -899,7 +899,8 @@ pub(crate) async fn admit_capsule(
         None,
         store,
     )
-    .await
+    .await?;
+    Ok(manifest)
 }
 
 /// Requirements of a root already walked. `budget` is what the root walk left.
