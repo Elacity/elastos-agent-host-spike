@@ -109,6 +109,18 @@ const OBJECT_ROOT_OPEN_REASON: &str = concat!(
 
 fn rows() -> Vec<HeldRow> {
     vec![
+    row("elastos-server/src/api/handlers/attach.rs", "attach", "require_carried_home_launch_token", 1,
+        mark("narrowed", "signed Home context", "frame principal", "Frame attach binds only the verified launch principal")),
+    row("elastos-server/src/api/agent_plane.rs", "carried_owner_launch", "require_carried_home_launch_token", 1,
+        mark("narrowed", "signed Home context", "agent owner", "The plane filters pending and checks grant ownership independently")),
+    row("elastos-server/src/api/gateway_home_token.rs", "issue_runtime_owner_launch_token", "issue_home_launch_token_with_context", 1,
+        mark("narrowed", "Home token for a verified person", "managed Runtime", "Only a Home token, which every signed-in grant names, is re-signed for a managed Runtime on loopback")),
+    row("elastos-server/src/api/gateway_home_system.rs", "managed_frame_nodes", "issue_runtime_owner_launch_token", 1,
+        mark("narrowed", "Home context", "frame attach", "A frame cache miss and a stale-shell retry carry a signed Home context")),
+    row("elastos-server/src/api/gateway_inbox.rs", "live_pending", "issue_runtime_owner_launch_token", 1,
+        mark("narrowed", "Home context", "pending owner", "The verified person's Home token goes only to the agent plane's pending list")),
+    row("elastos-server/src/api/gateway_inbox.rs", "answer_agent_ask", "issue_runtime_owner_launch_token", 1,
+        mark("narrowed", "Home context", "grant owner", "Agent pending and grant calls carry the verified owner's Home token")),
     row(
         "elastos-runtime/src/capability/manager.rs",
         "rotate_signing_key",
@@ -1765,6 +1777,7 @@ fn needles() -> Vec<(String, String)> {
     vec![
         call(&["issue_home_", "launch_token_at"]),
         call(&["issue_home_", "launch_token_with_context"]),
+        call(&["issue_runtime_", "owner_launch_token"]),
         call(&["issue_home_", "launch_token_for_auth_grant"]),
         call(&["issue_home_", "launch_token_for_verified_grant"]),
         call(&["issue_home_", "projection_launch_token_with_context"]),

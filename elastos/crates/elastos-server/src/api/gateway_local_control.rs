@@ -140,6 +140,7 @@ fn gateway_local_control_router(
             session_registry: session_registry.clone(),
             secret: attach_secret,
             shells: handlers::attach::AttachShells::default(),
+            data_dir: None,
         });
     let community_status =
         routes::community_status_router(Some(registry.clone()), session_registry.clone());

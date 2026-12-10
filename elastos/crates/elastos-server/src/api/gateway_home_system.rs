@@ -1519,10 +1519,10 @@ fn frame_slot() -> &'static Mutex<FrameSlot> {
     static SLOT: OnceLock<Mutex<FrameSlot>> = OnceLock::new();
     SLOT.get_or_init(|| {
         Mutex::new(FrameSlot {
-            client: crate::tls_provider::reqwest_client_builder()
+            client: crate::tls_provider::reqwest_loopback_client_builder()
                 .timeout(elastos_compute::providers::V2_FRAME_ROUTE_DEADLINE)
                 .build()
-                .unwrap_or_else(|_| crate::tls_provider::reqwest_client()),
+                .expect("preconfigured loopback frame client"),
             shells: Vec::new(),
             served: Vec::new(),
             ended: std::collections::VecDeque::new(),
@@ -1571,16 +1571,12 @@ async fn home_attach_frame_shell(
     client: &reqwest::Client,
     api_url: &str,
     attach_secret: &str,
-    context: &HomeLaunchTokenContext,
+    launch_token: &str,
 ) -> anyhow::Result<String> {
-    let principal = context.principal_id();
     Ok(client
         .post(format!("{}/api/auth/attach", api_url))
-        .json(&serde_json::json!({
-            "secret": attach_secret,
-            "scope": "shell",
-            "principal": principal,
-        }))
+        .header("x-elastos-home-token", launch_token)
+        .json(&serde_json::json!({"secret": attach_secret, "scope": "shell"}))
         .send()
         .await?
         .error_for_status()?
@@ -1630,6 +1626,7 @@ async fn frame_shell(
     api_url: &str,
     secret: &str,
     context: &HomeLaunchTokenContext,
+    sign_launch: impl FnOnce() -> anyhow::Result<String>,
 ) -> Option<(reqwest::Client, String)> {
     let prefix = frame_runtime_prefix(api_url, secret);
     let key = format!("{prefix}{}", context.principal_id());
@@ -1665,7 +1662,8 @@ async fn frame_shell(
         }
         FrameLookup::Mint(client, guard) => (client, guard),
     };
-    let token = home_attach_frame_shell(&client, api_url, secret, context)
+    let launch_token = sign_launch().ok()?;
+    let token = home_attach_frame_shell(&client, api_url, secret, &launch_token)
         .await
         .ok();
     if let Some(token) = &token {
@@ -1811,9 +1809,11 @@ pub(super) async fn testing_frame_shell_for_session(
         "grant",
         crate::auth::PrincipalKind::Human,
     );
-    frame_shell(api_url, secret, &context)
-        .await
-        .map(|(_, token)| token)
+    frame_shell(api_url, secret, &context, || {
+        Ok("test-frame-launch-context".to_string())
+    })
+    .await
+    .map(|(_, token)| token)
 }
 
 async fn frame_bytes(mut response: reqwest::Response) -> Vec<u8> {
@@ -1894,7 +1894,10 @@ async fn managed_frame_nodes(
         return Vec::new();
     };
     let principal = context.principal_id();
-    let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, context).await
+    // A cache miss and the stale-shell retry below sign the same Home context.
+    let sign_launch = || issue_runtime_owner_launch_token(data_dir, context);
+    let Some((client, shell)) =
+        frame_shell(&coords.api_url, &coords.attach_secret, context, sign_launch).await
     else {
         return Vec::new();
     };
@@ -1904,7 +1907,7 @@ async fn managed_frame_nodes(
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
             let Some((client, shell)) =
-                frame_shell(&coords.api_url, &coords.attach_secret, context).await
+                frame_shell(&coords.api_url, &coords.attach_secret, context, sign_launch).await
             else {
                 return Vec::new();
             };
@@ -6537,6 +6540,9 @@ async fn home_realtime_snapshot(
         })
         .collect::<Vec<_>>();
     notification_signature.sort();
+    if let Some(note) = &notifications.agent_asks_note {
+        notification_signature.push(format!("agent-asks-note:{note}"));
+    }
     if contact_authority_unavailable {
         notification_signature.push("contact-authority-unavailable".to_string());
     }
@@ -8054,6 +8060,8 @@ fn services_attach_peer_runtime_blocking(
         let coords = load_home_runtime_coords(data_dir)
             .ok_or_else(|| anyhow::anyhow!("local ElastOS service is not running"))?;
         let client = crate::tls_provider::reqwest_blocking_client_builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
             .build()?;
         let shell_token = services_attach_scope_token_blocking(&client, &coords, "shell")

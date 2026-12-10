@@ -17,6 +17,10 @@ async fn post_from(
     origin: &'static str,
 ) -> (StatusCode, Value) {
     let mut request = test_browser_request("localhost:61180", origin)
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            1234,
+        ))))
         .method("POST")
         .uri(format!("{BASE}/{action}"));
     if let Some(token) = token {
@@ -37,7 +41,7 @@ async fn post_from(
         .await
         .unwrap();
     // The gateway admission fence returns plain text; accepted routes return JSON.
-    let body = if status == StatusCode::FORBIDDEN {
+    let body = if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
         json!({"error": String::from_utf8(bytes.to_vec()).unwrap()})
     } else {
         serde_json::from_slice(&bytes).unwrap()
@@ -268,8 +272,10 @@ async fn publisher_trust_request_capacity_cancel_and_admin_waiting() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(waiting["requests"][0]["request_id"], first["request_id"]);
     for _ in 1..8 {
+        super::super::gateway_frontdoor::forget_local_request_quota_for_test(dir.path());
         register(&app).await;
     }
+    super::super::gateway_frontdoor::forget_local_request_quota_for_test(dir.path());
     assert_eq!(
         post(
             &app,
@@ -669,12 +675,14 @@ async fn publisher_trust_expired_requests_release_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
     for _ in 0..8 {
+        super::super::gateway_frontdoor::forget_local_request_quota_for_test(dir.path());
         let row = register(&app).await;
         super::super::gateway_home_publisher_trust::expire_for_test(
             dir.path(),
             row["request_id"].as_str().unwrap(),
         );
     }
+    super::super::gateway_frontdoor::forget_local_request_quota_for_test(dir.path());
     register(&app).await;
 }
 
@@ -709,4 +717,131 @@ async fn publisher_trust_saved_rows_require_matching_fingerprint_and_positive_ti
             .0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn request_requires_a_loopback_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let did = crate::crypto::encode_did_key(
+        &ed25519_dalek::SigningKey::from_bytes(&[37; 32]).verifying_key(),
+    )
+    .unwrap();
+    let direct = Router::new()
+        .route(
+            "/api/home/publisher-trust/request",
+            axum::routing::post(super::super::gateway_home_publisher_trust::request),
+        )
+        .with_state(test_state(dir.path()));
+    for app in [&app, &direct] {
+        for peer in [
+            None,
+            Some("192.0.2.1:1234"),
+            Some("[::ffff:192.0.2.1]:1234"),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(format!("{BASE}/request"))
+                .header(HOST, "localhost:61180")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "127.0.0.1");
+            if let Some(peer) = peer {
+                request = request.extension(axum::extract::ConnectInfo(
+                    peer.parse::<std::net::SocketAddr>().unwrap(),
+                ));
+            }
+            let response = app
+            .clone()
+            .oneshot(
+                request
+                    .body(Body::from(
+                        serde_json::to_vec(
+                            &json!({"requester_secret": SECRET, "did": did, "app_name": "test"}),
+                        )
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{peer:?}");
+        }
+    }
+}
+#[tokio::test]
+async fn request_limits_each_home_across_loopback_peers_and_accepts_mapped_ipv4() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let did = crate::crypto::encode_did_key(
+        &ed25519_dalek::SigningKey::from_bytes(&[37; 32]).verifying_key(),
+    )
+    .unwrap();
+    for attempt in 0..5 {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("{BASE}/request"))
+            .header(HOST, "localhost:61180")
+            .header(CONTENT_TYPE, "application/json")
+            .extension(axum::extract::ConnectInfo(
+                "[::ffff:127.255.255.250]:1234"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
+            ))
+            .body(Body::from(
+                serde_json::to_vec(&json!({"requester_secret":SECRET,"did":did,"app_name":"test"}))
+                    .unwrap(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            if attempt == 4 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::OK
+            }
+        );
+        if attempt == 4 {
+            assert!(response.headers().contains_key("retry-after"));
+        }
+    }
+    // Another loopback address shares the Home's quota: no fresh slots.
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("{BASE}/request"))
+        .header(HOST, "localhost:61180")
+        .header(CONTENT_TYPE, "application/json")
+        .extension(axum::extract::ConnectInfo(
+            "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(Body::from(
+            serde_json::to_vec(&json!({"requester_secret":SECRET,"did":did,"app_name":"test"}))
+                .unwrap(),
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn refused_app_origins_preserve_publisher_trust_quota() {
+    for origin in ["null", "https://foreign.example"] {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = passkey_authority(dir.path());
+        let app = gateway_router(test_state(dir.path()));
+        for _ in 0..5 {
+            let (status, body) = post_from(
+                &app,
+                "request",
+                Some(&owner.people_token),
+                json!({"requester_secret": SECRET, "did": "did:key:test", "app_name": "app"}),
+                origin,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{origin}: {body}");
+        }
+        for _ in 0..4 {
+            register(&app).await;
+        }
+    }
 }

@@ -157,7 +157,7 @@ pub(super) async fn append_inbox_requests(
         wallet_approvals,
         crate::public_metadata_consent::public_metadata_offered(&state.data_dir),
     );
-    let (home_asks, agent_asks) = live_pending(&state.data_dir).await;
+    let (home_asks, agent_asks, agent_asks_note) = live_pending(&state.data_dir, context).await;
     // Runtime capability requests are the admin's to answer.
     if ensure_admin_context(&state.data_dir, context).is_ok() {
         if let Some(card) = gateway_update_notice::notification(&state.data_dir, context).await {
@@ -169,6 +169,7 @@ pub(super) async fn append_inbox_requests(
     // A Guest, including an admin who was just demoted, sees no agent ask.
     if crate::agents::owner_is_admin_now(&state.data_dir, context.principal_id()).ok() == Some(true)
     {
+        notifications.agent_asks_note = agent_asks_note;
         append_agent_asks(
             notifications,
             context.principal_id(),
@@ -414,16 +415,22 @@ async fn cached_shell(
 
 async fn read_pending(
     coords: &crate::runtime_control::RuntimeCoords,
+    owner_token: Option<&str>,
 ) -> anyhow::Result<Vec<RuntimeCapabilityPendingRequest>> {
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(2))
         .build()?;
+    let pending_request = |shell: &str| {
+        let request = client
+            .get(format!("{}/api/capability/pending", coords.api_url))
+            .header(AUTHORIZATION, format!("Bearer {shell}"));
+        match owner_token {
+            Some(token) => request.header("x-elastos-home-token", token),
+            None => request,
+        }
+    };
     let mut shell = cached_shell(&client, coords).await?;
-    let mut response = client
-        .get(format!("{}/api/capability/pending", coords.api_url))
-        .header(AUTHORIZATION, format!("Bearer {shell}"))
-        .send()
-        .await?;
+    let mut response = pending_request(&shell).send().await?;
     if response.status() == StatusCode::UNAUTHORIZED {
         if let Ok(mut map) = shell_cache().lock() {
             map.remove(&coords.api_url);
@@ -434,11 +441,7 @@ async fn read_pending(
         if let Ok(mut map) = shell_cache().lock() {
             map.insert(coords.api_url.clone(), shell.clone());
         }
-        response = client
-            .get(format!("{}/api/capability/pending", coords.api_url))
-            .header(AUTHORIZATION, format!("Bearer {shell}"))
-            .send()
-            .await?;
+        response = pending_request(&shell).send().await?;
     }
     Ok(response
         .error_for_status()?
@@ -449,9 +452,11 @@ async fn read_pending(
 
 async fn live_pending(
     data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
 ) -> (
     Vec<RuntimeCapabilityPendingRequest>,
     Vec<RuntimeCapabilityPendingRequest>,
+    Option<String>,
 ) {
     let home_coords = load_live_runtime_coords(data_dir).await;
     let agent_coords = crate::api::agent_plane::live_coords(data_dir).await;
@@ -464,14 +469,37 @@ async fn live_pending(
     }
     retain_shell_urls(&keep);
     let home = rows_from(match home_coords {
-        Some(coords) => Some(read_pending(&coords).await),
+        Some(coords) => Some(read_pending(&coords, None).await),
         None => None,
     });
+    let mut agent_asks_note = None;
     let agent = rows_from(match agent_coords {
-        Some(coords) => Some(read_pending(&coords).await),
+        Some(coords) => Some(match issue_runtime_owner_launch_token(data_dir, context) {
+            Ok(token) => read_pending(&coords, Some(&token)).await,
+            Err(error) => {
+                agent_asks_note = Some(unavailable_agent_asks_note(&error));
+                Err(error)
+            }
+        }),
         None => None,
     });
-    (home, agent)
+    (home, agent, agent_asks_note)
+}
+
+fn unavailable_agent_asks_note(error: &anyhow::Error) -> String {
+    // An issuer's I/O cause can contain a private Home path. Log only the
+    // bounded authority category, while returning a plain summary note.
+    let reason = match error.downcast_ref::<super::gateway_home_token::GrantLookup>() {
+        Some(super::gateway_home_token::GrantLookup::NotActive) => "inactive owner grant",
+        Some(super::gateway_home_token::GrantLookup::Mismatch) => "owner context mismatch",
+        Some(super::gateway_home_token::GrantLookup::Unauthorized) => "Home authority missing",
+        _ => "owner authority unavailable",
+    };
+    tracing::warn!(
+        error = reason,
+        "Inbox agent requests need renewed owner authority"
+    );
+    "Agent requests are unavailable. Sign in again and retry.".into()
 }
 
 fn owned_agents(data_dir: &std::path::Path) -> Vec<OwnedAgent> {
@@ -775,8 +803,9 @@ async fn dispatch_inbox_action(
         crate::jev_approval_lens::HOSTED_HTTP_APPROVE_PREFIX,
     ]
     .iter()
-    .any(|prefix| action_id.starts_with(prefix))
-        || action_id == WALLET_PRICE_HTTP_APPROVE_ACTION_ID
+    .any(|prefix| {
+        action_id.starts_with(prefix) && !action_id.starts_with("capability-approve-request:agent:")
+    }) || action_id == WALLET_PRICE_HTTP_APPROVE_ACTION_ID
         || action_id == CREATOR_CHANNELS_HTTP_APPROVE_ACTION_ID
         || action_id == MARKETPLACE_DIRECTORY_HTTP_APPROVE_ACTION_ID;
     let _approving_passkey = if positive {
@@ -999,7 +1028,14 @@ async fn dispatch_inbox_action(
             .strip_prefix("agent:")
             .filter(|id| !id.is_empty())
         {
-            return answer_agent_ask(data_dir, context.principal_id(), id, approve).await;
+            return answer_agent_ask(
+                data_dir,
+                launch,
+                action.step_up_token.as_deref(),
+                id,
+                approve,
+            )
+            .await;
         }
         return match approve {
             true => approve_runtime_capability_request(data_dir, request_id).await,
@@ -1299,8 +1335,9 @@ async fn decide_capability(
     coords: &crate::runtime_control::RuntimeCoords,
     request_id: &str,
     approve: bool,
+    owner_token: Option<&str>,
 ) -> anyhow::Result<String> {
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(3))
         .build()?;
     let shell = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
@@ -1321,12 +1358,14 @@ async fn decide_capability(
             "Denied.",
         )
     };
-    let response = client
+    let request = client
         .post(format!("{}/api/capability/{path}", coords.api_url))
-        .header(AUTHORIZATION, format!("Bearer {shell}"))
-        .json(&body)
-        .send()
-        .await?;
+        .header(AUTHORIZATION, format!("Bearer {shell}"));
+    let request = match owner_token {
+        Some(token) => request.header("x-elastos-home-token", token),
+        None => request,
+    };
+    let response = request.json(&body).send().await?;
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -1350,7 +1389,7 @@ pub(super) async fn approve_runtime_capability_request(
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    decide_capability(&coords, request_id, true).await
+    decide_capability(&coords, request_id, true, None).await
 }
 
 pub(super) async fn deny_runtime_capability_request(
@@ -1360,19 +1399,42 @@ pub(super) async fn deny_runtime_capability_request(
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    decide_capability(&coords, request_id, false).await
+    decide_capability(&coords, request_id, false, None).await
+}
+
+pub(super) fn agent_ask_step_up(
+    data_dir: &std::path::Path,
+    launch: &RequiredHomeLaunchToken,
+    token: Option<&str>,
+    request_id: &str,
+) -> anyhow::Result<()> {
+    let token = token.ok_or_else(|| {
+        anyhow::anyhow!("fresh passkey verification is required to approve an agent ask")
+    })?;
+    consume_passkey_step_up_token(
+        data_dir,
+        token,
+        launch,
+        180,
+        "agent_ask.approve",
+        &serde_json::json!({"request_id": request_id}),
+    )?;
+    Ok(())
 }
 
 async fn answer_agent_ask(
     data_dir: &std::path::Path,
-    caller: &str,
+    launch: &RequiredHomeLaunchToken,
+    step_up_token: Option<&str>,
     request_id: &str,
     approve: bool,
 ) -> anyhow::Result<String> {
+    let caller = launch.context.principal_id();
+    let owner_token = issue_runtime_owner_launch_token(data_dir, &launch.context)?;
     let coords = crate::api::agent_plane::live_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("agent runtime is not running"))?;
-    let pending = read_pending(&coords).await?;
+    let pending = read_pending(&coords, Some(&owner_token)).await?;
     let Some(ask) = pending.iter().find(|row| row.request_id == request_id) else {
         let person = crate::auth::stored_principal_record(data_dir, caller)
             .ok()
@@ -1381,7 +1443,7 @@ async fn answer_agent_ask(
         if person && !crate::agents::owner_is_admin_now(data_dir, caller)? {
             anyhow::bail!(crate::agents::OWNER_NOT_ADMIN);
         }
-        anyhow::bail!("that request is no longer pending");
+        anyhow::bail!("not_granted: that request is no longer pending");
     };
     if ask.agent_id.is_empty() {
         anyhow::bail!("the asking session has ended");
@@ -1398,13 +1460,13 @@ async fn answer_agent_ask(
     }
     if let Err(error) = crate::agents::stored_agent(data_dir, caller, &ask.agent_id) {
         let _ = sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied");
-        let _ = decide_capability(&coords, request_id, false).await;
+        let _ = decide_capability(&coords, request_id, false, Some(&owner_token)).await;
         return Err(error);
     }
     if ask.resource.starts_with("localhost://") && own_rest(&ask.resource, &agent.root).is_none() {
         sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied")
             .map_err(|error| super::inbox_audit_refusal(error, "Deny this ask again."))?;
-        decide_capability(&coords, request_id, false).await?;
+        decide_capability(&coords, request_id, false, Some(&owner_token)).await?;
         anyhow::bail!("a path outside the agent's own folder is not pending");
     }
     // One answer at a time, so two approvals of one ask mint one grant.
@@ -1418,12 +1480,13 @@ async fn answer_agent_ask(
     if !approve {
         sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied")
             .map_err(|error| super::inbox_audit_refusal(error, "Deny this ask again."))?;
-        return decide_capability(&coords, request_id, false).await;
+        return decide_capability(&coords, request_id, false, Some(&owner_token)).await;
     }
-    let again = read_pending(&coords).await?;
+    let again = read_pending(&coords, Some(&owner_token)).await?;
     let Some(row) = again.iter().find(|item| item.request_id == request_id) else {
         anyhow::bail!("not_granted: the grant was already given");
     };
+    agent_ask_step_up(data_dir, launch, step_up_token, request_id)?;
     // The signed approval exists before the mint. A crash before the send
     // leaves that row and no grant. `sent` is the marker that the request
     // left this process. After that marker, a crash, a timeout, or a failed
@@ -1440,16 +1503,17 @@ async fn answer_agent_ask(
     })?;
     #[cfg(test)]
     if super::gateway_tests::seams::grant_kind_is(data_dir, "timeout") {
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::reqwest_loopback_client_builder()
             .timeout(Duration::from_secs(3))
             .build()?;
         let shell = cached_shell(&client, &coords).await?;
-        let hurried = reqwest::Client::builder()
+        let hurried = crate::tls_provider::reqwest_loopback_client_builder()
             .timeout(Duration::from_millis(40))
             .build()?;
         let _ = hurried
             .post(format!("{}/api/capability/grant", coords.api_url))
             .header(AUTHORIZATION, format!("Bearer {shell}"))
+            .header("x-elastos-home-token", &owner_token)
             .json(&serde_json::json!({
                 "request_id": request_id,
                 "duration": "session",
@@ -1467,7 +1531,7 @@ async fn answer_agent_ask(
         );
         anyhow::bail!("the plane timed out");
     }
-    match decide_capability(&coords, request_id, true).await {
+    match decide_capability(&coords, request_id, true, Some(&owner_token)).await {
         Err(error) if plane_refused(&error) => {
             revoke_capability(&coords, request_id).await;
             let _ = sign_agent_grant(
@@ -1585,7 +1649,7 @@ fn sign_agent_grant(
 }
 
 async fn revoke_capability(coords: &crate::runtime_control::RuntimeCoords, request_id: &str) {
-    let Ok(client) = crate::tls_provider::reqwest_client_builder()
+    let Ok(client) = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     else {
@@ -1782,6 +1846,171 @@ fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToke
 mod tests {
     use super::*;
 
+    // Child environments are set before reqwest or the frame OnceLock is initialized.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn loopback_authority_clients_bypass_system_proxy() {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const CHILD: &str = "ELASTOS_ROUTE_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counted = hits.clone();
+            let trap = Router::new().fallback(move || {
+                let counted = counted.clone();
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::BAD_GATEWAY
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move { axum::serve(listener, trap).await.unwrap() });
+            let mut failures = Vec::new();
+            for test in [
+                "api::gateway::gateway_inbox::tests::loopback_authority_clients_bypass_system_proxy",
+                "api::gateway::gateway_tests::home_system::home_frame_comes_from_the_managed_runtime",
+            ] {
+                let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", test, "--nocapture"])
+                    .env(CHILD, "1")
+                    .env("HTTP_PROXY", &proxy).env("ALL_PROXY", &proxy)
+                    .env_remove("NO_PROXY").env_remove("no_proxy")
+                    .env_remove("http_proxy").env_remove("all_proxy")
+                    .env_remove("REQUEST_METHOD")
+                    .output().await.unwrap();
+                let log = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                if !output.status.success() || !log.contains("1 passed") {
+                    failures.push(format!("{test}: {log}"));
+                }
+            }
+            task.abort();
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                0,
+                "loopback clients reached the proxy: {failures:?}"
+            );
+            assert!(failures.is_empty(), "{failures:?}");
+            return;
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pending_calls = calls.clone();
+        let grant_calls = calls.clone();
+        let app = Router::new()
+            .route("/api/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/api/auth/attach",
+                post(|| async { Json(serde_json::json!({"token":"fixture-shell"})) }),
+            )
+            .route(
+                "/api/capability/pending",
+                get(move |headers: HeaderMap| {
+                    let calls = pending_calls.clone();
+                    async move {
+                        assert_eq!(headers["x-elastos-home-token"], "fixture-owner");
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({"requests":[]}))
+                    }
+                }),
+            )
+            .route(
+                "/api/capability/grant",
+                post(move |headers: HeaderMap| {
+                    let calls = grant_calls.clone();
+                    async move {
+                        assert_eq!(headers["x-elastos-home-token"], "fixture-owner");
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coords = crate::runtime_control::RuntimeCoords {
+            api_url: format!("http://{}", listener.local_addr().unwrap()),
+            attach_secret: "fixture-secret".into(),
+            pid: std::process::id(),
+            runtime_kind: "agent".into(),
+            binary_sha256: String::new(),
+            policy_sha256: String::new(),
+            dependency_sha256: String::new(),
+            generation: String::new(),
+            process_start: String::new(),
+            home_url: String::new(),
+        };
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            crate::runtime_control::home_runtime_coord_path(dir.path()),
+            crate::api::agent_plane::coords_path(dir.path()),
+        ] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&path, serde_json::to_vec(&coords).unwrap()).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let home_coords = load_live_runtime_coords(dir.path()).await;
+        let agent_coords = crate::api::agent_plane::live_coords(dir.path()).await;
+        let pending = read_pending(&coords, Some("fixture-owner")).await;
+        let decision =
+            decide_capability(&coords, "fixture-request", true, Some("fixture-owner")).await;
+        task.abort();
+        assert!(
+            home_coords.is_some(),
+            "Home discovery also bypasses the proxy"
+        );
+        assert!(
+            agent_coords.is_some(),
+            "agent discovery also bypasses the proxy"
+        );
+        assert!(pending.unwrap().is_empty());
+        assert_eq!(decision.unwrap(), "Approved.");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn owner_mint_failure_note_and_warning_keep_private_causes_private() {
+        #[derive(Clone)]
+        struct Writer(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = Writer(logs.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        for error in [
+            anyhow::anyhow!("private-fixture-bearer at /private/fixture-home"),
+            anyhow::Error::new(super::super::gateway_home_token::GrantLookup::Unauthorized),
+        ] {
+            let note = unavailable_agent_asks_note(&error);
+            assert_eq!(
+                note,
+                "Agent requests are unavailable. Sign in again and retry."
+            );
+            assert!(!note.contains("private-fixture-bearer"));
+            assert!(!note.contains("/private/fixture-home"));
+        }
+        let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(captured.contains("WARN"));
+        assert!(captured.contains("Inbox agent requests need renewed owner authority"));
+        assert!(captured.contains("Home authority missing"));
+        assert!(!captured.contains("private-fixture-bearer"));
+        assert!(!captured.contains("/private/fixture-home"));
+    }
+
     fn agent(owner: &str) -> OwnedAgent {
         OwnedAgent {
             id: "agent-1".into(),
@@ -1822,7 +2051,9 @@ mod tests {
             .unwrap()
             .insert(url.to_string(), "bearer-once".to_string());
         let before = ATTACH_SHELL_CALLS.load(std::sync::atomic::Ordering::SeqCst);
-        let client = reqwest::Client::new();
+        let client = crate::tls_provider::reqwest_loopback_client_builder()
+            .build()
+            .unwrap();
         let first = cached_shell(&client, &coords).await.unwrap();
         let second = cached_shell(&client, &coords).await.unwrap();
         assert_eq!(first, "bearer-once");

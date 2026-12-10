@@ -9,6 +9,7 @@
     const state = {
       homeToken: new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "",
       entries: [],
+      agentAsksNote: "",
       refreshInFlight: null,
       filter: "all",
       requestedSelectionId: requestedNotificationId.trim(),
@@ -31,6 +32,7 @@
       entryRows: document.getElementById("entry-rows"),
       entryDetail: document.getElementById("entry-detail"),
       entrySplit: document.getElementById("entry-split"),
+      agentAsksNote: document.getElementById("agent-asks-note"),
       emptyState: document.getElementById("empty-state"),
       emptyTitle: document.getElementById("empty-title"),
       listTitle: document.getElementById("list-title"),
@@ -80,6 +82,7 @@
             if (current() && !elements.refresh.disabled) {
               state.entries = inboxEntries(payload);
               state.walletSession = payload.wallet_session === true;
+              state.agentAsksNote = payload.notifications?.agent_asks_note || "";
               state.requestedSelectionId = data.query.notification_id;
               state.selectedId = "";
               setFilter("all");
@@ -538,7 +541,7 @@
         "contact-accept-request:", "room-approve-request:",
         "capability-approve-request:", "service-approve-request:",
         "model-egress-approve:", "hosted-http-approve:",
-      ].some(prefix => actionId.startsWith(prefix))
+      ].some(prefix => actionId.startsWith(prefix) && !actionId.startsWith("capability-approve-request:agent:"))
         || actionId === "wallet-price-http-approve:coingecko"
         || actionId === "creator-channels-http-approve:onchain-graphql"
         || actionId === "marketplace-directory-http-approve:onchain-graphql";
@@ -563,6 +566,7 @@
       if (generation !== state.readGeneration) return;
       state.entries = entries;
       state.walletSession = payload.wallet_session === true;
+      state.agentAsksNote = payload.notifications?.agent_asks_note || "";
       state.walletconnectInternet = permission;
       renderInbox();
       markVisibleRead();
@@ -639,6 +643,11 @@
     }
 
     function renderInbox() {
+      const agentAsksNote = state.agentAsksNote
+        ? publicInboxText(state.agentAsksNote, "Sign in again to review agent requests.")
+        : "";
+      elements.agentAsksNote.textContent = agentAsksNote;
+      elements.agentAsksNote.classList.toggle("hidden", !agentAsksNote);
       const entries = filteredEntries();
       const attentionCount = state.entries.filter((entry) => entry && entry.severity === "attention").length;
       const pendingCount = pendingRequestEntries().length;
@@ -1006,6 +1015,12 @@
         && custodyDeclineOnly(entry)) {
         // Approving can no longer finish: only declining settles it.
         actions.appendChild(createActionButton("Decline", actionId, "danger"));
+      } else if (typeof actionId === "string" && actionId.startsWith("capability-approve-request:agent:")) {
+        const requestId = actionId.slice("capability-approve-request:agent:".length);
+        const approve = createButton("Approve", () => approveAgentAsk(requestId), "primary");
+        approve.dataset.actionId = actionId;
+        actions.appendChild(approve);
+        actions.appendChild(createActionButton("Deny", "capability-deny-request:agent:" + requestId, "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("capability-approve-request:")) {
         actions.appendChild(createActionButton("Approve", actionId, "primary"));
         actions.appendChild(createActionButton("Deny", "capability-deny-request:" + actionId.slice("capability-approve-request:".length), "danger"));
@@ -1307,6 +1322,19 @@
         requireInspectActionResult(outcome, requestId, "denied");
         setStatus("System action denied.");
         await loadInbox();
+        notifyHome();
+      } finally {
+        setButtonsDisabled(false);
+      }
+    }
+
+    async function approveAgentAsk(requestId) {
+      setButtonsDisabled(true);
+      try {
+        const stepUpToken = await requestPasskeyStepUp("agent_ask.approve", { request_id: requestId });
+        const outcome = await inboxAction("capability-approve-request:agent:" + requestId, { step_up_token: stepUpToken });
+        await loadInbox();
+        setStatus(outcome.message || "Agent access approved.");
         notifyHome();
       } finally {
         setButtonsDisabled(false);

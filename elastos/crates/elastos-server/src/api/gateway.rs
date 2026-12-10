@@ -247,6 +247,7 @@ pub(super) use gateway_home_token::issue_home_agent_launch_token_at_for_test;
 pub(super) use gateway_home_token::issue_home_agent_launch_token_with_context;
 #[cfg(test)]
 pub(super) use gateway_home_token::issue_home_launch_token_with_context;
+pub(super) use gateway_home_token::issue_runtime_owner_launch_token;
 #[cfg(unix)]
 #[cfg(test)]
 pub(super) use gateway_home_token::launch_principal_root;
@@ -271,7 +272,7 @@ pub(super) use gateway_home_token::{
     require_internal_shell_content_open_context, require_internal_shell_launch_grant_principal,
     require_internal_shell_projection_context, require_internal_shell_runtime_wallet_authority,
     require_launch_bound_token, require_runtime_wallet_authority, runtime_wallet_authority,
-    HomeLaunchContext, RequiredHomeLaunchToken,
+    single_home_launch_token_header, HomeLaunchContext, RequiredHomeLaunchToken,
 };
 use gateway_home_update::*;
 
@@ -2014,6 +2015,7 @@ fn inbox_error_response(err: anyhow::Error) -> Response {
         || text == crate::collaboration_release_network::COMMUNITY_LEFT_DETAIL
         || text.contains("the asking session has ended")
         || text.contains("the grant was already given")
+        || text.starts_with("not_granted:")
     {
         StatusCode::CONFLICT
     } else if text.contains("service access request delivery failed") {

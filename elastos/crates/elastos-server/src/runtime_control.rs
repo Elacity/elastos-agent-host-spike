@@ -948,7 +948,7 @@ async fn validate_runtime_coords(
         return None;
     }
     let api_base = LoopbackHttpBaseUrl::parse(&coords.api_url).ok()?;
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .ok()?;
@@ -991,7 +991,7 @@ async fn attach_secret_matches(
 async fn runtime_version_from_health(api_url: &str) -> Option<String> {
     let api_base = LoopbackHttpBaseUrl::parse(api_url).ok()?;
 
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .ok()?;
@@ -1089,7 +1089,7 @@ pub async fn attach_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<AttachT
         )
     })?;
 
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()?;
 

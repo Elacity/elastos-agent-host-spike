@@ -223,9 +223,24 @@ struct MintRecord {
 }
 
 pub(super) async fn home_cli_mint_request(
+    State(state): State<GatewayState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    admitted: Option<Extension<gateway_frontdoor::LocalRequestAdmission>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Json(input): Json<RequestBody>,
 ) -> Response {
+    if let Err(response) = gateway_frontdoor::admit_local_request(
+        &state.data_dir,
+        peer.map(|peer| peer.0),
+        &headers,
+        &uri,
+        "/api/home/cli-mint/request",
+        admitted.as_ref().map(|mark| &mark.0),
+    ) {
+        return *response;
+    }
+
     if !super::gateway_frontdoor::cli_mint_request_origin_allowed(&headers) {
         return mint_error(anyhow::anyhow!(REQUEST_ORIGIN_REFUSED));
     }
@@ -1127,6 +1142,7 @@ enum WaitKind {
     Cancelled,
     Timeout,
     Mismatch,
+    RateLimited(Option<u64>),
     Unavailable,
     Unanswered,
     LostReply,
@@ -1187,6 +1203,16 @@ impl std::fmt::Display for CliMintWaitError {
         formatter.write_str(match self.kind {
             WaitKind::Cancelled => CANCELLED,
             WaitKind::Timeout => WAIT_TIMEOUT,
+            WaitKind::RateLimited(Some(seconds)) => {
+                return write!(
+                    formatter,
+                    "Too many terminal grant requests. Wait {seconds} second{}, then try again.",
+                    if seconds == 1 { "" } else { "s" }
+                )
+            }
+            WaitKind::RateLimited(None) => {
+                "Too many terminal grant requests. Wait a moment, then try again."
+            }
             WaitKind::Mismatch => MISMATCH,
             WaitKind::Unavailable => WAIT_UNAVAILABLE,
             WaitKind::Unanswered => WAIT_UNANSWERED,
@@ -1280,7 +1306,7 @@ async fn post_mint(
     client: &reqwest::Client,
     url: &str,
     body: serde_json::Value,
-) -> Result<(StatusCode, String), TransportClass> {
+) -> Result<(StatusCode, Option<u64>, String), TransportClass> {
     let response = client
         .post(url)
         .json(&body)
@@ -1288,8 +1314,14 @@ async fn post_mint(
         .await
         .map_err(|err| transport_class(&err))?;
     let status = response.status();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0);
     let text = response.text().await.map_err(|err| transport_class(&err))?;
-    Ok((status, text))
+    Ok((status, retry_after, text))
 }
 
 fn deadline_without_grant(
@@ -1322,13 +1354,11 @@ where
     crate::local_http::LoopbackHttpBaseUrl::parse(api_url)
         .map_err(|_| CliMintWaitError::mismatch())?;
     let secret = fresh_requester_secret()?;
-    let client = crate::tls_provider::reqwest_client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(http_timeout)
         .build()
         .map_err(|_| CliMintWaitError::unavailable())?;
-    let (status, body) = match post_mint(
+    let (status, retry_after, body) = match post_mint(
         &client,
         &format!("{api_url}/api/home/cli-mint/request"),
         serde_json::json!({
@@ -1343,7 +1373,15 @@ where
         Err(TransportClass::Unreachable) => return Err(CliMintWaitError::unavailable()),
         Err(TransportClass::Interrupted) => return Err(CliMintWaitError::unanswered()),
     };
-    if body.contains(&secret) || status != StatusCode::OK {
+    if body.contains(&secret) {
+        return Err(CliMintWaitError::mismatch());
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(CliMintWaitError {
+            kind: WaitKind::RateLimited(retry_after),
+        });
+    }
+    if status != StatusCode::OK {
         return Err(CliMintWaitError::mismatch());
     }
     let parsed: serde_json::Value =
@@ -1390,7 +1428,7 @@ where
         )
         .await
         {
-            Ok((status, body)) => {
+            Ok((status, _, body)) => {
                 if body.contains(&secret) {
                     return Err(CliMintWaitError::mismatch());
                 }

@@ -632,6 +632,16 @@
     #browser-internet-confirm, #walletconnect-internet-confirm, #public-metadata-confirm {border:1px solid var(--line);border-radius:16px;max-width:440px;padding:24px;color:var(--ink);background:var(--panel);}
     #browser-internet-confirm::backdrop, #walletconnect-internet-confirm::backdrop, #public-metadata-confirm::backdrop {background:rgba(0,0,0,.3);}
     #browser-internet-confirm .entry-actions, #walletconnect-internet-confirm .entry-actions, #public-metadata-confirm .entry-actions {justify-content:flex-end;}
+    .inbox-notice {
+      margin: 0 0 12px;
+      padding: 12px 16px;
+      background: var(--panel-soft);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      color: var(--ink);
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
   </style>
 </head>
 <body>
@@ -666,6 +676,8 @@
         </div>
         <button id="refresh" class="action-secondary" type="button">Refresh</button>
       </div>
+
+      <p id="agent-asks-note" class="inbox-notice hidden" role="status"></p>
 
       <div id="entry-split" class="entry-split">
         <section id="entry-rows" class="entry-rows" role="listbox" aria-label="Inbox entries"></section>

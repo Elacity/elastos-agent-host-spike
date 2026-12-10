@@ -143,15 +143,13 @@ pub(crate) struct ResidentFrameQuery {
 /// One stored frame. The shell token returns the frame for the principal
 /// stored when it was minted. The query principal is ignored.
 ///
-/// The holder of the attach secret can POST any principal to
-/// `/api/auth/attach`. The gateway mint, `home_attach_frame_shell`, posts only
-/// the principal on the verified Home launch context. A presenter of the
-/// resulting shell token reads that stored principal's frame. Home launch
-/// records do not reach attach: AttachState has the session registry, the
-/// secret, and the shell notes, and the session is owned by the device DID.
-/// A second process that holds the secret can still name a principal those
-/// records do not. A guest session, a Home app session, and no session are
-/// refused by name.
+/// Attach ignores `body.principal`. When `data_dir` is set, frame binding
+/// requires a verified signed `x-elastos-home-token` for `HOME_CAPSULE_ID`.
+/// The verified launch context supplies the principal stored with the shell.
+/// The attach secret authenticates the local connection; the signed Home
+/// launch token supplies frame authority. Ordinary attaches create sessions
+/// without a frame principal. A presenter of a bound shell token reads only
+/// that stored principal's frame.
 pub(crate) async fn resident_frame(
     Extension(runtime): Extension<Arc<Runtime>>,
     Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,

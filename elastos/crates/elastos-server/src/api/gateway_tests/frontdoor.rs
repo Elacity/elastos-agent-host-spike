@@ -269,3 +269,113 @@ async fn frontdoor_runtime_operator_sessions_keep_exact_paths_and_prebody_refusa
         );
     }
 }
+
+#[tokio::test]
+async fn local_requests_refuse_proxy_headers_and_absolute_targets_in_both_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let direct = Router::new()
+        .route(
+            "/api/home/cli-mint/request",
+            post(super::super::gateway_home_cli_mint::home_cli_mint_request),
+        )
+        .route(
+            "/api/home/publisher-trust/request",
+            post(super::super::gateway_home_publisher_trust::request),
+        )
+        .with_state(test_state(dir.path()));
+    for app in [app(dir.path()), direct] {
+        for (path, body) in [
+            (
+                "/api/home/cli-mint/request",
+                json!({"schema":"elastos.home.cli-mint.request/v1", "requester_secret":"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg"}),
+            ),
+            (
+                "/api/home/publisher-trust/request",
+                json!({"requester_secret":"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg", "did":"did:example:publisher", "app_name":"Test"}),
+            ),
+        ] {
+            for header in [
+                "via",
+                "cf-connecting-ip",
+                "true-client-ip",
+                "x-client-ip",
+                "x-original-forwarded-for",
+                "x-cluster-client-ip",
+                "x-forwarded-port",
+                "x-forwarded-prefix",
+                "x-forwarded-server",
+                "absolute-target",
+            ] {
+                let uri = if header == "absolute-target" {
+                    format!("http://localhost:61180{path}")
+                } else {
+                    path.to_string()
+                };
+                let mut request = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .extension(axum::extract::ConnectInfo(
+                        "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+                    ))
+                    .header(HOST, "localhost:61180")
+                    .header(CONTENT_TYPE, "application/json");
+                if header != "absolute-target" {
+                    request = request.header(header, "proxy");
+                }
+                let response = app
+                    .clone()
+                    .oneshot(
+                        request
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path} {header}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_app_origins_are_refused_before_reading_a_body() {
+    use bytes::Bytes;
+    use std::convert::Infallible;
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let token = app_token_for_authority(dir.path(), "assistant", &authority);
+    let app = app(dir.path());
+    for path in [
+        "/api/home/cli-mint/request",
+        "/api/home/publisher-trust/request",
+    ] {
+        for origin in ["null", "https://foreign.example"] {
+            let read = Arc::new(AtomicUsize::new(0));
+            let counter = read.clone();
+            let stream = futures_lite::stream::unfold((), move |()| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { Some((Ok::<_, Infallible>(Bytes::from_static(b"{}")), ())) }
+            });
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .header(HOST, "localhost:61180")
+                .header("origin", origin)
+                .header("x-elastos-home-token", &token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(stream))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path} {origin}");
+            assert_eq!(
+                read.load(Ordering::SeqCst),
+                0,
+                "{path} {origin} read body bytes"
+            );
+        }
+    }
+}

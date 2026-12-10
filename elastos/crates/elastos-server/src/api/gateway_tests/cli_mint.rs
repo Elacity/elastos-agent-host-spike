@@ -149,6 +149,10 @@ fn terminal_request() -> axum::http::request::Builder {
     Request::builder()
         .method("POST")
         .uri("/api/home/cli-mint/request")
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            1234,
+        ))))
         .header(HOST, "localhost:61180")
 }
 
@@ -605,6 +609,10 @@ async fn request_refuses_a_null_origin() {
     let request = Request::builder()
         .method("POST")
         .uri("/api/home/cli-mint/request")
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            1234,
+        ))))
         .header(HOST, "localhost:61180")
         .header("origin", "null");
     let (status, body) = post_json(
@@ -625,9 +633,11 @@ async fn request_refuses_past_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path());
     for index in 0..32 {
+        super::super::gateway_frontdoor::forget_local_request_quota_for_test(dir.path());
         let (status, body) = register(&app, SECRET).await;
         assert_eq!(status, StatusCode::OK, "{index} {body}");
     }
+    super::super::gateway_frontdoor::forget_local_request_quota_for_test(dir.path());
     let (status, body) = register(&app, SECRET).await;
     assert!(status == StatusCode::TOO_MANY_REQUESTS && body.contains("capacity"));
 }
@@ -739,6 +749,9 @@ async fn request_refuses_a_capsule_token_with_a_null_origin() {
     let request = test_browser_request("localhost:61180", "null")
         .method("POST")
         .uri("/api/home/cli-mint/request")
+        .extension(axum::extract::ConnectInfo(
+            "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+        ))
         .header("x-elastos-home-token", token);
     let (status, body) = post_json(
         &app,
@@ -752,6 +765,42 @@ async fn request_refuses_a_capsule_token_with_a_null_origin() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body, "cli mint request origin is refused");
     assert!(!dir.path().join("home-cli-mint").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_app_origins_preserve_cli_mint_quota() {
+    let _mint = mint_test_guard().await;
+    for origin in ["null", "https://foreign.example"] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path());
+        let token = issue_home_launch_token(dir.path(), "assistant").unwrap();
+        for _ in 0..5 {
+            let request = test_browser_request("localhost:61180", origin)
+                .method("POST")
+                .uri("/api/home/cli-mint/request")
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .header("x-elastos-home-token", &token);
+            let (status, body) = post_json(
+                &app,
+                request,
+                json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{origin}: {body}");
+        }
+        // All four owner slots remain available, not only the next one.
+        for _ in 0..4 {
+            let (status, body) = register(&app, SECRET).await;
+            assert_eq!(status, StatusCode::OK, "{origin}: {body}");
+        }
+        assert_eq!(
+            register(&app, SECRET).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -1205,8 +1254,15 @@ async fn serve_app(data_dir: &std::path::Path) -> (Router, String) {
     .unwrap();
     let router = app(data_dir);
     let served = router.clone();
+    // Serve the way gateway_server does: the request route admits only a
+    // loopback socket peer, so the real client needs its ConnectInfo.
     tokio::spawn(async move {
-        axum::serve(listener, served).await.unwrap();
+        axum::serve(
+            listener,
+            served.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     (router, format!("http://{addr}"))
 }
@@ -2124,4 +2180,201 @@ async fn command_unanswered_registration_asks_again_without_blaming_a_stopped_ho
     );
     assert!(!stderr.contains("Home is not running"), "{stderr}");
     assert_eq!(code, 1);
+}
+
+#[tokio::test]
+async fn request_requires_a_loopback_peer() {
+    let _mint = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let direct = Router::new()
+        .route(
+            "/api/home/cli-mint/request",
+            axum::routing::post(super::super::gateway_home_cli_mint::home_cli_mint_request),
+        )
+        .with_state(test_state(dir.path()));
+    for app in [&app, &direct] {
+        for peer in [
+            None,
+            Some("192.0.2.1:1234"),
+            Some("[::ffff:192.0.2.1]:1234"),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/home/cli-mint/request")
+                .header(HOST, "localhost:61180")
+                .header("x-forwarded-for", "127.0.0.1");
+            if let Some(peer) = peer {
+                request = request.extension(axum::extract::ConnectInfo(
+                    peer.parse::<std::net::SocketAddr>().unwrap(),
+                ));
+            }
+            let (status, body) = post_json(
+                app,
+                request,
+                json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{peer:?}: {body}");
+        }
+    }
+}
+#[tokio::test]
+async fn request_limits_each_home_across_loopback_peers_and_accepts_mapped_ipv4() {
+    let _mint = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    for attempt in 0..5 {
+        let request = terminal_request()
+            .extension(axum::extract::ConnectInfo(
+                "[::ffff:127.255.255.250]:1234"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
+            ))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({"schema": REQUEST_SCHEMA,"requester_secret":SECRET}))
+                    .unwrap(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            if attempt == 4 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::OK
+            }
+        );
+        if attempt == 4 {
+            assert!(response.headers().contains_key("retry-after"));
+        }
+    }
+    // Another loopback address shares the Home's quota: no fresh slots.
+    let (status, body) = post_json(
+        &app,
+        terminal_request(),
+        json!({"schema": REQUEST_SCHEMA,"requester_secret":SECRET}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+/// A reverse proxy on 127.0.0.1 gives a loopback socket peer. Its forwarded
+/// header, or a public Host, still refuses the request through the router.
+#[tokio::test]
+async fn request_refuses_a_proxied_or_public_host_request() {
+    let _mint = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "gateway_allowed_hosts = [\"home.example\"]\n",
+    )
+    .unwrap();
+    let app = app(dir.path());
+    let peer = || {
+        axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            1234,
+        )))
+    };
+    for (host, header) in [
+        ("localhost:61180", Some(("x-forwarded-for", "203.0.113.10"))),
+        ("localhost:61180", Some(("forwarded", "for=203.0.113.10"))),
+        ("localhost:61180", Some(("x-real-ip", "203.0.113.10"))),
+        (
+            "localhost:61180",
+            Some(("x-forwarded-host", "home.example")),
+        ),
+        ("localhost:61180", Some(("x-forwarded-proto", "https"))),
+        ("home.example", None),
+    ] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/api/home/cli-mint/request")
+            .extension(peer())
+            .header(HOST, host);
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        let (status, body) = post_json(
+            &app,
+            request,
+            json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{host} {header:?}: {body}");
+    }
+    let (status, body) = post_json(
+        &app,
+        terminal_request(),
+        json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_rate_limit_uses_retry_after_and_keeps_secret_echo_a_mismatch() {
+    for (retry, echo, expected) in [
+        (
+            Some("7"),
+            false,
+            "Too many terminal grant requests. Wait 7 seconds, then try again.\n",
+        ),
+        (
+            Some("1"),
+            false,
+            "Too many terminal grant requests. Wait 1 second, then try again.\n",
+        ),
+        (
+            None,
+            false,
+            "Too many terminal grant requests. Wait a moment, then try again.\n",
+        ),
+        (
+            Some("bad"),
+            false,
+            "Too many terminal grant requests. Wait a moment, then try again.\n",
+        ),
+        (
+            Some("0"),
+            false,
+            "Too many terminal grant requests. Wait a moment, then try again.\n",
+        ),
+        (Some("7"), true, "cli mint request mismatch\n"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/api/home/cli-mint/request",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+                let mut response = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    if echo {
+                        body["requester_secret"].as_str().unwrap().to_string()
+                    } else {
+                        "Slow down".into()
+                    },
+                )
+                    .into_response();
+                if let Some(retry) = retry {
+                    response
+                        .headers_mut()
+                        .insert("retry-after", retry.parse().unwrap());
+                }
+                response
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let result = super::super::gateway_home_cli_mint::request_and_wait_for_exported_home_cli_grant_for_test(&format!("http://{addr}"), std::time::Duration::from_millis(10), |_| async {}).await;
+        server.abort();
+        let (stdout, stderr, code) = command_text(result);
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, expected);
+    }
 }
