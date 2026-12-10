@@ -24,7 +24,6 @@ import tempfile
 import threading
 import time
 import urllib.request
-import uuid
 from pathlib import Path
 
 if os.name == "posix":
@@ -53,8 +52,8 @@ SKIP_WALLETCONNECT_CONFIG = "WalletConnect connector configuration missing"
 SKIP_PROFILE = "not started by this profile"
 SKIP_LAZY = "lazy: not running during sample"
 START_FAILURE = "unresolved: runtime reported a start failure"
-PROVIDER_SKIPS = frozenset((SKIP_CONTROL_PLANE, SKIP_PLATFORM, SKIP_BROWSER_CONFIG,
-                            SKIP_WALLETCONNECT_CONFIG, SKIP_PROFILE, SKIP_LAZY))
+PROFILE_SKIPS = frozenset((SKIP_CONTROL_PLANE, SKIP_PLATFORM, SKIP_BROWSER_CONFIG,
+                           SKIP_WALLETCONNECT_CONFIG, SKIP_PROFILE))
 
 Process = collections.namedtuple("Process", "parent group birth rss hwm name")
 
@@ -132,6 +131,11 @@ def require_free_port(port=PORT):
     try:
         for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
             try:
+                # Darwin can allow a specific bind beside a wildcard listener.
+                with socket.socket(family) as probe_socket:
+                    probe_socket.settimeout(0.25)
+                    if probe_socket.connect_ex((address, port)) == 0:
+                        raise Failure("listening_impostor")
                 sock = socket.socket(family)
                 sockets.append(sock)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -162,8 +166,8 @@ def port_busy():
 
 
 class Census:
-    def __init__(self, trial_tag=None):
-        self.trial_tag = trial_tag
+    def __init__(self, trial_env=()):
+        self.trial_env = frozenset(trial_env)
         self.tagged = set()
         self.linux = sys.platform == "linux"
         if self.linux:
@@ -198,9 +202,12 @@ class Census:
                 ["/bin/ps", "-axo", "pid=,ppid=,pgid=,rss=,state=,comm="],
                 timeout=2, stderr=subprocess.DEVNULL, text=True)
             for line in raw.splitlines():
-                pid, parent, group, rss, state, name = line.split(None, 5)
+                fields = line.split(None, 5)
+                if len(fields) < 6 or fields[4].startswith("Z"):
+                    continue
+                pid, parent, group, rss, _, name = fields
                 birth = self.birth(int(pid))
-                if birth and not state.startswith("Z"):
+                if birth:
                     rows[int(pid)] = Process(int(parent), int(group), birth,
                                              int(rss) * 1024, None, name)
             return rows
@@ -218,11 +225,12 @@ class Census:
                 memory = dict(re.findall(r"^(VmRSS|VmHWM):\s+(\d+) kB$", status, re.M))
                 name = os.readlink(entry / "exe") if (entry / "exe").exists() else ""
                 birth = f"linux:{self.boot}:{fields[19]}"
-                if self.trial_tag:
+                if self.trial_env:
                     # Linux can still recognize a descendant that changed
                     # both ancestry and group before the first poll.
                     try:
-                        if self.trial_tag in (entry / "environ").read_bytes().split(b"\0"):
+                        environ = (entry / "environ").read_bytes().split(b"\0")
+                        if not self.trial_env.isdisjoint(environ):
                             self.tagged.add((pid, birth))
                     except PermissionError:
                         pass
@@ -342,8 +350,8 @@ def scrub_survivors(census, tracker, processes):
     return False
 
 
-def request(host, path, limit, payload=None):
-    client = http.client.HTTPConnection(host, PORT, timeout=0.25)
+def request(host, port, path, limit, payload=None):
+    client = http.client.HTTPConnection(host, port, timeout=0.25)
     timer = None
     try:
         client.connect()
@@ -378,6 +386,21 @@ def request(host, path, limit, payload=None):
         client.close()
 
 
+def controller_ready(data, pid, birth, version):
+    # The controller publishes this status after its own readiness proof.
+    try:
+        status = obj((data / "update-controller/status.json").read_bytes())
+    except (FileNotFoundError, ValueError):
+        return None
+    host = status.get("host_pid")
+    generation = status.get("generation")
+    if (status.get("phase") == "ready" and status.get("current_version") == version and
+            status.get("controller_pid") == pid and status.get("controller_start") == birth and
+            type(host) is int and host > 0 and isinstance(generation, str) and generation):
+        return host, generation
+    return None
+
+
 def probe(data, owned, pin, page, asset, asset_name):
     coords = obj((data / "gateway-runtime-coords.json").read_bytes())
     metadata = obj((data / "host-process.lock").read_bytes())
@@ -398,21 +421,24 @@ def probe(data, owned, pin, page, asset, asset_name):
             break
     else:
         raise Failure("foreign_coordinates")
-    require(coords.get("api_url", "").rstrip("/") in
-            {f"http://127.0.0.1:{PORT}", f"http://[::1]:{PORT}", f"http://localhost:{PORT}"},
-            "foreign_coordinates")
+    api_url = coords.get("api_url")
+    require(isinstance(api_url, str), "foreign_coordinates")
+    api = re.fullmatch(r"http://(127\.0\.0\.1|\[::1\]):([0-9]{1,5})/?", api_url)
+    require(api and 1 <= int(api[2]) <= 65535, "foreign_coordinates")
+    api_host, api_port = api[1].strip("[]"), int(api[2])
+    health = obj(request(api_host, api_port, "/api/health", 4096))
+    require(health.get("version") == pin["version"], "delivery_version_mismatch")
+    attached = obj(request(api_host, api_port, "/api/auth/attach", 16384,
+                           json.dumps({"secret": coords["attach_secret"], "scope": "client"})))
+    require(bool(attached.get("token")), "delivery_attach_failed")
     for host in hosts:
         try:
-            health = obj(request(host, "/api/health", 4096))
+            page_bytes = request(host, PORT, "/home/", 2 * 1024**2)
         except ConnectionRefusedError:
             continue
-        require(health.get("version") == pin["version"], "delivery_version_mismatch")
-        attached = obj(request(host, "/api/auth/attach", 16384,
-                               json.dumps({"secret": coords["attach_secret"], "scope": "client"})))
-        require(bool(attached.get("token")), "delivery_attach_failed")
-        for path, expected in (("/home/", page), ("/home/" + asset_name, asset)):
-            require(hashlib.sha256(request(host, path, 2 * 1024**2)).hexdigest() == expected,
-                    "delivery_bytes_mismatch")
+        require(hashlib.sha256(page_bytes).hexdigest() == page and
+                hashlib.sha256(request(host, PORT, "/home/" + asset_name, 2 * 1024**2)).hexdigest() == asset,
+                "delivery_bytes_mismatch")
         require(obj((data / "gateway-runtime-coords.json").read_bytes()) == coords,
                 "coordinates_changed")
         return pid, coords["generation"]
@@ -450,7 +476,10 @@ def disk_usage(root):
               ("runtime_controller", "providers", "capsules", "caches", "other_state")}
     seen = set()
     for path in sorted(root.rglob("*")):
-        st = path.lstat()
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            continue
         key = st.st_dev, st.st_ino
         if key not in seen:
             seen.add(key)
@@ -586,10 +615,10 @@ def restore_config(path, original):
 
 
 def attribute_executables(tracker, guard, data, root, manifest, arch):
-    """Attribute Darwin checked copies by signed hash, outside timed windows."""
-    if sys.platform != "darwin":
-        return
-    lane = "darwin-arm64" if arch == "arm64" else "darwin-amd64"
+    """Attribute checked copies by signed hash, outside timed windows."""
+    os_name = "darwin" if sys.platform == "darwin" else "linux"
+    cpu = "arm64" if arch in ("arm64", "aarch64") else "amd64"
+    lane = f"{os_name}-{cpu}"
     components = collections.defaultdict(list)
     for name, component in manifest.get("external", {}).items():
         info = component.get("platforms", {}).get(lane, {})
@@ -620,91 +649,80 @@ def profile_process_roles(manifest):
             if role in PROCESS_ROLES or external.get(role, {}).get("provider_runtime")}
 
 
-def startup_evidence(data, generation, report, manifest, arch):
-    # Only record known markers. Raw logs can contain private Home data.
-    log = data / "update-controller/runtime.log"
-    raw = ""
-    if generation and log.is_file():
-        with log.open("rb") as stream:
-            stream.seek(max(0, log.stat().st_size - 8 * 1024**2))
-            raw = stream.read(8 * 1024**2).decode(errors="replace")
-        segments = re.split(r"^=== .*?; generation (.*?); unix time \d+ ===\s*$", raw, flags=re.M)
-        raw = next((body for gen, body in zip(segments[1::2], segments[2::2])
-                    if gen == generation), "")
+def provider_skip(role, home, arch, browser_config, walletconnect_config):
+    """Exclusions for the isolated Home profile, not inferred from absence."""
+    if role == "localhost-provider":
+        return "not_started_by_profile", SKIP_CONTROL_PLANE
+    if role in ("browser-engine-adapter", "browser-local-exit") and arch not in ("arm64", "aarch64"):
+        return "not_started_by_profile", SKIP_PLATFORM
+    if role == "browser-local-exit" and not browser_config:
+        return "not_started_by_profile", SKIP_BROWSER_CONFIG
+    if role == "walletconnect-local-exit" and not walletconnect_config:
+        return "not_started_by_profile", SKIP_WALLETCONNECT_CONFIG
+    if role not in home and role not in PROVIDERS:
+        return "not_started_by_profile", SKIP_PROFILE
+    if role == "kubo":
+        # The isolated profile starts Kubo on demand.
+        return "lazy_not_running", SKIP_LAZY
+    return None
+
+
+def startup_evidence(data, report, manifest, arch, idle_end, census_s):
+    """A spawn sample alone is not evidence that a provider started."""
     home = home_profile(manifest)
-    all_roles = sorted(set(PROCESS_ROLES) | profile_process_roles(manifest),
-                       key=lambda role: (-len(role), role))
-    skipped = {}
+    roles = set(PROCESS_ROLES) | profile_process_roles(manifest)
+    browser_config = (data / "config/browser-local-exit.json").exists()
+    walletconnect_config = any((data / p).exists() for p in (
+        "ElastOS/SystemServices/WalletConnect/config.json", "capsules/wallet-walletconnect/vendor/connector.json"))
+    exits = {"browser-local-exit", "walletconnect-local-exit"}
+    enabled_exits = {r for r in exits if not provider_skip(r, home, arch, browser_config, walletconnect_config)}
     seen = collections.defaultdict(list)
+    ambiguous = set()
     helpers = []
     for series in report["processes"]:
-        for name in (*series.get("component_candidates", []), *series["names"]):
-            # Verified executables can use synthesized paths. Treat executable
-            # names as attribution hints, never as ownership evidence.
-            role = next((r for r in all_roles if r in name), None)
-            if role == "browser-local-exit":
-                if series not in helpers:
-                    helpers.append(series)
-            elif role and series["pid"] not in seen[role]:
-                seen[role].append(series["pid"])
-    helper_roles = re.findall(r"\b(browser-local-exit|walletconnect-local-exit) helper from ", raw)
-    # Use start order only when logs and process counts agree.
-    def helper_start(series):
-        fields = series["start_identity"].split(":")
-        if fields[0] == "macos":
-            return tuple(map(int, fields[1:]))
-        if fields[0] == "linux":
-            return (int(fields[-1]),)
-        return (series["samples"][0][0],)
-
-    helpers.sort(key=helper_start)
-    if len(helpers) == len(helper_roles) and len(helpers) <= 1:
-        for series, role in zip(helpers, helper_roles):
-            seen[role].append(series["pid"])
-    elif len(helpers) == 2 and len(helper_roles) == 2:
-        # PID allocation order is not a proof. Both can first appear in one
-        # poll, so keep that overlap unattributed unless times differ.
-        if helper_start(helpers[0]) < helper_start(helpers[1]):
-            for series, role in zip(helpers, helper_roles):
-                seen[role].append(series["pid"])
-
-    for role in all_roles:
-        name = re.escape(role)
-        # Runtime uses these warnings for failed starts, not profile gates.
-        if re.search(rf"\b(?:Failed to spawn|Skipping) {name}(?![\w-])", raw, re.I):
-            skipped[role] = START_FAILURE
-        elif seen[role]:
-            continue
-        elif role == "localhost-provider":
-            skipped[role] = SKIP_CONTROL_PLANE
-        elif role == "browser-engine-adapter" and arch not in ("arm64", "aarch64"):
-            skipped[role] = SKIP_PLATFORM
-        elif role == "browser-local-exit" and not (data / "config/browser-local-exit.json").is_file():
-            skipped[role] = SKIP_BROWSER_CONFIG
-        elif role == "walletconnect-local-exit" and not any((data / p).is_file() for p in (
-                "ElastOS/SystemServices/WalletConnect/config.json", "capsules/wallet-walletconnect/vendor/connector.json")):
-            skipped[role] = SKIP_WALLETCONNECT_CONFIG
-        elif role not in home and role not in PROVIDERS:
-            skipped[role] = SKIP_PROFILE
-        elif role == "kubo":
-            # Isolated Home has no eager peering. Kubo starts on demand.
-            skipped[role] = SKIP_LAZY
+        names = {n.removesuffix(" (deleted)") for n in series["names"]}
+        candidates = roles & (names | set(series.get("component_candidates", [])))
+        # The two relay roles run the same signed binary. A single enabled
+        # role is attributable. Start order alone cannot distinguish two.
+        if "browser-local-exit" in candidates:
+            helpers.append(series["pid"])
+            candidates = (candidates - {"browser-local-exit"}) | (enabled_exits or exits)
+        if len(candidates) == 1:
+            seen[next(iter(candidates))].append(series)
         else:
-            skipped[role] = "unresolved: no PID sample"
+            ambiguous.update(candidates)
+    results = {}
+    for role in sorted(roles):
+        series = seen[role]
+        live = [p for p in series if (p["pid"], p["start_identity"]) in idle_end
+                and any(sample[:2] == [census_s, "idle"] for sample in p["samples"])]
+        exclusion = provider_skip(role, home, arch, browser_config, walletconnect_config)
+        if role in ambiguous:
+            result = dict(state="failed", reason="ambiguous_process_identity")
+        elif series and len(live) != len(series):
+            result = dict(state="failed", reason="process_exited_before_idle_end")
+        elif live:
+            result = dict(state="started", processes=[
+                dict(pid=p["pid"], start_identity=p["start_identity"],
+                     sample=next(s for s in reversed(p["samples"]) if s[:2] == [census_s, "idle"]))
+                for p in live])
+        elif exclusion:
+            result = dict(state=exclusion[0], reason=exclusion[1])
+        else:
+            result = dict(state="failed", reason="no_confirmed_process_at_idle_end")
+        results[role] = result
     return {"default_profile": home, "startup_order": list(PROVIDERS),
             "browser_platform_available": arch in ("arm64", "aarch64"),
-            "browser_local_exit_config_present": (data / "config/browser-local-exit.json").is_file(),
-            "walletconnect_connector_config_present": any((data / p).is_file() for p in (
-                "ElastOS/SystemServices/WalletConnect/config.json",
-                "capsules/wallet-walletconnect/vendor/connector.json")),
+            "browser_local_exit_config_present": browser_config,
+            "walletconnect_connector_config_present": walletconnect_config,
             "walletconnect_sdk_present": (data / "capsules/wallet-walletconnect/vendor/reown-appkit.js").is_file(),
-            "pids_by_role": dict(seen), "skip_or_missing": skipped,
-            "local_exit_log_order": helper_roles,
-            "unattributed_local_exit_pids": [s["pid"] for s in helpers
-                                             if all(s["pid"] not in seen[r] for r in helper_roles)],
-            "gateway_started": "[gateway] ElastOS" in raw,
-            "carrier_online_in_host": "Carrier node online" in raw,
-            "carrier_starting_in_host": "collaboration startup: starting Carrier" in raw}
+            "provider_results": results, "provider_census_s": census_s,
+            # Compatibility diagnostics for existing receipt readers. The
+            # baseline uses only provider_results for its coverage decision.
+            "pids_by_role": {r: [p["pid"] for p in rows] for r, rows in seen.items() if rows},
+            "skip_or_missing": {r: START_FAILURE if v["state"] == "failed" else v["reason"]
+                                for r, v in results.items() if v["state"] != "started"},
+            "unattributed_local_exit_pids": helpers if exits & ambiguous else []}
 
 
 def measure(args, root, pin, receipt):
@@ -712,9 +730,8 @@ def measure(args, root, pin, receipt):
     data = (Path(env["HOME"]) / "Library/Application Support/elastos" if sys.platform == "darwin"
             else Path(env["XDG_DATA_HOME"]) / "elastos")
     binary = Path(env["HOME"]) / "bin/elastos"
-    tag = uuid.uuid4().hex
-    env["PERF1_TRIAL_ID"] = tag
-    census = Census(f"PERF1_TRIAL_ID={tag}".encode())
+    # The controller forwards these private paths when it clears the environment.
+    census = Census(os.fsencode(f"{key}={env[key]}") for key in ("HOME", "XDG_DATA_HOME"))
     require(os.fspath(root) not in ("/tmp", "/private/tmp") and
             not any(p in root.parents for p in (Path("/tmp"), Path("/private/tmp"),
                                                 Path(tempfile.gettempdir()).resolve())) and
@@ -728,8 +745,10 @@ def measure(args, root, pin, receipt):
     phase = "prepare"
     started = None
     controller = born = trust = generation = host_pid = None
-    marker_time = delivery_time = None
+    delivery_time = None
     previous = None
+    idle_end_processes = set()
+    provider_census_s = None
 
     def sample():
         nonlocal owned
@@ -823,23 +842,22 @@ def measure(args, root, pin, receipt):
                                      out, err, subprocess.DEVNULL, "home")
             require(born, "controller_birth_unavailable")
             deadline = started + 130  # Operational timeout, not a PERF budget.
-            future = None
+            future = last_marker = None
             last_probe = "fresh_coordinates_missing"
             while time.monotonic() < deadline:
                 require(not background_error, "process_census_unavailable")
-                if marker_time is None:
-                    with (root / "controller.stdout").open("rb") as stream:
-                        lines = stream.read(1024**2).splitlines()
-                    if f"Home: http://localhost:{PORT}/home/".encode() in lines:
-                        marker_time = time.monotonic() - started
-                        receipt["timing"]["controller_marker_s"] = marker_time
+                marker = controller_ready(data, controller.pid, born, pin["version"])
+                if marker != last_marker:
+                    last_marker = marker
+                    if marker is not None:
+                        receipt["timing"]["controller_marker_s"] = time.monotonic() - started
                 if future is not None and future.done():
                     try:
                         pid, generation, delivered = future.result()
                         if delivery_time is None:
                             delivery_time = delivered
                             receipt["timing"]["first_delivery_s"] = delivered
-                        if marker_time is not None:
+                        if marker == (pid, generation):
                             with guard:
                                 ready = owned.get(pid)
                             coords = obj((data / "gateway-runtime-coords.json").read_bytes())
@@ -847,6 +865,7 @@ def measure(args, root, pin, receipt):
                                     coords.get("process_start"), coords.get("generation")) == (
                                         ready.birth, generation):
                                 require(controller.poll() is None, "controller_exited_before_ready")
+                                host_birth = ready.birth
                                 host_pid = pid
                                 receipt["timing"]["home_ready_s"] = time.monotonic() - started
                                 break
@@ -889,7 +908,16 @@ def measure(args, root, pin, receipt):
             require(not background_error, "process_census_unavailable")
             require(controller.poll() is None, "controller_exited_during_idle")
             time.sleep(min(POLL, max(0, idle_end - time.monotonic())))
-        phase = "post_use"
+        with guard:
+            rows = census.snapshot()
+            provider_census_s = round(time.monotonic() - started, 6)
+            final_rows = tracker.sample(rows, provider_census_s, "idle", census.tagged)
+            coords = obj((data / "gateway-runtime-coords.json").read_bytes())
+            require(host_pid in final_rows and final_rows[host_pid].birth == host_birth and
+                    (coords.get("pid"), coords.get("process_start"), coords.get("generation")) ==
+                    (host_pid, host_birth, generation), "home_generation_changed_during_trial")
+            idle_end_processes = {(pid, p.birth) for pid, p in final_rows.items()}
+            phase = "post_use"
         attribute_executables(tracker, guard, data, root,
                               receipt["installed"]["components_manifest"], platform.machine())
         receipt["disk"]["use"] = disk_usage(root)
@@ -962,8 +990,8 @@ def measure(args, root, pin, receipt):
                     series["role"] = "home_controller"
             try:
                 receipt["startup"] = startup_evidence(
-                    data, generation, receipt["rss"],
-                    receipt.get("installed", {}).get("components_manifest", {}), platform.machine())
+                    data, receipt["rss"], receipt.get("installed", {}).get("components_manifest", {}),
+                    platform.machine(), idle_end_processes, provider_census_s)
             finally:
                 for sig, handler in handlers.items():
                     signal.signal(sig, handler)

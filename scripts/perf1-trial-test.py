@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 spec = importlib.util.spec_from_file_location("perf1_trial", Path(__file__).with_name("perf1-trial.py"))
 trial = importlib.util.module_from_spec(spec)
@@ -27,10 +27,40 @@ class TrialFailures(unittest.TestCase):
                 trial.require_free_port(server.getsockname()[1])
             self.assertTrue(server.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
 
+    def test_wildcard_listening_impostor(self):
+        for family, wildcard in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+            with self.subTest(wildcard=wildcard):
+                try:
+                    with socket.socket(family) as server:
+                        if family == socket.AF_INET6:
+                            server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                        server.bind((wildcard, 0))
+                        server.listen()
+                        with self.assertRaisesRegex(trial.Failure, "^listening_impostor$"):
+                            trial.require_free_port(server.getsockname()[1])
+                        self.assertTrue(server.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+                except OSError as exc:
+                    if exc.errno not in (errno.EPERM, errno.EACCES, errno.EAFNOSUPPORT,
+                                         errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT):
+                        raise
+                    self.skipTest(str(exc))
+
+    def test_wildcard_connect_detects_impostor_even_if_bind_would_succeed(self):
+        impostor = MagicMock()
+        impostor.__enter__.return_value = impostor
+        impostor.connect_ex.return_value = 0
+        with patch.object(trial.socket, "socket", return_value=impostor), \
+                self.assertRaisesRegex(trial.Failure, "^listening_impostor$"):
+            trial.require_free_port()
+        impostor.bind.assert_not_called()
+
     def test_impostor_bind_error_has_named_failure(self):
         impostor = Mock()
         impostor.bind.side_effect = OSError(errno.EADDRINUSE, "address already in use")
-        with patch.object(trial.socket, "socket", return_value=impostor), \
+        probe_socket = MagicMock()
+        probe_socket.__enter__.return_value = probe_socket
+        probe_socket.connect_ex.return_value = errno.ECONNREFUSED
+        with patch.object(trial.socket, "socket", side_effect=[probe_socket, impostor]), \
                 self.assertRaisesRegex(trial.Failure, "^listening_impostor$"):
             trial.require_free_port()
         impostor.close.assert_called_once()
@@ -50,7 +80,7 @@ class TrialFailures(unittest.TestCase):
             data = Path(folder)
             base = "http://127.0.0.1:8090"
             coords = dict(pid=17, process_start="born", generation="g", attach_secret="secret",
-                          api_url=base, home_url=base + "/home/", runtime_kind="gateway",
+                          api_url="http://127.0.0.1:49152", home_url=base + "/home/", runtime_kind="gateway",
                           binary_sha256="hash")
             (data / "gateway-runtime-coords.json").write_text(json.dumps(coords))
             (data / "host-process.lock").write_text(
@@ -62,10 +92,95 @@ class TrialFailures(unittest.TestCase):
             with patch.object(trial, "host_locked", return_value=True):
                 with patch.object(trial, "request", side_effect=responses) as request:
                     self.assertEqual(trial.probe(data, {17: row}, pin, *expected, "asset.js"), (17, "g"))
-                    self.assertEqual(request.call_args.args[1], "/home/asset.js")
+                    self.assertEqual([call.args[:3] for call in request.call_args_list], [
+                        ("127.0.0.1", 49152, "/api/health"),
+                        ("127.0.0.1", 49152, "/api/auth/attach"),
+                        ("127.0.0.1", trial.PORT, "/home/"),
+                        ("127.0.0.1", trial.PORT, "/home/asset.js"),
+                    ])
                 with patch.object(trial, "request", side_effect=responses[:-1] + [b"impostor"]), \
                         self.assertRaisesRegex(trial.Failure, "^delivery_bytes_mismatch$"):
                     trial.probe(data, {17: row}, pin, *expected, "asset.js")
+
+                for url in ("http://localhost:49152", "http://127.0.0.1:0",
+                            "http://[::1]:65536", "http://127.0.0.1:49152/path"):
+                    with self.subTest(url=url), patch.object(trial, "request") as request:
+                        (data / "gateway-runtime-coords.json").write_text(
+                            json.dumps(dict(coords, api_url=url)))
+                        with self.assertRaisesRegex(trial.Failure, "^foreign_coordinates$"):
+                            trial.probe(data, {17: row}, pin, *expected, "asset.js")
+                        request.assert_not_called()
+
+    def test_controller_ready_without_stdout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            directory = data / "update-controller"
+            directory.mkdir()
+            status = directory / "status.json"
+            row = dict(phase="ready", current_version="1", controller_pid=42,
+                       controller_start="born", host_pid=43, generation="g")
+            for changes in ({"phase": "starting"}, {"controller_start": "stale"},
+                            {"controller_pid": 41}, {"current_version": "2"}, {}):
+                status.write_text(json.dumps(dict(row, **changes)))
+                self.assertEqual(trial.controller_ready(data, 42, "born", "1"),
+                                 None if changes else (43, "g"))
+
+    def test_disk_usage_ignores_disappearing_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.object(Path, "rglob", return_value=[root / "vanished"]):
+                self.assertTrue(all(row == {"allocated": 0, "logical": 0}
+                                    for row in trial.disk_usage(root).values()))
+
+    def test_fast_detached_linux_child_keeps_trial_home(self):
+        proc_fields = ["S", "1", "42"] + ["0"] * 16 + ["123", "0", "1"]
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            entry = proc / "42"
+            entry.mkdir()
+            (entry / "status").write_text("VmRSS: 5 kB\n")
+            boot_id = proc / "boot_id"
+            boot_id.write_text("boot")
+            paths = {"/proc": proc, "/proc/sys/kernel/random/boot_id": boot_id}
+            for key in ("HOME", "XDG_DATA_HOME"):
+                with self.subTest(key=key):
+                    (entry / "environ").write_bytes(f"{key}=/trial/{key}\0".encode())
+                    with patch.object(trial, "Path", side_effect=lambda path: paths[path]), \
+                            patch.object(trial.sys, "platform", "linux"):
+                        census = trial.Census((b"HOME=/trial/HOME",
+                                               b"XDG_DATA_HOME=/trial/XDG_DATA_HOME"))
+                        with patch.object(census, "linux_stat", return_value=proc_fields):
+                            owned = trial.Processes().observe(census.snapshot(), census.tagged)
+                    with self.assertRaisesRegex(trial.Failure, "^leaked_child$"):
+                        trial.check_stopped(owned, False, False)
+
+    def test_census_skips_zombie_without_command(self):
+        with patch.object(trial.sys, "platform", "darwin"), \
+                patch.object(trial.ctypes, "CDLL"), \
+                patch.object(trial.subprocess, "check_output",
+                             return_value="41 1 41 0 Z\n42 1 42 12 S elastos\n"):
+            census = trial.Census()
+            with patch.object(census, "birth", return_value="born") as birth:
+                self.assertEqual(set(census.snapshot()), {42})
+                birth.assert_called_once_with(42)
+
+    def test_provider_exit_after_spawn(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL) as child:
+            tracker = trial.Processes()
+            tracker.roots[child.pid] = "fixture-birth"
+            # Model census rows around a real child lifetime. The sandbox may
+            # refuse the platform census command, but permits this child.
+            self.assertIsNone(child.poll())
+            tracker.sample({child.pid: trial.Process(1, child.pid, "fixture-birth", 9, None,
+                                                      "chain-provider")}, 1, "startup")
+            child.communicate(timeout=5)
+            self.assertEqual(child.returncode, 0)
+            tracker.sample({}, 32, "idle")
+            startup = trial.startup_evidence(Path(folder), tracker.report(), {}, "aarch64", set(), 32)
+            self.assertEqual(startup["provider_results"]["chain-provider"],
+                             dict(state="failed", reason="process_exited_before_idle_end"))
 
     def test_untrusted_signer(self):
         denial = subprocess.CompletedProcess([], 1, b"", b"bundle_signature_not_accepted")

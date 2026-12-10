@@ -71,35 +71,54 @@ def disk_summary(rows):
 
 def process_rows(receipt, coverage):
     startup = receipt["startup"]
-    by_role = startup["pids_by_role"]
+    results = startup["provider_results"]
     processes = receipt["rss"]["processes"]
     sampled = [p for p in processes if any(number(s[2]) for s in p["samples"])]
-    sampled_pids = {p["pid"] for p in sampled}
-    roles_by_pid = defaultdict(list)
-    for role, pids in by_role.items():
-        for pid in set(pids) & sampled_pids:
-            roles_by_pid[pid].append(role)
-    # The install profile also lists capsules that run in the Home host.
+    identities = {(p["pid"], p.get("start_identity")): p for p in sampled}
+    roles_by_identity = defaultdict(list)
     profile_roles = trial.profile_process_roles(receipt["installed"]["components_manifest"])
-    roles = set(PROVIDERS) | profile_roles | set(by_role) | set(startup["skip_or_missing"])
+    roles = set(trial.PROCESS_ROLES) | profile_roles | set(results)
     for role in sorted(roles):
-        pids = set(by_role.get(role, []))
-        observed = pids & sampled_pids
-        reason = startup["skip_or_missing"].get(role)
+        result = results.get(role)
+        require(isinstance(result, dict), f"missing_provider_result: {role}")
+        state = result.get("state")
+        reason = result.get("reason")
         row = coverage[role]
-        if reason == trial.START_FAILURE:
-            raise Failure(f"missing_provider_sample: {role}")
-        if observed and observed == pids:
+        if state == "started":
+            proven = set()
+            evidence = result.get("processes")
+            error = f"missing_provider_sample: {role}"
+            require(isinstance(evidence, list) and evidence, error)
+            for item in evidence:
+                require(isinstance(item, dict) and type(item.get("pid")) is int and item["pid"] > 0
+                        and isinstance(item.get("start_identity"), str) and item["start_identity"], error)
+                key = (item["pid"], item["start_identity"])
+                sample = item.get("sample")
+                require(key in identities and key not in proven and isinstance(sample, list)
+                        and len(sample) == 4 and number(sample[0]) and sample[1] == "idle"
+                        and sample[0] == startup.get("provider_census_s")
+                        and number(sample[2]) and sample in identities[key]["samples"], error)
+                proven.add(key)
+                roles_by_identity[key].append(role)
             row["sampled_trials"] += 1
-        elif not pids and isinstance(reason, str) and reason in trial.PROVIDER_SKIPS:
+        elif state in ("not_started_by_profile", "lazy_not_running"):
+            exclusion = trial.provider_skip(
+                role, startup["default_profile"], receipt["host"]["architecture"],
+                startup.get("browser_local_exit_config_present") is not False,
+                startup.get("walletconnect_connector_config_present") is not False)
+            require((state, reason) == exclusion and "processes" not in result,
+                    f"invalid_provider_exclusion: {role}")
             row["skips"][reason] += 1
+        elif state == "failed":
+            detail = reason if isinstance(reason, str) and reason else "missing_failure_reason"
+            raise Failure(f"provider_start_failed: {role}: {detail}")
         else:
-            raise Failure(f"missing_provider_sample: {role}")
+            raise Failure(f"unknown_provider_state: {role}")
     # Pair recurring process roles across trials, never OS PIDs. Same-role
     # siblings get separate slots in first-observed order.
     slots = Counter()
     for p in sorted(sampled, key=lambda p: p["samples"][0][0]):
-        role = p.get("role") or " / ".join(sorted(roles_by_pid[p["pid"]]))
+        role = p.get("role") or " / ".join(sorted(roles_by_identity[p["pid"], p.get("start_identity")]))
         if not role:
             role = "unattributed: " + " / ".join(p["names"] or ["unknown"])
         phase = p["phase"]
@@ -169,8 +188,8 @@ def merge(receipts, lane, pin=None):
         require(isinstance(rss.get("processes"), list), "invalid_process_rss")
         startup = receipt_object(receipt, "startup", "mismatched_provider_profile")
         home = trial.home_profile(installed["components_manifest"])
-        require(startup.get("default_profile") == home and all(
-            isinstance(startup.get(k), dict) for k in ("pids_by_role", "skip_or_missing")),
+        require(startup.get("default_profile") == home and
+                isinstance(startup.get("provider_results"), dict),
             "mismatched_provider_profile")
         for key, p in process_rows(receipt, coverage):
             require(number(p.get("peak_rss")) and all(
