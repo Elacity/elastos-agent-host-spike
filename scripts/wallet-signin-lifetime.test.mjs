@@ -12,15 +12,15 @@ test('Add wallet releases Home and System after list failure, close, or the mana
   try {
     fixture.state.methods=[];fixture.state.connected=[];
     await page.goto(fixture.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
-    const system=page.frameLocator('iframe[title=system]'),wallet=page,add=system.getByRole('button',{name:'Add wallet',exact:true});
-    await add.waitFor();failSummary=true;await add.click();await wallet.locator('.signin-dialog[data-state=list-error]').waitFor();
+    const system=page.frameLocator('iframe[title=system]'),wallet=page,add=system.getByRole('button',{name:'Add wallet',exact:true}),readyAdd=system.locator('#account-list .system-signin-wallets #wallet-signin-add:not([aria-busy])');
+    await readyAdd.waitFor();failSummary=true;await add.click();await wallet.locator('.signin-dialog[data-state=list-error]').waitFor();
     failSummary=false;await wallet.getByRole('button',{name:'Try again',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();
-    await wallet.getByRole('button',{name:'Cancel',exact:true}).click();await add.waitFor();
+    await wallet.getByRole('button',{name:'Cancel',exact:true}).click();await readyAdd.waitFor();
     await page.clock.install();await add.click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();
     assert(await system.locator('#wallet-signin-add').isEnabled(),'a second click can focus the active journey');
-    await page.clock.fastForward(walletSigninRequestTimeoutMs-15000);await wallet.locator('.signin-dialog[data-state]').waitFor({state:'detached'});await add.waitFor();
+    await page.clock.fastForward(walletSigninRequestTimeoutMs-15000);await wallet.locator('.signin-dialog[data-state]').waitFor({state:'detached'});await readyAdd.waitFor();
     await add.click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();
-    await page.getByRole('button',{name:'Cancel',exact:true}).click();await page.locator('#show-system').evaluate(el=>el.click());await add.waitFor();
+    await page.getByRole('button',{name:'Cancel',exact:true}).click();await page.locator('#show-system').evaluate(el=>el.click());await readyAdd.waitFor();
     await add.click();await page.locator('.signin-dialog[data-state=options]').waitFor();
     await page.getByRole('button',{name:'Cancel',exact:true}).click();
   }finally{await context.close();await browser.close();await fixture.close();}

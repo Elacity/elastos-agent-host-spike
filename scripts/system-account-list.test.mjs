@@ -12,7 +12,8 @@ function functions(first, next) {
 }
 
 test("a superseded wallet change cannot settle a newer account refresh", async () => {
-  const reads = [];
+  const reads = [], requests = [];
+  const ceremony = Promise.withResolvers();
   const { promise: firstRead, resolve: readStarted } = Promise.withResolvers();
   const events = [];
   const button = {
@@ -29,10 +30,11 @@ test("a superseded wallet change cannot settle a newer account refresh", async (
       walletSigninListVersion: 0,
       requestedAccountRefresh: Promise.resolve(),
       walletAddButton: button,
+      walletAddPhase: null,
       walletSigninEntries: () => [],
       setWalletSigninNotice() {},
       apiHomeToken: "", homeParentOrigin: "",
-      requestWalletSigninChange: async () => ({ status: "cancelled" }),
+      requestWalletSigninChange: request => { requests.push(request.action); return ceremony.promise; },
       accountListNode: {},
       hasShellAccess: () => true,
       shellHeaders: () => ({}),
@@ -47,11 +49,18 @@ test("a superseded wallet change cannot settle a newer account refresh", async (
     },
   );
   const change = system.changeWalletSignin("add");
+  assert.equal(button.disabled, false, "Add stays enabled so Home can refocus the ceremony");
+  assert.equal(button.busy, true);
+  const refocus = system.changeWalletSignin("add");
+  assert.deepEqual(requests, ["add", "add"], "the second Add reaches Home");
+  ceremony.resolve({ status: "cancelled" });
+  await refocus;
   await firstRead;
   assert.equal(reads.length, 1);
   assert.equal(button.busy, true);
   await system.changeWalletSignin("add");
-  assert.equal(reads.length, 1, "a busy Add refuses another request");
+  assert.equal(reads.length, 1, "only the original Add refreshes the list");
+  assert.deepEqual(requests, ["add", "add"], "no new ceremony starts during the final refresh");
   const latest = system.refreshAccountList("new-refresh");
   await Promise.resolve();
   assert.equal(reads.length, 2);

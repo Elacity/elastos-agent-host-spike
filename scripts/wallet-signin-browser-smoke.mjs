@@ -167,15 +167,17 @@ async function exercise(engine,width,theme) {
     await startAdd();await capture('08-wallet-chooser');
     assert.equal(await chooser.locator('.connection-option').count(),3);assert.equal(await dialog().count(),1);
     assert.doesNotMatch(await chooser.innerText(),/New wallet|Connect another|Built-in/);
+    // The Inbox and connector handoffs close the modal without ending Add.
+    await chooser.evaluate(dialog=>dialog.close());
+    await chooser.waitFor({state:'hidden'});
     await showSystem(ADD_BUSY);
     const busyAdd=system.locator(ADD_BUSY);
-    assert.equal(await busyAdd.isDisabled(),true,'System refuses a second Add while the chooser is open');
-    const addsBeforeSecond=await page.evaluate(()=>window.fixtureSigninIpc.filter(row=>row.action==='add').length);
-    await busyAdd.evaluate(button=>button.click());
-    assert.equal(await busyAdd.isDisabled(),true,'the first Add stays busy after the second activation');
-    assert.equal(await chooser.count(),1,'the second Add leaves the first chooser open');
-    assert.equal(await page.evaluate(()=>window.fixtureSigninIpc.filter(row=>row.action==='add').length),addsBeforeSecond,
-      'the second Add sends no request to Home');
+    assert.equal(await busyAdd.isEnabled(),true);
+    await busyAdd.click({timeout:5000});
+    await addState('options');
+    assert.equal(await chooser.count(),1,'the open chooser keeps Add busy');
+    assert.equal(await chooser.evaluate(dialog=>dialog.querySelector('button')===document.activeElement),true,
+      'the second Add refocuses the open chooser');
     await cancelAdd();
     await startAdd();await page.evaluate(()=>{window.walletFixture.signaturePending=true;window.walletFixture.passkeyMode='pending';});
     const callsBefore=await page.evaluate(()=>window.walletFixture.calls.length);
@@ -190,7 +192,7 @@ async function exercise(engine,width,theme) {
     await system.locator('[data-wallet-method]').getByRole('button',{name:'Remove from sign-in',exact:true}).click();await state('passkey');await capture('12-remove-wallet');
     await release();await dialog().waitFor({state:'detached'});await system.locator('[data-wallet-method]').waitFor({state:'detached'});assert.equal(fixture.state.methods.length,0);await capture('25-wallet-removed');
     await page.evaluate(()=>window.walletFixture.passkeyMode='normal');
-    checks.push(`${engine}/${width}/${theme}: Home chooser over Accounts, cancel, second Add refused while the chooser is open, one signature and one passkey, used wallet disabled, Remove`);
+    checks.push(`${engine}/${width}/${theme}: Home chooser over Accounts, cancel, second Add, one signature and one passkey, used wallet disabled, Remove`);
 
     for(const frame of await page.locator('iframe[title=wallet-metamask]').all())await frame.evaluate(f=>f.remove());
     fixture.state.methods=[];fixture.state.connected=[];await refreshSystem();await startAdd();await capture('13-connect-wallet');

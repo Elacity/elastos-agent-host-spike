@@ -121,7 +121,7 @@ export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) 
           settle();
           return;
         }
-        Promise.resolve(action()).catch(showError).finally(settle);
+        Promise.resolve().then(action).catch(showError).finally(settle);
       });
       wrapper.appendChild(button);
       if (children.length) {

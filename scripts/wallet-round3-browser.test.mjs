@@ -130,7 +130,8 @@ for(const width of [1280,390])test(`round3 a second Add brings the unknown chang
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());const system=page.frameLocator('iframe[title=system]'),wallet=page;
   await system.locator(ADD_READY).waitFor();await system.getByRole('button',{name:'Add wallet',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();await wallet.locator('.connection-option').filter({hasText:'MetaMask'}).click();await wallet.getByRole('button',{name:'Sign message',exact:true}).click();await wallet.getByRole('button',{name:'Approve with passkey',exact:true}).click();await wallet.locator('.signin-dialog[data-state=unknown]').waitFor();
-  await page.locator('#show-system').evaluate(el=>el.click());await system.getByRole('button',{name:'Add wallet',exact:true}).evaluate(el=>el.click());await wallet.getByRole('button',{name:'Check again',exact:true}).waitFor();assert.equal(await page.locator('.signin-dialog').isVisible(),true);assert.equal(f.state.calls.filter(c=>c.path.endsWith('/wallet-methods/complete')).length,0,'lost transport sends no replacement proof');await shot(page,`unknown-second-add-${width}`);
+  await wallet.locator('.signin-dialog').evaluate(dialog=>dialog.close());await wallet.locator('.signin-dialog').waitFor({state:'hidden'});
+  await page.locator('#show-system').evaluate(el=>el.click());await system.getByRole('button',{name:'Add wallet',exact:true}).click();await wallet.getByRole('button',{name:'Check again',exact:true}).waitFor();assert.equal(await page.locator('.signin-dialog').isVisible(),true);assert.equal(f.state.calls.filter(c=>c.path.endsWith('/wallet-methods/complete')).length,0,'lost transport sends no replacement proof');await shot(page,`unknown-second-add-${width}`);
  }finally{await context.close();await browser.close();await f.close();}
 });
 

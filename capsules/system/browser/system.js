@@ -42,6 +42,7 @@ const passkeyStatusNode = document.querySelector('[data-field="passkey-status"]'
 const accountListNode = document.querySelector("#account-list");
 let walletSigninListVersion = 0;
 let requestedAccountRefresh = Promise.resolve();
+let walletAddPhase = null;
 let walletSigninMethods = {principal_id:"", entries:[], apps_available:false, unavailable:false, paymentUnavailable:false};
 let walletSigninNotice = "";
 let waitForAccountListRelease = async () => {};
@@ -2681,15 +2682,27 @@ function mergePaymentUnknownEntries(previous, incoming) {
 
 async function changeWalletSignin(action, methodId = "") {
   const button = action === "add" ? walletAddButton : null;
-  if (button?.disabled) return;
+  const request = {action, methodId, token:apiHomeToken, origin:homeParentOrigin};
+  if (button && walletAddPhase) {
+    // Home refocuses matching Add requests. Only the original Add owns the
+    // account refresh and notice, even when both requests receive the result.
+    if (walletAddPhase === "requesting") {
+      await requestWalletSigninChange(request).catch(() => {});
+    }
+    return;
+  }
   const previousMethods = new Set(walletSigninEntries().map(entry => entry.sign_in?.proof_binding_id).filter(Boolean));
   setWalletSigninNotice("");
   if (button) {
-    button.disabled = true;
+    walletAddPhase = "requesting";
     button.setAttribute("aria-busy", "true");
   }
   try {
-    const result = await requestWalletSigninChange({action, methodId, token:apiHomeToken, origin:homeParentOrigin});
+    const result = await requestWalletSigninChange(request);
+    if (button) {
+      walletAddPhase = "refreshing";
+      button.disabled = true;
+    }
     await refreshAccountList();
     if (result?.status === "complete") {
       const added = walletSigninEntries().find(entry => entry.sign_in && !previousMethods.has(entry.sign_in.proof_binding_id));
@@ -2703,6 +2716,7 @@ async function changeWalletSignin(action, methodId = "") {
   } catch (error) { showSigninListFailure("Home could not change this wallet.",()=>changeWalletSignin(action,methodId)); }
   finally {
     if (button) {
+      walletAddPhase = null;
       button.disabled = false;
       button.removeAttribute("aria-busy");
     }

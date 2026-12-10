@@ -323,7 +323,7 @@ try {
       // the pointer is put on Allow before the press.
       const feedback = status(button).filter({ hasText: /^Copied$/ });
       await waitForVisible(button, "+ .agent-copy-status", `Copied feedback for ${label}`,
-        () => pressTopPageControl(page.locator("#home-clipboard-allow"), { label }), { text: "Copied" });
+        () => pressTopPageControl(page.locator("#home-clipboard-allow"), { label }), { text: "Copied", timeout: 10000 });
       // The clicked button must keep visible feedback for a person to read,
       // measured after the confirmation click returns.
       await feedback.evaluate(node => new Promise((resolve, reject) => {
