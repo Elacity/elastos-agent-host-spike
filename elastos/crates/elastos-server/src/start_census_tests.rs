@@ -600,7 +600,9 @@ fn every_capsule_load_spawn_and_registration_is_listed_with_its_gate() {
 #[test]
 fn census_preload_checks_run_before_their_loads() {
     let sources = production_sources();
-    let required_orders = ["check_entrypoint_file(", ".admit_folder("].map(|check| {
+    // The loader uses the shared admission result to compare the CID and
+    // manifest before provider.load. admit_folder only returns manifest bytes.
+    let required_orders = ["check_entrypoint_file(", ".admit_folder_with_signer("].map(|check| {
         (
             "elastos-server/src/serve_cmd.rs",
             "load_serve_microvm",
