@@ -157,6 +157,8 @@ const PHONE_DOCUMENT = Object.freeze({
   capabilities: [],
 });
 
+// Fixture payload for Home's typed-frame renderer. The smoke exercises the
+// product launch UI, but does not run the Documents component.
 function documentsFrame(revision) {
   const plain = (text) => [{ style: "plain", text }];
   return {
@@ -688,9 +690,11 @@ function homeGuiFrame(page) {
 // Runs inside the GUI frame. Counts visible interactive targets whose smaller
 // side is under the minimum and visible text nodes rendered under the
 // minimum font size, both clipped to the frame viewport.
-function measureSurface({ minTarget, minText }) {
+function measureSurface({ minTarget, minText, rootSelector }) {
   const viewportWidth = window.innerWidth;
   const viewportHeight = window.innerHeight;
+  const root = rootSelector ? document.querySelector(rootSelector) : document.body;
+  if (!root) throw new Error(`Missing measurement root: ${rootSelector}`);
 
   function isVisible(element) {
     if (!(element instanceof Element)) return false;
@@ -709,8 +713,8 @@ function measureSurface({ minTarget, minText }) {
 
   const targetSelector = "button, a[href], [role='button'], [role='tab'], [role='option'], [role='menuitem'], input:not([type='hidden']), select, textarea, [tabindex]:not([tabindex='-1'])";
   const smallTargets = [];
-  for (const element of document.querySelectorAll(targetSelector)) {
-    if (!isVisible(element)) continue;
+  const targets = Array.from(root.querySelectorAll(targetSelector)).filter(isVisible);
+  for (const element of targets) {
     const rect = element.getBoundingClientRect();
     const side = Math.min(rect.width, rect.height);
     if (side < minTarget) {
@@ -723,7 +727,7 @@ function measureSurface({ minTarget, minText }) {
   }
 
   const smallText = [];
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const seen = new Set();
   let node = walker.nextNode();
   while (node) {
@@ -745,14 +749,16 @@ function measureSurface({ minTarget, minText }) {
 
   return {
     viewport: { width: viewportWidth, height: viewportHeight },
-    overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-    targetCount: document.querySelectorAll(targetSelector).length,
+    overflow: rootSelector
+      ? root.scrollWidth > root.clientWidth
+      : document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    targetCount: rootSelector ? targets.length : document.querySelectorAll(targetSelector).length,
     smallTargets,
     smallText,
   };
 }
 
-function geometry() {
+function geometry(rootSelector) {
   const rect = (selector) => {
     const element = document.querySelector(selector);
     if (!element) return null;
@@ -762,7 +768,7 @@ function geometry() {
   return {
     toolbar: rect(".toolbar"),
     dock: rect(".taskbar"),
-    window: rect(".window:not([aria-hidden='true'])"),
+    window: rect(rootSelector || ".window:not([aria-hidden='true'])"),
     launcher: rect(".launcher-popover:not([hidden])"),
     bodyClasses: Array.from(document.body.classList),
     formFactor: document.body.dataset.formFactor || null,
@@ -803,10 +809,10 @@ async function waitForDocumentFonts(target) {
   }
 }
 
-async function measure(frame, label) {
+async function measure(frame, label, rootSelector) {
   await waitForDocumentFonts(frame);
-  const metrics = await frame.evaluate(measureSurface, { minTarget: MIN_TARGET_PX, minText: MIN_TEXT_PX });
-  const shape = await frame.evaluate(geometry);
+  const metrics = await frame.evaluate(measureSurface, { minTarget: MIN_TARGET_PX, minText: MIN_TEXT_PX, rootSelector });
+  const shape = await frame.evaluate(geometry, rootSelector);
   return { surface: label, ...metrics, geometry: shape };
 }
 
@@ -983,15 +989,26 @@ async function openWindow(frame, target) {
   await sleep(SHEET_SETTLE_MS);
 }
 
-async function probeDocumentsFrame(page, frame, dir) {
+async function probeDocumentsFrame(page, frame, dir, surfaces) {
   fixture.documents = { revision: 0 };
   try {
     await openWindow(frame, "library");
     const library = frame.frameLocator('.window[data-target="library"] iframe');
     const file = library.locator("#content .item").filter({ hasText: PHONE_DOCUMENT.name });
-    await file.dblclick({ timeout: BOOT_TIMEOUT_MS });
+    const [launchResponse] = await Promise.all([
+      page.waitForResponse((response) =>
+        new URL(response.url()).pathname === "/api/apps/home/launch" &&
+        response.request().method() === "POST" &&
+        response.request().postDataJSON()?.target === "documents", { timeout: BOOT_TIMEOUT_MS }),
+      file.dblclick({ timeout: BOOT_TIMEOUT_MS }),
+    ]);
+    const launch = await launchResponse.json();
+    assert(launchResponse.ok() && launch.capsule_id === "documents" && launch.attach_kind === "component" &&
+      launchResponse.request().postDataJSON()?.query?.uri === PHONE_DOCUMENT.uri,
+      "Library launches the Documents component for the selected file");
 
-    const panel = page.locator('#home-v2-frame[data-app="documents"]');
+    const panelSelector = '#home-v2-frame[role="region"][data-app="documents"]';
+    const panel = page.locator(panelSelector);
     await panel.getByRole("heading", { name: "Phone notes", exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
     await panel.getByText("Read this on a phone.", { exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
     assert(await frame.locator('.window[data-target="documents"]').count() === 0,
@@ -1002,6 +1019,9 @@ async function probeDocumentsFrame(page, frame, dir) {
     });
     assert(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= bounds.width && bounds.bottom <= bounds.height,
       "Documents frame fits the Home viewport", bounds);
+    const surface = await measure(page, "window", panelSelector);
+    assert(surface.targetCount >= 3, "Documents layout measures Close, Outline and Document", surface);
+    surfaces.push({ ...surface, target: "documents" });
     await screenshot(page, dir, "window-documents");
 
     await pressTopPageControl(panel.getByRole("button", { name: "Outline", exact: true }));
@@ -2437,7 +2457,7 @@ async function runProfile(browser, engineId, profile, origin) {
         continue;
       }
       if (target === "documents") {
-        documentsProbe = await probeDocumentsFrame(page, frame, dir);
+        documentsProbe = await probeDocumentsFrame(page, frame, dir, surfaces);
         continue;
       }
       await openWindow(frame, target);
@@ -3888,12 +3908,12 @@ const EXPECTED_CAPSULE_FORM_FACTOR = {
 // its row; the M6 goal is 0 everywhere. Tablet is recorded, not yet gated.
 const CAPSULE_TARGET_BASELINE = {
   "phone-portrait": {
-    library: 0, marketplace: 0, system: 0, people: 0, services: 0,
+    library: 0, documents: 0, marketplace: 0, system: 0, people: 0, services: 0,
     wallet: 0, inbox: 0, "archive-manager": 0, "elacity-player": 0, browser: 0,
     assistant: 0,
   },
   "phone-landscape": {
-    library: 0, marketplace: 0, system: 0, people: 0, services: 0,
+    library: 0, documents: 0, marketplace: 0, system: 0, people: 0, services: 0,
     wallet: 0, inbox: 0, "archive-manager": 0, "elacity-player": 0, browser: 0,
     assistant: 0,
   },
@@ -3908,7 +3928,9 @@ function shellFailures(run) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule frame form factor ${layout.formFactor} (expected ${EXPECTED_CAPSULE_FORM_FACTOR[run.profile]})`);
     }
     const capsuleLimit = CAPSULE_TARGET_BASELINE[run.profile]?.[surface.target];
-    const capsuleSmall = surface.capsule?.smallTargets.length ?? 0;
+    // The Documents window is the capsule's typed frame, not an iframe.
+    const capsule = surface.target === "documents" ? surface : surface.capsule;
+    const capsuleSmall = capsule?.smallTargets.length ?? 0;
     if (capsuleLimit !== undefined && capsuleSmall > capsuleLimit) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: ${capsuleSmall} capsule targets < ${MIN_TARGET_PX}px (baseline ${capsuleLimit})`);
     }
