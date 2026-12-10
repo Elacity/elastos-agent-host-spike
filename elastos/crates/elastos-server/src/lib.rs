@@ -122,6 +122,7 @@ pub mod release_publication;
 pub mod release_publication;
 pub mod resource_bridge;
 pub mod room_service;
+pub mod running_executable;
 pub mod runtime;
 pub mod runtime_control;
 pub mod setup;

@@ -1844,6 +1844,18 @@ pub(crate) fn authorize_host_start(data_dir: &Path, binary: &Path) -> anyhow::Re
     )
 }
 
+/// Check the executing image rather than reopening a path named by the process.
+pub(crate) fn authorize_running_host_start(data_dir: &Path) -> anyhow::Result<()> {
+    claimed_host_start(
+        data_dir,
+        &std::env::current_exe()?,
+        std::env::var("ELASTOS_UPDATE_GENERATION").ok().as_deref(),
+        std::process::id(),
+        Some(crate::running_executable::RunningExecutable::current),
+    )
+    .map(drop)
+}
+
 pub(crate) fn authorize_host_start_with_generation(
     data_dir: &Path,
     binary: &Path,
@@ -1861,7 +1873,31 @@ pub(crate) fn claimed_host_start_with_generation(
     generation: Option<&str>,
     process_id: u32,
 ) -> anyhow::Result<bool> {
-    let Some(journal) = read_host_start_journal(data_dir, binary)? else {
+    claimed_host_start(data_dir, binary, generation, process_id, None)
+}
+
+type RunningImage = crate::running_executable::RunningExecutable;
+type ReadRunningImage = fn() -> anyhow::Result<RunningImage>;
+
+struct HostStartJournal {
+    journal: Journal,
+    owner: PathBuf,
+    image: Option<RunningImage>,
+}
+
+fn claimed_host_start(
+    data_dir: &Path,
+    binary: &Path,
+    generation: Option<&str>,
+    process_id: u32,
+    running_image: Option<ReadRunningImage>,
+) -> anyhow::Result<bool> {
+    let Some(HostStartJournal {
+        journal,
+        owner,
+        image,
+    }) = read_host_start_journal(data_dir, binary, running_image)?
+    else {
         return Ok(false);
     };
     if journal.restart.is_none() {
@@ -1893,19 +1929,30 @@ pub(crate) fn claimed_host_start_with_generation(
     } else {
         Some(entry.staged_sha256.as_str())
     };
-    if !state_matches(
-        &file_state(binary)?,
-        expected,
-        if private_host_exec_copy(binary) {
-            // VerifiedExecutable gives the held macOS image owner read/exec
-            // permission. Its bytes still have to match the claimed release.
-            Some(0o500)
-        } else if previous {
-            entry.original_mode
-        } else {
-            Some(entry.staged_mode)
-        },
-    ) {
+    let expected_mode = if previous {
+        entry.original_mode
+    } else {
+        Some(entry.staged_mode)
+    };
+    let installed = file_state(&owner)?;
+    let installed_matches = state_matches(&installed, expected, expected_mode);
+    let running_matches = match image {
+        Some(image) => expected == Some(image.sha256.as_str()),
+        None => state_matches(
+            &if binary == owner {
+                installed
+            } else {
+                file_state(binary)?
+            },
+            expected,
+            if private_host_exec_copy(binary) {
+                Some(0o500)
+            } else {
+                expected_mode
+            },
+        ),
+    };
+    if !installed_matches || !running_matches {
         bail!("claimed Runtime binary changed before startup");
     }
     Ok(true)
@@ -1951,7 +1998,11 @@ fn pending_home_recovery_hint(journal: &Journal) -> &'static str {
     }
 }
 
-fn read_host_start_journal(data_dir: &Path, binary: &Path) -> anyhow::Result<Option<Journal>> {
+fn read_host_start_journal(
+    data_dir: &Path,
+    binary: &Path,
+    running_image: Option<ReadRunningImage>,
+) -> anyhow::Result<Option<HostStartJournal>> {
     let installed = installed_binary(
         data_dir,
         crate::update_controller::installed_host_binary(data_dir)?,
@@ -1966,8 +2017,12 @@ fn read_host_start_journal(data_dir: &Path, binary: &Path) -> anyhow::Result<Opt
             continue;
         };
         let owner = installed.as_deref().unwrap_or(binary);
-        let held_install_copy =
-            installed.as_deref() == Some(journal_binary) && private_host_exec_copy(binary);
+        let image = running_image.map(|read| read()).transpose()?;
+        let held_install_copy = installed.as_deref() == Some(journal_binary)
+            && image.as_ref().map_or_else(
+                || private_host_exec_copy(binary),
+                RunningImage::is_held_copy,
+            );
         if !held_install_copy
             && (fs::canonicalize(binary.parent().context("host binary parent missing")?)?
                 != fs::canonicalize(owner.parent().context("installed binary parent missing")?)?
@@ -1978,7 +2033,11 @@ fn read_host_start_journal(data_dir: &Path, binary: &Path) -> anyhow::Result<Opt
                 pending_home_recovery_hint(&journal)
             );
         }
-        return Ok(Some(journal));
+        return Ok(Some(HostStartJournal {
+            journal,
+            owner: owner.to_path_buf(),
+            image,
+        }));
     }
     Ok(None)
 }
@@ -2404,6 +2463,87 @@ pub(crate) mod tests {
         } else {
             b"candidate bytes"
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn claimed_host_start_checks_copy_digest_and_installed_state() {
+        fn image(sha256: String, held: bool) -> RunningImage {
+            RunningImage {
+                sha256,
+                #[cfg(target_os = "linux")]
+                sealed: held,
+                #[cfg(target_os = "macos")]
+                private_copy: held,
+            }
+        }
+
+        let fixture = Fixture::new();
+        let writer = fixture.writer();
+        fixture.old_files(&writer, false);
+        fixture.commit_before_cleanup(&writer);
+        fs::write(
+            fixture.data.join("sources.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.trusted-sources/v1",
+                "sources": [{"name": "fixture", "install_path": fixture.binary}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut journal = writer.read_journal().unwrap().unwrap();
+        let generation = "1".repeat(32);
+        journal.schema = "elastos.install-transaction/v4".into();
+        journal.restart = Some(RestartRecord {
+            plan: RestartPlan {
+                request_id: "0".repeat(32),
+                controller_sha256: "0".repeat(64),
+                launch_plan_sha256: "0".repeat(64),
+                support_sha256: "0".repeat(64),
+                support_paths: BTreeSet::new(),
+                previous_version: "0.7.0".into(),
+                candidate_version: "0.7.1".into(),
+                previous_binary_sha256: sha256(&previous(ReleaseFile::RuntimeBinary)),
+            },
+            phase: RestartPhase::CandidateStartClaimed,
+            generation: generation.clone(),
+            pid: None,
+            process_start: None,
+        });
+        writer.write_journal(&journal).unwrap();
+
+        let copy = fixture._root.path().join("runtime-copy");
+        let check = |read_image| {
+            claimed_host_start(&fixture.data, &copy, Some(&generation), 123, read_image)
+        };
+        let legacy_error = check(None).unwrap_err();
+        assert!(legacy_error
+            .to_string()
+            .contains("differs from the installation"));
+        let matching: ReadRunningImage = || {
+            Ok(image(
+                sha256(candidate_bytes(ReleaseFile::RuntimeBinary)),
+                true,
+            ))
+        };
+        assert!(check(Some(matching)).unwrap());
+        let wrong_unsealed: ReadRunningImage = || Ok(image(sha256(b"wrong bytes"), false));
+        assert!(check(Some(wrong_unsealed))
+            .unwrap_err()
+            .to_string()
+            .contains("differs from the installation"));
+        let wrong_held: ReadRunningImage = || Ok(image(sha256(b"wrong bytes"), true));
+        assert!(check(Some(wrong_held))
+            .unwrap_err()
+            .to_string()
+            .contains("changed before startup"));
+
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&fixture.binary, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(check(Some(matching))
+            .unwrap_err()
+            .to_string()
+            .contains("changed before startup"));
     }
 
     #[test]
