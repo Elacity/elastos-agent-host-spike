@@ -639,9 +639,10 @@ async fn launch_public_provider(
         let config = public_provider_config(data_dir, settings)?;
         // P2-8: the provider starts only from the checked, held executable the
         // signed release admits, never from the bare path.
-        let bridge = provider::ProviderBridge::spawn(
+        let bridge = provider::ProviderBridge::spawn_ipfs(
             &crate::binaries::checked_native_provider_with_data_dir(data_dir, &binary),
             config,
+            data_dir,
         )
         .await
         .map_err(|error| format!("the public ipfs-provider did not start: {error}"))?;

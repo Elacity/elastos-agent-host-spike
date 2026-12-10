@@ -380,11 +380,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/gateway_cmd.rs",
             function: "register_installed_ipfs_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_ipfs"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -420,21 +420,21 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/main.rs",
             function: "get_content_registry_with_local_ipfs_backend",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_ipfs"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/main.rs",
             function: "get_operator_ipfs_bridge",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_ipfs"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -548,11 +548,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/public_ipfs_store.rs",
             function: "launch_public_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["provider::ProviderBr", "idge::spawn"].concat(),
+            evidence: ["provider::ProviderBr", "idge::spawn_ipfs"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -896,11 +896,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/server_infra.rs",
             function: "register_ipfs_provider_plane_with_role",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             trust_root: "none",
             verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via register_ipfs_provider_plane through ProviderPlane::register"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_ipfs; verified via setup_server_infrastructure_impl; not verified via register_ipfs_provider_plane through ProviderPlane::register"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -911,6 +911,26 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_exit",
+            class: "n/a",
+            trust_root: "components-json-in-data-dir",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_exit"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_browser_engine",
+            class: "n/a",
+            trust_root: "components-json-in-data-dir",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_browser_engine"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1943,7 +1963,17 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, exit_config)"].concat(),
+            ["ProviderBridge::", "spawn_exit(&path, exit_config)"].concat(),
+            1,
+        ),
+        (
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            [
+                "ProviderBridge::",
+                "spawn_browser_engine(&path, browser_engine_config)",
+            ]
+            .concat(),
             1,
         ),
         (
@@ -2067,15 +2097,15 @@ fn trust_column_counts_and_chokepoint_queue() {
     // one invoking rustc for the sysroot used in path remapping.
     // Total: 131 + 2 = 133; none, never, other, and to_gate each gain two on both OSes.
     // Net's stdio-only route now has its own checksum-at-start row.
-    assert_eq!(columns.len(), 137);
+    assert_eq!(columns.len(), 139);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&67));
+    assert_eq!(classes.get("n/a"), Some(&69));
     assert_eq!(classes.get("os-tool"), Some(&8));
     assert_eq!(classes.get("other"), Some(&49));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
-    assert_eq!(roots.get("components-json-in-data-dir"), Some(&14));
+    assert_eq!(roots.get("components-json-in-data-dir"), Some(&16));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
     assert_eq!(
@@ -2099,10 +2129,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("staged-cid"), Some(&8));
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&60));
+    assert_eq!(times.get("at-every-start"), Some(&62));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&50));
+        assert_eq!(times.get("at-every-start"), Some(&52));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

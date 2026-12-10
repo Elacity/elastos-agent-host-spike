@@ -1213,9 +1213,10 @@ async fn register_ipfs_provider_plane_with_role(
         );
         config.extra["peering"] = serde_json::json!(peering);
     }
-    let bridge = provider::ProviderBridge::spawn(
+    let bridge = provider::ProviderBridge::spawn_ipfs(
         &checked_native_provider_with_data_dir(data_dir, binary_path),
         config,
+        data_dir,
     )
     .await
     .map_err(|err| anyhow::anyhow!("failed to spawn ipfs-provider: {err}"))?;
@@ -2299,7 +2300,7 @@ async fn setup_server_infrastructure_impl(
                 extra,
                 ..Default::default()
             };
-            match provider::ProviderBridge::spawn(&path, exit_config).await {
+            match provider::ProviderBridge::spawn_exit(&path, exit_config).await {
                 Ok(bridge) => {
                     let exit_provider: Arc<dyn provider::Provider> = Arc::new(
                         provider::CapsuleProvider::with_scheme(Arc::new(bridge), "exit"),
@@ -2331,8 +2332,7 @@ async fn setup_server_infrastructure_impl(
                     .unwrap_or(serde_json::Value::Null),
                 ..Default::default()
             };
-            match provider::ProviderBridge::spawn_with_owned_helpers(&path, browser_engine_config)
-                .await
+            match provider::ProviderBridge::spawn_browser_engine(&path, browser_engine_config).await
             {
                 Ok(bridge) => {
                     let bridge = Arc::new(bridge);

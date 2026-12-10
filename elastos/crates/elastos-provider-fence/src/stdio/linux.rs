@@ -1,13 +1,31 @@
-use super::{prepare_storage, Command, Path, CONFINEMENT_REFUSAL};
+use super::{materialize, prepare_storage, Command, Network, Path, Role, CONFINEMENT_REFUSAL};
 use std::os::{
     fd::{AsRawFd, FromRawFd, OwnedFd},
     unix::{ffi::OsStrExt, process::CommandExt},
 };
 
 const EXECUTE: u64 = 1;
+const WRITE_FILE: u64 = 1 << 1;
 const READ_FILE: u64 = 1 << 2;
 const READ_DIR: u64 = 1 << 3;
+const REMOVE_DIR: u64 = 1 << 4;
+const REMOVE_FILE: u64 = 1 << 5;
+const MAKE_DIR: u64 = 1 << 7;
+const MAKE_REG: u64 = 1 << 8;
+const MAKE_SOCK: u64 = 1 << 11;
+const REFER: u64 = 1 << 13;
+const TRUNCATE: u64 = 1 << 14;
 const ABI3_ACCESS: u64 = (1 << 15) - 1;
+const DIR_WRITE: u64 = READ_FILE
+    | READ_DIR
+    | WRITE_FILE
+    | REMOVE_FILE
+    | REMOVE_DIR
+    | MAKE_DIR
+    | MAKE_REG
+    | MAKE_SOCK
+    | TRUNCATE
+    | REFER;
 
 #[repr(C, packed)]
 struct PathRule {
@@ -83,7 +101,7 @@ fn ruleset(executable: &Path) -> std::io::Result<OwnedFd> {
     Ok(set)
 }
 
-fn filter(webspace: bool) -> Vec<libc::sock_filter> {
+fn filter(writes: bool, role: &Role) -> Vec<libc::sock_filter> {
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xc000_003e;
     #[cfg(target_arch = "aarch64")]
@@ -150,7 +168,7 @@ fn filter(webspace: bool) -> Vec<libc::sock_filter> {
     for call in calls {
         program.extend([bpf(0x15, 0, 1, call as u32), allow]);
     }
-    if webspace {
+    if writes {
         // create_dir_all needs EEXIST for the preflighted root. Landlock
         // still handles and denies MAKE_DIR for paths that do not exist.
         let calls = [
@@ -168,6 +186,43 @@ fn filter(webspace: bool) -> Vec<libc::sock_filter> {
             libc::SYS_lstat,
         ]);
         for call in calls {
+            program.extend([bpf(0x15, 0, 1, call as u32), allow]);
+        }
+    }
+    if role.children {
+        let mut calls = vec![
+            libc::SYS_clone,
+            libc::SYS_vfork,
+            libc::SYS_wait4,
+            libc::SYS_waitid,
+        ];
+        #[cfg(target_arch = "x86_64")]
+        calls.push(libc::SYS_fork);
+        for call in calls {
+            program.extend([bpf(0x15, 0, 1, call as u32), allow]);
+        }
+    }
+    let domains = socket_domains(role);
+    if !domains.is_empty() {
+        for call in [
+            libc::SYS_connect,
+            libc::SYS_bind,
+            libc::SYS_listen,
+            libc::SYS_accept,
+            libc::SYS_accept4,
+            libc::SYS_sendto,
+            libc::SYS_recvfrom,
+            libc::SYS_sendmsg,
+            libc::SYS_recvmsg,
+            libc::SYS_getsockname,
+            libc::SYS_getpeername,
+            libc::SYS_shutdown,
+            libc::SYS_setsockopt,
+            libc::SYS_getsockopt,
+        ] {
+            program.extend([bpf(0x15, 0, 1, call as u32), allow]);
+        }
+        for call in [libc::SYS_sendmmsg, libc::SYS_recvmmsg] {
             program.extend([bpf(0x15, 0, 1, call as u32), allow]);
         }
     }
@@ -190,19 +245,66 @@ fn filter(webspace: bool) -> Vec<libc::sock_filter> {
         bpf(0x15, 0, 1, 0),
         allow,
     ]);
+    push_socket_domain(&mut program, &domains, deny, allow);
     program.push(deny);
     program
 }
 
-pub(super) fn build(executable: &Path, home: Option<&Path>) -> Result<Command, &'static str> {
+fn socket_domains(role: &Role) -> Vec<i32> {
+    let mut domains = Vec::new();
+    if !role.sockets.is_empty() {
+        domains.push(libc::AF_UNIX);
+    }
+    if role.network != Network::None {
+        domains.push(libc::AF_INET);
+        domains.push(libc::AF_INET6);
+    }
+    domains
+}
+
+/// `socket` is allowed only for the role's address families. A non-socket
+/// syscall falls through to the instruction after this block.
+fn push_socket_domain(
+    program: &mut Vec<libc::sock_filter>,
+    domains: &[i32],
+    deny: libc::sock_filter,
+    allow: libc::sock_filter,
+) {
+    if domains.is_empty() {
+        return;
+    }
+    let bpf = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let count = domains.len();
+    // A jump that does not fit stays out of the program, so `socket` hits the
+    // final deny. The three address families this crate names always fit.
+    let Ok(skip) = u8::try_from(count + 3) else {
+        return;
+    };
+    let mut block = vec![
+        bpf(0x15, 0, skip, libc::SYS_socket as u32),
+        bpf(0x20, 0, 0, 16),
+    ];
+    for (index, domain) in domains.iter().enumerate() {
+        let Ok(jt) = u8::try_from(count - index) else {
+            return;
+        };
+        block.push(bpf(0x15, jt, 0, *domain as u32));
+    }
+    block.push(deny);
+    block.push(allow);
+    program.extend(block);
+}
+
+pub(super) fn build(
+    executable: &Path,
+    home: Option<&Path>,
+    role: &Role,
+) -> Result<Command, &'static str> {
     let (set, webspace) = prepare_storage(home, || {
         ruleset(executable).map_err(|_| CONFINEMENT_REFUSAL)
     })?;
+    materialize(role)?;
     if let Some(root) = &webspace {
-        const WRITE_FILE: u64 = 1 << 1;
-        const REMOVE_FILE: u64 = 1 << 5;
-        const MAKE_REG: u64 = 1 << 8;
-        const TRUNCATE: u64 = 1 << 14;
         add_fd_rule(
             &set,
             root.directory.as_raw_fd(),
@@ -210,9 +312,22 @@ pub(super) fn build(executable: &Path, home: Option<&Path>) -> Result<Command, &
         )
         .map_err(|_| CONFINEMENT_REFUSAL)?;
     }
-    let filters = filter(webspace.is_some());
+    grant_role(&set, role)?;
+    let writes = webspace.is_some()
+        || !role.writable_dirs.is_empty()
+        || !role.files.is_empty()
+        || !role.socket_dirs.is_empty();
+    let filters = filter(writes, role);
+    if filters.len() > u16::MAX as usize {
+        return Err(CONFINEMENT_REFUSAL);
+    }
     let mut command = Command::new(executable);
     command.env_clear();
+    if role.network == Network::Ipfs {
+        if let Some(kubo) = role.executables.first() {
+            command.env("ELASTOS_IPFS_KUBO_PATH", kubo);
+        }
+    }
     // Install only after stdio is mapped. CLOEXEC preserves Rust's private
     // error pipe until exec; a failed install cannot turn into a live provider.
     unsafe {
@@ -237,4 +352,92 @@ pub(super) fn build(executable: &Path, home: Option<&Path>) -> Result<Command, &
         });
     }
     Ok(command)
+}
+
+fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
+    for dir in &role.writable_dirs {
+        grant(set, dir, DIR_WRITE, true)?;
+    }
+    for file in &role.files {
+        grant(set, file, READ_FILE | WRITE_FILE | TRUNCATE, true)?;
+    }
+    for dir in &role.socket_dirs {
+        grant(set, dir, MAKE_SOCK | REMOVE_FILE | READ_DIR, true)?;
+    }
+    for path in &role.executables {
+        grant(set, path, EXECUTE | READ_FILE, false)?;
+    }
+    for dir in &role.executable_trees {
+        grant(set, dir, EXECUTE | READ_FILE | READ_DIR, true)?;
+    }
+    for dir in &role.read_dirs {
+        grant(set, dir, READ_FILE | READ_DIR, false)?;
+    }
+    if role.network != Network::None {
+        for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
+            grant(set, Path::new(path), READ_FILE, false)?;
+        }
+        for path in [
+            "/etc/ssl",
+            "/etc/ssl/certs",
+            "/etc/pki",
+            "/etc/pki/tls/certs",
+        ] {
+            grant(set, Path::new(path), READ_FILE | READ_DIR, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn grant(set: &OwnedFd, path: &Path, access: u64, required: bool) -> Result<(), &'static str> {
+    match add_rule(set, path, access) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => Ok(()),
+        Err(_) => Err(CONFINEMENT_REFUSAL),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{filter, Network, Path, Role};
+
+    fn jumps_stay_inside(program: &[libc::sock_filter]) {
+        assert!(program.len() <= u16::MAX as usize);
+        for (index, instruction) in program.iter().enumerate() {
+            if instruction.code & 0x07 != 0x05 {
+                continue;
+            }
+            let next = index + 1;
+            assert!(
+                next + instruction.jt as usize < program.len(),
+                "jt leaves the program at {index}"
+            );
+            assert!(
+                next + instruction.jf as usize < program.len(),
+                "jf leaves the program at {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn role_filters_keep_every_jump_inside_the_program() {
+        let empty = Role::default();
+        jumps_stay_inside(&filter(false, &empty));
+        jumps_stay_inside(&filter(true, &empty));
+        let mut exit = Role::default();
+        exit.network = Network::Exit;
+        exit.sockets.push(Path::new("/tmp/exit.sock").to_path_buf());
+        exit.socket_dirs.push(Path::new("/tmp").to_path_buf());
+        jumps_stay_inside(&filter(true, &exit));
+        let mut ipfs = Role::default();
+        ipfs.network = Network::Ipfs;
+        ipfs.children = true;
+        jumps_stay_inside(&filter(true, &ipfs));
+        let mut browser = Role::default();
+        browser.children = true;
+        browser
+            .sockets
+            .push(Path::new("/tmp/browser.sock").to_path_buf());
+        jumps_stay_inside(&filter(true, &browser));
+    }
 }

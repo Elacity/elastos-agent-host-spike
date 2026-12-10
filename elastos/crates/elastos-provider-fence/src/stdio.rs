@@ -14,14 +14,121 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Network {
+    #[default]
+    None,
+    /// TCP and UDP egress, plus the host resolver. No listening socket.
+    Exit,
+    /// Loopback and swarm TCP/UDP, including QUIC. No Unix sockets.
+    Ipfs,
+}
+
+/// Paths a role may use. Directory creation happens only after the host
+/// confinement check has succeeded.
+#[derive(Debug, Default)]
+pub(super) struct Role {
+    pub network: Network,
+    pub children: bool,
+    pub sockets: Vec<PathBuf>,
+    pub socket_dirs: Vec<PathBuf>,
+    pub executables: Vec<PathBuf>,
+    pub executable_trees: Vec<PathBuf>,
+    pub writable_dirs: Vec<PathBuf>,
+    pub read_dirs: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+    pub denies: Vec<PathBuf>,
+    pub deny_trees: Vec<PathBuf>,
+    /// Directories created for the role and not granted as writable trees.
+    pub private_dirs: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct ExitPlan {
+    sockets: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct IpfsPlan {
+    home: PathBuf,
+    kubo: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct BrowserEnginePlan {
+    helpers: Vec<PathBuf>,
+    sockets: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
+}
+
 #[derive(Debug)]
 pub enum FencePlan {
     StdioOnly,
     /// The canonical Home path also sent to the provider in Init.
     WebSpace(PathBuf),
+    Exit(ExitPlan),
+    Ipfs(IpfsPlan),
+    BrowserEngine(BrowserEnginePlan),
 }
 
 impl FencePlan {
+    /// Unix socket paths named by the Exit configuration. An empty list still
+    /// grants TCP, UDP and DNS egress, which is the Exit contract.
+    pub fn exit(sockets: Vec<PathBuf>) -> Result<Self, &'static str> {
+        let mut accepted = Vec::with_capacity(sockets.len());
+        for socket in sockets {
+            accepted.push(accept_socket(&socket)?);
+        }
+        Ok(Self::Exit(ExitPlan { sockets: accepted }))
+    }
+
+    /// The canonical Home. The plan grants the IPFS repositories under it,
+    /// the coord files beside them, kubo when it is installed there, and
+    /// loopback plus swarm.
+    pub fn ipfs(home: PathBuf) -> Result<Self, &'static str> {
+        if home
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        let home = if home.exists() {
+            home.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?
+        } else {
+            home
+        };
+        accept_directory(&home)?;
+        let kubo = installed_kubo(&home)?;
+        Ok(Self::Ipfs(IpfsPlan { home, kubo }))
+    }
+
+    /// Helper programs, IPC and VM sockets, and the session or VM roots named
+    /// by the adapter configuration.
+    pub fn browser_engine(
+        helpers: Vec<PathBuf>,
+        sockets: Vec<PathBuf>,
+        roots: Vec<PathBuf>,
+    ) -> Result<Self, &'static str> {
+        let mut accepted_helpers = Vec::with_capacity(helpers.len());
+        for helper in helpers {
+            accepted_helpers.push(accept_helper(&helper)?);
+        }
+        let mut accepted_sockets = Vec::with_capacity(sockets.len());
+        for socket in sockets {
+            accepted_sockets.push(accept_socket(&socket)?);
+        }
+        let mut accepted_roots = Vec::with_capacity(roots.len());
+        for root in roots {
+            accept_writable_root(&root)?;
+            accepted_roots.push(root);
+        }
+        Ok(Self::BrowserEngine(BrowserEnginePlan {
+            helpers: accepted_helpers,
+            sockets: accepted_sockets,
+            roots: accepted_roots,
+        }))
+    }
+
     /// Build a fresh command around the checked executable. The caller adds
     /// only stdio and process-group ownership after this step.
     pub fn command(self, executable: &Path) -> Result<Command, &'static str> {
@@ -30,11 +137,349 @@ impl FencePlan {
             return Err(CONFINEMENT_REFUSAL);
         }
         let home = match &self {
-            Self::StdioOnly => None,
             Self::WebSpace(home) => Some(home.as_path()),
+            _ => None,
         };
-        self::platform::build(executable, home)
+        let role = self.role()?;
+        self::platform::build(executable, home, &role)
     }
+
+    fn role(&self) -> Result<Role, &'static str> {
+        let mut role = Role::default();
+        match self {
+            Self::StdioOnly | Self::WebSpace(_) => {}
+            Self::Exit(plan) => {
+                role.network = Network::Exit;
+                role.sockets = plan.sockets.clone();
+                role.socket_dirs = parent_dirs(&plan.sockets)?;
+            }
+            Self::Ipfs(plan) => {
+                role.network = Network::Ipfs;
+                role.children = plan.kubo.is_some();
+                if let Some(kubo) = &plan.kubo {
+                    role.executables.push(kubo.clone());
+                }
+                role.writable_dirs = vec![
+                    plan.home.join("ipfs-repo"),
+                    plan.home.join("ipfs-public-repo"),
+                ];
+                role.files = ipfs_state_files(&plan.home);
+                if !plan.home.exists() {
+                    role.private_dirs.push(plan.home.clone());
+                }
+                role.denies
+                    .push(plan.home.join("identity").join("device.key"));
+                role.deny_trees
+                    .push(plan.home.join("ElastOS/SystemServices/Wallet"));
+                // A Home under the temp directory cannot also receive a temp
+                // read grant: that grant would cover the Home's secrets, and
+                // Linux cannot exclude a child of an allowed directory.
+                if let Some(temp) = import_temp(&plan.home) {
+                    role.read_dirs.push(temp);
+                }
+                if cfg!(target_os = "macos") {
+                    role.read_dirs.push(plan.home.clone());
+                }
+            }
+            Self::BrowserEngine(plan) => {
+                role.children = !plan.helpers.is_empty();
+                let (trees, literals) = helper_grants(&plan.helpers)?;
+                role.executable_trees = trees;
+                role.executables = literals;
+                role.sockets = plan.sockets.clone();
+                role.socket_dirs = parent_dirs(&plan.sockets)?;
+                role.writable_dirs = plan.roots.clone();
+            }
+        }
+        Ok(role)
+    }
+}
+
+fn nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn safe_text(path: &Path) -> Result<&str, &'static str> {
+    path.to_str()
+        .filter(|text| {
+            !text.is_empty()
+                && !text
+                    .bytes()
+                    .any(|byte| matches!(byte, b'"' | b'\\' | b'\n' | b'\r' | b'\0'))
+        })
+        .ok_or(CONFINEMENT_REFUSAL)
+}
+
+fn plain_absolute(path: &Path) -> Result<(), &'static str> {
+    if !path.is_absolute() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    safe_text(path)?;
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
+}
+
+fn accept_socket(path: &Path) -> Result<PathBuf, &'static str> {
+    plain_absolute(path)?;
+    if path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    let parent = path.parent().ok_or(CONFINEMENT_REFUSAL)?;
+    if parent.as_os_str().is_empty() || path.file_name().is_none() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    if parent.exists() && !dir_or_dir_link(parent)? {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(path.to_path_buf())
+}
+
+fn accept_helper(path: &Path) -> Result<PathBuf, &'static str> {
+    plain_absolute(path)?;
+    if path.exists() && !is_real_file(path)? {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(path.to_path_buf())
+}
+
+fn accept_directory(path: &Path) -> Result<(), &'static str> {
+    plain_absolute(path)?;
+    if path.exists() && !is_real_dir(path)? {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
+}
+
+fn accept_writable_root(path: &Path) -> Result<(), &'static str> {
+    accept_directory(path)?;
+    if matches!(
+        path.to_str(),
+        Some("/" | "/tmp" | "/private/tmp" | "/var/tmp" | "/private/var/tmp")
+    ) {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    if path.join("identity").join("device.key").exists()
+        || path.join("ElastOS/SystemServices/Wallet").exists()
+    {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
+}
+
+fn dir_or_dir_link(path: &Path) -> Result<bool, &'static str> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| CONFINEMENT_REFUSAL)?;
+    if meta.is_dir() {
+        return Ok(true);
+    }
+    if meta.file_type().is_symlink() {
+        let target = path.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?;
+        return Ok(target.is_dir());
+    }
+    Ok(false)
+}
+
+fn is_real_dir(path: &Path) -> Result<bool, &'static str> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| CONFINEMENT_REFUSAL)?;
+    Ok(metadata.is_dir())
+}
+
+fn is_real_file(path: &Path) -> Result<bool, &'static str> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| CONFINEMENT_REFUSAL)?;
+    Ok(metadata.is_file())
+}
+
+fn parent_dirs(paths: &[PathBuf]) -> Result<Vec<PathBuf>, &'static str> {
+    let mut dirs = Vec::new();
+    for path in paths {
+        let parent = path.parent().ok_or(CONFINEMENT_REFUSAL)?;
+        let dir = if parent.exists() {
+            parent.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?
+        } else {
+            parent.to_path_buf()
+        };
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    Ok(dirs)
+}
+
+fn installed_kubo(home: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let candidates = [
+        nonempty_env("ELASTOS_IPFS_KUBO_PATH").map(PathBuf::from),
+        Some(home.join("bin").join("kubo")),
+        std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(|dir| PathBuf::from(dir).join("kubo")),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if candidate.is_file() {
+            return Ok(Some(accept_helper(&candidate)?));
+        }
+    }
+    Ok(None)
+}
+
+fn ipfs_state_files(home: &Path) -> Vec<PathBuf> {
+    ["ipfs-coords.json", "ipfs-coords.tmp", "ipfs-startup.lock"]
+        .into_iter()
+        .chain([
+            "ipfs-public-coords.json",
+            "ipfs-public-coords.tmp",
+            "ipfs-public-startup.lock",
+        ])
+        .map(|name| home.join(name))
+        .collect()
+}
+
+fn import_temp(home: &Path) -> Option<PathBuf> {
+    let temp = std::env::temp_dir();
+    let temp = temp.canonicalize().ok()?;
+    if home.starts_with(&temp) {
+        None
+    } else {
+        Some(temp)
+    }
+}
+
+fn helper_grants(helpers: &[PathBuf]) -> Result<(Vec<PathBuf>, Vec<PathBuf>), &'static str> {
+    let mut trees = Vec::new();
+    let mut literals = Vec::new();
+    for helper in helpers {
+        let parent = helper.parent().ok_or(CONFINEMENT_REFUSAL)?;
+        if parent.file_name() == Some(std::ffi::OsStr::new("bin")) {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) if meta.file_type().is_symlink() => return Err(CONFINEMENT_REFUSAL),
+                Ok(meta) if meta.is_dir() => {
+                    let tree = parent.to_path_buf();
+                    if !trees.contains(&tree) {
+                        trees.push(tree);
+                    }
+                    continue;
+                }
+                Ok(_) => return Err(CONFINEMENT_REFUSAL),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(CONFINEMENT_REFUSAL),
+            }
+        }
+        literals.push(helper.clone());
+    }
+    Ok((trees, literals))
+}
+
+pub(super) fn materialize(role: &Role) -> Result<(), &'static str> {
+    for dir in &role.private_dirs {
+        ensure_private_dir(dir)?;
+    }
+    for dir in &role.writable_dirs {
+        ensure_private_dir(dir)?;
+    }
+    for dir in role.socket_dirs.iter().chain(role.executable_trees.iter()) {
+        if role.writable_dirs.contains(dir) || role.private_dirs.contains(dir) {
+            continue;
+        }
+        if !dir.exists() {
+            ensure_private_dir(dir)?;
+        } else if !is_real_dir(dir)? {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+    }
+    for file in &role.files {
+        ensure_private_file(file)?;
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), &'static str> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = dir.file_name().ok_or(CONFINEMENT_REFUSAL)?;
+    let parent = dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or(CONFINEMENT_REFUSAL)?;
+    if !parent.exists() {
+        std::fs::create_dir_all(parent).map_err(|_| CONFINEMENT_REFUSAL)?;
+    }
+    let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| CONFINEMENT_REFUSAL)?;
+    const FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let parent_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FLAGS)
+        .open(parent)
+        .map_err(|_| CONFINEMENT_REFUSAL)?;
+    if unsafe { libc::mkdirat(parent_file.as_raw_fd(), c_name.as_ptr(), 0o700) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+    }
+    let fd = unsafe {
+        libc::openat(
+            parent_file.as_raw_fd(),
+            c_name.as_ptr(),
+            FLAGS | libc::O_RDONLY,
+        )
+    };
+    if fd < 0 {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    let directory = unsafe { std::fs::File::from_raw_fd(fd) };
+    tighten(&directory, 0o700)
+}
+
+fn ensure_private_file(path: &Path) -> Result<(), &'static str> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path.file_name().ok_or(CONFINEMENT_REFUSAL)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or(CONFINEMENT_REFUSAL)?;
+    let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| CONFINEMENT_REFUSAL)?;
+    const FLAGS: libc::c_int = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let parent_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)
+        .map_err(|_| CONFINEMENT_REFUSAL)?;
+    let fd = unsafe { libc::openat(parent_file.as_raw_fd(), c_name.as_ptr(), FLAGS, 0o600) };
+    if fd < 0 {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let metadata = file.metadata().map_err(|_| CONFINEMENT_REFUSAL)?;
+    if !metadata.is_file() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    tighten(&file, 0o600)
+}
+
+fn tighten(file: &std::fs::File, mode: u32) -> Result<(), &'static str> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().map_err(|_| CONFINEMENT_REFUSAL)?;
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    let current = metadata.mode() & 0o7777;
+    if current != mode && unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } < 0 {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
 }
 
 #[cfg(all(
@@ -54,7 +499,7 @@ use macos as platform;
 mod platform {
     use super::*;
 
-    pub(super) fn build(_: &Path, _: Option<&Path>) -> Result<Command, &'static str> {
+    pub(super) fn build(_: &Path, _: Option<&Path>, _: &Role) -> Result<Command, &'static str> {
         Err(CONFINEMENT_REFUSAL)
     }
 }
@@ -252,5 +697,53 @@ mod tests {
         };
         std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(forbidden_mode)).unwrap();
         assert!(WebSpaceRoot::open(&home.0).is_err());
+    }
+
+    #[test]
+    fn exit_plan_rejects_a_relative_or_quoted_socket() {
+        let refusal = |path: &str| {
+            assert_eq!(
+                FencePlan::exit(vec![PathBuf::from(path)]).err(),
+                Some(CONFINEMENT_REFUSAL),
+                "{path}"
+            );
+        };
+        refusal("run/adapter.sock");
+        refusal("/tmp/quote\".sock");
+        refusal("/tmp/back\\slash.sock");
+        refusal("/tmp/new\nline.sock");
+    }
+
+    #[test]
+    fn browser_root_rejects_tmp_and_a_home_that_holds_the_device_key() {
+        let home = TestHome::new();
+        std::fs::create_dir_all(home.0.join("identity")).unwrap();
+        std::fs::write(home.0.join("identity/device.key"), b"private").unwrap();
+        assert_eq!(
+            FencePlan::browser_engine(Vec::new(), Vec::new(), vec![home.0.clone()]).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        for root in ["/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"] {
+            assert_eq!(
+                FencePlan::browser_engine(Vec::new(), Vec::new(), vec![PathBuf::from(root)]).err(),
+                Some(CONFINEMENT_REFUSAL),
+                "{root}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipfs_plan_rejects_a_symlinked_home_and_keeps_secrets_out_of_the_grant() {
+        let home = TestHome::new();
+        let link = home.0.join("link");
+        std::os::unix::fs::symlink(&home.0, &link).unwrap();
+        assert_eq!(FencePlan::ipfs(link).err(), Some(CONFINEMENT_REFUSAL));
+        let plan = FencePlan::ipfs(home.0.clone()).unwrap();
+        let role = plan.role().unwrap();
+        assert!(role.writable_dirs.contains(&home.0.join("ipfs-repo")));
+        assert!(!role.writable_dirs.contains(&home.0));
+        assert_eq!(role.read_dirs.contains(&home.0), cfg!(target_os = "macos"));
+        assert!(role.files.contains(&home.0.join("ipfs-coords.json")));
+        assert!(role.denies.contains(&home.0.join("identity/device.key")));
     }
 }

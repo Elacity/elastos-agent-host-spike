@@ -353,9 +353,9 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/gateway_cmd.rs",
             "register_installed_ipfs_provider",
-            "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
+            "ProviderBridge::spawn_ipfs",
+            "confined provider",
+            "checksum and IPFS repos, kubo and swarm",
             "P2-8",
             1,
         ),
@@ -389,18 +389,18 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/main.rs",
             "get_content_registry_with_local_ipfs_backend",
-            "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
+            "ProviderBridge::spawn_ipfs",
+            "confined provider",
+            "checksum and IPFS repos, kubo and swarm",
             "P2-8",
             1,
         ),
         row(
             "elastos-server/src/main.rs",
             "get_operator_ipfs_bridge",
-            "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
+            "ProviderBridge::spawn_ipfs",
+            "confined provider",
+            "checksum and IPFS repos, kubo and swarm",
             "P2-8",
             1,
         ),
@@ -502,9 +502,9 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/public_ipfs_store.rs",
             "launch_public_provider",
-            "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
+            "ProviderBridge::spawn_ipfs",
+            "confined provider",
+            "checksum and IPFS repos, kubo and swarm",
             "P2-8",
             1,
         ),
@@ -790,14 +790,15 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/server_infra.rs",
             "register_ipfs_provider_plane_with_role",
-            "ProviderBridge::spawn",
-            "native provider",
-            "checksum",
+            "ProviderBridge::spawn_ipfs",
+            "confined provider",
+            "checksum and IPFS repos, kubo and swarm",
             "P2-8",
             1,
         ),
         // Upstream 2.0.2 removed the four legacy drm, rights, key and decrypt
-        // starts from this function (12 -> 8).
+        // starts from this function (12 -> 8). Exit and the browser engine
+        // now have their own rows.
         row(
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
@@ -805,7 +806,25 @@ fn rows() -> Vec<Row> {
             "native provider",
             "checksum",
             "P2-8",
-            6,
+            4,
+        ),
+        row(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            "ProviderBridge::spawn_exit",
+            "confined provider",
+            "checksum and Exit sockets plus TCP/UDP/DNS egress",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            "ProviderBridge::spawn_browser_engine",
+            "confined provider",
+            "checksum and Browser helper tree, roots and sockets",
+            "P2-8",
+            1,
         ),
         row(
             "elastos-server/src/server_infra.rs",
@@ -1293,6 +1312,9 @@ fn every_executable_loader_has_an_authority_row() {
                 | "checksum"
                 | "checksum and stdio-only confinement plan"
                 | "checksum and WebSpace state directory plan"
+                | "checksum and Exit sockets plus TCP/UDP/DNS egress"
+                | "checksum and IPFS repos, kubo and swarm"
+                | "checksum and Browser helper tree, roots and sockets"
                 | "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home"
                 | "managed Runtime process ownership is unsupported on Windows"
                 | "admitted binary+OS gate+confined storage"
@@ -1335,7 +1357,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_stdio",
-            "Self::spawn_planned(binary_path, config, FencePlan::StdioOnly).await",
+            "Self::spawn_planned(binary_path, config, FencePlan::StdioOnly, false).await",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1350,7 +1372,22 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_webspace",
-            "Self::spawn_planned(binary_path, config, FencePlan::WebSpace(home)).await",
+            "Self::spawn_planned(binary_path, config, FencePlan::WebSpace(home), false).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_exit",
+            "Self::spawn_planned(binary_path, config, plan, false).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_ipfs",
+            "Self::spawn_planned(binary_path, config, plan, false).await",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_browser_engine",
+            "Self::spawn_planned(binary_path, config, plan, true).await",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",

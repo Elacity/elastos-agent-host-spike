@@ -1962,7 +1962,8 @@ impl TunnelBridge {
 /// mechanics, such as microVM packaging and immediate public-share tunneling.
 pub(crate) async fn get_operator_ipfs_bridge() -> anyhow::Result<IpfsBridge> {
     let binary = verified_ipfs_provider_binary()?;
-    let bridge = provider::ProviderBridge::spawn(&binary, Default::default())
+    let home = provider::ProviderBridge::inherited_data_dir();
+    let bridge = provider::ProviderBridge::spawn_ipfs(&binary, Default::default(), &home)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to spawn ipfs-provider: {}", e))?;
     Ok(IpfsBridge::new(Arc::new(bridge)))
@@ -1976,8 +1977,9 @@ pub(crate) async fn get_content_registry() -> anyhow::Result<Arc<provider::Provi
 async fn get_content_registry_with_local_ipfs_backend(
 ) -> anyhow::Result<(Arc<provider::ProviderRegistry>, IpfsBridge)> {
     let binary = verified_ipfs_provider_binary()?;
+    let home = provider::ProviderBridge::inherited_data_dir();
     let bridge = Arc::new(
-        provider::ProviderBridge::spawn(&binary, Default::default())
+        provider::ProviderBridge::spawn_ipfs(&binary, Default::default(), &home)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to spawn ipfs-provider: {}", e))?,
     );

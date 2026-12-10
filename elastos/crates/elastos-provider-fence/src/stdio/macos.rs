@@ -1,4 +1,4 @@
-use super::{prepare_storage, Command, Path, CONFINEMENT_REFUSAL};
+use super::{materialize, prepare_storage, Command, Network, Path, Role, CONFINEMENT_REFUSAL};
 use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 
 unsafe extern "C" {
@@ -47,15 +47,21 @@ fn preflight() -> Result<libc::c_int, &'static str> {
     Ok(max_fd)
 }
 
-pub(super) fn build(executable: &Path, home: Option<&Path>) -> Result<Command, &'static str> {
+pub(super) fn build(
+    executable: &Path,
+    home: Option<&Path>,
+    role: &Role,
+) -> Result<Command, &'static str> {
     let launcher = Path::new("/usr/bin/sandbox-exec");
     let (max_fd, webspace) = prepare_storage(home, preflight)?;
+    materialize(role)?;
     let mut binding = std::ffi::OsString::from("EXECUTABLE=");
     binding.push(executable);
     let mut profile = PROFILE.to_owned();
     if webspace.is_some() {
         profile.push_str("(allow file-read* file-write-data file-write-create file-write-unlink (subpath (param \"WEBSPACE\")))\n");
     }
+    extend_profile(&mut profile, role)?;
     let mut command = Command::new(launcher);
     command
         .env_clear()
@@ -65,6 +71,11 @@ pub(super) fn build(executable: &Path, home: Option<&Path>) -> Result<Command, &
         let mut binding = std::ffi::OsString::from("WEBSPACE=");
         binding.push(root.path);
         command.arg("-D").arg(binding);
+    }
+    if role.network == Network::Ipfs {
+        if let Some(kubo) = role.executables.first() {
+            command.env("ELASTOS_IPFS_KUBO_PATH", kubo);
+        }
     }
     command.arg(executable);
     let argv_bytes = launcher.as_os_str().as_bytes().len()
@@ -93,6 +104,82 @@ pub(super) fn build(executable: &Path, home: Option<&Path>) -> Result<Command, &
     Ok(command)
 }
 
+fn quote(path: &Path) -> Result<String, &'static str> {
+    let text = path.to_str().ok_or(CONFINEMENT_REFUSAL)?;
+    Ok(format!("\"{text}\""))
+}
+
+fn extend_profile(profile: &mut String, role: &Role) -> Result<(), &'static str> {
+    if role.network != Network::None {
+        // The same two lines the chain provider measured on this Mac.
+        profile.push_str(
+            "(allow network-outbound (remote unix-socket (literal \"/private/var/run/mDNSResponder\")) (remote ip))\n",
+        );
+        profile
+            .push_str("(allow file-read* (literal \"/var\") (literal \"/var/run/resolv.conf\"))\n");
+    }
+    if role.network == Network::Ipfs {
+        profile.push_str("(allow network-bind (local ip \"*:*\"))\n");
+        profile.push_str("(allow network-bind (local tcp \"*:*\"))\n");
+        profile.push_str("(allow network-bind (local udp \"*:*\"))\n");
+    }
+    if role.children {
+        profile.push_str("(allow process-fork)\n");
+        profile.push_str("(allow signal (target children))\n");
+    }
+    for path in &role.executable_trees {
+        let path = quote(path)?;
+        profile.push_str(&format!("(allow process-exec (subpath {path}))\n"));
+        profile.push_str(&format!("(allow file-read* (subpath {path}))\n"));
+    }
+    for path in &role.executables {
+        let path = quote(path)?;
+        profile.push_str(&format!("(allow process-exec (literal {path}))\n"));
+        profile.push_str(&format!("(allow file-read* (literal {path}))\n"));
+    }
+    for path in &role.writable_dirs {
+        let path = quote(path)?;
+        profile.push_str(&format!(
+            "(allow file-read* file-write* (subpath {path}))\n"
+        ));
+    }
+    for path in &role.read_dirs {
+        let path = quote(path)?;
+        profile.push_str(&format!("(allow file-read* (subpath {path}))\n"));
+    }
+    for path in &role.files {
+        let path = quote(path)?;
+        profile.push_str(&format!(
+            "(allow file-read* file-write-data file-write-create file-write-unlink (literal {path}))\n"
+        ));
+    }
+    for path in &role.sockets {
+        let path = quote(path)?;
+        profile.push_str(&format!(
+            "(allow network-bind (local unix-socket (literal {path})))\n"
+        ));
+        profile.push_str(&format!(
+            "(allow network-outbound (remote unix-socket (literal {path})))\n"
+        ));
+        profile.push_str(&format!(
+            "(allow file-read* file-write-data file-write-create file-write-unlink (literal {path}))\n"
+        ));
+    }
+    for path in &role.socket_dirs {
+        let path = quote(path)?;
+        profile.push_str(&format!("(allow file-read-metadata (subpath {path}))\n"));
+    }
+    for path in &role.denies {
+        let path = quote(path)?;
+        profile.push_str(&format!("(deny file-read* file-write* (literal {path}))\n"));
+    }
+    for path in &role.deny_trees {
+        let path = quote(path)?;
+        profile.push_str(&format!("(deny file-read* file-write* (subpath {path}))\n"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -101,5 +188,9 @@ mod tests {
             .lines()
             .any(|line| line == r#"(allow file-read* (literal "/"))"#));
         assert!(!super::PROFILE.contains(r#"(subpath "/")"#));
+        let mut profile = super::PROFILE.to_owned();
+        super::extend_profile(&mut profile, &super::Role::default()).unwrap();
+        assert_eq!(profile, super::PROFILE);
+        assert!(!profile.contains("(allow network*)"));
     }
 }

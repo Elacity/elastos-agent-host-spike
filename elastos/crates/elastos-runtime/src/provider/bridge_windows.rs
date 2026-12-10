@@ -70,6 +70,32 @@ impl ProviderBridge {
         Err(refuse_checked(binary_path))
     }
 
+    pub async fn spawn_exit(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_ipfs(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+        _home: &Path,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_browser_engine(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub fn inherited_data_dir() -> std::path::PathBuf {
+        super::bridge_protocol::inherited_data_dir()
+    }
+
     pub async fn spawn_confined(
         _component_key: &str,
         _authority: &ProviderAuthority,

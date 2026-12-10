@@ -38,5 +38,11 @@ export ELASTOS_REQUIRE_NATIVE_PROVIDER_JOURNEYS=1
 cargo test --locked -p elastos-runtime --lib -- \
   stdio_provider_plans_confine_the_native_child \
   webspace_provider_plan_confines_the_native_child \
+  exit_plan_refusal_creates_no_child \
+  ipfs_plan_refusal_creates_no_child \
+  browser_engine_plan_refusal_creates_no_child \
+  exit_provider_plan_confines_the_native_child \
+  ipfs_provider_plan_confines_the_native_child \
+  browser_engine_plan_confines_the_native_child \
   real_stdio_and_webspace_provider_journeys | tee "$fixture/journeys.log"
-grep -Eq '^test result: ok\. 3 passed; 0 failed;' "$fixture/journeys.log"
+grep -Eq '^test result: ok\. 9 passed; 0 failed;' "$fixture/journeys.log"

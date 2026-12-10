@@ -91,6 +91,9 @@ fn place(file: &str, function: &str, label: String, calls: usize, gate: &str) ->
 fn places() -> Vec<Place> {
     let stdio_spawn = [joined(SPAWN).as_str(), "_stdio"].concat();
     let webspace_spawn = [joined(SPAWN).as_str(), "_webspace"].concat();
+    let exit_spawn = [joined(SPAWN).as_str(), "_exit"].concat();
+    let ipfs_spawn = [joined(SPAWN).as_str(), "_ipfs"].concat();
+    let browser_spawn = [joined(SPAWN).as_str(), "_browser_engine"].concat();
     let load = joined(LOAD);
     let start = joined(START);
     let resident = joined(START_RESIDENT);
@@ -361,9 +364,23 @@ fn places() -> Vec<Place> {
             "setup_server_infrastructure_impl",
             spawn.clone(),
             // Upstream 2.0.2 removed the four legacy drm, rights, key and
-            // decrypt starts here.
-            6,
+            // decrypt starts here. Exit and the browser engine now have plans.
+            4,
             "required confinement plan; remaining plans in the next migration round",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            exit_spawn,
+            1,
+            "Exit: named unix sockets plus TCP, UDP and DNS egress",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            browser_spawn,
+            1,
+            "Browser engine: helper tree, VM roots and IPC sockets",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -396,9 +413,9 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/server_infra.rs",
             "register_ipfs_provider_plane_with_role",
-            spawn.clone(),
+            ipfs_spawn.clone(),
             1,
-            P2_2,
+            "IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -453,23 +470,23 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/public_ipfs_store.rs",
             "launch_public_provider",
-            spawn.clone(),
+            ipfs_spawn.clone(),
             1,
-            P2_2,
+            "IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/main.rs",
             "get_operator_ipfs_bridge",
-            spawn.clone(),
+            ipfs_spawn.clone(),
             1,
-            P2_2,
+            "IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/main.rs",
             "get_content_registry_with_local_ipfs_backend",
-            spawn.clone(),
+            ipfs_spawn.clone(),
             1,
-            P2_2,
+            "IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/main.rs",
@@ -481,9 +498,9 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/gateway_cmd.rs",
             "register_installed_ipfs_provider",
-            spawn.clone(),
+            ipfs_spawn,
             1,
-            P2_2,
+            "IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/site_cmd.rs",
@@ -688,27 +705,24 @@ pub(super) fn sites(file: &str, text: &str) -> Vec<Site> {
         }
     }
     let spawn = joined(SPAWN);
-    let confined_spawn = [spawn.as_str(), "_confined"].concat();
     for (at, _) in code.match_indices(&spawn) {
         let suffix = &code[at + spawn.len()..];
-        let label = if suffix
-            .strip_prefix("_webspace")
-            .is_some_and(|tail| tail.trim_start().starts_with('('))
-        {
-            [spawn.as_str(), "_webspace"].concat()
-        } else if suffix
-            .strip_prefix("_stdio")
-            .is_some_and(|tail| tail.trim_start().starts_with('('))
-        {
-            [spawn.as_str(), "_stdio"].concat()
-        } else if suffix
-            .strip_prefix("_confined")
-            .is_some_and(|tail| tail.trim_start().starts_with('('))
-        {
-            confined_spawn.clone()
-        } else {
-            spawn.clone()
-        };
+        let label = [
+            "_browser_engine",
+            "_webspace",
+            "_stdio",
+            "_confined",
+            "_ipfs",
+            "_exit",
+        ]
+        .iter()
+        .find_map(|name| {
+            suffix
+                .strip_prefix(name)
+                .filter(|tail| tail.trim_start().starts_with('('))
+                .map(|_| [spawn.as_str(), name].concat())
+        })
+        .unwrap_or_else(|| spawn.clone());
         sites.push(Site {
             file: file.to_string(),
             function: enclosing_fn(&code, at),
